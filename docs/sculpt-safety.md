@@ -1,40 +1,87 @@
-# Layered sculpt safety
+# Sculpt stroke safety and cost
 
-The `SculptingPipeline` admits a complete surface before its first edit, checks local connectivity, valid facets and orientation after each adaptive split/collapse/flip and smoothing pass, and globally validates each complete dab and post-stroke repartitioning before returning control to the renderer. Topological incidence and geometric embedding are separate tests.
+A sculpt stroke is one transaction. It either ends as one undoable change or leaves
+the mesh exactly as it was. Artists routinely push surfaces through each other, fold
+them and squeeze faces flat, so none of that stops or undoes a stroke.
 
-- Live half-edges must belong to valid face cycles. Global vertex links must be a single boundary path or interior cycle. Global identity maps join chunk copies, independently of UV charts.
-- Triangle positions must be finite and non-degenerate. Duplicate facets, coplanar overlap, and triangle contacts outside an actual shared vertex/edge are rejected. Shared IDs permit the exact topological boundary, not a tolerance-sized overlap region.
-- A BVH queries changed triangles against the entire candidate surface, including unmodified, distant chunks. Unchanged pairs reuse a previously admitted result. Complete incident links are rechecked around all vertices touched by topology changes.
-- Deformations cannot flatten or reverse a face. A conservative swept-volume test also rejects non-adjacent faces that cross between accepted endpoints. This is not a general continuous collision detector: adjacent-face trajectories and topology-change trajectories are not continuously certified. Every returned/renderable dab and completed stroke is checked. Internal candidates remain unobservable until their transaction is admitted.
-- Swept queries include stationary faces regardless of earlier/later face or chunk ordering. Moving/moving pairs are checked once; work exhaustion retains the same fail-closed rejection policy.
-- The geometric predicates use f64 arithmetic on stored f32 positions, a local length-relative contact tolerance of 1e-7 plus a small coordinate-roundoff allowance, and an area degeneracy threshold of 1e-10 times squared edge length. This is conservative floating-point validation, not exact-arithmetic certification.
+## What a stroke must preserve
 
-## Failure behavior
+`SculptingPipeline` rejects a stroke only when the mesh would become unusable:
 
-A failure restores the entire pre-stroke mesh, global IDs, chunk layout, spatial data and vertex budget. Every restored chunk is marked for a full GPU upload, since earlier valid dabs may already have been displayed. The rest of that stroke is ignored, and no stroke packets are emitted on completion. Initial invalid geometry is refused without deleting or repairing input faces. Callers receive a typed rejection reason.
+- Positions and normals are finite.
+- Half-edge connectivity is valid: live face cycles, reciprocal twins, and a single
+  boundary path or interior cycle around every vertex, across chunk seams.
+- Chunk identities are consistent, and every copy of a seam vertex is in the same place.
 
-Exact admission snapshots include the complete half-edge mesh (including its edge map) and both global identity maps. A changed snapshot is re-admitted, including zero-dab inputs and stroke completion. No probabilistic hash or caller-maintained revision is used as proof of validity.
+Self-intersection, near contact, overlapping sheets, and inverted or zero-area faces
+are accepted, both in the imported mesh and as the result of a stroke. Tools and
+refinement handle these locally: a face without area contributes no normal, a dab with
+non-finite input or without radius does nothing, and a collapse that would break the
+manifold or flip a face skips that edge.
 
-The mutable mesh is borrowed exclusively during processing. Candidate edits, validation and rollback finish synchronously before `process_input` or `end_stroke` returns; rejected candidates cannot reach the renderer through those APIs. Geometry changed externally between inputs is compared with the last admitted surface, rather than trusted because it has valid half-edge pointers.
+Such a surface is an ordinary object everywhere else. Undo and Redo restore it exactly,
+leaving sculpt mode keeps it, a project saves and opens it, and mesh edit accepts it.
+Nothing repairs or merges it, so tools which need a solid without self-contact, such as
+3D printing, need a separate cleanup step that Pentimento does not have.
 
-Adaptive compaction refreshes both directions of boundary references. Synchronization resolves a neighbor's current local vertex from its stable global ID. Flip-only edits also mark topology/GPU state dirty.
+An earlier version rolled back the whole stroke on any contact, near contact, inverted
+or flat face, and when its collision search ran out of work. That promise is withdrawn.
 
-## Bounded work and qualification
+Entering sculpt mode validates the whole mesh once. After that, the first input of a
+stroke validates the mesh and keeps a checkpoint, and the end validates the result. Only
+chunks which changed since the last validated mesh, and their seams, are examined. A
+rejected stroke restores the geometry, IDs, chunk layout and vertex budget, emits no
+replay packet, keeps Undo and Redo, and reports a typed reason. A mesh that is already
+damaged at the first input is refused and left as it is. Editing the mesh outside the
+pipeline makes history refuse it until `reset_history` admits it as a new baseline.
 
-Adaptive work is limited to 1–4 topology edits per dab, scaled by total face count. Further refinement continues on later dabs. Discrete checks cap candidate-pair work; swept checks cap subdivisions and reject unresolved close approaches. Exhaustion is a rejection, never a successful partial check. An entire-stroke snapshot and exact admission/geometry snapshots add memory proportional to mesh size.
+## Cost
 
-Tests cover overlapping/opposing strokes, multiple chunks, UV seams, 128-valence open boundaries, actual refinement/coarsening, inverted faces, disconnected sheets, thin adjacent overlaps, initial invalid geometry, rollback/replay, flip-only updates and external edits. Existing import/UV/topology regressions remain applicable.
+Work per dab follows the brush footprint, not the size of the mesh.
 
-The swept-order regressions keep both triangle endpoints geometrically valid and vary face/chunk order while driving one disconnected sheet through another. Repeated two-dab strokes admit the first dab and reject the crossing second dab, restoring the entire stroke baseline with no replay/history entry and preserving a pending exact Undo/Redo branch.
+- `ChunkedMesh` holds copy-on-write chunks of about 1,500 faces. A checkpoint, a history
+  endpoint and the last validated mesh share every chunk that a stroke did not touch.
+  Two snapshots sharing a chunk are equal there without comparing it.
+- Queries (brush, ray, seams) test the chunk boxes and then only the chunks they meet.
+  The boxes are updated by each edit, so there is no separate index to rebuild.
+- History charges a stroke for the chunks it replaced: 64 strokes and 512 MiB by default.
+- Only modified vertices are written to the render mesh when the topology is unchanged.
+  Otherwise the changed chunks are rebuilt and the index buffer is copied. The renderer
+  still uploads the whole mesh asset after any change.
 
-Run correctness checks:
+What remains proportional to the mesh: one test per chunk box, copying the table of
+chunks for a checkpoint, and rebuilding the index buffer after a topology change.
+
+## Adaptive detail
+
+Before a tool moves anything, `refine_region` splits every edge that is too long at the
+brush, up to 16 passes, 2,048 splits per pass and 4,096 per dab, then removes edges that
+are too short. An edge on a chunk seam is split in both chunks at once. Edges are never
+made shorter than 1/48 of the brush radius, whatever the zoom. Chunks that grow past
+their limit are split at once; small ones are merged when the stroke ends.
+
+Up to one radius outside the brush, edges may be longer in proportion to their distance
+from it. Without this gradual change, a large flat side would meet the brush in long
+slivers, which shade badly and bend visibly.
+
+## Hard edges
+
+Entering sculpt mode joins the vertices of a cube's corner into one. A joined vertex
+whose originals had different normals is marked `hard`:
+
+- tools move it along the average of its sides,
+- the display gives each side its own normal while the sides differ by more than 40
+  degrees, so a cube keeps looking like a cube until a stroke rounds it off,
+- refinement keeps hard edges straight and never collapses into them,
+- the brush faces the side under the cursor instead of the average.
+
+Vertex normals weight each face by its corner angle, so the way a flat side is
+triangulated does not tilt them.
+
+## Verification
 
     cargo test -p sculpting --features bevy
+    cargo run -p sculpting --features bevy --release --example core_profile -- 160 5
 
-Run the manually selected repeated-stroke cost fixture:
-
-    cargo test -p sculpting --features bevy --config 'profile.test.package.sculpting.opt-level=3' --config 'profile.test.package.painting.opt-level=3' --test layered_sculpt_safety measure_ -- --ignored --nocapture --test-threads=1
-
-The cost fixture reports first and later dabs, full stroke times, and rejection counts for approximately 1k, 4k, 16k and 65k triangles. These engine measurements do not establish native interactive performance. Dense-mesh latency and the real render/input path must be qualified separately before claiming smooth interactive use.
-
-The standalone low-level deformation/tessellation helpers are not complete stroke transactions. Application code must use `SculptingPipeline` for this guarantee.
+The profile prints the time of single dabs and of an editor-like drag (pick, input,
+publish). It measures the CPU engine, not input latency or drawing.

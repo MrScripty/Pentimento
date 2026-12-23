@@ -187,10 +187,10 @@ do not become sculpt geometry entries.
 
 After a successful restore, before the next draw/dab, root's adapter must:
 
-- Invalidate pipeline octrees and refresh the vertex budget's current usage.
-- Publish the restored bounds/spatial and safety indexes together with geometry.
-- Invalidate the scene's merged render-vertex mapping, remove obsolete chunk
-  entities and mark every restored chunk for full topology/GPU synchronization.
+- Refresh the vertex budget's current usage.
+- Publish the restored bounds together with geometry.
+- Mark every chunk whose geometry differs from the live one for render
+  synchronization. Chunks still sharing storage are identical and keep their flags.
 - Finish stroke/adjustment ownership bookkeeping and notify the UI with backend
   `undo_strokes`, `redo_strokes`, retention status and any conflict/validation
   error. Do not derive availability from the existence of a mouse stroke alone.
@@ -215,9 +215,10 @@ rebalance test aligns its configs without changing this shared implementation.
 
 ## Bounded retention behavior
 
-Default retention is 64 accepted strokes and 128 MiB of accounted snapshot
-storage across undo **and** redo together. Both endpoints are charged for each
-entry, conservatively allowing shared endpoint storage to be double-counted.
+Default retention is 64 accepted strokes and 512 MiB of accounted snapshot
+storage across undo **and** redo together. An entry is charged for the chunks
+that differ between its endpoints; chunks the stroke did not touch are shared.
+Storage shared between entries is conservatively counted once per entry.
 Oldest complete transitions are evicted first. The oldest retained baseline is
 the furthest undo target; there is no replay across missing entries.
 

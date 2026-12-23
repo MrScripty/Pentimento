@@ -292,6 +292,18 @@ impl StrokeState {
     }
 }
 
+/// Temporary changes to the tool, held for one stroke by a modifier key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StrokeModifiers {
+    /// Reverse the tool: carve instead of raise, spread instead of gather.
+    pub invert: bool,
+    /// Smooth with the current radius and strength instead of using the tool.
+    pub smooth: bool,
+}
+
+/// Packet header flag of a stroke made with a reversed tool.
+pub const STROKE_FLAG_INVERTED: u8 = 1;
+
 /// Sculpt brush engine for generating dabs from input.
 #[derive(Debug)]
 pub struct SculptBrushEngine {
@@ -299,6 +311,10 @@ pub struct SculptBrushEngine {
     pub preset: BrushPreset,
     /// Active stroke state (None if not stroking)
     active_stroke: Option<StrokeState>,
+    /// Replaces `preset` for the active stroke while a modifier overrides it.
+    stroke_preset: Option<BrushPreset>,
+    /// Packet header flags of the active stroke.
+    stroke_flags: u8,
     /// Next stroke ID
     next_stroke_id: u64,
     /// Delta scale factor for compression (positions × this = delta units)
@@ -310,6 +326,8 @@ impl Default for SculptBrushEngine {
         Self {
             preset: BrushPreset::default(),
             active_stroke: None,
+            stroke_preset: None,
+            stroke_flags: 0,
             next_stroke_id: 0,
             delta_scale: 100.0, // 1 unit = 100 delta units
         }
@@ -334,8 +352,45 @@ impl SculptBrushEngine {
     ///
     /// Returns the stroke ID.
     pub fn begin_stroke(&mut self, mesh_id: u32, input: BrushInput) -> u64 {
+        self.begin_stroke_with(mesh_id, input, StrokeModifiers::default())
+    }
+
+    /// Begin a new stroke with temporary tool changes.
+    pub fn begin_stroke_with(
+        &mut self,
+        mesh_id: u32,
+        input: BrushInput,
+        modifiers: StrokeModifiers,
+    ) -> u64 {
         let stroke_id = self.next_stroke_id;
         self.next_stroke_id += 1;
+        self.stroke_flags = if modifiers.invert {
+            STROKE_FLAG_INVERTED
+        } else {
+            0
+        };
+        let preset = &self.preset;
+        self.stroke_preset = if modifiers.smooth {
+            Some(BrushPreset {
+                deformation_type: DeformationType::Smooth,
+                autosmooth: 0.0,
+                // Grab has no spacing of its own.
+                spacing: if preset.spacing > 0.0 {
+                    preset.spacing
+                } else {
+                    BrushPreset::default().spacing
+                },
+                ..preset.clone()
+            })
+        } else {
+            // Grabbed geometry follows the cursor itself, not dabs behind it.
+            (preset.deformation_type == DeformationType::Grab && preset.spacing > 0.0).then(|| {
+                BrushPreset {
+                    spacing: 0.0,
+                    ..preset.clone()
+                }
+            })
+        };
 
         self.active_stroke = Some(StrokeState::new(
             stroke_id,
@@ -345,6 +400,38 @@ impl SculptBrushEngine {
         ));
 
         stroke_id
+    }
+
+    /// The preset in effect: the active stroke's override, or the user's preset.
+    pub fn stroke_preset(&self) -> &BrushPreset {
+        self.stroke_preset.as_ref().unwrap_or(&self.preset)
+    }
+
+    /// Emit the dab of the press itself, at the start of the stroke.
+    ///
+    /// [`Self::update_stroke`] measures spacing from this same point, so the dabs
+    /// that follow are unaffected. Without spacing every input is already a dab and
+    /// the press needs none of its own.
+    pub fn press(&mut self, input: BrushInput) -> Option<DabResult> {
+        if self.stroke_preset().spacing <= 0.0
+            || !input.position.is_finite()
+            || !input.normal.is_finite()
+            || !input.pressure.is_finite()
+        {
+            return None;
+        }
+        let mut stroke = self.active_stroke.take()?;
+        let dab = self.create_dab(&mut stroke, input);
+        self.active_stroke = Some(stroke);
+        Some(dab)
+    }
+
+    /// Continue from a new point without covering the distance to it, for a cursor
+    /// that left the surface and came back elsewhere.
+    pub fn lift_to(&mut self, position: Vec3) {
+        if let Some(stroke) = &mut self.active_stroke {
+            stroke.last_input_position = position;
+        }
     }
 
     /// Update the stroke with new input.
@@ -360,8 +447,8 @@ impl SculptBrushEngine {
         };
 
         let mut results = Vec::new();
-        let effective_radius = self.preset.effective_radius(input.pressure);
-        let spacing_distance = effective_radius * self.preset.spacing;
+        let preset = self.stroke_preset();
+        let spacing_distance = preset.effective_radius(input.pressure) * preset.spacing;
 
         // For grab brush (spacing = 0), always emit a dab
         if spacing_distance <= 0.0 {
@@ -423,12 +510,14 @@ impl SculptBrushEngine {
             stroke.completed_packets.push(packet);
         }
 
+        self.stroke_preset = None;
         Some(stroke.completed_packets)
     }
 
     /// Cancel the current stroke without saving.
     pub fn cancel_stroke(&mut self) {
         self.active_stroke = None;
+        self.stroke_preset = None;
     }
 
     /// Create a dab from input, handling delta compression.
@@ -461,7 +550,7 @@ impl SculptBrushEngine {
             dz: scaled_delta.z as i8,
             pressure: (input.pressure * 255.0) as u8,
             radius_scale: SculptDab::encode_radius_scale(
-                self.preset.effective_radius(input.pressure) / self.preset.radius,
+                self.stroke_preset().effective_radius(input.pressure) / self.preset.radius,
             ),
             normal_hint: SculptDab::encode_normal(input.normal),
             _padding: [0, 0],
@@ -475,8 +564,8 @@ impl SculptBrushEngine {
         DabResult {
             position: input.position,
             normal: input.normal,
-            radius: self.preset.effective_radius(input.pressure),
-            strength: self.preset.effective_strength(input.pressure),
+            radius: self.stroke_preset().effective_radius(input.pressure),
+            strength: self.stroke_preset().effective_strength(input.pressure),
             dab,
         }
     }
@@ -491,10 +580,10 @@ impl SculptBrushEngine {
                 mesh_id: stroke.mesh_id,
                 stroke_id: stroke.stroke_id,
                 timestamp_ms: stroke.start_time_ms,
-                deformation_type: self.preset.deformation_type,
+                deformation_type: self.stroke_preset().deformation_type,
                 base_radius: (self.preset.radius * 1000.0) as u32,
                 strength: (self.preset.strength * 255.0) as u8,
-                flags: 0,
+                flags: self.stroke_flags,
                 base_x: stroke.base_coordinates[0],
                 base_y: stroke.base_coordinates[1],
                 base_z: stroke.base_coordinates[2],

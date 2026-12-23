@@ -28,6 +28,13 @@ pub trait HistorySnapshot: Clone {
     /// Conservative retained size, including inline state and owned capacities.
     /// Shared allocations may be counted in full at each endpoint.
     fn retained_bytes(&self) -> usize;
+
+    /// Conservative storage retained by one accepted transition, or `None` if it
+    /// cannot be represented. Snapshots which share unchanged storage between the
+    /// endpoints should override this to charge only what the stroke replaced.
+    fn transition_bytes(before: &Self, after: &Self) -> Option<usize> {
+        before.retained_bytes().checked_add(after.retained_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +47,7 @@ impl Default for HistoryLimits {
     fn default() -> Self {
         Self {
             max_strokes: 64,
-            max_snapshot_bytes: 128 * 1024 * 1024,
+            max_snapshot_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -159,7 +166,7 @@ impl<S: HistorySnapshot> SculptHistory<S> {
             return Ok(RecordOutcome::NoChange);
         }
 
-        let bytes = before.retained_bytes().checked_add(after.retained_bytes());
+        let bytes = S::transition_bytes(&before, &after);
         if self.limits.max_strokes == 0 || bytes.is_none_or(|n| n > self.limits.max_snapshot_bytes)
         {
             self.clear();

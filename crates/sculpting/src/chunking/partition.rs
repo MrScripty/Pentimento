@@ -23,11 +23,7 @@ pub struct PartitionConfig {
 
 impl Default for PartitionConfig {
     fn default() -> Self {
-        Self {
-            target_faces: 10000,
-            min_faces: 5000,
-            max_faces: 15000,
-        }
+        Self::from(&ChunkConfig::default())
     }
 }
 
@@ -66,11 +62,7 @@ pub fn partition_mesh(mesh: &HalfEdgeMesh, config: &PartitionConfig) -> ChunkedM
         recursive_partition(mesh, &all_faces, config, &mut chunked_mesh);
     }
 
-    // Build boundary relationships
     boundary::build_boundary_relationships(&mut chunked_mesh);
-
-    // Rebuild spatial grid
-    chunked_mesh.rebuild_spatial_grid();
 
     chunked_mesh
 }
@@ -89,32 +81,33 @@ fn recursive_partition(
         return;
     }
 
-    // Calculate bounding box of these faces
-    let bounds = calculate_face_bounds(mesh, faces);
+    let (left, right) = split_at_median(mesh, faces.to_vec(), calculate_face_bounds(mesh, faces));
+    recursive_partition(mesh, &left, config, chunked_mesh);
+    recursive_partition(mesh, &right, config, chunked_mesh);
+}
 
-    // Split along longest axis
+/// Halve a face set along the longest axis of its bounds. Splitting at the median
+/// keeps both halves useful however unevenly the detail is distributed. Each half
+/// keeps the source face order.
+fn split_at_median(
+    mesh: &HalfEdgeMesh,
+    faces: Vec<FaceId>,
+    bounds: Aabb,
+) -> (Vec<FaceId>, Vec<FaceId>) {
     let axis = bounds.longest_axis();
-    let split_point = bounds.center()[axis];
-
-    // Partition faces into two groups based on centroid
-    let (left, right): (Vec<FaceId>, Vec<FaceId>) = faces.iter().partition(|&&face_id| {
-        let centroid = calculate_face_centroid(mesh, face_id);
-        centroid[axis] < split_point
+    let mut keyed: Vec<_> = faces
+        .into_iter()
+        .map(|face| (calculate_face_centroid(mesh, face)[axis], face))
+        .collect();
+    let mid = keyed.len() / 2;
+    keyed.select_nth_unstable_by(mid, |a, b| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0))
     });
-
-    // Handle degenerate cases (all faces on one side)
-    if left.is_empty() || right.is_empty() {
-        // Fall back to simple split by index
-        let mid = faces.len() / 2;
-        let left: Vec<FaceId> = faces[..mid].to_vec();
-        let right: Vec<FaceId> = faces[mid..].to_vec();
-
-        recursive_partition(mesh, &left, config, chunked_mesh);
-        recursive_partition(mesh, &right, config, chunked_mesh);
-    } else {
-        recursive_partition(mesh, &left, config, chunked_mesh);
-        recursive_partition(mesh, &right, config, chunked_mesh);
-    }
+    let mut left: Vec<_> = keyed.iter().map(|(_, face)| *face).collect();
+    let mut right = left.split_off(mid);
+    left.sort_unstable_by_key(|face| face.0);
+    right.sort_unstable_by_key(|face| face.0);
+    (left, right)
 }
 
 /// Calculate the bounding box of a set of faces.
@@ -190,8 +183,6 @@ fn create_chunk_from_faces(mesh: &HalfEdgeMesh, face_ids: Vec<FaceId>) -> MeshCh
         local_to_original,
         original_to_local,
         boundary_vertices: HashMap::new(), // Built later
-        dirty: false,
-        topology_changed: false,
     }
 }
 
@@ -215,6 +206,7 @@ fn build_chunk_mesh(
             uv: source_vertex.uv,
             outgoing_half_edge: None, // Will be set when building half-edges
             source_index: source_vertex.source_index,
+            hard: source_vertex.hard,
         });
     }
 
@@ -303,47 +295,32 @@ fn build_chunk_mesh(
     HalfEdgeMesh::from_raw(vertices, half_edges, faces, edge_map)
 }
 
-/// Split an oversized chunk along its longest axis.
+/// Split a chunk into two halves along its longest axis.
 ///
-/// Returns the IDs of the two new chunks (or None if split wasn't possible).
+/// Returns the IDs of the two new chunks, or None if there is nothing to split.
+/// Only the chunk and its neighbors are visited.
 pub fn split_chunk(
     chunked_mesh: &mut ChunkedMesh,
     chunk_id: ChunkId,
 ) -> Option<(ChunkId, ChunkId)> {
-    // Get chunk data
-    let chunk = chunked_mesh.remove_chunk(chunk_id)?;
-
-    // If already small enough, just re-add it
-    if chunk.face_count() <= chunked_mesh.config.max_faces {
-        let id = chunked_mesh.add_chunk(chunk);
-        return Some((id, id));
+    if chunked_mesh.chunks.get(&chunk_id)?.face_count() < 2 {
+        return None;
     }
-
-    let mesh = &chunk.mesh;
-    let all_faces: Vec<FaceId> = (0..mesh.face_count() as u32).map(FaceId).collect();
-
-    // Calculate split point
-    let axis = chunk.bounds.longest_axis();
-    let split_point = chunk.bounds.center()[axis];
-
-    // Partition faces
-    let (left_faces, right_faces): (Vec<FaceId>, Vec<FaceId>) =
-        all_faces.into_iter().partition(|&face_id| {
-            let centroid = calculate_face_centroid(mesh, face_id);
-            centroid[axis] < split_point
-        });
-
-    // Create two new chunks
-    let left_chunk = create_chunk_from_faces_local(mesh, left_faces, &chunk.local_to_original);
-    let right_chunk = create_chunk_from_faces_local(mesh, right_faces, &chunk.local_to_original);
-
-    let left_id = chunked_mesh.add_chunk(left_chunk);
-    let right_id = chunked_mesh.add_chunk(right_chunk);
-
-    // Rebuild boundary relationships
-    boundary::build_boundary_relationships(chunked_mesh);
-
-    Some((left_id, right_id))
+    let neighbors = boundary::neighbor_ids(chunked_mesh, chunk_id);
+    let chunk = chunked_mesh.remove_chunk(chunk_id)?;
+    let all_faces: Vec<FaceId> = (0..chunk.mesh.face_count() as u32).map(FaceId).collect();
+    let (left, right) = split_at_median(&chunk.mesh, all_faces, chunk.bounds);
+    let [left, right] = [left, right].map(|faces| {
+        let half = create_chunk_from_faces_local(&chunk.mesh, faces, &chunk.local_to_original);
+        let id = chunked_mesh.add_chunk(half);
+        chunked_mesh
+            .get_chunk_mut(id)
+            .expect("just added")
+            .mark_topology_changed();
+        id
+    });
+    boundary::relink_chunks(chunked_mesh, &[left, right], &neighbors, &[chunk_id]);
+    Some((left, right))
 }
 
 /// Create a chunk from faces in a local (chunk) mesh, preserving original mappings.
@@ -403,8 +380,6 @@ fn create_chunk_from_faces_local(
         local_to_original,
         original_to_local,
         boundary_vertices: HashMap::new(),
-        dirty: false,
-        topology_changed: false,
     }
 }
 

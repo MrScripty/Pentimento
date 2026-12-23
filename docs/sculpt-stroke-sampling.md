@@ -11,6 +11,12 @@ on the segment being consumed. Stationary samples do not re-count old movement.
 Tiny floating-point spacing discrepancies can snap to the current endpoint;
 emission never extrapolates beyond that endpoint.
 
+A press emits one dab at the start of the stroke, so a click leaves a mark.
+Spacing is measured from the same point, and the following dabs are where they
+would be without it. When the cursor leaves the surface and returns, `lift_to`
+moves the previous position without covering the gap. Grab always uses zero
+spacing: the grabbed vertices follow the cursor itself.
+
 Zero spacing remains continuous: each input emits one dab and resets spacing
 residuals. Dab pressure, normal and timestamp still use the current input sample.
 Spacing uses that sample's effective radius. If spacing drops below the pending

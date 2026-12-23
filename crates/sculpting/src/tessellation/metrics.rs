@@ -1,17 +1,9 @@
-//! Edge length metrics and mesh quality evaluation for tessellation.
-//!
-//! This module provides:
-//! - Screen-space edge length calculation
-//! - Threshold-based split/collapse decisions
-//! - Mesh quality metrics (aspect ratio, valence, degenerate faces)
+//! Screen-space scale and mesh quality metrics for tessellation.
 
-use crate::tessellation::TessellationDecision;
-use crate::types::TessellationConfig;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3, Vec4, Vec4Swizzles};
 use painting::half_edge::{FaceId, HalfEdgeMesh, VertexId};
-use tracing::debug;
 
-/// Screen-space configuration for edge evaluation.
+/// Screen-space configuration for choosing detail.
 ///
 /// Vertex positions in the HalfEdgeMesh are in **local/object space**, so the
 /// `model_matrix` (local-to-world transform) must be provided to correctly
@@ -102,109 +94,26 @@ impl ScreenSpaceConfig {
 
         Some((screen_x, screen_y))
     }
-}
 
-/// Result of evaluating an edge for tessellation.
-#[derive(Debug, Clone, Copy)]
-pub struct EdgeEvaluation {
-    /// Edge length in screen pixels
-    pub screen_length: f32,
-    /// Decision based on thresholds
-    pub decision: TessellationDecision,
-}
-
-/// Calculate the screen-space length of an edge.
-///
-/// Returns the length in pixels, or a fallback world-space based estimate
-/// if one or both vertices are off-screen.
-pub fn calculate_edge_screen_length(v0: Vec3, v1: Vec3, screen_config: &ScreenSpaceConfig) -> f32 {
-    let screen_v0 = screen_config.project_to_screen(v0);
-    let screen_v1 = screen_config.project_to_screen(v1);
-
-    match (screen_v0, screen_v1) {
-        (Some((x0, y0)), Some((x1, y1))) => {
-            // Both vertices on screen - calculate pixel distance
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            (dx * dx + dy * dy).sqrt()
+    /// Pixels covered by one local unit at a point, in the most magnified
+    /// direction. This is the scale of the surface as if it faced the camera, so
+    /// detail does not thin out toward the silhouette. `None` behind the camera.
+    pub fn pixels_per_unit(&self, local_pos: Vec3) -> Option<f32> {
+        let clip = self.mvp * local_pos.extend(1.0);
+        if clip.w <= 0.0 {
+            return None;
         }
-        _ => {
-            // One or both vertices off-screen - use world-space fallback
-            estimate_screen_length_from_distance(v0, v1, screen_config)
-        }
+        // Derivative of the perspective divide with respect to the position.
+        let row = |i, size: f32| {
+            let (row, value) = (self.mvp.row(i).xyz(), clip[i]);
+            (row * clip.w - self.mvp.row(3).xyz() * value) / (clip.w * clip.w) * (size * 0.5)
+        };
+        let (x, y) = (row(0, self.viewport_width), row(1, self.viewport_height));
+        // Largest singular value of the 2x3 matrix with these rows.
+        let (xx, yy, xy) = (x.length_squared(), y.length_squared(), x.dot(y));
+        let scale = ((xx + yy + ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) * 0.5).sqrt();
+        (scale.is_finite() && scale > 0.0).then_some(scale)
     }
-}
-
-/// Estimate screen length when vertices are off-screen.
-///
-/// Uses the edge's world-space length and camera distance to estimate
-/// what the screen length would be if visible.
-fn estimate_screen_length_from_distance(
-    v0: Vec3,
-    v1: Vec3,
-    screen_config: &ScreenSpaceConfig,
-) -> f32 {
-    let world_length = v0.distance(v1);
-
-    // Get camera position from inverse view-projection (approximate)
-    // For now, use a simple heuristic based on viewport size
-    let mid_point = (v0 + v1) * 0.5;
-
-    // Project midpoint to get approximate depth
-    if let Some(ndc) = screen_config.project_to_ndc(mid_point) {
-        // Use depth to scale world length to approximate screen length
-        // This is a rough approximation that works reasonably well
-        let depth_factor = 1.0 / (ndc.z.abs() + 0.1);
-        let base_scale = screen_config.viewport_height * 0.5;
-        world_length * depth_factor * base_scale
-    } else {
-        // Very rough fallback - assume default viewing distance
-        world_length * screen_config.viewport_height * 0.1
-    }
-}
-
-/// Evaluate an edge for tessellation action.
-///
-/// Compares the edge's screen length to the configured thresholds
-/// and returns the appropriate action (split, collapse, or none).
-pub fn evaluate_edge(
-    v0: Vec3,
-    v1: Vec3,
-    config: &TessellationConfig,
-    screen_config: &ScreenSpaceConfig,
-) -> EdgeEvaluation {
-    let screen_length = calculate_edge_screen_length(v0, v1, screen_config);
-
-    let split_threshold = config.target_pixels * config.split_ratio;
-    let collapse_threshold = config.target_pixels * config.collapse_ratio;
-
-    let decision = if screen_length > split_threshold {
-        TessellationDecision::Split
-    } else if screen_length < collapse_threshold {
-        TessellationDecision::Collapse
-    } else {
-        TessellationDecision::None
-    };
-
-    // Log first few edge evaluations to verify calculations are reasonable
-    static LOGGED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let count = LOGGED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if count < 5 {
-        debug!(
-            "evaluate_edge: screen_length={:.1}px, split_thresh={:.1}, collapse_thresh={:.1}, decision={:?}",
-            screen_length, split_threshold, collapse_threshold, decision
-        );
-    }
-
-    EdgeEvaluation {
-        screen_length,
-        decision,
-    }
-}
-
-/// Calculate world-space edge length (for non-screen-space fallback).
-pub fn calculate_world_edge_length(v0: Vec3, v1: Vec3) -> f32 {
-    v0.distance(v1)
 }
 
 // =============================================================================
@@ -486,26 +395,23 @@ mod tests {
     }
 
     #[test]
-    fn test_evaluate_edge_split() {
-        let config = TessellationConfig::default();
-        let screen_config = ScreenSpaceConfig::default();
-
-        // Very long edge should be split
-        let v0 = Vec3::new(-1.0, 0.0, 0.0);
-        let v1 = Vec3::new(1.0, 0.0, 0.0);
-
-        let eval = evaluate_edge(v0, v1, &config, &screen_config);
-        // With identity matrix and large world distance, should likely split
-        // (exact behavior depends on projection)
-        assert!(eval.screen_length > 0.0);
-    }
-
-    #[test]
-    fn test_world_edge_length() {
-        let v0 = Vec3::new(0.0, 0.0, 0.0);
-        let v1 = Vec3::new(3.0, 4.0, 0.0);
-
-        let length = calculate_world_edge_length(v0, v1);
-        assert!((length - 5.0).abs() < 0.001);
+    fn pixel_scale_follows_distance_and_model_scale_not_orientation() {
+        let projection = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 100.0);
+        let scale_at = |distance: f32, model: Mat4| {
+            let view =
+                glam::camera::rh::view::look_at_mat4(Vec3::X * distance, Vec3::ZERO, Vec3::Y);
+            ScreenSpaceConfig::with_model_matrix(projection * view, model, 1500.0, 1000.0)
+                .pixels_per_unit(Vec3::ZERO)
+        };
+        // Pinhole: focal length in pixels over distance.
+        let expected = 500.0 / 0.5f32.tan() / 4.0;
+        let near = scale_at(4.0, Mat4::IDENTITY).unwrap();
+        assert!((near - expected).abs() < 0.1, "{near} vs {expected}");
+        let far = scale_at(8.0, Mat4::from_rotation_z(1.0)).unwrap();
+        assert!((far * 2.0 - expected).abs() < 0.1);
+        let doubled = scale_at(4.0, Mat4::from_scale(Vec3::splat(2.0))).unwrap();
+        assert!((doubled - 2.0 * expected).abs() < 0.2);
+        let behind = Mat4::from_translation(Vec3::X * 10.0);
+        assert_eq!(scale_at(4.0, behind), None);
     }
 }

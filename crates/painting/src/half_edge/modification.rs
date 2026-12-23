@@ -317,6 +317,7 @@ impl HalfEdgeMesh {
             uv,
             outgoing_half_edge: None,
             source_index: u32::MAX, // New vertex has no source
+            hard: false,
         });
         id
     }
@@ -883,6 +884,131 @@ impl HalfEdgeMesh {
         Some(removed_faces)
     }
 
+    /// Remove exactly the tombstones left by collapses since the last compaction,
+    /// moving the last live element into each hole. Cost follows the number of
+    /// removed elements and their valence, never the size of the mesh.
+    ///
+    /// `removed_faces` and `removed_vertices` must be the complete result of the
+    /// collapses. Returns the vertices that changed ID as `(old, new)` pairs, in
+    /// the order they moved, so callers can follow their external references.
+    pub fn remove_tombstones(
+        &mut self,
+        removed_faces: &[FaceId],
+        removed_vertices: &[VertexId],
+    ) -> Vec<(VertexId, VertexId)> {
+        let mut faces: Vec<u32> = removed_faces.iter().map(|id| id.0).collect();
+        let mut vertices: Vec<u32> = removed_vertices.iter().map(|id| id.0).collect();
+        let mut edges = Vec::with_capacity(faces.len() * 3);
+        for &face in &faces {
+            // Orphaning clears ownership but preserves the dead cycle's links.
+            let start = self.faces[face as usize].half_edge;
+            let mut current = start;
+            loop {
+                edges.push(current.0);
+                current = self.half_edges[current.0 as usize].next;
+                if current == start {
+                    break;
+                }
+            }
+        }
+        // Descending order guarantees that the element at the end of storage is
+        // live whenever it is moved into a lower hole.
+        for ids in [&mut faces, &mut vertices, &mut edges] {
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            ids.dedup();
+        }
+        for hole in edges {
+            debug_assert!(self.half_edges[hole as usize].face.is_none());
+            let last = HalfEdgeId(self.half_edges.len() as u32 - 1);
+            self.half_edges.swap_remove(hole as usize);
+            if last.0 == hole {
+                continue;
+            }
+            let id = HalfEdgeId(hole);
+            self.half_edges[hole as usize].id = id;
+            let edge = self.half_edges[hole as usize].clone();
+            self.half_edges[edge.next.0 as usize].prev = id;
+            self.half_edges[edge.prev.0 as usize].next = id;
+            if let Some(twin) = edge.twin {
+                self.half_edges[twin.0 as usize].twin = Some(id);
+            }
+            if let Some(face) = edge.face {
+                let face = &mut self.faces[face.0 as usize];
+                if face.half_edge == last {
+                    face.half_edge = id;
+                }
+            }
+            let vertex = &mut self.vertices[edge.origin.0 as usize];
+            if vertex.outgoing_half_edge == Some(last) {
+                vertex.outgoing_half_edge = Some(id);
+            }
+            let dest = self.half_edges[edge.next.0 as usize].origin;
+            self.edge_map.insert((edge.origin, dest), id);
+        }
+        for hole in faces {
+            self.faces.swap_remove(hole as usize);
+            if hole as usize == self.faces.len() {
+                continue;
+            }
+            let id = FaceId(hole);
+            self.faces[hole as usize].id = id;
+            let start = self.faces[hole as usize].half_edge;
+            let mut current = start;
+            loop {
+                let edge = &mut self.half_edges[current.0 as usize];
+                edge.face = Some(id);
+                current = edge.next;
+                if current == start {
+                    break;
+                }
+            }
+        }
+        let mut moved = Vec::new();
+        for hole in vertices {
+            debug_assert!(self.vertices[hole as usize].outgoing_half_edge.is_none());
+            let last = VertexId(self.vertices.len() as u32 - 1);
+            let id = VertexId(hole);
+            if last != id {
+                let mut outgoing = Vec::with_capacity(8);
+                let mut open = false;
+                self.for_each_outgoing(last, |e| {
+                    let edge = &self.half_edges[e.0 as usize];
+                    open |=
+                        edge.twin.is_none() || self.half_edges[edge.prev.0 as usize].twin.is_none();
+                    outgoing.push(e);
+                });
+                if open {
+                    // An open vertex may join several disconnected fans that a
+                    // walk from one seed cannot reach.
+                    outgoing.clear();
+                    outgoing.extend(
+                        self.half_edges
+                            .iter()
+                            .filter(|edge| edge.origin == last && edge.face.is_some())
+                            .map(|edge| edge.id),
+                    );
+                }
+                for e in outgoing {
+                    let edge = &self.half_edges[e.0 as usize];
+                    let (next, prev) = (edge.next, edge.prev);
+                    let dest = self.half_edges[next.0 as usize].origin;
+                    let source = self.half_edges[prev.0 as usize].origin;
+                    self.half_edges[e.0 as usize].origin = id;
+                    self.edge_map.remove(&(last, dest));
+                    self.edge_map.insert((id, dest), e);
+                    self.edge_map.remove(&(source, last));
+                    self.edge_map.insert((source, id), prev);
+                }
+                moved.push((last, id));
+            }
+            self.vertices.swap_remove(hole as usize);
+            if let Some(vertex) = self.vertices.get_mut(hole as usize) {
+                vertex.id = id;
+            }
+        }
+        moved
+    }
+
     /// Remove only tombstoned storage. Invalid live geometry is returned as an
     /// error before mutation, never repaired by selecting/deleting random faces.
     pub fn try_compact(&mut self) -> Result<CompactionMap, super::HalfEdgeError> {
@@ -1048,6 +1174,7 @@ mod tests {
                 uv: None,
                 outgoing_half_edge: Some(HalfEdgeId(0)),
                 source_index: 0,
+                hard: false,
             },
             Vertex {
                 id: VertexId(1),
@@ -1056,6 +1183,7 @@ mod tests {
                 uv: None,
                 outgoing_half_edge: Some(HalfEdgeId(1)),
                 source_index: 1,
+                hard: false,
             },
             Vertex {
                 id: VertexId(2),
@@ -1064,6 +1192,7 @@ mod tests {
                 uv: None,
                 outgoing_half_edge: Some(HalfEdgeId(2)),
                 source_index: 2,
+                hard: false,
             },
             Vertex {
                 id: VertexId(3),
@@ -1072,6 +1201,7 @@ mod tests {
                 uv: None,
                 outgoing_half_edge: Some(HalfEdgeId(5)),
                 source_index: 3,
+                hard: false,
             },
         ];
 
@@ -1161,6 +1291,70 @@ mod tests {
         edge_map.insert((VertexId(3), VertexId(1)), HalfEdgeId(5));
 
         HalfEdgeMesh::from_raw(vertices, half_edges, faces, edge_map)
+    }
+
+    #[test]
+    fn local_tombstone_removal_keeps_complete_valid_connectivity() {
+        // A closed octahedron, refined enough that collapses are admissible.
+        let positions = [
+            Vec3::X,
+            Vec3::Y,
+            Vec3::NEG_X,
+            Vec3::NEG_Y,
+            Vec3::Z,
+            Vec3::NEG_Z,
+        ];
+        let mut indices = Vec::new();
+        for i in 0..4u32 {
+            let next = (i + 1) % 4;
+            indices.extend([i, next, 4, next, i, 5]);
+        }
+        let mut source = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        source.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            positions.map(|p| p.to_array()).to_vec(),
+        );
+        source.insert_indices(bevy::mesh::Indices::U32(indices));
+        let mut mesh = HalfEdgeMesh::from_bevy_mesh(&source).unwrap();
+        for i in 0..40 {
+            let edge = HalfEdgeId((i * 7 % mesh.half_edges().len()) as u32);
+            mesh.split_edge_topology(edge).unwrap();
+        }
+        let mut collapsed = 0;
+        for round in 0..12 {
+            let (mut faces, mut vertices) = (Vec::new(), Vec::new());
+            for i in 0..mesh.half_edges().len() {
+                let id = HalfEdgeId(((i + round * 5) % mesh.half_edges().len()) as u32);
+                let Some(dest) = mesh.get_half_edge_dest(id) else {
+                    continue;
+                };
+                if vertices.len() < 3
+                    && let Some(removed) = mesh.collapse_edge_topology(id)
+                {
+                    faces.extend(removed);
+                    vertices.push(dest);
+                }
+            }
+            collapsed += vertices.len();
+            let (old_vertices, old_faces) = (mesh.vertex_count(), mesh.face_count());
+            let mut marked: Vec<_> = mesh.vertices().iter().map(|v| v.position).collect();
+            let moved = mesh.remove_tombstones(&faces, &vertices);
+            assert_eq!(mesh.vertex_count(), old_vertices - vertices.len());
+            assert_eq!(mesh.face_count(), old_faces - faces.len());
+            assert_eq!(mesh.half_edges().len(), mesh.face_count() * 3);
+            // Replaying the moves in order must reproduce the live storage.
+            for (old, new) in moved {
+                marked[new.0 as usize] = marked[old.0 as usize];
+            }
+            for vertex in mesh.vertices() {
+                assert_eq!(vertex.position, marked[vertex.id.0 as usize]);
+            }
+            mesh.check_manifold().unwrap();
+        }
+        assert!(collapsed > 10, "fixture must exercise real collapses");
     }
 
     #[test]

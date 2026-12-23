@@ -11,34 +11,36 @@ Source lineage:
 - Actually recovered generic history: `10494d5bb1fea7876b36ac1028dc702e5781d88d`.
   Bundle SHA-256: `0112dd117d97674c07872b8a3dfecc06f5e37d481da5d54fff9e2547f6157fff`.
 
-The historical contract document records the limitations of the older reference.
-This candidate replaces its cancellation gap with an owning checkpoint rollback:
-`cancel_stroke(&mut ChunkedMesh)` restores the cloned full mesh and stroke budget,
-invalidates admission and octree caches, marks every restored chunk for full GPU
-upload, and discards brush packets. The exact 224→232→224 regression exercises it.
+The historical contract document records the limitations of the older reference. This
+candidate replaces its cancellation gap with an owning checkpoint rollback:
+`cancel_stroke(&mut ChunkedMesh)` restores the checkpoint and stroke budget, marks the
+chunks that the stroke changed for GPU upload, and discards brush packets. The exact
+224→232→224 regression exercises it.
 
 History is owned by the live pipeline and lasts for one sculpt session. Accepted
 endpoints include full half-edge state, per-corner UVs, hidden edge lookup maps,
 identity maps, boundary relationships, both allocation counters, and chunk config.
 Comparison is structural, not hash-only or approximate. Retained byte accounting
-includes capacities of all owned allocations with conservative hash table overhead.
-The 64-stroke/128 MiB defaults bound retained snapshots, not process RSS or capture
-scratch. An over-limit accepted stroke clears history and reports its unavailability.
+includes capacities of all owned allocations with conservative hash table overhead. A
+stroke is charged only for the chunks it changed. The 64-stroke/512 MiB defaults bound
+retained snapshots, not process RSS or capture scratch. An over-limit accepted stroke
+clears history and reports its unavailability.
 
-Restores compare the complete expected live geometry, validate the detached target
-with the current complete overlap/topology guard and snapshot identity checks, and
-prepare bounds/spatial indexes before assigning the whole mesh. The cursor advances
-only after successful replacement. Current camera, brush settings and budget policy
-remain live; the restored vertex count is recomputed against that policy. No safety
-certificate from the snapshot bypasses current validation. Active transactions block
-undo/redo; Escape explicitly cancels the transaction before a later history command.
-External geometry/counter edits cause a conflict and are not overwritten. There is no
-persistent cross-session or cross-target history and no durable external-edit revision
-protocol yet; returning to byte-for-byte identical geometry is treated as identical.
+Restores compare the complete expected live geometry, validate the detached target with
+the current topology, seam and identity checks (see
+[sculpt-safety.md](sculpt-safety.md)), and replace only the chunks that differ. The
+cursor advances only after successful replacement. Current camera, brush settings and
+budget policy remain live; the restored vertex count is recomputed against that policy.
+No safety certificate from the snapshot bypasses current validation. Active transactions
+block undo/redo; Escape explicitly cancels the transaction before a later history
+command. External geometry/counter edits cause a conflict and are not overwritten. There
+is no persistent cross-session or cross-target history and no durable external-edit
+revision protocol yet; returning to byte-for-byte identical geometry is treated as
+identical.
 
-Grab now applies incremental emitted-dab displacement. Previously every continuous
-dab reapplied the full origin-to-current drag, including stationary frames, amplifying
-motion until the guard could roll back the stroke. No tolerance is weakened.
+Grab moves the vertices captured at the press by the cursor drag. Previously every
+continuous dab reapplied the full origin-to-current drag, including stationary frames,
+which amplified the motion.
 
 The IPC/UI includes authoritative undo/redo counts, active-transaction lockout, a
 history limit notice, buttons, Ctrl+Z/Ctrl+Shift+Z/Ctrl+Y, and Escape cancellation.

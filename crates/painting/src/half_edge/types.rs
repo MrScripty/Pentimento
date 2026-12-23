@@ -26,6 +26,31 @@ pub struct Vertex {
     pub outgoing_half_edge: Option<HalfEdgeId>,
     /// Original index in the source Bevy mesh (for attribute mapping)
     pub source_index: u32,
+    /// Whether the source gave this vertex several normals, as at the edges of a
+    /// cube. `normal` is then their average, for tools that move the vertex, and
+    /// [`shading_normal`] gives the normal each face shows.
+    pub hard: bool,
+}
+
+/// Faces around a hard vertex that turn less than this shade as one surface.
+const HARD_ANGLE_COS: f32 = 0.766; // 40 degrees
+
+/// Share of a face in the normal of its corner `at`: the face normal weighted by
+/// the angle of the corner, so slivers and the choice of diagonals do not tilt it.
+pub fn corner_weighted(normal: Vec3, at: Vec3, next: Vec3, previous: Vec3) -> Vec3 {
+    normal * (next - at).angle_between(previous - at).max(0.0)
+}
+
+/// Normal shown at a hard vertex by a face, given the [`corner_weighted`] normals
+/// of all faces around the vertex. It does not depend on the order of the faces.
+pub fn shading_normal(face: Vec3, around: impl IntoIterator<Item = Vec3>) -> Vec3 {
+    around
+        .into_iter()
+        .filter(|normal| normal.dot(face) >= HARD_ANGLE_COS * normal.length())
+        .map(|normal| normal.as_dvec3())
+        .sum::<bevy::math::DVec3>()
+        .try_normalize()
+        .map_or(face, |normal| normal.as_vec3())
 }
 
 /// A half-edge in the mesh

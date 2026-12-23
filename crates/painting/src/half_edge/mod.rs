@@ -14,7 +14,10 @@ use std::collections::HashMap;
 
 pub use modification::CompactionMap;
 pub use project::HalfEdgeDocument;
-pub use types::{Face, FaceId, HalfEdge, HalfEdgeError, HalfEdgeId, Vertex, VertexId};
+pub use types::{
+    Face, FaceId, HalfEdge, HalfEdgeError, HalfEdgeId, Vertex, VertexId, corner_weighted,
+    shading_normal,
+};
 pub use validation::ManifoldError;
 
 use types::Face as FaceInternal;
@@ -52,13 +55,13 @@ impl HalfEdgeMesh {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<Face>()),
             )
-            // Hash tables use spare buckets/control bytes. Four times capacity
-            // plus group padding conservatively covers those owned allocations.
+            // A hash table holds at most capacity * 4/3 buckets of one entry and
+            // one control byte. Twice capacity plus padding covers any size.
             .saturating_add(
                 self.edge_map
                     .capacity()
                     .saturating_mul(
-                        4 * (std::mem::size_of::<((VertexId, VertexId), HalfEdgeId)>() + 1),
+                        2 * (std::mem::size_of::<((VertexId, VertexId), HalfEdgeId)>() + 1),
                     )
                     .saturating_add(64),
             )

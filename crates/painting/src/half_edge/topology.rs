@@ -1,7 +1,5 @@
 //! Topology query methods for HalfEdgeMesh.
 
-use std::collections::HashSet;
-
 use super::HalfEdgeMesh;
 use super::types::{Face, FaceId, HalfEdge, HalfEdgeId, Vertex, VertexId};
 
@@ -80,63 +78,72 @@ impl HalfEdgeMesh {
     // Topology Queries
     // ========================================================================
 
-    /// Traverse both sides of a vertex fan. A boundary can occur on either
-    /// side of the arbitrary outgoing seed; it must not truncate the other side.
-    pub(crate) fn vertex_half_edges(&self, vertex_id: VertexId) -> Vec<HalfEdgeId> {
+    /// Visit every outgoing half-edge in the vertex's connected fan without
+    /// allocating. A boundary can occur on either side of the arbitrary outgoing
+    /// seed; it must not truncate the other side.
+    pub fn for_each_outgoing(&self, vertex_id: VertexId, mut visit: impl FnMut(HalfEdgeId)) {
         let Some(start) = self.vertex(vertex_id).and_then(|v| v.outgoing_half_edge) else {
-            return Vec::new();
+            return;
         };
-        let mut pending = vec![start];
-        let mut visited = HashSet::new();
-        let mut result = Vec::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            let Some(edge) = self.half_edge(id) else {
-                continue;
-            };
-            if edge.origin != vertex_id || edge.face.is_none() {
-                continue;
-            }
-            result.push(id);
-            if let Some(other) = self.half_edge(edge.prev).and_then(|prev| prev.twin) {
-                pending.push(other);
-            }
-            if let Some(other) = edge
-                .twin
-                .and_then(|twin| self.half_edge(twin))
-                .map(|twin| twin.next)
-            {
-                pending.push(other);
+        let live = |id: HalfEdgeId| {
+            self.half_edge(id)
+                .filter(|edge| edge.origin == vertex_id && edge.face.is_some())
+        };
+        // Symmetric twins make each rotation injective, so a walk either closes
+        // or reaches a boundary. The bound only stops malformed twin cycles.
+        let mut remaining = self.half_edges.len();
+        let mut current = start;
+        while let Some(edge) = live(current) {
+            visit(current);
+            remaining -= 1;
+            match self.half_edge(edge.prev).and_then(|prev| prev.twin) {
+                Some(next) if next == start || remaining == 0 => return,
+                Some(next) => current = next,
+                None => break,
             }
         }
+        current = start;
+        while let Some(next) = live(current)
+            .and_then(|edge| self.half_edge(edge.twin?))
+            .map(|twin| twin.next)
+            .filter(|&next| next != start && remaining > 0 && live(next).is_some())
+        {
+            visit(next);
+            remaining -= 1;
+            current = next;
+        }
+    }
+
+    /// Outgoing half-edges of the vertex's connected fan.
+    pub(crate) fn vertex_half_edges(&self, vertex_id: VertexId) -> Vec<HalfEdgeId> {
+        let mut result = Vec::with_capacity(8);
+        self.for_each_outgoing(vertex_id, |id| result.push(id));
         result
     }
 
     /// Get all faces in the vertex's connected fan, including both boundary sides.
     pub fn get_vertex_faces(&self, vertex_id: VertexId) -> Vec<FaceId> {
-        self.vertex_half_edges(vertex_id)
-            .iter()
-            .filter_map(|&id| self.half_edge(id)?.face)
-            .collect()
+        let mut faces = Vec::with_capacity(8);
+        self.for_each_outgoing(vertex_id, |id| {
+            faces.extend(self.half_edge(id).and_then(|edge| edge.face));
+        });
+        faces
     }
 
     /// Get all neighbors in the vertex's connected fan, including the incoming
     /// boundary neighbor which has no outgoing half-edge from this vertex.
     pub fn get_adjacent_vertices(&self, vertex_id: VertexId) -> Vec<VertexId> {
-        let mut neighbors = Vec::new();
-        let mut seen = HashSet::new();
-        for id in self.vertex_half_edges(vertex_id) {
+        let mut neighbors = Vec::with_capacity(8);
+        self.for_each_outgoing(vertex_id, |id| {
             let edge = &self.half_edges[id.0 as usize];
             for adjacent in [edge.next, edge.prev] {
                 if let Some(other) = self.half_edge(adjacent)
-                    && seen.insert(other.origin)
+                    && !neighbors.contains(&other.origin)
                 {
                     neighbors.push(other.origin);
                 }
             }
-        }
+        });
         neighbors
     }
 
@@ -180,35 +187,56 @@ impl HalfEdgeMesh {
         if origin == dest {
             return false;
         }
-        let mut edge_link = HashSet::new();
-        let mut link_vertices = [HashSet::new(), HashSet::new()];
-        let mut link_edges = [HashSet::new(), HashSet::new()];
-        for (i, vertex) in [origin, dest].into_iter().enumerate() {
-            for face in self.get_vertex_faces(vertex) {
-                let vertices = self.get_face_vertices(face);
-                if vertices.len() != 3 {
-                    return false;
-                }
-                let opposite: Vec<_> = vertices.into_iter().filter(|&v| v != vertex).collect();
-                if opposite.len() != 2 {
-                    return false;
-                }
-                link_vertices[i].extend(opposite.iter().copied());
-                let (a, b) = (opposite[0], opposite[1]);
-                link_edges[i].insert(if a.0 < b.0 { (a, b) } else { (b, a) });
-                if opposite.contains(&origin) || opposite.contains(&dest) {
-                    edge_link.extend(opposite.into_iter().filter(|&v| v != origin && v != dest));
-                }
+        // Links are a handful of entries, so linear membership beats hashing.
+        let mut edge_link: Vec<VertexId> = Vec::with_capacity(4);
+        let mut link_vertices = [Vec::with_capacity(8), Vec::with_capacity(8)];
+        let mut link_edges = [Vec::with_capacity(8), Vec::with_capacity(8)];
+        fn insert<T: PartialEq>(set: &mut Vec<T>, value: T) {
+            if !set.contains(&value) {
+                set.push(value);
             }
         }
-        let common: HashSet<_> = link_vertices[0]
-            .intersection(&link_vertices[1])
-            .copied()
-            .collect();
+        for (i, vertex) in [origin, dest].into_iter().enumerate() {
+            let mut triangles = true;
+            self.for_each_outgoing(vertex, |id| {
+                let outgoing = &self.half_edges[id.0 as usize];
+                let Some([a, b, c]) = outgoing.face.and_then(|f| self.get_triangle_vertices(f))
+                else {
+                    triangles = false;
+                    return;
+                };
+                let (a, b) = match vertex {
+                    v if v == a => (b, c),
+                    v if v == b => (c, a),
+                    _ => (a, b),
+                };
+                if a == vertex || b == vertex {
+                    triangles = false;
+                    return;
+                }
+                insert(&mut link_vertices[i], a);
+                insert(&mut link_vertices[i], b);
+                insert(&mut link_edges[i], if a.0 < b.0 { (a, b) } else { (b, a) });
+                if [a, b].iter().any(|&v| v == origin || v == dest) {
+                    for v in [a, b] {
+                        if v != origin && v != dest {
+                            insert(&mut edge_link, v);
+                        }
+                    }
+                }
+            });
+            if !triangles {
+                return false;
+            }
+        }
+        let mut common = link_vertices[0]
+            .iter()
+            .filter(|v| link_vertices[1].contains(v));
         let expected = if edge.twin.is_some() { 2 } else { 1 };
         edge_link.len() == expected
-            && common == edge_link
-            && link_edges[0].is_disjoint(&link_edges[1])
+            && common.clone().count() == expected
+            && common.all(|v| edge_link.contains(v))
+            && link_edges[0].iter().all(|e| !link_edges[1].contains(e))
     }
 
     /// Read a live triangle without allocating a temporary vertex vector.
@@ -418,50 +446,20 @@ impl HalfEdgeMesh {
 
     /// Check if a vertex is on the boundary
     pub fn is_boundary_vertex(&self, vertex_id: VertexId) -> bool {
-        let vertex = match self.vertex(vertex_id) {
-            Some(v) => v,
-            None => return false,
+        let Some(vertex) = self.vertex(vertex_id) else {
+            return false;
         };
-
-        let start_he = match vertex.outgoing_half_edge {
-            Some(he) => he,
-            None => return true, // Isolated vertex
-        };
-
-        // Check if any outgoing half-edge is a boundary
-        let mut current = start_he;
-        let mut visited = HashSet::new();
-
-        loop {
-            if visited.contains(&current) {
-                break;
-            }
-            visited.insert(current);
-
-            if let Some(he) = self.half_edge(current) {
-                if he.twin.is_none() {
-                    return true;
-                }
-
-                let prev = self.half_edge(he.prev);
-                if let Some(prev_he) = prev {
-                    if let Some(twin) = prev_he.twin {
-                        current = twin;
-                    } else {
-                        return true;
-                    }
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-
-            if current == start_he {
-                break;
-            }
+        if vertex.outgoing_half_edge.is_none() {
+            return true; // Isolated vertex
         }
-
-        false
+        let mut boundary = false;
+        self.for_each_outgoing(vertex_id, |id| {
+            let edge = &self.half_edges[id.0 as usize];
+            boundary |= edge.twin.is_none()
+                || self
+                    .half_edge(edge.prev)
+                    .is_some_and(|prev| prev.twin.is_none());
+        });
+        boundary
     }
 }

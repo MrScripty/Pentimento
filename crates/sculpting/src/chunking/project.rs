@@ -1,4 +1,4 @@
-//! Canonical authoritative chunk data; derived bounds/grid are rebuilt.
+//! Canonical authoritative chunk data; derived bounds are rebuilt.
 use super::*;
 use painting::half_edge::HalfEdgeDocument;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ impl ChunkedDocument {
     }
     pub fn restore(self) -> Result<ChunkedMesh, String> {
         if self.chunks.is_empty()
-            || self.chunks.len() > 256
+            || self.chunks.len() > 4096
             || self.record_count() > 1_000_000
             || self.next_chunk_id == u32::MAX
             || self.next_original_vertex_id == u32::MAX
@@ -90,10 +90,10 @@ impl ChunkedDocument {
                 local_to_original,
                 original_to_local,
                 boundary_vertices,
-                dirty: true,
-                topology_changed: true,
             };
             chunk.recalculate_bounds();
+            let mut chunk = SharedChunk::from(chunk);
+            chunk.mark_topology_changed();
             if out.chunks.insert(chunk.id, chunk).is_some() {
                 return Err("Duplicate project chunk IDs".into());
             }
@@ -111,7 +111,7 @@ impl ChunkedDocument {
         if expected_refs > 1_000_000 {
             return Err("Project derived seam relationship budget exceeded".into());
         }
-        // The pipeline owns the authoritative geometric safety admission API.
+        // The pipeline owns the authoritative surface admission API.
         let mut pipeline = crate::SculptingPipeline::new(crate::BrushPreset::default());
         pipeline
             .reset_history(0, &mut out, None)

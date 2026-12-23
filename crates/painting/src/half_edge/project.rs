@@ -20,6 +20,8 @@ struct VertexDocument {
     uv: Option<[f32; 2]>,
     outgoing: Option<u32>,
     source_index: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hard: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +96,7 @@ impl HalfEdgeDocument {
                     uv: v.uv.map(Vec2::from_array),
                     outgoing_half_edge: v.outgoing.map(HalfEdgeId),
                     source_index: v.source_index,
+                    hard: v.hard,
                 })
                 .collect(),
             half_edges: self
@@ -150,6 +153,7 @@ impl HalfEdgeMesh {
                     uv: v.uv.map(|v| v.to_array()),
                     outgoing: v.outgoing_half_edge.map(|v| v.0),
                     source_index: v.source_index,
+                    hard: v.hard,
                 })
                 .collect(),
             edges: self

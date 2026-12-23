@@ -1,48 +1,35 @@
 //! Sculpting pipeline orchestration.
 //!
-//! This module coordinates the complete sculpting workflow:
-//! 1. Brush input → dab generation
-//! 2. Dab → vertex deformation
-//! 3. Deformation → tessellation (if enabled)
-//! 4. Post-stroke → chunk rebalancing
-//! 5. Dirty tracking → GPU sync
+//! A stroke is one transaction:
+//! 1. The first input validates the mesh and keeps a checkpoint of it.
+//! 2. Each dab refines the surface under the brush, then deforms it. Refining
+//!    first gives the tool vertices to move.
+//! 3. The end rebalances and validates the touched chunks and records history.
 //!
-//! The pipeline ensures deterministic operation for undo/redo via dab replay.
+//! Chunks are copied on write, so checkpoints and history cost one reference per
+//! untouched chunk, and every step works only on chunks under the brush.
 
-use crate::brush::{BrushInput, BrushPreset, DabResult, SculptBrushEngine};
+use crate::brush::{BrushInput, BrushPreset, DabResult, SculptBrushEngine, StrokeModifiers};
 use crate::budget::VertexBudget;
-use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk};
-use crate::deformation::{DabInfo, SmoothingPass, apply_chunked_smoothing, apply_deformation};
-use crate::gpu::{
-    DirtyVertices, recalculate_face_normals_for_dirty, recalculate_normals_for_dirty,
-    update_normals_after_deformation,
-};
+use crate::chunking::merge::rebalance_touched;
+use crate::chunking::{ChunkId, ChunkedMesh};
+use crate::deformation::{DabInfo, autosmooth_step, displace, smooth_steps};
 use crate::history::{HistoryError, HistorySnapshot, HistoryStatus, RecordOutcome, SculptHistory};
-use crate::safety::{GeometryWitness, SafetyError, Surface};
-use crate::spatial::{Aabb as SpatialAabb, VertexOctree};
-use crate::tessellation::{
-    ScreenSpaceConfig, TessellationStats, tessellate_at_brush_budget_checked,
-    tessellate_at_brush_checked,
-};
-use crate::types::{
-    ChunkConfig, DeformationType, SculptStrokePacket, TessellationConfig, TessellationMode,
-};
+use crate::region::Region;
+use crate::safety::{SafetyError, validate_sculpt_surface, validate_since};
+use crate::tessellation::{ScreenSpaceConfig, TessellationStats, refine_region};
+use crate::types::{ChunkConfig, DeformationType, SculptStrokePacket, TessellationConfig};
 use glam::Vec3;
-use painting::half_edge::VertexId;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-#[cfg(debug_assertions)]
-use tracing::error;
-use tracing::{debug, trace};
+use std::collections::BTreeSet;
 
-/// Result of processing a single dab through the pipeline.
+/// Result of processing one input through the pipeline.
 #[derive(Debug, Default)]
 pub struct DabProcessResult {
-    /// A rejected dab rolls the complete active stroke back to its initial mesh.
+    /// The mesh is structurally invalid. The complete stroke was rolled back.
     pub rejected: Option<SafetyError>,
-    /// Number of vertices modified by deformation.
+    /// Number of vertices moved, counting a vertex once per dab.
     pub vertices_modified: usize,
-    /// Chunks that were modified.
+    /// Chunks that were modified, in ID order.
     pub chunks_affected: Vec<ChunkId>,
     /// Tessellation statistics (if tessellation was applied).
     pub tessellation: Option<TessellationStats>,
@@ -55,7 +42,7 @@ pub struct StrokeEndResult {
     pub rejected: Option<SafetyError>,
     /// Completed stroke packets for recording/sync.
     pub packets: Vec<SculptStrokePacket>,
-    /// Chunks that were split during rebalancing.
+    /// Chunks that were split during the stroke.
     pub chunks_split: usize,
     /// Chunks that were merged during rebalancing.
     pub chunks_merged: usize,
@@ -70,22 +57,17 @@ pub struct PipelineConfig {
     pub tessellation_config: TessellationConfig,
     /// Chunk sizing parameters.
     pub chunk_config: ChunkConfig,
-    /// Whether to rebalance chunks after each stroke.
+    /// Whether to keep chunks within `chunk_config`: oversized chunks split as soon
+    /// as a dab grows them, undersized ones merge after the stroke.
     pub rebalance_after_stroke: bool,
 }
 
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            // Tessellation now enabled by default after implementing:
-            // - Comprehensive edge collapse safety checks (ring boundary, edge flip)
-            // - Curvature-aware split positioning
-            // - Mesh quality validation
-            // See tessellation module for implementation details.
             tessellation_enabled: true,
             tessellation_config: TessellationConfig::default(),
             chunk_config: ChunkConfig::default(),
-            // Chunk rebalancing enabled - works with improved tessellation
             rebalance_after_stroke: true,
         }
     }
@@ -105,6 +87,13 @@ impl HistorySnapshot for SculptSnapshot {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(self.mesh.retained_bytes())
     }
+    /// Unchanged chunks are shared by both endpoints and by the live mesh.
+    fn transition_bytes(before: &Self, after: &Self) -> Option<usize> {
+        before
+            .mesh
+            .unshared_bytes(&after.mesh)
+            .checked_add(after.mesh.unshared_bytes(&before.mesh))
+    }
 }
 
 impl SculptSnapshot {
@@ -114,64 +103,45 @@ impl SculptSnapshot {
             mesh: mesh.clone(),
         }
     }
-    fn validate(&self) -> Result<(), SafetyError> {
-        self.mesh.validate_snapshot_identity()?;
-        Surface::read(&self.mesh)?.validate()
-    }
-    /// Validate the complete detached target afresh with the current guard, then
-    /// rebuild derived indexes before any live geometry/history cursor changes.
-    fn prepare(&self) -> Result<ChunkedMesh, SafetyError> {
-        self.validate()?;
-        let mut mesh = self.mesh.clone();
-        for chunk in mesh.chunks.values_mut() {
-            chunk.recalculate_bounds();
-            chunk.mark_topology_changed();
-        }
-        mesh.rebuild_spatial_grid();
-        Ok(mesh)
-    }
+}
+
+/// Rings over which Inflate averages normals.
+const INFLATE_NORMAL_RINGS: usize = 2;
+
+/// Everything needed to undo an unfinished stroke.
+#[derive(Debug)]
+struct Checkpoint {
+    mesh: ChunkedMesh,
+    budget: VertexBudget,
 }
 
 /// State tracked during an active stroke.
-#[derive(Debug, Clone)]
-struct ActiveStrokeState {
+#[derive(Debug)]
+struct ActiveStroke {
     mesh_id: u32,
-    checkpoint: Option<ChunkedMesh>,
-    /// Admission of the immutable rollback endpoint, never updated by dabs.
-    checkpoint_witness: Option<Arc<GeometryWitness>>,
-    admitted_surface: Option<Surface>,
-    admitted_witness: Option<Arc<GeometryWitness>>,
-    budget_checkpoint: Option<VertexBudget>,
+    start: BrushInput,
+    invert: bool,
+    /// The press has not produced its dab yet.
+    pressed: bool,
+    /// Taken by the first input, which is also the first to see the mesh.
+    checkpoint: Option<Checkpoint>,
     rejected: Option<SafetyError>,
-    /// All chunks modified during this stroke.
-    affected_chunks: HashSet<ChunkId>,
-    /// Previous dab position for stroke direction calculation.
-    last_dab_position: Option<Vec3>,
-    /// First dab position (for grab brush).
-    first_dab_position: Option<Vec3>,
+    /// Chunks modified or created during this stroke.
+    touched: BTreeSet<ChunkId>,
+    chunks_split: usize,
+    last_dab: Option<Vec3>,
+    /// The vertices picked up by Grab with their original positions.
+    grab: Option<Grab>,
 }
 
-impl Default for ActiveStrokeState {
-    fn default() -> Self {
-        Self {
-            mesh_id: 0,
-            checkpoint: None,
-            checkpoint_witness: None,
-            admitted_surface: None,
-            admitted_witness: None,
-            budget_checkpoint: None,
-            rejected: None,
-            affected_chunks: HashSet::new(),
-            last_dab_position: None,
-            first_dab_position: None,
-        }
-    }
+#[derive(Debug)]
+struct Grab {
+    region: Region,
+    origins: Vec<Vec3>,
+    dab: DabInfo,
 }
 
-/// The sculpting pipeline orchestrates brush → deform → tessellate → sync.
-///
-/// This struct coordinates all sculpting operations and ensures proper ordering
-/// of operations for deterministic results.
+/// The sculpting pipeline orchestrates brush → tessellate → deform → history.
 #[derive(Debug)]
 pub struct SculptingPipeline {
     /// Brush engine for dab generation.
@@ -182,13 +152,9 @@ pub struct SculptingPipeline {
     screen_config: ScreenSpaceConfig,
     /// Global vertex budget (used in BudgetCurvature mode).
     pub budget: VertexBudget,
-    /// State for the active stroke.
-    active_stroke_state: Option<ActiveStrokeState>,
-    /// Per-chunk octrees for spatial queries (lazily built).
-    chunk_octrees: HashMap<ChunkId, VertexOctree>,
-    /// Last admitted geometry across strokes, keyed to the explicit mesh owner.
-    /// Incoming mesh content is compared to it; this is never a blind validity flag.
-    last_admitted_surface: Option<(u32, Surface, Arc<GeometryWitness>)>,
+    active: Option<ActiveStroke>,
+    /// Last mesh proved valid. Chunks still shared with it need no new proof.
+    validated: Option<ChunkedMesh>,
     history: SculptHistory<SculptSnapshot>,
     history_owner: Option<u32>,
     history_notice: Option<String>,
@@ -197,18 +163,7 @@ pub struct SculptingPipeline {
 impl SculptingPipeline {
     /// Create a new sculpting pipeline with the given brush preset.
     pub fn new(brush_preset: BrushPreset) -> Self {
-        Self {
-            brush_engine: SculptBrushEngine::new(brush_preset),
-            config: PipelineConfig::default(),
-            screen_config: ScreenSpaceConfig::default(),
-            budget: VertexBudget::default(),
-            active_stroke_state: None,
-            chunk_octrees: HashMap::new(),
-            last_admitted_surface: None,
-            history: SculptHistory::default(),
-            history_owner: None,
-            history_notice: None,
-        }
+        Self::with_config(brush_preset, PipelineConfig::default())
     }
 
     /// Create a pipeline with custom configuration.
@@ -218,9 +173,8 @@ impl SculptingPipeline {
             config,
             screen_config: ScreenSpaceConfig::default(),
             budget: VertexBudget::default(),
-            active_stroke_state: None,
-            chunk_octrees: HashMap::new(),
-            last_admitted_surface: None,
+            active: None,
+            validated: None,
             history: SculptHistory::default(),
             history_owner: None,
             history_notice: None,
@@ -245,17 +199,32 @@ impl SculptingPipeline {
         self.brush_engine.preset = preset;
     }
 
-    /// Get the current brush preset.
+    /// The user's brush preset, regardless of any modifier held for the stroke.
     pub fn brush_preset(&self) -> &BrushPreset {
         &self.brush_engine.preset
     }
 
-    /// Begin a new stroke.
+    /// The tool of the active stroke, or the one the next stroke would use.
+    pub fn stroke_tool(&self) -> DeformationType {
+        self.brush_engine.stroke_preset().deformation_type
+    }
+
+    /// Begin a new stroke. The first [`Self::process_input`] applies its press dab.
     ///
     /// Returns the stroke ID.
     pub fn begin_stroke(&mut self, mesh_id: u32, input: BrushInput) -> u64 {
+        self.begin_stroke_with(mesh_id, input, StrokeModifiers::default())
+    }
+
+    /// Begin a new stroke with a temporarily reversed or replaced tool.
+    pub fn begin_stroke_with(
+        &mut self,
+        mesh_id: u32,
+        input: BrushInput,
+        modifiers: StrokeModifiers,
+    ) -> u64 {
         // A second begin must never discard the owning rollback checkpoint.
-        if self.active_stroke_state.is_some() {
+        if self.active.is_some() {
             return 0;
         }
         if self.history_owner != Some(mesh_id) {
@@ -263,321 +232,387 @@ impl SculptingPipeline {
             self.history_owner = Some(mesh_id);
         }
         self.history_notice = None;
-        self.active_stroke_state = Some(ActiveStrokeState {
+        self.active = Some(ActiveStroke {
             mesh_id,
+            start: input,
+            invert: modifiers.invert,
+            pressed: false,
             checkpoint: None,
-            checkpoint_witness: None,
-            admitted_surface: None,
-            admitted_witness: None,
-            budget_checkpoint: None,
             rejected: None,
-            affected_chunks: HashSet::new(),
-            last_dab_position: Some(input.position),
-            first_dab_position: Some(input.position),
+            touched: BTreeSet::new(),
+            chunks_split: 0,
+            last_dab: None,
+            grab: None,
         });
-
-        self.brush_engine.begin_stroke(mesh_id, input)
+        self.brush_engine
+            .begin_stroke_with(mesh_id, input, modifiers)
     }
 
-    /// Process a brush input and apply deformation to the chunked mesh.
-    ///
-    /// This is the main entry point for sculpting during a stroke.
-    pub fn process_input(
-        &mut self,
-        input: BrushInput,
-        chunked_mesh: &mut ChunkedMesh,
-    ) -> DabProcessResult {
-        debug!("process_input: START pos={:?}", input.position);
-        let mut result = DabProcessResult::default();
+    /// Continue the stroke from a new surface point without working the gap, for a
+    /// cursor that left the mesh and returned.
+    pub fn lift_stroke_to(&mut self, position: Vec3) {
+        self.brush_engine.lift_to(position);
+    }
 
-        let Some(state) = &self.active_stroke_state else {
-            return result;
+    /// Process a brush input and apply its dabs to the chunked mesh.
+    pub fn process_input(&mut self, input: BrushInput, mesh: &mut ChunkedMesh) -> DabProcessResult {
+        let Some(state) = &mut self.active else {
+            return DabProcessResult::default();
         };
         if let Some(error) = &state.rejected {
-            result.rejected = Some(error.clone());
-            return result;
+            return DabProcessResult {
+                rejected: Some(error.clone()),
+                ..Default::default()
+            };
         }
         if state.checkpoint.is_none() {
-            let mesh_id = state.mesh_id;
-            let baseline = SculptSnapshot::capture(mesh_id, chunked_mesh);
-            if self
+            let baseline = SculptSnapshot::capture(state.mesh_id, mesh);
+            let admitted = if self
                 .history
                 .check_current::<SafetyError>(&baseline)
                 .is_err()
             {
-                return self.reject_stroke(
-                    chunked_mesh,
-                    SafetyError::Topology(
-                        "history baseline changed outside the sculpt transaction".into(),
-                    ),
-                );
-            }
-            let cached = self
-                .last_admitted_surface
-                .as_ref()
-                .filter(|(owner, _, _)| *owner == mesh_id);
-            let (surface, witness) = if let Some((_, previous, witness)) =
-                cached.filter(|(_, _, witness)| witness.matches(chunked_mesh))
-            {
-                (previous.clone(), witness.clone())
+                Err(SafetyError::Topology(
+                    "history baseline changed outside the sculpt transaction".into(),
+                ))
             } else {
-                let surface = match Surface::read(chunked_mesh).and_then(|surface| {
-                    match cached {
-                        Some((_, previous, _)) => surface.validate_change(previous)?,
-                        None => surface.validate()?,
-                    }
-                    Ok(surface)
-                }) {
-                    Ok(surface) => surface,
-                    Err(error) => return self.reject_stroke(chunked_mesh, error),
-                };
-                (surface, Arc::new(GeometryWitness::capture(chunked_mesh)))
+                validate_since(mesh, self.validated.as_ref())
             };
-            let state = self.active_stroke_state.as_mut().unwrap();
-            // The detached baseline was captured above for history comparison;
-            // transfer it into rollback instead of cloning the complete mesh twice.
-            state.checkpoint = Some(baseline.mesh);
-            state.checkpoint_witness = Some(witness.clone());
-            state.admitted_surface = Some(surface);
-            state.admitted_witness = Some(witness);
-            state.budget_checkpoint = Some(self.budget.clone());
-        } else if let Err(error) = self.admit_current_mesh(chunked_mesh) {
-            return self.reject_stroke(chunked_mesh, error);
+            if let Err(error) = admitted {
+                return self.reject_stroke(mesh, error);
+            }
+            self.validated = Some(baseline.mesh.clone());
+            state.checkpoint = Some(Checkpoint {
+                mesh: baseline.mesh,
+                budget: self.budget.clone(),
+            });
         }
 
-        // Generate dabs from brush input
-        debug!("process_input: generating dabs");
-        let dabs = self.brush_engine.update_stroke(input);
-        let processed_dabs = !dabs.is_empty();
-        debug!("process_input: generated {} dabs", dabs.len());
+        let start = state.start;
+        let press = !std::mem::replace(&mut state.pressed, true);
+        let mut dabs = Vec::new();
+        if press {
+            dabs.extend(self.brush_engine.press(start));
+        }
+        dabs.extend(self.brush_engine.update_stroke(input));
 
-        // Get stroke state info for direction calculation (copy what we need)
-        let (last_pos, first_pos) = match &self.active_stroke_state {
-            Some(state) => (state.last_dab_position, state.first_dab_position),
-            None => return result,
-        };
-
-        // Process each dab
-        let mut previous_dab = last_pos;
+        let mut result = DabProcessResult::default();
+        let mut affected = BTreeSet::new();
         for dab in dabs {
-            let dab_result = self.apply_dab_internal(&dab, previous_dab, first_pos, chunked_mesh);
-            previous_dab = Some(dab.position);
-
-            if dab_result.rejected.is_some() {
-                return dab_result;
-            }
-            result.vertices_modified += dab_result.vertices_modified;
-            result
-                .chunks_affected
-                .extend(dab_result.chunks_affected.clone());
-
-            // Accumulate tessellation stats
-            if let Some(tess) = dab_result.tessellation {
-                let existing = result
-                    .tessellation
-                    .get_or_insert(TessellationStats::default());
-                existing.edges_split += tess.edges_split;
-                existing.edges_collapsed += tess.edges_collapsed;
-                existing.edges_flipped += tess.edges_flipped;
-            }
-
-            // Track affected chunks
-            if let Some(state) = &mut self.active_stroke_state {
-                for chunk_id in &dab_result.chunks_affected {
-                    state.affected_chunks.insert(*chunk_id);
-                }
+            if self.stroke_tool() == DeformationType::Grab {
+                self.apply_grab(&dab, mesh, &mut result, &mut affected);
+            } else {
+                self.apply_dab(&dab, mesh, &mut result, &mut affected);
             }
         }
-
-        // Track the last emitted dab, not a sub-spacing input that emitted none.
-        if let Some(state) = &mut self.active_stroke_state {
-            state.last_dab_position = previous_dab;
-            if processed_dabs {
-                // All dabs above held one exclusive mesh borrow. Capture the
-                // next externally observable boundary once, rather than cloning
-                // the entire topology witness after every interpolated dab.
-                let witness = Arc::new(GeometryWitness::capture(chunked_mesh));
-                self.last_admitted_surface = Some((
-                    state.mesh_id,
-                    state
-                        .admitted_surface
-                        .clone()
-                        .expect("accepted dab surface"),
-                    witness.clone(),
-                ));
-                state.admitted_witness = Some(witness);
-            }
+        if let Some(state) = &mut self.active {
+            state.touched.extend(&affected);
         }
-
+        // Rebalancing can replace a chunk that an earlier dab of this input touched.
+        result.chunks_affected = affected
+            .into_iter()
+            .filter(|id| mesh.chunks.contains_key(id))
+            .collect();
         result
     }
 
-    /// End the current stroke and perform post-stroke processing.
-    ///
-    /// This triggers chunk rebalancing if configured.
-    pub fn end_stroke(&mut self, chunked_mesh: &mut ChunkedMesh) -> StrokeEndResult {
-        let mut result = StrokeEndResult::default();
-
-        if self
-            .active_stroke_state
-            .as_ref()
-            .is_some_and(|state| state.checkpoint.is_some() && state.rejected.is_none())
-        {
-            if let Err(error) = self.admit_current_mesh(chunked_mesh) {
-                self.reject_stroke(chunked_mesh, error);
+    /// Refine around a point and refresh the normals of what changed.
+    fn refine(
+        &mut self,
+        mesh: &mut ChunkedMesh,
+        center: Vec3,
+        radius: f32,
+        result: &mut DabProcessResult,
+        affected: &mut BTreeSet<ChunkId>,
+    ) {
+        if !self.config.tessellation_enabled {
+            return;
+        }
+        let refinement = refine_region(
+            mesh,
+            center,
+            radius,
+            &self.config.tessellation_config,
+            &self.screen_config,
+            &mut self.budget,
+        );
+        let stats = result.tessellation.get_or_insert_default();
+        stats.edges_split += refinement.stats.edges_split;
+        stats.edges_collapsed += refinement.stats.edges_collapsed;
+        stats.edges_flipped += refinement.stats.edges_flipped;
+        if refinement.chunks.is_empty() {
+            return;
+        }
+        // Later collapses can remove a vertex which an earlier edit created.
+        let edited: Vec<_> = refinement
+            .edited
+            .iter()
+            .filter_map(|(id, original)| {
+                Some((*id, *mesh.chunks.get(id)?.original_to_local.get(original)?))
+            })
+            .collect();
+        affected.extend(Region::around(mesh, &edited).refresh_normals(mesh));
+        for id in &refinement.chunks {
+            if let Some(chunk) = mesh.get_chunk_mut(*id) {
+                chunk.mark_topology_changed();
             }
         }
+        affected.extend(&refinement.chunks);
+        if self.config.rebalance_after_stroke {
+            // Merging waits for the end of the stroke, which may still add detail.
+            let split_only = ChunkConfig {
+                min_faces: 0,
+                ..self.config.chunk_config.clone()
+            };
+            let rebalanced = rebalance_touched(mesh, &split_only, refinement.chunks);
+            if let Some(state) = &mut self.active {
+                state.chunks_split += rebalanced.splits;
+            }
+            affected.extend(rebalanced.created);
+        }
+    }
 
-        if self
-            .active_stroke_state
+    fn dab_info(&self, dab: &DabResult) -> DabInfo {
+        let state = self.active.as_ref();
+        DabInfo {
+            position: dab.position,
+            normal: dab.normal,
+            radius: dab.radius,
+            strength: dab.strength,
+            spacing: self.brush_engine.stroke_preset().spacing,
+            direction: state
+                .and_then(|state| state.last_dab)
+                .and_then(|last| (dab.position - last).try_normalize()),
+            invert: state.is_some_and(|state| state.invert),
+        }
+    }
+
+    fn gather(&self, mesh: &ChunkedMesh, dab: &DabInfo) -> Region {
+        let preset = self.brush_engine.stroke_preset();
+        Region::gather(
+            mesh,
+            dab.position,
+            dab.radius,
+            preset.falloff,
+            preset.hardness,
+        )
+    }
+
+    /// Apply one dab of any tool except Grab.
+    fn apply_dab(
+        &mut self,
+        dab: &DabResult,
+        mesh: &mut ChunkedMesh,
+        result: &mut DabProcessResult,
+        affected: &mut BTreeSet<ChunkId>,
+    ) {
+        let info = self.dab_info(dab);
+        if let Some(state) = &mut self.active {
+            state.last_dab = Some(dab.position);
+        }
+        // A dab without effect must not change the topology either.
+        if !(info.radius > 0.0 && info.radius.is_finite() && info.strength > 0.0) {
+            return;
+        }
+        self.refine(mesh, info.position, info.radius, result, affected);
+        let mut region = self.gather(mesh, &info);
+        if region.is_empty() {
+            return;
+        }
+        let before: Vec<Vec3> = region.samples.iter().map(|s| s.position).collect();
+        let tool = self.stroke_tool();
+        if tool == DeformationType::Inflate {
+            // Moving along each vertex's own normal amplifies any unevenness from
+            // dab to dab until the surface crumples.
+            let neighbors = region.neighbors(mesh);
+            region.average_normals(mesh, &neighbors, INFLATE_NORMAL_RINGS);
+        }
+        if let Some(targets) = displace(tool, &info, &region.samples) {
+            region.write(mesh, &targets);
+        } else {
+            let (passes, step) = smooth_steps(&info);
+            smooth(&mut region, mesh, passes, step);
+        }
+        self.autosmooth(&mut region, mesh, &info);
+        result.vertices_modified += count_moved(&region, &before);
+        affected.extend(region.refresh_normals(mesh));
+    }
+
+    fn autosmooth(&self, region: &mut Region, mesh: &mut ChunkedMesh, dab: &DabInfo) {
+        let step = autosmooth_step(dab, self.brush_engine.stroke_preset().autosmooth);
+        smooth(region, mesh, usize::from(step > 0.0), step);
+    }
+
+    /// Move the vertices picked up at the press by the drag since the press.
+    ///
+    /// Every input sets positions from the originals, so the result depends only
+    /// on where the cursor is, never on how many inputs led there.
+    fn apply_grab(
+        &mut self,
+        dab: &DabResult,
+        mesh: &mut ChunkedMesh,
+        result: &mut DabProcessResult,
+        affected: &mut BTreeSet<ChunkId>,
+    ) {
+        let Some(state) = &mut self.active else {
+            return;
+        };
+        let start = state.start;
+        let drag = dab.position - start.position;
+        let mut grab = match state.grab.take() {
+            Some(grab) => grab,
+            // Refining at a press which never moves would record an invisible edit.
+            None if drag == Vec3::ZERO => return,
+            None => {
+                let info = DabInfo {
+                    position: start.position,
+                    normal: start.normal,
+                    ..self.dab_info(dab)
+                };
+                if !(info.radius > 0.0 && info.radius.is_finite() && info.strength > 0.0) {
+                    return;
+                }
+                self.refine(mesh, info.position, info.radius, result, affected);
+                let region = self.gather(mesh, &info);
+                Grab {
+                    origins: region.samples.iter().map(|s| s.position).collect(),
+                    region,
+                    dab: info,
+                }
+            }
+        };
+        let before: Vec<Vec3> = grab.region.samples.iter().map(|s| s.position).collect();
+        let strength = grab.dab.strength.clamp(0.0, 1.0);
+        let targets: Vec<_> = grab
+            .origins
+            .iter()
+            .zip(&grab.region.samples)
+            .map(|(origin, sample)| *origin + drag * (sample.weight * strength))
+            .collect();
+        grab.region.write(mesh, &targets);
+        self.autosmooth(&mut grab.region, mesh, &grab.dab);
+        result.vertices_modified += count_moved(&grab.region, &before);
+        affected.extend(grab.region.refresh_normals(mesh));
+        if let Some(state) = &mut self.active {
+            state.grab = Some(grab);
+        }
+    }
+
+    /// End the current stroke: rebalance and validate what it touched, then record
+    /// it as one undo step.
+    pub fn end_stroke(&mut self, mesh: &mut ChunkedMesh) -> StrokeEndResult {
+        let mut result = StrokeEndResult::default();
+        let open = self
+            .active
             .as_ref()
-            .is_some_and(|state| state.checkpoint.is_some() && state.rejected.is_none())
-            && self.config.rebalance_after_stroke
-        {
-            match self.rebalance_chunks(chunked_mesh) {
-                Ok((split, merged)) => {
-                    result.chunks_split = split;
-                    result.chunks_merged = merged;
+            .is_some_and(|state| state.checkpoint.is_some() && state.rejected.is_none());
+        if open {
+            match self.finish_stroke(mesh) {
+                Ok((splits, merges)) => {
+                    result.chunks_split = splits;
+                    result.chunks_merged = merges;
                 }
                 Err(error) => {
-                    self.reject_stroke(chunked_mesh, error);
+                    self.reject_stroke(mesh, error);
                 }
             }
+        } else {
+            // Input without an admitted dab must not emit a replay packet.
+            self.brush_engine.cancel_stroke();
         }
-        if let Some(state) = &self.active_stroke_state {
-            if state.rejected.is_none() {
-                if let Some(before) = &state.checkpoint {
-                    let before = SculptSnapshot::capture(state.mesh_id, before);
-                    let after = SculptSnapshot::capture(state.mesh_id, chunked_mesh);
-                    // Both endpoints were geometrically admitted already. Reuse
-                    // that proof only after exact geometry/map equality, while
-                    // still validating all snapshot-owned identities/counters.
-                    // Rebalanced or externally changed snapshots fall back to the
-                    // full guard. Undo/Redo always revalidate afresh in prepare().
-                    let witnesses = [
-                        state.checkpoint_witness.as_deref(),
-                        state.admitted_witness.as_deref(),
-                    ];
-                    match self.history.record_accepted(before, after, |snapshot| {
-                        snapshot.mesh.validate_snapshot_identity()?;
-                        if witnesses
-                            .iter()
-                            .flatten()
-                            .any(|witness| witness.matches(&snapshot.mesh))
-                        {
-                            Ok(())
-                        } else {
-                            Surface::read(&snapshot.mesh)?.validate()
-                        }
-                    }) {
-                        Ok(RecordOutcome::NoChange) => {
-                            self.brush_engine.cancel_stroke();
-                        }
-                        Ok(RecordOutcome::AcceptedWithoutUndo { .. }) => {
-                            self.history_notice = Some(
-                                "This stroke exceeds the local history limit and cannot be undone."
-                                    .into(),
-                            );
-                        }
-                        Ok(RecordOutcome::Recorded { .. }) => {}
-                        Err(error) => {
-                            self.reject_stroke(
-                                chunked_mesh,
-                                SafetyError::Topology(format!(
-                                    "history acceptance failed: {error:?}"
-                                )),
-                            );
-                        }
-                    }
-                } else {
-                    // Input without an admitted dab must not emit a replay packet.
-                    self.brush_engine.cancel_stroke();
-                }
-            }
+        result.rejected = self.active.take().and_then(|state| state.rejected);
+        let packets = self.brush_engine.end_stroke().unwrap_or_default();
+        if result.rejected.is_none() {
+            result.packets = packets;
         }
-        result.rejected = self
-            .active_stroke_state
-            .as_ref()
-            .and_then(|state| state.rejected.clone());
-        if let Some(packets) = self.brush_engine.end_stroke() {
-            if result.rejected.is_none() {
-                result.packets = packets;
-            }
-        }
-        if result.rejected.is_none() && (result.chunks_split > 0 || result.chunks_merged > 0) {
-            if let Some(state) = &self.active_stroke_state {
-                self.last_admitted_surface = Surface::read(chunked_mesh).ok().map(|surface| {
-                    (
-                        state.mesh_id,
-                        surface,
-                        Arc::new(GeometryWitness::capture(chunked_mesh)),
-                    )
-                });
-            }
-        }
-        self.active_stroke_state = None;
-
         result
     }
 
-    /// The public mesh can be edited by other callers between input events.
-    /// Reuse a prior admission only after exact equality, including hidden
-    /// half-edge maps. This also covers zero-dab inputs and stroke completion.
-    fn admit_current_mesh(&mut self, mesh: &ChunkedMesh) -> Result<(), SafetyError> {
-        let state = self
-            .active_stroke_state
-            .as_ref()
-            .ok_or_else(|| SafetyError::Topology("missing stroke state".into()))?;
-        if state
-            .admitted_witness
-            .as_ref()
-            .is_some_and(|witness| witness.matches(mesh))
-        {
-            return Ok(());
+    fn finish_stroke(&mut self, mesh: &mut ChunkedMesh) -> Result<(usize, usize), SafetyError> {
+        // Dragging stretched the grabbed surface; give it back its detail.
+        let grab = self.active.as_mut().and_then(|state| state.grab.take());
+        if let Some((center, radius)) = grab.and_then(|grab| grab.region.bounding_sphere()) {
+            let mut affected = BTreeSet::new();
+            self.refine(
+                mesh,
+                center,
+                radius,
+                &mut DabProcessResult::default(),
+                &mut affected,
+            );
+            if let Some(state) = &mut self.active {
+                state.touched.extend(affected);
+            }
         }
-        let previous = state
-            .admitted_surface
-            .as_ref()
-            .ok_or_else(|| SafetyError::Topology("missing admitted stroke state".into()))?;
-        let surface = Surface::read(mesh)?;
-        surface.validate_change(previous)?;
-        surface.validate_orientation(previous)?;
-        let witness = Arc::new(GeometryWitness::capture(mesh));
-        let state = self.active_stroke_state.as_mut().unwrap();
-        self.last_admitted_surface = Some((state.mesh_id, surface.clone(), witness.clone()));
-        state.admitted_surface = Some(surface);
-        state.admitted_witness = Some(witness);
-        Ok(())
+        let Some(state) = &mut self.active else {
+            return Ok((0, 0));
+        };
+        let mut merges = 0;
+        let touched = std::mem::take(&mut state.touched);
+        if self.config.rebalance_after_stroke {
+            let rebalanced =
+                rebalance_touched(mesh, &self.config.chunk_config, touched.iter().copied());
+            state.chunks_split += rebalanced.splits;
+            merges = rebalanced.merges;
+        }
+        // Dabs only grow bounds; tighten them once per stroke.
+        for id in touched {
+            if let Some(chunk) = mesh.chunks.get_mut(&id) {
+                chunk.recalculate_bounds();
+            }
+        }
+        mesh.recalculate_bounds();
+        validate_since(mesh, self.validated.as_ref())?;
+        self.validated = Some(mesh.clone());
+
+        let Some(checkpoint) = &state.checkpoint else {
+            return Ok((state.chunks_split, merges));
+        };
+        // Both endpoints were validated: at the first input and just above.
+        let recorded = self.history.record_accepted(
+            SculptSnapshot::capture(state.mesh_id, &checkpoint.mesh),
+            SculptSnapshot::capture(state.mesh_id, mesh),
+            |_| Ok::<_, SafetyError>(()),
+        );
+        match recorded {
+            Ok(RecordOutcome::NoChange) => self.brush_engine.cancel_stroke(),
+            Ok(RecordOutcome::AcceptedWithoutUndo { .. }) => {
+                self.history_notice = Some(
+                    "This stroke exceeds the local history limit and cannot be undone.".into(),
+                );
+            }
+            Ok(RecordOutcome::Recorded { .. }) => {}
+            Err(error) => {
+                return Err(SafetyError::Topology(format!(
+                    "history acceptance failed: {error:?}"
+                )));
+            }
+        }
+        Ok((state.chunks_split, merges))
     }
 
     fn reject_stroke(&mut self, mesh: &mut ChunkedMesh, error: SafetyError) -> DabProcessResult {
         tracing::warn!("Sculpt stroke rejected; preserving pre-stroke geometry: {error}");
-        if let Some(state) = &mut self.active_stroke_state {
-            if let Some(checkpoint) = state.checkpoint.take() {
-                *mesh = checkpoint;
-                self.last_admitted_surface = Surface::read(mesh).ok().map(|surface| {
-                    (
-                        state.mesh_id,
-                        surface,
-                        Arc::new(GeometryWitness::capture(mesh)),
-                    )
-                });
-                // Earlier dabs may already have been uploaded. A rollback is a
-                // full topology upload, including vertices removed by this stroke.
-                for chunk in mesh.chunks.values_mut() {
-                    chunk.mark_topology_changed();
-                }
-            }
-            if let Some(budget) = state.budget_checkpoint.take() {
-                self.budget = budget;
-            }
+        let mut checkpoint = None;
+        if let Some(state) = &mut self.active {
+            checkpoint = state.checkpoint.take();
+            state.grab = None;
             state.rejected = Some(error.clone());
         }
-        self.chunk_octrees.clear();
+        self.roll_back(mesh, checkpoint);
+        let mut chunks_affected: Vec<_> = mesh.chunks.keys().copied().collect();
+        chunks_affected.sort_unstable_by_key(|id| id.0);
         DabProcessResult {
             rejected: Some(error),
-            chunks_affected: mesh.chunks.keys().copied().collect(),
+            chunks_affected,
             ..Default::default()
+        }
+    }
+
+    fn roll_back(&mut self, mesh: &mut ChunkedMesh, checkpoint: Option<Checkpoint>) {
+        if let Some(checkpoint) = checkpoint {
+            replace_mesh(mesh, &checkpoint.mesh);
+            self.budget = checkpoint.budget;
         }
     }
 
@@ -585,19 +620,8 @@ impl SculptingPipeline {
     /// Cancellation emits no replay packet and never changes history stacks.
     pub fn cancel_stroke(&mut self, mesh: &mut ChunkedMesh) {
         self.brush_engine.cancel_stroke();
-        if let Some(state) = self.active_stroke_state.take() {
-            if let Some(checkpoint) = state.checkpoint {
-                *mesh = checkpoint;
-                for chunk in mesh.chunks.values_mut() {
-                    chunk.mark_topology_changed();
-                }
-            }
-            if let Some(budget) = state.budget_checkpoint {
-                self.budget = budget;
-            }
-        }
-        self.chunk_octrees.clear();
-        self.last_admitted_surface = None;
+        let checkpoint = self.active.take().and_then(|state| state.checkpoint);
+        self.roll_back(mesh, checkpoint);
     }
 
     pub fn history_status(&self) -> HistoryStatus {
@@ -610,10 +634,9 @@ impl SculptingPipeline {
     /// Admit an explicitly supplied external edit as a fresh session baseline.
     ///
     /// Finish or cancel the active transaction first. This operation refuses
-    /// active (including rejected) strokes and validates the complete mesh with
-    /// the current safety policy before releasing any history or cache state.
-    /// It never changes geometry or emits replay packets. A failed reset leaves
-    /// history, notices, and admissions unchanged.
+    /// active (including rejected) strokes and validates the complete mesh before
+    /// releasing any history or cache state. It never changes geometry or emits
+    /// replay packets. A failed reset leaves history and notices unchanged.
     pub fn reset_history(
         &mut self,
         mesh_id: u32,
@@ -625,30 +648,23 @@ impl SculptingPipeline {
                 "finish or cancel the active stroke before resetting history".into(),
             ));
         }
-        mesh.validate_snapshot_identity()?;
-        let surface = Surface::read(mesh)?;
-        surface.validate()?;
-        let witness = Arc::new(GeometryWitness::capture(mesh));
-        // External edits may leave derived bounds and spatial lookup stale.
-        // Prepare a detached replacement before publishing any state.
-        let mut prepared = mesh.clone();
-        for chunk in prepared.chunks.values_mut() {
+        validate_sculpt_surface(mesh)?;
+        // External edits may leave derived bounds stale.
+        for chunk in mesh.chunks.values_mut() {
             chunk.recalculate_bounds();
             chunk.mark_topology_changed();
         }
-        prepared.rebuild_spatial_grid();
-
-        *mesh = prepared;
-        self.chunk_octrees.clear();
+        mesh.recalculate_bounds();
         self.history.clear();
         self.history_owner = Some(mesh_id);
         self.history_notice = notice;
-        self.last_admitted_surface = Some((mesh_id, surface, witness));
+        self.validated = Some(mesh.clone());
         self.budget.update_current(mesh.total_vertex_count());
         Ok(())
     }
+
     pub fn stroke_active(&self) -> bool {
-        self.active_stroke_state.is_some()
+        self.active.is_some()
     }
 
     /// Active transactions are blocked: callers may explicitly cancel first.
@@ -666,14 +682,12 @@ impl SculptingPipeline {
             return Ok(false);
         };
         let current = SculptSnapshot::capture(owner, mesh);
-        let replace = |expected: &SculptSnapshot, target: &SculptSnapshot| {
-            if !expected.mesh.same_authoritative_state(mesh) {
-                return Err(SafetyError::Topology(
-                    "live mesh changed before history replacement".into(),
-                ));
-            }
-            let candidate = target.prepare()?;
-            *mesh = candidate;
+        let validated = &mut self.validated;
+        let replace = |_: &SculptSnapshot, target: &SculptSnapshot| {
+            // Validate the target afresh against the live mesh it must replace.
+            validate_since(&target.mesh, validated.as_ref())?;
+            replace_mesh(mesh, &target.mesh);
+            *validated = Some(target.mesh.clone());
             Ok(())
         };
         let restored = if redo {
@@ -682,8 +696,6 @@ impl SculptingPipeline {
             self.history.undo_replace(&current, replace)?
         };
         if restored {
-            self.chunk_octrees.clear();
-            self.last_admitted_surface = None;
             // Preserve the current camera's budget policy while rebuilding count.
             self.budget.update_current(mesh.total_vertex_count());
             self.history_notice = None;
@@ -691,647 +703,51 @@ impl SculptingPipeline {
         Ok(restored)
     }
 
-    /// Apply a single dab to the chunked mesh (internal implementation).
-    ///
-    /// Uses a tessellation-first approach to ensure geometry exists before deformation:
-    /// 1. **Pass 1**: Tessellate all affected chunks (creates vertices for brush to deform)
-    /// 2. **Boundary sync**: Synchronize positions across chunks
-    /// 3. **Pass 2**: Deform vertices + update normals in all affected chunks
-    /// 4. **Final sync**: Synchronize final positions
-    ///
-    /// This ordering ensures that when long edges pass through the brush area,
-    /// they are split BEFORE deformation so the new vertices receive the brush effect.
-    /// Previously, tessellation ran after deformation, causing new vertices to be
-    /// placed on the un-deformed surface (creating dents/discontinuities).
-    fn apply_dab_internal(
-        &mut self,
-        dab: &DabResult,
-        last_dab_position: Option<Vec3>,
-        _first_dab_position: Option<Vec3>,
-        chunked_mesh: &mut ChunkedMesh,
-    ) -> DabProcessResult {
-        debug!(
-            "SCULPT DAB: faces={}, vertices={}, chunks={}",
-            chunked_mesh.total_face_count(),
-            chunked_mesh.total_vertex_count(),
-            chunked_mesh.chunk_count()
-        );
-        trace!("apply_dab_internal: START brush_center={:?}", dab.position);
-        let mut result = DabProcessResult::default();
-
-        let brush_center = dab.position;
-        let brush_radius = dab.radius;
-        let influence_radius = brush_radius * 1.5;
-
-        // Calculate stroke direction for grab/crease brushes
-        let stroke_direction = last_dab_position
-            .map(|last| (dab.position - last).normalize_or_zero())
-            .unwrap_or(Vec3::Z);
-
-        // Calculate stroke delta for grab brush
-        let stroke_delta = last_dab_position
-            .map(|previous| dab.position - previous)
-            .unwrap_or(Vec3::ZERO);
-
-        // Find affected chunks
-        debug!("apply_dab_internal: finding chunks in sphere");
-        let mut affected_chunk_ids =
-            chunked_mesh.chunks_intersecting_sphere(brush_center, influence_radius);
-        affected_chunk_ids.sort_by_key(|id| id.0);
-        debug!(
-            "apply_dab_internal: found {} affected chunks",
-            affected_chunk_ids.len()
-        );
-        trace!(
-            "apply_dab_internal: found {} affected chunks",
-            affected_chunk_ids.len()
-        );
-
-        // Extract the next_original_vertex_id counter to avoid borrow conflicts.
-        // We'll write it back after the loop. This counter is used to assign globally
-        // unique IDs to tessellation-created vertices, preventing ID collisions during chunk merges.
-        let mut next_original_vertex_id = chunked_mesh.next_original_vertex_id;
-
-        // Pre-compute total vertex count for budget mode (avoids borrow conflict inside chunk loop)
-        if self.config.tessellation_config.mode == TessellationMode::BudgetCurvature {
-            self.budget
-                .update_current(chunked_mesh.total_vertex_count());
-        }
-
-        // ===== PASS 1: TESSELLATE all affected chunks FIRST =====
-        // Tessellation runs before deformation so that when long edges pass through
-        // the brush area (e.g., cube face diagonals), they are split and the new
-        // vertices exist before the brush tries to deform them. Without this,
-        // new vertices from pass-through edge splits would be placed on the
-        // un-deformed surface, creating dents and discontinuities.
-        // Incoming admission ran once for this process_input call. No external
-        // caller can mutate the exclusively borrowed mesh between these dabs.
-        let committed_before = self
-            .active_stroke_state
-            .as_ref()
-            .and_then(|state| state.admitted_surface.clone())
-            .expect("active stroke admitted before dabs");
-        let mut candidate_surface = committed_before.clone();
-
-        // Adaptive work is bounded per dab. Local mutation checks run after
-        // each edit; one global collision check admits the whole transaction.
-        // Dense meshes refine progressively instead of blocking on many edits.
-        let mut edit_budget = (10_000 / chunked_mesh.total_face_count().max(1)).clamp(1, 4);
-        if self.config.tessellation_enabled {
-            for &chunk_id in &affected_chunk_ids {
-                if edit_budget == 0 {
-                    break;
-                }
-                let mut before = candidate_surface.chunk(chunk_id);
-                let mut safety_error = None;
-                let mut check = |chunk: &MeshChunk| {
-                    if safety_error.is_some() {
-                        return false;
-                    }
-                    match Surface::read_chunk(chunk).and_then(|surface| {
-                        surface.validate_orientation(&before)?;
-                        Ok(surface)
-                    }) {
-                        Ok(surface) => {
-                            before = surface;
-                            true
-                        }
-                        Err(error) => {
-                            safety_error = Some(error);
-                            false
-                        }
-                    }
-                };
-                let chunk = match chunked_mesh.get_chunk_mut(chunk_id) {
-                    Some(c) => c,
-                    None => continue,
-                };
-
-                let tess_start = std::time::Instant::now();
-                debug!(
-                    "apply_dab_internal: starting tessellation (faces={}, verts={})",
-                    chunk.mesh.face_count(),
-                    chunk.mesh.vertex_count()
-                );
-                let tess_stats = match self.config.tessellation_config.mode {
-                    TessellationMode::BudgetCurvature => tessellate_at_brush_budget_checked(
-                        chunk,
-                        brush_center,
-                        brush_radius,
-                        &self.config.tessellation_config,
-                        &mut self.budget,
-                        &mut next_original_vertex_id,
-                        &mut check,
-                        &mut edit_budget,
-                    ),
-                    TessellationMode::ScreenSpace => tessellate_at_brush_checked(
-                        chunk,
-                        brush_center,
-                        brush_radius,
-                        &self.config.tessellation_config,
-                        &self.screen_config,
-                        &mut next_original_vertex_id,
-                        &mut check,
-                        &mut edit_budget,
-                    ),
-                };
-                if let Some(error) = safety_error {
-                    return self.reject_stroke(chunked_mesh, error);
-                }
-                candidate_surface.replace_chunk_geometry(chunk_id, before);
-                let chunk = chunked_mesh.get_chunk_mut(chunk_id).unwrap();
-                debug!(
-                    "apply_dab_internal: tessellation done in {:?} - split={}, collapsed={}, faces={}",
-                    tess_start.elapsed(),
-                    tess_stats.edges_split,
-                    tess_stats.edges_collapsed,
-                    chunk.mesh.face_count(),
-                );
-
-                debug!(
-                    "SCULPT TESS: split={}, collapsed={}, chunk_faces={}",
-                    tess_stats.edges_split,
-                    tess_stats.edges_collapsed,
-                    chunk.mesh.face_count()
-                );
-
-                if tess_stats.edges_split > 0
-                    || tess_stats.edges_collapsed > 0
-                    || tess_stats.edges_flipped > 0
-                {
-                    chunk.mark_topology_changed();
-
-                    // CRITICAL: Recalculate normals after tessellation changed topology.
-                    // New faces inherit the original face's normal which is now wrong,
-                    // and new vertices only have interpolated normals that don't match
-                    // the actual post-split geometry.
-                    trace!("apply_dab_internal: recalculating normals after tessellation");
-                    let tessellated_vertices: HashSet<VertexId> = chunk
-                        .mesh
-                        .vertices()
-                        .iter()
-                        .filter(|v| {
-                            v.position.distance_squared(brush_center)
-                                <= (brush_radius * 1.5).powi(2)
-                        })
-                        .map(|v| v.id)
-                        .collect();
-                    let tess_dirty = DirtyVertices {
-                        modified: tessellated_vertices,
-                    };
-                    update_normals_after_deformation(chunk, &tess_dirty);
-                }
-
-                let existing = result
-                    .tessellation
-                    .get_or_insert(TessellationStats::default());
-                existing.edges_split += tess_stats.edges_split;
-                existing.edges_collapsed += tess_stats.edges_collapsed;
-                existing.edges_flipped += tess_stats.edges_flipped;
-
-                // Track this chunk as affected (tessellation happened)
-                if tess_stats.edges_split > 0
-                    || tess_stats.edges_collapsed > 0
-                    || tess_stats.edges_flipped > 0
-                {
-                    result.chunks_affected.push(chunk_id);
-                    // Invalidate octree since topology changed
-                    self.chunk_octrees.remove(&chunk_id);
-                }
-            }
-        }
-
-        // Compaction changes local IDs. Refresh every neighbor's reverse
-        // reference before synchronization can write to an unrelated vertex.
-        if !result.chunks_affected.is_empty() {
-            chunked_mesh.rebuild_boundary_relationships();
-        }
-
-        // ===== BOUNDARY SYNC between tessellation and deformation =====
-        // Synchronize boundary vertex positions after tessellation so all chunks
-        // see consistent positions before deformation.
-        if !result.chunks_affected.is_empty() {
-            trace!("apply_dab_internal: post-tessellation boundary sync");
-            self.sync_boundary_vertices(chunked_mesh, &result.chunks_affected);
-        }
-
-        let before_deformation = if result.chunks_affected.is_empty() {
-            candidate_surface
-        } else {
-            match candidate_surface.deformed(chunked_mesh) {
-                Ok(surface) => surface,
-                Err(error) => return self.reject_stroke(chunked_mesh, error),
-            }
-        };
-
-        // ===== PASS 2: DEFORM all affected chunks =====
-        // Now deformation operates on the refined mesh, including any new vertices
-        // created by splitting pass-through edges.
-        let dab_info = DabInfo {
-            position: brush_center,
-            radius: brush_radius,
-            strength: dab.strength,
-            normal: dab.normal,
-            hardness: self.brush_engine.preset.hardness,
-        };
-        let falloff = self.brush_engine.preset.falloff;
-        let deformation_type = self.brush_engine.preset.deformation_type;
-        let autosmooth = self.brush_engine.preset.autosmooth;
-        let mut smoothing_vertices = HashMap::new();
-        let mut modified_vertices = HashMap::<ChunkId, HashSet<VertexId>>::new();
-        for &chunk_id in &affected_chunk_ids {
-            trace!("apply_dab_internal: deforming chunk {:?}", chunk_id);
-            let chunk = match chunked_mesh.get_chunk_mut(chunk_id) {
-                Some(c) => c,
-                None => continue,
-            };
-
-            // Rebuild octree since tessellation may have added vertices
-            self.chunk_octrees.remove(&chunk_id);
-            self.ensure_octree(chunk_id, chunk);
-
-            // Query vertices in brush radius (now includes new vertices from tessellation)
-            let octree = self.chunk_octrees.get(&chunk_id).unwrap();
-            let affected_vertices: Vec<VertexId> = octree
-                .query_sphere(brush_center, brush_radius)
-                .into_iter()
-                .collect();
-
-            if affected_vertices.is_empty() {
-                continue;
-            }
-
-            // Smooth requires a complete one-ring spanning all chunk copies.
-            // Other primary tools retain their existing local deformation.
-            let mut modified = HashSet::new();
-            if deformation_type != DeformationType::Smooth {
-                let displacements = apply_deformation(
-                    &mut chunk.mesh,
-                    &affected_vertices,
-                    &dab_info,
-                    deformation_type,
-                    falloff,
-                    Some(stroke_direction),
-                    Some(stroke_delta),
-                );
-                modified.extend(displacements.into_iter().filter_map(|(vertex, before)| {
-                    (chunk.mesh.vertex(vertex).unwrap().position != before).then_some(vertex)
-                }));
-            }
-
-            if deformation_type == DeformationType::Smooth || autosmooth > 0.0 {
-                smoothing_vertices.insert(chunk_id, affected_vertices.clone());
-            }
-
-            // Query membership alone is not a deformation. Refreshing normals
-            // on an untouched sphere would create a false commit and clear redo.
-            if modified.is_empty() {
-                continue;
-            }
-            modified_vertices
-                .entry(chunk_id)
-                .or_default()
-                .extend(&modified);
-            if !result.chunks_affected.contains(&chunk_id) {
-                result.chunks_affected.push(chunk_id);
-            }
-
-            // Mark chunk dirty and track affected vertices
-            chunk.mark_dirty();
-
-            // Update normals for affected region
-            Self::update_changed_normals(chunk, modified);
-
-            // Invalidate octree (positions changed)
-            self.chunk_octrees.remove(&chunk_id);
-        }
-
-        // Autosmooth reads a coherent snapshot of the primary deformation,
-        // including shared vertices changed by neighboring chunks.
-        if autosmooth > 0.0 && deformation_type != DeformationType::Smooth {
-            self.sync_boundary_vertices(chunked_mesh, &result.chunks_affected);
-        }
-        let mut smoothing_passes = Vec::with_capacity(2);
-        if deformation_type == DeformationType::Smooth {
-            smoothing_passes.push(SmoothingPass::Smooth);
-        }
-        if autosmooth > 0.0 {
-            smoothing_passes.push(SmoothingPass::Autosmooth(autosmooth));
-        }
-        for pass in smoothing_passes {
-            let changed = apply_chunked_smoothing(
-                chunked_mesh,
-                &smoothing_vertices,
-                &dab_info,
-                falloff,
-                pass,
-            );
-            for (chunk_id, vertices) in changed {
-                modified_vertices
-                    .entry(chunk_id)
-                    .or_default()
-                    .extend(&vertices);
-                let chunk = chunked_mesh.get_chunk_mut(chunk_id).unwrap();
-                chunk.mark_dirty();
-                Self::update_changed_normals(chunk, vertices.into_iter().collect());
-                if !result.chunks_affected.contains(&chunk_id) {
-                    result.chunks_affected.push(chunk_id);
-                }
-                self.chunk_octrees.remove(&chunk_id);
-            }
-        }
-        result.vertices_modified = modified_vertices.values().map(HashSet::len).sum();
-
-        // Write back the updated vertex ID counter to the chunked mesh
-        chunked_mesh.next_original_vertex_id = next_original_vertex_id;
-
-        // Final boundary sync: propagate deformation positions across chunks
-        trace!("apply_dab_internal: final boundary sync");
-        self.sync_boundary_vertices(chunked_mesh, &result.chunks_affected);
-
-        let validation = before_deformation
-            .deformed(chunked_mesh)
-            .and_then(|surface| {
-                surface.validate_change(&committed_before)?;
-                surface.validate_motion(&before_deformation)?;
-                Ok(surface)
-            });
-        match validation {
-            Ok(surface) => {
-                if let Some(state) = &mut self.active_stroke_state {
-                    state.admitted_surface = Some(surface);
-                }
-            }
-            Err(error) => return self.reject_stroke(chunked_mesh, error),
-        }
-        // Spatial membership must follow accepted deformation, including seam
-        // neighbors moved by synchronization, rather than retaining stale AABBs.
-        for chunk in chunked_mesh.chunks.values_mut() {
-            chunk.recalculate_bounds();
-        }
-        chunked_mesh.rebuild_spatial_grid();
-
-        trace!("apply_dab_internal: END");
-        result
-    }
-
-    /// Ensure an octree exists for the given chunk.
-    fn ensure_octree(&mut self, chunk_id: ChunkId, chunk: &MeshChunk) {
-        if self.chunk_octrees.contains_key(&chunk_id) {
-            return;
-        }
-
-        // Convert chunking::Aabb to spatial::Aabb
-        let spatial_bounds = SpatialAabb::new(chunk.bounds.min, chunk.bounds.max);
-        let mut octree = VertexOctree::new(spatial_bounds);
-        for vertex in chunk.mesh.vertices() {
-            octree.insert(vertex.id, vertex.position);
-        }
-        self.chunk_octrees.insert(chunk_id, octree);
-    }
-
-    /// A changed face changes the normal of every incident vertex, including
-    /// vertices outside the brush query and vertices with zero displacement.
-    fn update_changed_normals(chunk: &mut MeshChunk, modified: HashSet<VertexId>) {
-        let changed = DirtyVertices { modified };
-        recalculate_face_normals_for_dirty(chunk, &changed);
-        let mut normal_vertices = changed.modified.clone();
-        for &vertex in &changed.modified {
-            for face in chunk.mesh.get_vertex_faces(vertex) {
-                normal_vertices.extend(chunk.mesh.get_face_vertices(face));
-            }
-        }
-        recalculate_normals_for_dirty(
-            chunk,
-            &DirtyVertices {
-                modified: normal_vertices,
-            },
-        );
-    }
-
-    /// Sync boundary vertices between affected chunks.
-    fn sync_boundary_vertices(
-        &mut self,
-        chunked_mesh: &mut ChunkedMesh,
-        affected_chunks: &[ChunkId],
-    ) {
-        // For each affected chunk, sync all boundary vertices
-        if affected_chunks.is_empty() {
-            return;
-        }
-        for &chunk_id in affected_chunks {
-            let boundary_updates: Vec<(VertexId, Vec3)> = {
-                let chunk = match chunked_mesh.get_chunk(chunk_id) {
-                    Some(c) => c,
-                    None => continue,
-                };
-
-                chunk
-                    .boundary_vertices
-                    .keys()
-                    .filter_map(|&vid| chunk.mesh.vertex(vid).map(|v| (vid, v.position)))
-                    .collect()
-            };
-
-            for (local_vid, position) in boundary_updates {
-                chunked_mesh.sync_boundary_vertex(chunk_id, local_vid, position);
-            }
-        }
-
-        // Recalculate boundary normals
-        chunked_mesh.recalculate_boundary_normals();
-
-        // Verify boundary consistency in debug builds
-        #[cfg(debug_assertions)]
-        if std::env::var("PENTIMENTO_SKIP_MESH_VALIDATION").is_err() {
-            Self::verify_boundary_consistency(chunked_mesh);
-        }
-    }
-
-    /// Verify that boundary vertices have consistent original IDs and positions
-    /// across all chunks that share them. Logs errors for any inconsistencies.
-    #[cfg(debug_assertions)]
-    fn verify_boundary_consistency(chunked_mesh: &ChunkedMesh) {
-        for (&chunk_id, chunk) in &chunked_mesh.chunks {
-            for (&local_id, refs) in &chunk.boundary_vertices {
-                let Some(&original_id) = chunk.local_to_original.get(&local_id) else {
-                    error!(
-                        "BOUNDARY CONSISTENCY: vertex {:?} in chunk {:?} has no \
-                         original ID mapping! This will cause mesh tearing.",
-                        local_id, chunk_id
-                    );
-                    continue;
-                };
-                let our_pos = chunk.mesh.vertex(local_id).map(|v| v.position);
-                for bref in refs {
-                    // Verify the neighbor chunk has the same original ID
-                    if let Some(neighbor) = chunked_mesh.chunks.get(&bref.chunk_id) {
-                        if let Some(&neighbor_original) =
-                            neighbor.local_to_original.get(&bref.vertex_id)
-                        {
-                            if neighbor_original != original_id {
-                                error!(
-                                    "BOUNDARY CONSISTENCY: original ID mismatch! \
-                                     chunk {:?} vertex {:?} has original={:?}, but \
-                                     neighbor chunk {:?} vertex {:?} has original={:?}",
-                                    chunk_id,
-                                    local_id,
-                                    original_id,
-                                    bref.chunk_id,
-                                    bref.vertex_id,
-                                    neighbor_original
-                                );
-                            }
-                        }
-                        // Verify positions are synchronized
-                        let their_pos = neighbor.mesh.vertex(bref.vertex_id).map(|v| v.position);
-                        if let (Some(ours), Some(theirs)) = (our_pos, their_pos) {
-                            let dist = ours.distance(theirs);
-                            if dist > 1e-5 {
-                                debug!(
-                                    "BOUNDARY CONSISTENCY: position desync for \
-                                     original={:?}: chunk {:?}={:?} vs chunk {:?}={:?} \
-                                     (delta={})",
-                                    original_id, chunk_id, ours, bref.chunk_id, theirs, dist
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Rebalance chunks after a stroke ends.
-    ///
-    /// Returns (chunks_split, chunks_merged).
-    fn rebalance_chunks(
-        &mut self,
-        chunked_mesh: &mut ChunkedMesh,
-    ) -> Result<(usize, usize), SafetyError> {
-        let config = &self.config.chunk_config;
-
-        let mut chunks_split = 0;
-        let mut chunks_merged = 0;
-
-        // Phase 1: Split oversized chunks
-        loop {
-            let oversized: Vec<ChunkId> = chunked_mesh
-                .chunks
-                .iter()
-                .filter(|(_, c)| c.face_count() > config.max_faces)
-                .map(|(&id, _)| id)
-                .collect();
-
-            if oversized.is_empty() {
-                break;
-            }
-
-            let before = Surface::read(chunked_mesh)?;
-            let mut progressed = false;
-            for chunk_id in oversized {
-                if crate::chunking::partition::split_chunk(chunked_mesh, chunk_id).is_some() {
-                    progressed = true;
-                    let surface = Surface::read(chunked_mesh)?;
-                    surface.validate()?;
-                    surface.validate_orientation(&before)?;
-                    chunks_split += 1;
-                    // Invalidate octree for split chunks
-                    self.chunk_octrees.remove(&chunk_id);
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-
-        // Phase 2: Merge undersized adjacent chunks
-        loop {
-            let merge_pair = self.find_mergeable_pair(chunked_mesh, config);
-            if let Some((a, b)) = merge_pair {
-                let before = Surface::read(chunked_mesh)?;
-                if crate::chunking::merge::merge_two_chunks(chunked_mesh, a, b).is_some() {
-                    let surface = Surface::read(chunked_mesh)?;
-                    surface.validate()?;
-                    surface.validate_orientation(&before)?;
-                    chunks_merged += 1;
-                    // Invalidate octrees for merged chunks
-                    self.chunk_octrees.remove(&a);
-                    self.chunk_octrees.remove(&b);
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        // Rebuild spatial grid if chunks changed
-        if chunks_split > 0 || chunks_merged > 0 {
-            chunked_mesh.rebuild_spatial_grid();
-        }
-
-        Ok((chunks_split, chunks_merged))
-    }
-
-    /// Find a pair of adjacent chunks that can be merged.
-    fn find_mergeable_pair(
-        &self,
-        chunked_mesh: &ChunkedMesh,
-        config: &ChunkConfig,
-    ) -> Option<(ChunkId, ChunkId)> {
-        for (&id, chunk) in &chunked_mesh.chunks {
-            if chunk.face_count() >= config.min_faces {
-                continue;
-            }
-
-            // Find adjacent chunks (those sharing boundary vertices)
-            let neighbor_ids: HashSet<ChunkId> = chunk
-                .boundary_vertices
-                .values()
-                .flatten()
-                .map(|bv| bv.chunk_id)
-                .collect();
-
-            // Find smallest neighbor that we can merge with
-            let mut best_neighbor: Option<(ChunkId, usize)> = None;
-
-            for neighbor_id in neighbor_ids {
-                if let Some(neighbor) = chunked_mesh.chunks.get(&neighbor_id) {
-                    let combined = chunk.face_count() + neighbor.face_count();
-                    if combined <= config.max_faces {
-                        let count = neighbor.face_count();
-                        if best_neighbor.map_or(true, |(_, best_count)| count < best_count) {
-                            best_neighbor = Some((neighbor_id, count));
-                        }
-                    }
-                }
-            }
-
-            if let Some((neighbor_id, _)) = best_neighbor {
-                return Some((id, neighbor_id));
-            }
-        }
-
-        None
-    }
-
-    /// Clear all cached octrees.
-    ///
-    /// Call this when the mesh changes outside of the pipeline.
-    pub fn invalidate_caches(&mut self) {
-        self.chunk_octrees.clear();
-        self.last_admitted_surface = None;
-    }
-
     /// Check if a stroke is currently active.
     pub fn is_stroke_active(&self) -> bool {
-        self.active_stroke_state.is_some()
+        self.brush_engine.is_stroking()
     }
 }
 
-/// Re-export the standalone rebalance function for direct use.
-pub use crate::chunking::merge::rebalance_chunks;
+/// Move every sample toward its neighbors' mean, `passes` times.
+fn smooth(region: &mut Region, mesh: &mut ChunkedMesh, passes: usize, step: f32) {
+    if passes == 0 {
+        return;
+    }
+    let neighbors = region.neighbors(mesh);
+    for _ in 0..passes {
+        let targets: Vec<_> = region
+            .neighbor_means(mesh, &neighbors)
+            .into_iter()
+            .zip(&region.samples)
+            .map(|(mean, s)| s.position + (mean - s.position) * (step * s.weight))
+            .collect();
+        region.write(mesh, &targets);
+    }
+}
+
+fn count_moved(region: &Region, before: &[Vec3]) -> usize {
+    region
+        .samples
+        .iter()
+        .zip(before)
+        .filter(|(sample, before)| sample.position != **before)
+        .count()
+}
+
+/// Install a snapshot, requesting uploads only for chunks that differ from the
+/// live ones.
+fn replace_mesh(live: &mut ChunkedMesh, target: &ChunkedMesh) {
+    let mut next = target.clone();
+    for (id, chunk) in &mut next.chunks {
+        match live.chunks.remove(id) {
+            // Keep the live flags: the snapshot's date from when it was taken.
+            Some(current) if current.shares_data_with(chunk) => *chunk = current,
+            _ => chunk.mark_topology_changed(),
+        }
+    }
+    *live = next;
+}
 
 #[cfg(test)]
 mod tests {
@@ -1344,7 +760,7 @@ mod tests {
         assert!(config.tessellation_enabled);
         assert!(config.rebalance_after_stroke);
         assert_eq!(config.tessellation_config.target_pixels, 6.0);
-        assert_eq!(config.chunk_config.target_faces, 10000);
+        assert_eq!(config.chunk_config.target_faces, 1500);
         // Edge collapse is enabled with safety checks
         assert!(config.tessellation_config.collapse_enabled);
     }
@@ -1422,23 +838,10 @@ mod tests {
     }
 
     #[test]
-    fn test_pipeline_invalidate_caches() {
-        let preset = BrushPreset::default();
-        let mut pipeline = SculptingPipeline::new(preset);
-
-        // Caches should be empty initially
-        assert!(pipeline.chunk_octrees.is_empty());
-
-        // Invalidate shouldn't panic
-        pipeline.invalidate_caches();
-        assert!(pipeline.chunk_octrees.is_empty());
-    }
-
-    #[test]
     fn test_rebalance_chunks_empty_mesh() {
         let mut chunked_mesh = ChunkedMesh::new();
         // Rebalancing an empty mesh should not panic
-        rebalance_chunks(&mut chunked_mesh);
+        crate::rebalance_chunks(&mut chunked_mesh);
         assert_eq!(chunked_mesh.chunk_count(), 0);
     }
 }
@@ -1446,9 +849,9 @@ mod tests {
 #[cfg(all(test, feature = "bevy"))]
 mod native_history_tests {
     use super::*;
-    use crate::{PartitionConfig, partition_mesh};
+    use crate::{PartitionConfig, TessellationMode, partition_mesh};
     use bevy::prelude::{Meshable, Sphere};
-    use painting::half_edge::HalfEdgeMesh;
+    use painting::half_edge::{HalfEdgeMesh, VertexId};
 
     fn fixture() -> (ChunkedMesh, SculptingPipeline) {
         let source = Sphere::new(1.).mesh().uv(16, 8);
@@ -1497,14 +900,19 @@ mod native_history_tests {
         assert!(p.end_stroke(mesh).rejected.is_none());
     }
     #[test]
-    fn native_cancel_restores_224_faces_and_complete_checkpoint() {
+    fn native_cancel_restores_complete_checkpoint() {
         let (mut mesh, mut pipeline) = fixture();
         let before = mesh.clone();
         assert_eq!(mesh.total_face_count(), 224);
         pipeline.begin_stroke(7, input(0.));
         let result = pipeline.process_input(input(0.01), &mut mesh);
         assert!(result.rejected.is_none(), "{:?}", result.rejected);
-        assert_eq!(mesh.total_face_count(), 232);
+        // Eight splits, each adding two faces to a closed surface.
+        assert_eq!(result.tessellation.unwrap().edges_split, 8);
+        assert_eq!(
+            mesh.total_face_count(),
+            240 - 2 * result.tessellation.unwrap().edges_collapsed
+        );
         pipeline.cancel_stroke(&mut mesh);
         assert_eq!(mesh.total_face_count(), 224);
         assert!(mesh.same_authoritative_state(&before));
@@ -1680,54 +1088,34 @@ mod native_history_tests {
         assert_eq!(status, pipeline.history_status());
     }
     #[test]
-    fn native_restore_rechecks_complete_geometric_overlap_policy() {
-        use bevy::asset::RenderAssetUsages;
-        use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
-        let mut source = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        source.insert_attribute(
-            Mesh::ATTRIBUTE_POSITION,
-            vec![
-                [0., 0., 0.06],
-                [0.5, 0., 0.06],
-                [0., 0.5, 0.06],
-                [-1., -1., 0.],
-                [2., -1., 0.],
-                [-1., 2., 0.],
-            ],
-        );
-        source.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
-        let imported = HalfEdgeMesh::from_bevy_mesh(&source).unwrap();
-        let mut mesh = partition_mesh(&imported, &PartitionConfig::default());
-        let after = SculptSnapshot::capture(7, &mesh);
-        after.validate().unwrap();
-        let mut crossing = after.clone();
-        let chunk = crossing.mesh.chunks.values_mut().next().unwrap();
-        let vertex = chunk
-            .mesh
-            .vertices()
-            .iter()
-            .find(|v| v.position == Vec3::new(0., 0., 0.06))
-            .unwrap()
-            .id;
-        chunk.mesh.vertex_mut(vertex).unwrap().position.z = -0.06;
-        // Half-edge connectivity remains valid, while the detached geometry crosses.
-        chunk.mesh.validate().unwrap();
-        let mut pipeline = SculptingPipeline::new(BrushPreset::push());
-        pipeline
-            .history
-            .record_accepted(crossing, after, |_| Ok::<_, SafetyError>(()))
-            .unwrap();
-        pipeline.history_owner = Some(7);
-        let before = mesh.clone();
-        assert!(matches!(
-            pipeline.restore_history(&mut mesh, false),
-            Err(HistoryError::Validation(SafetyError::Intersection))
-        ));
-        assert!(mesh.same_authoritative_state(&before));
-        assert_eq!(pipeline.history_status().undo_strokes, 1);
+    fn a_non_finite_snapshot_is_refused_and_self_contact_is_not() {
+        for (position, valid) in [(Vec3::splat(-3.), true), (Vec3::splat(f32::NAN), false)] {
+            let (mut mesh, mut pipeline) = fixture();
+            let after = SculptSnapshot::capture(7, &mesh);
+            let mut target = after.clone();
+            // Dragging one vertex through the whole sphere makes it self-intersect.
+            let chunk = target.mesh.chunks.values_mut().next().unwrap();
+            let vertex = VertexId(40);
+            assert!(chunk.mesh.vertex(vertex).unwrap().position.x > -3.);
+            chunk.mesh.set_vertex_position(vertex, position);
+            pipeline
+                .history
+                .record_accepted(target.clone(), after.clone(), |_| Ok::<_, SafetyError>(()))
+                .unwrap();
+            pipeline.history_owner = Some(7);
+            let restored = pipeline.restore_history(&mut mesh, false);
+            if valid {
+                assert!(restored.unwrap());
+                assert!(mesh.same_authoritative_state(&target.mesh));
+            } else {
+                assert_eq!(
+                    restored,
+                    Err(HistoryError::Validation(SafetyError::NonFinite))
+                );
+                assert!(mesh.same_authoritative_state(&after.mesh));
+                assert_eq!(pipeline.history_status().undo_strokes, 1);
+            }
+        }
     }
 
     #[test]
@@ -1799,7 +1187,7 @@ mod native_history_tests {
     }
 
     #[test]
-    fn cached_geometry_proof_does_not_admit_changed_snapshot_counters() {
+    fn an_earlier_validation_does_not_admit_changed_counters() {
         let (mut mesh, mut pipeline) = fixture();
         pipeline.config.tessellation_enabled = false;
         let before = mesh.clone();
@@ -1811,18 +1199,6 @@ mod native_history_tests {
                 .is_none()
         );
         mesh.next_original_vertex_id = 0;
-        // Counters are deliberately outside the geometry witness. Fresh history
-        // identity validation must still reject this exact-geometry endpoint.
-        assert!(
-            pipeline
-                .active_stroke_state
-                .as_ref()
-                .unwrap()
-                .admitted_witness
-                .as_ref()
-                .unwrap()
-                .matches(&mesh)
-        );
         let end = pipeline.end_stroke(&mut mesh);
         assert!(end.rejected.is_some());
         assert!(end.packets.is_empty());
@@ -1839,5 +1215,286 @@ mod native_history_tests {
         pipeline.begin_stroke(7, input(0.));
         assert!(pipeline.end_stroke(&mut mesh).packets.is_empty());
         assert_eq!(status, pipeline.history_status());
+    }
+
+    /// A finely divided flat sheet in the XY plane, facing +Z, in many chunks.
+    fn sheet(scale: f32) -> ChunkedMesh {
+        use bevy::prelude::{Mesh, Plane3d, Vec2};
+        let source: Mesh = Plane3d::new(Vec3::Z, Vec2::splat(scale))
+            .mesh()
+            .subdivisions(60)
+            .into();
+        partition_mesh(
+            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
+            &PartitionConfig {
+                target_faces: 300,
+                min_faces: 100,
+                max_faces: 600,
+            },
+        )
+    }
+    fn plain(preset: BrushPreset) -> SculptingPipeline {
+        SculptingPipeline::with_config(
+            preset,
+            PipelineConfig {
+                tessellation_enabled: false,
+                ..Default::default()
+            },
+        )
+    }
+    fn at(position: Vec3) -> BrushInput {
+        BrushInput {
+            position,
+            normal: Vec3::Z,
+            pressure: 1.,
+            timestamp_ms: 0,
+        }
+    }
+    fn height(mesh: &ChunkedMesh) -> f32 {
+        mesh.chunks
+            .values()
+            .flat_map(|c| c.mesh.vertices())
+            .map(|v| v.position.z)
+            .fold(0., |a, b| if b.abs() > f32::abs(a) { b } else { a })
+    }
+
+    #[test]
+    fn a_click_applies_exactly_one_dab_and_is_undoable() {
+        let mut mesh = sheet(1.);
+        let mut pipeline = plain(BrushPreset::push());
+        pipeline.begin_stroke(1, at(Vec3::ZERO));
+        assert!(
+            pipeline
+                .process_input(at(Vec3::ZERO), &mut mesh)
+                .vertices_modified
+                > 0
+        );
+        let once = height(&mesh);
+        assert!(once > 0.);
+        // Holding still does not build up.
+        assert_eq!(
+            pipeline
+                .process_input(at(Vec3::ZERO), &mut mesh)
+                .vertices_modified,
+            0
+        );
+        let end = pipeline.end_stroke(&mut mesh);
+        assert_eq!(end.packets.iter().map(|p| p.dabs.len()).sum::<usize>(), 1);
+        assert!(pipeline.restore_history(&mut mesh, false).unwrap());
+        assert_eq!(height(&mesh), 0.);
+    }
+
+    #[test]
+    fn stroke_height_scales_with_the_brush_and_ignores_spacing_and_input_rate() {
+        let stroke = |scale: f32, spacing: f32, inputs: usize| {
+            let mut mesh = sheet(scale);
+            let mut pipeline = plain(BrushPreset {
+                radius: 0.3 * scale,
+                strength: 1.,
+                spacing,
+                ..BrushPreset::push()
+            });
+            let point = |t: f32| at(Vec3::X * scale * (t - 0.5));
+            pipeline.begin_stroke(1, point(0.));
+            for i in 0..=inputs {
+                pipeline.process_input(point(i as f32 / inputs as f32), &mut mesh);
+            }
+            assert!(pipeline.end_stroke(&mut mesh).rejected.is_none());
+            height(&mesh) / scale
+        };
+        let reference = stroke(1., 0.25, 10);
+        // Full strength is strong but stays well below the brush size.
+        assert!((0.05..0.3).contains(&reference), "{reference}");
+        for (scale, spacing, inputs) in [
+            (1., 0.05, 10),
+            (1., 0.25, 200),
+            (0.001, 0.25, 10),
+            (1000., 0.25, 10),
+        ] {
+            let other = stroke(scale, spacing, inputs);
+            assert!(
+                (other / reference - 1.).abs() < 0.12,
+                "scale {scale} spacing {spacing} inputs {inputs}: {other} vs {reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_strong_inflate_stroke_stays_smooth() {
+        let source = Sphere::new(1.).mesh().uv(48, 24);
+        let mut mesh = partition_mesh(
+            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
+            &PartitionConfig::default(),
+        );
+        let mut pipeline = SculptingPipeline::new(BrushPreset {
+            radius: 0.5,
+            strength: 0.5,
+            ..BrushPreset::inflate()
+        });
+        pipeline.update_screen_config(ScreenSpaceConfig::new(
+            glam::Mat4::from_scale(Vec3::new(1.2, 1.2, 0.)),
+            1000.,
+            1000.,
+        ));
+        for step in 0..=20 {
+            let angle = step as f32 * 0.04;
+            let outward = Vec3::new(angle.sin(), 0., angle.cos());
+            let hit = mesh.raycast(outward * 4., -outward).unwrap();
+            let input = BrushInput {
+                normal: hit.normal,
+                ..at(hit.position)
+            };
+            if step == 0 {
+                pipeline.begin_stroke(1, input);
+            }
+            pipeline.process_input(input, &mut mesh);
+        }
+        assert!(pipeline.end_stroke(&mut mesh).rejected.is_none());
+        let farthest = |mesh: &ChunkedMesh| {
+            mesh.chunks
+                .values()
+                .flat_map(|chunk| chunk.mesh.vertices())
+                .map(|vertex| vertex.position.length())
+                .fold(0., f32::max)
+        };
+        assert!(farthest(&mesh) > 1.1, "{}", farthest(&mesh));
+        // A gentle bulge has no face turned toward the center of the sphere.
+        let (mut inward, mut total) = (0, 0);
+        for chunk in mesh.chunks.values() {
+            for face in chunk.mesh.faces() {
+                let corners = chunk.mesh.get_face_vertices(face.id);
+                let [a, b, c] = [0, 1, 2].map(|i| chunk.mesh.vertex(corners[i]).unwrap().position);
+                inward += usize::from((b - a).cross(c - a).dot(a + b + c) < 0.);
+                total += 1;
+            }
+        }
+        assert!(inward * 5000 < total, "{inward} of {total}");
+    }
+
+    #[test]
+    fn modifiers_apply_to_one_stroke_and_keep_the_preset() {
+        let mut mesh = sheet(1.);
+        let mut pipeline = plain(BrushPreset::push());
+        let mut stroke = |modifiers: StrokeModifiers, mesh: &mut ChunkedMesh| {
+            pipeline.begin_stroke_with(1, at(Vec3::ZERO), modifiers);
+            let tool = pipeline.stroke_tool();
+            pipeline.process_input(at(Vec3::ZERO), mesh);
+            let end = pipeline.end_stroke(mesh);
+            assert_eq!(pipeline.stroke_tool(), DeformationType::Push);
+            assert_eq!(
+                pipeline.brush_preset().deformation_type,
+                DeformationType::Push
+            );
+            assert_eq!(end.packets[0].header.deformation_type, tool);
+            (tool, end.packets[0].header.flags)
+        };
+        let invert = StrokeModifiers {
+            invert: true,
+            smooth: false,
+        };
+        assert_eq!(
+            stroke(invert, &mut mesh),
+            (DeformationType::Push, crate::STROKE_FLAG_INVERTED)
+        );
+        let carved = height(&mesh);
+        assert!(carved < 0.);
+        let smooth = StrokeModifiers {
+            invert: false,
+            smooth: true,
+        };
+        assert_eq!(stroke(smooth, &mut mesh), (DeformationType::Smooth, 0));
+        assert!(height(&mesh) > carved && height(&mesh) < 0.);
+        stroke(StrokeModifiers::default(), &mut mesh);
+        assert!(height(&mesh) > carved);
+    }
+
+    #[test]
+    fn grab_follows_the_cursor_off_the_surface_and_back() {
+        let mut mesh = sheet(1.);
+        let original = mesh.clone();
+        // Spacing must not make the surface lag behind the cursor.
+        let mut pipeline = plain(BrushPreset {
+            spacing: 0.25,
+            ..BrushPreset::grab()
+        });
+        pipeline.begin_stroke(1, at(Vec3::ZERO));
+        for target in [Vec3::new(0.1, 0., 0.3), Vec3::new(0., 0.2, 0.9)] {
+            pipeline.process_input(at(target), &mut mesh);
+            let top = mesh
+                .chunks
+                .values()
+                .flat_map(|c| c.mesh.vertices())
+                .map(|v| v.position)
+                .max_by(|a, b| a.z.total_cmp(&b.z))
+                .unwrap();
+            assert!((top.z - target.z).abs() < 1e-5, "{top}");
+        }
+        // Returning to the press undoes the drag exactly: nothing accumulated.
+        pipeline.process_input(at(Vec3::ZERO), &mut mesh);
+        for (id, chunk) in &mesh.chunks {
+            for (a, b) in chunk
+                .mesh
+                .vertices()
+                .iter()
+                .zip(original.chunks[id].mesh.vertices())
+            {
+                assert_eq!(a.position, b.position);
+            }
+        }
+        pipeline.end_stroke(&mut mesh);
+    }
+
+    #[test]
+    fn a_dab_copies_and_records_only_the_chunks_under_the_brush() {
+        let mut mesh = sheet(1.);
+        let before = mesh.clone();
+        let mut pipeline = plain(BrushPreset {
+            radius: 0.05,
+            ..BrushPreset::push()
+        });
+        pipeline.config.rebalance_after_stroke = false;
+        pipeline.begin_stroke(1, at(Vec3::new(0.31, 0.27, 0.)));
+        let result = pipeline.process_input(at(Vec3::new(0.31, 0.27, 0.)), &mut mesh);
+        assert!(result.vertices_modified > 0);
+        assert!(pipeline.end_stroke(&mut mesh).rejected.is_none());
+        let copied = mesh
+            .chunks
+            .iter()
+            .filter(|(id, chunk)| !chunk.shares_data_with(&before.chunks[id]))
+            .count();
+        assert!(copied >= 1 && copied * 3 < mesh.chunk_count(), "{copied}");
+        assert!(
+            pipeline.history_status().retained_snapshot_bytes < mesh.retained_bytes(),
+            "history must not retain two whole meshes"
+        );
+    }
+
+    #[test]
+    fn a_coarse_model_gains_detail_under_the_first_dab() {
+        use bevy::prelude::{Cuboid, Mesh};
+        let source: Mesh = Cuboid::new(1., 1., 1.).into();
+        let mut mesh = partition_mesh(
+            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
+            &PartitionConfig::default(),
+        );
+        let mut pipeline = SculptingPipeline::new(BrushPreset {
+            radius: 0.2,
+            ..BrushPreset::push()
+        });
+        let press = at(Vec3::new(0.1, 0.05, 0.5));
+        pipeline.begin_stroke(1, press);
+        let result = pipeline.process_input(press, &mut mesh);
+        assert!(result.tessellation.unwrap().edges_split > 500);
+        assert!(result.vertices_modified > 200);
+        assert!(height(&mesh) > 0.505);
+        let end = pipeline.end_stroke(&mut mesh);
+        assert!(end.rejected.is_none());
+        assert!(
+            mesh.chunks
+                .values()
+                .all(|c| c.face_count() <= mesh.config.max_faces)
+        );
+        assert!(pipeline.restore_history(&mut mesh, false).unwrap());
+        assert_eq!(mesh.total_face_count(), 12);
     }
 }

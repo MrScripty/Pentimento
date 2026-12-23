@@ -1,6 +1,10 @@
 //! CPU-only real sculpt pipeline benchmark, including admission and history.
 //! Run `cargo run -p sculpting --features bevy --release --example core_profile
 //! -- 96 5` (sphere segments, independent trials). No GPU/display is used.
+//!
+//! The first table applies fixed dabs without adaptive detail. The second one
+//! replays what the editor does for a pointer drag with default settings: pick the
+//! live surface, process the input, publish the render mesh.
 #[cfg(not(feature = "bevy"))]
 fn main() {
     eprintln!("Run with --features bevy");
@@ -161,6 +165,102 @@ fn main() {
                 "{tool:?}_{name},{count},{:.3},{:.3},{changed},{endpoint_hash:016x}",
                 times[times.len() / 2],
                 times[(times.len() * 95 / 100).min(times.len() - 1)]
+            );
+        }
+    }
+
+    use sculpting::RenderMesh;
+    let config = PipelineConfig::default();
+    let fixture = partition_mesh(&imported, &PartitionConfig::from(&config.chunk_config));
+    println!("stroke,step,median_ms,p95_ms,max_ms,faces_before,faces_after");
+    for tool in [
+        DeformationType::Push,
+        DeformationType::Smooth,
+        DeformationType::Grab,
+    ] {
+        let (mut pick, mut input, mut publish) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut press, mut finish, mut undo) = (Vec::new(), Vec::new(), Vec::new());
+        let mut faces = 0;
+        for _ in 0..trials {
+            let mut mesh = fixture.clone();
+            let mut render = RenderMesh::default();
+            let mut asset = Mesh::from(Sphere::new(1.));
+            let mut pipeline = SculptingPipeline::with_config(
+                BrushPreset {
+                    radius: 0.1,
+                    strength: 0.5,
+                    deformation_type: tool,
+                    ..if tool == DeformationType::Grab {
+                        BrushPreset::grab()
+                    } else {
+                        BrushPreset::push()
+                    }
+                },
+                config.clone(),
+            );
+            // Entering sculpt mode validates the mesh once.
+            pipeline.reset_history(0, &mut mesh, None).unwrap();
+            render.sync(&mut mesh, &mut asset);
+            // Edges of 6 px, where the brush radius covers 60 px.
+            pipeline.update_screen_config(sculpting::ScreenSpaceConfig::new(
+                Mat4::from_scale(Vec3::new(1.2, 1.2, 0.)),
+                1000.,
+                1000.,
+            ));
+            for step in 0..=120u32 {
+                let angle = step as f32 / 120. * 0.8;
+                let outward = Vec3::new(angle.sin(), 0.05, angle.cos()).normalize();
+                let start = Instant::now();
+                let hit = black_box(mesh.raycast(outward * 4., -outward)).unwrap();
+                pick.push(start.elapsed().as_secs_f64() * 1000.);
+                let sample = BrushInput {
+                    position: hit.position,
+                    normal: hit.normal,
+                    pressure: 1.,
+                    timestamp_ms: u64::from(step),
+                };
+                let start = Instant::now();
+                if step == 0 {
+                    pipeline.begin_stroke(0, sample);
+                }
+                let result = pipeline.process_input(sample, &mut mesh);
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                assert!(result.rejected.is_none(), "{:?}", result.rejected);
+                if step == 0 {
+                    press.push(elapsed);
+                } else {
+                    input.push(elapsed);
+                }
+                let start = Instant::now();
+                render.sync(&mut mesh, &mut asset);
+                publish.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+            let start = Instant::now();
+            let end = pipeline.end_stroke(&mut mesh);
+            finish.push(start.elapsed().as_secs_f64() * 1000.);
+            assert!(end.rejected.is_none() && !end.packets.is_empty());
+            faces = mesh.total_face_count();
+            let start = Instant::now();
+            assert!(pipeline.restore_history(&mut mesh, false).unwrap());
+            render.sync(&mut mesh, &mut asset);
+            undo.push(start.elapsed().as_secs_f64() * 1000.);
+            assert!(mesh.same_authoritative_state(&fixture));
+        }
+        for (name, mut times) in [
+            ("pick", pick),
+            ("press", press),
+            ("move", input),
+            ("publish", publish),
+            ("finish", finish),
+            ("undo", undo),
+        ] {
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{tool:?},{name},{:.3},{:.3},{:.3},{},{faces}",
+                times[times.len() / 2],
+                times[(times.len() * 95 / 100).min(times.len() - 1)],
+                times[times.len() - 1],
+                fixture.total_face_count(),
             );
         }
     }

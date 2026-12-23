@@ -6,7 +6,10 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 use super::HalfEdgeMesh;
-use super::types::{Face, FaceId, HalfEdge, HalfEdgeError, HalfEdgeId, Vertex, VertexId};
+use super::types::{
+    Face, FaceId, HalfEdge, HalfEdgeError, HalfEdgeId, Vertex, VertexId, corner_weighted,
+    shading_normal,
+};
 
 impl HalfEdgeMesh {
     /// Build a half-edge mesh from a Bevy mesh
@@ -111,6 +114,14 @@ impl HalfEdgeMesh {
             ));
         }
 
+        // A joined vertex is hard where its originals pointed different ways.
+        let mut hard = vec![false; positions.len()];
+        for (i, &canonical) in canonical_map.iter().enumerate() {
+            let [a, b] =
+                [i, canonical as usize].map(|i| Vec3::from_array(normals[i]).normalize_or_zero());
+            hard[canonical as usize] |= a.dot(b) < 0.999;
+        }
+
         // Create vertices
         let mut vertices: Vec<Vertex> = positions
             .iter()
@@ -122,6 +133,7 @@ impl HalfEdgeMesh {
                 uv: uvs.as_ref().map(|u| Vec2::from_array(u[i])),
                 outgoing_half_edge: None,
                 source_index: i as u32,
+                hard: false,
             })
             .collect();
 
@@ -232,6 +244,21 @@ impl HalfEdgeMesh {
             });
         }
 
+        let mut sums = vec![Vec3::ZERO; vertices.len()];
+        for edge in &half_edges {
+            let vertex = edge.origin.0 as usize;
+            if let Some(face) = edge.face.filter(|_| hard[vertex]) {
+                let at =
+                    |id: HalfEdgeId| vertices[half_edges[id.0 as usize].origin.0 as usize].position;
+                let normal = faces[face.0 as usize].normal;
+                sums[vertex] += corner_weighted(normal, at(edge.id), at(edge.next), at(edge.prev));
+                vertices[vertex].hard = true;
+            }
+        }
+        for (vertex, sum) in vertices.iter_mut().zip(sums) {
+            vertex.normal = sum.try_normalize().unwrap_or(vertex.normal);
+        }
+
         let result = Self {
             vertices,
             half_edges,
@@ -267,6 +294,15 @@ impl HalfEdgeMesh {
         self.to_bevy_mesh_with_vertex_map().0
     }
 
+    /// The [`corner_weighted`] normal of a triangle at one of its vertices.
+    pub fn corner_normal(&self, face: FaceId, vertex: VertexId) -> Option<Vec3> {
+        let corners = self.get_triangle_vertices(face)?;
+        let i = corners.iter().position(|&corner| corner == vertex)?;
+        let at = |i: usize| self.vertices[corners[i % 3].0 as usize].position;
+        let normal = self.face(face)?.normal;
+        Some(corner_weighted(normal, at(i), at(i + 1), at(i + 2)))
+    }
+
     /// Export face corners plus the topological vertex for every emitted render
     /// vertex. Position-only updates must patch all copies at a UV seam.
     pub fn to_bevy_mesh_with_vertex_map(&self) -> (Mesh, Vec<VertexId>) {
@@ -275,6 +311,16 @@ impl HalfEdgeMesh {
         let mut normals: Vec<[f32; 3]> = Vec::new();
         let mut uvs: Vec<[f32; 2]> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
+
+        let mut around: HashMap<VertexId, Vec<Vec3>> = HashMap::new();
+        for face in &self.faces {
+            for vertex in self.get_face_vertices(face.id) {
+                if self.vertices[vertex.0 as usize].hard {
+                    let normal = self.corner_normal(face.id, vertex);
+                    around.entry(vertex).or_default().extend(normal);
+                }
+            }
+        }
 
         // For each face, emit triangle vertices
         // Note: This creates duplicate vertices per face (not shared)
@@ -292,7 +338,11 @@ impl HalfEdgeMesh {
                 let v = &self.vertices[corner.origin.0 as usize];
                 render_to_vertex.push(v.id);
                 positions.push(v.position.to_array());
-                normals.push(v.normal.to_array());
+                let normal = match around.get(&v.id) {
+                    Some(around) => shading_normal(face.normal, around.iter().copied()),
+                    None => v.normal,
+                };
+                normals.push(normal.to_array());
                 uvs.push(corner.corner_uv.or(v.uv).unwrap_or(Vec2::ZERO).to_array());
             }
 

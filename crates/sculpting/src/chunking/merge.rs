@@ -31,6 +31,7 @@ pub fn merge_chunks(chunked_mesh: &ChunkedMesh) -> MergeResult {
     // Boundary vertices appear in multiple chunks but have the same original ID
     let mut original_vertices: HashMap<VertexId, Vec3> = HashMap::new();
     let mut original_normals: HashMap<VertexId, Vec3> = HashMap::new();
+    let mut hard: HashSet<VertexId> = HashSet::new();
     let mut original_uvs: HashMap<VertexId, Option<glam::Vec2>> = HashMap::new();
 
     for chunk in chunked_mesh.chunks.values() {
@@ -42,6 +43,9 @@ pub fn merge_chunks(chunked_mesh: &ChunkedMesh) -> MergeResult {
                 original_vertices.insert(original_id, vertex.position);
                 original_normals.insert(original_id, vertex.normal);
                 original_uvs.insert(original_id, vertex.uv);
+                if vertex.hard {
+                    hard.insert(original_id);
+                }
             }
         }
     }
@@ -66,6 +70,7 @@ pub fn merge_chunks(chunked_mesh: &ChunkedMesh) -> MergeResult {
             uv: original_uvs[&original_id],
             outgoing_half_edge: None,
             source_index: original_id.0,
+            hard: hard.contains(&original_id),
         });
     }
 
@@ -249,7 +254,11 @@ pub fn merge_two_chunks(
     chunk_a: ChunkId,
     chunk_b: ChunkId,
 ) -> Option<ChunkId> {
-    // Remove both chunks
+    if chunk_a == chunk_b || !chunked_mesh.chunks.contains_key(&chunk_b) {
+        return None;
+    }
+    let mut neighbors = boundary::neighbor_ids(chunked_mesh, chunk_a);
+    neighbors.extend(boundary::neighbor_ids(chunked_mesh, chunk_b));
     let a = chunked_mesh.remove_chunk(chunk_a)?;
     let b = chunked_mesh.remove_chunk(chunk_b)?;
 
@@ -257,6 +266,7 @@ pub fn merge_two_chunks(
     // First, collect all unique original vertex IDs
     let mut all_originals: HashMap<VertexId, Vec3> = HashMap::new();
     let mut all_normals: HashMap<VertexId, Vec3> = HashMap::new();
+    let mut hard: HashSet<VertexId> = HashSet::new();
     let mut all_uvs: HashMap<VertexId, Option<glam::Vec2>> = HashMap::new();
 
     for (local_id, &original_id) in &a.local_to_original {
@@ -264,6 +274,9 @@ pub fn merge_two_chunks(
             all_originals.insert(original_id, v.position);
             all_normals.insert(original_id, v.normal);
             all_uvs.insert(original_id, v.uv);
+            if v.hard {
+                hard.insert(original_id);
+            }
         }
     }
 
@@ -274,6 +287,9 @@ pub fn merge_two_chunks(
             all_originals.insert(original_id, v.position);
             all_normals.insert(original_id, v.normal);
             all_uvs.insert(original_id, v.uv);
+            if v.hard {
+                hard.insert(original_id);
+            }
         }
     }
 
@@ -297,6 +313,7 @@ pub fn merge_two_chunks(
             uv: all_uvs[&original_id],
             outgoing_half_edge: None,
             source_index: original_id.0,
+            hard: hard.contains(&original_id),
         });
     }
 
@@ -425,121 +442,90 @@ pub fn merge_two_chunks(
         local_to_original: new_to_original,
         original_to_local: original_to_new,
         boundary_vertices: HashMap::new(),
-        dirty: true,
-        topology_changed: true,
     };
 
     let merged_id = chunked_mesh.add_chunk(merged_chunk);
-
-    // Rebuild boundary relationships
-    boundary::build_boundary_relationships(chunked_mesh);
+    chunked_mesh
+        .get_chunk_mut(merged_id)
+        .expect("just added")
+        .mark_topology_changed();
+    boundary::relink_chunks(chunked_mesh, &[merged_id], &neighbors, &[chunk_a, chunk_b]);
 
     Some(merged_id)
 }
 
-/// Rebalance chunks after sculpting operations.
-///
-/// This function:
-/// 1. Splits chunks that exceed max_faces
-/// 2. Merges adjacent chunks that are below min_faces
+/// Rebalance every chunk to the mesh's own sizing configuration.
 pub fn rebalance_chunks(chunked_mesh: &mut ChunkedMesh) {
     let config = chunked_mesh.config.clone();
-
-    // Phase 1: Split oversized chunks
-    loop {
-        let oversized: Vec<ChunkId> = chunked_mesh
-            .chunks
-            .iter()
-            .filter(|(_, c)| c.face_count() > config.max_faces)
-            .map(|(&id, _)| id)
-            .collect();
-
-        if oversized.is_empty() {
-            break;
-        }
-
-        for chunk_id in oversized {
-            super::partition::split_chunk(chunked_mesh, chunk_id);
-
-            // Validate chunks after split in debug builds
-            #[cfg(debug_assertions)]
-            for (&cid, chunk) in &chunked_mesh.chunks {
-                if let Err(e) = chunk.mesh.validate_connectivity() {
-                    tracing::error!("MESH CORRUPTION after split_chunk: chunk {:?}: {}", cid, e);
-                    panic!("Chunk mesh corrupted after split: {}", e);
-                }
-            }
-        }
-    }
-
-    // Phase 2: Merge undersized adjacent chunks
-    loop {
-        let merge_pair = find_mergeable_pair(chunked_mesh, &config);
-        if let Some((a, b)) = merge_pair {
-            let merged_id = merge_two_chunks(chunked_mesh, a, b);
-
-            // Validate merged chunk in debug builds
-            #[cfg(debug_assertions)]
-            if let Some(merged_id) = merged_id {
-                if let Some(chunk) = chunked_mesh.chunks.get(&merged_id) {
-                    if let Err(e) = chunk.mesh.validate_connectivity() {
-                        tracing::error!(
-                            "MESH CORRUPTION after merge_two_chunks: chunk {:?}: {}",
-                            merged_id,
-                            e
-                        );
-                        panic!("Chunk mesh corrupted after merge: {}", e);
-                    }
-                }
-            }
-        } else {
-            break;
-        }
-    }
-
-    // Rebuild spatial grid after rebalancing
-    chunked_mesh.rebuild_spatial_grid();
+    let all: Vec<_> = chunked_mesh.chunks.keys().copied().collect();
+    rebalance_touched(chunked_mesh, &config, all);
 }
 
-/// Find a pair of adjacent chunks that can be merged.
-fn find_mergeable_pair(
-    chunked_mesh: &ChunkedMesh,
+/// Split `touched` chunks above `max_faces`, then merge the ones still below
+/// `min_faces` into their smallest admissible neighbor.
+///
+/// New chunks continue the work of the chunks they replace, so the caller's
+/// touched set should include the created ones.
+pub(crate) fn rebalance_touched(
+    chunked_mesh: &mut ChunkedMesh,
     config: &ChunkConfig,
-) -> Option<(ChunkId, ChunkId)> {
-    for (&id, chunk) in &chunked_mesh.chunks {
-        if chunk.face_count() >= config.min_faces {
+    touched: impl IntoIterator<Item = ChunkId>,
+) -> Rebalanced {
+    let mut result = Rebalanced::default();
+    let mut pending: Vec<_> = touched.into_iter().collect();
+    // New chunk IDs follow processing order, which must be reproducible.
+    pending.sort_unstable_by_key(|id| std::cmp::Reverse(id.0));
+    pending.dedup();
+    let mut undersized = Vec::new();
+    while let Some(id) = pending.pop() {
+        let Some(chunk) = chunked_mesh.chunks.get(&id) else {
             continue;
-        }
-
-        // Find adjacent chunks (those sharing boundary vertices)
-        let neighbor_ids: std::collections::HashSet<ChunkId> = chunk
-            .boundary_vertices
-            .values()
-            .flatten()
-            .map(|bv| bv.chunk_id)
-            .collect();
-
-        // Find smallest neighbor that we can merge with
-        let mut best_neighbor: Option<(ChunkId, usize)> = None;
-
-        for neighbor_id in neighbor_ids {
-            if let Some(neighbor) = chunked_mesh.chunks.get(&neighbor_id) {
-                let combined = chunk.face_count() + neighbor.face_count();
-                if combined <= config.max_faces {
-                    let count = neighbor.face_count();
-                    if best_neighbor.map_or(true, |(_, best_count)| count < best_count) {
-                        best_neighbor = Some((neighbor_id, count));
-                    }
-                }
-            }
-        }
-
-        if let Some((neighbor_id, _)) = best_neighbor {
-            return Some((id, neighbor_id));
+        };
+        if chunk.face_count() > config.max_faces
+            && let Some((left, right)) = super::partition::split_chunk(chunked_mesh, id)
+        {
+            result.splits += 1;
+            result.created.extend([left, right]);
+            pending.extend([right, left]);
+        } else {
+            undersized.push(id);
         }
     }
+    undersized.reverse();
+    while let Some(id) = undersized.pop() {
+        if let Some(neighbor) = merge_partner(chunked_mesh, id, config)
+            && let Some(merged) = merge_two_chunks(chunked_mesh, id, neighbor)
+        {
+            result.merges += 1;
+            result.created.push(merged);
+            undersized.push(merged);
+        }
+    }
+    result
+}
 
-    None
+/// What a rebalance did. Created chunks may themselves have been replaced again.
+#[derive(Debug, Default)]
+pub(crate) struct Rebalanced {
+    pub splits: usize,
+    pub merges: usize,
+    pub created: Vec<ChunkId>,
+}
+
+/// Smallest neighbor an undersized chunk can merge with.
+fn merge_partner(chunked_mesh: &ChunkedMesh, id: ChunkId, config: &ChunkConfig) -> Option<ChunkId> {
+    let faces = chunked_mesh.chunks.get(&id)?.face_count();
+    if faces >= config.min_faces {
+        return None;
+    }
+    boundary::neighbor_ids(chunked_mesh, id)
+        .into_iter()
+        .filter_map(|neighbor| {
+            let count = chunked_mesh.chunks.get(&neighbor)?.face_count();
+            (faces + count <= config.max_faces).then_some((count, neighbor))
+        })
+        .min_by_key(|(count, neighbor)| (*count, neighbor.0))
+        .map(|(_, neighbor)| neighbor)
 }
 
 #[cfg(all(test, feature = "bevy"))]

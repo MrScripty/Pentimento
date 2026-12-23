@@ -1,12 +1,13 @@
 //! Boundary vertex tracking and synchronization.
 //!
 //! When a mesh is partitioned into chunks, vertices at chunk boundaries are
-//! duplicated in each adjacent chunk. This module tracks these relationships
-//! and ensures consistent positions and normals across chunk boundaries.
+//! duplicated in each adjacent chunk. This module tracks these relationships.
+//! Edits write every copy of a shared vertex through them, so they must be exact
+//! whenever a dab runs.
 
 use super::{ChunkId, ChunkedMesh};
-use glam::Vec3;
 use painting::half_edge::VertexId;
+use std::collections::{HashMap, HashSet};
 
 /// Reference to a vertex in another chunk that shares the same position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,131 +31,88 @@ impl BoundaryVertex {
     }
 }
 
-/// Build boundary vertex relationships between chunks.
-///
-/// This function analyzes all chunks and identifies vertices that are
-/// shared (have the same original vertex ID) between adjacent chunks.
+/// Build boundary vertex relationships between all chunks from scratch.
 pub fn build_boundary_relationships(chunked_mesh: &mut ChunkedMesh) {
-    // First, build a map of original_vertex_id -> [(chunk_id, local_vertex_id)]
-    let mut original_to_chunks: std::collections::HashMap<VertexId, Vec<(ChunkId, VertexId)>> =
-        std::collections::HashMap::new();
-
-    for (&chunk_id, chunk) in &chunked_mesh.chunks {
-        for (&local_id, &original_id) in &chunk.local_to_original {
-            original_to_chunks
-                .entry(original_id)
-                .or_default()
-                .push((chunk_id, local_id));
-        }
-    }
-
-    // Clear existing boundary info
-    for chunk in chunked_mesh.chunks.values_mut() {
-        chunk.boundary_vertices.clear();
-    }
-
-    // For each original vertex that appears in multiple chunks, record boundary relationships
-    for (original_id, locations) in original_to_chunks.into_iter() {
-        let locations: Vec<(ChunkId, VertexId)> = locations;
-        if locations.len() <= 1 {
-            // Not shared between chunks
-            continue;
-        }
-
-        // For each occurrence, link to all other occurrences
-        for &(chunk_id, local_id) in &locations {
-            let others: Vec<BoundaryVertex> = locations
-                .iter()
-                .filter(|&&(cid, _)| cid != chunk_id)
-                .map(|&(other_chunk_id, other_local_id)| {
-                    BoundaryVertex::new(other_chunk_id, other_local_id, original_id)
-                })
-                .collect();
-
-            if let Some(chunk) = chunked_mesh.chunks.get_mut(&chunk_id) {
-                chunk.boundary_vertices.insert(local_id, others);
-            }
-        }
-    }
+    let all: Vec<_> = chunked_mesh.chunks.keys().copied().collect();
+    relink_chunks(chunked_mesh, &all, &HashSet::new(), &[]);
 }
 
-/// Recalculate normals for boundary vertices.
+/// Rebuild the relationships of `changed` chunks after a local repartition.
 ///
-/// Boundary vertex normals must account for faces from all adjacent chunks
-/// to prevent visible seams at chunk boundaries.
-pub fn recalculate_boundary_normals(chunked_mesh: &mut ChunkedMesh) {
-    // Collect all boundary vertex positions and their contributing face normals
-    let mut boundary_normals: std::collections::HashMap<VertexId, Vec<Vec3>> =
-        std::collections::HashMap::new();
-
-    // First pass: gather all face normals for boundary vertices
-    for chunk in chunked_mesh.chunks.values() {
-        for (&local_id, _) in &chunk.boundary_vertices {
-            // Get original vertex ID for grouping
-            let original_id = match chunk.local_to_original.get(&local_id) {
-                Some(&id) => id,
-                None => continue,
-            };
-
-            // Get face normals for this vertex in this chunk
-            let face_ids = chunk.mesh.get_vertex_faces(local_id);
-            for face_id in face_ids {
-                if let Some(face) = chunk.mesh.face(face_id) {
-                    boundary_normals
-                        .entry(original_id)
-                        .or_default()
-                        .push(face.normal);
-                }
-            }
-        }
-    }
-
-    // Second pass: compute averaged normals and apply to all instances
-    for (original_id, normals) in boundary_normals.into_iter() {
-        let normals: Vec<Vec3> = normals;
-        if normals.is_empty() {
-            continue;
-        }
-
-        // Average the normals
-        let sum: Vec3 = normals.iter().copied().sum();
-        let averaged = sum.normalize_or_zero();
-
-        // Apply to all chunks containing this boundary vertex
-        for chunk in chunked_mesh.chunks.values_mut() {
-            if let Some(&local_id) = chunk.original_to_local.get(&original_id) {
-                if let Some(vertex) = chunk.mesh.vertex_mut(local_id) {
-                    if vertex.normal != averaged {
-                        vertex.normal = averaged;
-                        // Normal-only changes still require a render upload.
-                        chunk.mark_dirty();
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Synchronize a single vertex position across all chunks.
-///
-/// This is a convenience function for when you've modified a vertex
-/// and need to ensure consistency across chunk boundaries.
-pub fn sync_vertex_position(
-    chunked_mesh: &mut ChunkedMesh,
-    chunk_id: ChunkId,
-    local_vertex_id: VertexId,
-    new_position: Vec3,
+/// `neighbors` must contain every chunk that shared a vertex with a changed or
+/// removed chunk; no other chunk is visited.
+pub(super) fn relink_chunks(
+    mesh: &mut ChunkedMesh,
+    changed: &[ChunkId],
+    neighbors: &HashSet<ChunkId>,
+    removed: &[ChunkId],
 ) {
-    // First, set in the source chunk
-    if let Some(chunk) = chunked_mesh.chunks.get_mut(&chunk_id) {
-        chunk
-            .mesh
-            .set_vertex_position(local_vertex_id, new_position);
-        chunk.mark_dirty();
+    let neighbors: Vec<_> = neighbors
+        .iter()
+        .copied()
+        .filter(|id| !changed.contains(id) && mesh.chunks.contains_key(id))
+        .collect();
+    let mut locations: HashMap<VertexId, Vec<(ChunkId, VertexId)>> = HashMap::new();
+    for &id in changed {
+        let Some(chunk) = mesh.chunks.get_mut(&id) else {
+            continue;
+        };
+        if !chunk.boundary_vertices.is_empty() {
+            chunk.boundary_vertices.clear();
+        }
+        for (&local, &original) in &chunk.local_to_original {
+            locations.entry(original).or_default().push((id, local));
+        }
     }
+    for id in neighbors {
+        let chunk = mesh.chunks.get_mut(&id).expect("filtered above");
+        let stale: Vec<_> = chunk
+            .boundary_vertices
+            .iter()
+            .filter(|(_, peers)| {
+                peers
+                    .iter()
+                    .any(|p| changed.contains(&p.chunk_id) || removed.contains(&p.chunk_id))
+            })
+            .map(|(&local, _)| local)
+            .collect();
+        for local in stale {
+            chunk.boundary_vertices.remove(&local);
+        }
+        for (original, copies) in &mut locations {
+            if let Some(&local) = chunk.original_to_local.get(original) {
+                copies.push((id, local));
+            }
+        }
+    }
+    for (original, mut copies) in locations {
+        if copies.len() < 2 {
+            continue;
+        }
+        // Reference order is part of the exact snapshot state, so it must not
+        // depend on hash iteration.
+        copies.sort_unstable_by_key(|(id, _)| id.0);
+        for &(id, local) in &copies {
+            let peers = copies
+                .iter()
+                .filter(|(other, _)| *other != id)
+                .map(|&(other, vertex)| BoundaryVertex::new(other, vertex, original))
+                .collect();
+            if let Some(chunk) = mesh.chunks.get_mut(&id) {
+                chunk.boundary_vertices.insert(local, peers);
+            }
+        }
+    }
+}
 
-    // Then sync to neighbors
-    chunked_mesh.sync_boundary_vertex(chunk_id, local_vertex_id, new_position);
+/// All chunks sharing at least one vertex with this chunk.
+pub(super) fn neighbor_ids(mesh: &ChunkedMesh, id: ChunkId) -> HashSet<ChunkId> {
+    mesh.chunks
+        .get(&id)
+        .into_iter()
+        .flat_map(|chunk| chunk.boundary_vertices.values().flatten())
+        .map(|peer| peer.chunk_id)
+        .collect()
 }
 
 /// Check if a vertex is on a chunk boundary.

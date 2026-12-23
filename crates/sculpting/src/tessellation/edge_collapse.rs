@@ -41,7 +41,6 @@
 
 use glam::Vec3;
 use painting::half_edge::{FaceId, HalfEdgeId, HalfEdgeMesh, VertexId};
-use std::collections::HashSet;
 
 // =============================================================================
 // Collapse Check Types
@@ -74,8 +73,6 @@ pub enum CollapseRejection {
     OriginOnBoundary,
     /// Destination vertex is on a boundary (ring_vertices != ring_faces)
     DestinationOnBoundary,
-    /// One of the opposite vertices (C or D) is on a boundary
-    OppositeVertexOnBoundary,
     /// Link condition violated - wrong number of common neighbors
     LinkConditionFailed,
     /// Collapse would cause one or more face normals to flip
@@ -91,7 +88,6 @@ impl std::fmt::Display for CollapseRejection {
             Self::InvalidEdge => write!(f, "edge does not exist"),
             Self::OriginOnBoundary => write!(f, "origin vertex is on boundary"),
             Self::DestinationOnBoundary => write!(f, "destination vertex is on boundary"),
-            Self::OppositeVertexOnBoundary => write!(f, "opposite vertex is on boundary"),
             Self::LinkConditionFailed => write!(f, "link condition violated"),
             Self::WouldCauseFlip => write!(f, "would cause face normal flip"),
         }
@@ -144,10 +140,9 @@ fn is_ring_boundary_vertex(mesh: &HalfEdgeMesh, vertex_id: VertexId) -> bool {
 ///
 /// 1. Validate edge exists
 /// 2. Check ring boundary condition for both endpoints
-/// 3. Check ring boundary condition for opposite vertices
+/// 3. If 3+ shared neighbors, suggest edge flip instead
 /// 4. Check link condition (common neighbors count)
-/// 5. If 3+ shared neighbors, suggest edge flip instead
-/// 6. Check for face normal flipping
+/// 5. Check for face normal flipping
 ///
 /// # Returns
 /// - `CollapseCheck::Safe(position)` - Edge can be safely collapsed
@@ -177,56 +172,32 @@ pub fn can_collapse_edge_safe(mesh: &HalfEdgeMesh, edge_id: HalfEdgeId) -> Colla
         return CollapseCheck::Rejected(CollapseRejection::DestinationOnBoundary);
     }
 
-    // ===== PHASE 3: Ring boundary check for opposite vertices =====
-    // Get the third vertices of the adjacent faces (C and D in the diagram)
-    let Some(prev_he) = mesh.half_edge(he.prev) else {
-        return CollapseCheck::Rejected(CollapseRejection::InvalidEdge);
-    };
-    let v_opp1 = prev_he.origin; // Opposite vertex in primary face
+    // The vertices opposite the edge may lie on a boundary. Both endpoints are
+    // interior, so each opposite vertex keeps at least one other face.
 
-    // Check opposite vertex in twin face if it exists
-    if let Some(twin_id) = he.twin {
-        if let Some(twin_he) = mesh.half_edge(twin_id) {
-            if let Some(twin_prev) = mesh.half_edge(twin_he.prev) {
-                let v_opp2 = twin_prev.origin;
+    // ===== PHASE 3: Count common neighbors =====
+    let v1_neighbors = mesh.get_adjacent_vertices(v1_id);
+    let common = mesh
+        .get_adjacent_vertices(v0_id)
+        .into_iter()
+        .filter(|v| *v != v0_id && *v != v1_id && v1_neighbors.contains(v))
+        .count();
 
-                // From SculptGL: check opposite vertices too
-                if is_ring_boundary_vertex(mesh, v_opp1) || is_ring_boundary_vertex(mesh, v_opp2) {
-                    return CollapseCheck::Rejected(CollapseRejection::OppositeVertexOnBoundary);
-                }
-            }
-        }
-    } else if is_ring_boundary_vertex(mesh, v_opp1) {
-        return CollapseCheck::Rejected(CollapseRejection::OppositeVertexOnBoundary);
-    }
-
-    // ===== PHASE 4: Get 1-ring neighbors and check link condition =====
-    let v0_neighbors: HashSet<VertexId> = mesh.get_adjacent_vertices(v0_id).into_iter().collect();
-
-    let v1_neighbors: HashSet<VertexId> = mesh.get_adjacent_vertices(v1_id).into_iter().collect();
-
-    // Find common neighbors (excluding v0 and v1 themselves)
-    let common: HashSet<VertexId> = v0_neighbors
-        .intersection(&v1_neighbors)
-        .copied()
-        .filter(|&v| v != v0_id && v != v1_id)
-        .collect();
-
-    // ===== PHASE 5: Check for edge flip fallback =====
+    // ===== PHASE 4: Check for edge flip fallback =====
     // From SculptGL: if (Utils.intersectionArrays(ring1, ring2).length >= 3) { /* edge flip */ }
-    if common.len() >= 3 {
+    if common >= 3 {
         return CollapseCheck::UseEdgeFlip;
     }
 
-    // ===== PHASE 6: Standard link condition =====
+    // ===== PHASE 5: Standard link condition =====
     let is_boundary = he.twin.is_none();
     let expected_common = if is_boundary { 1 } else { 2 };
 
-    if common.len() != expected_common || !mesh.satisfies_collapse_link(edge_id) {
+    if common != expected_common || !mesh.satisfies_collapse_link(edge_id) {
         return CollapseCheck::Rejected(CollapseRejection::LinkConditionFailed);
     }
 
-    // ===== PHASE 7: Calculate collapse position and check for flips =====
+    // ===== PHASE 6: Calculate collapse position and check for flips =====
     let Some(new_pos) = calculate_collapse_position(mesh, edge_id) else {
         return CollapseCheck::Rejected(CollapseRejection::InvalidEdge);
     };
@@ -264,7 +235,6 @@ pub fn can_collapse_edge(mesh: &HalfEdgeMesh, edge_id: HalfEdgeId) -> bool {
 /// # Preconditions
 /// - Edge satisfies link condition (common neighbors == 2 for interior, 1 for boundary)
 /// - Neither endpoint is a ring boundary vertex
-/// - Neither opposite vertex is a ring boundary vertex
 /// - Collapse would not cause face flipping
 ///
 /// # Postconditions
@@ -393,13 +363,12 @@ pub fn calculate_collapse_position(mesh: &HalfEdgeMesh, edge_id: HalfEdgeId) -> 
 
     let mut neighbor_sum = Vec3::ZERO;
     let mut neighbor_count = 0u32;
-    let mut seen = std::collections::HashSet::new();
 
-    for &neighbor_id in v0_neighbors.iter().chain(v1_neighbors.iter()) {
-        if neighbor_id == v0_id || neighbor_id == v1_id {
-            continue;
-        }
-        if !seen.insert(neighbor_id) {
+    for (i, &neighbor_id) in v0_neighbors.iter().chain(&v1_neighbors).enumerate() {
+        if neighbor_id == v0_id
+            || neighbor_id == v1_id
+            || i >= v0_neighbors.len() && v0_neighbors.contains(&neighbor_id)
+        {
             continue;
         }
         if let Some(neighbor) = mesh.vertex(neighbor_id) {
@@ -443,39 +412,26 @@ pub fn would_cause_flip(mesh: &HalfEdgeMesh, edge_id: HalfEdgeId, new_pos: Vec3)
     let Some(v1) = mesh.get_half_edge_dest(edge_id) else {
         return true;
     };
-    let faces: HashSet<_> = mesh
+    let faces = mesh
         .get_vertex_faces(v0)
         .into_iter()
-        .chain(mesh.get_vertex_faces(v1))
-        .collect();
+        .chain(mesh.get_vertex_faces(v1));
     for face in faces {
-        let vertices = mesh.get_face_vertices(face);
-        if vertices.len() != 3 {
+        let Some(vertices) = mesh.get_triangle_vertices(face) else {
             return true;
-        }
+        };
         // These faces intentionally disappear. Only surviving triangles need a
         // finite, nondegenerate, consistently oriented simulated placement.
         if vertices.contains(&v0) && vertices.contains(&v1) {
             continue;
         }
-        let Some(old): Option<Vec<_>> = vertices
-            .iter()
-            .map(|&id| mesh.vertex(id).map(|v| v.position))
-            .collect()
-        else {
-            return true;
-        };
-        let new: Vec<_> = vertices
-            .iter()
-            .zip(&old)
-            .map(|(&id, &position)| {
-                if id == v0 || id == v1 {
-                    new_pos
-                } else {
-                    position
-                }
-            })
-            .collect();
+        let old = vertices.map(|id| mesh.vertices()[id.0 as usize].position);
+        let mut new = old;
+        for (id, position) in vertices.into_iter().zip(&mut new) {
+            if id == v0 || id == v1 {
+                *position = new_pos;
+            }
+        }
         let old_normal = (old[1] - old[0]).cross(old[2] - old[0]);
         let new_normal = (new[1] - new[0]).cross(new[2] - new[0]);
         if !old_normal.is_finite() || !new_normal.is_finite() || old_normal.dot(new_normal) <= 0.0 {
@@ -533,10 +489,6 @@ mod tests {
         assert_eq!(
             CollapseRejection::DestinationOnBoundary.to_string(),
             "destination vertex is on boundary"
-        );
-        assert_eq!(
-            CollapseRejection::OppositeVertexOnBoundary.to_string(),
-            "opposite vertex is on boundary"
         );
         assert_eq!(
             CollapseRejection::LinkConditionFailed.to_string(),

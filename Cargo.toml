@@ -67,6 +67,16 @@ egui = "=0.36.2"
 [workspace.lints.rust]
 unsafe_code = "warn"
 
+# Brush, projection and sculpt loops touch thousands of texels or vertices per
+# dab. Unoptimized, one large dab takes longer than a tenth of a second, so
+# development runs optimize the crates that hold these loops.
+[profile.dev.package.painting]
+opt-level = 3
+[profile.dev.package.sculpting]
+opt-level = 3
+[profile.dev.package.pentimento-scene]
+opt-level = 2
+
 [profile.release]
 lto = true
 codegen-units = 1

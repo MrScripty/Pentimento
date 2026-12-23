@@ -16,8 +16,9 @@
   sides of a UV seam. Splits interpolate UVs separately on each side; partition,
   merge, compaction and render export carry the corner values. Collapse touching
   a UV-seam vertex and flip across a UV seam are conservatively rejected.
-  This does not introduce general custom-attribute, UV1, material-slot, or
-  split-normal preservation.
+  Split normals are kept as hard vertices, see [sculpt safety](sculpt-safety.md).
+  This does not introduce general custom-attribute, UV1 or material-slot
+  preservation.
 - Complete manifold checking builds each vertex link from every live face,
   independently of an outgoing-half-edge traversal. An interior link must be
   one cycle and a boundary link one path. Boundaries and valence greater than
@@ -29,16 +30,17 @@
 - Triangle collapse checks the full simplicial link condition, including shared
   link edges (the tetrahedron counterexample). Placement prediction inspects
   surviving faces at both endpoints and rejects zero-area, flipped or non-finite
-  results. Local twin pairing is restored before the next operation.
+  results. Rejection skips that edge; it does not end the stroke. Local twin
+  pairing is restored before the next operation.
 - Render vertices are face corners, not topological vertices. Export supplies a
-  render-to-topology mapping. Scene synchronization composes it with chunk IDs
-  and patches every render copy during position-only updates, preserving UVs.
-- Pipeline Smooth and autosmooth gather the complete global vertex one-ring
-  across chunks, compute targets from one position snapshot with stable ID
-  ordering, and write the same target to every local copy. They change positions
-  without changing topology, identity maps or UV charts. Autosmooth derives its
-  tangent normal from all incident geometric face normals, retaining the existing
-  sharp-feature gate; imported/custom vertex normals do not steer this pass.
+  render-to-topology mapping. While sculpting, `RenderMesh` keeps one segment per
+  chunk and patches every render copy of a moved vertex, preserving UVs. Its
+  buffers depend only on the current chunks, so Undo restores the asset exactly.
+- Every tool gathers its vertices once per global vertex across chunks, with
+  sums in a stable ID order, and writes the same target to every local copy. The
+  result does not depend on the partition. Smooth and autosmooth use complete
+  one-rings and one position snapshot per pass; they change positions without
+  changing topology, identity maps or UV charts.
 - Deformation accounting uses actual position changes. Normal refresh covers
   every vertex of changed faces, including unmoved neighbors outside the brush
   query, and shared-normal changes mark their chunks for render synchronization.
@@ -54,18 +56,12 @@ smoothing produces identical global positions for those fixtures. A sequence of
 twelve overlapping Smooth/Push/Grab strokes, with three dabs per stroke, checks
 global position equality, unchanged complete topology/UV/identity state, and
 exact validated Undo/Redo endpoints in both partitions. Separate tests cover
-no-op redo retention, rejected collapsing Smooth rollback/replay suppression,
+no-op redo retention, strokes that collapse or invert faces,
 normal refresh outside the moved query and normal-only dirty chunks.
 
-These are CPU pipeline results. Each smoothing pass scans all mesh faces and
-resolves selected global vertex targets in each chunk; temporary storage holds
-selected one-rings and targets and can grow with the brush footprint. The existing bounded history snapshot
-accounting is unchanged and does not bound these working buffers or process RSS.
-Other primary tools retain their existing chunk-local behavior, including
-Flatten's local plane estimate. This work does not claim identical rendered
-normals across partitions, general continuous collision detection, native UI
-qualification or interactive performance. The safety predicates and tolerances
-remain unchanged.
+These are CPU pipeline results. Temporary storage holds the vertices under the
+brush with their one-rings. Stroke acceptance rules and costs are described in
+[sculpt-safety.md](sculpt-safety.md).
 
 ## Reproducible CPU verification
 

@@ -15,7 +15,7 @@ pub enum DeformationType {
     Push = 0,
     /// Pull vertices toward brush center
     Pull = 1,
-    /// Move vertices along stroke direction
+    /// Drag the pressed area with the cursor
     Grab = 2,
     /// Smooth vertex positions with neighbors
     Smooth = 3,
@@ -48,7 +48,7 @@ pub struct SculptStrokeHeader {
     pub base_radius: u32,
     /// Brush strength 0-255
     pub strength: u8,
-    /// Reserved flags
+    /// Bit 0: the tool was reversed. Other bits are reserved.
     pub flags: u8,
     /// Base position for delta compression (fixed-point ×1000)
     pub base_x: i32,
@@ -130,8 +130,8 @@ pub struct SculptStrokePacket {
 /// Which tessellation algorithm to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TessellationMode {
-    /// Legacy: per-edge screen-space length evaluation.
-    /// Splits edges that appear too long on screen, collapses edges that are too short.
+    /// Edge length in screen pixels at the brush. Splits edges that would appear
+    /// too long, collapses edges that would appear too short.
     #[default]
     ScreenSpace,
     /// Budget + curvature: global vertex budget from render camera pixel coverage,
@@ -184,13 +184,12 @@ pub struct TessellationConfig {
     pub min_faces: usize,
     /// Maximum faces per chunk - hard safety limit on total mesh size (default: 50000)
     pub max_faces_per_chunk: usize,
-    /// Maximum tessellation iterations per dab (default: 3).
-    /// Each iteration runs a full split+collapse pass. Iterating allows edges
-    /// created by splits to be evaluated and further refined.
+    /// Maximum split passes per dab (default: 16).
+    /// Every pass halves the edges created by the previous one, and refining stops
+    /// as soon as no edge is too long.
     pub max_tessellation_iterations: usize,
-    /// Maximum edge splits per pass (default: 200).
-    /// Prevents runaway mesh growth from a single dab by capping how many
-    /// edges can be split in one split pass.
+    /// Maximum edge splits per pass (default: 2048).
+    /// Bounds the time of a single dab; the next dab continues refining.
     pub max_splits_per_pass: usize,
     /// Whether edge collapse is enabled.
     ///
@@ -217,8 +216,8 @@ impl Default for TessellationConfig {
             // Shared
             min_faces: 4,
             max_faces_per_chunk: 50000,
-            max_tessellation_iterations: 3,
-            max_splits_per_pass: 200,
+            max_tessellation_iterations: 16,
+            max_splits_per_pass: 2048,
             collapse_enabled: true,
         }
     }
@@ -226,36 +225,28 @@ impl Default for TessellationConfig {
 
 /// Configuration for mesh chunk sizing.
 ///
+/// A chunk is the unit of copying, scanning and uploading during a stroke. Smaller
+/// chunks follow the brush more closely but add seam vertices.
+///
 /// Values are configurable and should not be treated as magic numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkConfig {
-    /// Below this face count, consider merging with neighbor (default: 5000)
+    /// Below this face count, consider merging with neighbor (default: 500)
     pub min_faces: usize,
-    /// Above this face count, consider splitting (default: 15000)
+    /// Above this face count, consider splitting (default: 3000)
     pub max_faces: usize,
-    /// Ideal working size (default: 10000)
+    /// Ideal working size (default: 1500)
     pub target_faces: usize,
 }
 
 impl Default for ChunkConfig {
     fn default() -> Self {
         Self {
-            min_faces: 5000,
-            max_faces: 15000,
-            target_faces: 10000,
+            min_faces: 500,
+            max_faces: 3000,
+            target_faces: 1500,
         }
     }
-}
-
-/// Action determined by tessellation evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TessellationAction {
-    /// Edge should be split (subdivided)
-    Split,
-    /// Edge should be collapsed (merged)
-    Collapse,
-    /// No action needed
-    None,
 }
 
 #[cfg(test)]

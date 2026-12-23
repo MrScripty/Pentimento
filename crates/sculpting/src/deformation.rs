@@ -1,709 +1,357 @@
-//! Vertex deformation algorithms for sculpting.
+//! Displacement of the vertices under a dab.
 //!
-//! This module provides the core deformation functions that modify vertex
-//! positions based on brush input. Each deformation type has different
-//! behavior and may require different context (e.g., neighboring vertices
-//! for smoothing).
+//! Each tool is a pure function from the brush samples to target positions, in
+//! mesh-local units. Two rules hold for every tool:
+//!
+//! - Displacement is proportional to the brush radius, so a tool feels the same on
+//!   a millimetre-sized model and a hundred-metre one.
+//! - A dab moves in proportion to the travel it covers (its spacing), so a stroke
+//!   has the same effect however densely its dabs are placed.
 
-use glam::Vec3;
-use painting::half_edge::{HalfEdgeMesh, VertexId};
-use std::collections::{BTreeMap, HashMap};
-
-use crate::brush::{DabResult, FalloffCurve};
-use crate::chunking::{ChunkId, ChunkedMesh};
-use crate::spatial::VertexOctree;
+use crate::region::Sample;
 use crate::types::DeformationType;
+use glam::{DVec3, Vec3};
 
-/// Context for applying deformations.
-///
-/// Contains all the data needed to apply a dab to a mesh.
-pub struct DeformationContext<'a> {
-    /// The mesh being deformed
-    pub mesh: &'a mut HalfEdgeMesh,
-    /// Spatial index for fast vertex queries
-    pub octree: &'a VertexOctree,
-    /// Falloff curve for this brush
-    pub falloff: FalloffCurve,
-    /// Direction of stroke movement (for grab/crease)
-    pub stroke_direction: Option<Vec3>,
-    /// Previous dab position (for grab)
-    pub previous_position: Option<Vec3>,
-}
+/// Spacing at which the tool rates below are expressed.
+const REFERENCE_SPACING: f32 = 0.25;
+/// Largest displacement of one full-strength dab, as a fraction of the radius.
+const DISPLACEMENT_RATE: f32 = 0.1;
+/// Fractions of the remaining distance covered by one full-strength dab.
+const PULL_RATE: f32 = 0.3;
+const PINCH_RATE: f32 = 0.25;
+const FLATTEN_RATE: f32 = 0.6;
+/// Smoothing passes of one full-strength dab.
+const SMOOTH_PASSES: f32 = 4.0;
+/// One pass moves at most this far toward the neighbor mean. A full step can
+/// oscillate between two alternating states on regular grids.
+const SMOOTH_STEP: f32 = 0.8;
 
-/// Result of applying a dab.
-#[derive(Debug, Default)]
-pub struct DeformationResult {
-    /// Vertices that were modified
-    pub modified_vertices: Vec<VertexId>,
-    /// Original positions before modification (for undo)
-    pub original_positions: HashMap<VertexId, Vec3>,
-}
-
-/// Apply a dab to the mesh, modifying vertex positions.
-///
-/// Returns the list of modified vertices and their original positions.
-pub fn apply_dab(ctx: &mut DeformationContext<'_>, dab: &DabResult) -> DeformationResult {
-    // Query vertices within brush radius
-    let affected_vertices = ctx.octree.query_sphere(dab.position, dab.radius);
-
-    if affected_vertices.is_empty() {
-        return DeformationResult::default();
-    }
-
-    // Store original positions for undo
-    let mut original_positions = HashMap::new();
-    for &vertex_id in &affected_vertices {
-        if let Some(vertex) = ctx.mesh.vertex(vertex_id) {
-            original_positions.insert(vertex_id, vertex.position);
-        }
-    }
-
-    // The actual deformation is dispatched by type through apply_deformation()
-    // This function just prepares the context and returns affected vertices
-
-    DeformationResult {
-        modified_vertices: affected_vertices,
-        original_positions,
-    }
-}
-
-/// Information about a dab for deformation functions.
+/// One dab, in mesh-local space.
 #[derive(Debug, Clone, Copy)]
 pub struct DabInfo {
     pub position: Vec3,
     pub normal: Vec3,
     pub radius: f32,
+    /// 0 to 1.
     pub strength: f32,
-    pub hardness: f32,
+    /// Distance between dabs as a fraction of the radius; 0 for one dab per input.
+    pub spacing: f32,
+    /// Direction of stroke travel, unknown for the first dab.
+    pub direction: Option<Vec3>,
+    /// Reverse the tool (carve instead of raise, spread instead of gather).
+    pub invert: bool,
 }
 
-/// Apply push deformation - moves vertices along surface normal.
-pub fn apply_push(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Use dab normal (surface normal at brush hit point) for direction.
-        // All vertices move in the same direction rather than per-vertex outward,
-        // which prevents cube corners from flying off along diagonal averaged normals.
-        let direction = dab.normal.normalize_or_zero();
-        let displacement = direction * strength * 0.1; // Scale factor for reasonable movement
-
-        original_positions.insert(vertex_id, vertex.position);
-        let new_pos = vertex.position + displacement;
-        mesh.set_vertex_position(vertex_id, new_pos);
+impl DabInfo {
+    fn strength(&self) -> f32 {
+        self.strength.clamp(0.0, 1.0)
     }
 
-    original_positions
-}
-
-/// Apply pull deformation - moves vertices toward brush center.
-pub fn apply_pull(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Direction toward brush center
-        let direction = (dab.position - vertex.position).normalize_or_zero();
-        let displacement = direction * strength * 0.1;
-
-        original_positions.insert(vertex_id, vertex.position);
-        let new_pos = vertex.position + displacement;
-        mesh.set_vertex_position(vertex_id, new_pos);
-    }
-
-    original_positions
-}
-
-/// Apply grab deformation - moves vertices along stroke direction.
-pub fn apply_grab(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-    stroke_delta: Vec3,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Move along stroke direction
-        let displacement = stroke_delta * strength;
-
-        original_positions.insert(vertex_id, vertex.position);
-        let new_pos = vertex.position + displacement;
-        mesh.set_vertex_position(vertex_id, new_pos);
-    }
-
-    original_positions
-}
-
-/// Apply smooth deformation - averages vertex positions with neighbors.
-pub fn apply_smooth(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-) -> HashMap<VertexId, Vec3> {
-    // First pass: calculate target positions without modifying
-    let mut target_positions: HashMap<VertexId, Vec3> = HashMap::new();
-    let mut original_positions = HashMap::new();
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        // Get neighboring vertices
-        let neighbors = mesh.get_adjacent_vertices(vertex_id);
-        if neighbors.is_empty() {
-            continue;
-        }
-
-        // Calculate average position of neighbors
-        let mut avg_pos = Vec3::ZERO;
-        let mut count = 0;
-        for neighbor_id in neighbors {
-            if let Some(neighbor) = mesh.vertex(neighbor_id) {
-                avg_pos += neighbor.position;
-                count += 1;
-            }
-        }
-
-        if count == 0 {
-            continue;
-        }
-
-        avg_pos /= count as f32;
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Blend toward average
-        let current_pos = vertex.position;
-        let new_pos = current_pos.lerp(avg_pos, strength);
-
-        original_positions.insert(vertex_id, current_pos);
-        target_positions.insert(vertex_id, new_pos);
-    }
-
-    // Second pass: apply all modifications
-    for (vertex_id, new_pos) in target_positions {
-        mesh.set_vertex_position(vertex_id, new_pos);
-    }
-
-    original_positions
-}
-
-/// Apply tangent-plane-projected Laplacian smooth to dampen dab ripples.
-///
-/// For each affected vertex: compute neighbor average, project the offset
-/// onto the tangent plane (strip normal component), blend with configurable
-/// strength. Two-pass: compute all targets first, then apply.
-pub fn apply_autosmooth(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-    autosmooth_strength: f32,
-) {
-    if autosmooth_strength <= 0.0 || vertices.is_empty() {
-        return;
-    }
-
-    // Pass 1: compute target positions without modifying mesh
-    let mut targets: Vec<(VertexId, Vec3)> = Vec::new();
-
-    for &vid in vertices {
-        let Some(vertex) = mesh.vertex(vid) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        // Skip vertices at sharp features where the vertex normal disagrees
-        // significantly with the brush surface normal. At cube edges/corners,
-        // the averaged vertex normal is diagonal and the tangent-plane projection
-        // would move vertices in wrong directions.
-        let normal = vertex.normal.normalize_or_zero();
-        let dab_dir = dab.normal.normalize_or_zero();
-        if normal.dot(dab_dir) < 0.3 {
-            continue;
-        }
-
-        let neighbors = mesh.get_adjacent_vertices(vid);
-        if neighbors.is_empty() {
-            continue;
-        }
-
-        // Compute average neighbor position (Laplacian target)
-        let mut avg = Vec3::ZERO;
-        let mut count = 0;
-        for nid in neighbors {
-            if let Some(n) = mesh.vertex(nid) {
-                avg += n.position;
-                count += 1;
-            }
-        }
-        if count == 0 {
-            continue;
-        }
-        avg /= count as f32;
-
-        // Laplacian offset projected onto tangent plane
-        let offset = avg - vertex.position;
-        let normal = vertex.normal.normalize_or_zero();
-        let tangent_offset = offset - normal * offset.dot(normal);
-
-        // Scale by falloff and autosmooth strength
-        let normalized_dist = distance / dab.radius;
-        let effective =
-            falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * autosmooth_strength;
-
-        targets.push((vid, vertex.position + tangent_offset * effective));
-    }
-
-    // Pass 2: apply all modifications
-    for (vid, pos) in targets {
-        mesh.set_vertex_position(vid, pos);
-    }
-}
-
-pub(crate) enum SmoothingPass {
-    Smooth,
-    Autosmooth(f32),
-}
-
-/// Pipeline smoothing must use the full global one-ring, rather than a chunk's
-/// truncated fan. Read one position snapshot, order contributions by stable IDs,
-/// then scatter each computed target to every local copy. UV charts are untouched.
-/// Called only after the pipeline has admitted the complete triangular topology.
-pub(crate) fn apply_chunked_smoothing(
-    mesh: &mut ChunkedMesh,
-    affected: &HashMap<ChunkId, Vec<VertexId>>,
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-    pass: SmoothingPass,
-) -> HashMap<ChunkId, Vec<VertexId>> {
-    struct Ring {
-        position: Vec3,
-        neighbors: BTreeMap<u32, Vec3>,
-        normals: BTreeMap<[u32; 3], Vec3>,
-    }
-    let mut rings = BTreeMap::<u32, Ring>::new();
-    for (chunk_id, vertices) in affected {
-        let chunk = &mesh.chunks[chunk_id];
-        for &local in vertices {
-            let position = chunk.mesh.vertex(local).unwrap().position;
-            if position.distance(dab.position) <= dab.radius {
-                rings
-                    .entry(chunk.local_to_original[&local].0)
-                    .or_insert(Ring {
-                        position,
-                        neighbors: BTreeMap::new(),
-                        normals: BTreeMap::new(),
-                    });
-            }
-        }
-    }
-    // Scan all incident faces, including chunks with no selected vertex query.
-    // Scratch storage covers selected one-rings, not a merged full-mesh clone.
-    for chunk in mesh.chunks.values() {
-        for face in chunk.mesh.faces() {
-            let Some(vertices) = chunk.mesh.get_triangle_vertices(face.id) else {
-                continue;
-            };
-            let mut ids = vertices.map(|local| chunk.local_to_original[&local].0);
-            if ids.iter().all(|id| !rings.contains_key(id)) {
-                continue;
-            }
-            let mut positions = vertices.map(|local| chunk.mesh.vertex(local).unwrap().position);
-            let first = (0..3).min_by_key(|&index| ids[index]).unwrap();
-            ids.rotate_left(first);
-            positions.rotate_left(first);
-            let normal = (positions[1] - positions[0])
-                .cross(positions[2] - positions[0])
-                .normalize_or_zero();
-            for index in 0..3 {
-                if let Some(ring) = rings.get_mut(&ids[index]) {
-                    for other in [(index + 1) % 3, (index + 2) % 3] {
-                        ring.neighbors.insert(ids[other], positions[other]);
-                    }
-                    ring.normals.insert(ids, normal);
-                }
-            }
-        }
-    }
-    let mut targets = BTreeMap::new();
-    for (global, ring) in rings {
-        if ring.neighbors.is_empty() {
-            continue;
-        }
-        let average = ring.neighbors.values().copied().sum::<Vec3>() / ring.neighbors.len() as f32;
-        let weight = falloff.evaluate_with_hardness(
-            ring.position.distance(dab.position) / dab.radius,
-            dab.hardness,
-        );
-        let target = match pass {
-            SmoothingPass::Smooth => ring.position.lerp(average, weight * dab.strength),
-            SmoothingPass::Autosmooth(strength) => {
-                // Match the existing sharp-feature gate and tangent projection,
-                // using all incident faces from this position snapshot.
-                let normal = ring
-                    .normals
-                    .values()
-                    .copied()
-                    .sum::<Vec3>()
-                    .normalize_or_zero();
-                if normal.dot(dab.normal.normalize_or_zero()) < 0.3 {
-                    continue;
-                }
-                let offset = average - ring.position;
-                ring.position + (offset - normal * offset.dot(normal)) * (weight * strength)
-            }
-        };
-        targets.insert(global, target);
-    }
-    let mut changed = HashMap::new();
-    for (&id, chunk) in &mut mesh.chunks {
-        for (&global, &target) in &targets {
-            if let Some(&local) = chunk.original_to_local.get(&VertexId(global))
-                && chunk.mesh.vertex(local).unwrap().position != target
-            {
-                chunk.mesh.set_vertex_position(local, target);
-                changed.entry(id).or_insert_with(Vec::new).push(local);
-            }
-        }
-    }
-    changed
-}
-
-/// Apply flatten deformation - moves vertices toward average plane.
-pub fn apply_flatten(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    if vertices.is_empty() {
-        return original_positions;
-    }
-
-    // Calculate average plane from affected vertices
-    let mut avg_pos = Vec3::ZERO;
-    let mut avg_normal = Vec3::ZERO;
-    let mut count = 0;
-
-    for &vertex_id in vertices {
-        if let Some(vertex) = mesh.vertex(vertex_id) {
-            let distance = vertex.position.distance(dab.position);
-            if distance <= dab.radius {
-                avg_pos += vertex.position;
-                avg_normal += vertex.normal;
-                count += 1;
-            }
-        }
-    }
-
-    if count == 0 {
-        return original_positions;
-    }
-
-    avg_pos /= count as f32;
-    let plane_normal = avg_normal.normalize_or_zero();
-
-    // Use dab normal as plane normal if no average normal
-    let plane_normal = if plane_normal.length_squared() > 0.01 {
-        plane_normal
-    } else {
-        dab.normal
-    };
-
-    // Project vertices onto the plane
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Project onto plane
-        let to_vertex = vertex.position - avg_pos;
-        let dist_to_plane = to_vertex.dot(plane_normal);
-        let projected = vertex.position - plane_normal * dist_to_plane;
-
-        // Blend toward projected position
-        let new_pos = vertex.position.lerp(projected, strength);
-
-        original_positions.insert(vertex_id, vertex.position);
-        mesh.set_vertex_position(vertex_id, new_pos);
-    }
-
-    original_positions
-}
-
-/// Apply inflate deformation - moves vertices along their own normals.
-pub fn apply_inflate(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Move along vertex's own normal
-        let direction = vertex.normal.normalize_or_zero();
-        let displacement = direction * strength * 0.1;
-
-        original_positions.insert(vertex_id, vertex.position);
-        let new_pos = vertex.position + displacement;
-        mesh.set_vertex_position(vertex_id, new_pos);
-    }
-
-    original_positions
-}
-
-/// Apply pinch deformation - moves vertices toward brush center (XZ plane).
-pub fn apply_pinch(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Direction toward brush center, but projected onto tangent plane
-        let to_center = dab.position - vertex.position;
-
-        // Project onto tangent plane (remove normal component)
-        let normal = vertex.normal.normalize_or_zero();
-        let tangent_dir = to_center - normal * to_center.dot(normal);
-        let tangent_dir = tangent_dir.normalize_or_zero();
-
-        let displacement = tangent_dir * strength * 0.1;
-
-        original_positions.insert(vertex_id, vertex.position);
-        let new_pos = vertex.position + displacement;
-        mesh.set_vertex_position(vertex_id, new_pos);
-    }
-
-    original_positions
-}
-
-/// Apply crease deformation - creates a groove along stroke path.
-pub fn apply_crease(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    falloff: FalloffCurve,
-    stroke_direction: Vec3,
-) -> HashMap<VertexId, Vec3> {
-    let mut original_positions = HashMap::new();
-
-    let stroke_dir = stroke_direction.normalize_or_zero();
-    if stroke_dir.length_squared() < 0.01 {
-        return original_positions;
-    }
-
-    for &vertex_id in vertices {
-        let Some(vertex) = mesh.vertex(vertex_id) else {
-            continue;
-        };
-
-        let distance = vertex.position.distance(dab.position);
-        if distance > dab.radius {
-            continue;
-        }
-
-        let normalized_dist = distance / dab.radius;
-        let strength = falloff.evaluate_with_hardness(normalized_dist, dab.hardness) * dab.strength;
-
-        // Calculate perpendicular distance from stroke line
-        let to_vertex = vertex.position - dab.position;
-        let along_stroke = to_vertex.dot(stroke_dir);
-        let perpendicular = to_vertex - stroke_dir * along_stroke;
-        let perp_dist = perpendicular.length();
-
-        // Pinch toward the stroke line and push down
-        let pinch_strength = if perp_dist > 0.001 {
-            let perp_normalized = perp_dist / (dab.radius * 0.5);
-            (1.0 - perp_normalized.min(1.0)) * strength
+    /// Travel covered by this dab relative to the reference spacing.
+    fn travel(&self) -> f32 {
+        if self.spacing > 0.0 {
+            self.spacing / REFERENCE_SPACING
         } else {
-            strength
-        };
-
-        // Move toward stroke line (pinch) and down (crease)
-        let pinch_dir = -perpendicular.normalize_or_zero();
-        let down_dir = -dab.normal;
-
-        let displacement = pinch_dir * pinch_strength * 0.05 + down_dir * strength * 0.05;
-
-        original_positions.insert(vertex_id, vertex.position);
-        let new_pos = vertex.position + displacement;
-        mesh.set_vertex_position(vertex_id, new_pos);
+            1.0
+        }
     }
 
-    original_positions
+    /// Distance moved at the brush center by the displacing tools.
+    fn displacement(&self) -> f32 {
+        let sign = if self.invert { -1.0 } else { 1.0 };
+        sign * DISPLACEMENT_RATE * self.radius * self.strength() * self.travel()
+    }
+
+    /// Part of the remaining distance covered by a converging tool. Repeated
+    /// partial steps compose, so this never overshoots at any spacing.
+    fn fraction(&self, rate: f32, weight: f32) -> f32 {
+        1.0 - (1.0 - rate * self.strength() * weight).powf(self.travel())
+    }
 }
 
-/// Apply deformation based on type.
-pub fn apply_deformation(
-    mesh: &mut HalfEdgeMesh,
-    vertices: &[VertexId],
-    dab: &DabInfo,
-    deformation_type: DeformationType,
-    falloff: FalloffCurve,
-    stroke_direction: Option<Vec3>,
-    stroke_delta: Option<Vec3>,
-) -> HashMap<VertexId, Vec3> {
-    match deformation_type {
-        DeformationType::Push => apply_push(mesh, vertices, dab, falloff),
-        DeformationType::Pull => apply_pull(mesh, vertices, dab, falloff),
-        DeformationType::Grab => {
-            let delta = stroke_delta.unwrap_or(Vec3::ZERO);
-            apply_grab(mesh, vertices, dab, falloff, delta)
-        }
-        DeformationType::Smooth => apply_smooth(mesh, vertices, dab, falloff),
-        DeformationType::Flatten => apply_flatten(mesh, vertices, dab, falloff),
-        DeformationType::Inflate => apply_inflate(mesh, vertices, dab, falloff),
-        DeformationType::Pinch => apply_pinch(mesh, vertices, dab, falloff),
-        DeformationType::Crease => {
-            let direction = stroke_direction.unwrap_or(Vec3::X);
-            apply_crease(mesh, vertices, dab, falloff, direction)
+/// Weighted center and normal of the surface under the brush.
+///
+/// One triangle normal is noisy on detailed surfaces; the average follows the
+/// shape at the scale of the brush. The far side of a thin part does not count.
+pub(crate) fn area_plane(samples: &[Sample], dab: &DabInfo) -> (Vec3, Vec3) {
+    let facing = dab.normal.normalize_or_zero();
+    let total: DVec3 = samples
+        .iter()
+        .map(|s| s.normal.as_dvec3() * f64::from(s.weight))
+        .sum();
+    // A dab normal opposing the surface is a deliberate inward stroke.
+    let side = if total.as_vec3().dot(facing) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let (mut center, mut normal, mut weight) = (DVec3::ZERO, DVec3::ZERO, 0.0);
+    for sample in samples {
+        if sample.normal.dot(facing) * side > 0.0 {
+            let w = f64::from(sample.weight);
+            center += sample.position.as_dvec3() * w;
+            normal += sample.normal.as_dvec3() * w;
+            weight += w;
         }
     }
+    let normal = (normal.as_vec3() * side).try_normalize().unwrap_or(facing);
+    let center = if weight > 0.0 {
+        (center / weight).as_vec3()
+    } else {
+        dab.position
+    };
+    (center, normal)
+}
+
+/// Target position of every sample, or `None` for tools which are not a function
+/// of single samples: Smooth needs neighbors and Grab the stroke's drag.
+pub(crate) fn displace(
+    tool: DeformationType,
+    dab: &DabInfo,
+    samples: &[Sample],
+) -> Option<Vec<Vec3>> {
+    let each = |target: &dyn Fn(&Sample) -> Vec3| Some(samples.iter().map(target).collect());
+    // Spreading steps away from the center grow, so they are limited like a
+    // displacement instead of a fraction of the distance.
+    let limit = dab.displacement().abs();
+    let converge = |offset: Vec3, fraction: f32, weight: f32| {
+        if dab.invert {
+            -(offset * fraction).clamp_length_max(limit * weight)
+        } else {
+            offset * fraction
+        }
+    };
+    match tool {
+        DeformationType::Push => {
+            let (_, normal) = area_plane(samples, dab);
+            let step = normal * dab.displacement();
+            each(&|s| s.position + step * s.weight)
+        }
+        DeformationType::Inflate => {
+            let step = dab.displacement();
+            each(&|s| s.position + s.normal.normalize_or_zero() * (step * s.weight))
+        }
+        DeformationType::Pull => each(&|s| {
+            let offset = dab.position - s.position;
+            s.position + converge(offset, dab.fraction(PULL_RATE, s.weight), s.weight)
+        }),
+        DeformationType::Pinch => {
+            let (_, normal) = area_plane(samples, dab);
+            each(&|s| {
+                let offset = perpendicular(dab.position - s.position, normal);
+                s.position + converge(offset, dab.fraction(PINCH_RATE, s.weight), s.weight)
+            })
+        }
+        DeformationType::Flatten => {
+            let (center, normal) = area_plane(samples, dab);
+            each(&|s| {
+                let offset = normal * (center - s.position).dot(normal);
+                s.position + converge(offset, dab.fraction(FLATTEN_RATE, s.weight), s.weight)
+            })
+        }
+        DeformationType::Crease => {
+            let (_, normal) = area_plane(samples, dab);
+            let depth = normal * -dab.displacement();
+            let along = dab
+                .direction
+                .map(|d| perpendicular(d, normal))
+                .and_then(Vec3::try_normalize);
+            each(&|s| {
+                // Gather toward the stroke line so the groove stays sharp. The
+                // first dab has no line yet and gathers toward its center.
+                let mut offset = perpendicular(dab.position - s.position, normal);
+                if let Some(along) = along {
+                    offset = perpendicular(offset, along);
+                }
+                s.position + depth * s.weight + offset * dab.fraction(PINCH_RATE, s.weight)
+            })
+        }
+        DeformationType::Smooth | DeformationType::Grab => None,
+    }
+}
+
+/// Step toward the neighbor mean for each smoothing pass of a Smooth dab.
+pub(crate) fn smooth_steps(dab: &DabInfo) -> (usize, f32) {
+    let amount = SMOOTH_PASSES * dab.strength() * dab.travel();
+    let passes = amount.ceil().clamp(0.0, 2.0 * SMOOTH_PASSES);
+    if passes == 0.0 {
+        return (0, 0.0);
+    }
+    (passes as usize, (amount / passes).min(1.0) * SMOOTH_STEP)
+}
+
+/// Step toward the neighbor mean for the single pass following another tool. It
+/// scales with that tool's strength, so light strokes stay visible.
+pub(crate) fn autosmooth_step(dab: &DabInfo, autosmooth: f32) -> f32 {
+    dab.fraction(SMOOTH_STEP * autosmooth.clamp(0.0, 1.0), 1.0)
+}
+
+/// The part of `v` perpendicular to a unit axis; a zero axis removes nothing.
+fn perpendicular(v: Vec3, axis: Vec3) -> Vec3 {
+    v - axis * v.dot(axis)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn grab_respects_strength_including_zero() {
-        let mut mesh =
-            HalfEdgeMesh::from_raw(Vec::new(), Vec::new(), Vec::new(), Default::default());
-        let vertex = mesh.add_vertex(Vec3::ZERO, Vec3::Y, None);
-        let mut dab = DabInfo {
+    /// A flat grid in the XY plane with a slight bump, facing +Z.
+    fn samples(radius: f32) -> Vec<Sample> {
+        let mut samples = Vec::new();
+        for x in -10..=10 {
+            for y in -10..=10 {
+                let p = Vec3::new(x as f32, y as f32, 0.0) * 0.1;
+                if p.length() <= 1.0 {
+                    let height = 0.05 * (x as f32 * 0.7).sin();
+                    samples.push(Sample {
+                        position: (p + Vec3::Z * height) * radius,
+                        normal: Vec3::Z,
+                        weight: 1.0 - p.length(),
+                    });
+                }
+            }
+        }
+        samples
+    }
+
+    fn dab(radius: f32) -> DabInfo {
+        DabInfo {
             position: Vec3::ZERO,
-            normal: Vec3::Y,
-            radius: 1.0,
-            strength: 0.0,
-            hardness: 1.0,
+            normal: Vec3::Z,
+            radius,
+            strength: 1.0,
+            spacing: 0.25,
+            direction: Some(Vec3::X),
+            invert: false,
+        }
+    }
+
+    const TOOLS: [DeformationType; 6] = [
+        DeformationType::Push,
+        DeformationType::Pull,
+        DeformationType::Flatten,
+        DeformationType::Inflate,
+        DeformationType::Pinch,
+        DeformationType::Crease,
+    ];
+
+    #[test]
+    fn displacement_scales_with_the_brush_and_is_bounded() {
+        for tool in TOOLS {
+            for invert in [false, true] {
+                let unit = samples(1.0);
+                let reference = displace(tool, &DabInfo { invert, ..dab(1.0) }, &unit).unwrap();
+                for radius in [1e-3, 1e3] {
+                    let scaled = samples(radius);
+                    let moved = displace(
+                        tool,
+                        &DabInfo {
+                            invert,
+                            ..dab(radius)
+                        },
+                        &scaled,
+                    )
+                    .unwrap();
+                    for (a, b) in reference.iter().zip(&moved) {
+                        assert!(
+                            a.distance(*b / radius) < 1e-4,
+                            "{tool:?} invert={invert} radius={radius}"
+                        );
+                    }
+                }
+                for (sample, target) in unit.iter().zip(&reference) {
+                    assert!(sample.position.distance(*target) < 0.35, "{tool:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stroke_effect_does_not_depend_on_spacing() {
+        for tool in TOOLS {
+            let mut results = Vec::new();
+            for divisions in [1, 5] {
+                let mut samples = samples(1.0);
+                let dab = DabInfo {
+                    spacing: 0.25 / divisions as f32,
+                    ..dab(1.0)
+                };
+                for _ in 0..4 * divisions {
+                    let targets = displace(tool, &dab, &samples).unwrap();
+                    for (sample, target) in samples.iter_mut().zip(targets) {
+                        sample.position = target;
+                    }
+                }
+                results.push(samples);
+            }
+            for (a, b) in results[0].iter().zip(&results[1]) {
+                assert!(
+                    a.position.distance(b.position) < 0.02,
+                    "{tool:?}: {} vs {}",
+                    a.position,
+                    b.position
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tools_do_what_their_descriptions_say() {
+        let samples = samples(1.0);
+        let run = |tool, invert| displace(tool, &DabInfo { invert, ..dab(1.0) }, &samples).unwrap();
+        let height_spread = |points: &[Vec3]| {
+            points
+                .iter()
+                .zip(&samples)
+                .filter(|(_, s)| s.weight > 0.5)
+                .map(|(p, _)| p.z.abs())
+                .fold(0.0, f32::max)
         };
-        apply_grab(&mut mesh, &[vertex], &dab, FalloffCurve::Constant, Vec3::X);
-        assert_eq!(mesh.vertex(vertex).unwrap().position, Vec3::ZERO);
-        dab.strength = 0.25;
-        apply_grab(&mut mesh, &[vertex], &dab, FalloffCurve::Constant, Vec3::X);
-        assert_eq!(mesh.vertex(vertex).unwrap().position, Vec3::X * 0.25);
+        let before: Vec<_> = samples.iter().map(|s| s.position).collect();
+        let radial =
+            |points: &[Vec3]| -> f32 { points.iter().map(|p| p.truncate().length()).sum::<f32>() };
+        for (i, sample) in samples.iter().enumerate().filter(|(_, s)| s.weight > 0.01) {
+            let p = sample.position;
+            assert!(run(DeformationType::Push, false)[i].z > p.z);
+            assert!(run(DeformationType::Push, true)[i].z < p.z);
+            assert!(run(DeformationType::Inflate, false)[i].z > p.z);
+            assert!(run(DeformationType::Crease, false)[i].z < p.z);
+            assert!(run(DeformationType::Crease, true)[i].z > p.z);
+            assert!(run(DeformationType::Pull, false)[i].length() <= p.length());
+            // Pinch slides along the surface: it neither raises nor lowers it.
+            assert!((run(DeformationType::Pinch, false)[i].z - p.z).abs() < 1e-6);
+            // A crease gathers across the stroke, never along it.
+            assert!((run(DeformationType::Crease, false)[i].x - p.x).abs() < 1e-6);
+        }
+        assert!(radial(&run(DeformationType::Pinch, false)) < radial(&before));
+        assert!(radial(&run(DeformationType::Pinch, true)) > radial(&before));
+        assert!(height_spread(&run(DeformationType::Flatten, false)) < height_spread(&before));
+        assert!(height_spread(&run(DeformationType::Flatten, true)) > height_spread(&before));
     }
 
     #[test]
-    fn test_falloff_affects_displacement() {
-        // Linear falloff at distance 0.5 (half radius) should give 0.5 strength
-        let falloff_value = FalloffCurve::Linear.evaluate(0.5);
-        assert!((falloff_value - 0.5).abs() < 0.001);
-
-        // Smooth falloff at 0.5 should be different (S-curve)
-        let smooth_value = FalloffCurve::Smooth.evaluate(0.5);
-        assert!(smooth_value > 0.4 && smooth_value < 0.6);
-    }
-
-    #[test]
-    fn test_dab_info() {
+    fn zero_strength_moves_nothing() {
+        let samples = samples(1.0);
         let dab = DabInfo {
-            position: Vec3::new(0.5, 0.0, 0.0),
-            normal: Vec3::Y,
-            radius: 1.0,
-            strength: 0.5,
-            hardness: 0.5,
+            strength: 0.0,
+            ..dab(1.0)
         };
+        for tool in TOOLS {
+            for (sample, target) in samples.iter().zip(displace(tool, &dab, &samples).unwrap()) {
+                assert_eq!(sample.position, target, "{tool:?}");
+            }
+        }
+        assert_eq!(smooth_steps(&dab).0, 0);
+        assert_eq!(autosmooth_step(&dab, 1.0), 0.0);
+    }
 
-        assert_eq!(dab.position, Vec3::new(0.5, 0.0, 0.0));
-        assert_eq!(dab.radius, 1.0);
+    #[test]
+    fn an_opposing_dab_normal_pushes_inward() {
+        let samples = samples(1.0);
+        let dab = DabInfo {
+            normal: Vec3::NEG_Z,
+            ..dab(1.0)
+        };
+        assert_eq!(area_plane(&samples, &dab).1, Vec3::NEG_Z);
     }
 }

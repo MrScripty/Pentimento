@@ -18,52 +18,44 @@
 //! - **Brush**: Dab generation from input events
 //! - **Deformation**: Vertex displacement algorithms
 //! - **Tessellation**: Edge split/collapse for constant mesh density
-//! - **Chunking**: Spatial partitioning for localized GPU updates
-//! - **Spatial**: Octree for efficient brush-to-vertex queries
-//! - **Pipeline**: Orchestrates stroke → deform → tessellate → GPU sync
+//! - **Chunking**: Spatial partitioning into copy-on-write chunks
+//! - **Region**: The vertices under one dab, across chunk seams
+//! - **Pipeline**: Orchestrates stroke → tessellate → deform → history
+//! - **Gpu**: One render mesh, updated chunk by chunk
 
 pub mod brush;
 pub mod budget;
 pub mod chunking;
 pub mod deformation;
+#[cfg(feature = "bevy")]
 pub mod gpu;
 pub mod history;
 pub mod pipeline;
+mod region;
 pub mod safety;
-pub mod spatial;
 pub mod tessellation;
 pub mod types;
 
-pub use brush::{BrushInput, BrushPreset, DabResult, FalloffCurve, SculptBrushEngine, StrokeState};
+pub use brush::{
+    BrushInput, BrushPreset, DabResult, FalloffCurve, STROKE_FLAG_INVERTED, SculptBrushEngine,
+    StrokeModifiers, StrokeState,
+};
 pub use budget::VertexBudget;
 pub use chunking::{
     Aabb, BoundaryVertex, ChunkId, ChunkedMesh, MergeResult, MeshChunk, PartitionConfig,
-    get_original_vertex_id, is_boundary_vertex, merge_chunks, merge_two_chunks, partition_mesh,
-    rebalance_chunks, split_chunk, sync_vertex_position,
+    SharedChunk, SurfaceHit, get_original_vertex_id, is_boundary_vertex, merge_chunks,
+    merge_two_chunks, partition_mesh, rebalance_chunks, split_chunk,
 };
-pub use deformation::{
-    DabInfo, DeformationContext, DeformationResult, apply_autosmooth, apply_crease,
-    apply_deformation, apply_flatten, apply_grab, apply_inflate, apply_pinch, apply_pull,
-    apply_push, apply_smooth,
-};
-pub use gpu::{
-    DirtyVertices, SyncResult, recalculate_face_normals_for_dirty, recalculate_normals_for_dirty,
-    update_normals_after_deformation,
-};
+pub use deformation::DabInfo;
 #[cfg(feature = "bevy")]
-pub use gpu::{create_chunk_meshes, remove_chunk_meshes, sync_chunk_to_gpu, sync_chunks_to_gpu};
+pub use gpu::{RenderMesh, SyncResult};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};
 pub use safety::{SafetyError, validate_sculpt_surface};
-pub use spatial::{OctreeConfig, VertexOctree};
 pub use tessellation::{
-    CollapseResult, CurvatureEvaluation, EdgeEvaluation, ScreenSpaceConfig, SplitResult,
-    TessellationDecision, TessellationStats, calculate_collapse_position,
-    calculate_edge_screen_length, calculate_split_position, calculate_world_edge_length,
-    can_collapse_edge, can_split_edge, collapse_edge, dihedral_angle, evaluate_edge,
-    evaluate_edge_curvature, interpolate_vertex_attributes, split_edge, tessellate_at_brush,
-    tessellate_at_brush_budget, would_cause_flip,
+    CollapseResult, Refinement, ScreenSpaceConfig, TessellationStats, calculate_collapse_position,
+    can_collapse_edge, collapse_edge, refine_region, would_cause_flip,
 };
 pub use types::{
     ChunkConfig, DeformationType, SculptDab, SculptStrokeHeader, SculptStrokePacket,
-    TessellationAction, TessellationConfig, TessellationMode,
+    TessellationConfig, TessellationMode,
 };

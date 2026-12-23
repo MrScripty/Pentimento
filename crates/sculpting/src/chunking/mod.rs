@@ -11,33 +11,36 @@
 //! # Architecture
 //!
 //! - [`MeshChunk`] - A spatial region of the mesh with its own half-edge data
+//! - [`SharedChunk`] - Copy-on-write owner of one chunk plus its render flags
 //! - [`ChunkedMesh`] - Manages all chunks and coordinates updates
 //! - [`BoundaryVertex`] - Tracks vertices shared between adjacent chunks
 
 mod boundary;
 #[cfg(feature = "bevy")]
 mod project;
+mod raycast;
 #[cfg(feature = "bevy")]
 pub use project::ChunkedDocument;
 pub mod merge;
 pub mod partition;
 
-pub use boundary::{
-    BoundaryVertex, get_original_vertex_id, is_boundary_vertex, sync_vertex_position,
-};
+pub use boundary::{BoundaryVertex, get_original_vertex_id, is_boundary_vertex};
 pub use merge::{MergeResult, merge_chunks, merge_two_chunks, rebalance_chunks};
 pub use partition::{PartitionConfig, partition_mesh, split_chunk};
+pub use raycast::SurfaceHit;
 
 use crate::ChunkConfig;
-use glam::{UVec3, Vec3};
+use glam::Vec3;
 use painting::half_edge::{HalfEdgeMesh, VertexId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 #[cfg(feature = "bevy")]
 use bevy::prelude::*;
 
 /// Unique identifier for a chunk within a ChunkedMesh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkId(pub u32);
 
 /// Axis-aligned bounding box for spatial queries.
@@ -126,10 +129,6 @@ pub struct MeshChunk {
     /// Vertices shared with adjacent chunks.
     /// Maps local vertex ID to list of (chunk_id, their_local_vertex_id).
     pub boundary_vertices: HashMap<VertexId, Vec<BoundaryVertex>>,
-    /// Whether vertex positions have changed (need GPU buffer update).
-    pub dirty: bool,
-    /// Whether topology has changed (need full buffer rebuild).
-    pub topology_changed: bool,
 }
 
 impl MeshChunk {
@@ -143,23 +142,6 @@ impl MeshChunk {
         self.mesh.vertex_count()
     }
 
-    /// Mark this chunk as needing a GPU update.
-    pub fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
-    /// Mark this chunk as having topology changes.
-    pub fn mark_topology_changed(&mut self) {
-        self.topology_changed = true;
-        self.dirty = true;
-    }
-
-    /// Clear dirty flags after GPU sync.
-    pub fn clear_dirty(&mut self) {
-        self.dirty = false;
-        self.topology_changed = false;
-    }
-
     /// Update the bounding box from current vertex positions.
     pub fn recalculate_bounds(&mut self) {
         let mut bounds = Aabb::empty();
@@ -170,13 +152,129 @@ impl MeshChunk {
     }
 }
 
+/// Conservative allocation size of a hash table: at most capacity * 4/3 buckets
+/// of one entry and one control byte.
+fn table_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+    map.capacity()
+        .saturating_mul(2 * (std::mem::size_of::<(K, V)>() + 1))
+        .saturating_add(64)
+}
+
+impl MeshChunk {
+    /// Charge every allocation owned by this chunk.
+    fn retained_bytes(&self) -> usize {
+        self.boundary_vertices
+            .values()
+            .map(|peers| {
+                peers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<BoundaryVertex>())
+            })
+            .fold(
+                std::mem::size_of::<Self>()
+                    .saturating_add(self.mesh.retained_bytes())
+                    .saturating_add(table_bytes(&self.local_to_original))
+                    .saturating_add(table_bytes(&self.original_to_local))
+                    .saturating_add(table_bytes(&self.boundary_vertices)),
+                usize::saturating_add,
+            )
+    }
+}
+
+/// Copy-on-write owner of one chunk.
+///
+/// Cloning shares the geometry, so checkpoints and history snapshots cost one
+/// reference per chunk. The first mutable access after a clone detaches a private
+/// copy of that chunk only. Render flags belong to each owner rather than to the
+/// shared geometry: clearing them after an upload must not detach a chunk.
+#[derive(Debug, Clone)]
+pub struct SharedChunk {
+    data: Arc<MeshChunk>,
+    /// Whether vertex positions or normals have changed (need GPU buffer update).
+    pub dirty: bool,
+    /// Whether topology has changed (need full buffer rebuild).
+    pub topology_changed: bool,
+    /// Vertices to upload; `None` while dirty means every vertex.
+    changed_vertices: Option<Vec<VertexId>>,
+}
+
+impl From<MeshChunk> for SharedChunk {
+    fn from(chunk: MeshChunk) -> Self {
+        Self {
+            data: Arc::new(chunk),
+            dirty: false,
+            topology_changed: false,
+            changed_vertices: None,
+        }
+    }
+}
+
+impl Deref for SharedChunk {
+    type Target = MeshChunk;
+    fn deref(&self) -> &MeshChunk {
+        &self.data
+    }
+}
+
+impl DerefMut for SharedChunk {
+    fn deref_mut(&mut self) -> &mut MeshChunk {
+        Arc::make_mut(&mut self.data)
+    }
+}
+
+impl SharedChunk {
+    /// Whether both owners still share one allocation, which proves equality.
+    pub fn shares_data_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
+
+    /// Mark every vertex of this chunk as needing a GPU update.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.changed_vertices = None;
+    }
+
+    /// Mark individual vertices as needing a GPU update.
+    pub fn mark_vertices_dirty(&mut self, vertices: impl IntoIterator<Item = VertexId>) {
+        if !self.dirty {
+            self.dirty = true;
+            self.changed_vertices = Some(Vec::new());
+        }
+        if let Some(changed) = &mut self.changed_vertices {
+            changed.extend(vertices);
+            // Several dabs can revisit the same vertices before one upload.
+            if changed.len() > self.data.mesh.vertex_count() {
+                self.changed_vertices = None;
+            }
+        }
+    }
+
+    /// Mark this chunk as having topology changes.
+    pub fn mark_topology_changed(&mut self) {
+        self.topology_changed = true;
+        self.mark_dirty();
+    }
+
+    /// Vertices needing an upload; `None` means the whole chunk.
+    pub fn changed_vertices(&self) -> Option<&[VertexId]> {
+        self.changed_vertices.as_deref()
+    }
+
+    /// Clear dirty flags after GPU sync.
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+        self.topology_changed = false;
+        self.changed_vertices = None;
+    }
+}
+
 /// Manages all chunks for a sculpted mesh.
 ///
 /// Coordinates chunk creation, updates, and merging.
 #[derive(Debug, Clone)]
 pub struct ChunkedMesh {
     /// All chunks indexed by ID.
-    pub chunks: HashMap<ChunkId, MeshChunk>,
+    pub chunks: HashMap<ChunkId, SharedChunk>,
     /// Next available chunk ID.
     next_chunk_id: u32,
     /// Next available "original" vertex ID for tessellation-created vertices.
@@ -187,16 +285,12 @@ pub struct ChunkedMesh {
     pub bounds: Aabb,
     /// Configuration for chunk sizing.
     pub config: ChunkConfig,
-    /// Spatial index for fast chunk lookup by position.
-    /// Grid cell -> list of chunk IDs that overlap this cell.
-    spatial_grid: HashMap<UVec3, Vec<ChunkId>>,
-    /// Size of each spatial grid cell.
-    grid_cell_size: f32,
 }
 
 impl ChunkedMesh {
     /// Compare all authoritative geometry, identities and allocation counters.
-    /// Bounds, spatial indexes and GPU dirty flags are disposable derived state.
+    /// Bounds and GPU dirty flags are disposable derived state. Chunks still
+    /// sharing storage are equal without inspecting their contents.
     pub fn same_authoritative_state(&self, other: &Self) -> bool {
         self.next_chunk_id == other.next_chunk_id
             && self.next_original_vertex_id == other.next_original_vertex_id
@@ -204,141 +298,41 @@ impl ChunkedMesh {
             && self.chunks.len() == other.chunks.len()
             && self.chunks.iter().all(|(id, chunk)| {
                 other.chunks.get(id).is_some_and(|rhs| {
-                    chunk.id == rhs.id
-                        && chunk.mesh == rhs.mesh
-                        && chunk.local_to_original == rhs.local_to_original
-                        && chunk.original_to_local == rhs.original_to_local
-                        && chunk.boundary_vertices == rhs.boundary_vertices
+                    chunk.shares_data_with(rhs)
+                        || chunk.id == rhs.id
+                            && chunk.mesh == rhs.mesh
+                            && chunk.local_to_original == rhs.local_to_original
+                            && chunk.original_to_local == rhs.original_to_local
+                            && chunk.boundary_vertices == rhs.boundary_vertices
                 })
             })
     }
 
-    /// Validate snapshot-owned identities and counters, including unused vertices.
-    pub(crate) fn validate_snapshot_identity(&self) -> Result<(), crate::SafetyError> {
-        let invalid =
-            || crate::SafetyError::Topology("invalid snapshot identities or counters".into());
-        for (id, chunk) in &self.chunks {
-            if *id != chunk.id
-                || id.0 >= self.next_chunk_id
-                || chunk.local_to_original.len() != chunk.mesh.vertex_count()
-                || chunk.original_to_local.len() != chunk.mesh.vertex_count()
-            {
-                return Err(invalid());
-            }
-            for vertex in chunk.mesh.vertices() {
-                if !vertex.position.is_finite()
-                    || !vertex.normal.is_finite()
-                    || vertex.uv.is_some_and(|uv| !uv.is_finite())
-                {
-                    return Err(invalid());
-                }
-                let original = chunk
-                    .local_to_original
-                    .get(&vertex.id)
-                    .ok_or_else(invalid)?;
-                if original.0 >= self.next_original_vertex_id
-                    || chunk.original_to_local.get(original) != Some(&vertex.id)
-                {
-                    return Err(invalid());
-                }
-            }
-            for edge in chunk.mesh.half_edges() {
-                if edge.corner_uv.is_some_and(|uv| !uv.is_finite()) {
-                    return Err(invalid());
-                }
-            }
-            for (local, peers) in &chunk.boundary_vertices {
-                let original = chunk.local_to_original.get(local).ok_or_else(invalid)?;
-                for peer in peers {
-                    let neighbor = self.chunks.get(&peer.chunk_id).ok_or_else(invalid)?;
-                    if peer.original_vertex_id != *original
-                        || neighbor.local_to_original.get(&peer.vertex_id) != Some(original)
-                        || !neighbor
-                            .boundary_vertices
-                            .get(&peer.vertex_id)
-                            .is_some_and(|back| {
-                                back.iter().any(|p| {
-                                    p.chunk_id == *id
-                                        && p.vertex_id == *local
-                                        && p.original_vertex_id == *original
-                                })
-                            })
-                    {
-                        return Err(invalid());
-                    }
-                }
-            }
-        }
-        // Completeness matters as well as reciprocity: a missing seam relation
-        // would otherwise pass a loop over only the references that remain.
-        let mut canonical = self.clone();
-        canonical.rebuild_boundary_relationships();
-        for (id, chunk) in &self.chunks {
-            let expected = &canonical.chunks[id].boundary_vertices;
-            if chunk.boundary_vertices.len() != expected.len() {
-                return Err(invalid());
-            }
-            for (local, peers) in expected {
-                let mut want: Vec<_> = peers
-                    .iter()
-                    .map(|p| (p.chunk_id.0, p.vertex_id.0, p.original_vertex_id.0))
-                    .collect();
-                let mut got: Vec<_> = chunk
-                    .boundary_vertices
-                    .get(local)
-                    .ok_or_else(invalid)?
-                    .iter()
-                    .map(|p| (p.chunk_id.0, p.vertex_id.0, p.original_vertex_id.0))
-                    .collect();
-                want.sort_unstable();
-                got.sort_unstable();
-                if want != got {
-                    return Err(invalid());
-                }
-            }
-            if chunk
-                .mesh
-                .faces()
-                .iter()
-                .any(|face| !face.normal.is_finite())
-            {
-                return Err(invalid());
-            }
-        }
-        Ok(())
+    /// Bytes of chunk storage this mesh owns that `other` does not share.
+    /// Counted from allocation capacities, including hash table buckets.
+    pub fn unshared_bytes(&self, other: &Self) -> usize {
+        self.chunks
+            .iter()
+            .filter(|(id, chunk)| {
+                !other
+                    .chunks
+                    .get(id)
+                    .is_some_and(|rhs| chunk.shares_data_with(rhs))
+            })
+            .map(|(_, chunk)| chunk.retained_bytes())
+            .fold(self.shell_bytes(), usize::saturating_add)
     }
 
-    /// Charge every owned allocation, including private spatial lookup storage.
+    /// Every allocation reachable from this mesh, shared or not.
     pub fn retained_bytes(&self) -> usize {
-        fn table<K, V>(map: &HashMap<K, V>) -> usize {
-            map.capacity()
-                .saturating_mul(4 * (std::mem::size_of::<(K, V)>() + 1))
-                .saturating_add(64)
-        }
-        let mut bytes = std::mem::size_of::<Self>()
-            .saturating_add(table(&self.chunks))
-            .saturating_add(table(&self.spatial_grid));
-        for ids in self.spatial_grid.values() {
-            bytes = bytes.saturating_add(
-                ids.capacity()
-                    .saturating_mul(std::mem::size_of::<ChunkId>()),
-            );
-        }
-        for chunk in self.chunks.values() {
-            bytes = bytes
-                .saturating_add(chunk.mesh.retained_bytes())
-                .saturating_add(table(&chunk.local_to_original))
-                .saturating_add(table(&chunk.original_to_local))
-                .saturating_add(table(&chunk.boundary_vertices));
-            for peers in chunk.boundary_vertices.values() {
-                bytes = bytes.saturating_add(
-                    peers
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<BoundaryVertex>()),
-                );
-            }
-        }
-        bytes
+        self.chunks
+            .values()
+            .map(|chunk| chunk.retained_bytes())
+            .fold(self.shell_bytes(), usize::saturating_add)
+    }
+
+    fn shell_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(table_bytes(&self.chunks))
     }
 
     /// Create a new empty chunked mesh with default configuration.
@@ -354,8 +348,6 @@ impl ChunkedMesh {
             next_original_vertex_id: 0, // Will be set during partitioning
             bounds: Aabb::empty(),
             config,
-            spatial_grid: HashMap::new(),
-            grid_cell_size: 1.0, // Will be adjusted during partitioning
         }
     }
 
@@ -375,13 +367,17 @@ impl ChunkedMesh {
     }
 
     /// Get a chunk by ID.
-    pub fn get_chunk(&self, id: ChunkId) -> Option<&MeshChunk> {
+    pub fn get_chunk(&self, id: ChunkId) -> Option<&SharedChunk> {
         self.chunks.get(&id)
     }
 
     /// Get a mutable chunk by ID.
-    pub fn get_chunk_mut(&mut self, id: ChunkId) -> Option<&mut MeshChunk> {
+    pub fn get_chunk_mut(&mut self, id: ChunkId) -> Option<&mut SharedChunk> {
         self.chunks.get_mut(&id)
+    }
+
+    pub(crate) fn next_chunk_id(&self) -> u32 {
+        self.next_chunk_id
     }
 
     /// Allocate a new chunk ID.
@@ -402,87 +398,34 @@ impl ChunkedMesh {
     }
 
     /// Add a chunk to the mesh.
-    pub fn add_chunk(&mut self, mut chunk: MeshChunk) -> ChunkId {
+    pub fn add_chunk(&mut self, chunk: impl Into<SharedChunk>) -> ChunkId {
         let id = self.allocate_chunk_id();
+        let mut chunk = chunk.into();
         chunk.id = id;
-
-        // Update overall bounds
         self.bounds.include_point(chunk.bounds.min);
         self.bounds.include_point(chunk.bounds.max);
-
-        // Add to spatial grid
-        self.add_to_spatial_grid(id, &chunk.bounds);
-
         self.chunks.insert(id, chunk);
         id
     }
 
     /// Remove a chunk from the mesh.
-    pub fn remove_chunk(&mut self, id: ChunkId) -> Option<MeshChunk> {
-        if let Some(chunk) = self.chunks.remove(&id) {
-            self.remove_from_spatial_grid(id, &chunk.bounds);
-            Some(chunk)
-        } else {
-            None
-        }
+    pub fn remove_chunk(&mut self, id: ChunkId) -> Option<SharedChunk> {
+        self.chunks.remove(&id)
     }
 
-    /// Find all chunks that intersect a sphere (for brush queries).
+    /// Find all chunks whose bounds intersect a sphere, in ID order.
+    ///
+    /// Chunks bound their own size, so even large meshes have at most a few
+    /// thousand boxes; testing them directly needs no index to keep in sync.
     pub fn chunks_intersecting_sphere(&self, center: Vec3, radius: f32) -> Vec<ChunkId> {
-        // Early exit if no chunks or invalid bounds
-        if self.chunks.is_empty() || !self.bounds_valid() {
-            return Vec::new();
-        }
-
-        let mut result = HashSet::new();
-
-        // Get grid cells that the sphere overlaps
-        let min_cell = self.world_to_grid(center - Vec3::splat(radius));
-        let max_cell = self.world_to_grid(center + Vec3::splat(radius));
-
-        // Safety check: limit loop iterations to prevent OOM from pathological cases
-        const MAX_CELLS_PER_AXIS: u32 = 100;
-        let x_range = (max_cell.x.saturating_sub(min_cell.x)).min(MAX_CELLS_PER_AXIS);
-        let y_range = (max_cell.y.saturating_sub(min_cell.y)).min(MAX_CELLS_PER_AXIS);
-        let z_range = (max_cell.z.saturating_sub(min_cell.z)).min(MAX_CELLS_PER_AXIS);
-
-        for dx in 0..=x_range {
-            for dy in 0..=y_range {
-                for dz in 0..=z_range {
-                    let cell = UVec3::new(
-                        min_cell.x.saturating_add(dx),
-                        min_cell.y.saturating_add(dy),
-                        min_cell.z.saturating_add(dz),
-                    );
-                    if let Some(chunks) = self.spatial_grid.get(&cell) {
-                        for &chunk_id in chunks {
-                            if let Some(chunk) = self.chunks.get(&chunk_id) {
-                                if chunk.bounds.intersects_sphere(center, radius) {
-                                    result.insert(chunk_id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        result.into_iter().collect()
-    }
-
-    /// Find the chunk containing a point (returns first match).
-    pub fn chunk_containing_point(&self, point: Vec3) -> Option<ChunkId> {
-        let cell = self.world_to_grid(point);
-        if let Some(chunks) = self.spatial_grid.get(&cell) {
-            for &chunk_id in chunks {
-                if let Some(chunk) = self.chunks.get(&chunk_id) {
-                    if chunk.bounds.contains_point(point) {
-                        return Some(chunk_id);
-                    }
-                }
-            }
-        }
-        None
+        let mut result: Vec<_> = self
+            .chunks
+            .iter()
+            .filter(|(_, chunk)| chunk.bounds.intersects_sphere(center, radius))
+            .map(|(&id, _)| id)
+            .collect();
+        result.sort_unstable_by_key(|id| id.0);
+        result
     }
 
     /// Get all chunks that are marked dirty.
@@ -503,123 +446,12 @@ impl ChunkedMesh {
             .collect()
     }
 
-    /// Check if bounds are valid (not empty or inverted).
-    fn bounds_valid(&self) -> bool {
-        self.bounds.min.x <= self.bounds.max.x
-            && self.bounds.min.y <= self.bounds.max.y
-            && self.bounds.min.z <= self.bounds.max.z
-            && self.bounds.min.x.is_finite()
-            && self.bounds.max.x.is_finite()
-            && self.bounds.min.y.is_finite()
-            && self.bounds.max.y.is_finite()
-            && self.bounds.min.z.is_finite()
-            && self.bounds.max.z.is_finite()
-            && self.grid_cell_size > 0.0
-            && self.grid_cell_size.is_finite()
-    }
-
-    /// Convert world position to grid cell coordinates.
-    fn world_to_grid(&self, pos: Vec3) -> UVec3 {
-        // Guard against invalid bounds - return zero to prevent pathological loops
-        if !self.bounds_valid() {
-            return UVec3::ZERO;
-        }
-
-        let offset = pos - self.bounds.min;
-        let cell = offset / self.grid_cell_size;
-
-        // Clamp to reasonable maximum (prevents billion-iteration loops)
-        const MAX_GRID_CELLS: u32 = 1000;
-        UVec3::new(
-            (cell.x.max(0.0).min(MAX_GRID_CELLS as f32)) as u32,
-            (cell.y.max(0.0).min(MAX_GRID_CELLS as f32)) as u32,
-            (cell.z.max(0.0).min(MAX_GRID_CELLS as f32)) as u32,
-        )
-    }
-
-    /// Add a chunk to the spatial grid.
-    fn add_to_spatial_grid(&mut self, id: ChunkId, bounds: &Aabb) {
-        // Skip if bounds are invalid
-        if !self.bounds_valid() {
-            return;
-        }
-
-        let min_cell = self.world_to_grid(bounds.min);
-        let max_cell = self.world_to_grid(bounds.max);
-
-        // Safety limit on iterations
-        const MAX_CELLS_PER_AXIS: u32 = 100;
-        let x_range = (max_cell.x.saturating_sub(min_cell.x)).min(MAX_CELLS_PER_AXIS);
-        let y_range = (max_cell.y.saturating_sub(min_cell.y)).min(MAX_CELLS_PER_AXIS);
-        let z_range = (max_cell.z.saturating_sub(min_cell.z)).min(MAX_CELLS_PER_AXIS);
-
-        for dx in 0..=x_range {
-            for dy in 0..=y_range {
-                for dz in 0..=z_range {
-                    let cell = UVec3::new(
-                        min_cell.x.saturating_add(dx),
-                        min_cell.y.saturating_add(dy),
-                        min_cell.z.saturating_add(dz),
-                    );
-                    self.spatial_grid.entry(cell).or_default().push(id);
-                }
-            }
-        }
-    }
-
-    /// Remove a chunk from the spatial grid.
-    fn remove_from_spatial_grid(&mut self, id: ChunkId, bounds: &Aabb) {
-        // Skip if bounds are invalid
-        if !self.bounds_valid() {
-            return;
-        }
-
-        let min_cell = self.world_to_grid(bounds.min);
-        let max_cell = self.world_to_grid(bounds.max);
-
-        // Safety limit on iterations
-        const MAX_CELLS_PER_AXIS: u32 = 100;
-        let x_range = (max_cell.x.saturating_sub(min_cell.x)).min(MAX_CELLS_PER_AXIS);
-        let y_range = (max_cell.y.saturating_sub(min_cell.y)).min(MAX_CELLS_PER_AXIS);
-        let z_range = (max_cell.z.saturating_sub(min_cell.z)).min(MAX_CELLS_PER_AXIS);
-
-        for dx in 0..=x_range {
-            for dy in 0..=y_range {
-                for dz in 0..=z_range {
-                    let cell = UVec3::new(
-                        min_cell.x.saturating_add(dx),
-                        min_cell.y.saturating_add(dy),
-                        min_cell.z.saturating_add(dz),
-                    );
-                    if let Some(chunks) = self.spatial_grid.get_mut(&cell) {
-                        chunks.retain(|&c| c != id);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Rebuild the spatial grid after bulk operations.
-    pub fn rebuild_spatial_grid(&mut self) {
-        self.spatial_grid.clear();
-
-        // Recalculate overall bounds
+    /// Recompute the overall bounds from the chunk bounds.
+    pub fn recalculate_bounds(&mut self) {
         self.bounds = Aabb::empty();
         for chunk in self.chunks.values() {
             self.bounds.include_point(chunk.bounds.min);
             self.bounds.include_point(chunk.bounds.max);
-        }
-
-        // Adjust grid cell size based on mesh bounds
-        let mesh_size = self.bounds.size();
-        let max_dim = mesh_size.x.max(mesh_size.y).max(mesh_size.z);
-        self.grid_cell_size = (max_dim / 10.0).max(1.0);
-
-        // Re-add all chunks
-        let chunk_ids: Vec<_> = self.chunks.keys().copied().collect();
-        for id in chunk_ids {
-            let bounds = self.chunks[&id].bounds;
-            self.add_to_spatial_grid(id, &bounds);
         }
     }
 
@@ -629,57 +461,46 @@ impl ChunkedMesh {
         boundary::build_boundary_relationships(self);
     }
 
-    /// Synchronize a vertex position change to all chunks sharing this boundary vertex.
-    ///
-    /// Call this after modifying a vertex that may be shared across chunk boundaries.
-    pub fn sync_boundary_vertex(
+    /// Follow a chunk whose vertices moved to new local IDs during compaction.
+    /// `moves` are `(old, new)` pairs in the order the storage moved.
+    pub(crate) fn follow_vertex_moves(
         &mut self,
         chunk_id: ChunkId,
-        local_vertex_id: VertexId,
-        new_position: Vec3,
+        removed: &[VertexId],
+        moves: &[(VertexId, VertexId)],
     ) {
-        // Get the boundary info for this vertex
-        let boundary_refs: Vec<BoundaryVertex> = {
-            let chunk = match self.chunks.get(&chunk_id) {
-                Some(c) => c,
-                None => return,
-            };
-            match chunk.boundary_vertices.get(&local_vertex_id) {
-                Some(refs) => refs.clone(),
-                None => return,
-            }
+        let Some(chunk) = self.chunks.get_mut(&chunk_id) else {
+            return;
         };
-
-        // Update in neighboring chunks
-        for boundary_ref in boundary_refs {
-            if let Some(neighbor) = self.chunks.get_mut(&boundary_ref.chunk_id) {
-                if let Some(&local_id) = neighbor
-                    .original_to_local
-                    .get(&boundary_ref.original_vertex_id)
-                {
-                    neighbor.mesh.set_vertex_position(local_id, new_position);
-                    neighbor.mark_dirty();
+        for vertex in removed {
+            if let Some(original) = chunk.local_to_original.remove(vertex) {
+                chunk.original_to_local.remove(&original);
+            }
+        }
+        let mut moved_seams = Vec::new();
+        for (old, new) in moves {
+            if let Some(original) = chunk.local_to_original.remove(old) {
+                chunk.local_to_original.insert(*new, original);
+                chunk.original_to_local.insert(original, *new);
+            }
+            if let Some(peers) = chunk.boundary_vertices.remove(old) {
+                moved_seams.extend(
+                    peers
+                        .iter()
+                        .map(|peer| (peer.chunk_id, peer.vertex_id, *new)),
+                );
+                chunk.boundary_vertices.insert(*new, peers);
+            }
+        }
+        for (peer_chunk, peer_vertex, new) in moved_seams {
+            if let Some(peer) = self.chunks.get_mut(&peer_chunk)
+                && let Some(refs) = peer.boundary_vertices.get_mut(&peer_vertex)
+            {
+                for reference in refs.iter_mut().filter(|r| r.chunk_id == chunk_id) {
+                    reference.vertex_id = new;
                 }
             }
         }
-    }
-
-    /// Recalculate normals for all dirty chunks.
-    pub fn recalculate_normals(&mut self) {
-        for chunk in self.chunks.values_mut() {
-            if chunk.dirty {
-                chunk.mesh.recalculate_face_normals();
-                chunk.mesh.recalculate_vertex_normals();
-            }
-        }
-    }
-
-    /// Recalculate boundary vertex normals across chunk edges.
-    ///
-    /// This ensures seamless normals at chunk boundaries by averaging
-    /// normals from faces in adjacent chunks.
-    pub fn recalculate_boundary_normals(&mut self) {
-        boundary::recalculate_boundary_normals(self);
     }
 }
 

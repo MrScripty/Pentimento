@@ -88,7 +88,6 @@ fn trial_copy(snapshot: &Frozen) -> ChunkedMesh {
         assert_eq!(trial.add_chunk(source.chunks[id].clone()), *id);
     }
     trial.next_original_vertex_id = source.next_original_vertex_id;
-    trial.rebuild_spatial_grid();
     trial
 }
 
@@ -222,12 +221,10 @@ fn real_strokes_restore_complete_topology_uv_positions_and_global_ids() {
                     }
                     fixture_valid(target)?;
                     live = target.clone();
-                    pipeline.invalidate_caches();
                     Ok(())
                 })
                 .unwrap()
         );
-        pipeline.invalidate_caches();
         assert!(live.same_state(expected));
         assert_same_render(&live, expected);
         assert_eq!(
@@ -255,12 +252,10 @@ fn real_strokes_restore_complete_topology_uv_positions_and_global_ids() {
                     }
                     fixture_valid(target)?;
                     live = target.clone();
-                    pipeline.invalidate_caches();
                     Ok(())
                 })
                 .unwrap()
         );
-        pipeline.invalidate_caches();
         assert!(live.same_state(expected));
         assert_same_render(&live, expected);
     }
@@ -363,7 +358,6 @@ fn continued_stroke_after_undo_clears_redo_and_preserves_identity_allocation() {
         .unwrap();
     let mut live = accepted;
     history.undo(&mut live, fixture_valid).unwrap();
-    pipeline.invalidate_caches();
     let mut branch = trial_copy(&live);
     let next_id = branch.next_original_vertex_id;
     assert_eq!(branch.allocate_original_vertex_id(), VertexId(next_id));
