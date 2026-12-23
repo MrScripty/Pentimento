@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
 function loadSamples() {
@@ -30,7 +31,16 @@ function assertLayerInfo(layer) {
   assert.equal(typeof layer.visible, 'boolean');
   assert.equal(typeof layer.opacity, 'number');
   assert.equal(typeof layer.is_active, 'boolean');
+  assert.equal(typeof layer.blend_mode, 'string');
+  for (const field of ['locked', 'alpha_locked']) assert.equal(typeof layer[field], 'boolean');
 }
+
+// The browser tests draw the tools the renderer really offers, from this copy.
+test('the tool catalog used by the browser tests matches the renderer', () => {
+  const sent = loadSamples().bevy_to_ui.find(message => message.type === 'ToolCatalog').data;
+  const copy = JSON.parse(readFileSync(new URL('../ui/fixtures/tool-catalog.json', import.meta.url), 'utf8'));
+  assert.deepEqual(copy, sent, 'copy the ToolCatalog sample of contract_samples to tests/ui/fixtures/tool-catalog.json');
+});
 
 function assertBevyToUiMessage(message) {
   assert.equal(typeof message.type, 'string');
@@ -87,6 +97,9 @@ function assertBevyToUiMessage(message) {
       assertTuple(message.data.settings.color, 4, 'paint color');
       for (const field of ['size', 'opacity', 'hardness', 'spacing', 'preset_id']) assert.equal(typeof message.data.settings[field], 'number');
       assert.match(message.data.settings.blend_mode, /^(Normal|Erase)$/);
+      assert.equal(message.data.settings.dynamics.tip, 'Round');
+      assert.equal(message.data.settings.tools.tool, 'Brush');
+      assert.deepEqual(message.data.settings.tools.material, { color: true, roughness: null, metallic: null });
       assert.equal(typeof message.data.settings.customized, 'boolean');
       assert.ok(Array.isArray(message.data.presets));
       assert.equal(typeof message.data.can_undo, 'boolean');
@@ -110,10 +123,26 @@ function assertBevyToUiMessage(message) {
       return;
     case 'SculptBrushStateChanged':
       if (message.data.settings !== null) {
-        assert.match(message.data.settings.tool, /^(Push|Pull|Grab|Smooth|Flatten|Inflate|Pinch|Crease)$/);
+        assert.equal(message.data.settings.tool, 'Push');
+        assert.deepEqual(message.data.settings.detail, { Screen: { pixels: 6 } });
+        assertTuple(message.data.settings.symmetry, 3, 'sculpt symmetry');
         assert.match(message.data.settings.falloff, /^(Linear|Smooth|Sharp|Constant|Sphere)$/);
         for (const field of ['radius', 'strength', 'hardness', 'autosmooth']) assert.equal(typeof message.data.settings[field], 'number');
       }
+      return;
+    case 'SculptMeshChanged':
+      assert.equal(message.data.mesh.faces, 5_000_000);
+      assert.equal(message.data.mesh.busy, 'Remeshing');
+      return;
+    case 'ToolCatalog':
+      for (const tool of [...message.data.paint_tools, ...message.data.sculpt_tools]) {
+        for (const field of ['tool', 'label', 'hint', 'group']) assert.ok(tool[field].length > 0);
+        assert.match(tool.icon, /^M[\dMLCZ. ]+$/);
+      }
+      assert.equal(message.data.blend_modes.length, 18);
+      return;
+    case 'BrushPreviews':
+      assert.equal(message.data.built_in[0].coverage.length, 2 * message.data.width * message.data.height);
       return;
     case 'SculptHistoryChanged':
       for (const field of ['undo_strokes', 'redo_strokes']) assert.equal(typeof message.data[field], 'number');
@@ -166,16 +195,16 @@ function assertUiToBevyMessage(message) {
       assert.ok(message.data.height === null || typeof message.data.height === 'number');
       return;
     case 'PaintCommand':
-      if (typeof message.data === 'string') assert.ok(['Undo', 'Redo', 'CancelStroke', 'CancelUvProjection', 'ProjectToScene'].includes(message.data));
+      if (typeof message.data === 'string') assert.ok(['Undo', 'Redo', 'CancelStroke', 'CancelUvProjection', 'ProjectToScene', 'SwapColors'].includes(message.data));
       else {
         assert.equal(typeof message.data, 'object');
         if (message.data.SetTarget) assert.match(message.data.SetTarget.target, /^(Canvas|DirectUv)$/);
       }
       return;
     case 'SculptCommand':
-      if (typeof message.data === 'string') { assert.ok(['Undo', 'Redo'].includes(message.data)); return; }
+      if (typeof message.data === 'string') { assert.ok(['Undo', 'Redo', 'ResetTool'].includes(message.data)); return; }
       assert.equal(typeof message.data, 'object');
-      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset'].includes(Object.keys(message.data)[0]));
+      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation'].includes(Object.keys(message.data)[0]));
       return;
     case 'RequestBrushState':
       assert.equal(message.data, undefined);
@@ -258,7 +287,7 @@ test('native keyboard samples preserve physical keys, native text, and additive 
   for (const target of ['Canvas', 'DirectUv']) assert.ok(commands.some(m => m?.SetTarget?.target === target));
   const target = samples.bevy_to_ui.find(m => m.type === 'PaintBrushStateChanged').data.target;
   assert.equal(target.mode, 'DirectUv');
-  assert.equal(target.limit_bytes, 64 * 1024 * 1024);
+  assert.equal(target.limit_bytes, 1024 * 1024 * 1024);
   assert.ok(target.retained_bytes <= target.limit_bytes);
   assert.ok(target.pending_bytes <= 32 * 1024 * 1024);
  });

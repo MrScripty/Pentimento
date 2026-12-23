@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::{
+    PaintDynamics, PaintFillSettings, PaintMaterial, PaintOperation, PaintTool, PaintToolSettings,
+};
+
 /// Canvas pixel source for the one-click color sampler.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColorSampleSource {
@@ -83,6 +87,41 @@ pub enum PaintCommand {
     SetBlendMode {
         mode: BlendMode,
     },
+    /// Pick a tool. The eraser is the brush with `BlendMode::Erase`.
+    SelectTool {
+        tool: PaintTool,
+    },
+    SetDynamics {
+        dynamics: PaintDynamics,
+    },
+    /// How brush, fill and gradient mix with what is on the layer.
+    SetBrushBlend {
+        mode: UvLayerBlendMode,
+    },
+    SetSecondaryColor {
+        color: [f32; 4],
+    },
+    SwapColors,
+    SetSymmetry {
+        axes: [bool; 3],
+    },
+    SetStabilizer {
+        amount: f32,
+    },
+    SetFill {
+        fill: PaintFillSettings,
+    },
+    SetMaterial {
+        material: PaintMaterial,
+    },
+    /// Work on the whole active layer of the current target.
+    Operation {
+        operation: PaintOperation,
+    },
+    /// Save the finished picture or object textures as PNG files.
+    ExportImages {
+        folder: String,
+    },
     /// Select a brush preset by ID
     SelectBrushPreset {
         preset_id: u32,
@@ -141,10 +180,30 @@ pub enum PaintCommand {
         layer_id: u32,
         name: String,
     },
+    DuplicateLayer {
+        layer_id: u32,
+    },
+    /// Combine a layer with the one below it.
+    MergeLayerDown {
+        layer_id: u32,
+    },
+    SetLayerBlend {
+        layer_id: u32,
+        mode: UvLayerBlendMode,
+    },
+    SetLayerLock {
+        layer_id: u32,
+        locked: bool,
+    },
+    /// Painting recolours existing paint without adding or removing any.
+    SetLayerAlphaLock {
+        layer_id: u32,
+        locked: bool,
+    },
 }
 
 /// Layer metadata for UI synchronization.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LayerInfo {
     /// Unique layer ID
     pub id: u32,
@@ -156,6 +215,12 @@ pub struct LayerInfo {
     pub opacity: f32,
     /// Whether this is the currently active (painting target) layer
     pub is_active: bool,
+    #[serde(default)]
+    pub blend_mode: UvLayerBlendMode,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub alpha_locked: bool,
 }
 
 /// Request to add a paint canvas and enter paint mode.
@@ -168,7 +233,7 @@ pub struct AddPaintCanvasRequest {
 }
 
 /// Backend-owned brush settings. Size is the full-pressure diameter in canvas pixels.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PaintBrushSettings {
     pub preset_id: u32,
     pub customized: bool,
@@ -178,6 +243,10 @@ pub struct PaintBrushSettings {
     pub hardness: f32,
     pub spacing: f32,
     pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub dynamics: PaintDynamics,
+    #[serde(default)]
+    pub tools: PaintToolSettings,
 }
 
 /// Supported preset metadata; frontends must not invent unsupported tip types.
@@ -185,6 +254,14 @@ pub struct PaintBrushSettings {
 pub struct PaintBrushPresetInfo {
     pub id: u32,
     pub name: String,
+}
+
+/// Sample stroke of one brush.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrushPreview {
+    pub id: u32,
+    /// Coverage row by row from the top left, two hexadecimal digits a pixel.
+    pub coverage: String,
 }
 
 /// UV target commands are separate from source Canvas layer commands.
@@ -195,6 +272,73 @@ pub enum UvLayerBlendMode {
     Multiply,
     Screen,
     Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Add,
+    Subtract,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl UvLayerBlendMode {
+    /// Menu order.
+    pub const ALL: [UvLayerBlendMode; 18] = [
+        Self::Normal,
+        Self::Darken,
+        Self::Multiply,
+        Self::ColorBurn,
+        Self::Subtract,
+        Self::Lighten,
+        Self::Screen,
+        Self::ColorDodge,
+        Self::Add,
+        Self::Overlay,
+        Self::SoftLight,
+        Self::HardLight,
+        Self::Difference,
+        Self::Exclusion,
+        Self::Hue,
+        Self::Saturation,
+        Self::Color,
+        Self::Luminosity,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Multiply => "Multiply",
+            Self::Screen => "Screen",
+            Self::Overlay => "Overlay",
+            Self::Darken => "Darken",
+            Self::Lighten => "Lighten",
+            Self::ColorDodge => "Color dodge",
+            Self::ColorBurn => "Color burn",
+            Self::HardLight => "Hard light",
+            Self::SoftLight => "Soft light",
+            Self::Difference => "Difference",
+            Self::Exclusion => "Exclusion",
+            Self::Add => "Add",
+            Self::Subtract => "Subtract",
+            Self::Hue => "Hue",
+            Self::Saturation => "Saturation",
+            Self::Color => "Color",
+            Self::Luminosity => "Luminosity",
+        }
+    }
+}
+
+/// One entry of the blend-mode menu.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BlendModeInfo {
+    pub mode: UvLayerBlendMode,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,6 +386,14 @@ pub enum UvLayerCommand {
         layer_id: u32,
         locked: bool,
     },
+    AlphaLock {
+        layer_id: u32,
+        locked: bool,
+    },
+    /// Combine a layer with the one below it.
+    MergeDown {
+        layer_id: u32,
+    },
     BlendMode {
         layer_id: u32,
         mode: UvLayerBlendMode,
@@ -263,13 +415,15 @@ pub enum UvLayerCommand {
     Undo,
     Redo,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UvLayerInfo {
     pub id: u32,
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
     pub locked: bool,
+    #[serde(default)]
+    pub alpha_locked: bool,
     pub is_active: bool,
     #[serde(default)]
     pub blend_mode: UvLayerBlendMode,
@@ -291,6 +445,9 @@ pub struct UvLayerState {
     pub receivers: Vec<UvReceiverInfo>,
     pub receiver: Option<u32>,
     pub enabled: bool,
+    /// Texture width and height in pixels.
+    #[serde(default)]
+    pub size: [u32; 2],
     pub layers: Vec<UvLayerInfo>,
     pub can_undo: bool,
     pub can_redo: bool,
