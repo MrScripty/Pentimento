@@ -20,6 +20,8 @@ not upgraded here.
 - Sculpt: Push, Pull, Grab, Smooth, Flatten, Inflate, Pinch and Crease, with mesh-local
   radius, strength, hardness and five supported falloff curves. Tool-specific
   engine behavior is retained; customization survives tool and mode changes.
+- Push raises the surface, Pull draws it toward the brush center, and Inflate swells
+  it. Holding Ctrl reverses a stroke, so Push lowers; holding Shift smooths.
 - Sculpt auto smoothing: 0–100% tangent-plane smoothing after stamped dabs.
   Existing defaults remain 50% for Push/Pull/Flatten/Inflate/Pinch/Crease and 0%
   for Smooth until customized. One custom amount then follows stamped brushes

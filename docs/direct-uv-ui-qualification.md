@@ -1,5 +1,7 @@
 # DirectUV editor routing and verification
 
+The interface now labels these targets **Canvas** and **3D surface**. See [3D surface painting](surface_painting.md) for how surface strokes work.
+
 The existing painting panel and shared commands select Canvas projection or the
 owned DirectUV editor. Shared UV layers add one selected receiver/layer to both
 backends; see [shared UV layers](shared-uv-layers-v3.md) and [staged live preview](shared-uv-live.md).

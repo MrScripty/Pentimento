@@ -19,7 +19,7 @@ and counters together. Rejected/no-op strokes preserve redo; a new accepted stro
 clears redo. External edits produce a conflict rather than overwriting geometry.
 Undo/redo emits no synthetic stroke replay packets.
 
-The default retention limits are 64 strokes and 128 MiB of accounted retained
+The default retention limits are 64 strokes and 512 MiB of accounted retained
 snapshot allocation capacities. This is not a process RSS bound: live geometry,
 validation/capture scratch, a temporary restore clone, and collection overhead are
 outside the snapshot byte limit. Old entries expire within the limits. An accepted
@@ -66,6 +66,8 @@ and Dioxus/CEF executable runtime parity remain unqualified. The normal scene is
 dark with visible geometry/wireframes on this software adapter; the native smoke
 establishes editor/history and depth behavior, not lighting parity. The combined
 Dioxus result is a compile check, not a claim that its executable was linked or run.
+(The dark scene had a cause since fixed: at noon the sun stood on the horizon. Wireframes
+are now off by default outside mesh editing.)
 
 Generated build outputs, logs, source snapshots and JPEG85 runtime screenshots
 remain outside Git. Unique qualification evidence was preserved before removing

@@ -113,7 +113,9 @@ The verification suite currently enforces:
   UI crates
 
 For the focused integration gate and required rendered CEF acceptance, see
-[paint/sculpt qualification](docs/paint-sculpt-qualification.md).
+[paint/sculpt qualification](docs/paint-sculpt-qualification.md). How each painting route works is described in
+[3D surface painting](docs/surface_painting.md) and
+[canvas projection](docs/paint_projection.md).
 
 Local File Save/Open and the bounded, lossless editable document subset are
 described in [project format v1](docs/project-format-v1.md).

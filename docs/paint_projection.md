@@ -5,9 +5,10 @@ The native scene plugin implements the same path for supported frontends.
 
 ## User workflow
 
-1. Enter canvas paint mode, which creates a canvas and locks the camera.
-2. Paint on the canvas using the existing brush and layer tools.
-3. Use **Project to Scene** to refresh that canvas's projection once, or enable
+1. Choose **Paint**, then **Canvas**. A canvas is created in front of the camera
+   if the scene has none.
+2. Paint on the canvas using the brush and layer tools.
+3. Use **Project canvas onto objects** to refresh that canvas's projection once, or enable
    **Live Projection** to refresh it when its composited pixels change.
 4. In live mode, canvas erase, stroke cancel, undo, layer opacity, and visibility
    changes are reflected on the mesh. Each canvas retains its own projection
@@ -23,8 +24,10 @@ changes, or Project is explicitly used.
 
 ## Supported targets
 
-Triangle-list meshes with UV0 and a StandardMaterial are registered automatically
-at 512×512. An explicit ProjectionTarget::uv_atlas controls the atlas resolution.
+Triangle-list meshes with a StandardMaterial receive projection. Their storage is
+created by the first projection, at the size of an existing base texture (up to
+2048×2048) or 1024×1024 without one. An object that is already painted directly
+keeps its resolution. An explicit ProjectionTarget::uv_atlas overrides both.
 Indexed and non-indexed triangles are supported. Canvas planes are excluded.
 Hidden meshes are excluded; visible meshes without usable UVs still occlude
 projection onto meshes behind them. Material front/back/no-culling settings are
@@ -33,8 +36,10 @@ after world transforms, including reflected objects and inverted camera culling.
 The lighting-only `double_sided` flag does not disable culling.
 
 UV coordinates keep their existing meaning: v=0 addresses the top image row.
-Atlas texels do not wrap beyond 0–1. Existing mirrored/overlapping UV islands still
-share texture texels; projection does not rewrite mesh geometry or unwrap UVs.
+Atlas texels do not wrap beyond 0–1. When parts of an untextured object share
+texture space, as the six sides of a cube do, the object gets its own copy of the
+mesh with separate UV charts before the first paint, so paint on one side cannot
+appear on another. Textured objects keep their UVs, including intended overlaps.
 Nonuniform and reflected world transforms are supported. Surface normals use the
 inverse-transpose transform.
 
@@ -51,20 +56,25 @@ The ProjectionPaintingPlugin runs in PostUpdate after transform and inherited
 visibility propagation and after the canvas pipeline's Update systems.
 
 1. Extract/validate triangle geometry, preserving original vertices and UVs.
-2. Rasterize each target triangle in atlas space. For each covered texel, find
-   its world position, intersect the camera ray with the canvas plane, and find
-   the corresponding canvas pixel.
-3. Test the sample against the nearest scene triangle using a projection-local
-   bounding-volume tree. Occluded texels and geometry in front of the canvas
-   receive no projection.
+2. For each covered atlas texel, find its world position, intersect the camera
+   ray with the canvas plane, and record the canvas pixels under it with their
+   weights. Weights are bilinear when magnifying and average the whole footprint
+   when minifying, so neither pixel steps nor sparkle appear. Two texels beyond
+   each chart border continue the border's paint, which keeps texture filtering
+   from showing seams.
+3. Test the sample against the scene with a bounding-volume tree. Occluded texels
+   and geometry in front of the canvas receive no projection. Paint fades out where
+   the surface turns edge-on (cosine 0.1 to 0.03) instead of leaving long streaks.
+   Use 3D surface painting for such areas.
 4. Cache this atlas-to-canvas mapping until geometry, transforms, visibility,
-   resolution, material culling, or projection view changes. Mesh asset modifications invalidate
-   cached geometry. Pixel edits reuse the mapping.
+   resolution, material culling, or projection view changes. Samples are grouped by
+   128-pixel canvas tile. A stroke only re-evaluates texels fed by changed tiles.
 5. Replace the active canvas's projection layer from the current composited
    canvas. Source snapshots prevent unnecessary work or repeated alpha blending.
 6. Composite canvas projection layers, dirtying only changed atlas pixels.
 7. Composite dirty image rectangles over the original material in linear color
-   space, then encode sRGB RGBA8. Bevy owns Image extraction and GPU upload, so
+   space, then encode sRGB RGBA8. All paint pixels are linear with associated
+   (premultiplied) alpha; the image is written with straight alpha. Bevy owns Image extraction and GPU upload, so
    creating a texture before its GPU asset is ready does not lose updates.
 8. Bind a private material copy only when paint exists. Unpainted texels preserve
    the original color/texture; clearing all paint restores the original handle.
@@ -77,8 +87,11 @@ image. This is not a custom partial-write GPU upload implementation.
 
 ## Relevant files
 
-- crates/scene/src/projection_painting.rs: registration, cached UV coverage,
-  occlusion, per-canvas layers, material/image output, integration tests
+- crates/scene/src/projection_mapping.rs: atlas-to-canvas mapping, filtering,
+  occlusion, grazing fade, benchmark
+- crates/scene/src/projection_painting.rs: registration, sessions, per-canvas
+  layers, material/image output, integration tests
+- crates/scene/src/uv_layout.rs: separate UV charts for objects that need them
 - crates/scene/src/projection_mode.rs: commands and enabled state
 - crates/painting/src/projection_target.rs: UV storage and dirty regions
 - crates/scene/src/painting_system.rs: source canvas pipeline and undo
@@ -86,7 +99,8 @@ image. This is not a custom partial-write GPU upload implementation.
 ## Verification
 
 - cargo test -p painting projection_target
-- cargo test -p pentimento-scene projection_painting --lib
+- cargo test -p pentimento-scene projection_ --lib
+- cargo test --release -p pentimento-scene benchmark_mapping --lib -- --ignored --nocapture
 
 Coverage includes UV corner orientation and inclusive edges, invalid UV rejection,
 nonuniform normals, material-aware facing, reflected geometry, inverted-camera
