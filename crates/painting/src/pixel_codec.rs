@@ -7,11 +7,19 @@
 //! Text is `runs:` followed by base64 of little-endian records. Each record is a
 //! `u32`, whose top bit marks a repeat and whose other bits count elements, then
 //! one repeated element or that many literal ones.
+//!
+//! A binary container can take the arrays instead: inside [`with_blob_writer`]
+//! every array goes to the writer as raw little-endian bytes, and the document
+//! keeps `{"blob": n}` in its place. [`with_blob_reader`] resolves it again.
 
-use serde::de::{Error as _, SeqAccess, Visitor};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::rc::Rc;
+
+#[cfg(target_endian = "big")]
+compile_error!("saved pixel data is little-endian");
 
 const PREFIX: &str = "runs:";
 const REPEAT: u32 = 1 << 31;
@@ -20,8 +28,71 @@ const LIST_LIMIT: usize = 4096;
 /// Largest array accepted outside `with_budget`, in elements.
 const DEFAULT_BUDGET: usize = 4_194_304;
 
+/// Receives the arrays of a document while it is serialized.
+pub trait BlobWriter {
+    /// Store an array of elements of `stride` bytes and return its number.
+    fn write(&mut self, bytes: &[u8], stride: usize) -> Result<u32, String>;
+}
+
+/// Supplies the arrays of a document while it is deserialized.
+pub trait BlobReader {
+    /// Size of an array in bytes. It must be checked against the file and its
+    /// limits, because it is allocated next.
+    fn size(&mut self, blob: u32) -> Result<usize, String>;
+    fn read(&mut self, blob: u32, bytes: &mut [u8]) -> Result<(), String>;
+}
+
+type Shared<T> = RefCell<Option<Rc<RefCell<T>>>>;
+
 thread_local! {
+    static WRITER: Shared<dyn BlobWriter> = const { RefCell::new(None) };
+    static READER: Shared<dyn BlobReader> = const { RefCell::new(None) };
     static BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Install `value` in `slot` while `f` runs, also if `f` panics.
+fn installed<T: ?Sized + 'static, R>(
+    slot: &'static std::thread::LocalKey<Shared<T>>,
+    value: Rc<RefCell<T>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore<T: ?Sized + 'static>(
+        &'static std::thread::LocalKey<Shared<T>>,
+        Option<Rc<RefCell<T>>>,
+    );
+    impl<T: ?Sized + 'static> Drop for Restore<T> {
+        fn drop(&mut self) {
+            self.0.replace(self.1.take());
+        }
+    }
+    let _restore = Restore(slot, slot.replace(Some(value)));
+    f()
+}
+
+/// Give the arrays serialized by `f` on this thread to `writer`.
+pub fn with_blob_writer<W: BlobWriter + 'static, T>(writer: W, f: impl FnOnce() -> T) -> (T, W) {
+    let writer = Rc::new(RefCell::new(writer));
+    let result = installed(&WRITER, writer.clone(), f);
+    let writer = Rc::into_inner(writer).expect("no serializer keeps the writer");
+    (result, writer.into_inner())
+}
+
+/// Take the arrays deserialized by `f` on this thread from `reader`.
+pub fn with_blob_reader<R: BlobReader + 'static, T>(reader: R, f: impl FnOnce() -> T) -> T {
+    installed(&READER, Rc::new(RefCell::new(reader)), f)
+}
+
+fn read_blob<T: bytemuck::Pod>(blob: u32) -> Result<Vec<T>, String> {
+    let reader = READER.with_borrow(Clone::clone);
+    let reader = reader.ok_or("this document has no binary data")?;
+    let mut reader = reader.borrow_mut();
+    let size = reader.size(blob)?;
+    if size % size_of::<T>() != 0 {
+        return Err("binary data of the wrong size".into());
+    }
+    let mut values = vec![T::zeroed(); size / size_of::<T>()];
+    reader.read(blob, bytemuck::cast_slice_mut(&mut values))?;
+    Ok(values)
 }
 
 /// Limit how many elements all arrays read by `f` may expand to together. A short
@@ -54,6 +125,13 @@ where
     T: bytemuck::Pod + Serialize,
     S: Serializer,
 {
+    if let Some(writer) = WRITER.with_borrow(Clone::clone) {
+        let blob = writer
+            .borrow_mut()
+            .write(bytemuck::cast_slice(pixels), size_of::<T>())
+            .map_err(serde::ser::Error::custom)?;
+        return serializer.collect_map([("blob", blob)]);
+    }
     if pixels.len() <= LIST_LIMIT {
         return pixels.serialize(serializer);
     }
@@ -69,7 +147,15 @@ where
     impl<'de, T: bytemuck::Pod + Deserialize<'de>> Visitor<'de> for Pixels<T> {
         type Value = Vec<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a list of pixels or their run-length text")
+            f.write_str("a list of pixels, their run-length text or a binary reference")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            match (map.next_entry::<String, u32>()?, map.next_key::<String>()?) {
+                (Some((key, blob)), None) if key == "blob" => {
+                    read_blob(blob).map_err(A::Error::custom)
+                }
+                _ => Err(A::Error::custom("malformed binary reference")),
+            }
         }
         fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
             decode(text).map_err(E::custom)
@@ -228,7 +314,7 @@ fn from_base64(text: &str) -> Option<Vec<u8>> {
             _ => return None,
         } as u32)
     };
-    if text.len() % 4 != 0 {
+    if !text.len().is_multiple_of(4) {
         return None;
     }
     let digits = text.trim_end_matches('=');
@@ -304,6 +390,48 @@ mod tests {
         let text = format!(r#"{{"pixels":{list},"layers":[]}}"#);
         let document: Document = serde_json::from_str(&text).unwrap();
         assert_eq!(document.pixels.len(), LIST_LIMIT * 2);
+    }
+
+    #[test]
+    fn a_container_takes_and_returns_every_array() {
+        #[derive(Default)]
+        struct Memory(Vec<Vec<u8>>);
+        impl BlobWriter for Memory {
+            fn write(&mut self, bytes: &[u8], stride: usize) -> Result<u32, String> {
+                assert_eq!(bytes.len() % stride, 0);
+                self.0.push(bytes.to_vec());
+                Ok(self.0.len() as u32 - 1)
+            }
+        }
+        impl BlobReader for Memory {
+            fn size(&mut self, blob: u32) -> Result<usize, String> {
+                Ok(self.0.get(blob as usize).ok_or("unknown")?.len())
+            }
+            fn read(&mut self, blob: u32, bytes: &mut [u8]) -> Result<(), String> {
+                bytes.copy_from_slice(&self.0[blob as usize]);
+                Ok(())
+            }
+        }
+        let document = Document {
+            pixels: painted(5000),
+            mask: Some(vec![0.5; 3]),
+            layers: vec![(3, painted(7))],
+        };
+        let (text, memory) =
+            with_blob_writer(Memory::default(), || serde_json::to_string(&document));
+        let text = text.unwrap();
+        assert_eq!(memory.0.len(), 3);
+        assert!(text.len() < 100, "{text}");
+        assert!(serde_json::from_str::<Document>(&text).is_err());
+        let mut short = Memory(memory.0.clone());
+        let read: Document = with_blob_reader(memory, || serde_json::from_str(&text)).unwrap();
+        assert_eq!(read.pixels, document.pixels);
+        assert_eq!(read.mask, document.mask);
+        assert_eq!(read.layers, document.layers);
+        short.0[0].pop();
+        assert!(with_blob_reader(short, || serde_json::from_str::<Document>(&text)).is_err());
+        // Outside a container nothing changed.
+        assert!(serde_json::to_string(&document).unwrap().contains("runs:"));
     }
 
     #[test]
