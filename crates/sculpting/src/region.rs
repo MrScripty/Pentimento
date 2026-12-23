@@ -1,16 +1,17 @@
-//! The working set of one dab: every global vertex under the brush exactly once,
-//! with all of its chunk copies.
+//! The working set of one dab: every vertex under the brush exactly once.
 //!
 //! All mesh access of a dab goes through a region, so its cost follows the chunks
-//! under the brush. Tools compute targets from samples alone. Writing a target
-//! updates every seam copy, and normals sum faces over all chunks around a
-//! vertex, so results do not depend on how the mesh is partitioned.
+//! under the brush. Tools change the samples; [`Region::write`] then updates every
+//! copy of the vertices at once. Results do not depend on how the mesh is divided
+//! into chunks.
+//!
+//! Each step visits the chunks in parallel.
 
-use crate::brush::FalloffCurve;
-use crate::chunking::{ChunkId, ChunkedMesh, SharedChunk};
+use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk};
+use crate::normals::{Moved, refresh_normals};
+use crate::trimesh::prev;
 use glam::{DVec3, Vec3};
-use painting::half_edge::{FaceId, VertexId, corner_weighted};
-use std::collections::{HashMap, HashSet};
+use rayon::prelude::*;
 use std::ops::Range;
 
 /// What a tool may know about one vertex under the brush.
@@ -18,436 +19,376 @@ use std::ops::Range;
 pub(crate) struct Sample {
     pub position: Vec3,
     pub normal: Vec3,
-    /// Brush falloff at the vertex, 0 to 1.
+    /// Influence of the brush, 0 to 1.
     pub weight: f32,
+    /// Protection, 0 to 1.
+    pub mask: f32,
+    /// Height added by the Layer tool in this stroke.
+    pub layer: f32,
 }
 
-/// One chunk copy of a vertex: (slot, local vertex index).
-type VertexCopy = (u32, u32);
-
+/// The samples owned by one chunk.
 #[derive(Debug, Clone)]
-struct Slot {
+struct Part {
     id: ChunkId,
-    /// Corner vertices of every face, indexed by face.
-    triangles: Vec<[u32; 3]>,
-    vertex_count: usize,
+    samples: Range<usize>,
+    /// The vertex of each sample, ascending.
+    vertices: Vec<u32>,
+    /// Samples owned by other chunks and their copies here.
+    foreign: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Region {
-    slots: Vec<Slot>,
-    slot_of: HashMap<ChunkId, u32>,
+    /// In chunk order.
+    parts: Vec<Part>,
     pub samples: Vec<Sample>,
-    ranges: Vec<Range<u32>>,
-    copies: Vec<VertexCopy>,
-    /// Copies moved since the last normal refresh.
-    moved: Vec<VertexCopy>,
 }
 
-/// One-ring neighbors of the region's vertices as (sample, neighbor copy).
-pub(crate) struct Neighbors(Vec<(u32, VertexCopy)>);
+/// Marks a neighbor outside the region.
+const OUTSIDE: u32 = 1 << 31;
+
+/// A sample of the region, or position and normal of a vertex outside.
+type Neighbor = Result<u32, (Vec3, Vec3)>;
+
+/// One-ring neighbors of the samples of one part.
+#[derive(Debug, Default)]
+struct PartNeighbors {
+    /// End of each sample's neighbors in `items`.
+    ends: Vec<u32>,
+    /// A sample of the region, or `OUTSIDE` plus an index into `outside`.
+    items: Vec<u32>,
+    outside: Vec<(Vec3, Vec3)>,
+}
+
+/// One-ring neighbors of every sample.
+pub(crate) struct Neighbors(Vec<PartNeighbors>);
+
+/// An edge at a vertex between chunks, as seen from one of them.
+struct SeamEdge {
+    sample: u32,
+    neighbor: u64,
+    /// Whether the edge starts at the sample. An edge inside the surface is met in
+    /// both directions, a border edge in one.
+    leaving: bool,
+    item: Neighbor,
+}
 
 impl Region {
-    /// Collect the vertices within `radius` of `center`.
+    /// Collect the vertices for which `weight` is positive among the chunks that
+    /// reach into any of the spheres `(center, radius)`.
     pub fn gather(
         mesh: &ChunkedMesh,
-        center: Vec3,
-        radius: f32,
-        falloff: FalloffCurve,
-        hardness: f32,
+        spheres: &[(Vec3, f32)],
+        weight: impl Fn(Vec3) -> f32 + Sync,
     ) -> Self {
-        let mut region = Self::default();
-        for id in mesh.chunks_intersecting_sphere(center, radius) {
-            region.slot(mesh, id);
-        }
-        let radius_squared = radius * radius;
-        for slot in 0..region.slots.len() {
-            let id = region.slots[slot].id;
-            let chunk = &mesh.chunks[&id];
-            for vertex in chunk.mesh.vertices() {
-                let distance_squared = vertex.position.distance_squared(center);
-                if distance_squared > radius_squared {
-                    continue;
-                }
-                let peers = chunk
-                    .boundary_vertices
-                    .get(&vertex.id)
-                    .map_or(&[][..], Vec::as_slice);
-                // Copies are identical, so the lowest chunk stands for them all.
-                if peers.iter().any(|peer| peer.chunk_id.0 < id.0) {
-                    continue;
-                }
-                let start = region.copies.len() as u32;
-                region.copies.push((slot as u32, vertex.id.0));
-                for peer in peers {
-                    // Bounds contain every vertex, so this chunk already has a slot.
-                    if let Some(&peer_slot) = region.slot_of.get(&peer.chunk_id) {
-                        region.copies.push((peer_slot, peer.vertex_id.0));
-                    }
-                }
-                region.ranges.push(start..region.copies.len() as u32);
-                region.samples.push(Sample {
-                    position: vertex.position,
-                    normal: vertex.normal,
-                    weight: falloff
-                        .evaluate_with_hardness(distance_squared.sqrt() / radius, hardness),
-                });
-            }
-        }
-        region
-    }
-
-    /// A region that only refreshes normals around already edited vertices.
-    pub fn around(mesh: &ChunkedMesh, edited: &[(ChunkId, VertexId)]) -> Self {
-        let mut region = Self::default();
-        for &(id, vertex) in edited {
-            let slot = region.slot(mesh, id);
-            region.moved.push((slot, vertex.0));
-        }
-        region
-    }
-
-    fn slot(&mut self, mesh: &ChunkedMesh, id: ChunkId) -> u32 {
-        if let Some(&slot) = self.slot_of.get(&id) {
-            return slot;
-        }
-        let chunk = &mesh.chunks[&id].mesh;
-        let edges = chunk.half_edges();
-        let origin = |id: painting::half_edge::HalfEdgeId| edges[id.0 as usize].origin.0;
-        self.slots.push(Slot {
-            id,
-            triangles: chunk
-                .faces()
-                .iter()
-                .map(|face| {
-                    let edge = &edges[face.half_edge.0 as usize];
-                    [edge.origin.0, origin(edge.next), origin(edge.prev)]
-                })
-                .collect(),
-            vertex_count: chunk.vertex_count(),
-        });
-        let slot = self.slots.len() as u32 - 1;
-        self.slot_of.insert(id, slot);
-        slot
-    }
-
-    /// Mutable access to every slot's chunk. Chunks detach from shared snapshots
-    /// only when actually written.
-    fn chunks_mut<'a>(&self, mesh: &'a mut ChunkedMesh) -> Vec<Option<&'a mut SharedChunk>> {
-        let mut chunks: Vec<_> = self.slots.iter().map(|_| None).collect();
-        for (id, chunk) in &mut mesh.chunks {
-            if let Some(&slot) = self.slot_of.get(id) {
-                chunks[slot as usize] = Some(chunk);
-            }
-        }
-        chunks
-    }
-
-    /// Move sample `i` to `targets[i]` in every copy and return how many global
-    /// vertices changed. A non-finite target leaves that vertex where it is.
-    pub fn write(&mut self, mesh: &mut ChunkedMesh, targets: &[Vec3]) -> usize {
-        debug_assert_eq!(targets.len(), self.samples.len());
-        let mut chunks = self.chunks_mut(mesh);
-        let mut changed = 0;
-        for (i, &target) in targets.iter().enumerate() {
-            if target == self.samples[i].position || !target.is_finite() {
-                continue;
-            }
-            self.samples[i].position = target;
-            changed += 1;
-            for &(slot, local) in
-                &self.copies[self.ranges[i].start as usize..self.ranges[i].end as usize]
-            {
-                let Some(chunk) = chunks[slot as usize].as_deref_mut() else {
-                    continue;
-                };
-                chunk.mesh.set_vertex_position(VertexId(local), target);
-                self.moved.push((slot, local));
-            }
-        }
-        changed
-    }
-
-    /// Recompute the normals of every face and vertex affected by the moves since
-    /// the last refresh, grow chunk bounds around them and mark them for upload.
-    /// Returns the chunks that changed.
-    pub fn refresh_normals(&mut self, mesh: &mut ChunkedMesh) -> Vec<ChunkId> {
-        if self.moved.is_empty() {
-            return Vec::new();
-        }
-        self.moved.sort_unstable();
-        self.moved.dedup();
-        let moved = std::mem::take(&mut self.moved);
-
-        // Faces touching a moved vertex change, and with them the normals of all
-        // their corners, including corners that did not move.
-        let mut rings: Vec<Vec<bool>> = vec![Vec::new(); self.slots.len()];
-        {
-            let mut chunks = self.chunks_mut(mesh);
-            for run in moved.chunk_by(|a, b| a.0 == b.0) {
-                let slot = run[0].0 as usize;
-                let Some(chunk) = chunks[slot].as_deref_mut() else {
-                    continue;
-                };
-                let mut is_moved = vec![false; self.slots[slot].vertex_count];
-                let mut bounds = chunk.bounds;
-                for &(_, local) in run {
-                    is_moved[local as usize] = true;
-                    if let Some(vertex) = chunk.mesh.vertex(VertexId(local)) {
-                        bounds.include_point(vertex.position);
-                    }
-                }
-                let mut ring = is_moved.clone();
-                let mut faces = Vec::new();
-                let vertices = chunk.mesh.vertices();
-                for (face, corners) in self.slots[slot].triangles.iter().enumerate() {
-                    if corners.iter().any(|&v| is_moved[v as usize]) {
-                        let [a, b, c] = corners.map(|v| vertices[v as usize].position);
-                        faces.push((face as u32, (b - a).cross(c - a).try_normalize()));
-                        for &v in corners {
-                            ring[v as usize] = true;
-                        }
-                    }
-                }
-                rings[slot] = ring;
-                let chunk = &mut **chunk;
-                chunk.bounds = bounds;
-                for (face, normal) in faces {
-                    // A face flattened to a line keeps its last direction.
-                    if let (Some(face), Some(normal)) = (chunk.mesh.face_mut(FaceId(face)), normal)
-                    {
-                        face.normal = normal;
-                    }
-                }
-            }
-        }
-
-        // The ring can cross into chunks that hold no moved vertex.
-        for slot in 0..self.slots.len() {
-            let mut copies = Vec::new();
-            if let Some(chunk) = mesh.chunks.get(&self.slots[slot].id)
-                && !rings[slot].is_empty()
-            {
-                for (local, peers) in &chunk.boundary_vertices {
-                    if rings[slot][local.0 as usize] {
-                        copies.extend(peers.iter().map(|peer| (peer.chunk_id, peer.vertex_id.0)));
-                    }
-                }
-            }
-            for (id, local) in copies {
-                if !mesh.chunks.contains_key(&id) {
-                    continue;
-                }
-                let peer = self.slot(mesh, id) as usize;
-                rings.resize(self.slots.len(), Vec::new());
-                if rings[peer].is_empty() {
-                    rings[peer] = vec![false; self.slots[peer].vertex_count];
-                }
-                rings[peer][local as usize] = true;
-            }
-        }
-
-        // f64 sums of f32 terms do not depend on the order of the faces.
-        let mut sums: Vec<Vec<DVec3>> = Vec::with_capacity(self.slots.len());
-        for (slot, ring) in self.slots.iter().zip(&rings) {
-            let mut sum = Vec::new();
-            if let Some(chunk) = mesh.chunks.get(&slot.id)
-                && !ring.is_empty()
-            {
-                sum = vec![DVec3::ZERO; slot.vertex_count];
-                let vertices = chunk.mesh.vertices();
-                for (corners, face) in slot.triangles.iter().zip(chunk.mesh.faces()) {
-                    if !corners.iter().any(|&v| ring[v as usize]) {
+        let chunks: Vec<_> = mesh
+            .chunks
+            .iter()
+            .filter(|(_, chunk)| {
+                let mut spheres = spheres.iter();
+                spheres.any(|&(center, radius)| chunk.bounds.intersects_sphere(center, radius))
+            })
+            .collect();
+        type Found = (Vec<u32>, Vec<Sample>, Vec<(u32, ChunkId, u32)>);
+        let found: Vec<Found> = chunks
+            .par_iter()
+            .map(|(_, chunk)| {
+                let mesh = &chunk.mesh;
+                let (mut vertices, mut samples, mut copies) = <Found>::default();
+                for (vertex, &position) in mesh.positions.iter().enumerate() {
+                    let weight = weight(position);
+                    if weight <= 0.0 || !chunk.owns(vertex as u32) {
                         continue;
                     }
-                    let at = corners.map(|v| vertices[v as usize].position);
-                    for (i, &v) in corners.iter().enumerate() {
-                        if ring[v as usize] {
-                            let (next, previous) = (at[(i + 1) % 3], at[(i + 2) % 3]);
-                            sum[v as usize] +=
-                                corner_weighted(face.normal, at[i], next, previous).as_dvec3();
-                        }
+                    let sample = vertices.len() as u32;
+                    vertices.push(vertex as u32);
+                    samples.push(Sample {
+                        position,
+                        normal: mesh.normals[vertex],
+                        weight,
+                        mask: mesh.mask(vertex as u32),
+                        layer: mesh.layer.get(vertex).copied().unwrap_or(0.0),
+                    });
+                    let peers = chunk.peers(vertex as u32).iter();
+                    copies.extend(peers.map(|seam| (sample, seam.chunk, seam.peer)));
+                }
+                (vertices, samples, copies)
+            })
+            .collect();
+        let mut region = Self::default();
+        let mut foreign: Vec<Vec<(u32, u32)>> = vec![Vec::new(); chunks.len()];
+        for ((id, _), (vertices, samples, copies)) in chunks.iter().zip(found) {
+            let start = region.samples.len();
+            for (sample, chunk, vertex) in copies {
+                // Bounds contain every vertex, so all chunks around it are here.
+                if let Ok(slot) = chunks.binary_search_by_key(&chunk, |(id, _)| **id) {
+                    foreign[slot].push((start as u32 + sample, vertex));
+                }
+            }
+            region.samples.extend(samples);
+            region.parts.push(Part {
+                id: **id,
+                samples: start..region.samples.len(),
+                vertices,
+                foreign: Vec::new(),
+            });
+        }
+        for (part, foreign) in region.parts.iter_mut().zip(foreign) {
+            part.foreign = foreign;
+        }
+        region
+            .parts
+            .retain(|part| !part.vertices.is_empty() || !part.foreign.is_empty());
+        region
+    }
+
+    /// Move every sample to its target. Non-finite targets are ignored.
+    pub fn place(&mut self, targets: &[Vec3]) {
+        debug_assert_eq!(targets.len(), self.samples.len());
+        for (sample, target) in self.samples.iter_mut().zip(targets) {
+            if target.is_finite() {
+                sample.position = *target;
+            }
+        }
+    }
+
+    /// Write the positions of the samples to all copies and refresh the normals
+    /// around them. Returns how many vertices moved and which chunks changed.
+    pub fn write(&self, mesh: &mut ChunkedMesh) -> (usize, Vec<ChunkId>) {
+        let moved = self.update(
+            mesh,
+            |chunk, vertex, sample| sample.position != chunk.mesh.positions[vertex],
+            |chunk, vertex, sample| chunk.mesh.positions[vertex] = sample.position,
+        );
+        let count = self.count_owned(&moved);
+        let mut marks = Moved::default();
+        for (part, vertices) in self.parts.iter().zip(moved) {
+            if !vertices.is_empty() {
+                marks.add(mesh, part.id, vertices);
+            }
+        }
+        (count, refresh_normals(mesh, marks))
+    }
+
+    /// Write the masks of the samples to all copies. Returns how many changed and
+    /// in which chunks.
+    pub fn write_masks(&self, mesh: &mut ChunkedMesh) -> (usize, Vec<ChunkId>) {
+        let changed = self.update(
+            mesh,
+            |chunk, vertex, sample| sample.mask != chunk.mesh.mask(vertex as u32),
+            |chunk, vertex, sample| chunk.mesh.set_mask(vertex as u32, sample.mask),
+        );
+        let chunks = self.parts.iter().zip(&changed);
+        let chunks = chunks.filter(|(_, vertices)| !vertices.is_empty());
+        (
+            self.count_owned(&changed),
+            chunks.map(|(part, _)| part.id).collect(),
+        )
+    }
+
+    /// Write the layer heights of the samples to all copies.
+    pub fn write_layers(&self, mesh: &mut ChunkedMesh) {
+        self.update(
+            mesh,
+            |chunk, vertex, sample| {
+                sample.layer != chunk.mesh.layer.get(vertex).copied().unwrap_or(0.0)
+            },
+            |chunk, vertex, sample| {
+                let count = chunk.vertex_count();
+                chunk.mesh.layer.resize(count, 0.0);
+                chunk.mesh.layer[vertex] = sample.layer;
+            },
+        );
+    }
+
+    /// Apply `edit` to every copy of every sample for which `differs`. Chunks
+    /// detach from snapshots only when something in them changes. Returns the
+    /// changed vertices by part, own ones first.
+    fn update(
+        &self,
+        mesh: &mut ChunkedMesh,
+        differs: impl Fn(&MeshChunk, usize, &Sample) -> bool + Sync,
+        edit: impl Fn(&mut MeshChunk, usize, &Sample) + Sync,
+    ) -> Vec<Vec<u32>> {
+        let ids: Vec<_> = self.parts.iter().map(|part| part.id).collect();
+        mesh.select_mut(&ids)
+            .into_par_iter()
+            .zip(&self.parts)
+            .map(|(chunk, part)| {
+                let own = part.vertices.iter().copied();
+                let own = own.zip(&self.samples[part.samples.clone()]);
+                let foreign = part.foreign.iter();
+                let foreign =
+                    foreign.map(|&(sample, vertex)| (vertex, &self.samples[sample as usize]));
+                let changed: Vec<_> = own
+                    .chain(foreign)
+                    .filter(|(vertex, sample)| differs(chunk, *vertex as usize, sample))
+                    .collect();
+                if !changed.is_empty() {
+                    chunk.mark_moved();
+                    let chunk: &mut MeshChunk = chunk;
+                    for &(vertex, sample) in &changed {
+                        edit(chunk, vertex as usize, sample);
                     }
                 }
-            }
-            sums.push(sum);
-        }
-        let mut updates: Vec<(u32, u32, Vec3)> = Vec::new();
-        for (slot, ring) in rings.iter().enumerate() {
-            let Some(chunk) = mesh.chunks.get(&self.slots[slot].id) else {
-                continue;
-            };
-            for (local, _) in ring.iter().enumerate().filter(|(_, marked)| **marked) {
-                let mut sum = sums[slot][local];
-                if let Some(peers) = chunk.boundary_vertices.get(&VertexId(local as u32)) {
-                    for peer in peers {
-                        if let Some(&peer_slot) = self.slot_of.get(&peer.chunk_id) {
-                            sum += sums[peer_slot as usize][peer.vertex_id.0 as usize];
-                        }
-                    }
-                }
-                if let Some(normal) = sum.try_normalize() {
-                    updates.push((slot as u32, local as u32, normal.as_vec3()));
-                }
-            }
-        }
-        let mut chunks = self.chunks_mut(mesh);
-        let mut affected = Vec::new();
-        let mut moved = moved.into_iter().peekable();
-        let mut updates = updates.into_iter().peekable();
-        for (slot, chunk) in chunks.iter_mut().enumerate() {
-            let mut changed: Vec<VertexId> = Vec::new();
-            while let Some((_, local)) = moved.next_if(|m| m.0 as usize == slot) {
-                changed.push(VertexId(local));
-            }
-            while let Some((_, local, normal)) = updates.next_if(|u| u.0 as usize == slot) {
-                let Some(chunk) = chunk.as_deref_mut() else {
-                    continue;
-                };
-                let id = VertexId(local);
-                // The shading at a hard vertex can change while the average stays.
-                if chunk
-                    .mesh
-                    .vertex(id)
-                    .is_some_and(|v| v.hard || v.normal != normal)
-                    && let Some(vertex) = chunk.mesh.vertex_mut(id)
-                {
-                    vertex.normal = normal;
-                    changed.push(id);
-                }
-            }
-            if let Some(chunk) = chunk
-                && !changed.is_empty()
-            {
-                chunk.mark_vertices_dirty(changed);
-                affected.push(self.slots[slot].id);
-            }
-        }
-        affected
+                changed.into_iter().map(|(vertex, _)| vertex).collect()
+            })
+            .collect()
+    }
+
+    /// Number of samples among the changed copies.
+    fn count_owned(&self, changed: &[Vec<u32>]) -> usize {
+        let parts = self.parts.iter().zip(changed);
+        parts
+            .map(|(part, changed)| {
+                let own = |vertex: &&u32| part.vertices.binary_search(vertex).is_ok();
+                changed.iter().filter(own).count()
+            })
+            .sum()
     }
 
     /// Find the one-ring of every sample. Interior vertices have every neighbor.
     /// Vertices on an open border have only their two border neighbors, so
     /// smoothing slides along the border instead of shrinking the sheet.
     pub fn neighbors(&self, mesh: &ChunkedMesh) -> Neighbors {
-        const NONE: u32 = u32::MAX;
-        let mut sample_of: Vec<Vec<u32>> = self
-            .slots
-            .iter()
-            .map(|slot| vec![NONE; slot.vertex_count])
+        // The sample shown by each vertex of the chunks, or OUTSIDE.
+        let shown: Vec<Vec<u32>> = self
+            .parts
+            .par_iter()
+            .map(|part| {
+                let mut shown = vec![OUTSIDE; mesh.chunks[&part.id].vertex_count()];
+                for (&vertex, sample) in part.vertices.iter().zip(part.samples.clone()) {
+                    shown[vertex as usize] = sample as u32;
+                }
+                for &(sample, vertex) in &part.foreign {
+                    shown[vertex as usize] = sample;
+                }
+                shown
+            })
             .collect();
-        for (sample, range) in self.ranges.iter().enumerate() {
-            for &(slot, local) in &self.copies[range.start as usize..range.end as usize] {
-                sample_of[slot as usize][local as usize] = sample as u32;
+        let item = |chunk: &MeshChunk, shown: &[u32], vertex: u32| -> Neighbor {
+            let vertex = vertex as usize;
+            match shown[vertex] {
+                OUTSIDE => Err((chunk.mesh.positions[vertex], chunk.mesh.normals[vertex])),
+                sample => Ok(sample),
             }
-        }
-        let mut links = Vec::with_capacity(self.samples.len() * 6);
-        // Directed edges without a twin in their own chunk, by global identity.
-        let mut open: HashMap<(VertexId, VertexId), [VertexCopy; 2]> = HashMap::new();
-        for (index, slot) in self.slots.iter().enumerate() {
-            let chunk = &mesh.chunks[&slot.id];
-            let samples = &sample_of[index];
-            for corners in &slot.triangles {
-                for i in 0..3 {
-                    // In a closed fan each neighbor follows the vertex in exactly
-                    // one face, so this visits every neighbor once.
-                    let sample = samples[corners[i] as usize];
-                    if sample != NONE {
-                        links.push((sample, (index as u32, corners[(i + 1) % 3])));
+        };
+        // A vertex between chunks has faces in several of them.
+        let mut seams: Vec<SeamEdge> = self
+            .parts
+            .par_iter()
+            .zip(&shown)
+            .flat_map_iter(|(part, shown)| {
+                let chunk = &*mesh.chunks[&part.id];
+                let mut edges = Vec::new();
+                for corners in &chunk.mesh.triangles {
+                    for i in 0..3 {
+                        let sample = shown[corners[i] as usize];
+                        if sample == OUTSIDE || !chunk.mesh.is_seam(corners[i]) {
+                            continue;
+                        }
+                        for (step, leaving) in [(1, true), (2, false)] {
+                            let other = corners[(i + step) % 3];
+                            edges.push(SeamEdge {
+                                sample,
+                                neighbor: chunk.identity(other),
+                                leaving,
+                                item: item(chunk, shown, other),
+                            });
+                        }
                     }
                 }
-            }
-            let edges = chunk.mesh.half_edges();
-            for edge in edges.iter().filter(|edge| edge.twin.is_none()) {
-                let (from, to) = (edge.origin, edges[edge.next.0 as usize].origin);
-                if samples[from.0 as usize] == NONE && samples[to.0 as usize] == NONE {
-                    continue;
-                }
-                open.insert(
-                    (chunk.local_to_original[&from], chunk.local_to_original[&to]),
-                    [(index as u32, from.0), (index as u32, to.0)],
-                );
-            }
-        }
-        // An edge met from both sides is a chunk seam, not an open border.
-        let border: Vec<_> = open
-            .iter()
-            .filter(|((from, to), _)| !open.contains_key(&(*to, *from)))
-            .flat_map(|(_, &[from, to])| [(from, to), (to, from)])
-            .filter_map(|((slot, local), neighbor)| {
-                let sample = sample_of[slot as usize][local as usize];
-                (sample != NONE).then_some((sample, neighbor))
+                edges
             })
             .collect();
-        if !border.is_empty() {
-            let on_border: HashSet<u32> = border.iter().map(|(sample, _)| *sample).collect();
-            links.retain(|(sample, _)| !on_border.contains(sample));
-            links.extend(border);
-        }
-        Neighbors(links)
+        seams.par_sort_unstable_by_key(|edge| (edge.sample, edge.neighbor, edge.leaving));
+
+        let parts = self.parts.par_iter().zip(&shown);
+        let parts = parts.map(|(part, shown)| {
+            let chunk = &*mesh.chunks[&part.id];
+            let mut result = PartNeighbors::default();
+            let first = seams.partition_point(|edge| (edge.sample as usize) < part.samples.start);
+            let mut seams = &seams[first..];
+            for (&vertex, sample) in part.vertices.iter().zip(part.samples.clone()) {
+                if chunk.mesh.is_seam(vertex) {
+                    let own = seams
+                        .iter()
+                        .take_while(|edge| edge.sample as usize == sample);
+                    let (own, rest) = seams.split_at(own.count());
+                    result.add_seam(own);
+                    seams = rest;
+                } else {
+                    result.add_fan(chunk, vertex, |other| item(chunk, shown, other));
+                }
+                result.ends.push(result.items.len() as u32);
+            }
+            result
+        });
+        Neighbors(parts.collect())
     }
 
-    /// Mean position of each sample's neighbors in the current mesh.
-    pub fn neighbor_means(&self, mesh: &ChunkedMesh, neighbors: &Neighbors) -> Vec<Vec3> {
-        let chunks: Vec<_> = self
-            .slots
-            .iter()
-            .map(|slot| mesh.chunks[&slot.id].mesh.vertices())
-            .collect();
-        let mut sums = vec![(DVec3::ZERO, 0u32); self.samples.len()];
-        for &(sample, (slot, local)) in &neighbors.0 {
-            let sum = &mut sums[sample as usize];
-            sum.0 += chunks[slot as usize][local as usize].position.as_dvec3();
-            sum.1 += 1;
-        }
-        sums.iter()
-            .zip(&self.samples)
-            .map(|((sum, count), sample)| match count {
+    /// Combine each sample with the positions and normals of its neighbors.
+    pub fn map_neighbors<T: Send>(
+        &self,
+        neighbors: &Neighbors,
+        value: impl Fn(&Sample, &mut dyn Iterator<Item = (Vec3, Vec3)>) -> T + Sync,
+    ) -> Vec<T> {
+        let parts = self.parts.par_iter().zip(&neighbors.0);
+        let parts = parts.map(|(part, neighbors)| {
+            let mut start = 0;
+            let samples = self.samples[part.samples.clone()].iter();
+            let samples = samples.zip(&neighbors.ends).map(|(sample, &end)| {
+                let start = std::mem::replace(&mut start, end);
+                let items = neighbors.items[start as usize..end as usize].iter();
+                let mut around = items.map(|&item| {
+                    if item & OUTSIDE == 0 {
+                        let neighbor = &self.samples[item as usize];
+                        (neighbor.position, neighbor.normal)
+                    } else {
+                        neighbors.outside[(item ^ OUTSIDE) as usize]
+                    }
+                });
+                value(sample, &mut around)
+            });
+            samples.collect::<Vec<_>>()
+        });
+        parts.collect::<Vec<_>>().into_iter().flatten().collect()
+    }
+
+    /// Mean position of each sample's neighbors.
+    pub fn neighbor_means(&self, neighbors: &Neighbors) -> Vec<Vec3> {
+        self.map_neighbors(neighbors, |sample, around| {
+            let (mut sum, mut count) = (DVec3::ZERO, 0u32);
+            for (position, _) in around {
+                sum += position.as_dvec3();
+                count += 1;
+            }
+            match count {
                 0 => sample.position,
-                _ => (*sum / f64::from(*count)).as_vec3(),
-            })
-            .collect()
+                _ => (sum / f64::from(count)).as_vec3(),
+            }
+        })
     }
 
     /// Replace each sample's normal by the average over about `passes` rings of its
     /// neighborhood, so that it describes the shape rather than single triangles.
     /// Following edges keeps the two sides of a thin part apart.
-    pub fn average_normals(&mut self, mesh: &ChunkedMesh, neighbors: &Neighbors, passes: usize) {
-        const OUTSIDE: u32 = u32::MAX;
-        let mut sample_of: Vec<Vec<u32>> = self
-            .slots
-            .iter()
-            .map(|slot| vec![OUTSIDE; slot.vertex_count])
-            .collect();
-        for (sample, range) in self.ranges.iter().enumerate() {
-            for &(slot, local) in &self.copies[range.start as usize..range.end as usize] {
-                sample_of[slot as usize][local as usize] = sample as u32;
-            }
-        }
-        let (mut inside, mut fixed) = (Vec::new(), vec![Vec3::ZERO; self.samples.len()]);
-        for &(sample, (slot, local)) in &neighbors.0 {
-            match sample_of[slot as usize][local as usize] {
-                OUTSIDE => {
-                    let chunk = &mesh.chunks[&self.slots[slot as usize].id];
-                    fixed[sample as usize] += chunk.mesh.vertices()[local as usize].normal;
-                }
-                neighbor => inside.push((sample, neighbor)),
-            }
-        }
+    pub fn average_normals(&mut self, neighbors: &Neighbors, passes: usize) {
         for _ in 0..passes {
-            let mut sums = fixed.clone();
-            for &(sample, neighbor) in &inside {
-                sums[sample as usize] += self.samples[neighbor as usize].normal;
-            }
-            for (sum, sample) in sums.iter().zip(&mut self.samples) {
-                sample.normal = (*sum + sample.normal)
+            let normals = self.map_neighbors(neighbors, |sample, around| {
+                around
+                    .fold(sample.normal, |sum, (_, normal)| sum + normal)
                     .try_normalize()
-                    .unwrap_or(sample.normal);
+                    .unwrap_or(sample.normal)
+            });
+            for (sample, normal) in self.samples.iter_mut().zip(normals) {
+                sample.normal = normal;
             }
         }
     }
 
-    /// Bounding sphere of the region's current positions.
+    /// Bounding sphere of the samples.
     pub fn bounding_sphere(&self) -> Option<(Vec3, f32)> {
         let mut bounds = crate::chunking::Aabb::empty();
         for sample in &self.samples {
@@ -458,5 +399,49 @@ impl Region {
 
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
+    }
+}
+
+impl PartNeighbors {
+    fn add(&mut self, item: Neighbor) {
+        let item = item.unwrap_or_else(|outside| {
+            self.outside.push(outside);
+            OUTSIDE | (self.outside.len() as u32 - 1)
+        });
+        self.items.push(item);
+    }
+
+    /// Add the neighbors of a vertex whose faces all lie in one chunk.
+    fn add_fan(&mut self, chunk: &MeshChunk, vertex: u32, item: impl Fn(u32) -> Neighbor) {
+        let mesh = &chunk.mesh;
+        let (items, outside) = (self.items.len(), self.outside.len());
+        let mut border = [None; 2];
+        // In a closed fan each neighbor follows the vertex in exactly one face.
+        mesh.for_each_outgoing(vertex, |edge| {
+            self.add(item(mesh.dest(edge)));
+            if mesh.twin(edge).is_none() {
+                border[0] = Some(mesh.dest(edge));
+            }
+            if mesh.twin(prev(edge)).is_none() {
+                border[1] = Some(mesh.origin(prev(edge)));
+            }
+        });
+        if border.iter().any(Option::is_some) {
+            self.items.truncate(items);
+            self.outside.truncate(outside);
+            for vertex in border.into_iter().flatten() {
+                self.add(item(vertex));
+            }
+        }
+    }
+
+    /// Add the neighbors of a vertex between chunks from all edges around it.
+    fn add_seam(&mut self, edges: &[SeamEdge]) {
+        let neighbors = || edges.chunk_by(|a, b| a.neighbor == b.neighbor);
+        let open = |edges: &[SeamEdge]| edges.iter().all(|edge| edge.leaving == edges[0].leaving);
+        let on_border = neighbors().any(open);
+        for edges in neighbors().filter(|edges| !on_border || open(edges)) {
+            self.add(edges[0].item);
+        }
     }
 }

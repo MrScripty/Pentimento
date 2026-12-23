@@ -122,7 +122,8 @@ pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
     .map(Arc::new)
 }
 
-fn fingerprint(mesh: &Mesh) -> u64 {
+/// Hash of a mesh's geometry, normals and UVs.
+pub(crate) fn fingerprint(mesh: &Mesh) -> u64 {
     fn mix(hash: u64, word: u64) -> u64 {
         (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }

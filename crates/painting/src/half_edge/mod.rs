@@ -4,7 +4,6 @@
 //! that is not available in a simple triangle soup representation.
 
 mod construction;
-mod modification;
 mod project;
 mod topology;
 mod types;
@@ -12,7 +11,6 @@ mod validation;
 
 use std::collections::HashMap;
 
-pub use modification::CompactionMap;
 pub use project::HalfEdgeDocument;
 pub use types::{
     Face, FaceId, HalfEdge, HalfEdgeError, HalfEdgeId, Vertex, VertexId, corner_weighted,

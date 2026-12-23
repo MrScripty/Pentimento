@@ -11,6 +11,7 @@
 use crate::region::Sample;
 use crate::types::DeformationType;
 use glam::{DVec3, Vec3};
+use rayon::prelude::*;
 
 /// Spacing at which the tool rates below are expressed.
 const REFERENCE_SPACING: f32 = 0.25;
@@ -110,7 +111,10 @@ pub(crate) fn displace(
     dab: &DabInfo,
     samples: &[Sample],
 ) -> Option<Vec<Vec3>> {
-    let each = |target: &dyn Fn(&Sample) -> Vec3| Some(samples.iter().map(target).collect());
+    let each = |target: &(dyn Fn(&Sample) -> Vec3 + Sync)| {
+        let samples = samples.par_iter().with_min_len(4096);
+        Some(samples.map(target).collect())
+    };
     // Spreading steps away from the center grow, so they are limited like a
     // displacement instead of a fraction of the distance.
     let limit = dab.displacement().abs();
@@ -207,6 +211,8 @@ mod tests {
                         position: (p + Vec3::Z * height) * radius,
                         normal: Vec3::Z,
                         weight: 1.0 - p.length(),
+                        mask: 0.0,
+                        layer: 0.0,
                     });
                 }
             }

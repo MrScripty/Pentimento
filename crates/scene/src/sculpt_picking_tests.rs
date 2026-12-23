@@ -3,8 +3,6 @@ use super::*;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
 use bevy::mesh::{Indices, PrimitiveTopology};
-use painting::half_edge::HalfEdgeMesh;
-use sculpting::{PartitionConfig, partition_mesh};
 
 fn surface(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>) -> ChunkedMesh {
     let mut mesh = Mesh::new(
@@ -14,17 +12,11 @@ fn surface(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, indices: Vec<u32>) 
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_indices(Indices::U32(indices));
-    partition_mesh(
-        &HalfEdgeMesh::from_bevy_mesh(&mesh).unwrap(),
-        &PartitionConfig::default(),
-    )
+    ChunkedMesh::from_bevy_mesh(&mesh).unwrap()
 }
 
 fn sphere() -> ChunkedMesh {
-    partition_mesh(
-        &HalfEdgeMesh::from_bevy_mesh_welded(&Sphere::new(1.).mesh().uv(48, 24)).unwrap(),
-        &PartitionConfig::default(),
-    )
+    ChunkedMesh::from_bevy_mesh(&Sphere::new(1.).mesh().uv(48, 24)).unwrap()
 }
 
 /// A 1000 x 1000 viewport looking down -Z from z = 4.
@@ -141,10 +133,7 @@ fn leaving_the_surface_lifts_the_brush_but_not_a_grab() {
 #[ignore = "manual CPU benchmark; run with --release --ignored --nocapture"]
 fn benchmark_sculpt_picking() {
     use std::hint::black_box;
-    let mesh = partition_mesh(
-        &HalfEdgeMesh::from_bevy_mesh_welded(&Sphere::new(1.).mesh().uv(256, 128)).unwrap(),
-        &PartitionConfig::default(),
-    );
+    let mesh = ChunkedMesh::from_bevy_mesh(&Sphere::new(1.).mesh().uv(256, 128)).unwrap();
     let (camera, camera_transform) = camera();
     let view = PointerView {
         camera: &camera,

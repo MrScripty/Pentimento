@@ -21,19 +21,21 @@
 //! - **Chunking**: Spatial partitioning into copy-on-write chunks
 //! - **Region**: The vertices under one dab, across chunk seams
 //! - **Pipeline**: Orchestrates stroke → tessellate → deform → history
-//! - **Gpu**: One render mesh, updated chunk by chunk
+//! - **Render**: Meshes to show each chunk, or all of them as one
 
 pub mod brush;
 pub mod budget;
 pub mod chunking;
 pub mod deformation;
-#[cfg(feature = "bevy")]
-pub mod gpu;
 pub mod history;
+mod normals;
 pub mod pipeline;
 mod region;
+#[cfg(feature = "bevy")]
+mod render;
 pub mod safety;
 pub mod tessellation;
+pub mod trimesh;
 pub mod types;
 
 pub use brush::{
@@ -41,21 +43,29 @@ pub use brush::{
     StrokeModifiers, StrokeState,
 };
 pub use budget::VertexBudget;
+#[cfg(feature = "bevy")]
+pub use chunking::ImportError;
 pub use chunking::{
-    Aabb, BoundaryVertex, ChunkId, ChunkedMesh, MergeResult, MeshChunk, PartitionConfig,
-    SharedChunk, SurfaceHit, get_original_vertex_id, is_boundary_vertex, merge_chunks,
-    merge_two_chunks, partition_mesh, rebalance_chunks, split_chunk,
+    Aabb, BuildError, ChunkData, ChunkId, ChunkedMesh, MeshChunk, Seam, SharedChunk, SurfaceHit,
+    SurfaceMesh, merge_two_chunks, rebalance_chunks, split_chunk,
 };
 pub use deformation::DabInfo;
-#[cfg(feature = "bevy")]
-pub use gpu::{RenderMesh, SyncResult};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};
 pub use safety::{SafetyError, validate_sculpt_surface};
-pub use tessellation::{
-    CollapseResult, Refinement, ScreenSpaceConfig, TessellationStats, calculate_collapse_position,
-    can_collapse_edge, collapse_edge, refine_region, would_cause_flip,
-};
+pub use tessellation::{Refinement, ScreenSpaceConfig, TessellationStats, refine_region};
 pub use types::{
     ChunkConfig, DeformationType, SculptDab, SculptStrokeHeader, SculptStrokePacket,
     TessellationConfig, TessellationMode,
 };
+
+/// A joined render mesh in chunks of at most `max_faces`.
+#[cfg(all(test, feature = "bevy"))]
+pub(crate) fn test_mesh(source: &bevy::mesh::Mesh, max_faces: usize) -> ChunkedMesh {
+    let config = ChunkConfig {
+        min_faces: 1,
+        target_faces: (max_faces / 2).max(1),
+        max_faces,
+    };
+    let surface = SurfaceMesh::from_bevy_mesh(source, true).unwrap();
+    surface.into_chunks(config).unwrap()
+}

@@ -152,8 +152,7 @@ fn restoring_a_saved_sculpt_brush_changes_guarded_pipeline_geometry_and_keeps_hi
         },
     );
     let source = Sphere::new(1.).mesh().uv(16, 8);
-    let imported = painting::half_edge::HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    let mut mesh = sculpting::partition_mesh(&imported, &sculpting::PartitionConfig::default());
+    let mut mesh = sculpting::ChunkedMesh::from_bevy_mesh(&source).unwrap();
     let before = mesh.clone();
     let mut restarted = fixture.world();
     let pipeline = sculpting::SculptingPipeline::with_config(
@@ -191,17 +190,11 @@ fn restoring_a_saved_sculpt_brush_changes_guarded_pipeline_geometry_and_keeps_hi
         pipeline.end_stroke(&mut mesh);
     }
     for (id, chunk) in &before.chunks {
-        for (original, unchanged) in chunk
-            .mesh
-            .vertices()
-            .iter()
-            .zip(mesh.chunks[id].mesh.vertices())
-        {
-            assert_eq!(
-                original.position, unchanged.position,
-                "Zero strength must not move the surface"
-            );
-        }
+        assert_eq!(
+            chunk.mesh.positions(),
+            mesh.chunks[id].mesh.positions(),
+            "Zero strength must not move the surface"
+        );
     }
     // Import normals may be canonicalized by the first guarded dab. Establish
     // that validated baseline before comparing the saved brush's actual effect.

@@ -1,11 +1,13 @@
 # Local project format v1
 
-This describes the first format and its version-specific limits. The editor reads
-v1, v2 and v3 using the same codec. It writes v2 without shared UV layers and v3
-when shared layers exist. [The DirectUV extension](project-directuv-v2.md) adds
-explicit single-surface authoring data; [shared UV layers](shared-uv-layers-v3.md)
-add the shared layer representation and appearance owner. PTex rendered painting
-and persistence remain unsupported.
+> The editor still reads v1, v2 and v3, but writes [v4](project-format-v4.md), which has other
+> limits, stores arrays in binary and changes how sculpted surfaces are kept. This page
+> describes the first format; what it says about the document and the File menu still holds
+> unless the v4 page differs.
+
+[The DirectUV extension](project-directuv-v2.md) added explicit single-surface authoring
+data; [shared UV layers](shared-uv-layers-v3.md) added the shared layer representation and
+appearance owner. PTex rendered painting and persistence remain unsupported.
 
 File → Save, Save As, and Open use absolute local `.pentimento.json` paths in the native editor. The Svelte dialog sends real shared IPC commands and waits for the engine's success or failure receipt. Browser-only previews disable file operations until the native capability handshake. New creates a fresh empty document after explicit confirmation; Export remains disabled.
 

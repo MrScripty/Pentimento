@@ -43,6 +43,9 @@ struct FaceDocument {
 }
 
 impl HalfEdgeDocument {
+    pub fn vertex_count(&self) -> usize {
+        self.vertices.len()
+    }
     pub fn record_count(&self) -> usize {
         self.vertices
             .len()

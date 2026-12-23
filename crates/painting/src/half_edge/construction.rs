@@ -16,19 +16,6 @@ impl HalfEdgeMesh {
     ///
     /// The mesh must have position attributes and triangle indices.
     pub fn from_bevy_mesh(mesh: &Mesh) -> Result<Self, HalfEdgeError> {
-        Self::import_bevy_mesh(mesh, false)
-    }
-
-    /// Import a sculpt surface, explicitly joining position-quantized seam vertices.
-    ///
-    /// Uses the legacy 1e-6 object-space quantization. UVs remain on face corners.
-    /// A weld which collapses a triangle or produces a non-manifold surface fails;
-    /// callers may retry the connectivity-preserving importer on the original mesh.
-    pub fn from_bevy_mesh_welded(mesh: &Mesh) -> Result<Self, HalfEdgeError> {
-        Self::import_bevy_mesh(mesh, true)
-    }
-
-    fn import_bevy_mesh(mesh: &Mesh, weld: bool) -> Result<Self, HalfEdgeError> {
         if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
             return Err(HalfEdgeError::InvalidTopology(
                 "Expected triangle list".into(),
@@ -62,7 +49,7 @@ impl HalfEdgeMesh {
             None => return Err(HalfEdgeError::NoIndices),
         };
 
-        if indices.len() % 3 != 0 {
+        if !indices.len().is_multiple_of(3) {
             return Err(HalfEdgeError::InvalidTopology(
                 "Index count not divisible by 3".to_string(),
             ));
@@ -87,39 +74,15 @@ impl HalfEdgeMesh {
                 "Index outside position array".into(),
             ));
         }
-        let source_indices = indices;
-        let mut positions_to_canonical = HashMap::new();
-        let canonical_map: Vec<u32> = positions
-            .iter()
-            .enumerate()
-            .map(|(i, pos)| {
-                if weld {
-                    let key = pos.map(|x| (x * 1_000_000.0) as i64);
-                    *positions_to_canonical.entry(key).or_insert(i as u32)
-                } else {
-                    i as u32
-                }
-            })
-            .collect();
-        let indices: Vec<u32> = source_indices
-            .iter()
-            .map(|&i| canonical_map[i as usize])
-            .collect();
         if indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .any(|tri| tri[0] == tri[1] || tri[1] == tri[2] || tri[2] == tri[0])
         {
             return Err(HalfEdgeError::InvalidTopology(
-                "Triangle has repeated vertices (possibly after welding)".into(),
+                "Triangle has repeated vertices".into(),
             ));
-        }
-
-        // A joined vertex is hard where its originals pointed different ways.
-        let mut hard = vec![false; positions.len()];
-        for (i, &canonical) in canonical_map.iter().enumerate() {
-            let [a, b] =
-                [i, canonical as usize].map(|i| Vec3::from_array(normals[i]).normalize_or_zero());
-            hard[canonical as usize] |= a.dot(b) < 0.999;
         }
 
         // Create vertices
@@ -165,7 +128,7 @@ impl HalfEdgeMesh {
                 origin: v0,
                 corner_uv: uvs
                     .as_ref()
-                    .map(|uv| Vec2::from_array(uv[source_indices[tri_idx * 3] as usize])),
+                    .map(|uv| Vec2::from_array(uv[indices[tri_idx * 3] as usize])),
                 twin: None,
                 next: he1_id,
                 prev: he2_id,
@@ -178,7 +141,7 @@ impl HalfEdgeMesh {
                 origin: v1,
                 corner_uv: uvs
                     .as_ref()
-                    .map(|uv| Vec2::from_array(uv[source_indices[tri_idx * 3 + 1] as usize])),
+                    .map(|uv| Vec2::from_array(uv[indices[tri_idx * 3 + 1] as usize])),
                 twin: None,
                 next: he2_id,
                 prev: he0_id,
@@ -191,7 +154,7 @@ impl HalfEdgeMesh {
                 origin: v2,
                 corner_uv: uvs
                     .as_ref()
-                    .map(|uv| Vec2::from_array(uv[source_indices[tri_idx * 3 + 2] as usize])),
+                    .map(|uv| Vec2::from_array(uv[indices[tri_idx * 3 + 2] as usize])),
                 twin: None,
                 next: he0_id,
                 prev: he1_id,
@@ -244,21 +207,6 @@ impl HalfEdgeMesh {
             });
         }
 
-        let mut sums = vec![Vec3::ZERO; vertices.len()];
-        for edge in &half_edges {
-            let vertex = edge.origin.0 as usize;
-            if let Some(face) = edge.face.filter(|_| hard[vertex]) {
-                let at =
-                    |id: HalfEdgeId| vertices[half_edges[id.0 as usize].origin.0 as usize].position;
-                let normal = faces[face.0 as usize].normal;
-                sums[vertex] += corner_weighted(normal, at(edge.id), at(edge.next), at(edge.prev));
-                vertices[vertex].hard = true;
-            }
-        }
-        for (vertex, sum) in vertices.iter_mut().zip(sums) {
-            vertex.normal = sum.try_normalize().unwrap_or(vertex.normal);
-        }
-
         let result = Self {
             vertices,
             half_edges,
@@ -291,22 +239,6 @@ impl HalfEdgeMesh {
 
     /// Convert back to a Bevy mesh
     pub fn to_bevy_mesh(&self) -> Mesh {
-        self.to_bevy_mesh_with_vertex_map().0
-    }
-
-    /// The [`corner_weighted`] normal of a triangle at one of its vertices.
-    pub fn corner_normal(&self, face: FaceId, vertex: VertexId) -> Option<Vec3> {
-        let corners = self.get_triangle_vertices(face)?;
-        let i = corners.iter().position(|&corner| corner == vertex)?;
-        let at = |i: usize| self.vertices[corners[i % 3].0 as usize].position;
-        let normal = self.face(face)?.normal;
-        Some(corner_weighted(normal, at(i), at(i + 1), at(i + 2)))
-    }
-
-    /// Export face corners plus the topological vertex for every emitted render
-    /// vertex. Position-only updates must patch all copies at a UV seam.
-    pub fn to_bevy_mesh_with_vertex_map(&self) -> (Mesh, Vec<VertexId>) {
-        let mut render_to_vertex = Vec::new();
         let mut positions: Vec<[f32; 3]> = Vec::new();
         let mut normals: Vec<[f32; 3]> = Vec::new();
         let mut uvs: Vec<[f32; 2]> = Vec::new();
@@ -336,7 +268,6 @@ impl HalfEdgeMesh {
             for he_id in self.get_face_half_edges(face.id) {
                 let corner = &self.half_edges[he_id.0 as usize];
                 let v = &self.vertices[corner.origin.0 as usize];
-                render_to_vertex.push(v.id);
                 positions.push(v.position.to_array());
                 let normal = match around.get(&v.id) {
                     Some(around) => shading_normal(face.normal, around.iter().copied()),
@@ -362,6 +293,15 @@ impl HalfEdgeMesh {
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
         mesh.insert_indices(Indices::U32(indices));
-        (mesh, render_to_vertex)
+        mesh
+    }
+
+    /// The [`corner_weighted`] normal of a triangle at one of its vertices.
+    pub fn corner_normal(&self, face: FaceId, vertex: VertexId) -> Option<Vec3> {
+        let corners = self.get_triangle_vertices(face)?;
+        let i = corners.iter().position(|&corner| corner == vertex)?;
+        let at = |i: usize| self.vertices[corners[i % 3].0 as usize].position;
+        let normal = self.face(face)?.normal;
+        Some(corner_weighted(normal, at(i), at(i + 1), at(i + 2)))
     }
 }

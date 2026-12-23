@@ -13,11 +13,6 @@ impl HalfEdgeMesh {
         self.vertices.get(id.0 as usize)
     }
 
-    /// Get mutable vertex by ID
-    pub fn vertex_mut(&mut self, id: VertexId) -> Option<&mut Vertex> {
-        self.vertices.get_mut(id.0 as usize)
-    }
-
     /// Get half-edge by ID
     pub fn half_edge(&self, id: HalfEdgeId) -> Option<&HalfEdge> {
         self.half_edges.get(id.0 as usize)
@@ -26,11 +21,6 @@ impl HalfEdgeMesh {
     /// Get face by ID
     pub fn face(&self, id: FaceId) -> Option<&Face> {
         self.faces.get(id.0 as usize)
-    }
-
-    /// Get mutable face by ID
-    pub fn face_mut(&mut self, id: FaceId) -> Option<&mut Face> {
-        self.faces.get_mut(id.0 as usize)
     }
 
     /// Get all vertices
@@ -114,13 +104,6 @@ impl HalfEdgeMesh {
         }
     }
 
-    /// Outgoing half-edges of the vertex's connected fan.
-    pub(crate) fn vertex_half_edges(&self, vertex_id: VertexId) -> Vec<HalfEdgeId> {
-        let mut result = Vec::with_capacity(8);
-        self.for_each_outgoing(vertex_id, |id| result.push(id));
-        result
-    }
-
     /// Get all faces in the vertex's connected fan, including both boundary sides.
     pub fn get_vertex_faces(&self, vertex_id: VertexId) -> Vec<FaceId> {
         let mut faces = Vec::with_capacity(8);
@@ -151,92 +134,6 @@ impl HalfEdgeMesh {
     pub fn corner_uv(&self, edge: HalfEdgeId) -> Option<bevy::prelude::Vec2> {
         let edge = self.half_edge(edge)?;
         edge.corner_uv.or_else(|| self.vertex(edge.origin)?.uv)
-    }
-
-    /// Whether a paired edge joins different UV charts.
-    pub fn is_uv_seam_edge(&self, id: HalfEdgeId) -> bool {
-        let Some(edge) = self.half_edge(id) else {
-            return true;
-        };
-        let Some(twin) = edge.twin.and_then(|id| self.half_edge(id)) else {
-            return false;
-        };
-        self.corner_uv(id) != self.corner_uv(twin.next)
-            || self.corner_uv(edge.next) != self.corner_uv(twin.id)
-    }
-
-    pub fn is_uv_seam_vertex(&self, vertex: VertexId) -> bool {
-        self.vertex_half_edges(vertex).iter().any(|&id| {
-            self.is_uv_seam_edge(id)
-                || self
-                    .half_edge(id)
-                    .is_some_and(|edge| self.is_uv_seam_edge(edge.prev))
-        })
-    }
-
-    /// Full simplicial link condition for a triangle edge. Shared link edges
-    /// matter as well as neighbor counts (a tetrahedron is the minimal example).
-    pub fn satisfies_collapse_link(&self, id: HalfEdgeId) -> bool {
-        let Some(edge) = self.half_edge(id).filter(|edge| edge.face.is_some()) else {
-            return false;
-        };
-        let Some(dest) = self.get_half_edge_dest(id) else {
-            return false;
-        };
-        let origin = edge.origin;
-        if origin == dest {
-            return false;
-        }
-        // Links are a handful of entries, so linear membership beats hashing.
-        let mut edge_link: Vec<VertexId> = Vec::with_capacity(4);
-        let mut link_vertices = [Vec::with_capacity(8), Vec::with_capacity(8)];
-        let mut link_edges = [Vec::with_capacity(8), Vec::with_capacity(8)];
-        fn insert<T: PartialEq>(set: &mut Vec<T>, value: T) {
-            if !set.contains(&value) {
-                set.push(value);
-            }
-        }
-        for (i, vertex) in [origin, dest].into_iter().enumerate() {
-            let mut triangles = true;
-            self.for_each_outgoing(vertex, |id| {
-                let outgoing = &self.half_edges[id.0 as usize];
-                let Some([a, b, c]) = outgoing.face.and_then(|f| self.get_triangle_vertices(f))
-                else {
-                    triangles = false;
-                    return;
-                };
-                let (a, b) = match vertex {
-                    v if v == a => (b, c),
-                    v if v == b => (c, a),
-                    _ => (a, b),
-                };
-                if a == vertex || b == vertex {
-                    triangles = false;
-                    return;
-                }
-                insert(&mut link_vertices[i], a);
-                insert(&mut link_vertices[i], b);
-                insert(&mut link_edges[i], if a.0 < b.0 { (a, b) } else { (b, a) });
-                if [a, b].iter().any(|&v| v == origin || v == dest) {
-                    for v in [a, b] {
-                        if v != origin && v != dest {
-                            insert(&mut edge_link, v);
-                        }
-                    }
-                }
-            });
-            if !triangles {
-                return false;
-            }
-        }
-        let mut common = link_vertices[0]
-            .iter()
-            .filter(|v| link_vertices[1].contains(v));
-        let expected = if edge.twin.is_some() { 2 } else { 1 };
-        edge_link.len() == expected
-            && common.clone().count() == expected
-            && common.all(|v| edge_link.contains(v))
-            && link_edges[0].iter().all(|e| !link_edges[1].contains(e))
     }
 
     /// Read a live triangle without allocating a temporary vertex vector.
@@ -278,7 +175,7 @@ impl HalfEdgeMesh {
                 if he.face.is_none() {
                     // Face was "removed" by edge collapse - half-edges are orphaned (face = None)
                     // This is expected; the face should be skipped during mesh iteration
-                    // Log at trace level since this is normal during tessellation
+                    // Files of earlier versions may contain such faces
                     tracing::trace!(
                         "Face {:?} was removed by collapse (half_edge {:?} is orphaned)",
                         face_id,
@@ -287,8 +184,7 @@ impl HalfEdgeMesh {
                 } else {
                     // Half-edge belongs to a different face - this is a topology bug
                     tracing::warn!(
-                        "Face {:?} has stale half_edge {:?} (belongs to face {:?}). \
-                         This indicates a topology bug in split_edge_topology().",
+                        "Face {:?} has stale half_edge {:?} (belongs to face {:?}).",
                         face_id,
                         start_he,
                         he.face
@@ -397,51 +293,11 @@ impl HalfEdgeMesh {
         edges
     }
 
-    /// Get the two faces adjacent to an edge (via half-edge)
-    /// Returns (face of this half-edge, face of twin half-edge)
-    pub fn get_edge_faces(&self, he_id: HalfEdgeId) -> (Option<FaceId>, Option<FaceId>) {
-        let he = match self.half_edge(he_id) {
-            Some(h) => h,
-            None => return (None, None),
-        };
-
-        let face1 = he.face;
-        let face2 = he.twin.and_then(|twin| self.half_edge(twin)?.face);
-
-        (face1, face2)
-    }
-
     /// Get the destination vertex of a half-edge
     pub fn get_half_edge_dest(&self, he_id: HalfEdgeId) -> Option<VertexId> {
         let he = self.half_edge(he_id)?;
         let next = self.half_edge(he.next)?;
         Some(next.origin)
-    }
-
-    /// Find a half-edge by its origin and destination vertices
-    pub fn find_half_edge(&self, from: VertexId, to: VertexId) -> Option<HalfEdgeId> {
-        self.edge_map.get(&(from, to)).copied()
-    }
-
-    /// Check if a half-edge is on the boundary (has no twin)
-    pub fn is_boundary_edge(&self, he_id: HalfEdgeId) -> bool {
-        self.half_edge(he_id)
-            .map(|he| he.twin.is_none())
-            .unwrap_or(true)
-    }
-
-    /// Check if a face is still valid (not orphaned by edge collapse).
-    ///
-    /// A face is considered invalid if its `half_edge` pointer references a
-    /// half-edge that no longer belongs to this face (typically because the
-    /// face was removed by edge collapse but the Face struct remains in the array).
-    pub fn is_face_valid(&self, face_id: FaceId) -> bool {
-        if let Some(face) = self.face(face_id) {
-            if let Some(he) = self.half_edge(face.half_edge) {
-                return he.face == Some(face_id);
-            }
-        }
-        false
     }
 
     /// Check if a vertex is on the boundary

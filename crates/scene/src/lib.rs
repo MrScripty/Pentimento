@@ -60,9 +60,12 @@ mod paint_tools;
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 mod paint_workflow_tests;
 mod painting_system;
+#[cfg(feature = "selection")]
+mod picking;
 pub mod pixel_coverage;
 mod project;
 mod project_assets;
+mod project_file;
 mod project_uv;
 mod projection_mapping;
 mod projection_mode;
@@ -127,7 +130,7 @@ pub use paint_mode::{PaintEvent, PaintMode, PaintModePlugin, StrokeIdGenerator, 
 pub use paint_tools::PaintTools;
 pub use painting_system::{CanvasTexture, PaintingResource, PaintingSystemPlugin};
 pub use pixel_coverage::{PixelCoveragePlugin, PixelCoverageState, estimate_pixel_coverage_cpu};
-pub use project::{ProjectState as ProjectOwner, project_generation};
+pub use project::{ProjectState as ProjectOwner, project_file_as_json, project_generation};
 pub use projection_mode::{
     ProjectionEvent, ProjectionMode, ProjectionModePlugin, ProjectionTarget,
 };
@@ -169,6 +172,7 @@ impl Plugin for ScenePlugin {
         app.init_resource::<FrontendInputBlockState>();
         app.init_resource::<FrontendUiLayout>();
         app.add_systems(PostUpdate, brush_ui::sync_brush_ui_state);
+        app.add_systems(First, project::finish_project_operation);
 
         app.add_plugins(CameraControllerPlugin);
         app.add_plugins(LightingPlugin);

@@ -118,7 +118,7 @@ For the focused integration gate and required rendered CEF acceptance, see
 [canvas projection](docs/paint_projection.md).
 
 Local File Save/Open and the bounded, lossless editable document subset are
-described in [project format v1](docs/project-format-v1.md).
+described in [project format v4](docs/project-format-v4.md).
 
 ## Project Structure
 

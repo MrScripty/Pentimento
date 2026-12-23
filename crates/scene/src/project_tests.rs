@@ -14,7 +14,7 @@ impl OwnedDirectory {
         Self(path)
     }
     fn file(&self, name: &str) -> PathBuf {
-        self.0.join(format!("{name}.pentimento.json"))
+        self.0.join(format!("{name}.pentimento"))
     }
 }
 impl Drop for OwnedDirectory {
@@ -90,6 +90,7 @@ fn command(app: &mut App, c: ProjectCommand) -> bool {
         app.world_mut(),
         &pentimento_ipc::UiToBevy::ProjectCommand(c)
     ));
+    wait_for_project_operation(app.world_mut());
     app.world()
         .resource::<OutboundUiMessages>()
         .messages
@@ -122,6 +123,14 @@ fn open(app: &mut App, path: &Path) -> bool {
 }
 fn document(app: &mut App) -> ProjectDocument {
     capture(app.world_mut()).unwrap().0
+}
+/// Every value of a document, to compare and to edit.
+fn text(document: &ProjectDocument) -> Vec<u8> {
+    document.validate().unwrap();
+    serde_json::to_vec(document).unwrap()
+}
+fn read(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
 }
 fn receiver(app: &mut App) -> Entity {
     app.world_mut()
@@ -203,7 +212,6 @@ fn owned_file_roundtrip_keeps_layer_identity_bits_and_real_first_edit_history() 
     assert_eq!(ids.next_id, 3);
     assert_eq!(ids.active_layer_id, 2);
     assert!(save(&mut app, &path));
-    let bytes = read_bounded(&path).unwrap();
     let (mut reopened, _) = editor();
     let camera = reopened
         .world_mut()
@@ -212,7 +220,7 @@ fn owned_file_roundtrip_keeps_layer_identity_bits_and_real_first_edit_history() 
     assert!(open(&mut reopened, &path));
     assert!(reopened.world().get_entity(camera).is_ok());
     let after = document(&mut reopened);
-    assert_eq!(serialize(&before).unwrap(), serialize(&after).unwrap());
+    assert_eq!(text(&before), text(&after));
     let baseline = pixels(&reopened);
     let mut p = reopened.world_mut().resource_mut::<PaintingResource>();
     let pipeline = p.get_pipeline_mut(0).unwrap();
@@ -254,11 +262,12 @@ fn owned_file_roundtrip_keeps_layer_identity_bits_and_real_first_edit_history() 
             .pixels()
     );
     assert_eq!(
-        parse(&bytes)
+        read_project(&path)
             .unwrap()
+            .0
             .objects
             .iter()
-            .find_map(|o| o.canvas.as_ref())
+            .find_map(|o| o.document.canvas.as_ref())
             .unwrap()
             .layers
             .next_id,
@@ -308,7 +317,7 @@ fn rejected_parse_budget_and_reference_loads_leave_document_assets_path_and_hist
     let bad = dir.file("bad");
     let (mut app, _) = editor();
     assert!(save(&mut app, &good));
-    let before = serialize(&document(&mut app)).unwrap();
+    let before = text(&document(&mut app));
     let assets = counts(&app);
     let generation = project_generation(app.world());
     for mutate in [0, 1, 2, 3, 4] {
@@ -336,7 +345,7 @@ fn rejected_parse_budget_and_reference_loads_leave_document_assets_path_and_hist
             app.world().resource::<ProjectState>().path.as_ref(),
             Some(&good)
         );
-        assert_eq!(serialize(&document(&mut app)).unwrap(), before);
+        assert_eq!(text(&document(&mut app)), before);
     }
 }
 
@@ -346,7 +355,7 @@ fn active_pipeline_and_scene_ownership_refuse_save_open_without_abandoning_strok
     let path = dir.file("active");
     let (mut app, _) = editor();
     assert!(save(&mut app, &path));
-    let saved = read_bounded(&path).unwrap();
+    let saved = read(&path);
     app.world_mut()
         .resource_mut::<PaintingResource>()
         .get_pipeline_mut(0)
@@ -354,7 +363,7 @@ fn active_pipeline_and_scene_ownership_refuse_save_open_without_abandoning_strok
         .begin_stroke(0, 55, 0);
     assert!(!save(&mut app, &path));
     assert!(!open(&mut app, &path));
-    assert_eq!(read_bounded(&path).unwrap(), saved);
+    assert_eq!(read(&path), saved);
     assert!(
         app.world()
             .resource::<PaintingResource>()
@@ -386,30 +395,36 @@ fn active_pipeline_and_scene_ownership_refuse_save_open_without_abandoning_strok
     );
 }
 
+fn write(
+    path: &Path,
+    bytes: &[u8],
+    expected: Option<&FileIdentity>,
+) -> Result<FileIdentity, String> {
+    use std::io::Write;
+    project_file::replace(path, expected, |mut file| {
+        file.write_all(bytes).map_err(|e| e.to_string())?;
+        Ok(file)
+    })
+}
+
 #[test]
 fn failed_or_interrupted_save_keeps_original_and_cleans_temporary_files() {
     let dir = OwnedDirectory::new();
     let path = dir.file("atomic");
-    atomic_save(&path, b"old", None).unwrap();
-    assert!(
-        atomic_save_with(&path, b"new", Some(b"old"), || Err(
-            "injected interruption before commit".into()
-        ))
-        .is_err()
-    );
-    assert_eq!(read_bounded(&path).unwrap(), b"old");
-    assert!(
-        !std::fs::read_dir(&dir.0).unwrap().any(|e| e
-            .unwrap()
-            .path()
-            .extension()
-            .is_some_and(|e| e == "tmp"))
-    );
-    atomic_save(&path, b"new", Some(b"old")).unwrap();
-    assert_eq!(read_bounded(&path).unwrap(), b"new");
-    assert!(atomic_save(&path, b"overwrite", None).is_err());
-    assert!(atomic_save(&dir.file("absent/subdir"), b"new", None).is_err());
-    assert_eq!(read_bounded(&path).unwrap(), b"new");
+    let old = write(&path, b"old", None).unwrap();
+    let interrupted = project_file::replace(&path, Some(&old), |_| Err("interruption".into()));
+    assert!(interrupted.is_err());
+    assert_eq!(read(&path), b"old");
+    let leftover = |entry: std::io::Result<std::fs::DirEntry>| {
+        let path = entry.unwrap().path();
+        path.extension().is_some_and(|e| e == "tmp")
+    };
+    assert!(!std::fs::read_dir(&dir.0).unwrap().any(leftover));
+    write(&path, b"new", Some(&old)).unwrap();
+    assert_eq!(read(&path), b"new");
+    assert!(write(&path, b"overwrite", None).is_err());
+    assert!(write(&dir.file("absent/subdir"), b"new", None).is_err());
+    assert_eq!(read(&path), b"new");
 }
 
 #[cfg(unix)]
@@ -418,10 +433,10 @@ fn owned_atomic_replacement_preserves_private_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let dir = OwnedDirectory::new();
     let path = dir.file("private");
-    atomic_save(&path, b"old", None).unwrap();
+    let old = write(&path, b"old", None).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    atomic_save(&path, b"new", Some(b"old")).unwrap();
-    assert_eq!(read_bounded(&path).unwrap(), b"new");
+    write(&path, b"new", Some(&old)).unwrap();
+    assert_eq!(read(&path), b"new");
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600
@@ -438,30 +453,27 @@ fn external_edit_conflict_blocks_same_file_and_save_as_recovers_without_overwrit
     std::fs::write(&path, b"external edit").unwrap();
     assert!(!save(&mut app, &path));
     assert!(app.world().resource::<ProjectState>().blocked);
-    assert_eq!(read_bounded(&path).unwrap(), b"external edit");
+    assert_eq!(read(&path), b"external edit");
     assert!(save(&mut app, &other));
     assert!(!app.world().resource::<ProjectState>().blocked);
-    assert_eq!(read_bounded(&path).unwrap(), b"external edit");
+    assert_eq!(read(&path), b"external edit");
 }
 
 #[test]
 fn project_io_rejects_nonregular_large_and_symbolic_destinations() {
     let dir = OwnedDirectory::new();
-    assert!(
-        read_bounded(&dir.0)
-            .unwrap_err()
-            .contains("not a regular file")
-    );
+    let refused = |path: &Path| read_project(path).err().unwrap();
+    assert!(refused(&dir.0).contains("not a regular file"));
     let path = dir.file("large");
     let file = std::fs::File::create(&path).unwrap();
-    file.set_len(MAX_BYTES + 1).unwrap();
-    assert!(read_bounded(&path).unwrap_err().contains("64 MiB"));
+    file.set_len(project_file::MAX_TEXT_BYTES + 1).unwrap();
+    assert!(refused(&path).contains("64 MiB"));
     #[cfg(unix)]
     {
         let link = dir.file("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(read_bounded(&link).is_err());
-        assert!(atomic_save(&link, b"no", None).is_err());
+        assert!(refused(&link).contains("not a regular file"));
+        assert!(write(&link, b"no", None).is_err());
     }
 }
 
@@ -552,7 +564,7 @@ fn live_undo_save_waits_for_receiver_then_reopens_exact_source_and_rendered_pixe
     app.update();
     let painted = output(&app, target);
     assert!(save(&mut app, &path));
-    let previous = read_bounded(&path).unwrap();
+    let previous = read(&path);
     assert!(crate::dispatch_brush_ui_command(
         app.world_mut(),
         &pentimento_ipc::UiToBevy::PaintCommand(pentimento_ipc::PaintCommand::Undo)
@@ -561,7 +573,7 @@ fn live_undo_save_waits_for_receiver_then_reopens_exact_source_and_rendered_pixe
         !save(&mut app, &path),
         "Save cannot freeze a receiver from before Undo"
     );
-    assert_eq!(read_bounded(&path).unwrap(), previous);
+    assert_eq!(read(&path), previous);
     assert_eq!(output(&app, target), painted);
     app.update();
     let expected = output(&app, target);
@@ -633,7 +645,7 @@ fn live_mapping_changes_refuse_save_until_projection_matches_current_authoring_i
         set_canvas(&mut app, &[[1., 0., 0., 1.]; 4]);
         app.update();
         assert!(save(&mut app, &path));
-        let previous = read_bounded(&path).unwrap();
+        let previous = read(&path);
         match change {
             "transform" => {
                 app.world_mut()
@@ -695,7 +707,7 @@ fn live_mapping_changes_refuse_save_until_projection_matches_current_authoring_i
             !save(&mut app, &path),
             "{change} cannot freeze an older live mapping"
         );
-        assert_eq!(read_bounded(&path).unwrap(), previous);
+        assert_eq!(read(&path), previous);
         // This headless fixture installs TransformPlugin; mirror the production
         // camera/visibility systems before the actual projection PostUpdate runs.
         if change == "camera" {
@@ -1025,7 +1037,7 @@ fn missing_material_component_and_unsupported_feature_refuse_save() {
 fn idle_active_sculpt_save_preserves_live_raw_render_and_reentered_authoring_identity() {
     let dir = OwnedDirectory::new();
     let path = dir.file("active-sculpt");
-    let mut app = crate::sculpt_mode::sculpt_geometry_sync_tests::project_sculpt_app();
+    let mut app = crate::sculpt_mode::tests::project_sculpt_app();
     app.init_resource::<Assets<Image>>()
         .init_resource::<PaintingResource>()
         .init_resource::<ProjectState>()
@@ -1059,8 +1071,7 @@ fn idle_active_sculpt_save_preserves_live_raw_render_and_reentered_authoring_ide
         .as_ref()
         .unwrap()
         .clone();
-    let live =
-        MeshDocument::capture(app.world().resource::<Assets<Mesh>>().get(&h).unwrap()).unwrap();
+    let live = MeshDocument::capture(&chunks.to_bevy_mesh()).unwrap();
     app.world_mut()
         .resource_mut::<Messages<crate::SculptEvent>>()
         .clear();
@@ -1072,8 +1083,8 @@ fn idle_active_sculpt_save_preserves_live_raw_render_and_reentered_authoring_ide
     let (mut fresh, _) = editor();
     assert!(open(&mut fresh, &path));
     let target = receiver(&mut fresh);
-    let loaded = fresh.world().get::<ProjectSculptGeometry>(target).unwrap();
-    assert!(loaded.mesh.same_authoritative_state(&chunks));
+    let loaded = surface(&fresh, target);
+    assert!(loaded.same_authoritative_state(&chunks));
     let raw = fresh
         .world()
         .resource::<Assets<Mesh>>()
@@ -1098,44 +1109,47 @@ fn idle_active_sculpt_save_preserves_live_raw_render_and_reentered_authoring_ide
 #[cfg(feature = "sculpting")]
 fn sculpt_fixture() -> sculpting::ChunkedMesh {
     let source = Sphere::new(1.).mesh().uv(16, 8);
-    let he = painting::half_edge::HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    sculpting::partition_mesh(
-        &he,
-        &sculpting::PartitionConfig {
-            min_faces: 1,
-            target_faces: 80,
-            max_faces: 150,
-        },
-    )
+    let config = sculpting::ChunkConfig {
+        min_faces: 1,
+        target_faces: 80,
+        max_faces: 150,
+    };
+    let surface = sculpting::SurfaceMesh::from_bevy_mesh(&source.into(), true).unwrap();
+    surface.into_chunks(config).unwrap()
+}
+/// Give an object a sculpted surface.
+#[cfg(feature = "sculpting")]
+fn insert_sculpt(app: &mut App, target: Entity, surface: &sculpting::ChunkedMesh) {
+    let mesh = surface.to_bevy_mesh();
+    let geometry = crate::sculpt_mode::SculptSurface::new(surface.clone(), &mesh);
+    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    app.world_mut()
+        .entity_mut(target)
+        .insert((Mesh3d(handle), geometry));
+}
+/// The sculpted surface of an object whose mesh asset still shows it.
+#[cfg(feature = "sculpting")]
+fn surface(app: &App, target: Entity) -> sculpting::ChunkedMesh {
+    let world = app.world();
+    let mesh = &world.get::<Mesh3d>(target).unwrap().0;
+    let mesh = world.resource::<Assets<Mesh>>().get(mesh).unwrap();
+    let surface = world.get::<crate::sculpt_mode::SculptSurface>(target);
+    surface.unwrap().current(mesh).unwrap().clone()
 }
 #[cfg(feature = "sculpting")]
 #[test]
-fn sculpt_topology_uv_global_ids_counters_and_first_real_history_roundtrip() {
+fn sculpt_topology_uv_chunks_and_first_real_history_roundtrip() {
     let dir = OwnedDirectory::new();
     let path = dir.file("sculpt");
     let (mut app, target) = editor();
     let original = sculpt_fixture();
     assert!(original.chunk_count() > 1);
-    let mesh = sculpting::merge_chunks(&original).mesh.to_bevy_mesh();
-    let rendered = MeshDocument::capture(&mesh).unwrap();
-    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
-    app.world_mut().entity_mut(target).insert((
-        Mesh3d(handle),
-        ProjectSculptGeometry {
-            mesh: original.clone(),
-            rendered,
-        },
-    ));
+    insert_sculpt(&mut app, target, &original);
     assert!(save(&mut app, &path));
     let (mut reopened, _) = editor();
     assert!(open(&mut reopened, &path));
     let target = receiver(&mut reopened);
-    let mut geometry = reopened
-        .world()
-        .get::<ProjectSculptGeometry>(target)
-        .unwrap()
-        .mesh
-        .clone();
+    let mut geometry = surface(&reopened, target);
     assert!(geometry.same_authoritative_state(&original));
     let preset = sculpting::BrushPreset {
         radius: 0.75,
@@ -1199,45 +1213,30 @@ fn malformed_chunk_references_and_geometric_degeneracy_never_replace_document() 
     let path = dir.file("bad-sculpt");
     let (mut app, target) = editor();
     let original = sculpt_fixture();
-    let raw = sculpting::merge_chunks(&original).mesh.to_bevy_mesh();
-    let rendered = MeshDocument::capture(&raw).unwrap();
-    let h = app.world_mut().resource_mut::<Assets<Mesh>>().add(raw);
-    app.world_mut().entity_mut(target).insert((
-        Mesh3d(h),
-        ProjectSculptGeometry {
-            mesh: original,
-            rendered,
-        },
-    ));
+    insert_sculpt(&mut app, target, &original);
     let doc = document(&mut app);
-    let pristine = serialize(&doc).unwrap();
-    for kind in [0, 1, 2, 3, 4] {
+    let pristine = text(&doc);
+    for kind in 0..5 {
         let mut value: serde_json::Value = serde_json::from_slice(&pristine).unwrap();
         let object = value["objects"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|o| !o["sculpt"].is_null())
+            .find(|o| !o["surface"].is_null())
             .unwrap();
-        if kind == 3 {
-            object["mesh"]["positions"][0][0] = serde_json::json!(42.0);
-        } else if kind == 4 {
-            object["mesh"]["uv0"][0][0] = serde_json::json!(0.12345);
-        }
-        let sculpt = &mut object["sculpt"];
-        if kind == 0 {
-            sculpt["chunks"][0]["mesh"]["edges"][0]["next"] = u32::MAX.into();
-        } else if kind == 1 {
-            sculpt["next_original_vertex_id"] = u32::MAX.into();
-        } else if kind == 2 {
-            let p = sculpt["chunks"][0]["mesh"]["vertices"][1]["position"].clone();
-            sculpt["chunks"][0]["mesh"]["vertices"][0]["position"] = p;
+        let sculpt = &mut object["surface"];
+        match kind {
+            0 => sculpt["triangles"][0][1] = u32::MAX.into(),
+            1 => sculpt["next_chunk_id"] = 0.into(),
+            2 => sculpt["positions"][0] = sculpt["positions"][1].clone(),
+            3 => sculpt["seams"][0][2] = u32::MAX.into(),
+            _ => object["mesh"] = serde_json::json!({"positions": [], "indices": "None"}),
         }
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
         let assets = counts(&app);
         assert!(!open(&mut app, &path));
         assert_eq!(counts(&app), assets);
-        assert_eq!(serialize(&document(&mut app)).unwrap(), pristine);
+        assert_eq!(text(&document(&mut app)), pristine);
     }
 }
 
@@ -1270,17 +1269,16 @@ fn new_cancel_stale_pending_and_active_refusal_preserve_owned_document_and_histo
         assert!(p.can_undo() && p.can_redo());
     }
     assert!(save(&mut app, &path));
-    let before = serialize(&document(&mut app)).unwrap();
+    let before = text(&document(&mut app));
     let assets = counts(&app);
-    let bytes = read_bounded(&path).unwrap();
+    let bytes = read(&path);
+    let owned = app.world().resource::<ProjectState>().owned;
+    assert!(owned.is_some());
     for (generation, confirmed) in [(0, false), (1, true)] {
         assert!(!new(&mut app, generation, confirmed));
-        assert_eq!(serialize(&document(&mut app)).unwrap(), before);
+        assert_eq!(text(&document(&mut app)), before);
         assert_eq!(counts(&app), assets);
-        assert_eq!(
-            app.world().resource::<ProjectState>().original.as_ref(),
-            Some(&bytes)
-        );
+        assert_eq!(app.world().resource::<ProjectState>().owned, owned);
     }
     app.add_message::<crate::CanvasPlaneEvent>();
     app.world_mut()
@@ -1326,7 +1324,7 @@ fn new_cancel_stale_pending_and_active_refusal_preserve_owned_document_and_histo
         .get_pipeline_mut(0)
         .unwrap()
         .cancel_stroke();
-    assert_eq!(serialize(&document(&mut app)).unwrap(), before);
+    assert_eq!(text(&document(&mut app)), before);
     assert!(
         app.world()
             .resource::<PaintingResource>()
@@ -1345,7 +1343,7 @@ fn new_cancel_stale_pending_and_active_refusal_preserve_owned_document_and_histo
             .unwrap()
             .can_redo()
     );
-    assert_eq!(read_bounded(&path).unwrap(), bytes);
+    assert_eq!(read(&path), bytes);
     assert_eq!(project_generation(app.world()), 0);
 }
 
@@ -1377,13 +1375,13 @@ fn confirmed_new_resets_owner_defaults_history_and_identities_and_save_as_works(
     app.init_resource::<crate::SceneLighting>()
         .init_resource::<crate::SceneAmbientOcclusion>();
     assert!(save(&mut app, &old));
-    let bytes = read_bounded(&old).unwrap();
+    let bytes = read(&old);
     // A blocked external file owner must not prevent starting a separate document.
     app.world_mut().resource_mut::<ProjectState>().blocked = true;
     assert!(new(&mut app, 0, true));
     assert_eq!(project_generation(app.world()), 1);
     let state = app.world().resource::<ProjectState>();
-    assert!(state.path.is_none() && state.original.is_none() && !state.blocked);
+    assert!(state.path.is_none() && state.owned.is_none() && !state.blocked);
     assert!(document_entities(app.world_mut()).is_empty());
     assert_eq!(
         app.world()
@@ -1431,13 +1429,8 @@ fn confirmed_new_resets_owner_defaults_history_and_identities_and_save_as_works(
     )));
     assert!(!new(&mut app, 0, true)); // an old still-open confirmation cannot replace again
     assert!(save(&mut app, &fresh));
-    assert_eq!(read_bounded(&old).unwrap(), bytes);
-    assert!(
-        parse(&read_bounded(&fresh).unwrap())
-            .unwrap()
-            .objects
-            .is_empty()
-    );
+    assert_eq!(read(&old), bytes);
+    assert!(read_project(&fresh).unwrap().0.objects.is_empty());
     assert!(open(&mut app, &fresh));
     assert_eq!(project_generation(app.world()), 2);
 }
@@ -1445,12 +1438,12 @@ fn confirmed_new_resets_owner_defaults_history_and_identities_and_save_as_works(
 #[test]
 fn new_preflight_failure_keeps_document_owner_generation_and_assets() {
     let (mut app, _) = editor();
-    let before = serialize(&document(&mut app)).unwrap();
+    let before = text(&document(&mut app));
     let assets = app.world_mut().remove_resource::<Assets<Image>>().unwrap();
     assert!(!new(&mut app, 0, true));
     assert_eq!(project_generation(app.world()), 0);
     app.world_mut().insert_resource(assets);
-    assert_eq!(serialize(&document(&mut app)).unwrap(), before);
+    assert_eq!(text(&document(&mut app)), before);
 }
 
 #[cfg(feature = "sculpting")]
@@ -1492,22 +1485,15 @@ fn new_cancel_preserves_genuine_sculpt_redo_and_confirmed_new_releases_geometry_
     assert!(pipeline.restore_history(&mut geometry, false).unwrap());
     assert_eq!(pipeline.history_status().redo_strokes, 1);
     assert!(geometry.same_authoritative_state(&original));
-    let render = sculpting::merge_chunks(&geometry).mesh.to_bevy_mesh();
-    let rendered = MeshDocument::capture(&render).unwrap();
-    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(render);
-    app.world_mut().entity_mut(target).insert((
-        Mesh3d(handle),
-        ProjectSculptGeometry {
-            mesh: geometry.clone(),
-            rendered,
-        },
-    ));
-    let chunk = app.world_mut().spawn_empty().id();
+    insert_sculpt(&mut app, target, &geometry);
+    let chunk = app
+        .world_mut()
+        .spawn((ChildOf(target), crate::sculpt_mode::SculptChunkDisplay))
+        .id();
     *app.world_mut()
         .resource_mut::<crate::sculpt_mode::SculptingData>() = crate::sculpt_mode::SculptingData {
         chunked_mesh: Some(geometry),
         pipeline: Some(pipeline),
-        chunk_entities: vec![chunk],
         ..default()
     };
     assert!(!new(&mut app, 0, false));
@@ -1530,10 +1516,169 @@ fn new_cancel_preserves_genuine_sculpt_redo_and_confirmed_new_releases_geometry_
     );
     assert!(new(&mut app, 0, true));
     let sculpt = app.world().resource::<crate::sculpt_mode::SculptingData>();
-    assert!(
-        sculpt.pipeline.is_none()
-            && sculpt.chunked_mesh.is_none()
-            && sculpt.chunk_entities.is_empty()
-    );
+    assert!(sculpt.pipeline.is_none() && sculpt.chunked_mesh.is_none());
     assert!(app.world().get_entity(chunk).is_err() && app.world().get_entity(target).is_err());
+}
+
+/// Versions 1 to 3 were written by earlier builds. These files are from the build
+/// before the container was introduced.
+#[cfg(feature = "sculpting")]
+#[test]
+fn sculpt_projects_of_earlier_versions_open_and_save_in_the_current_format() {
+    let dir = OwnedDirectory::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for name in ["sculpt-sphere-v2", "sculpt-cube-v2"] {
+        let old = fixtures.join(format!("{name}.pentimento.json"));
+        let (project, _) = read_project(&old).unwrap();
+        assert_eq!(project.document.version, 2);
+        let object = project.objects.iter().find(|o| o.sculpt.is_some()).unwrap();
+        let sculpt = object.sculpt.as_ref().unwrap();
+        let sculpt = sculpt.current(&object.mesh).unwrap();
+        sculpting::validate_sculpt_surface(sculpt).unwrap();
+
+        // An open file is not overwritten in place: opening leaves it as it was.
+        let copy = dir.0.join(format!("{name}.pentimento.json"));
+        std::fs::copy(&old, &copy).unwrap();
+        let (mut app, _) = editor();
+        assert!(open(&mut app, &copy));
+        assert_eq!(read(&copy), read(&old));
+        let before = text(&document(&mut app));
+        assert!(save(&mut app, &copy));
+        let (mut again, _) = editor();
+        assert!(open(&mut again, &copy));
+        assert_eq!(text(&document(&mut again)), before);
+        let (project, _) = read_project(&copy).unwrap();
+        assert_eq!(project.document.version, VERSION);
+        let saved = project.objects.iter().find_map(|o| o.sculpt.as_ref());
+        let saved = saved
+            .unwrap()
+            .current(&project_mesh(&project))
+            .unwrap()
+            .clone();
+        assert!(saved.same_authoritative_state(sculpt));
+    }
+}
+#[cfg(feature = "sculpting")]
+fn project_mesh(project: &PreparedProject) -> Mesh {
+    let sculpted = project.objects.iter().find(|o| o.sculpt.is_some());
+    sculpted.unwrap().mesh.clone()
+}
+
+/// Large projects are written and read by a thread of their own.
+#[test]
+fn a_large_project_saves_and_opens_in_the_background() {
+    let dir = OwnedDirectory::new();
+    let path = dir.file("large");
+    let (mut app, target) = editor();
+    let source = Mesh::from(Plane3d::default().mesh().size(2., 2.).subdivisions(1100));
+    let vertices = source.count_vertices();
+    assert!(vertices > QUICK_ELEMENTS);
+    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(source);
+    app.world_mut().entity_mut(target).insert(Mesh3d(handle));
+    let path_text = path.to_string_lossy().into_owned();
+    let finished = |app: &App| {
+        let messages = &app.world().resource::<OutboundUiMessages>().messages;
+        messages.iter().find_map(|m| match m {
+            BevyToUi::ProjectOperationFinished {
+                operation, success, ..
+            } => Some((operation.clone(), *success)),
+            _ => None,
+        })
+    };
+    let run = |app: &mut App, command: ProjectCommand, operation: &str| {
+        app.world_mut().resource_mut::<OutboundUiMessages>().drain();
+        dispatch(app.world_mut(), &command);
+        assert_eq!(finished(app), None, "the editor does not wait");
+        assert!(
+            app.world()
+                .resource::<OutboundUiMessages>()
+                .messages
+                .iter()
+                .any(|m| matches!(
+                    m,
+                    BevyToUi::ProjectStateChanged {
+                        active: true,
+                        notice: Some(_),
+                        ..
+                    }
+                ))
+        );
+        // Nothing else may touch project files meanwhile.
+        let other = ProjectCommand::Save {
+            path: path_text.clone(),
+        };
+        dispatch(app.world_mut(), &other);
+        assert_eq!(finished(app), Some(("Save".into(), false)));
+        app.world_mut().resource_mut::<OutboundUiMessages>().drain();
+        let started = std::time::Instant::now();
+        while finished(app).is_none() {
+            assert!(started.elapsed().as_secs() < 100);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            finish_project_operation(app.world_mut());
+        }
+        assert_eq!(finished(app), Some((operation.into(), true)));
+    };
+    let save = ProjectCommand::Save {
+        path: path_text.clone(),
+    };
+    run(&mut app, save, "Save");
+    let (mut reopened, _) = editor();
+    let command = ProjectCommand::Open {
+        path: path_text.clone(),
+    };
+    if std::fs::metadata(&path).unwrap().len() > QUICK_BYTES {
+        run(&mut reopened, command, "Open");
+    } else {
+        dispatch(reopened.world_mut(), &command);
+    }
+    let target = receiver(&mut reopened);
+    let mesh = &reopened.world().get::<Mesh3d>(target).unwrap().0;
+    let mesh = reopened.world().resource::<Assets<Mesh>>().get(mesh);
+    assert_eq!(mesh.unwrap().count_vertices(), vertices);
+}
+
+/// `BENCH_FACES` sets the size. Prints milliseconds.
+#[cfg(feature = "sculpting")]
+#[test]
+#[ignore = "manual CPU benchmark; run with --release --ignored --nocapture"]
+fn benchmark_large_sculpt_file() {
+    fn timed<T>(name: &str, work: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let result = work();
+        println!("{name:<24}{:>8}", started.elapsed().as_millis());
+        result
+    }
+    let faces = std::env::var("BENCH_FACES").ok();
+    let faces: f32 = faces.and_then(|n| n.parse().ok()).unwrap_or(5e6);
+    let rings = (faces / 4.).sqrt() as u32;
+    let dir = OwnedDirectory::new();
+    let path = dir.file("large");
+    let (mut app, target) = editor();
+    let source = Sphere::new(1.).mesh().uv(rings * 2, rings);
+    let sphere = sculpting::ChunkedMesh::from_bevy_mesh(&source).unwrap();
+    drop(source);
+    println!("{} faces", sphere.total_face_count());
+    let mesh = timed("leave: join", || sphere.to_bevy_mesh());
+    let geometry = timed("leave: fingerprint", || {
+        crate::sculpt_mode::SculptSurface::new(sphere.clone(), &mesh)
+    });
+    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    let components = (Mesh3d(handle), geometry);
+    app.world_mut().entity_mut(target).insert(components);
+    let (document, _) = timed("save: capture", || capture(app.world_mut()).unwrap());
+    drop(document);
+    assert!(timed("save: whole", || save(&mut app, &path)));
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    println!("{:<24}{:>8} MiB", "file", bytes >> 20);
+    let (mut fresh, _) = editor();
+    assert!(timed("open: whole", || open(&mut fresh, &path)));
+    let target = receiver(&mut fresh);
+    assert!(surface(&fresh, target).same_authoritative_state(&sphere));
+    let ray = Ray3d::new(Vec3::new(0.1, 0.2, 5.), Dir3::NEG_Z);
+    timed("pick 1000 times", || {
+        for _ in 0..1000 {
+            let hit = crate::sculpt_picking::pick(&ray, &sphere, &GlobalTransform::IDENTITY);
+            assert!(hit.is_some());
+        }
+    });
 }

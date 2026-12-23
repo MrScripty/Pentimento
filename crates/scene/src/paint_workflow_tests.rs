@@ -173,6 +173,7 @@ impl Studio {
     }
     fn succeeded(&mut self, command: ProjectCommand) -> Result<(), String> {
         self.send(UiToBevy::ProjectCommand(command));
+        crate::project::wait_for_project_operation(self.app.world_mut());
         self.app
             .world()
             .resource::<OutboundUiMessages>()

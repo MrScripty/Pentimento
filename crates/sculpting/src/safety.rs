@@ -1,19 +1,19 @@
 //! Structural validation for sculpt transactions.
 //!
 //! Sculpting keeps only the invariants that make a mesh unusable when broken:
-//! finite values, valid half-edge topology, one global identity per vertex and
-//! identical seam copies in every chunk. Self-contact, overlap and inverted or
-//! flat faces are ordinary intermediate shapes in a sculpting tool. They are
-//! never a reason to refuse a stroke.
+//! finite values, valid adjacency, and identical, completely linked copies of
+//! every vertex between chunks. Self-contact, overlap and inverted or flat faces
+//! are ordinary intermediate shapes in a sculpting tool. They are never a reason
+//! to refuse a stroke.
 //!
 //! Every edit maintains these invariants by construction. Validation is the
 //! boundary check around a stroke, where the public mesh may have been edited by
 //! other code, so its cost is limited to chunks that differ from a validated
 //! baseline.
 
-use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk};
-use painting::half_edge::VertexId;
-use std::collections::{HashMap, HashSet};
+use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk, Seam};
+use rayon::prelude::*;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SafetyError {
@@ -34,7 +34,7 @@ pub(crate) fn validate_since(
     mesh: &ChunkedMesh,
     baseline: Option<&ChunkedMesh>,
 ) -> Result<(), SafetyError> {
-    let mut changed: Vec<ChunkId> = mesh
+    let mut changed: BTreeSet<ChunkId> = mesh
         .chunks
         .iter()
         .filter(|(id, chunk)| {
@@ -46,218 +46,152 @@ pub(crate) fn validate_since(
         .collect();
     // A removed chunk leaves its neighbors open even though they did not change.
     if let Some(old) = baseline {
-        let neighbors: HashSet<_> = old
-            .chunks
-            .iter()
-            .filter(|(id, _)| !mesh.chunks.contains_key(id))
-            .flat_map(|(_, chunk)| chunk.boundary_vertices.values().flatten())
-            .map(|peer| peer.chunk_id)
-            .collect();
-        changed.extend(
-            neighbors
-                .into_iter()
-                .filter(|id| mesh.chunks.contains_key(id)),
-        );
+        let removed = old.chunks.iter();
+        let removed = removed.filter(|(id, _)| !mesh.chunks.contains_key(id));
+        let neighbors = removed.flat_map(|(_, chunk)| chunk.seams().iter().map(|seam| seam.chunk));
+        changed.extend(neighbors.filter(|id| mesh.chunks.contains_key(id)));
     }
-    changed.sort_unstable_by_key(|id| id.0);
-    changed.dedup();
-    // Unchanged chunks were proved against the baseline's counters. Undo goes back
-    // to lower ones.
-    if let Some(old) = baseline
-        && (mesh.next_original_vertex_id < old.next_original_vertex_id
-            || mesh.next_chunk_id() < old.next_chunk_id())
+    if mesh
+        .chunks
+        .last_key_value()
+        .is_some_and(|(id, _)| id.0 >= mesh.next_chunk_id)
     {
-        for (id, chunk) in &mesh.chunks {
-            if id.0 >= mesh.next_chunk_id() {
-                return Err(invalid("chunk key/identity mismatch"));
-            }
-            let allocated = |id: &VertexId| id.0 < mesh.next_original_vertex_id;
-            if !chunk.local_to_original.values().all(allocated) {
-                return Err(invalid("inconsistent global vertex identity"));
-            }
-        }
+        return Err(invalid("chunk key/identity mismatch"));
     }
-    for &id in &changed {
-        validate_chunk(mesh, id, &mesh.chunks[&id])?;
-    }
-    // Nothing in common with the baseline: this is a different mesh.
-    validate_seams(mesh, &changed, changed.len() == mesh.chunks.len())
+    let changed: Vec<_> = changed.into_iter().collect();
+    changed
+        .par_iter()
+        .map(|&id| validate_chunk(id, &mesh.chunks[&id]))
+        .collect::<Result<Vec<_>, _>>()?;
+    changed
+        .par_iter()
+        .map(|&id| validate_links(mesh, &mesh.chunks[&id]))
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_fans(mesh, &changed)
 }
 
 fn invalid(reason: &str) -> SafetyError {
     SafetyError::Topology(reason.into())
 }
 
-fn validate_chunk(mesh: &ChunkedMesh, id: ChunkId, chunk: &MeshChunk) -> Result<(), SafetyError> {
-    if chunk.id != id || id.0 >= mesh.next_chunk_id() {
+fn validate_chunk(id: ChunkId, chunk: &MeshChunk) -> Result<(), SafetyError> {
+    if chunk.id != id {
         return Err(invalid("chunk key/identity mismatch"));
     }
-    chunk
-        .mesh
-        .validate()
-        .map_err(|error| SafetyError::Topology(error.to_string()))?;
-    if chunk.mesh.half_edges().len() != chunk.mesh.face_count() * 3 {
-        return Err(invalid("chunk has non-triangular or removed faces"));
+    chunk.mesh.validate().map_err(invalid)?;
+    if !chunk.mesh.is_finite() {
+        return Err(SafetyError::NonFinite);
     }
-    if chunk.local_to_original.len() != chunk.vertex_count()
-        || chunk.original_to_local.len() != chunk.vertex_count()
-    {
-        return Err(invalid("incomplete global vertex identity"));
+    let seams = chunk.seams();
+    let linked = seams.chunk_by(|a, b| a.vertex == b.vertex).count();
+    let marked = (0..chunk.vertex_count() as u32).filter(|&v| chunk.mesh.is_seam(v));
+    let ordered = seams
+        .windows(2)
+        .all(|w| (w[0].vertex, w[0].chunk) < (w[1].vertex, w[1].chunk));
+    let known = |seam: &Seam| {
+        (seam.vertex as usize) < chunk.vertex_count()
+            && chunk.mesh.is_seam(seam.vertex)
+            && seam.chunk != id
+    };
+    if !ordered || !seams.iter().all(known) || marked.count() != linked {
+        return Err(invalid("inconsistent seam list"));
     }
-    let mut incident = vec![0u32; chunk.vertex_count()];
-    for edge in chunk.mesh.half_edges() {
-        if edge.corner_uv.is_some_and(|uv| !uv.is_finite()) {
-            return Err(SafetyError::NonFinite);
-        }
-        incident[edge.origin.0 as usize] += 1;
-    }
-    for vertex in chunk.mesh.vertices() {
-        if !vertex.position.is_finite()
-            || !vertex.normal.is_finite()
-            || vertex.uv.is_some_and(|uv| !uv.is_finite())
-        {
-            return Err(SafetyError::NonFinite);
-        }
-        let original = chunk
-            .local_to_original
-            .get(&vertex.id)
-            .ok_or_else(|| invalid("missing global vertex identity"))?;
-        if original.0 >= mesh.next_original_vertex_id
-            || chunk.original_to_local.get(original) != Some(&vertex.id)
-        {
-            return Err(invalid("inconsistent global vertex identity"));
-        }
-        // A seam vertex may own several fans here; its other faces are joined
-        // through peer chunks and checked with them.
-        if !chunk.boundary_vertices.contains_key(&vertex.id) {
-            let mut fan = 0;
-            chunk.mesh.for_each_outgoing(vertex.id, |_| fan += 1);
-            if fan != incident[vertex.id.0 as usize] {
-                return Err(invalid("disconnected vertex fans"));
+    Ok(())
+}
+
+/// Every copy of a vertex must know all others and agree with them.
+fn validate_links(mesh: &ChunkedMesh, chunk: &MeshChunk) -> Result<(), SafetyError> {
+    for peers in chunk.seams().chunk_by(|a, b| a.vertex == b.vertex) {
+        let vertex = peers[0].vertex;
+        for peer in peers {
+            let Some(neighbor) = mesh.chunks.get(&peer.chunk) else {
+                return Err(invalid("seam copy in a missing chunk"));
+            };
+            if peer.peer as usize >= neighbor.vertex_count() {
+                return Err(invalid("unknown seam vertex"));
+            }
+            let back = neighbor.peers(peer.peer);
+            let mutual = back.len() == peers.len()
+                && back.iter().all(|link| {
+                    if link.chunk == chunk.id {
+                        link.peer == vertex
+                    } else {
+                        peers
+                            .iter()
+                            .any(|p| p.chunk == link.chunk && p.peer == link.peer)
+                    }
+                });
+            if !mutual {
+                return Err(invalid("inconsistent seam reference"));
+            }
+            let (here, there) = (vertex as usize, peer.peer as usize);
+            if chunk.mesh.positions()[here] != neighbor.mesh.positions()[there]
+                || chunk.mesh.mask(vertex) != neighbor.mesh.mask(peer.peer)
+                || chunk.mesh.is_hard(vertex) != neighbor.mesh.is_hard(peer.peer)
+            {
+                return Err(invalid("chunk boundary mismatch"));
             }
         }
     }
     Ok(())
 }
 
-/// Check seam copies of the changed chunks: exact mutual references, identical
-/// geometry, and one manifold fan over all copies.
-fn validate_seams(
-    mesh: &ChunkedMesh,
-    changed: &[ChunkId],
-    complete: bool,
-) -> Result<(), SafetyError> {
-    let mut seams: HashSet<VertexId> = HashSet::new();
-    let mut involved: HashSet<ChunkId> = HashSet::new();
-    for &id in changed {
-        let chunk = &mesh.chunks[&id];
-        for (local, peers) in &chunk.boundary_vertices {
-            let original = chunk
-                .local_to_original
-                .get(local)
-                .ok_or_else(|| invalid("unknown seam vertex"))?;
-            let vertex = chunk
-                .mesh
-                .vertex(*local)
-                .ok_or_else(|| invalid("unknown seam vertex"))?;
-            if peers.is_empty() {
-                return Err(invalid("seam vertex without copies"));
-            }
-            for (index, peer) in peers.iter().enumerate() {
-                let neighbor = mesh
-                    .chunks
-                    .get(&peer.chunk_id)
-                    .ok_or_else(|| invalid("seam copy in a missing chunk"))?;
-                let back = neighbor
-                    .boundary_vertices
-                    .get(&peer.vertex_id)
-                    .ok_or_else(|| invalid("one-sided seam reference"))?;
-                if peer.chunk_id == id
-                    || peer.original_vertex_id != *original
-                    || peers[..index].iter().any(|p| p.chunk_id == peer.chunk_id)
-                    || neighbor.local_to_original.get(&peer.vertex_id) != Some(original)
-                    || back.len() != peers.len()
-                    || !back
-                        .iter()
-                        .any(|p| p.chunk_id == id && p.vertex_id == *local)
-                {
-                    return Err(invalid("inconsistent seam reference"));
-                }
-                let copy = neighbor
-                    .mesh
-                    .vertex(peer.vertex_id)
-                    .ok_or_else(|| invalid("unknown seam vertex"))?;
-                if copy.position != vertex.position {
-                    return Err(invalid("chunk boundary position mismatch"));
-                }
-                involved.insert(peer.chunk_id);
-            }
-            seams.insert(*original);
-        }
-        involved.insert(id);
+/// The faces around a vertex of changed chunks must form one fan over all copies.
+fn validate_fans(mesh: &ChunkedMesh, changed: &[ChunkId]) -> Result<(), SafetyError> {
+    let mut involved: BTreeSet<ChunkId> = changed.iter().copied().collect();
+    for id in changed {
+        involved.extend(mesh.chunks[id].seams().iter().map(|seam| seam.chunk));
     }
-    if complete {
-        // A missing relation passes every check over the relations that exist.
-        let mut copies: HashMap<VertexId, usize> = HashMap::new();
-        for chunk in mesh.chunks.values() {
-            for original in chunk.original_to_local.keys() {
-                *copies.entry(*original).or_default() += 1;
-            }
-        }
-        for chunk in mesh.chunks.values() {
-            for (original, local) in &chunk.original_to_local {
-                let known = chunk.boundary_vertices.get(local).map_or(0, Vec::len);
-                if copies[original] != known + 1 {
-                    return Err(invalid("missing seam relation"));
-                }
-            }
-        }
-    }
+    let involved: Vec<_> = involved.into_iter().collect();
     // Every face contributes one (previous, next) link to each of its corners.
-    let mut links: HashMap<VertexId, Vec<(VertexId, VertexId)>> = HashMap::new();
-    for id in involved {
-        let chunk = &mesh.chunks[&id];
-        for edge in chunk.mesh.half_edges() {
-            let Some(original) = chunk
-                .boundary_vertices
-                .contains_key(&edge.origin)
-                .then(|| chunk.local_to_original[&edge.origin])
-                .filter(|original| seams.contains(original))
-            else {
-                continue;
-            };
-            let end = |id| {
-                chunk
-                    .mesh
-                    .half_edge(id)
-                    .and_then(|edge| chunk.local_to_original.get(&edge.origin))
-                    .copied()
-                    .ok_or_else(|| invalid("missing global vertex identity"))
-            };
-            links
-                .entry(original)
-                .or_default()
-                .push((end(edge.prev)?, end(edge.next)?));
-        }
-    }
-    links.values().try_for_each(|link| validate_link(link))
+    let mut links: Vec<[u64; 3]> = involved
+        .par_iter()
+        .flat_map_iter(|id| {
+            let chunk = &*mesh.chunks[id];
+            let own = changed.binary_search(id).is_ok();
+            let concerned: Vec<bool> = (0..chunk.vertex_count() as u32)
+                .map(|vertex| {
+                    let mut peers = chunk.peers(vertex).iter();
+                    chunk.mesh.is_seam(vertex)
+                        && (own || peers.any(|p| changed.binary_search(&p.chunk).is_ok()))
+                })
+                .collect();
+            let corners = (0..chunk.face_count() as u32 * 3)
+                .filter(move |&edge| concerned[chunk.mesh.origin(edge) as usize]);
+            corners.map(move |edge| {
+                let [vertex, before, after] = [
+                    chunk.mesh.origin(edge),
+                    chunk.mesh.origin(crate::trimesh::prev(edge)),
+                    chunk.mesh.dest(edge),
+                ]
+                .map(|vertex| chunk.identity(vertex));
+                [vertex, before, after]
+            })
+        })
+        .collect();
+    links.par_sort_unstable();
+    links
+        .par_chunk_by(|a, b| a[0] == b[0])
+        .map(validate_link)
+        .collect::<Result<Vec<_>, _>>()
+        .map(drop)
 }
 
 /// The links around a manifold vertex form exactly one path or one cycle.
-fn validate_link(link: &[(VertexId, VertexId)]) -> Result<(), SafetyError> {
+fn validate_link(link: &[[u64; 3]]) -> Result<(), SafetyError> {
     for (i, a) in link.iter().enumerate() {
-        if link[..i].iter().any(|b| a.0 == b.0 || a.1 == b.1) {
+        if link[..i].iter().any(|b| a[1] == b[1] || a[2] == b[2]) {
             return Err(invalid("non-manifold edge incidence"));
         }
     }
+    // Start where nothing continues, or anywhere on a cycle.
     let start = link
         .iter()
-        .find(|a| link.iter().all(|b| b.0 != a.1))
+        .find(|a| link.iter().all(|b| b[1] != a[2]))
         .unwrap_or(&link[0]);
     let mut current = start;
     let mut visited = 1;
-    // Links run clockwise or counter-clockwise; follow them backwards.
-    while let Some(previous) = link.iter().find(|b| b.1 == current.0) {
+    while let Some(previous) = link.iter().find(|b| b[2] == current[1]) {
         if std::ptr::eq(previous, start) {
             break;
         }
@@ -268,4 +202,47 @@ fn validate_link(link: &[(VertexId, VertexId)]) -> Result<(), SafetyError> {
         return Err(invalid("disconnected vertex fans"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunking::SurfaceMesh;
+    use crate::types::ChunkConfig;
+    use glam::Vec3;
+
+    /// Two triangle fans that meet only in vertex 0, one triangle per chunk.
+    fn bow_tie(triangles: Vec<[u32; 3]>) -> ChunkedMesh {
+        let positions: Vec<_> = (0..7)
+            .map(|i| Vec3::new((i as f32).sin(), (i as f32).cos(), i as f32) * i.min(1) as f32)
+            .collect();
+        SurfaceMesh {
+            normals: vec![Vec3::Z; positions.len()],
+            positions,
+            triangles,
+            ..Default::default()
+        }
+        .into_chunks(ChunkConfig {
+            min_faces: 1,
+            target_faces: 1,
+            max_faces: 1,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn fans_are_checked_across_chunks() {
+        let around = vec![[0, 1, 2], [0, 2, 3], [0, 3, 1]];
+        assert_eq!(validate_sculpt_surface(&bow_tie(around)), Ok(()));
+        let separate = vec![[0, 1, 2], [0, 2, 3], [0, 4, 5]];
+        assert_eq!(
+            validate_sculpt_surface(&bow_tie(separate)),
+            Err(invalid("disconnected vertex fans"))
+        );
+        let third_face = vec![[0, 1, 2], [0, 2, 3], [0, 2, 4]];
+        assert_eq!(
+            validate_sculpt_surface(&bow_tie(third_face)),
+            Err(invalid("non-manifold edge incidence"))
+        );
+    }
 }

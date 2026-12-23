@@ -1517,8 +1517,7 @@ fn shared_blends_actual_v3_legacy_defaults_and_bad_mode_policy_open_atomically()
     f.settle();
     let path = f.path.join("old-v3.json");
     assert!(f.save(&path));
-    let mut saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut saved: serde_json::Value = pentimento_scene::project_file_as_json(&path).unwrap();
     let uv = saved["objects"]
         .as_array_mut()
         .unwrap()
@@ -1530,6 +1529,7 @@ fn shared_blends_actual_v3_legacy_defaults_and_bad_mode_policy_open_atomically()
     for layer in uv["layers"].as_array_mut().unwrap() {
         layer["meta"].as_object_mut().unwrap().remove("blend_mode");
     }
+    saved["version"] = serde_json::json!(3);
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let legacy = f.layers();
     let original_image = f.image();
@@ -1651,8 +1651,8 @@ fn shared_layers_actual_authoring_selection_structural_history_and_persistence()
     );
     let path = f.path.join("shared.pentimento.json");
     assert!(f.save(&path));
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["version"], 3);
+    let saved: serde_json::Value = pentimento_scene::project_file_as_json(&path).unwrap();
+    assert_eq!(saved["version"], 4);
     assert!(saved["uv_receiver"].is_number());
     f.uv(UvLayerCommand::Delete { layer_id: detail });
     assert!(f.open(&path));
@@ -1805,7 +1805,8 @@ fn shared_layers_v3_invalid_document_open_is_atomic() {
     let before = f.layers();
     let display = f.image();
     for bad in ["policy", "active", "duplicate"] {
-        let mut document: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let mut document: serde_json::Value =
+            pentimento_scene::project_file_as_json(&path).unwrap();
         let uv = document["objects"]
             .as_array_mut()
             .unwrap()
@@ -1868,8 +1869,7 @@ fn shared_layers_actual_direct_dab_preserves_unpainted_latent_rgb_and_exact_undo
     f.enable_layers();
     let path = f.path.join("latent.json");
     assert!(f.save(&path));
-    let mut document: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut document: serde_json::Value = pentimento_scene::project_file_as_json(&path).unwrap();
     let object = document["objects"]
         .as_array_mut()
         .unwrap()
@@ -2231,8 +2231,7 @@ fn shared_layers_actual_legacy_projection_migration_retains_raw_snapshots() {
     f.settle();
     let legacy = f.path.join("legacy-projection.json");
     assert!(f.save(&legacy));
-    let serialized: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&legacy).unwrap()).unwrap();
+    let serialized: serde_json::Value = pentimento_scene::project_file_as_json(&legacy).unwrap();
     let object = serialized["objects"]
         .as_array()
         .unwrap()
@@ -3413,7 +3412,7 @@ fn shared_masks_actual_invalid_v3_open_keeps_document_images_history_source_and_
     f.settle();
     let path = f.path.join("mask-good.json");
     assert!(f.save(&path));
-    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let saved: serde_json::Value = pentimento_scene::project_file_as_json(&path).unwrap();
     let baseline = f.layers();
     let image = f.image();
     let source = f.source();
@@ -3575,8 +3574,7 @@ fn shared_masks_actual_untouched_scalar_bits_and_disabled_mask_survive_owned_reo
     let mut f = mask_fixture();
     let path = f.path.join("mask-bits.json");
     assert!(f.save(&path));
-    let mut saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut saved: serde_json::Value = pentimento_scene::project_file_as_json(&path).unwrap();
     let uv = saved["objects"]
         .as_array_mut()
         .unwrap()
@@ -4462,18 +4460,28 @@ fn sculpt_counts(f: &mut Fixture) -> (usize, usize) {
         snapshot.sculpt_history.redo_strokes,
     )
 }
-fn sculpt_mesh(f: &Fixture, entity: Entity) -> String {
-    let mesh = f
-        .app
-        .world()
-        .resource::<Assets<Mesh>>()
-        .get(&f.app.world().get::<Mesh3d>(entity).unwrap().0)
-        .unwrap();
-    format!(
-        "{:?}/{:?}",
-        mesh.attributes().collect::<Vec<_>>(),
-        mesh.indices()
-    )
+/// Every displayed triangle in canonical order. While sculpting, the chunks below the
+/// object are displayed and not its own mesh.
+fn sculpt_mesh(f: &Fixture, entity: Entity) -> Vec<[[u32; 3]; 3]> {
+    let world = f.app.world();
+    let children = world.get::<Children>(entity).into_iter().flatten();
+    let mut shown: Vec<_> = children.filter_map(|&c| world.get::<Mesh3d>(c)).collect();
+    if shown.is_empty() {
+        shown.push(world.get::<Mesh3d>(entity).unwrap());
+    }
+    let meshes = world.resource::<Assets<Mesh>>();
+    let mut triangles: Vec<_> = shown
+        .into_iter()
+        .flat_map(|mesh| meshes.get(&mesh.0).unwrap().triangles().unwrap())
+        .map(|triangle| {
+            let mut corners = triangle.vertices.map(|v| v.to_array().map(f32::to_bits));
+            let first = (0..3).min_by_key(|&corner| corners[corner]).unwrap();
+            corners.rotate_left(first);
+            corners
+        })
+        .collect();
+    triangles.sort_unstable();
+    triangles
 }
 fn egui_sculpt_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
     use pentimento_egui_ui::egui;

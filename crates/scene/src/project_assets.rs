@@ -1,4 +1,5 @@
-//! Explicit v1 asset subset. Unsupported data is refused, never silently dropped.
+//! Meshes, images and materials of a project. Unsupported data is refused, never
+//! silently dropped.
 use bevy::{
     asset::RenderAssetUsages,
     mesh::UvChannel,
@@ -11,19 +12,25 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MeshDocument {
+    #[serde(with = "painting::pixel_codec")]
     pub positions: Vec<[f32; 3]>,
+    #[serde(default, with = "painting::pixel_codec::optional")]
     normals: Option<Vec<[f32; 3]>>,
+    #[serde(default, with = "painting::pixel_codec::optional")]
     uv0: Option<Vec<[f32; 2]>>,
+    #[serde(default, with = "painting::pixel_codec::optional")]
     uv1: Option<Vec<[f32; 2]>>,
+    #[serde(default, with = "painting::pixel_codec::optional")]
     tangents: Option<Vec<[f32; 4]>>,
+    #[serde(default, with = "painting::pixel_codec::optional")]
     colors: Option<Vec<[f32; 4]>>,
     indices: IndexDocument,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum IndexDocument {
     None,
-    U16(Vec<u16>),
-    U32(Vec<u32>),
+    U16(#[serde(with = "painting::pixel_codec")] Vec<u16>),
+    U32(#[serde(with = "painting::pixel_codec")] Vec<u32>),
 }
 impl MeshDocument {
     pub(crate) fn has_uv0(&self) -> bool {
@@ -68,6 +75,7 @@ impl MeshDocument {
             && self.colors.is_none()
             && triangles(self) == triangles(other)
     }
+    #[cfg(test)]
     pub(crate) fn matches(&self, mesh: &Mesh) -> bool {
         Self::capture(mesh)
             .ok()
@@ -122,6 +130,13 @@ impl MeshDocument {
         Ok(out)
     }
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_within(1 << 27, 3 << 27)
+    }
+    /// Project versions 1 to 3 have lower limits.
+    pub fn validate_text(&self) -> Result<(), String> {
+        self.validate_within(250_000, 750_000)
+    }
+    fn validate_within(&self, max_vertices: usize, max_corners: usize) -> Result<(), String> {
         let n = self.positions.len();
         let lengths = [
             self.normals.as_ref().map(Vec::len),
@@ -146,8 +161,8 @@ impl MeshDocument {
             IndexDocument::U32(v) => (v.len(), v.iter().all(|&i| (i as usize) < n)),
         };
         if n == 0
-            || n > 250_000
-            || count > 750_000
+            || n > max_vertices
+            || count > max_corners
             || count == 0
             || count % 3 != 0
             || !valid
@@ -193,6 +208,7 @@ pub(crate) struct ImageDocument {
     width: u32,
     height: u32,
     format: ImageFormat,
+    #[serde(with = "painting::pixel_codec")]
     data: Vec<u8>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -327,6 +343,9 @@ pub(crate) struct MaterialDocument {
     depth_bias: f32,
 }
 impl MaterialDocument {
+    pub fn linear_color(&self) -> [f32; 4] {
+        self.color.restore().to_linear().to_f32_array()
+    }
     pub fn capture(m: &StandardMaterial, images: &Assets<Image>) -> Result<Self, String> {
         let d = StandardMaterial::default();
         macro_rules! require_default {($($field:ident),*)=>{if false $(|| m.$field!=d.$field)* {return Err("Unsupported project v1 material feature".into());}}}

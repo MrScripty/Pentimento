@@ -39,18 +39,25 @@ pipeline makes history refuse it until `reset_history` admits it as a new baseli
 
 Work per dab follows the brush footprint, not the size of the mesh.
 
-- `ChunkedMesh` holds copy-on-write chunks of about 1,500 faces. A checkpoint, a history
-  endpoint and the last validated mesh share every chunk that a stroke did not touch.
-  Two snapshots sharing a chunk are equal there without comparing it.
-- Queries (brush, ray, seams) test the chunk boxes and then only the chunks they meet.
-  The boxes are updated by each edit, so there is no separate index to rebuild.
+- `ChunkedMesh` holds copy-on-write chunks of at most 3,000 to 20,000 faces, growing with
+  the mesh, so five million faces are 664 chunks. A checkpoint, a history endpoint and the
+  last validated mesh share every chunk that a stroke did not touch. Two snapshots sharing
+  a chunk are equal there without comparing it.
+- A chunk is an indexed triangle mesh with one array per attribute, the opposite edge of
+  each edge, and one outgoing edge per vertex. Vertices on the border of a chunk exist in
+  every chunk around them, linked by a sorted list. Nothing is looked up in a hash table.
+- Chunks are worked on in parallel. Queries (brush, ray, seams) test the chunk boxes and
+  then only the chunks they meet. The boxes are updated by each edit, so there is no
+  separate index to rebuild.
 - History charges a stroke for the chunks it replaced: 64 strokes and 512 MiB by default.
-- Only modified vertices are written to the render mesh when the topology is unchanged.
-  Otherwise the changed chunks are rebuilt and the index buffer is copied. The renderer
-  still uploads the whole mesh asset after any change.
 
-What remains proportional to the mesh: one test per chunk box, copying the table of
-chunks for a checkpoint, and rebuilding the index buffer after a topology change.
+What remains proportional to the mesh: one test per chunk box and copying the table of
+chunks for a checkpoint.
+
+While sculpting, every chunk is drawn by an entity of its own below the object, and only
+changed chunks upload. The object keeps its render mesh, hidden. Leaving sculpt mode joins
+the chunks into one mesh and keeps the chunks with the object, so entering again costs
+nothing unless the object was edited in between.
 
 ## Adaptive detail
 
@@ -81,7 +88,9 @@ triangulated does not tilt them.
 ## Verification
 
     cargo test -p sculpting --features bevy
-    cargo run -p sculpting --features bevy --release --example core_profile -- 160 5
+    cargo run -p sculpting --features bevy --release --example core_profile -- 5000000 3
 
-The profile prints the time of single dabs and of an editor-like drag (pick, input,
-publish). It measures the CPU engine, not input latency or drawing.
+The arguments are the number of faces and of trials. The profile prints the time to enter
+and leave sculpt mode, of every step of a stroke, and of preparing a save. It measures the
+CPU engine, not input latency or drawing.
+[Measurements at five million faces](sculpt-performance.md) are recorded separately.

@@ -27,6 +27,8 @@ pentimento-ipc = { path = "../ipc" }
 painting = { path = "../painting", features = ["bevy"] }
 sculpting = { path = "../sculpting", features = ["bevy"], optional = true }
 bytemuck = { workspace = true }
+blake3 = { version = "1.8", features = ["rayon"] }
+rayon = "1.12"
 wgpu = "=30.0.1"
 png = "0.18"
 
@@ -38,3 +40,6 @@ bevy = { workspace = true, default-features = false, features = [
     "bevy_log",
     "bevy_gizmos",
 ] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zstd = "0.13"
