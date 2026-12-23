@@ -4,10 +4,13 @@
 //! frontend path.
 
 mod app;
+mod brush_panel;
 mod controls;
+mod icons;
+mod layers_panel;
 mod paint_color;
+mod paint_operations;
 mod paint_panel;
-mod presets;
 mod project_dialog;
 mod sculpt_panel;
 mod state;
@@ -15,7 +18,6 @@ mod state;
 mod test_render;
 #[cfg(test)]
 mod tests;
-mod uv_layer_panel;
 
 pub use app::show_root_ui;
 pub use egui;

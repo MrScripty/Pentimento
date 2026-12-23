@@ -84,20 +84,41 @@ impl Harness {
             .iter()
             .find_map(|s| locate(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
             .unwrap_or_else(|| panic!("No widget text: {label}"));
+        self.press(position)
+    }
+    fn press(&mut self, position: egui::Pos2) -> Vec<UiToBevy> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
         self.frame(vec![egui::Event::PointerMoved(position)]);
-        self.frame(vec![egui::Event::PointerButton {
-            pos: position,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: Default::default(),
-        }]);
-        self.frame(vec![egui::Event::PointerButton {
-            pos: position,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: Default::default(),
-        }])
-        .1
+        self.frame(vec![button(true)]);
+        self.frame(vec![button(false)]).1
+    }
+    /// Press a tool of the strip, which shows an icon instead of its name.
+    fn tool(&mut self, label: &str) -> Vec<UiToBevy> {
+        self.frame(vec![]);
+        let widget = self.ctx.read_response(crate::controls::tool_id(label));
+        let position = widget
+            .unwrap_or_else(|| panic!("No tool: {label}"))
+            .rect
+            .center();
+        self.press(position)
+    }
+    /// Open a section of the dock that starts closed.
+    fn open(&mut self, section: &str) {
+        self.click(section);
+        self.frame(vec![]);
+    }
+    fn paint_state(&mut self) -> &mut pentimento_frontend_core::NativePaintState {
+        self.snapshot.paint.as_mut().unwrap()
+    }
+    fn on_object(&mut self, layers: UvLayerState) {
+        let target = &mut self.paint_state().target;
+        target.mode = PaintTarget::DirectUv;
+        target.uv_layers = Some(layers);
     }
     fn paint(&mut self) {
         self.snapshot.edit_mode = EditMode::Paint;
@@ -113,6 +134,7 @@ impl Harness {
                     hardness: 0.8,
                     spacing: 0.1,
                     blend_mode: BlendMode::Normal,
+                    ..Default::default()
                 },
                 presets: vec![PaintBrushPresetInfo {
                     id: 7,
@@ -123,7 +145,7 @@ impl Harness {
                 source_visible: true,
                 target: PaintTargetState {
                     direct_available: true,
-                    limit_bytes: 64 * 1024 * 1024,
+                    limit_bytes: 1024 * 1024 * 1024,
                     ..Default::default()
                 },
             },
@@ -141,6 +163,17 @@ impl Harness {
                     hardness: 0.7,
                     autosmooth: 0.5,
                     falloff: SculptFalloff::Smooth,
+                    spacing: 0.1,
+                    subtract: false,
+                    symmetry: [false; 3],
+                    stabilizer: 0.0,
+                    front_faces_only: false,
+                    pressure_size: false,
+                    pressure_strength: true,
+                    alpha: SculptAlpha::None,
+                    detail: SculptDetail::default(),
+                    shading: SculptShading::Object,
+                    wireframe: false,
                 }),
             },
         );
@@ -195,13 +228,13 @@ fn actual_hex_field_commits_linear_rgb_and_rejects_invalid_input_without_optimis
     assert!(h.replace_hex("#é0808").is_empty());
     h.click("#7caacb");
     assert!(
-        h.click("Round tip preview").is_empty(),
+        h.click("Hex color").is_empty(),
         "untouched field must not quantize precise RGB"
     );
 }
 
 #[test]
-fn saved_brush_selection_requires_use_and_displays_only_acknowledged_current_brush() {
+fn a_saved_brush_is_recalled_by_the_renderer_and_never_marked_early() {
     for sculpt_mode in [false, true] {
         let mut h = Harness::new();
         if sculpt_mode {
@@ -209,101 +242,98 @@ fn saved_brush_selection_requires_use_and_displays_only_acknowledged_current_bru
         } else {
             h.paint();
         }
-        h.snapshot.saved_brushes.available = true;
-        let entry = PaintBrushPresetInfo {
+        let entry = vec![PaintBrushPresetInfo {
             id: 19,
             name: "Owned custom brush".into(),
-        };
+        }];
+        let saved = &mut h.snapshot.saved_brushes;
+        saved.available = true;
         if sculpt_mode {
-            h.snapshot.saved_brushes.sculpt = vec![entry];
+            saved.sculpt = entry;
         } else {
-            h.snapshot.saved_brushes.paint = vec![entry];
+            saved.paint = entry;
         }
-        assert!(
-            h.click("Owned custom brush").is_empty(),
-            "choosing must not recall"
-        );
-        let commands = h.click(if sculpt_mode {
-            "Use sculpt brush"
-        } else {
-            "Use paint brush"
-        });
-        assert!(commands.iter().any(|c| match c {
+        let commands = h.click("Owned custom brush");
+        assert_eq!(commands.len(), 1);
+        assert!(match commands[0] {
             UiToBevy::SculptCommand(SculptCommand::SelectSavedBrushPreset { preset_id: 19 }) =>
                 sculpt_mode,
             UiToBevy::PaintCommand(PaintCommand::SelectSavedBrushPreset { preset_id: 19 }) =>
                 !sculpt_mode,
             _ => false,
-        }));
+        });
         assert_eq!(h.snapshot.saved_brushes.selected_paint, None);
         assert_eq!(h.snapshot.saved_brushes.selected_sculpt, None);
-        if sculpt_mode {
-            h.snapshot.saved_brushes.selected_sculpt = Some(19);
-        } else {
-            h.snapshot.saved_brushes.selected_paint = Some(19);
-        }
-        h.frame(vec![]);
-        assert!(
-            h.click("Current saved brush: Owned custom brush")
-                .is_empty()
-        );
+        assert!(h.click("Save this brush").is_empty(), "it needs a name");
+        h.runtime.brush_name = "  Next one ".into();
+        let commands = h.click("Save this brush");
+        assert!(match &commands[..] {
+            [UiToBevy::SculptCommand(SculptCommand::SaveBrushPreset { name })] =>
+                sculpt_mode && name == "Next one",
+            [UiToBevy::PaintCommand(PaintCommand::SaveBrushPreset { name })] =>
+                !sculpt_mode && name == "Next one",
+            _ => false,
+        });
         h.snapshot.saved_brushes.active = true;
-        assert!(
-            h.click(if sculpt_mode {
-                "Use sculpt brush"
-            } else {
-                "Use paint brush"
-            })
-            .is_empty()
-        );
+        assert!(h.click("Owned custom brush").is_empty());
     }
 }
 
 #[test]
-fn canvas_settings_remain_editable_during_a_stroke_while_directuv_settings_are_locked() {
+fn a_stroke_holds_every_setting_the_renderer_would_refuse() {
     let mut h = Harness::new();
     h.paint();
-    h.snapshot.paint.as_mut().unwrap().target.active = true;
-    h.snapshot.saved_brushes.active = true;
-    assert!(h.click("Eraser").iter().any(|c| matches!(
-        c,
-        UiToBevy::PaintCommand(PaintCommand::SetBlendMode {
-            mode: BlendMode::Erase
-        })
-    )));
-    assert!(h.click("Undo canvas stroke").is_empty());
-    h.snapshot.paint.as_mut().unwrap().target.mode = PaintTarget::DirectUv;
-    assert!(h.click("Eraser").is_empty());
-    assert!(h.click("Undo surface stroke").is_empty());
+    for mode in [PaintTarget::Canvas, PaintTarget::DirectUv] {
+        h.paint_state().target.mode = mode;
+        h.paint_state().target.active = false;
+        assert!(!h.tool("Eraser").is_empty());
+        h.paint_state().target.active = true;
+        assert!(h.tool("Eraser").is_empty());
+        assert!(h.click("Undo").is_empty());
+        assert!(h.click("Swap colors").is_empty());
+        assert!(h.click("Round").is_empty());
+    }
 }
 
 #[test]
-fn hex_draft_is_discarded_on_project_change_and_round_preview_uses_accepted_settings() {
+fn hex_draft_is_discarded_on_project_change() {
     let mut h = Harness::new();
     h.paint();
     h.frame(vec![]);
     h.runtime.paint_hex_color.as_mut().unwrap().1 = "#ff0000".into();
     h.snapshot.project.generation = "another owned project".into();
-    let (output, _) = h.frame(vec![]);
+    h.frame(vec![]);
     assert_eq!(h.runtime.paint_hex_color.as_ref().unwrap().1, "#7caacb");
-    fn preview(shape: &egui::epaint::Shape) -> Option<&egui::epaint::Mesh> {
-        match shape {
-            egui::epaint::Shape::Mesh(mesh) if mesh.vertices.len() == 65 => Some(mesh),
-            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(preview),
-            _ => None,
-        }
-    }
-    let mesh = output
-        .shapes
-        .iter()
-        .find_map(|s| preview(&s.shape))
-        .expect("actual radial preview mesh");
-    let expected = egui::Color32::from(egui::Rgba::from_rgba_unmultiplied(0.2, 0.4, 0.6, 0.75));
-    assert_eq!(mesh.vertices[0].color, expected);
-    assert_eq!(mesh.vertices[33].color, egui::Color32::TRANSPARENT);
-    assert!(
-        ((mesh.vertices[1].pos - mesh.vertices[0].pos).length() - 24.0 * 0.9 * 0.8).abs() < 0.001
-    );
+}
+
+#[test]
+fn sample_strokes_are_uploaded_once_and_replaced_with_new_ones() {
+    let mut h = Harness::new();
+    h.paint();
+    let previews = |coverage: &str| BevyToUi::BrushPreviews {
+        width: 2,
+        height: 1,
+        built_in: vec![BrushPreview {
+            id: 7,
+            coverage: coverage.into(),
+        }],
+        saved: Vec::new(),
+    };
+    let samples = |h: &Harness| {
+        let is_sample = |image: &&egui::ColorImage| image.size == [2, 1];
+        let images = h.textures.images().filter(is_sample);
+        images.map(|i| i.pixels.clone()).collect::<Vec<_>>()
+    };
+    apply_bevy_message(&mut h.snapshot, previews("00ff"));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let shown = [0, 255].map(egui::Color32::from_white_alpha);
+    assert_eq!(samples(&h), [shown.to_vec()]);
+    apply_bevy_message(&mut h.snapshot, previews("ff00"));
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let shown = [255, 0].map(egui::Color32::from_white_alpha);
+    assert_eq!(samples(&h), [shown.to_vec()]);
 }
 #[test]
 fn mount_requests_authoritative_brush_and_document_state_once() {
@@ -330,88 +360,178 @@ fn mount_requests_authoritative_brush_and_document_state_once() {
     );
 }
 #[test]
-fn actual_paint_widgets_route_history_tools_without_optimistic_state() {
+fn every_paint_tool_history_and_target_reach_the_renderer_without_optimism() {
     let mut h = Harness::new();
     h.paint();
-    assert!(
-        h.click("Undo canvas stroke")
-            .iter()
-            .any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::Undo)))
-    );
-    assert!(
-        h.click("Redo canvas stroke")
-            .iter()
-            .any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::Redo)))
-    );
-    assert!(h.click("Eraser").iter().any(|c| matches!(
-        c,
-        UiToBevy::PaintCommand(PaintCommand::SetBlendMode {
-            mode: BlendMode::Erase
-        })
-    )));
-    assert_eq!(
-        h.snapshot.paint.as_ref().unwrap().settings.blend_mode,
-        BlendMode::Normal
-    );
-    assert!(h.click("3D surface").iter().any(|c| matches!(
-        c,
-        UiToBevy::PaintCommand(PaintCommand::SetTarget {
+    assert!(matches!(
+        h.click("Undo")[..],
+        [UiToBevy::PaintCommand(PaintCommand::Undo)]
+    ));
+    assert!(matches!(
+        h.click("Redo")[..],
+        [UiToBevy::PaintCommand(PaintCommand::Redo)]
+    ));
+    for tool in PaintTool::STRIP {
+        let commands = h.tool(&tool.info().label);
+        assert!(
+            matches!(commands[..], [UiToBevy::PaintCommand(PaintCommand::SelectTool { tool: sent })] if sent == tool)
+        );
+        assert_eq!(h.paint_state().settings.tools.tool, PaintTool::Brush);
+    }
+    assert!(matches!(
+        h.click("3D surface")[..],
+        [UiToBevy::PaintCommand(PaintCommand::SetTarget {
             target: PaintTarget::DirectUv
-        })
-    )));
-    assert_eq!(
-        h.snapshot.paint.as_ref().unwrap().target.mode,
-        PaintTarget::Canvas
-    );
+        })]
+    ));
+    assert_eq!(h.paint_state().target.mode, PaintTarget::Canvas);
 }
 #[test]
 fn active_paint_locks_history_and_target_but_can_cancel() {
     let mut h = Harness::new();
     h.paint();
-    h.snapshot.paint.as_mut().unwrap().target.active = true;
-    h.snapshot.paint.as_mut().unwrap().target.mode = PaintTarget::DirectUv;
-    assert!(h.click("Undo surface stroke").is_empty());
-    assert!(h.click("3D surface").is_empty());
-    assert!(h.click("Eraser").is_empty());
-    assert!(
-        h.click("Cancel current stroke")
-            .iter()
-            .any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::CancelStroke)))
+    h.paint_state().target.active = true;
+    h.paint_state().target.mode = PaintTarget::DirectUv;
+    assert!(h.click("Undo").is_empty());
+    assert!(h.click("Canvas").is_empty());
+    assert!(matches!(
+        h.click("Cancel stroke")[..],
+        [UiToBevy::PaintCommand(PaintCommand::CancelStroke)]
+    ));
+}
+
+#[test]
+fn each_paint_tool_shows_the_options_it_has() {
+    let mut h = Harness::new();
+    h.paint();
+    let shown = |h: &mut Harness, tool, label: &str| {
+        h.paint_state().settings.tools.tool = tool;
+        h.frame(vec![]);
+        let (output, _) = h.frame(vec![]);
+        !visible_text_rects(&output, label).is_empty()
+    };
+    assert!(shown(&mut h, PaintTool::Brush, "Size (px)"));
+    assert!(shown(&mut h, PaintTool::Smudge, "Strength %"));
+    assert!(!shown(&mut h, PaintTool::Smudge, "Mix"));
+    assert!(shown(
+        &mut h,
+        PaintTool::Clone,
+        "Ctrl-click where to copy from."
+    ));
+    assert!(!shown(&mut h, PaintTool::Fill, "Size (px)"));
+    assert!(shown(&mut h, PaintTool::Fill, "Tolerance %"));
+    assert!(shown(&mut h, PaintTool::Gradient, "Round"));
+    assert!(!shown(&mut h, PaintTool::Picker, "Opacity %"));
+    assert!(matches!(
+        h.click("Active layer")[..],
+        [UiToBevy::PaintCommand(PaintCommand::SetColorSampleSource {
+            source: ColorSampleSource::ActiveLayer
+        })]
+    ));
+}
+
+#[test]
+fn whole_layer_work_sends_one_operation_with_the_prepared_values() {
+    let mut h = Harness::new();
+    h.paint();
+    h.on_object(UvLayerState {
+        receiver: Some(3),
+        enabled: true,
+        size: [1024; 2],
+        ..Default::default()
+    });
+    h.open("Whole layer");
+    let operation = |commands: Vec<UiToBevy>| match commands[..] {
+        [UiToBevy::PaintCommand(PaintCommand::Operation { operation })] => operation,
+        _ => panic!("{commands:?}"),
+    };
+    assert_eq!(operation(h.click("Fill layer")), PaintOperation::FillLayer);
+    let filter = PaintFilter::Levels {
+        black: 0.0,
+        white: 1.0,
+        gamma: 1.0,
+    };
+    assert_eq!(
+        operation(h.click("Apply adjustment")),
+        PaintOperation::Filter { filter }
     );
+    let mask = SurfaceMaskSettings::default();
+    assert_eq!(
+        operation(h.click("Apply shape")),
+        PaintOperation::FillSurface { mask }
+    );
+    assert!(h.click("Mask the layer").is_empty());
+    assert_eq!(
+        operation(h.click("Apply shape")),
+        PaintOperation::MaskSurface { mask }
+    );
+    assert!(h.click("1024").is_empty(), "already that size");
+    assert_eq!(
+        operation(h.click("2048")),
+        PaintOperation::Resize { size: 2048 }
+    );
+    assert!(h.click("Export images").is_empty(), "no folder yet");
 }
 #[test]
-fn actual_sculpt_widgets_use_backend_counts_and_active_lock() {
+fn sculpt_tools_and_history_follow_the_renderer_and_wait_for_long_work() {
     let mut h = Harness::new();
     h.sculpt();
-    assert!(
-        h.click("Undo sculpt stroke")
-            .iter()
-            .any(|c| matches!(c, UiToBevy::SculptCommand(SculptCommand::Undo)))
-    );
-    assert!(
-        h.click("Redo sculpt stroke")
-            .iter()
-            .any(|c| matches!(c, UiToBevy::SculptCommand(SculptCommand::Redo)))
-    );
-    assert!(h.click("Grab").iter().any(|c| matches!(
-        c,
-        UiToBevy::SculptCommand(SculptCommand::SetTool {
-            tool: SculptTool::Grab
-        })
-    )));
-    assert_eq!(h.snapshot.sculpt.as_ref().unwrap().tool, SculptTool::Push);
-    h.snapshot.sculpt_history.active = true;
-    assert!(h.click("Undo sculpt stroke").is_empty());
-    assert!(h.click("Redo sculpt stroke").is_empty());
-    assert!(h.click("Grab").iter().any(|c| matches!(
-        c,
-        UiToBevy::SculptCommand(SculptCommand::SetTool {
-            tool: SculptTool::Grab
-        })
-    )));
-    h.snapshot.sculpt_history.active = false;
+    for tool in SculptTool::SHELF {
+        let commands = h.tool(&tool.info().label);
+        assert!(
+            matches!(commands[..], [UiToBevy::SculptCommand(SculptCommand::SetTool { tool: sent })] if sent == tool)
+        );
+        assert_eq!(h.snapshot.sculpt.as_ref().unwrap().tool, SculptTool::Push);
+    }
+    assert!(matches!(
+        h.click("Undo")[..],
+        [UiToBevy::SculptCommand(SculptCommand::Undo)]
+    ));
+    assert!(matches!(
+        h.click("Redo")[..],
+        [UiToBevy::SculptCommand(SculptCommand::Redo)]
+    ));
+    let busy = |h: &mut Harness, busy: Option<&str>| {
+        let mesh = SculptMeshInfo {
+            faces: 5_012_480,
+            busy: busy.map(Into::into),
+            ..Default::default()
+        };
+        apply_bevy_message(
+            &mut h.snapshot,
+            BevyToUi::SculptMeshChanged { mesh: Some(mesh) },
+        );
+    };
+    for stroke in [true, false] {
+        h.snapshot.sculpt_history.active = stroke;
+        busy(&mut h, (!stroke).then_some("Remeshing"));
+        assert!(h.click("Undo").is_empty());
+        assert!(h.click("Remesh").is_empty());
+        assert!(h.tool("Grab").is_empty());
+    }
+    busy(&mut h, None);
+    assert!(h.click("5,012,480 faces").is_empty());
+    assert!(matches!(
+        h.click("Remesh")[..],
+        [UiToBevy::SculptCommand(SculptCommand::Operation {
+            operation: SculptOperation::Remesh { faces: 100_000 }
+        })]
+    ));
+    assert!(h.click("Clear mask").is_empty(), "nothing is masked");
+    assert!(matches!(
+        h.click("Mask all")[..],
+        [UiToBevy::SculptCommand(SculptCommand::Operation {
+            operation: SculptOperation::FillMask
+        })]
+    ));
+    assert!(matches!(
+        h.click("Carve")[..],
+        [UiToBevy::SculptCommand(SculptCommand::SetSubtract {
+            subtract: true
+        })]
+    ));
     h.snapshot.sculpt_history.redo_strokes = 0;
-    assert!(h.click("Redo sculpt stroke").is_empty());
+    assert!(h.click("Redo").is_empty());
 }
 #[test]
 fn document_new_freezes_exact_generation_and_waits_for_matching_receipt() {
@@ -508,73 +628,59 @@ fn modal_reports_full_viewport_for_native_input_arbitration() {
     )));
 }
 #[test]
-fn uv_mask_and_history_controls_obey_preview_conflict_and_active_guards() {
+fn mask_controls_obey_preview_and_conflict_guards() {
     let mut h = Harness::new();
     h.paint();
-    h.snapshot.paint.as_mut().unwrap().target.uv_layers = Some(UvLayerState {
+    h.on_object(UvLayerState {
         receiver: Some(3),
         enabled: true,
-        can_undo: true,
-        can_redo: true,
         layers: vec![UvLayerInfo {
             id: 2,
             name: "Surface detail".into(),
             visible: true,
             opacity: 1.0,
-            locked: false,
             is_active: true,
-            blend_mode: UvLayerBlendMode::Normal,
             has_mask: true,
             mask_enabled: true,
-            paint_target: UvLayerPaintTarget::Color,
+            ..Default::default()
         }],
         ..Default::default()
     });
-    assert!(h.click("Paint mask").iter().any(|c| matches!(
-        c,
-        UiToBevy::PaintCommand(PaintCommand::UvLayers {
+    assert!(matches!(
+        h.click("Mask")[..],
+        [UiToBevy::PaintCommand(PaintCommand::UvLayers {
             command: UvLayerCommand::PaintTarget {
                 layer_id: 2,
                 target: UvLayerPaintTarget::Mask
             }
-        })
-    )));
-    assert!(h.click("Undo UV layer edit").iter().any(|c| matches!(
-        c,
-        UiToBevy::PaintCommand(PaintCommand::UvLayers {
-            command: UvLayerCommand::Undo
-        })
-    )));
-    h.snapshot
-        .paint
-        .as_mut()
-        .unwrap()
-        .target
-        .uv_layers
-        .as_mut()
-        .unwrap()
-        .projection_preview = true;
-    assert!(h.click("Paint mask").is_empty());
-    assert!(h.click("Undo UV layer edit").is_empty());
-    assert!(h.click("3D surface").is_empty());
-    h.snapshot.paint.as_mut().unwrap().target.active = true;
-    assert!(
-        h.click("Cancel UV preview")
-            .iter()
-            .any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::CancelUvProjection)))
-    );
-    let uv = h
-        .snapshot
-        .paint
-        .as_mut()
-        .unwrap()
-        .target
-        .uv_layers
-        .as_mut()
-        .unwrap();
-    uv.projection_preview = false;
-    uv.conflicted = true;
+        })]
+    ));
+    let layers = |h: &mut Harness, preview, conflicted| {
+        let layers = h.paint_state().target.uv_layers.as_mut().unwrap();
+        layers.projection_preview = preview;
+        layers.conflicted = conflicted;
+    };
+    layers(&mut h, true, false);
+    assert!(h.click("Mask").is_empty());
     assert!(h.click("Remove mask").is_empty());
+    assert!(h.click("3D surface").is_empty());
+    h.paint_state().target.mode = PaintTarget::Canvas;
+    assert!(matches!(
+        h.click("Discard preview")[..],
+        [UiToBevy::PaintCommand(PaintCommand::CancelUvProjection)]
+    ));
+    layers(&mut h, false, true);
+    assert!(h.click("Project onto objects").is_empty());
+    h.paint_state().target.mode = PaintTarget::DirectUv;
+    assert!(h.click("Remove mask").is_empty());
+    // Painting the mask offers shades instead of colors.
+    layers(&mut h, false, false);
+    h.paint_state().target.uv_layers.as_mut().unwrap().layers[0].paint_target =
+        UvLayerPaintTarget::Mask;
+    h.frame(vec![]);
+    let (output, _) = h.frame(vec![]);
+    assert!(!visible_text_rects(&output, "Shows the layer %").is_empty());
+    assert!(visible_text_rects(&output, "Hex color").is_empty());
 }
 #[test]
 fn linear_midtones_reach_the_actual_color_picker_without_double_conversion() {
@@ -665,16 +771,20 @@ fn canvas_rename_refusal_and_undo_restore_the_authoritative_edit_field() {
         visible: true,
         opacity: 1.0,
         is_active: true,
+        ..Default::default()
     }];
-    h.click("Canvas layers");
+    let draft = |h: &mut Harness| {
+        let name = h.snapshot.layers[0].name.clone();
+        h.runtime.layer_name_draft((false, 2), &name).clone()
+    };
     h.frame(vec![]);
-    h.runtime.canvas_layer_names.get_mut(&2).unwrap().1 = "Rejected draft".into();
+    *h.runtime.layer_name_draft((false, 2), "Accepted") = "Rejected draft".into();
     let commands = h.click("Rename");
-    assert!(commands.iter().any(|c|matches!(c,UiToBevy::PaintCommand(PaintCommand::RenameLayer{layer_id:2,name}) if name=="Rejected draft")), "commands={commands:?}, draft={:?}", h.runtime.canvas_layer_names);
-    assert_eq!(h.runtime.canvas_layer_names[&2].1, "Accepted");
+    assert!(commands.iter().any(|c|matches!(c,UiToBevy::PaintCommand(PaintCommand::RenameLayer{layer_id:2,name}) if name=="Rejected draft")), "commands={commands:?}");
+    assert_eq!(draft(&mut h), "Accepted");
     h.snapshot.layers[0].name = "Restored by backend".into();
     h.frame(vec![]);
-    assert_eq!(h.runtime.canvas_layer_names[&2].1, "Restored by backend");
+    assert_eq!(draft(&mut h), "Restored by backend");
 }
 
 fn visible_text_rects(output: &egui::FullOutput, label: &str) -> Vec<egui::Rect> {
@@ -728,6 +838,7 @@ fn workspace_fixture(h: &mut Harness, sculpt: bool) {
                 visible: true,
                 opacity: 1.0,
                 is_active: false,
+                ..Default::default()
             },
             LayerInfo {
                 id: 2,
@@ -735,6 +846,7 @@ fn workspace_fixture(h: &mut Harness, sculpt: bool) {
                 visible: true,
                 opacity: 0.8,
                 is_active: true,
+                ..Default::default()
             },
         ];
     }
@@ -757,26 +869,23 @@ fn narrow_and_wide_workspaces_keep_tools_and_layers_visible_without_overlap() {
             let labels: &[&str] = if sculpt {
                 &[
                     "Pentimento",
-                    "Sculpt brushes",
-                    "Grab",
-                    "Crease",
+                    "Radius",
+                    "Undo",
                     "Falloff",
-                    "Auto smoothing %",
-                    "Saved brushes",
-                    "Undo sculpt stroke",
+                    "Save this brush",
+                    "Mesh",
                 ]
             } else {
                 &[
                     "Pentimento",
-                    "Brush presets",
-                    "Round",
-                    "Marker",
-                    "Canvas layers",
+                    "Size (px)",
+                    "Undo",
+                    "Swap colors",
                     "Details",
                     "Layer opacity %",
-                    "Saved brushes",
-                    "Radius (canvas px)",
-                    "Undo canvas stroke",
+                    "New layer",
+                    "Round",
+                    "Marker",
                 ]
             };
             let mut widgets = Vec::new();
@@ -810,11 +919,7 @@ fn narrow_and_wide_workspaces_keep_tools_and_layers_visible_without_overlap() {
                 }
             }
             let regions = h.runtime.ui_regions();
-            assert_eq!(
-                regions.len(),
-                4,
-                "toolbar, context bar, shelf, properties dock"
-            );
+            assert_eq!(regions.len(), 4, "toolbar, tool options, tool strip, dock");
             for (i, rect) in regions.iter().enumerate() {
                 for other in &regions[i + 1..] {
                     assert!(
@@ -837,7 +942,7 @@ fn narrow_and_wide_workspaces_keep_tools_and_layers_visible_without_overlap() {
 }
 
 #[test]
-fn shelf_reflows_on_resize_without_reopening_or_losing_dispatch() {
+fn tools_stay_in_reach_at_every_window_size() {
     let mut h = Harness::new();
     workspace_fixture(&mut h, true);
     for size in [
@@ -847,7 +952,7 @@ fn shelf_reflows_on_resize_without_reopening_or_losing_dispatch() {
     ] {
         h.size = size;
         for _ in 0..2 {
-            let commands = h.click("Grab");
+            let commands = h.tool("Grab");
             assert_eq!(
                 commands
                     .iter()
@@ -881,8 +986,7 @@ fn built_in_preset_tiles_dispatch_once_and_obey_the_owner_lock() {
     h.snapshot.saved_brushes.active = true;
     assert!(h.click("Marker").is_empty());
     h.snapshot.saved_brushes.active = false;
-    h.snapshot.paint.as_mut().unwrap().target.active = true;
-    h.snapshot.paint.as_mut().unwrap().target.mode = PaintTarget::DirectUv;
+    h.paint_state().target.active = true;
     assert!(h.click("Marker").is_empty());
 }
 
@@ -946,14 +1050,15 @@ fn uv_stack_uses_owner_order_and_selected_properties_after_repeated_switching() 
                 has_mask: true,
                 mask_enabled: true,
                 paint_target: UvLayerPaintTarget::Color,
+                ..Default::default()
             })
             .collect(),
         ..Default::default()
     });
     let (output, _) = h.frame(vec![]);
-    assert_eq!(visible_text_rects(&output, "UV opacity %").len(), 1);
-    assert_eq!(visible_text_rects(&output, "Rename UV layer").len(), 1);
-    assert!(h.click("Move UV up").iter().any(|c| matches!(
+    assert_eq!(visible_text_rects(&output, "Layer opacity %").len(), 1);
+    assert_eq!(visible_text_rects(&output, "Rename").len(), 1);
+    assert!(h.click("Up").iter().any(|c| matches!(
         c,
         UiToBevy::PaintCommand(PaintCommand::UvLayers {
             command: UvLayerCommand::Reorder {
@@ -962,7 +1067,7 @@ fn uv_stack_uses_owner_order_and_selected_properties_after_repeated_switching() 
             }
         })
     )));
-    assert!(h.click("Move UV down").iter().any(|c| matches!(
+    assert!(h.click("Down").iter().any(|c| matches!(
         c,
         UiToBevy::PaintCommand(PaintCommand::UvLayers {
             command: UvLayerCommand::Reorder {
@@ -987,7 +1092,7 @@ fn uv_stack_uses_owner_order_and_selected_properties_after_repeated_switching() 
         {
             layer.is_active = layer.id == id;
         }
-        assert!(h.click("Duplicate UV layer").iter().any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::UvLayers { command: UvLayerCommand::Duplicate { layer_id } }) if *layer_id == id)));
+        assert!(h.click("Duplicate").iter().any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::UvLayers { command: UvLayerCommand::Duplicate { layer_id } }) if *layer_id == id)));
     }
 }
 
@@ -1003,6 +1108,7 @@ fn full_stacks_and_catalogs_stay_bounded_and_preserve_toolbar_access() {
             visible: true,
             opacity: 1.0,
             is_active: id == 199,
+            ..Default::default()
         })
         .collect();
     h.snapshot.saved_brushes.paint = (0..64)
@@ -1015,14 +1121,17 @@ fn full_stacks_and_catalogs_stay_bounded_and_preserve_toolbar_access() {
     let (output, _) = h.frame(vec![]);
     assert_eq!(visible_text_rects(&output, "Layer opacity %").len(), 1);
     assert_eq!(visible_text_rects(&output, "Rename").len(), 1);
-    assert!(!visible_text_rects(&output, "Add canvas layer").is_empty());
+    assert!(!visible_text_rects(&output, "New layer").is_empty());
     assert!(
-        h.click("Undo canvas stroke")
+        h.click("Undo")
             .iter()
             .any(|c| matches!(c, UiToBevy::PaintCommand(PaintCommand::Undo)))
     );
     for region in h.runtime.ui_regions() {
-        assert!(region.max.x <= h.size.x && region.max.y <= h.size.y);
+        assert!(
+            region.max.x <= h.size.x && region.max.y <= h.size.y,
+            "{region:?}"
+        );
     }
 }
 
@@ -1086,6 +1195,7 @@ fn capture_actual_egui_workspaces_when_requested() {
                         has_mask: index == 0,
                         mask_enabled: true,
                         paint_target: UvLayerPaintTarget::Color,
+                        ..Default::default()
                     })
                     .collect(),
                 ..Default::default()

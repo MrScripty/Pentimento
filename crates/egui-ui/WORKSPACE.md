@@ -11,19 +11,16 @@ do not qualify the full native app, GPU or physical stylus.
 ## Layout
 
 - Global toolbar: document menu, current mode, Add, camera reset and depth view.
-- Context toolbar above the viewport: Paint target and Brush/Eraser, radius,
-  opacity, hardness, spacing and target-specific Undo/Redo; Sculpt radius,
-  strength, hardness and stroke Undo/Redo.
-- Brush shelf: visible built-in paint preset tiles or all eight supported sculpt
-  tools, plus a visible saved-brush catalog and save/recall controls. At widths
-  below 1100 points it moves below the viewport and uses two columns. Larger
-  windows put it on the left. It never becomes a collapsed list.
-- Right dock: accepted brush color/tip and compact Canvas/UV stacks in Paint;
-  tool description, visible falloff choices and autosmoothing in Sculpt.
-  Layer rows select their backend identity and toggle visibility. One properties
-  editor and operations bar operate on the acknowledged active layer. Stacks
-  scroll independently, with a maximum height, instead of growing one full
-  property form per layer.
+- Tool strip at the left: every paint or sculpt tool from the renderer's catalog,
+  grouped, with its hint and key.
+- Options bar above the viewport: what the chosen tool offers, such as size,
+  opacity, flow, blend mode, mirroring and steadying, plus Undo/Redo.
+- Right dock in Paint: the two colors, brushes with samples drawn by the paint
+  engine, brush dynamics, material, layers, and whole-layer operations.
+- Right dock in Sculpt: falloff, detail, mask, remeshing, filters and shading.
+- Layers are one list for canvases and objects. A row selects its layer and shows
+  or hides it; one editor below works on the acknowledged active layer. Stacks
+  scroll on their own instead of growing a form per layer.
 - Startup: visible Paint Canvas creation and mesh-selection/Ctrl+Tab guidance.
   IPC does not expose a sculpt mode-entry command, so the UI does not fabricate
   an entry button or inject synthetic keyboard events.
@@ -42,8 +39,8 @@ The layout follows concrete conventions from the official Krita manual:
 - [Layers docker](https://docs.krita.org/en/reference_manual/dockers/layers.html):
   compact stack, selected-layer controls, and an operations bar.
 
-Only capabilities supported by Pentimento's existing contract are exposed;
-there are no invented preview thumbnails, sculpt layers or unwired actions.
+Only capabilities of Pentimento's contract are exposed. Brush samples are images
+from the engine, and there are no sculpt layers.
 
 ## Verification
 

@@ -9,11 +9,14 @@ experimental Bevy-integrated frontend path.
 |-------------|-------------|
 | `lib.rs` | Public facade for the egui UI crate and its exported state types. |
 | `state.rs` | Framework-neutral egui-facing snapshot/runtime state and inbound message application. |
-| `app.rs` | Responsive context toolbar, brush shelf, properties dock, startup guidance and native capture geometry. |
-| `paint_panel.rs` | Acknowledged Canvas/DirectUV brushes, sampling, projection and Canvas layers. |
-| `sculpt_panel.rs` | Supported sculpt tools, controls and actual stroke Undo/Redo commands. |
-| `uv_layer_panel.rs` | Receiver stacks, linear blend modes, Color/Mask targeting and shared UV history. |
-| `presets.rs` | Backend-owned saved paint/sculpt catalogs. |
+| `app.rs` | Tool strip, options bar, properties dock, startup guidance and native capture geometry. |
+| `icons.rs` | Draws the catalog's SVG path icons. |
+| `paint_color.rs` | Color editor and the two current colors. |
+| `brush_panel.rs` | Brush shelf with engine-drawn samples, saved brushes and brush dynamics. |
+| `paint_panel.rs` | Paint options, color, material, canvas and projection. |
+| `paint_operations.rs` | Whole-layer fills, adjustments, texture size and export. |
+| `layers_panel.rs` | One layer list for canvases and objects, with masks and blend modes. |
+| `sculpt_panel.rs` | Sculpt options, mask, detail, remeshing, filters and shading. |
 | `project_dialog.rs` | Local Save/Open/New workflows, frozen owner confirmation and pending receipts. |
 | `controls.rs` | Shared typed command and widget helpers. |
 | `tests.rs` | Actual headless egui interaction, responsive layout, repeated dispatch and lifecycle regressions. |
@@ -95,10 +98,9 @@ let _commands = show_root_ui(&egui::Context::default(), &mut snapshot, &mut runt
 
 ## Native Workspace
 
-Paint and Sculpt use an always-visible context toolbar and brush shelf, plus a
-right properties/layer dock. Layers are compact identity rows with a single
-active-layer editor and action bar. The shelf moves below the viewport on narrow
-windows. See [workspace design and evidence](../WORKSPACE.md).
+Paint and Sculpt use a tool strip at the left, an options bar along the top and a
+properties and layer dock at the right. Tools, tips and blend modes come from the
+renderer's catalog. See [workspace design and evidence](../WORKSPACE.md).
 
 ## Validation
 `cargo test -p pentimento-egui-ui --lib` exercises real egui widgets without the
