@@ -7,31 +7,35 @@ use bevy::asset::{AssetEventSystems, RenderAssetUsages};
 use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
 use bevy::mesh::UvChannel;
-use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, Face, PrimitiveTopology, TextureDimension, TextureFormat,
 };
 use bevy::transform::TransformSystems;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use painting::{
-    MeshStorageMode,
+    FaceSides, MeshStorageMode,
     projection_target::{ProjectionTargetStorage, UvAtlasTarget},
-    raycast::{MeshRaycastData, TriangleHit, ray_triangle_intersection},
 };
 
 use crate::camera::MainCamera;
 use crate::canvas_plane::{ActiveCanvasPlane, CanvasPlane};
 use crate::painting_system::{CanvasTexture, PaintingResource};
+use crate::projection_mapping::{
+    ProjectionContext, ProjectionMapping, ProjectionMesh, Receiver, SOURCE_TILE, build_mapping,
+};
 use crate::projection_mode::{ProjectionEvent, ProjectionMode, ProjectionTarget};
+use crate::surface_cache::{SurfaceCache, visible_sides};
 
 #[derive(Resource, Default)]
 pub struct ProjectionTargets {
     targets: HashMap<Entity, UvAtlasTarget>,
     textures: HashMap<Entity, Handle<Image>>,
     // Ascending plane IDs preserve canvas creation/layer order.
-    layers: BTreeMap<u32, HashMap<Entity, Vec<[f32; 4]>>>,
+    layers: BTreeMap<u32, HashMap<Entity, Arc<Vec<[f32; 4]>>>>,
     sessions: HashMap<u32, ProjectionSession>,
     appearances: HashMap<Entity, ProjectionAppearance>,
 }
@@ -122,7 +126,7 @@ impl ProjectionTargets {
             .values()
             .filter_map(|layers| layers.get(&entity))
         {
-            for (dst, src) in expected.iter_mut().zip(layer) {
+            for (dst, src) in expected.iter_mut().zip(layer.iter()) {
                 *dst = over(*src, *dst);
             }
         }
@@ -133,13 +137,16 @@ impl ProjectionTargets {
     }
     /// Borrow the exact mapped source pixels retained by a legacy Canvas layer.
     pub fn projection_layer_pixels(&self, plane_id: u32, entity: Entity) -> Option<&[[f32; 4]]> {
-        self.layers.get(&plane_id)?.get(&entity).map(Vec::as_slice)
+        self.layers
+            .get(&plane_id)?
+            .get(&entity)
+            .map(|pixels| pixels.as_slice())
     }
     pub(crate) fn document_layers(&self, entity: Entity) -> Vec<(u32, Vec<[f32; 4]>)> {
         self.layers
             .iter()
             .filter_map(|(&plane, layers)| {
-                layers.get(&entity).map(|pixels| (plane, pixels.clone()))
+                layers.get(&entity).map(|pixels| (plane, pixels.to_vec()))
             })
             .collect()
     }
@@ -151,7 +158,10 @@ impl ProjectionTargets {
     ) {
         self.get_or_create(entity, resolution);
         for (plane, pixels) in layers {
-            self.layers.entry(plane).or_default().insert(entity, pixels);
+            self.layers
+                .entry(plane)
+                .or_default()
+                .insert(entity, Arc::new(pixels));
         }
         self.composite_layers();
     }
@@ -183,16 +193,74 @@ impl ProjectionTargets {
     }
 
     fn composite_layers(&mut self) {
-        for (entity, target) in &mut self.targets {
-            let count = target.surface().surface().pixel_count();
-            let mut pixels = vec![[0.0; 4]; count];
-            for layer in self.layers.values().filter_map(|layers| layers.get(entity)) {
-                for (dst, src) in pixels.iter_mut().zip(layer) {
-                    *dst = over(*src, *dst);
-                }
-            }
-            target.replace_pixels(&pixels);
+        let entities: Vec<_> = self.targets.keys().copied().collect();
+        for entity in entities {
+            self.composite_entity(entity);
         }
+    }
+
+    fn composite_entity(&mut self, entity: Entity) {
+        let Some(target) = self.targets.get_mut(&entity) else {
+            return;
+        };
+        let mut pixels = vec![[0.0; 4]; target.surface().surface().pixel_count()];
+        for layer in self
+            .layers
+            .values()
+            .filter_map(|layers| layers.get(&entity))
+        {
+            for (dst, src) in pixels.iter_mut().zip(layer.iter()) {
+                *dst = over(*src, *dst);
+            }
+        }
+        target.replace_pixels(&pixels);
+    }
+
+    fn composite_texels(&mut self, entity: Entity, texels: &[u32]) {
+        let layers: Vec<_> = self
+            .layers
+            .values()
+            .filter_map(|layers| layers.get(&entity))
+            .collect();
+        let Some(target) = self.targets.get_mut(&entity) else {
+            return;
+        };
+        target.replace_texels(texels.iter().map(|&texel| {
+            let pixel = layers
+                .iter()
+                .filter_map(|layer| layer.get(texel as usize))
+                .fold([0.0; 4], |dst, src| over(*src, dst));
+            (texel, pixel)
+        }));
+    }
+
+    /// Original material and atlas size of an object showing canvas paint.
+    #[cfg(feature = "mesh_painting")]
+    pub(crate) fn painted_over(
+        &self,
+        entity: Entity,
+    ) -> Option<(Handle<StandardMaterial>, (u32, u32))> {
+        let appearance = self.appearances.get(&entity)?;
+        let painted = self
+            .layers
+            .values()
+            .filter_map(|layers| layers.get(&entity))
+            .any(|pixels| pixels.iter().any(|p| p[3] > 0.0));
+        painted.then(|| {
+            (
+                appearance.original_handle.clone(),
+                self.targets[&entity].resolution(),
+            )
+        })
+    }
+
+    /// Whether canvas paint is what this object currently shows.
+    #[cfg(feature = "mesh_painting")]
+    pub(crate) fn displays(&self, entity: Entity) -> bool {
+        self.appearances
+            .get(&entity)
+            .is_some_and(|a| a.painted_handle.is_some())
+            && self.layers.values().any(|l| l.contains_key(&entity))
     }
 
     #[cfg(feature = "mesh_painting")]
@@ -229,249 +297,12 @@ struct ProjectionAppearance {
     original_bytes: Option<Vec<u8>>,
 }
 
-#[derive(Resource, Default)]
-pub struct MeshRaycastCache {
-    cache: HashMap<Entity, MeshRaycastData>,
-    revision: u64,
-}
-impl MeshRaycastCache {
-    pub fn get_or_build(
-        &mut self,
-        entity: Entity,
-        mesh: &Mesh,
-        _transform: &GlobalTransform,
-    ) -> Option<&MeshRaycastData> {
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.cache.entry(entity) {
-            entry.insert(extract_mesh_raycast_data(mesh)?);
-        }
-        self.cache.get(&entity)
-    }
-    pub fn invalidate(&mut self, entity: Entity) {
-        self.cache.remove(&entity);
-        self.revision = self.revision.wrapping_add(1);
-    }
-}
-
-fn extract_mesh_raycast_data(mesh: &Mesh) -> Option<MeshRaycastData> {
-    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
-        return None;
-    }
-    let VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
-    else {
-        return None;
-    };
-    let positions: Vec<Vec3> = positions.iter().copied().map(Vec3::from).collect();
-    if positions.iter().any(|p| !p.is_finite()) {
-        return None;
-    }
-    let indices: Vec<u32> = match mesh.indices() {
-        Some(Indices::U16(i)) => i.iter().map(|i| *i as u32).collect(),
-        Some(Indices::U32(i)) => i.clone(),
-        None => (0..positions.len() as u32).collect(),
-    };
-    if !indices.len().is_multiple_of(3) || indices.iter().any(|i| *i as usize >= positions.len()) {
-        return None;
-    }
-    let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-        Some(VertexAttributeValues::Float32x3(n)) if n.len() == positions.len() => {
-            n.iter().copied().map(Vec3::from).collect()
-        }
-        _ => {
-            let mut normals = vec![Vec3::ZERO; positions.len()];
-            for tri in indices.chunks_exact(3) {
-                let normal = (positions[tri[1] as usize] - positions[tri[0] as usize])
-                    .cross(positions[tri[2] as usize] - positions[tri[0] as usize]);
-                for &index in tri {
-                    normals[index as usize] += normal;
-                }
-            }
-            normals.into_iter().map(Vec3::normalize_or_zero).collect()
-        }
-    };
-    let uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
-        Some(VertexAttributeValues::Float32x2(uv)) if uv.len() == positions.len() => {
-            uv.iter().copied().map(Vec2::from).collect()
-        }
-        _ => Vec::new(),
-    };
-    Some(MeshRaycastData {
-        positions,
-        indices,
-        normals,
-        uvs,
-        tangents: Vec::new(),
-    })
-}
-
-/// A world-space triangle for both texel coverage and depth testing.
-struct ProjectionTriangle {
-    entity: Entity,
-    positions: [Vec3; 3],
-    normals: [Vec3; 3],
-    uvs: Option<[Vec2; 3]>,
-    cull_mode: Option<Face>,
-}
-impl ProjectionTriangle {
-    fn from_mesh(
-        entity: Entity,
-        mesh: &MeshRaycastData,
-        face: usize,
-        transform: &GlobalTransform,
-        cull_mode: Option<Face>,
-    ) -> Option<Self> {
-        let matrix = transform.affine();
-        let determinant = matrix.matrix3.determinant();
-        if !determinant.is_finite() || determinant.abs() < 1e-10 {
-            return None;
-        }
-        // Normals must use the inverse transpose, especially under nonuniform scale.
-        let normal_matrix = matrix.matrix3.inverse().transpose();
-        let ids = mesh.triangle_indices(face);
-        let ids = [ids.0 as usize, ids.1 as usize, ids.2 as usize];
-        let positions = ids.map(|i| matrix.transform_point3(mesh.positions[i]));
-        if positions.iter().any(|p| !p.is_finite()) {
-            return None;
-        }
-        Some(Self {
-            entity,
-            positions,
-            normals: ids.map(|i| (normal_matrix * mesh.normals[i]).normalize_or_zero()),
-            uvs: (!mesh.uvs.is_empty()).then(|| ids.map(|i| mesh.uvs[i])),
-            cull_mode,
-        })
-    }
-    fn visible_from(&self, camera: Vec3, invert_culling: bool) -> bool {
-        // Match rasterization winding, never interpolated shading normals.
-        // World-space vertices include mirrored object transforms automatically.
-        let [a, b, c] = self.positions;
-        let facing = (b - a).cross(c - a).dot(camera - a);
-        if !facing.is_finite() || facing == 0.0 {
-            return false;
-        }
-        let front = (facing > 0.0) != invert_culling;
-        match self.cull_mode {
-            Some(Face::Back) => front,
-            Some(Face::Front) => !front,
-            None => true,
-        }
-    }
-
-    fn center(&self) -> Vec3 {
-        (self.positions[0] + self.positions[1] + self.positions[2]) / 3.0
-    }
-    fn normal(&self, weights: Vec3) -> Vec3 {
-        (self.normals[0] * weights.x + self.normals[1] * weights.y + self.normals[2] * weights.z)
-            .normalize_or_zero()
-    }
-}
-
-// A small, projection-local BVH. Building it once per geometry change avoids
-// testing every scene triangle for every atlas texel during live painting.
-struct RayNode {
-    min: Vec3,
-    max: Vec3,
-    children: Option<(Box<RayNode>, Box<RayNode>)>,
-    indices: Vec<usize>,
-}
-impl RayNode {
-    fn build(triangles: &[ProjectionTriangle], mut indices: Vec<usize>) -> Self {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for &i in &indices {
-            for p in triangles[i].positions {
-                min = min.min(p);
-                max = max.max(p);
-            }
-        }
-        let children = if indices.len() > 8 {
-            let extent = max - min;
-            let axis = if extent.x >= extent.y && extent.x >= extent.z {
-                0
-            } else if extent.y >= extent.z {
-                1
-            } else {
-                2
-            };
-            indices.sort_unstable_by(|a, b| {
-                triangles[*a].center()[axis].total_cmp(&triangles[*b].center()[axis])
-            });
-            let right = indices.split_off(indices.len() / 2);
-            let left = std::mem::take(&mut indices);
-            Some((
-                Box::new(Self::build(triangles, left)),
-                Box::new(Self::build(triangles, right)),
-            ))
-        } else {
-            None
-        };
-        Self {
-            min,
-            max,
-            children,
-            indices,
-        }
-    }
-    fn intersects(&self, origin: Vec3, direction: Vec3, max_t: f32) -> bool {
-        let mut near: f32 = 0.0;
-        let mut far = max_t;
-        for axis in 0..3 {
-            if direction[axis].abs() < 1e-12 {
-                if origin[axis] < self.min[axis] - 1e-5 || origin[axis] > self.max[axis] + 1e-5 {
-                    return false;
-                }
-            } else {
-                let a = (self.min[axis] - origin[axis]) / direction[axis];
-                let b = (self.max[axis] - origin[axis]) / direction[axis];
-                near = near.max(a.min(b));
-                far = far.min(a.max(b));
-                if near > far + 1e-5 {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-    fn nearest(
-        &self,
-        triangles: &[ProjectionTriangle],
-        origin: Vec3,
-        direction: Vec3,
-        best: &mut Option<(usize, TriangleHit)>,
-    ) {
-        if !self.intersects(
-            origin,
-            direction,
-            best.as_ref().map_or(f32::INFINITY, |(_, hit)| hit.t),
-        ) {
-            return;
-        }
-        if let Some((left, right)) = &self.children {
-            left.nearest(triangles, origin, direction, best);
-            right.nearest(triangles, origin, direction, best);
-        }
-        for &index in &self.indices {
-            let p = triangles[index].positions;
-            if let Some(hit) = ray_triangle_intersection(origin, direction, p[0], p[1], p[2])
-                && best.as_ref().is_none_or(|(_, old)| hit.t < old.t)
-            {
-                *best = Some((index, hit));
-            }
-        }
-    }
-}
-
-#[derive(Clone, PartialEq)]
-struct ProjectionContext {
-    camera: Vec3,
-    invert_culling: bool,
-    world_to_canvas: Mat4,
-    size: Vec2,
-    resolution: UVec2,
-}
 #[derive(Clone, PartialEq)]
 struct MeshStamp {
     entity: Entity,
     mesh: AssetId<Mesh>,
+    /// Identity of the mesh's geometry and UVs, so edits in place are noticed.
+    contents: Option<u64>,
     transform: Mat4,
     visible: bool,
     cull_mode: Option<Face>,
@@ -486,7 +317,6 @@ struct UvApplyAdmission {
     receiver: Entity,
     layer: u32,
     paint_target: painting::uv_layers::UvPaintTarget,
-    mesh_tick: bevy::ecs::change_detection::Tick,
     context: ProjectionContext,
     geometry: Vec<MeshStamp>,
     pixels: Vec<[f32; 4]>,
@@ -616,10 +446,6 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
     if !world.contains_resource::<bevy::ecs::message::Messages<ProjectionEvent>>() {
         return Err("Canvas projection is unavailable in this editor build".into());
     }
-    let mesh_tick = world
-        .get_resource_ref::<Assets<Mesh>>()
-        .ok_or("Mesh assets unavailable")?
-        .last_changed();
     let receiver = world
         .resource::<crate::PaintMode>()
         .direct_target
@@ -670,33 +496,37 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         size: context_base.1,
         resolution: context_base.2,
     };
-    let mut geometry: Vec<_> = world
-        .query_filtered::<(
-            Entity,
-            &Mesh3d,
-            &GlobalTransform,
-            Option<&ProjectionTarget>,
-            Option<&InheritedVisibility>,
-            &MeshMaterial3d<StandardMaterial>,
-        ), Without<CanvasPlane>>()
-        .iter(world)
-        .filter_map(|(entity, mesh, t, target, visible, m)| {
-            world
-                .resource::<Assets<StandardMaterial>>()
-                .get(&m.0)
-                .map(|m| MeshStamp {
-                    entity,
-                    mesh: mesh.0.id(),
-                    transform: t.to_matrix(),
-                    visible: visible.is_none_or(|v| v.get()),
-                    cull_mode: m.cull_mode,
-                    resolution: target.and_then(|t| match t.storage_mode {
-                        MeshStorageMode::UvAtlas { resolution } => Some(resolution),
-                        _ => None,
-                    }),
+    world.init_resource::<SurfaceCache>();
+    let mut query = world.query_filtered::<(
+        Entity,
+        &Mesh3d,
+        &GlobalTransform,
+        Option<&ProjectionTarget>,
+        Option<&InheritedVisibility>,
+        &MeshMaterial3d<StandardMaterial>,
+    ), Without<CanvasPlane>>();
+    let mut geometry: Vec<_> =
+        world.resource_scope(|world, mut cache: Mut<SurfaceCache>| -> Result<_, String> {
+            let meshes = world
+                .get_resource_ref::<Assets<Mesh>>()
+                .ok_or("Mesh assets unavailable")?;
+            let materials = world.resource::<Assets<StandardMaterial>>();
+            Ok(query
+                .iter(world)
+                .filter_map(|(entity, mesh, transform, target, visible, material)| {
+                    Some(geometry_stamp(
+                        &mut cache,
+                        &meshes,
+                        entity,
+                        mesh.0.id(),
+                        transform.to_matrix(),
+                        visible.is_none_or(|v| v.get()),
+                        materials.get(&material.0)?,
+                        target,
+                    ))
                 })
-        })
-        .collect();
+                .collect())
+        })?;
     geometry.sort_unstable_by_key(|g| g.entity.to_bits());
     if let Some(pin) = world
         .get_resource::<LiveUvPreview>()
@@ -706,7 +536,6 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
             || pin.receiver != receiver
             || pin.layer != layer
             || pin.paint_target != paint_target
-            || pin.mesh_tick != mesh_tick
             || pin.context != context
             || pin.geometry != geometry
         {
@@ -722,7 +551,6 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
             || previous.receiver != receiver
             || previous.layer != layer
             || previous.paint_target != paint_target
-            || previous.mesh_tick != mesh_tick
             || previous.context != context
             || previous.geometry != geometry
         {
@@ -752,7 +580,6 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         receiver,
         layer,
         paint_target,
-        mesh_tick,
         context,
         geometry,
         pixels,
@@ -775,12 +602,73 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
+/// The latest projection of one canvas.
 struct ProjectionSession {
     context: ProjectionContext,
     geometry: Vec<MeshStamp>,
-    revision: u64,
-    mapping: HashMap<Entity, Vec<Option<usize>>>,
+    mapping: ProjectionMapping,
+    /// Canvas pixels last projected, and the composite revision they came from.
     source: Vec<[f32; 4]>,
+    revision: u64,
+    /// Projected atlas of each receiver, kept current with `source`.
+    values: HashMap<Entity, Arc<Vec<[f32; 4]>>>,
+}
+
+impl ProjectionSession {
+    /// Take over changed canvas pixels; returns the canvas tiles that differ.
+    fn refresh_source(&mut self, layers: &painting::layer::LayerStack) -> Vec<UVec2> {
+        let pixels = layers.composited_surface().surface().pixels();
+        let (candidates, revision) = layers.composite_changes(self.revision);
+        self.revision = revision;
+        if self.source.len() != pixels.len() {
+            self.source = pixels.to_vec();
+            return candidates.into_iter().map(UVec2::from).collect();
+        }
+        let size = self.context.resolution;
+        let mut changed = Vec::new();
+        for tile in candidates.into_iter().map(UVec2::from) {
+            let low = tile * SOURCE_TILE;
+            let high = (low + SOURCE_TILE).min(size);
+            let mut differs = false;
+            for y in low.y..high.y {
+                let row = (y * size.x + low.x) as usize..(y * size.x + high.x) as usize;
+                let (old, new) = (&mut self.source[row.clone()], &pixels[row]);
+                if old != new {
+                    old.copy_from_slice(new);
+                    differs = true;
+                }
+            }
+            if differs {
+                changed.push(tile);
+            }
+        }
+        changed
+    }
+}
+
+fn geometry_stamp(
+    cache: &mut SurfaceCache,
+    meshes: &impl crate::surface_cache::MeshAssets,
+    entity: Entity,
+    mesh: AssetId<Mesh>,
+    transform: Mat4,
+    visible: bool,
+    material: &StandardMaterial,
+    target: Option<&ProjectionTarget>,
+) -> MeshStamp {
+    MeshStamp {
+        entity,
+        mesh,
+        // Hidden geometry cannot affect the projection until it is shown.
+        contents: visible.then(|| cache.contents(meshes, mesh)).flatten(),
+        transform,
+        visible,
+        cull_mode: material.cull_mode,
+        resolution: target.and_then(|target| match target.storage_mode {
+            MeshStorageMode::UvAtlas { resolution } => Some(resolution),
+            _ => None,
+        }),
+    }
 }
 
 // Apply runs after Update uploads. A plugin/external edit may happen later in
@@ -854,60 +742,46 @@ pub(crate) fn document_projection_settled(world: &mut World) -> bool {
         Option<&Visibility>,
         &MeshMaterial3d<StandardMaterial>,
     ), Without<CanvasPlane>>();
-    let Some(materials) = world.get_resource::<Assets<StandardMaterial>>() else {
-        return false;
-    };
-    let mut geometry = Vec::new();
-    for (entity, mesh, global, local, parent, target, inherited, visibility, material) in
-        query.iter(world)
-    {
-        // Project v1 rejects parented authoring objects rather than using stale globals.
-        if parent.is_some() {
-            return false;
+    world.init_resource::<SurfaceCache>();
+    // Asset edits can precede publication of their Modified messages, so stamps
+    // identify the actual contents, including UV-less occluders.
+    let geometry = world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+        let meshes = world.get_resource_ref::<Assets<Mesh>>()?;
+        let materials = world.get_resource::<Assets<StandardMaterial>>()?;
+        let mut geometry = Vec::new();
+        for (entity, mesh, global, local, parent, target, inherited, visibility, material) in
+            query.iter(world)
+        {
+            // Project v1 rejects parented authoring objects rather than using stale globals.
+            if parent.is_some() {
+                return None;
+            }
+            let Some(material) = materials.get(&material.0) else {
+                continue;
+            };
+            geometry.push(geometry_stamp(
+                &mut cache,
+                &meshes,
+                entity,
+                mesh.0.id(),
+                local.map_or_else(
+                    || global.to_matrix(),
+                    |t| GlobalTransform::from(*t).to_matrix(),
+                ),
+                visibility.map_or_else(
+                    || inherited.is_none_or(|v| v.get()),
+                    |v| *v != Visibility::Hidden,
+                ),
+                material,
+                target,
+            ));
         }
-        let Some(material) = materials.get(&material.0) else {
-            continue;
-        };
-        geometry.push(MeshStamp {
-            entity,
-            mesh: mesh.0.id(),
-            transform: local.map_or_else(
-                || global.to_matrix(),
-                |t| GlobalTransform::from(*t).to_matrix(),
-            ),
-            visible: visibility.map_or_else(
-                || inherited.is_none_or(|v| v.get()),
-                |v| *v != Visibility::Hidden,
-            ),
-            cull_mode: material.cull_mode,
-            resolution: target.and_then(|t| match t.storage_mode {
-                MeshStorageMode::UvAtlas { resolution } => Some(resolution),
-                _ => None,
-            }),
-        });
-    }
-    geometry.sort_unstable_by_key(|stamp| stamp.entity.to_bits());
-    // Asset edits can precede publication of their Modified messages. Compare
-    // the actual mapping inputs with the cache, including UV-less occluders.
-    // Deleted receivers are absent here; their retained removal messages do not
-    // indefinitely block an otherwise completed, empty mapping.
-    let Some(meshes) = world.get_resource::<Assets<Mesh>>() else {
+        geometry.sort_unstable_by_key(|stamp| stamp.entity.to_bits());
+        Some(geometry)
+    });
+    let Some(geometry) = geometry else {
         return false;
     };
-    let Some(cache) = world.get_resource::<MeshRaycastCache>() else {
-        return false;
-    };
-    for stamp in geometry.iter().filter(|stamp| stamp.visible) {
-        let current = meshes.get(stamp.mesh).and_then(extract_mesh_raycast_data);
-        match (current, cache.cache.get(&stamp.entity)) {
-            (Some(current), Some(saved))
-                if current.positions == saved.positions
-                    && current.indices == saved.indices
-                    && current.uvs == saved.uvs => {}
-            (None, None) => {}
-            _ => return false,
-        }
-    }
     let Some(pipeline) = world
         .get_resource::<PaintingResource>()
         .and_then(|p| p.get_pipeline(plane_id))
@@ -915,155 +789,16 @@ pub(crate) fn document_projection_settled(world: &mut World) -> bool {
         return false;
     };
     let source = pipeline.layers.document_composite_pixels();
-    let revision = world
-        .get_resource::<MeshRaycastCache>()
-        .map_or(0, |c| c.revision);
     world
         .get_resource::<ProjectionTargets>()
         .and_then(|t| t.sessions.get(&plane_id))
-        .is_some_and(|s| {
-            s.source == source
-                && s.context == context
-                && s.geometry == geometry
-                && s.revision == revision
-        })
+        .is_some_and(|s| s.source == source && s.context == context && s.geometry == geometry)
 }
 
-/// Project a world point back through the camera onto the canvas. UV y=0 is
-/// the top image row; target mesh UV0 uses that same image-row convention.
-fn source_pixel(point: Vec3, context: &ProjectionContext) -> Option<usize> {
-    if context.resolution.min_element() == 0 || context.size.min_element() <= 0.0 {
-        return None;
-    }
-    let inverse = context.world_to_canvas;
-    if !inverse.is_finite() {
-        return None;
-    }
-    let origin = inverse.transform_point3(context.camera);
-    let endpoint = inverse.transform_point3(point);
-    let direction = endpoint - origin;
-    if direction.z.abs() < 1e-8 {
-        return None;
-    }
-    let t = -origin.z / direction.z;
-    // Geometry must be beyond the projection canvas, not between it and the camera.
-    if t <= 0.0 || t > 1.00001 {
-        return None;
-    }
-    let local = origin + direction * t;
-    let uv = Vec2::new(
-        local.x / context.size.x + 0.5,
-        0.5 - local.y / context.size.y,
-    );
-    if !uv.is_finite() || uv.min_element() < 0.0 || uv.max_element() >= 1.0 {
-        return None;
-    }
-    let x = (uv.x * context.resolution.x as f32) as u32;
-    let y = (uv.y * context.resolution.y as f32) as u32;
-    Some((y * context.resolution.x + x) as usize)
-}
-
-fn barycentric_uv(point: Vec2, triangle: [Vec2; 3]) -> Option<Vec3> {
-    let a = triangle[1] - triangle[0];
-    let b = triangle[2] - triangle[0];
-    let p = point - triangle[0];
-    let determinant = a.perp_dot(b);
-    if !determinant.is_finite() || determinant.abs() < 1e-10 {
-        return None;
-    }
-    let v = p.perp_dot(b) / determinant;
-    let w = a.perp_dot(p) / determinant;
-    let weights = Vec3::new(1.0 - v - w, v, w);
-    (weights.min_element() >= -1e-5).then_some(weights)
-}
-
-fn build_mapping(
-    context: &ProjectionContext,
-    triangles: &[ProjectionTriangle],
-    resolutions: &HashMap<Entity, (u32, u32)>,
-) -> HashMap<Entity, Vec<Option<usize>>> {
-    let mut mapping: HashMap<Entity, Vec<Option<usize>>> = resolutions
-        .iter()
-        .map(|(&entity, &(w, h))| (entity, vec![None; (w * h) as usize]))
-        .collect();
-    // Cull receivers and occluders identically. An invisible reverse-wound
-    // face must neither receive paint nor hide a visible surface behind it.
-    let visible: Vec<_> = (0..triangles.len())
-        .filter(|&index| triangles[index].visible_from(context.camera, context.invert_culling))
-        .collect();
-    if visible.is_empty() {
-        return mapping;
-    }
-    let tree = RayNode::build(triangles, visible.clone());
-    for index in visible {
-        let triangle = &triangles[index];
-        let Some(&resolution) = resolutions.get(&triangle.entity) else {
-            continue;
-        };
-        let Some(uvs) = triangle.uvs else {
-            continue;
-        };
-        if uvs.iter().any(|uv| !uv.is_finite()) {
-            continue;
-        }
-        let min = uvs[0].min(uvs[1]).min(uvs[2]).max(Vec2::ZERO);
-        let max = uvs[0].max(uvs[1]).max(uvs[2]).min(Vec2::ONE);
-        let width = resolution.0;
-        let height = resolution.1;
-        let x0 = (min.x * width as f32).floor().max(0.0) as u32;
-        let y0 = (min.y * height as f32).floor().max(0.0) as u32;
-        let x1 = ((max.x * width as f32).ceil() as u32).min(width);
-        let y1 = ((max.y * height as f32).ceil() as u32).min(height);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let uv = Vec2::new(
-                    (x as f32 + 0.5) / width as f32,
-                    (y as f32 + 0.5) / height as f32,
-                );
-                let Some(weights) = barycentric_uv(uv, uvs) else {
-                    continue;
-                };
-                let point = triangle.positions[0] * weights.x
-                    + triangle.positions[1] * weights.y
-                    + triangle.positions[2] * weights.z;
-                if !triangle.normal(weights).is_finite() {
-                    continue;
-                }
-                let Some(source) = source_pixel(point, context) else {
-                    continue;
-                };
-                let distance = point.distance(context.camera);
-                let direction = (point - context.camera).normalize_or_zero();
-                let mut nearest = None;
-                tree.nearest(triangles, context.camera, direction, &mut nearest);
-                if let Some((index, hit)) = nearest {
-                    // Same entity alone is insufficient: a back face can be occluded
-                    // by a front face of that same mesh.
-                    if triangles[index].entity == triangle.entity
-                        && (hit.t - distance).abs() <= 1e-4 * distance.max(1.0)
-                    {
-                        mapping.get_mut(&triangle.entity).unwrap()[(y * width + x) as usize] =
-                            Some(source);
-                    }
-                }
-            }
-        }
-    }
-    mapping
-}
-
-/// Straight-alpha source-over, also correct for translucent original materials.
+/// Source-over for associated alpha, the form in which paint is stored.
+/// Hidden color under zero alpha contributes nothing.
 fn over(src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
-    let alpha = src[3] + dst[3] * (1.0 - src[3]);
-    if alpha <= 0.0 {
-        return [0.0; 4];
-    }
-    [
-        (src[0] * src[3] + dst[0] * dst[3] * (1.0 - src[3])) / alpha,
-        (src[1] * src[3] + dst[1] * dst[3] * (1.0 - src[3])) / alpha,
-        (src[2] * src[3] + dst[2] * dst[3] * (1.0 - src[3])) / alpha,
-        alpha,
-    ]
+    painting::uv_layers::uv_over(src, dst)
 }
 
 pub struct ProjectionPaintingPlugin;
@@ -1072,13 +807,12 @@ impl Plugin for ProjectionPaintingPlugin {
         #[cfg(feature = "mesh_painting")]
         app.init_resource::<LiveUvPreview>();
         app.init_resource::<ProjectionTargets>()
-            .init_resource::<MeshRaycastCache>()
+            .init_resource::<SurfaceCache>()
             .add_systems(
                 PostUpdate,
                 (
                     register_projection_targets,
-                    setup_projection_textures,
-                    invalidate_mesh_cache,
+                    prepare_projection_targets,
                     #[cfg(feature = "mesh_painting")]
                     validate_pending_uv_owners,
                     live_projection_system,
@@ -1093,138 +827,232 @@ impl Plugin for ProjectionPaintingPlugin {
     }
 }
 
+#[cfg(feature = "mesh_painting")]
+type PaintStorage = Option<&'static crate::PaintableMesh>;
+#[cfg(not(feature = "mesh_painting"))]
+type PaintStorage = ();
+
 type NewProjectionMeshes<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static Mesh3d),
     (
-        Without<ProjectionTarget>,
-        Without<CanvasPlane>,
-        With<MeshMaterial3d<StandardMaterial>>,
+        Entity,
+        &'static Mesh3d,
+        &'static MeshMaterial3d<StandardMaterial>,
+        PaintStorage,
     ),
+    (Without<ProjectionTarget>, Without<CanvasPlane>),
 >;
 
 fn register_projection_targets(
     mut commands: Commands,
     meshes: Res<Assets<Mesh>>,
+    materials: Res<Assets<StandardMaterial>>,
+    images: Res<Assets<Image>>,
     query: NewProjectionMeshes,
 ) {
-    for (entity, handle) in &query {
-        if let Some(mesh) = meshes.get(&handle.0)
-            && mesh.primitive_topology() == PrimitiveTopology::TriangleList
-            && matches!(mesh.attribute(Mesh::ATTRIBUTE_UV_0), Some(VertexAttributeValues::Float32x2(uvs)) if !uvs.is_empty())
-        {
-            commands
-                .entity(entity)
-                .insert(ProjectionTarget::uv_atlas((512, 512)));
+    for (entity, handle, material, storage) in &query {
+        #[cfg(feature = "mesh_painting")]
+        let painted = storage.and_then(|p| match p.storage_mode {
+            MeshStorageMode::UvAtlas { resolution } => Some(resolution),
+            _ => None,
+        });
+        #[cfg(not(feature = "mesh_painting"))]
+        let ((), painted) = (storage, None);
+        let Some(mesh) = meshes.get(&handle.0) else {
+            continue;
+        };
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+            continue;
         }
+        // Direct and projected paint share one atlas size, so they can be merged.
+        let resolution = painted
+            .or_else(|| {
+                let texture = materials.get(&material.0)?.base_color_texture.as_ref()?;
+                let size = images.get(texture)?.texture_descriptor.size;
+                (size.width.min(size.height) >= 256).then(|| {
+                    (
+                        size.width.min(ProjectionTarget::MAX_EDGE),
+                        size.height.min(ProjectionTarget::MAX_EDGE),
+                    )
+                })
+            })
+            .unwrap_or((DEFAULT_EDGE, DEFAULT_EDGE));
+        commands
+            .entity(entity)
+            .insert(ProjectionTarget::uv_atlas(resolution));
     }
 }
 
-fn setup_projection_textures(
-    mut images: ResMut<Assets<Image>>,
-    materials: Res<Assets<StandardMaterial>>,
-    mut targets: ResMut<ProjectionTargets>,
-    #[cfg(feature = "mesh_painting")] mesh_paint: Option<Res<crate::MeshPaintingResource>>,
-    #[cfg(feature = "mesh_painting")] mesh_textures: Query<&crate::MeshPaintTexture>,
-    mut query: Query<(
-        Entity,
-        &mut ProjectionTarget,
-        &MeshMaterial3d<StandardMaterial>,
-    )>,
+/// Atlas edge for objects without a texture of their own.
+const DEFAULT_EDGE: u32 = 1024;
+
+/// Create paint storage for the objects about to receive projected paint.
+/// Nothing is allocated or changed until the user projects.
+fn prepare_projection_targets(
+    world: &mut World,
+    mut cursor: Local<bevy::ecs::message::MessageCursor<ProjectionEvent>>,
 ) {
-    for (entity, mut component, material) in &mut query {
+    let requested = world
+        .get_resource::<Messages<ProjectionEvent>>()
+        .is_some_and(|events| {
+            cursor.read(events).fold(false, |wanted, event| {
+                wanted
+                    || matches!(
+                        event,
+                        ProjectionEvent::ProjectToScene
+                            | ProjectionEvent::SetLiveProjection { enabled: true }
+                    )
+            })
+        });
+    let has_canvas = world
+        .get_resource::<ActiveCanvasPlane>()
+        .is_some_and(|active| active.entity.is_some());
+    #[allow(unused_mut)]
+    let mut wanted = has_canvas
+        && (requested
+            || world
+                .get_resource::<ProjectionMode>()
+                .is_some_and(|mode| mode.live_projection));
+    // Those write only to their pinned layered receiver, whose mapping would be
+    // rejected if other objects changed underneath it.
+    #[cfg(feature = "mesh_painting")]
+    if world
+        .get_resource::<LiveUvPreview>()
+        .is_some_and(|p| p.active())
+        || world
+            .get_resource::<PendingUvApplies>()
+            .is_some_and(|p| !p.0.is_empty())
+    {
+        wanted = false;
+    }
+    let mut query = world.query_filtered::<(
+        Entity,
+        Ref<ProjectionTarget>,
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&InheritedVisibility>,
+    ), Without<CanvasPlane>>();
+    let candidates: Vec<_> = query
+        .iter(world)
+        .map(|(entity, target, material, visible)| {
+            (
+                entity,
+                target.storage_mode,
+                material.0.clone(),
+                visible.is_none_or(|v| v.get()),
+                target.is_added(),
+            )
+        })
+        .collect();
+    for (entity, storage, material, visible, added) in candidates {
         #[cfg(feature = "mesh_painting")]
-        if mesh_paint
-            .as_ref()
+        if world
+            .get_resource::<crate::MeshPaintingResource>()
             .is_some_and(|r| r.shared_id_for_entity(entity).is_some())
         {
-            if let Ok(texture) = mesh_textures.get(entity) {
-                if let MeshStorageMode::UvAtlas { resolution } = component.storage_mode {
-                    targets.get_or_create(entity, resolution);
-                    targets.set_texture(entity, texture.image_handle.clone());
-                    component.texture_handle = Some(texture.image_handle.clone());
+            if let Some(texture) = world.get::<crate::MeshPaintTexture>(entity)
+                && let MeshStorageMode::UvAtlas { resolution } = storage
+            {
+                let texture = texture.image_handle.clone();
+                let mut targets = world.resource_mut::<ProjectionTargets>();
+                targets.get_or_create(entity, resolution);
+                targets.set_texture(entity, texture.clone());
+                let mut target = world.get_mut::<ProjectionTarget>(entity).unwrap();
+                if target.texture_handle.as_ref() != Some(&texture) {
+                    target.texture_handle = Some(texture);
                 }
             }
             continue;
         }
-        if targets.get_texture(entity).is_some() {
+        let targets = world.resource::<ProjectionTargets>();
+        let restored = targets.layers.values().any(|l| l.contains_key(&entity));
+        if targets.get_texture(entity).is_some() || !(restored || wanted && visible) {
             continue;
         }
-        let MeshStorageMode::UvAtlas {
-            resolution: (width, height),
-        } = component.storage_mode
-        else {
-            if component.is_added() {
+        let MeshStorageMode::UvAtlas { resolution } = storage else {
+            if added {
                 warn!(
                     "PTex projection is unsupported for {entity:?}; use a mesh with UV0 and a UV atlas target"
                 );
             }
             continue;
         };
-        if width == 0 || height == 0 {
-            continue;
+        if let Err(message) = create_target(world, entity, &material, resolution, restored) {
+            debug!("{entity:?} cannot receive projected paint: {message}");
         }
-        let Some(original) = materials.get(&material.0) else {
-            continue;
-        };
-        if original.base_color_channel != UvChannel::Uv0
-            || original.uv_transform != bevy::math::Affine2::IDENTITY
-        {
-            if component.is_added() {
-                warn!(
-                    "Projection for {entity:?} requires untransformed UV0; original material remains unchanged"
-                );
-            }
-            continue;
-        }
-        let image = Image::new_fill(
-            Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            &[0, 0, 0, 0],
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
-        );
-        let handle = images.add(image);
-        targets.get_or_create(entity, (width, height));
-        targets.set_texture(entity, handle.clone());
-        targets.appearances.insert(
-            entity,
-            ProjectionAppearance {
-                original_handle: material.0.clone(),
-                original: original.clone(),
-                painted_handle: None,
-                warned_unreadable: false,
-                migration_conflicted: false,
-                published_bytes: images.get(&handle).and_then(|i| i.data.clone()),
-                original_bytes: original
-                    .base_color_texture
-                    .as_ref()
-                    .and_then(|h| images.get(h))
-                    .and_then(|i| i.data.clone()),
-            },
-        );
-        component.texture_handle = Some(handle);
     }
 }
 
-fn invalidate_mesh_cache(
-    mut events: MessageReader<AssetEvent<Mesh>>,
-    mut cache: ResMut<MeshRaycastCache>,
-) {
-    if events.read().any(|event| {
-        matches!(
-            event,
-            AssetEvent::Modified { .. } | AssetEvent::Removed { .. }
-        )
-    }) {
-        cache.cache.clear();
-        cache.revision = cache.revision.wrapping_add(1);
+fn create_target(
+    world: &mut World,
+    entity: Entity,
+    material: &Handle<StandardMaterial>,
+    (width, height): (u32, u32),
+    restored: bool,
+) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("empty atlas".into());
     }
+    let original = world
+        .get_resource::<Assets<StandardMaterial>>()
+        .and_then(|m| m.get(material))
+        .ok_or("material is not ready")?
+        .clone();
+    if original.base_color_channel != UvChannel::Uv0
+        || original.uv_transform != bevy::math::Affine2::IDENTITY
+    {
+        return Err("projection needs untransformed UV0".into());
+    }
+    // Saved or existing paint already depends on the current layout. Objects whose
+    // textures share stacked UVs keep them and repeat the paint the same way.
+    #[cfg(feature = "mesh_painting")]
+    let fixed_layout = restored || world.get::<crate::MeshPaintTexture>(entity).is_some();
+    #[cfg(not(feature = "mesh_painting"))]
+    let fixed_layout = restored;
+    if !fixed_layout
+        && let Err(message) = crate::uv_layout::separate(world, entity, &original, (width, height))
+    {
+        debug!("{entity:?} keeps its UV layout for projection: {message}");
+    }
+    let image = Image::new_fill(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[0, 0, 0, 0],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    let mut images = world.resource_mut::<Assets<Image>>();
+    let original_bytes = original
+        .base_color_texture
+        .as_ref()
+        .and_then(|h| images.get(h))
+        .and_then(|i| i.data.clone());
+    let published_bytes = image.data.clone();
+    let texture = images.add(image);
+    let mut targets = world.resource_mut::<ProjectionTargets>();
+    targets.get_or_create(entity, (width, height));
+    targets.set_texture(entity, texture.clone());
+    targets.appearances.insert(
+        entity,
+        ProjectionAppearance {
+            original_handle: material.clone(),
+            original,
+            painted_handle: None,
+            warned_unreadable: false,
+            migration_conflicted: false,
+            published_bytes,
+            original_bytes,
+        },
+    );
+    world
+        .get_mut::<ProjectionTarget>(entity)
+        .ok_or("missing projection target")?
+        .texture_handle = Some(texture);
+    Ok(())
 }
 
 type ProjectionMeshQuery<'w, 's> = Query<
@@ -1273,7 +1101,7 @@ fn live_projection_system(
     mut painting: ResMut<PaintingResource>,
     scene: ProjectionScene,
     mut targets: ResMut<ProjectionTargets>,
-    mut cache: ResMut<MeshRaycastCache>,
+    mut cache: ResMut<SurfaceCache>,
 ) {
     let ProjectionScene {
         active,
@@ -1418,10 +1246,11 @@ fn live_projection_system(
     };
     // The canvas upload composites in Update. Only repeat it for sources that
     // have no CanvasTexture (headless callers), or edits after that upload.
-    if canvas_texture.is_none() || pipeline.has_dirty_tiles() {
+    if canvas_texture.is_none() {
         pipeline.layers.composite();
+    } else if pipeline.has_dirty_tiles() {
+        pipeline.layers.composite_dirty();
     }
-    let pixels = pipeline.layers.composited_surface().surface().pixels();
     let context = ProjectionContext {
         // Keep a painted canvas tied to its saved projection view when the
         // user unlocks/orbits the scene to inspect the result.
@@ -1434,28 +1263,23 @@ fn live_projection_system(
     let mut geometry: Vec<MeshStamp> = mesh_query
         .iter()
         .filter_map(|(entity, mesh, transform, target, visibility, material)| {
-            let material = materials.get(&material.0)?;
-            Some(MeshStamp {
+            Some(geometry_stamp(
+                &mut cache,
+                &meshes,
                 entity,
-                mesh: mesh.0.id(),
-                transform: transform.to_matrix(),
-                visible: visibility.is_none_or(|v| v.get()),
-                cull_mode: material.cull_mode,
-                resolution: target.and_then(|target| match target.storage_mode {
-                    MeshStorageMode::UvAtlas { resolution } => Some(resolution),
-                    _ => None,
-                }),
-            })
+                mesh.0.id(),
+                transform.to_matrix(),
+                visibility.is_none_or(|v| v.get()),
+                materials.get(&material.0)?,
+                target,
+            ))
         })
         .collect();
     geometry.sort_unstable_by_key(|stamp| stamp.entity.to_bits());
     #[cfg(feature = "mesh_painting")]
     if preview_active {
         let pin = live_preview.as_ref().unwrap().admission.as_ref().unwrap();
-        if pin.context != context
-            || pin.geometry != geometry
-            || pin.mesh_tick != meshes.last_changed()
-        {
+        if pin.context != context || pin.geometry != geometry {
             stop_uv_preview(
                 shared.as_mut().unwrap(),
                 live_preview.as_mut().unwrap(),
@@ -1476,83 +1300,107 @@ fn live_projection_system(
             return;
         }
     }
-    let mapping_changed = targets.sessions.get(&plane.plane_id).is_none_or(|session| {
-        session.context != context
-            || session.geometry != geometry
-            || session.revision != cache.revision
-    });
-    if !requested
-        && !mapping_changed
-        && targets
-            .sessions
-            .get(&plane.plane_id)
-            .is_some_and(|session| session.source == pixels)
-    {
-        return;
-    }
+    let mapping_changed = targets
+        .sessions
+        .get(&plane.plane_id)
+        .is_none_or(|session| session.context != context || session.geometry != geometry);
     if mapping_changed {
-        let mut triangles = Vec::new();
-        let mut resolutions = HashMap::new();
-        for stamp in &geometry {
-            if !stamp.visible {
-                continue;
-            }
-            let Some(mesh) = meshes.get(stamp.mesh) else {
-                continue;
-            };
-            // Handles can be swapped without an AssetEvent::Modified.
-            cache.cache.remove(&stamp.entity);
-            let global = GlobalTransform::from(stamp.transform);
-            let Some(data) = cache.get_or_build(stamp.entity, mesh, &global) else {
-                continue;
-            };
-            for face in 0..data.triangle_count() {
-                if let Some(triangle) = ProjectionTriangle::from_mesh(
-                    stamp.entity,
-                    data,
-                    face,
-                    &global,
-                    stamp.cull_mode,
-                ) {
-                    triangles.push(triangle);
+        let scene_meshes: Vec<_> = geometry
+            .iter()
+            .filter(|stamp| stamp.visible)
+            .filter_map(|stamp| {
+                let transform = GlobalTransform::from(stamp.transform);
+                let mut sides = visible_sides(stamp.cull_mode, &transform);
+                if context.invert_culling {
+                    sides = match sides {
+                        FaceSides::Both => FaceSides::Both,
+                        FaceSides::Front => FaceSides::Back,
+                        FaceSides::Back => FaceSides::Front,
+                    };
                 }
-            }
-            if let Some(resolution) = stamp.resolution
-                && targets.get(stamp.entity).is_some()
-            {
-                resolutions.insert(stamp.entity, resolution);
-            }
-        }
-        let mapping = build_mapping(&context, &triangles, &resolutions);
+                Some(ProjectionMesh {
+                    entity: stamp.entity,
+                    surface: cache.surface(&meshes, stamp.mesh)?,
+                    transform,
+                    sides,
+                    receiver: stamp
+                        .resolution
+                        .filter(|_| targets.get(stamp.entity).is_some())
+                        .map(|resolution| Receiver {
+                            resolution,
+                            atlas: cache.atlas(&meshes, stamp.mesh, resolution),
+                        }),
+                })
+            })
+            .collect();
+        let mapping = build_mapping(&context, &scene_meshes);
         targets.sessions.insert(
             plane.plane_id,
             ProjectionSession {
                 context: context.clone(),
                 geometry: geometry.clone(),
-                revision: cache.revision,
                 mapping,
                 source: Vec::new(),
+                revision: 0,
+                values: HashMap::new(),
             },
         );
     }
-    let session = targets.sessions.get_mut(&plane.plane_id).unwrap();
-    session.source = pixels.to_vec();
-    let layer: HashMap<Entity, Vec<[f32; 4]>> = session
-        .mapping
-        .iter()
-        .map(|(&entity, map)| {
-            (
-                entity,
-                map.iter()
-                    .map(|index| {
-                        index
-                            .and_then(|i| pixels.get(i).copied())
-                            .unwrap_or([0.0; 4])
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
+    let mut session = targets.sessions.remove(&plane.plane_id).unwrap();
+    let tiles = session.refresh_source(&pipeline.layers);
+    if !requested && !mapping_changed && tiles.is_empty() {
+        targets.sessions.insert(plane.plane_id, session);
+        return;
+    }
+    // A layered receiver takes the projection alone, into its own document.
+    #[cfg(feature = "mesh_painting")]
+    let only = shared_target.map(|(entity, _)| entity);
+    #[cfg(not(feature = "mesh_painting"))]
+    let only: Option<Entity> = None;
+    // Drop the shared references held by layers so that updates happen in place.
+    // An entity missing here was cleared, and is projected afresh.
+    let mut shown = if only.is_none() {
+        targets.layers.remove(&plane.plane_id).unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let mut updates: HashMap<Entity, Option<Vec<u32>>> = HashMap::new();
+    for (&entity, receiver) in &session.mapping.receivers {
+        if only.is_some_and(|only| only != entity) {
+            // Its layer keeps the older canvas; start over when it is next used.
+            session.values.remove(&entity);
+            continue;
+        }
+        let was_shown = shown.remove(&entity).is_some();
+        let mut texels = Vec::new();
+        if let Some(values) = session.values.get_mut(&entity) {
+            let values = Arc::make_mut(values);
+            session
+                .mapping
+                .changed(entity, &session.source, &tiles, |texel, color| {
+                    let value = &mut values[texel as usize];
+                    if *value != color {
+                        *value = color;
+                        texels.push(texel);
+                    }
+                });
+            updates.insert(entity, was_shown.then_some(texels));
+        } else {
+            let (width, height) = receiver.resolution;
+            let mut values = vec![[0.0; 4]; width as usize * height as usize];
+            session
+                .mapping
+                .all(entity, &session.source, |texel, color| {
+                    values[texel as usize] = color;
+                });
+            session.values.insert(entity, Arc::new(values));
+            updates.insert(entity, None);
+        }
+    }
+    // Objects no longer reached by this canvas lose its previous paint.
+    updates.extend(shown.into_keys().map(|entity| (entity, None)));
+    let layer = session.values.clone();
+    targets.sessions.insert(plane.plane_id, session);
     #[cfg(feature = "mesh_painting")]
     if let Some((entity, id)) = shared_target {
         if (source_active && explicitly_requested)
@@ -1617,10 +1465,12 @@ fn live_projection_system(
                             .active()
                             .meta
                             .paint_target
-                    || a.mesh_tick != meshes.last_changed()
                     || a.context != context
                     || a.geometry != geometry
-                    || !painting::uv_layers::same_uv_pixels(&a.pixels, pixels)
+                    || !painting::uv_layers::same_uv_pixels(
+                        &a.pixels,
+                        &targets.sessions[&plane.plane_id].source,
+                    )
             })
         {
             if let Some(out) = outbound.as_mut() {
@@ -1685,16 +1535,34 @@ fn live_projection_system(
         return;
     }
     #[cfg(feature = "mesh_painting")]
-    let layer = layer
-        .into_iter()
-        .filter(|(e, _)| {
-            shared
-                .as_ref()
-                .is_none_or(|r| r.shared_id_for_entity(*e).is_none())
-        })
-        .collect();
+    let layer: HashMap<_, _> = {
+        let reached = layer.len();
+        let layer: HashMap<_, _> = layer
+            .into_iter()
+            .filter(|(e, _)| {
+                shared
+                    .as_ref()
+                    .is_none_or(|r| r.shared_id_for_entity(*e).is_none())
+            })
+            .collect();
+        let skipped = reached - layer.len();
+        if explicitly_requested
+            && skipped > 0
+            && let Some(p) = paint_mode.as_mut()
+        {
+            p.target_notice = Some(format!(
+                "{skipped} object(s) with UV layers were not changed. Choose one as the paint receiver to project onto its active layer."
+            ));
+        }
+        layer
+    };
     targets.layers.insert(plane.plane_id, layer);
-    targets.composite_layers();
+    for (entity, texels) in updates {
+        match texels {
+            Some(texels) => targets.composite_texels(entity, &texels),
+            None => targets.composite_entity(entity),
+        }
+    }
     // A Clear received after Project in the same frame must remain the final
     // action, even if that frame also changed source pixels in live mode.
     for entity in trailing_clears {
@@ -1838,6 +1706,11 @@ fn upload_projection_textures(
             .warned_unreadable = false;
         let texture = targets.get_texture(entity).unwrap().clone();
         let regions = targets.get_mut(entity).unwrap().take_dirty_regions();
+        // Kept in step with our own writes only, so foreign edits still show.
+        let mut published = targets
+            .appearances
+            .get_mut(&entity)
+            .and_then(|a| a.published_bytes.take());
         // Update only changed CPU image rectangles. Bevy manages reliable Image
         // extraction/upload, including images that were not GPU-ready this frame.
         for region in regions {
@@ -1848,7 +1721,8 @@ fn upload_projection_textures(
                         (x as f32 + 0.5) / resolution.0 as f32,
                         (y as f32 + 0.5) / resolution.1 as f32,
                     );
-                    let base = original_pixel(&original, &images, uv).unwrap();
+                    let [r, g, b, a] = original_pixel(&original, &images, uv).unwrap();
+                    let base = [r * a, g * a, b * a, a];
                     let paint = targets
                         .get(entity)
                         .unwrap()
@@ -1857,10 +1731,18 @@ fn upload_projection_textures(
                         .get_pixel(x, y)
                         .unwrap();
                     let pixel = over(paint, base);
+                    // Textures hold straight color.
+                    let straight = |c: usize| {
+                        if pixel[3] > 0.0 {
+                            linear_to_srgb(pixel[c] / pixel[3])
+                        } else {
+                            0
+                        }
+                    };
                     data.extend([
-                        linear_to_srgb(pixel[0]),
-                        linear_to_srgb(pixel[1]),
-                        linear_to_srgb(pixel[2]),
+                        straight(0),
+                        straight(1),
+                        straight(2),
                         (pixel[3].clamp(0.0, 1.0) * 255.0).round() as u8,
                     ]);
                 }
@@ -1873,8 +1755,11 @@ fn upload_projection_textures(
                     let offset = (((region.offset.1 as usize + row) * resolution.0 as usize)
                         + region.offset.0 as usize)
                         * 4;
-                    bytes[offset..offset + row_bytes]
-                        .copy_from_slice(&data[row * row_bytes..(row + 1) * row_bytes]);
+                    let row = &data[row * row_bytes..(row + 1) * row_bytes];
+                    bytes[offset..offset + row_bytes].copy_from_slice(row);
+                    if let Some(published) = &mut published {
+                        published[offset..offset + row_bytes].copy_from_slice(row);
+                    }
                 }
             }
         }
@@ -1896,7 +1781,7 @@ fn upload_projection_textures(
         } else {
             handle.0 = appearance.original_handle.clone();
         }
-        appearance.published_bytes = images.get(&texture).and_then(|i| i.data.clone());
+        appearance.published_bytes = published;
         component.dirty = false;
     }
 }
@@ -2047,167 +1932,6 @@ fn diagnostic_bounds(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    fn context() -> ProjectionContext {
-        ProjectionContext {
-            camera: Vec3::new(0.0, 0.0, 2.0),
-            invert_culling: false,
-            world_to_canvas: Mat4::from_translation(-Vec3::Z),
-            size: Vec2::splat(2.0),
-            resolution: UVec2::new(2, 2),
-        }
-    }
-
-    #[test]
-    fn canvas_pixel_orientation_and_nonuniform_transform() {
-        let mut context = context();
-        assert_eq!(source_pixel(Vec3::new(-1.0, 1.0, 0.0), &context), Some(0));
-        assert_eq!(source_pixel(Vec3::new(1.0, 1.0, 0.0), &context), Some(1));
-        assert_eq!(source_pixel(Vec3::new(-1.0, -1.0, 0.0), &context), Some(2));
-        assert_eq!(source_pixel(Vec3::new(1.0, -1.0, 0.0), &context), Some(3));
-        assert!(source_pixel(Vec3::new(0.0, 0.0, 1.5), &context).is_none());
-        context.world_to_canvas = Mat4::from_scale_rotation_translation(
-            Vec3::new(2.0, 3.0, 1.0),
-            Quat::IDENTITY,
-            Vec3::Z,
-        )
-        .inverse();
-        assert_eq!(source_pixel(Vec3::new(2.0, -3.0, 0.0), &context), Some(3));
-    }
-
-    #[test]
-    fn world_normal_uses_inverse_transpose() {
-        let normal = Vec3::new(1.0, 1.0, 1.0).normalize();
-        let mesh = MeshRaycastData {
-            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
-            indices: vec![0, 1, 2],
-            normals: vec![normal; 3],
-            uvs: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
-            tangents: Vec::new(),
-        };
-        let transform = GlobalTransform::from(Transform::from_scale(Vec3::new(2.0, 3.0, 4.0)));
-        let triangle = ProjectionTriangle::from_mesh(
-            Entity::from_bits(1),
-            &mesh,
-            0,
-            &transform,
-            Some(Face::Back),
-        )
-        .unwrap();
-        let expected = Vec3::new(0.5, 1.0 / 3.0, 0.25).normalize();
-        assert!((triangle.normal(Vec3::new(0.2, 0.3, 0.5)) - expected).length() < 1e-6);
-    }
-
-    #[test]
-    fn atlas_rasterization_has_no_holes_and_obeys_occluders() {
-        let target = Entity::from_bits(1);
-        let blocker = Entity::from_bits(2);
-        let mesh = Rectangle::new(4.0, 4.0).mesh().build();
-        let data = extract_mesh_raycast_data(&mesh).unwrap();
-        let transform = GlobalTransform::IDENTITY;
-        let mut triangles: Vec<_> = (0..data.triangle_count())
-            .map(|face| {
-                ProjectionTriangle::from_mesh(target, &data, face, &transform, Some(Face::Back))
-                    .unwrap()
-            })
-            .collect();
-        let resolutions = HashMap::from([(target, (8, 8))]);
-        let mapping = build_mapping(&context(), &triangles, &resolutions);
-        assert_eq!(mapping[&target].iter().filter(|p| p.is_some()).count(), 64);
-        assert_eq!(mapping[&target][0], Some(0));
-        assert_eq!(mapping[&target][7], Some(1));
-        assert_eq!(mapping[&target][56], Some(2));
-        assert_eq!(mapping[&target][63], Some(3));
-        // A nearer, UV-less mesh still blocks projection onto the rear mesh.
-        let blocking_transform = GlobalTransform::from_translation(Vec3::new(0.0, 0.0, 0.5));
-        for face in 0..data.triangle_count() {
-            let mut triangle = ProjectionTriangle::from_mesh(
-                blocker,
-                &data,
-                face,
-                &blocking_transform,
-                Some(Face::Back),
-            )
-            .unwrap();
-            triangle.uvs = None;
-            triangles.push(triangle);
-        }
-        let mapping = build_mapping(&context(), &triangles, &resolutions);
-        assert!(mapping[&target].iter().all(Option::is_none));
-    }
-
-    #[test]
-    fn material_facing_culls_receivers_and_occluders_consistently() {
-        let target = Entity::from_bits(1);
-        let blocker = Entity::from_bits(2);
-        let mut data = extract_mesh_raycast_data(&Rectangle::new(4.0, 4.0).mesh().build()).unwrap();
-        // Shading normals deliberately disagree with winding: raster culling
-        // depends only on geometry and material, not a smoothed normal field.
-        data.normals.fill(Vec3::NEG_Z);
-        let resolutions = HashMap::from([(target, (8, 8))]);
-        for mirrored in [false, true] {
-            for invert_culling in [false, true] {
-                let mut context = context();
-                context.invert_culling = invert_culling;
-                let transform = GlobalTransform::from(Transform::from_scale(Vec3::new(
-                    if mirrored { -1.0 } else { 1.0 },
-                    1.0,
-                    1.0,
-                )));
-                for cull_mode in [Some(Face::Back), Some(Face::Front), None] {
-                    let triangles: Vec<_> = (0..data.triangle_count())
-                        .map(|face| {
-                            ProjectionTriangle::from_mesh(
-                                target, &data, face, &transform, cull_mode,
-                            )
-                            .unwrap()
-                        })
-                        .collect();
-                    let mapping = build_mapping(&context, &triangles, &resolutions);
-                    let front = !mirrored != invert_culling;
-                    let expected = match cull_mode {
-                        Some(Face::Back) => front,
-                        Some(Face::Front) => !front,
-                        None => true,
-                    };
-                    assert_eq!(
-                        mapping[&target].iter().filter(|p| p.is_some()).count(),
-                        if expected { 64 } else { 0 },
-                        "mirrored={mirrored}, invert={invert_culling}, cull={cull_mode:?}"
-                    );
-                }
-            }
-        }
-        for cull_mode in [Some(Face::Back), Some(Face::Front), None] {
-            let mut triangles: Vec<_> = (0..data.triangle_count())
-                .map(|face| {
-                    ProjectionTriangle::from_mesh(
-                        target,
-                        &data,
-                        face,
-                        &GlobalTransform::IDENTITY,
-                        Some(Face::Back),
-                    )
-                    .unwrap()
-                })
-                .collect();
-            let transform = GlobalTransform::from(
-                Transform::from_xyz(0.0, 0.0, 0.5).with_scale(Vec3::new(-1.0, 1.0, 1.0)),
-            );
-            for face in 0..data.triangle_count() {
-                let mut triangle =
-                    ProjectionTriangle::from_mesh(blocker, &data, face, &transform, cull_mode)
-                        .unwrap();
-                triangle.uvs = None;
-                triangles.push(triangle);
-            }
-            let mapping = build_mapping(&context(), &triangles, &resolutions);
-            assert_eq!(
-                mapping[&target].iter().filter(|p| p.is_some()).count(),
-                if cull_mode == Some(Face::Back) { 64 } else { 0 }
-            );
-        }
-    }
 
     #[test]
     fn material_cull_mode_reaches_live_mapping_and_changes_invalidate_occlusion() {

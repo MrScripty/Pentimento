@@ -38,6 +38,9 @@ pub struct ProjectionTarget {
 }
 
 impl ProjectionTarget {
+    /// Largest supported atlas edge.
+    pub const MAX_EDGE: u32 = 2048;
+
     /// Create a new UV atlas projection target
     pub fn uv_atlas(resolution: (u32, u32)) -> Self {
         Self {

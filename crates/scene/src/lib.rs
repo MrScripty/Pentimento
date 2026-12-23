@@ -48,12 +48,19 @@ mod mesh_uv_history;
 mod normal_indicator;
 #[cfg(feature = "selection")]
 mod outline;
+#[cfg(feature = "mesh_painting")]
+mod paint_cursor;
 mod paint_mode;
+#[cfg(feature = "mesh_painting")]
+mod paint_receivers;
+#[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
+mod paint_workflow_tests;
 mod painting_system;
 pub mod pixel_coverage;
 mod project;
 mod project_assets;
 mod project_uv;
+mod projection_mapping;
 mod projection_mode;
 mod projection_painting;
 mod render_camera;
@@ -63,8 +70,10 @@ mod sculpt_mode;
 mod sculpt_picking;
 #[cfg(feature = "selection")]
 mod selection;
+mod surface_cache;
 #[cfg(feature = "mesh_painting")]
 mod uv_layer_scene;
+mod uv_layout;
 #[cfg(feature = "wireframe")]
 mod wireframe;
 
@@ -117,12 +126,13 @@ pub use project::{ProjectState as ProjectOwner, project_generation};
 pub use projection_mode::{
     ProjectionEvent, ProjectionMode, ProjectionModePlugin, ProjectionTarget,
 };
-pub use projection_painting::{MeshRaycastCache, ProjectionPaintingPlugin, ProjectionTargets};
+pub use projection_painting::{ProjectionPaintingPlugin, ProjectionTargets};
 pub use render_camera::{ActiveRenderCamera, RenderCamera, RenderCameraPlugin};
 #[cfg(feature = "sculpting")]
 pub use sculpt_mode::{SculptEvent, SculptModePlugin, SculptState};
 #[cfg(feature = "selection")]
 pub use selection::{Selectable, Selected, SelectionPlugin, SelectionState};
+pub use surface_cache::SurfaceCache;
 #[cfg(feature = "wireframe")]
 pub use wireframe::{WireframeOverlayPlugin, WireframeSettings};
 
@@ -187,6 +197,7 @@ impl Plugin for ScenePlugin {
             app.add_plugins(MeshPaintModePlugin);
             app.add_plugins(MeshPaintingSystemPlugin);
             app.add_plugins(NormalIndicatorPlugin);
+            app.add_plugins(paint_cursor::PaintCursorPlugin);
         }
 
         #[cfg(feature = "sculpting")]
@@ -257,13 +268,6 @@ fn setup_scene(
     commands.entity(cube).insert(Selectable {
         id: "cube".to_string(),
     });
-    #[cfg(feature = "mesh_painting")]
-    commands.entity(cube).insert(PaintableMesh {
-        mesh_id: 0,
-        storage_mode: painting::types::MeshStorageMode::Ptex {
-            face_resolution: 32,
-        },
-    });
 
     // Test sphere (has UVs from .uv() call)
     #[allow(unused_variables)]
@@ -288,7 +292,7 @@ fn setup_scene(
     commands.entity(sphere).insert(PaintableMesh {
         mesh_id: 1,
         storage_mode: painting::types::MeshStorageMode::UvAtlas {
-            resolution: (512, 512),
+            resolution: (1024, 1024),
         },
     });
 
@@ -310,13 +314,6 @@ fn setup_scene(
     #[cfg(feature = "selection")]
     commands.entity(torus).insert(Selectable {
         id: "torus".to_string(),
-    });
-    #[cfg(feature = "mesh_painting")]
-    commands.entity(torus).insert(PaintableMesh {
-        mesh_id: 2,
-        storage_mode: painting::types::MeshStorageMode::Ptex {
-            face_resolution: 32,
-        },
     });
 
     info!("Scene initialized with test objects");

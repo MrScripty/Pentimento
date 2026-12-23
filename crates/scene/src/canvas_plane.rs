@@ -17,8 +17,11 @@ use crate::painting_system::CanvasTexture;
 #[cfg(feature = "selection")]
 use crate::selection::{Selectable, Selected};
 
-/// Component marking an entity as a paintable canvas plane
+/// Component marking an entity as a paintable canvas plane.
+///
+/// A canvas is a drawing in front of the scene, not part of it: no shadows.
 #[derive(Component)]
+#[require(bevy::light::NotShadowCaster)]
 pub struct CanvasPlane {
     /// Unique ID for this plane (used in StrokeHeader.space_id)
     pub plane_id: u32,
@@ -438,8 +441,8 @@ fn update_canvas_materials(
         if let Some(mut material) = materials.get_mut(&mesh_material.0) {
             material.base_color_texture = Some(canvas_texture.image_handle.clone());
             material.base_color = Color::WHITE;
-            // Keep alpha blending so transparent parts of the texture are see-through
-            material.alpha_mode = AlphaMode::Blend;
+            // The composite carries associated alpha, so blending must not apply it again
+            material.alpha_mode = AlphaMode::Premultiplied;
             material.unlit = true;
             material.double_sided = true;
 

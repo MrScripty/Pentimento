@@ -3,13 +3,13 @@
 //! Provides sculpting functionality:
 //! - Ctrl+Tab to enter/exit sculpt mode (requires mesh selected)
 //! - Brush-based deformation (Push, Pull, Smooth, etc.)
+//! - Ctrl held at the press reverses the brush, Shift smooths instead
 //! - Screen-space adaptive tessellation
 //! - Mesh chunking for optimized GPU updates
 
 use bevy::ecs::message::Message;
 use bevy::input::mouse::MouseButton;
-use bevy::math::{Affine3A, Isometry3d};
-use bevy::mesh::VertexAttributeValues;
+use bevy::math::Affine3A;
 use bevy::prelude::*;
 #[cfg(test)]
 use bevy::window::CursorMoved;
@@ -20,8 +20,8 @@ use pentimento_ipc::{
 };
 use sculpting::{
     BrushInput, BrushPreset, ChunkConfig, ChunkedMesh, DeformationType, FalloffCurve,
-    PipelineConfig, ScreenSpaceConfig, SculptingPipeline, TessellationConfig, TessellationMode,
-    partition_mesh,
+    PipelineConfig, RenderMesh, ScreenSpaceConfig, SculptingPipeline, StrokeModifiers,
+    TessellationConfig, TessellationMode, partition_mesh,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,7 +34,7 @@ use crate::frontend_input::{
 use crate::paint_mode::StrokeIdGenerator;
 use crate::pixel_coverage::{PixelCoverageState, estimate_pixel_coverage_cpu};
 use crate::render_camera::{ActiveRenderCamera, RenderCamera};
-use crate::sculpt_picking::ray_mesh_intersection;
+use crate::sculpt_picking::{PointerView, StrokeTrace};
 #[cfg(feature = "selection")]
 use crate::selection::Selected;
 
@@ -75,8 +75,10 @@ pub struct SculptState {
     pub chunk_config: ChunkConfig,
     /// Current stroke ID (if stroke in progress)
     pub current_stroke_id: Option<u64>,
-    /// Last world position for stroke direction calculation
+    /// Last world position of the active stroke
     pub last_world_pos: Option<Vec3>,
+    /// Pointer gesture behind the active stroke
+    pub(crate) trace: Option<StrokeTrace>,
     /// Last frame time for timing
     pub last_time: f64,
     /// Current brush adjustment mode (F key interaction)
@@ -104,6 +106,7 @@ impl Default for SculptState {
             chunk_config: ChunkConfig::default(),
             current_stroke_id: None,
             last_world_pos: None,
+            trace: None,
             last_time: 0.0,
             adjust_mode: BrushAdjustMode::None,
             adjust_start_cursor: None,
@@ -128,16 +131,14 @@ pub struct SculptingData {
     pub mesh_id: u32,
     /// Inverse transform for world-to-local conversion
     pub inverse_transform: Option<Affine3A>,
-    /// Transform for local-to-world conversion (for normals)
-    pub transform_rotation: Option<Quat>,
     /// Model matrix (local-to-world) for screen-space tessellation.
     /// Vertex positions in HalfEdgeMesh are in local space; this matrix
     /// is needed to correctly compute screen-space edge lengths.
     pub model_matrix: Option<Mat4>,
-    /// Original topological vertex → every emitted render vertex (UV corners).
-    /// Used for position-only GPU updates without splitting sculpt seams.
-    pub cached_vertex_mapping:
-        Option<std::collections::HashMap<painting::half_edge::VertexId, Vec<usize>>>,
+    /// Layout of the chunks in the target's mesh asset.
+    pub(crate) render_mesh: RenderMesh,
+    /// Counts published geometry changes, so derived values know when to refresh.
+    pub(crate) geometry_revision: u64,
 }
 
 /// Message for sculpt mode events
@@ -163,6 +164,11 @@ pub enum SculptEvent {
         normal: Vec3,
         /// Unique stroke ID
         stroke_id: u64,
+    },
+    /// The cursor left the surface and returned here: do not work the gap between
+    StrokeLand {
+        /// World-space position
+        world_pos: Vec3,
     },
     /// Continue a sculpt stroke
     StrokeMove {
@@ -193,7 +199,6 @@ pub enum SculptEvent {
     },
     NativePointerRelease,
     NativeFrameEnd {
-        position: Option<Vec2>,
         left_down: bool,
     },
     KeyboardCancel,
@@ -346,14 +351,22 @@ fn update_sculpt_screen_config(
 /// 2. Projects all mesh triangles through the render camera
 /// 3. Counts pixel coverage (with backface culling + frustum clipping)
 /// 4. Updates the pipeline's vertex budget
+///
+/// The scan visits every triangle, so it runs only when the view or the published
+/// surface changed, and never during a stroke.
 fn update_sculpt_budget(
     sculpt_state: Res<SculptState>,
     mut sculpting_data: ResMut<SculptingData>,
     mut coverage_state: ResMut<PixelCoverageState>,
     render_camera_query: Query<(&RenderCamera, &GlobalTransform)>,
     active_render_camera: Res<ActiveRenderCamera>,
+    mut measured: Local<Option<(Mat4, UVec2, u64)>>,
 ) {
     if !sculpt_state.active {
+        *measured = None;
+        return;
+    }
+    if sculpt_state.current_stroke_id.is_some() {
         return;
     }
 
@@ -374,6 +387,15 @@ fn update_sculpt_budget(
 
     let model_matrix = sculpting_data.model_matrix.unwrap_or(Mat4::IDENTITY);
     let view_projection = render_camera.view_projection(render_cam_transform);
+    let inputs = (
+        view_projection * model_matrix,
+        render_camera.resolution,
+        sculpting_data.geometry_revision,
+    );
+    if *measured == Some(inputs) {
+        return;
+    }
+    *measured = Some(inputs);
 
     // Compute pixel coverage across all chunks
     let mut total_coverage: u32 = 0;
@@ -692,8 +714,8 @@ fn handle_sculpt_input(
     mut last_cursor: Local<(Option<Vec2>, u64)>,
     project: Option<Res<crate::project::ProjectState>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
-    mesh_query: Query<(&Mesh3d, &GlobalTransform)>,
-    meshes: Res<Assets<Mesh>>,
+    transforms: Query<&GlobalTransform>,
+    sculpting_data: Res<SculptingData>,
     mut sculpt_state: ResMut<SculptState>,
     mut stroke_id_gen: ResMut<StrokeIdGenerator>,
     mut sculpt_events: MessageWriter<SculptEvent>,
@@ -701,7 +723,10 @@ fn handle_sculpt_input(
     native_keys: Option<Res<FrontendSceneKeyboardInput>>,
     admitted_pointer: Option<Res<FrontendScenePointerInput>>,
     selected_meshes: Query<Entity, (With<Selected>, With<Mesh3d>)>,
-    mut native_frame: Option<ResMut<NativeSculptFrame>>,
+    (mut native_frame, keys): (
+        Option<ResMut<NativeSculptFrame>>,
+        Option<Res<ButtonInput<KeyCode>>>,
+    ),
 ) {
     let generation = project.as_ref().map_or(0, |p| p.generation);
     if let Some(frame) = native_frame.as_mut() {
@@ -772,7 +797,6 @@ fn handle_sculpt_input(
         frame.events.push(NativeSceneEvent {
             raw: None,
             sculpt: Some(SculptEvent::NativeFrameEnd {
-                position: last_cursor.0,
                 left_down: mouse_button.pressed(MouseButton::Left),
             }),
         });
@@ -819,37 +843,43 @@ fn handle_sculpt_input(
     let Ok((camera, camera_transform)) = camera_query.single() else {
         return;
     };
-    let Ok((mesh_handle, mesh_transform)) = mesh_query.get(target_entity) else {
+    let Ok(transform) = transforms.get(target_entity) else {
         return;
     };
-    let Some(mesh) = meshes.get(&mesh_handle.0) else {
+    let Some(mesh) = &sculpting_data.chunked_mesh else {
         return;
     };
-    let hit = |position| {
-        camera
-            .viewport_to_world(camera_transform, position)
-            .ok()
-            .and_then(|ray| ray_mesh_intersection(&ray, mesh, mesh_transform))
+    let view = PointerView {
+        camera,
+        camera_transform,
+        transform,
     };
 
     // Event handling follows after this system, so a stroke started in this
     // batch is tracked locally until its queued Start/Move/End events execute.
-    let mut stroke_open = sculpt_state.current_stroke_id.is_some();
-    let mut began_this_frame = false;
-    let mut moved_this_frame = false;
+    let mut open_stroke = sculpt_state.current_stroke_id;
     let mut focus_lost = false;
     for event in batch {
         match event {
             WindowEvent::CursorMoved(event) if event.window == window_entity => {
                 cursor = Some(event.position);
-                if stroke_open {
-                    if let Some((world_pos, normal)) = hit(event.position) {
+                let radius = sculpt_state.brush_radius;
+                let trace = sculpt_state.trace.as_mut();
+                if let Some(trace) = trace.filter(|t| Some(t.stroke_id) == open_stroke) {
+                    for cursor in trace.path(event.position, &view, radius) {
+                        let Some(sample) = trace.sample(cursor, &view, mesh) else {
+                            continue;
+                        };
+                        if sample.landed {
+                            sculpt_events.write(SculptEvent::StrokeLand {
+                                world_pos: sample.world_pos,
+                            });
+                        }
                         sculpt_events.write(SculptEvent::StrokeMove {
-                            world_pos,
-                            normal,
+                            world_pos: sample.world_pos,
+                            normal: sample.normal,
                             pressure: 1.,
                         });
-                        moved_this_frame = true;
                     }
                 }
             }
@@ -857,29 +887,33 @@ fn handle_sculpt_input(
                 if event.window == window_entity && event.button == MouseButton::Left =>
             {
                 if event.state == bevy::input::ButtonState::Pressed {
-                    if !stroke_open && !focus_lost {
-                        if let Some((world_pos, normal)) = cursor.and_then(hit) {
-                            sculpt_events.write(SculptEvent::StrokeStart {
-                                world_pos,
-                                normal,
-                                stroke_id: stroke_id_gen.next(),
-                            });
-                            stroke_open = true;
-                            began_this_frame = true;
-                        }
+                    if open_stroke.is_none()
+                        && !focus_lost
+                        && let Some(cursor) = cursor
+                        && let Some((world_pos, normal)) = view.hit(cursor, mesh)
+                    {
+                        let stroke_id = stroke_id_gen.next();
+                        let grab = sculpt_state.deformation_type == DeformationType::Grab
+                            && !stroke_modifiers(keys.as_deref()).smooth;
+                        sculpt_state.trace =
+                            Some(StrokeTrace::new(stroke_id, cursor, world_pos, grab));
+                        sculpt_events.write(SculptEvent::StrokeStart {
+                            world_pos,
+                            normal,
+                            stroke_id,
+                        });
+                        open_stroke = Some(stroke_id);
                     }
-                } else if stroke_open {
+                } else if open_stroke.take().is_some() {
                     sculpt_events.write(SculptEvent::StrokeEnd);
-                    stroke_open = false;
                 }
             }
             WindowEvent::WindowFocused(event) if event.window == window_entity => {
                 focus_lost = !event.focused;
                 if focus_lost {
-                    if stroke_open {
+                    if open_stroke.take().is_some() {
                         sculpt_events.write(SculptEvent::StrokeEnd);
                     }
-                    stroke_open = false;
                     cursor = None;
                     last_cursor.0 = None;
                 }
@@ -887,37 +921,80 @@ fn handle_sculpt_input(
             _ => {}
         }
     }
-    if stroke_open && !mouse_button.pressed(MouseButton::Left) {
+    // A stationary cursor adds nothing: its dab is already on the surface.
+    if open_stroke.is_some() && !mouse_button.pressed(MouseButton::Left) {
         // Account for a host reset (e.g. focus loss) without a release message.
         sculpt_events.write(SculptEvent::StrokeEnd);
-    } else if stroke_open && !began_this_frame && !moved_this_frame {
-        // Keep the established stationary-stroke behavior without duplicating
-        // sampled movement or resurrecting a stroke after its release.
-        if let Some((world_pos, normal)) = cursor.and_then(hit) {
-            sculpt_events.write(SculptEvent::StrokeMove {
-                world_pos,
-                normal,
-                pressure: 1.,
-            });
-        }
     }
 }
 
-fn native_sculpt_hit(
-    position: Vec2,
-    target: Option<Entity>,
-    cameras: &Query<(&Camera, &GlobalTransform), With<MainCamera>>,
-    mesh_query: &Query<(
-        &Mesh3d,
-        &GlobalTransform,
-        Option<&crate::project::ProjectSculptGeometry>,
-    )>,
-    meshes: &Assets<Mesh>,
-) -> Option<(Vec3, Vec3)> {
-    let (camera, transform) = cameras.single().ok()?;
-    let (handle, mesh_transform, _) = mesh_query.get(target?).ok()?;
-    let ray = camera.viewport_to_world(transform, position).ok()?;
-    ray_mesh_intersection(&ray, meshes.get(&handle.0)?, mesh_transform)
+/// Modifier keys held now, as sampled by the press that begins a stroke.
+fn stroke_modifiers(keys: Option<&ButtonInput<KeyCode>>) -> StrokeModifiers {
+    let held = |pair| keys.is_some_and(|keys| keys.any_pressed(pair));
+    let smooth = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    StrokeModifiers {
+        invert: !smooth && held([KeyCode::ControlLeft, KeyCode::ControlRight]),
+        smooth,
+    }
+}
+
+/// Convert a surface sample to the mesh-local space of the pipeline.
+fn local_input(data: &SculptingData, world_pos: Vec3, normal: Vec3, pressure: f32) -> BrushInput {
+    let model = data.model_matrix.map(Affine3A::from_mat4);
+    BrushInput {
+        position: data
+            .inverse_transform
+            .map_or(world_pos, |inverse| inverse.transform_point3(world_pos)),
+        // Normals return through the transpose of the forward transform.
+        normal: model
+            .and_then(|model| (model.matrix3.transpose() * normal).try_normalize())
+            .unwrap_or(normal),
+        pressure,
+        timestamp_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64),
+    }
+}
+
+/// Run one sample of the active stroke through the pipeline. A rejected stroke is
+/// rolled back, reported and closed.
+fn apply_stroke_input(
+    input: BrushInput,
+    state: &mut SculptState,
+    data: &mut SculptingData,
+    outbound: &mut OutboundUiMessages,
+) {
+    let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    let result = pipeline.process_input(input, mesh);
+    if std::env::var_os("PENTIMENTO_NATIVE_DIAGNOSTICS").is_some() {
+        info!(
+            "Sculpt input processed: id={}, vertices_modified={}, faces={}, elapsed_us={}, rejected={}",
+            state.current_stroke_id.unwrap_or(u64::MAX),
+            result.vertices_modified,
+            mesh.total_face_count(),
+            started.elapsed().as_micros(),
+            result.rejected.is_some()
+        );
+    }
+    if let Some(error) = result.rejected {
+        outbound.send(BevyToUi::Error {
+            code: "sculpt_stroke_rejected".into(),
+            message: format!("Sculpt stroke was rolled back: {error}"),
+        });
+        pipeline.cancel_stroke(mesh);
+        if let Some(id) = state.current_stroke_id {
+            info!(
+                "Sculpt stroke completed: id={}, outcome=rejected, faces={}",
+                id,
+                mesh.total_face_count()
+            );
+        }
+        state.current_stroke_id = None;
+        state.suppress_left_until_release = true;
+    }
 }
 
 /// Handle sculpt mode events
@@ -1210,7 +1287,6 @@ fn handle_sculpt_events(
         }
         if let SculptEvent::NativeFrameEnd {
             left_down: final_down,
-            ..
         } = event
         {
             left_down &= final_down;
@@ -1375,15 +1451,14 @@ fn apply_sculpt_event(
     native_params: (
         Query<(&Camera, &GlobalTransform), With<MainCamera>>,
         Local<(u64, Option<u64>)>,
-        Local<bool>,
+        Option<Res<ButtonInput<KeyCode>>>,
     ),
 ) {
-    let (native_camera, mut native_stroke, mut native_sampled) = native_params;
+    let (native_camera, mut native_stroke, keys) = native_params;
     for event in std::iter::once(&event) {
         let resolved;
         let event = match event {
             SculptEvent::NativeFrameBegin { generation } => {
-                *native_sampled = false;
                 if native_stroke.0 != *generation {
                     *native_stroke = (*generation, None);
                 }
@@ -1407,24 +1482,36 @@ fn apply_sculpt_event(
                 {
                     continue;
                 }
-                let Some((world_pos, normal)) = position.and_then(|position| {
-                    native_sculpt_hit(
-                        position,
-                        sculpt_state.target_entity,
-                        &native_camera,
-                        &mesh_query,
-                        &meshes,
-                    )
-                }) else {
+                let (Some(cursor), Ok((camera, camera_transform)), Some(mesh)) = (
+                    position,
+                    native_camera.single(),
+                    &sculpting_data.chunked_mesh,
+                ) else {
+                    continue;
+                };
+                let Some((_, transform, _)) = sculpt_state
+                    .target_entity
+                    .and_then(|e| mesh_query.get(e).ok())
+                else {
+                    continue;
+                };
+                let view = PointerView {
+                    camera,
+                    camera_transform,
+                    transform,
+                };
+                let Some((world_pos, normal)) = view.hit(*cursor, mesh) else {
                     continue;
                 };
                 native_stroke.1 = Some(*stroke_id);
+                let grab = sculpt_state.deformation_type == DeformationType::Grab
+                    && !stroke_modifiers(keys.as_deref()).smooth;
+                sculpt_state.trace = Some(StrokeTrace::new(*stroke_id, *cursor, world_pos, grab));
                 resolved = SculptEvent::StrokeStart {
                     world_pos,
                     normal,
                     stroke_id: *stroke_id,
                 };
-                *native_sampled = true;
                 &resolved
             }
             SculptEvent::NativePointerMove { position } => {
@@ -1461,22 +1548,53 @@ fn apply_sculpt_event(
                 {
                     continue;
                 }
-                let Some((world_pos, normal)) = native_sculpt_hit(
-                    *position,
-                    sculpt_state.target_entity,
-                    &native_camera,
-                    &mesh_query,
-                    &meshes,
+                let Some(mut trace) = sculpt_state
+                    .trace
+                    .filter(|t| Some(t.stroke_id) == sculpt_state.current_stroke_id)
+                else {
+                    continue;
+                };
+                let (Ok((camera, camera_transform)), Some((_, transform, _))) = (
+                    native_camera.single(),
+                    sculpt_state
+                        .target_entity
+                        .and_then(|e| mesh_query.get(e).ok()),
                 ) else {
                     continue;
                 };
-                resolved = SculptEvent::StrokeMove {
-                    world_pos,
-                    normal,
-                    pressure: 1.,
+                let view = PointerView {
+                    camera,
+                    camera_transform,
+                    transform,
                 };
-                *native_sampled = true;
-                &resolved
+                // Every sample sees the surface as the previous one left it.
+                for cursor in trace.path(*position, &view, sculpt_state.brush_radius) {
+                    let Some(mesh) = &sculpting_data.chunked_mesh else {
+                        break;
+                    };
+                    let Some(sample) = trace.sample(cursor, &view, mesh) else {
+                        continue;
+                    };
+                    let input = local_input(&sculpting_data, sample.world_pos, sample.normal, 1.);
+                    if sample.landed
+                        && let Some(pipeline) = &mut sculpting_data.pipeline
+                    {
+                        pipeline.lift_stroke_to(input.position);
+                    }
+                    apply_stroke_input(
+                        input,
+                        &mut sculpt_state,
+                        &mut sculpting_data,
+                        &mut outbound,
+                    );
+                    sculpt_state.last_world_pos = Some(sample.world_pos);
+                    if sculpt_state.current_stroke_id.is_none() {
+                        break;
+                    }
+                }
+                sculpt_state.trace = Some(trace);
+                sculpt_state.last_time = time.elapsed_secs_f64();
+                continue;
             }
             SculptEvent::NativePointerRelease => {
                 sculpt_state.suppress_left_until_release = false;
@@ -1487,19 +1605,16 @@ fn apply_sculpt_event(
                 resolved = SculptEvent::StrokeEnd;
                 &resolved
             }
-            SculptEvent::NativeFrameEnd {
-                position,
-                left_down,
-            } => {
-                let sampled = *native_sampled;
-                *native_sampled = false;
+            SculptEvent::NativeFrameEnd { left_down } => {
                 if !left_down {
                     sculpt_state.suppress_left_until_release = false;
                 }
                 if native_stroke.1 != sculpt_state.current_stroke_id {
                     native_stroke.1 = None;
                 }
-                if native_stroke.1.is_none()
+                // A stationary cursor adds nothing: its dab is already on the surface.
+                if *left_down
+                    || native_stroke.1.is_none()
                     || !sculpt_state.active
                     || sculpt_state.suppress_left_until_release
                     || sculpt_state.adjust_mode != BrushAdjustMode::None
@@ -1507,28 +1622,7 @@ fn apply_sculpt_event(
                 {
                     continue;
                 }
-                if !left_down {
-                    resolved = SculptEvent::StrokeEnd;
-                } else if !sampled {
-                    let Some((world_pos, normal)) = position.and_then(|position| {
-                        native_sculpt_hit(
-                            position,
-                            sculpt_state.target_entity,
-                            &native_camera,
-                            &mesh_query,
-                            &meshes,
-                        )
-                    }) else {
-                        continue;
-                    };
-                    resolved = SculptEvent::StrokeMove {
-                        world_pos,
-                        normal,
-                        pressure: 1.,
-                    };
-                } else {
-                    continue;
-                }
+                resolved = SculptEvent::StrokeEnd;
                 &resolved
             }
 
@@ -1647,7 +1741,24 @@ fn apply_sculpt_event(
                         partition_mesh(&he_mesh, &partition_config),
                     ))
                 })();
-                let (mesh_handle, global_transform, chunked_mesh) = match prepared {
+                // Validating here keeps the first press free of that cost.
+                let prepared = prepared.and_then(|(handle, transform, mut mesh)| {
+                    let pipeline_config = PipelineConfig {
+                        tessellation_enabled: true,
+                        tessellation_config: sculpt_state.tessellation_config.clone(),
+                        chunk_config: sculpt_state.chunk_config.clone(),
+                        rebalance_after_stroke: true,
+                    };
+                    let mut pipeline = SculptingPipeline::with_config(
+                        configured_sculpt_preset(&sculpt_state),
+                        pipeline_config,
+                    );
+                    pipeline
+                        .reset_history(entity.index().index(), &mut mesh, None)
+                        .map_err(|error| format!("Cannot sculpt this mesh: {error}"))?;
+                    Ok((handle, transform, mesh, pipeline))
+                });
+                let (mesh_handle, global_transform, chunked_mesh, pipeline) = match prepared {
                     Ok(prepared) => prepared,
                     Err(message) => {
                         warn!("{message}");
@@ -1658,15 +1769,6 @@ fn apply_sculpt_event(
                         continue;
                     }
                 };
-
-                let preset = configured_sculpt_preset(&sculpt_state);
-                let pipeline_config = PipelineConfig {
-                    tessellation_enabled: true,
-                    tessellation_config: sculpt_state.tessellation_config.clone(),
-                    chunk_config: sculpt_state.chunk_config.clone(),
-                    rebalance_after_stroke: true,
-                };
-                let pipeline = SculptingPipeline::with_config(preset, pipeline_config);
 
                 // Only one viewport brush can own a stroke at a time.
                 paint_mode.active = false;
@@ -1686,13 +1788,12 @@ fn apply_sculpt_event(
 
                 // Preserve the selected tool and customization when re-entering.
                 sculpting_data.inverse_transform = Some(global_transform.affine().inverse());
-                sculpting_data.transform_rotation = Some(global_transform.rotation());
                 sculpting_data.model_matrix = Some(global_transform.to_matrix());
                 sculpting_data.chunked_mesh = Some(chunked_mesh);
                 sculpting_data.pipeline = Some(pipeline);
                 sculpting_data.original_mesh_handle = Some(mesh_handle);
                 sculpting_data.mesh_id = entity.index().index();
-                sculpting_data.cached_vertex_mapping = None;
+                sculpting_data.render_mesh = RenderMesh::default();
 
                 if let Ok(material_handle) = material_query.get(*entity) {
                     if let Some(mut material) = materials.get_mut(&material_handle.0) {
@@ -1775,9 +1876,8 @@ fn apply_sculpt_event(
                 sculpting_data.pipeline = None;
                 sculpting_data.original_mesh_handle = None;
                 sculpting_data.inverse_transform = None;
-                sculpting_data.transform_rotation = None;
                 sculpting_data.model_matrix = None;
-                sculpting_data.cached_vertex_mapping = None;
+                sculpting_data.render_mesh = RenderMesh::default();
 
                 // Remove chunk entities
                 for entity in sculpting_data.chunk_entities.drain(..) {
@@ -1790,6 +1890,7 @@ fn apply_sculpt_event(
                 sculpt_state.target_entity = None;
                 sculpt_state.current_stroke_id = None;
                 sculpt_state.last_world_pos = None;
+                sculpt_state.trace = None;
                 sculpt_state.suppress_left_until_release = false;
 
                 // Notify UI
@@ -1847,40 +1948,18 @@ fn apply_sculpt_event(
                     stroke_id, world_pos, normal
                 );
 
-                // Extract values before mutable borrow
-                let inverse_transform = sculpting_data.inverse_transform;
-                let transform_rotation = sculpting_data.transform_rotation;
+                let input = local_input(&sculpting_data, *world_pos, *normal, 1.);
                 let mesh_id = sculpting_data.mesh_id;
-
-                // Begin stroke in pipeline with local-space coordinates
                 if let Some(pipeline) = &mut sculpting_data.pipeline {
-                    // Transform world position to local space
-                    let local_pos = if let Some(inv) = &inverse_transform {
-                        inv.transform_point3(*world_pos)
-                    } else {
-                        *world_pos
-                    };
-
-                    // Transform normal to local space (inverse transpose of rotation)
-                    let local_normal = if let Some(rot) = &transform_rotation {
-                        rot.inverse() * *normal
-                    } else {
-                        *normal
-                    };
-
-                    let timestamp_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-
-                    let input = BrushInput {
-                        position: local_pos,
-                        normal: local_normal.normalize(),
-                        pressure: 1.0,
-                        timestamp_ms,
-                    };
-
-                    pipeline.begin_stroke(mesh_id, input);
+                    pipeline.begin_stroke_with(mesh_id, input, stroke_modifiers(keys.as_deref()));
+                }
+                // The press itself is a dab: a click must leave a mark.
+                apply_stroke_input(input, &mut sculpt_state, &mut sculpting_data, &mut outbound);
+            }
+            SculptEvent::StrokeLand { world_pos } => {
+                let input = local_input(&sculpting_data, *world_pos, Vec3::Y, 1.);
+                if let Some(pipeline) = &mut sculpting_data.pipeline {
+                    pipeline.lift_stroke_to(input.position);
                 }
             }
             SculptEvent::StrokeMove {
@@ -1888,83 +1967,8 @@ fn apply_sculpt_event(
                 normal,
                 pressure,
             } => {
-                // Destructure to enable split borrowing
-                let SculptingData {
-                    ref mut pipeline,
-                    ref mut chunked_mesh,
-                    ref inverse_transform,
-                    ref transform_rotation,
-                    ..
-                } = *sculpting_data;
-
-                // Apply deformation via pipeline with local-space coordinates
-                if let (Some(pipeline), Some(chunked_mesh)) =
-                    (pipeline.as_mut(), chunked_mesh.as_mut())
-                {
-                    // Transform world position to local space
-                    let local_pos = if let Some(inv) = inverse_transform {
-                        inv.transform_point3(*world_pos)
-                    } else {
-                        *world_pos
-                    };
-
-                    // Transform normal to local space
-                    let local_normal = if let Some(rot) = transform_rotation {
-                        rot.inverse() * *normal
-                    } else {
-                        *normal
-                    };
-
-                    let timestamp_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-
-                    let input = BrushInput {
-                        position: local_pos,
-                        normal: local_normal.normalize(),
-                        pressure: *pressure,
-                        timestamp_ms,
-                    };
-
-                    let input_started = std::time::Instant::now();
-                    let result = pipeline.process_input(input, chunked_mesh);
-                    if std::env::var_os("PENTIMENTO_NATIVE_DIAGNOSTICS").is_some() {
-                        info!(
-                            "Sculpt input processed: id={}, vertices_modified={}, faces={}, elapsed_us={}, rejected={}",
-                            sculpt_state.current_stroke_id.unwrap_or(u64::MAX),
-                            result.vertices_modified,
-                            chunked_mesh.total_face_count(),
-                            input_started.elapsed().as_micros(),
-                            result.rejected.is_some()
-                        );
-                    }
-                    if let Some(error) = &result.rejected {
-                        outbound.send(BevyToUi::Error {
-                            code: "sculpt_stroke_rejected".into(),
-                            message: format!("Sculpt stroke was rolled back: {error}"),
-                        });
-                        pipeline.cancel_stroke(chunked_mesh);
-                        if let Some(id) = sculpt_state.current_stroke_id {
-                            info!(
-                                "Sculpt stroke completed: id={}, outcome=rejected, faces={}",
-                                id,
-                                chunked_mesh.total_face_count()
-                            );
-                        }
-                        sculpt_state.current_stroke_id = None;
-                        sculpt_state.suppress_left_until_release = true;
-                    }
-
-                    if result.vertices_modified > 0 {
-                        debug!(
-                            "Deformed {} vertices in {} chunks",
-                            result.vertices_modified,
-                            result.chunks_affected.len()
-                        );
-                    }
-                }
-
+                let input = local_input(&sculpting_data, *world_pos, *normal, *pressure);
+                apply_stroke_input(input, &mut sculpt_state, &mut sculpting_data, &mut outbound);
                 sculpt_state.last_world_pos = Some(*world_pos);
                 sculpt_state.last_time = time.elapsed_secs_f64();
             }
@@ -2023,12 +2027,10 @@ fn apply_sculpt_event(
                     let SculptingData {
                         pipeline,
                         chunked_mesh,
-                        cached_vertex_mapping,
                         ..
                     } = &mut *sculpting_data;
                     if let (Some(pipeline), Some(mesh)) = (pipeline, chunked_mesh) {
                         pipeline.cancel_stroke(mesh);
-                        *cached_vertex_mapping = None;
                         info!("Sculpt stroke rollback: faces={}", mesh.total_face_count());
                         info!(
                             "Sculpt stroke completed: id={}, outcome=cancelled, faces={}",
@@ -2062,13 +2064,11 @@ fn apply_sculpt_event(
                 let SculptingData {
                     pipeline,
                     chunked_mesh,
-                    cached_vertex_mapping,
                     ..
                 } = &mut *sculpting_data;
                 if let (Some(pipeline), Some(mesh)) = (pipeline, chunked_mesh) {
                     match pipeline.restore_history(mesh, matches!(event, SculptEvent::Redo)) {
                         Ok(true) => {
-                            *cached_vertex_mapping = None;
                             info!(
                                 "Sculpt history restored: redo={}, faces={}",
                                 matches!(event, SculptEvent::Redo),
@@ -2087,153 +2087,30 @@ fn apply_sculpt_event(
     }
 }
 
-/// Sync dirty chunks to GPU.
+/// Publish chunk changes to the target's mesh asset.
 ///
-/// Two paths:
-/// - **Topology changed**: full merge + rebuild Bevy mesh (expensive, O(V+F))
-/// - **Position only**: patch vertex positions/normals in-place (cheap, O(dirty vertices))
+/// Changing the asset uploads it again, so an idle surface must not touch it.
 fn sync_sculpt_chunks_to_gpu(
     sculpt_state: Res<SculptState>,
     mut sculpting_data: ResMut<SculptingData>,
-    _mesh_query: Query<&Mesh3d>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     if !sculpt_state.active {
         return;
     }
-
-    let Some(_target_entity) = sculpt_state.target_entity else {
+    let data = &mut *sculpting_data;
+    let (Some(handle), Some(chunks)) = (&data.original_mesh_handle, &mut data.chunked_mesh) else {
         return;
     };
-
-    // Get the mesh handle first (clone to avoid borrow issues)
-    let Some(original_handle) = sculpting_data.original_mesh_handle.clone() else {
+    if !data.render_mesh.is_empty() && !chunks.chunks.values().any(|chunk| chunk.dirty) {
+        return;
+    }
+    let Some(mut mesh) = meshes.get_mut(handle) else {
         return;
     };
-
-    // Destructure to allow split borrows
-    let SculptingData {
-        ref mut chunked_mesh,
-        ref mut cached_vertex_mapping,
-        ..
-    } = *sculpting_data;
-
-    let Some(chunked_mesh) = chunked_mesh else {
-        return;
-    };
-
-    let dirty_chunks = chunked_mesh.dirty_chunks();
-    if dirty_chunks.is_empty() {
-        return;
-    }
-
-    // Check if any chunk has topology changes (splits/collapses/rebalancing)
-    let has_topology_change = dirty_chunks.iter().any(|&id| {
-        chunked_mesh
-            .get_chunk(id)
-            .map_or(false, |c| c.topology_changed)
-    });
-
-    if has_topology_change || cached_vertex_mapping.is_none() {
-        // Full rebuild path: merge all chunks and rebuild Bevy mesh
-        debug!(
-            "sync_sculpt_to_gpu: merging chunks (topology_changed={}, cached={})",
-            has_topology_change,
-            cached_vertex_mapping.is_some()
-        );
-        let merge_start = std::time::Instant::now();
-        let merged = sculpting::merge_chunks(chunked_mesh);
-        debug!(
-            "sync_sculpt_to_gpu: merge done in {:?} ({} faces)",
-            merge_start.elapsed(),
-            merged.mesh.face_count()
-        );
-
-        let Some(mut bevy_mesh) = meshes.get_mut(&original_handle) else {
-            return;
-        };
-        let Some((new_mesh, render_to_vertex)) = half_edge_to_bevy_mesh(&merged.mesh) else {
-            return;
-        };
-        let mut unified_to_render: std::collections::HashMap<_, Vec<_>> =
-            std::collections::HashMap::new();
-        for (render_index, vertex) in render_to_vertex.into_iter().enumerate() {
-            unified_to_render
-                .entry(vertex)
-                .or_default()
-                .push(render_index);
-        }
-        let mapping = merged
-            .vertex_mapping
-            .into_iter()
-            .filter_map(|(original, unified)| {
-                unified_to_render
-                    .remove(&unified)
-                    .map(|indices| (original, indices))
-            })
-            .collect();
-        *bevy_mesh = new_mesh;
-        *cached_vertex_mapping = Some(mapping);
-    } else if let Some(mapping) = cached_vertex_mapping {
-        // Position-only path: patch vertex buffers in-place
-        let Some(mut bevy_mesh) = meshes.get_mut(&original_handle) else {
-            return;
-        };
-        {
-            // Patch positions
-            if let Some(VertexAttributeValues::Float32x3(positions)) =
-                bevy_mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
-            {
-                let num_positions = positions.len();
-                for &chunk_id in &dirty_chunks {
-                    let Some(chunk) = chunked_mesh.get_chunk(chunk_id) else {
-                        continue;
-                    };
-                    for vertex in chunk.mesh.vertices() {
-                        if let Some(&original_id) = chunk.local_to_original.get(&vertex.id) {
-                            if let Some(render_indices) = mapping.get(&original_id) {
-                                for &idx in render_indices {
-                                    if idx < num_positions {
-                                        positions[idx] = vertex.position.to_array();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Patch normals
-            if let Some(VertexAttributeValues::Float32x3(normals)) =
-                bevy_mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
-            {
-                let num_normals = normals.len();
-                for &chunk_id in &dirty_chunks {
-                    let Some(chunk) = chunked_mesh.get_chunk(chunk_id) else {
-                        continue;
-                    };
-                    for vertex in chunk.mesh.vertices() {
-                        if let Some(&original_id) = chunk.local_to_original.get(&vertex.id) {
-                            if let Some(render_indices) = mapping.get(&original_id) {
-                                for &idx in render_indices {
-                                    if idx < num_normals {
-                                        normals[idx] = vertex.normal.to_array();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Clear dirty flags
-    for chunk_id in dirty_chunks {
-        if let Some(chunk) = chunked_mesh.get_chunk_mut(chunk_id) {
-            chunk.clear_dirty();
-        }
-    }
+    let result = data.render_mesh.sync(chunks, &mut mesh);
+    data.geometry_revision += 1;
+    debug!("Published sculpt geometry: {result:?}");
 }
 
 /// Convert a HalfEdgeMesh to a Bevy Mesh
@@ -2254,96 +2131,82 @@ fn render_sculpt_brush_gizmo(
     mut gizmos: Gizmos,
     camera_query: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mesh_query: Query<(&Mesh3d, &GlobalTransform)>,
-    meshes: Res<Assets<Mesh>>,
+    transforms: Query<&GlobalTransform>,
+    sculpting_data: Res<SculptingData>,
 ) {
     if !sculpt_state.active {
         return;
     }
-
-    let Some(target_entity) = sculpt_state.target_entity else {
+    let (Some(target), Some(mesh)) = (sculpt_state.target_entity, &sculpting_data.chunked_mesh)
+    else {
+        return;
+    };
+    let (Ok((camera, camera_transform)), Ok(window), Ok(transform)) = (
+        camera_query.single(),
+        windows.single(),
+        transforms.get(target),
+    ) else {
+        return;
+    };
+    // While F resizes the brush, the pointer is a slider and the circle stays put.
+    let cursor = match sculpt_state.adjust_mode {
+        BrushAdjustMode::None => window.cursor_position(),
+        _ => sculpt_state.adjust_start_cursor,
+    };
+    let Some(cursor) = cursor else {
+        return;
+    };
+    let view = PointerView {
+        camera,
+        camera_transform,
+        transform,
+    };
+    let Some((world_pos, world_normal)) = view.hit(cursor, mesh) else {
         return;
     };
 
-    let Ok((camera, camera_transform)) = camera_query.single() else {
+    // The brush is a sphere in mesh space: draw it there, so a scaled object shows
+    // the area that is really affected.
+    let affine = transform.affine();
+    let inverse = affine.inverse();
+    let Some(normal) = (affine.matrix3.transpose() * world_normal).try_normalize() else {
         return;
     };
-
-    let Ok(window) = windows.single() else {
-        return;
-    };
-
-    let Some(cursor_pos) = window.cursor_position() else {
-        return;
-    };
-
-    let Ok((mesh_handle, mesh_transform)) = mesh_query.get(target_entity) else {
-        return;
-    };
-
-    let Some(mesh) = meshes.get(&mesh_handle.0) else {
-        return;
-    };
-
-    let Ok(ray) = camera.viewport_to_world(camera_transform, cursor_pos) else {
-        return;
-    };
-
-    let Some((world_pos, normal)) = ray_mesh_intersection(&ray, mesh, mesh_transform) else {
-        return;
-    };
-
     let radius = sculpt_state.brush_radius;
-
     // Small offset along normal to prevent z-fighting with the mesh surface
-    let offset = normal * (radius * 0.005);
-    let center = world_pos + offset;
-
-    // Orient the circle so its plane is perpendicular to the surface normal
-    let rotation = Quat::from_rotation_arc(Vec3::Z, normal);
-
-    // --- Outer circle (brush radius) ---
-    let circle_color = Color::srgba(0.3, 0.7, 1.0, 0.8);
-    gizmos.circle(Isometry3d::new(center, rotation), radius, circle_color);
+    let center = inverse.transform_point3(world_pos) + normal * (radius * 0.005);
+    let world = |local: Vec3| transform.transform_point(center + local);
 
     // --- Falloff profile curve ---
     // Orient the profile so its "up" direction faces the camera for readability.
-    let camera_pos = camera_transform.translation();
-    let view_dir = (camera_pos - center).normalize();
-    // Project view direction onto the circle plane to get profile "up"
-    let projected = view_dir - normal * view_dir.dot(normal);
-    let profile_up = if projected.length_squared() > 0.001 {
-        projected.normalize()
-    } else {
-        // Viewing straight along the normal — fall back to an arbitrary in-plane axis
-        rotation * Vec3::Y
-    };
-    // The profile extends horizontally along the perpendicular in-plane axis
-    let profile_across = normal.cross(profile_up).normalize();
+    let to_camera = inverse.transform_point3(camera_transform.translation()) - center;
+    let up = (to_camera - normal * to_camera.dot(normal))
+        .try_normalize()
+        .unwrap_or_else(|| normal.any_orthonormal_vector());
+    let across = normal.cross(up);
 
-    let segments = 32u32;
+    let segments = 48;
+    let circle_color = Color::srgba(0.3, 0.7, 1.0, 0.8);
+    gizmos.linestrip(
+        (0..=segments).map(|i| {
+            let angle = i as f32 / segments as f32 * std::f32::consts::TAU;
+            world((across * angle.cos() + up * angle.sin()) * radius)
+        }),
+        circle_color,
+    );
+
     let max_height = radius * 0.4;
     let profile_color = Color::srgba(0.3, 0.7, 1.0, 0.4);
-    let falloff = sculpt_state.brush_falloff;
-    let hardness = sculpt_state.brush_hardness;
-
-    let mut prev_point: Option<Vec3> = None;
-
-    for i in 0..=segments {
-        let t = i as f32 / segments as f32; // 0.0 to 1.0
-        let x = (t * 2.0 - 1.0) * radius; // -radius to +radius
-        let d = x.abs() / radius; // normalized distance 0..1
-
-        let strength = falloff.evaluate_with_hardness(d, hardness);
-        let y = strength * max_height;
-
-        let point = center + profile_across * x + profile_up * y;
-
-        if let Some(prev) = prev_point {
-            gizmos.line(prev, point, profile_color);
-        }
-        prev_point = Some(point);
-    }
+    gizmos.linestrip(
+        (0..=segments).map(|i| {
+            let x = i as f32 / segments as f32 * 2.0 - 1.0;
+            let weight = sculpt_state
+                .brush_falloff
+                .evaluate_with_hardness(x.abs(), sculpt_state.brush_hardness);
+            world(across * (x * radius) + up * (weight * max_height))
+        }),
+        profile_color,
+    );
 }
 
 #[cfg(test)]
@@ -2362,7 +2225,6 @@ pub(crate) mod sculpt_geometry_sync_tests {
         world.init_resource::<SculptState>();
         world.init_resource::<SculptingData>();
         world.init_resource::<FrontendInputBlockState>();
-        world.init_resource::<Assets<Mesh>>();
         world.init_resource::<StrokeIdGenerator>();
         world.init_resource::<Time>();
         world.init_resource::<Messages<CursorMoved>>();
@@ -2730,7 +2592,7 @@ pub(crate) mod sculpt_geometry_sync_tests {
     }
 
     #[test]
-    fn scene_history_commands_roundtrip_and_invalidate_render_mapping() {
+    fn scene_history_commands_roundtrip() {
         let mut app = entered_history_app();
         let before = app
             .world()
@@ -2748,14 +2610,10 @@ pub(crate) mod sculpt_geometry_sync_tests {
             .clone()
             .unwrap();
         assert!(!before.same_authoritative_state(&after));
-        app.world_mut()
-            .resource_mut::<SculptingData>()
-            .cached_vertex_mapping = Some(Default::default());
         apply_sculpt_command(app.world_mut(), &SculptCommand::Undo);
         app.update();
         let data = app.world().resource::<SculptingData>();
         assert!(before.same_authoritative_state(data.chunked_mesh.as_ref().unwrap()));
-        assert!(data.cached_vertex_mapping.is_none());
         assert_eq!(
             data.pipeline
                 .as_ref()
@@ -3076,15 +2934,21 @@ pub(crate) mod sculpt_geometry_sync_tests {
         run_pointer_batch(&mut app, vec![pointer_button(window, false)]);
         let data = app.world().resource::<SculptingData>();
         let chunks = data.chunked_mesh.as_ref().unwrap();
-        let positions_moved = before.chunks.iter().any(|(id, old)| {
-            chunks.get_chunk(*id).is_some_and(|new| {
-                old.mesh.vertices().iter().any(|vertex| {
-                    new.mesh
-                        .vertex(vertex.id)
-                        .is_some_and(|next| next.position.distance(vertex.position) > 1e-5)
+        // Refinement can move a vertex to another chunk; its global ID stays.
+        let original_positions = |mesh: &ChunkedMesh| {
+            mesh.chunks
+                .values()
+                .flat_map(|chunk| {
+                    chunk.original_to_local.iter().map(|(&global, &local)| {
+                        (global, chunk.mesh.vertex(local).unwrap().position)
+                    })
                 })
-            })
-        });
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let after = original_positions(chunks);
+        let positions_moved = original_positions(&before)
+            .iter()
+            .any(|(id, old)| after.get(id).is_some_and(|new| new.distance(*old) > 1e-5));
         assert!(
             positions_moved,
             "accepted processing must actually move original positions"
@@ -3110,14 +2974,8 @@ pub(crate) mod sculpt_geometry_sync_tests {
             published.attribute(Mesh::ATTRIBUTE_POSITION),
             before_asset.attribute(Mesh::ATTRIBUTE_POSITION)
         );
-        assert_eq!(
-            published.attribute(Mesh::ATTRIBUTE_POSITION),
-            expected.attribute(Mesh::ATTRIBUTE_POSITION)
-        );
-        assert_eq!(
-            published.indices().unwrap().len(),
-            expected.indices().unwrap().len()
-        );
+        assert_same_surface(published, &expected);
+        let published = published.clone();
         assert!(
             app.world()
                 .resource::<OutboundUiMessages>()
@@ -3134,10 +2992,7 @@ pub(crate) mod sculpt_geometry_sync_tests {
                 )),
             "history publication must reflect the completed transaction"
         );
-        let baseline_export = half_edge_to_bevy_mesh(&sculpting::merge_chunks(&before).mesh)
-            .unwrap()
-            .0;
-        for (redo, expected_asset) in [(false, baseline_export), (true, expected)] {
+        for (redo, expected_asset) in [(false, before_asset), (true, published)] {
             app.world_mut()
                 .resource_mut::<OutboundUiMessages>()
                 .messages
@@ -3582,13 +3437,6 @@ pub(crate) mod sculpt_geometry_sync_tests {
                 .chunked_mesh
                 .is_none()
         );
-        assert!(
-            app.world()
-                .resource::<SculptingData>()
-                .cached_vertex_mapping
-                .is_none()
-        );
-
         app.world_mut().write_message(SculptEvent::Enter { entity });
         app.update();
         assert_eq!(
@@ -3615,16 +3463,21 @@ pub(crate) mod sculpt_geometry_sync_tests {
         assert_eq!(data.pipeline.as_ref().unwrap().brush_preset().radius, 1.25);
     }
 
+    /// Corner positions and UVs of every triangle must agree; the order in which
+    /// vertices and triangles are stored is free.
+    fn assert_same_surface(actual: &Mesh, expected: &Mesh) {
+        let [actual, expected] =
+            [actual, expected].map(|m| crate::project_assets::MeshDocument::capture(m).unwrap());
+        assert!(actual.same_sculpt_surface(&expected));
+    }
+
     #[test]
     fn gpu_sync_keeps_uv_corners_and_patches_every_render_copy() {
-        let source = Sphere::new(1.).mesh().uv(12, 6);
-        let imported = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-        let mut chunks = partition_mesh(&imported, &sculpting::PartitionConfig::default());
-        for chunk in chunks.chunks.values_mut() {
-            chunk.mark_dirty();
-        }
         let mut app = App::new();
         app.init_resource::<Assets<Mesh>>();
+        let source = Sphere::new(1.).mesh().uv(12, 6);
+        let imported = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
+        let chunks = partition_mesh(&imported, &sculpting::PartitionConfig::default());
         let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(source);
         let entity = app.world_mut().spawn(Mesh3d(handle.clone())).id();
         app.insert_resource(SculptState {
@@ -3639,52 +3492,258 @@ pub(crate) mod sculpt_geometry_sync_tests {
         });
         app.add_systems(Update, sync_sculpt_chunks_to_gpu);
         app.update();
-        let first_uv = app
-            .world()
-            .resource::<Assets<Mesh>>()
-            .get(&handle)
-            .unwrap()
-            .attribute(Mesh::ATTRIBUTE_UV_0)
-            .unwrap()
-            .clone();
-        let render_indices = app
-            .world()
-            .resource::<SculptingData>()
-            .cached_vertex_mapping
-            .as_ref()
-            .unwrap()[&VertexId(0)]
-            .clone();
-        assert!(render_indices.len() > 1);
-        let position = Vec3::new(2., 3., 4.);
-        {
+        // Vertex 0 is on the UV seam: several render copies show it.
+        for step in 0..2 {
             let mut data = app.world_mut().resource_mut::<SculptingData>();
             for chunk in data.chunked_mesh.as_mut().unwrap().chunks.values_mut() {
                 if let Some(&local) = chunk.original_to_local.get(&VertexId(0)) {
-                    chunk.mesh.set_vertex_position(local, position);
-                    chunk.mark_dirty();
+                    chunk
+                        .mesh
+                        .set_vertex_position(local, Vec3::new(2., 3., step as f32));
+                    chunk.mark_vertices_dirty([local]);
                 }
             }
+            app.update();
+            let data = app.world().resource::<SculptingData>();
+            let chunks = data.chunked_mesh.as_ref().unwrap();
+            assert!(chunks.dirty_chunks().is_empty());
+            let expected = half_edge_to_bevy_mesh(&sculpting::merge_chunks(chunks).mesh)
+                .unwrap()
+                .0;
+            assert_same_surface(
+                app.world().resource::<Assets<Mesh>>().get(&handle).unwrap(),
+                &expected,
+            );
         }
+        let revision = app.world().resource::<SculptingData>().geometry_revision;
         app.update();
-        let mesh = app.world().resource::<Assets<Mesh>>().get(&handle).unwrap();
-        assert_eq!(mesh.attribute(Mesh::ATTRIBUTE_UV_0), Some(&first_uv));
-        let positions = mesh
-            .attribute(Mesh::ATTRIBUTE_POSITION)
+        assert_eq!(
+            app.world().resource::<SculptingData>().geometry_revision,
+            revision
+        );
+    }
+
+    fn click(app: &mut App, window: Entity) {
+        run_pointer_batch(
+            app,
+            vec![
+                pointer_move(window, 500., 500.),
+                pointer_button(window, true),
+                pointer_button(window, false),
+            ],
+        );
+    }
+
+    fn front_height(app: &App) -> f32 {
+        let data = app.world().resource::<SculptingData>();
+        data.chunked_mesh
+            .as_ref()
             .unwrap()
-            .as_float3()
-            .unwrap();
-        for index in render_indices {
-            assert_eq!(positions[index], position.to_array());
+            .raycast(Vec3::Z * 5., Vec3::NEG_Z)
+            .unwrap()
+            .position
+            .z
+    }
+
+    #[test]
+    fn a_click_leaves_a_mark_and_modifiers_change_only_that_stroke() {
+        let (mut app, window) = batched_input_app();
+        app.init_resource::<ButtonInput<KeyCode>>();
+        apply_sculpt_command(
+            app.world_mut(),
+            &SculptCommand::SetTool {
+                tool: SculptTool::Push,
+            },
+        );
+        apply_sculpt_command(
+            app.world_mut(),
+            &SculptCommand::SetAutoSmooth { amount: 0.0 },
+        );
+        let flat = front_height(&app);
+        click(&mut app, window);
+        let raised = front_height(&app);
+        assert!(raised > flat);
+
+        let press = |app: &mut App, key| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.press(key);
+        };
+        press(&mut app, KeyCode::ControlLeft);
+        click(&mut app, window);
+        let carved = front_height(&app);
+        assert!(carved < raised);
+        press(&mut app, KeyCode::ShiftLeft);
+        click(&mut app, window);
+        assert_ne!(front_height(&app), carved);
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release_all();
+        let before = front_height(&app);
+        click(&mut app, window);
+        assert!(front_height(&app) > before);
+        let data = app.world().resource::<SculptingData>();
+        let pipeline = data.pipeline.as_ref().unwrap();
+        assert_eq!(pipeline.history_status().undo_strokes, 4);
+        assert_eq!(
+            pipeline.brush_preset().deformation_type,
+            DeformationType::Push
+        );
+    }
+
+    /// Artists may leave a surface crossing itself, so every later owner of the
+    /// object has to accept it: undo, exit, save, open, re-entry and mesh edit.
+    #[test]
+    fn a_self_intersecting_sculpt_survives_undo_exit_save_open_and_mesh_edit() {
+        let mut app = project_sculpt_app();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<crate::PaintingResource>()
+            .init_resource::<crate::project::ProjectState>()
+            .init_resource::<crate::ProjectionTargets>();
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Sphere::new(1.).mesh().uv(32, 16));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let entity = app
+            .world_mut()
+            .spawn((
+                Mesh3d(handle),
+                MeshMaterial3d(material),
+                Transform::default(),
+                GlobalTransform::IDENTITY,
+                Name::new("Crossed"),
+            ))
+            .id();
+        app.world_mut().write_message(SculptEvent::Enter { entity });
+        app.update();
+
+        // Drag the front of the sphere out through its back.
+        let drag = |app: &mut App, from: Vec3, to: Vec3| {
+            let mut data = app.world_mut().resource_mut::<SculptingData>();
+            let SculptingData {
+                pipeline,
+                chunked_mesh,
+                ..
+            } = &mut *data;
+            let (pipeline, mesh) = (pipeline.as_mut().unwrap(), chunked_mesh.as_mut().unwrap());
+            pipeline.set_brush_preset(BrushPreset {
+                radius: 0.5,
+                strength: 1.,
+                ..BrushPreset::grab()
+            });
+            let input = |position| BrushInput {
+                position,
+                normal: Vec3::Z,
+                pressure: 1.,
+                timestamp_ms: 0,
+            };
+            let before = mesh.clone();
+            pipeline.begin_stroke(0, input(from));
+            assert!(pipeline.process_input(input(to), mesh).rejected.is_none());
+            let end = pipeline.end_stroke(mesh);
+            assert!(end.rejected.is_none() && !end.packets.is_empty());
+            let after = mesh.clone();
+            assert!(pipeline.restore_history(mesh, false).unwrap());
+            assert!(mesh.same_authoritative_state(&before));
+            assert!(pipeline.restore_history(mesh, true).unwrap());
+            assert!(mesh.same_authoritative_state(&after));
+            after
+        };
+        let crossed = drag(&mut app, Vec3::Z, Vec3::NEG_Z * 1.5);
+        let behind = crossed.raycast(Vec3::NEG_Z * 5., Vec3::Z).unwrap();
+        assert!(behind.position.z < -1.2, "{}", behind.position);
+
+        app.world_mut().write_message(SculptEvent::Exit);
+        app.update();
+        assert!(!app.world().resource::<SculptState>().active);
+        app.update();
+        app.world_mut()
+            .resource_mut::<Messages<SculptEvent>>()
+            .clear();
+
+        let path = std::env::temp_dir().join(format!(
+            "pentimento-crossed-sculpt-{}.pentimento.json",
+            std::process::id()
+        ));
+        let name = path.to_string_lossy().into_owned();
+        for command in [
+            pentimento_ipc::ProjectCommand::Save { path: name.clone() },
+            pentimento_ipc::ProjectCommand::Open { path: name },
+        ] {
+            app.world_mut()
+                .resource_mut::<OutboundUiMessages>()
+                .messages
+                .clear();
+            crate::project::dispatch(app.world_mut(), &command);
+            let messages = &app.world().resource::<OutboundUiMessages>().messages;
+            assert!(
+                messages.iter().any(|message| matches!(
+                    message,
+                    BevyToUi::ProjectOperationFinished { success: true, .. }
+                )),
+                "{messages:?}"
+            );
         }
+        std::fs::remove_file(&path).unwrap();
+
+        let (entity, handle) = app
+            .world_mut()
+            .query::<(Entity, &Name, &Mesh3d)>()
+            .iter(app.world())
+            .find(|(_, name, _)| name.as_str() == "Crossed")
+            .map(|(entity, _, mesh)| (entity, mesh.0.clone()))
+            .unwrap();
+        // Mesh edit builds its own connectivity from the published asset.
+        let asset = app.world().resource::<Assets<Mesh>>().get(&handle).unwrap();
+        let editable = HalfEdgeMesh::from_bevy_mesh(asset).unwrap();
+        assert_eq!(editable.face_count(), crossed.total_face_count());
+
+        app.world_mut().write_message(SculptEvent::Enter { entity });
+        app.update();
+        let reopened = app.world().resource::<SculptingData>();
         assert!(
-            app.world()
-                .resource::<SculptingData>()
+            reopened
                 .chunked_mesh
                 .as_ref()
                 .unwrap()
-                .dirty_chunks()
-                .is_empty()
+                .same_authoritative_state(&crossed)
         );
+        drag(&mut app, Vec3::X, Vec3::X * 1.2);
+    }
+
+    #[test]
+    fn grab_keeps_dragging_after_the_cursor_leaves_the_mesh() {
+        let (mut app, window) = batched_input_app();
+        apply_sculpt_command(
+            app.world_mut(),
+            &SculptCommand::SetStrength { strength: 1. },
+        );
+        run_pointer_batch(
+            &mut app,
+            vec![
+                pointer_move(window, 800., 500.),
+                pointer_button(window, true),
+                pointer_move(window, 990., 500.),
+                pointer_button(window, false),
+            ],
+        );
+        let farthest = app
+            .world()
+            .resource::<SculptingData>()
+            .chunked_mesh
+            .as_ref()
+            .unwrap()
+            .chunks
+            .values()
+            .flat_map(|chunk| chunk.mesh.vertices())
+            .map(|vertex| vertex.position.x)
+            .fold(0., f32::max);
+        assert!(farthest > 1.2, "{farthest}");
     }
 }
 
@@ -4046,28 +4105,47 @@ mod brush_control_tests {
         fn displacement(strength: f32, falloff: SculptFalloff, hardness: f32) -> f32 {
             let mut world = World::new();
             world.init_resource::<SculptState>();
-            world.init_resource::<SculptingData>();
+            world.insert_resource(SculptingData {
+                pipeline: Some(SculptingPipeline::with_config(
+                    BrushPreset::push(),
+                    PipelineConfig {
+                        tessellation_enabled: false,
+                        ..default()
+                    },
+                )),
+                ..default()
+            });
             for command in [
                 SculptCommand::SetRadius { radius: 1.0 },
                 SculptCommand::SetStrength { strength },
                 SculptCommand::SetHardness { hardness },
                 SculptCommand::SetFalloff { falloff },
+                SculptCommand::SetAutoSmooth { amount: 0.0 },
             ] {
                 apply_sculpt_command(&mut world, &command);
             }
-            let state = world.resource::<SculptState>();
-            let mut mesh =
-                HalfEdgeMesh::from_raw(Vec::new(), Vec::new(), Vec::new(), Default::default());
-            let vertex = mesh.add_vertex(Vec3::new(0.75, 0.0, 0.0), Vec3::Y, None);
-            let dab = sculpting::deformation::DabInfo {
+            let plane: Mesh = Plane3d::new(Vec3::Y, Vec2::splat(2.))
+                .mesh()
+                .subdivisions(15)
+                .into();
+            let mut mesh = partition_mesh(
+                &HalfEdgeMesh::from_bevy_mesh_welded(&plane).unwrap(),
+                &sculpting::PartitionConfig::default(),
+            );
+            let mut data = world.resource_mut::<SculptingData>();
+            let pipeline = data.pipeline.as_mut().unwrap();
+            let press = BrushInput {
                 position: Vec3::ZERO,
                 normal: Vec3::Y,
-                radius: state.brush_radius,
-                strength: state.brush_strength,
-                hardness: state.brush_hardness,
+                pressure: 1.,
+                timestamp_ms: 0,
             };
-            sculpting::deformation::apply_push(&mut mesh, &[vertex], &dab, state.brush_falloff);
-            mesh.vertex(vertex).unwrap().position.y
+            pipeline.begin_stroke(1, press);
+            pipeline.process_input(press, &mut mesh);
+            mesh.raycast(Vec3::new(0.75, 5., 0.), Vec3::NEG_Y)
+                .unwrap()
+                .position
+                .y
         }
         assert!(
             displacement(1.0, SculptFalloff::Linear, 0.0)

@@ -1,0 +1,525 @@
+//! Painting as a user does it: an ordinary object, both painting routes, one file.
+use crate::*;
+use bevy::camera::{ComputedCameraValues, RenderTargetInfo, visibility::VisibilityPlugin};
+use bevy::input::{ButtonState, InputPlugin, mouse::MouseButtonInput};
+use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+use pentimento_ipc::{BevyToUi, EditMode, PaintCommand, PaintTarget, ProjectCommand, UiToBevy};
+
+struct Studio {
+    app: App,
+    window: Entity,
+    cube: Entity,
+}
+
+impl Studio {
+    fn new() -> Self {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            InputPlugin,
+            TransformPlugin,
+            VisibilityPlugin,
+        ))
+        // Finished commands are only forgotten after a fixed step. Frames that
+        // follow real time can outrun it and still see them as pending.
+        .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_millis(20),
+        ))
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<OutboundUiMessages>()
+        .init_resource::<FrontendInputBlockState>()
+        .init_resource::<crate::project::ProjectState>()
+        .add_message::<AssetEvent<Mesh>>()
+        .add_message::<WindowEvent>()
+        .add_message::<CursorMoved>()
+        .add_plugins((
+            EditModePlugin,
+            PaintModePlugin,
+            PaintingSystemPlugin,
+            MeshPaintModePlugin,
+            MeshPaintingSystemPlugin,
+            ProjectionModePlugin,
+            ProjectionPaintingPlugin,
+            CanvasPlanePlugin,
+        ));
+        #[cfg(feature = "sculpting")]
+        app.init_resource::<SculptState>()
+            .init_resource::<crate::sculpt_mode::SculptingData>();
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        app.world_mut().spawn((
+            MainCamera,
+            OrbitCamera::default(),
+            Camera {
+                computed: ComputedCameraValues {
+                    clip_from_view: Mat4::from_cols_array(&{
+                        // Reverse-Z infinite perspective, 45 degrees, square.
+                        let f = 1.0 / (std::f32::consts::FRAC_PI_8).tan();
+                        [
+                            f, 0., 0., 0., 0., f, 0., 0., 0., 0., 0., -1., 0., 0., 0.1, 0.,
+                        ]
+                    }),
+                    target_info: Some(RenderTargetInfo {
+                        physical_size: UVec2::splat(1000),
+                        scale_factor: 1.,
+                    }),
+                    ..default()
+                },
+                ..default()
+            },
+            Transform::from_xyz(0., 0., 4.).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::from_length(1.5));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        // Nothing prepares this object for painting in advance.
+        let cube = app
+            .world_mut()
+            .spawn((
+                Name::new("Cube"),
+                Selectable { id: "cube".into() },
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::default(),
+                Visibility::Visible,
+            ))
+            .id();
+        app.update();
+        Self { app, window, cube }
+    }
+    fn send(&mut self, command: UiToBevy) {
+        assert!(dispatch_brush_ui_command(self.app.world_mut(), &command));
+    }
+    /// Send a command that must not be refused.
+    fn paint(&mut self, command: PaintCommand) {
+        self.app
+            .world_mut()
+            .resource_mut::<OutboundUiMessages>()
+            .drain();
+        let name = format!("{command:?}");
+        self.send(UiToBevy::PaintCommand(command));
+        let refusal = self
+            .app
+            .world()
+            .resource::<OutboundUiMessages>()
+            .messages
+            .iter()
+            .find_map(|m| match m {
+                BevyToUi::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            });
+        assert_eq!(refusal, None, "{name}");
+    }
+    fn settle(&mut self) {
+        for _ in 0..4 {
+            self.app.update();
+        }
+    }
+    fn events(&mut self, events: Vec<WindowEvent>) {
+        for event in events {
+            match &event {
+                WindowEvent::CursorMoved(e) => {
+                    self.app
+                        .world_mut()
+                        .get_mut::<Window>(e.window)
+                        .unwrap()
+                        .set_cursor_position(Some(e.position));
+                    self.app.world_mut().write_message(e.clone());
+                }
+                WindowEvent::MouseButtonInput(e) => {
+                    self.app.world_mut().write_message(*e);
+                }
+                _ => {}
+            }
+            self.app.world_mut().write_message(event);
+        }
+        self.app.update();
+    }
+    fn drag(&mut self, y: f32) {
+        self.drag_through(y, &[450., 500., 550.]);
+    }
+    /// Press at the first position, move through the others, then release.
+    fn drag_through(&mut self, y: f32, positions: &[f32]) {
+        let window = self.window;
+        let at = |x: f32| {
+            WindowEvent::CursorMoved(CursorMoved {
+                window,
+                position: Vec2::new(x, y),
+                delta: None,
+            })
+        };
+        let button = |state| {
+            WindowEvent::MouseButtonInput(MouseButtonInput {
+                button: MouseButton::Left,
+                state,
+                window,
+            })
+        };
+        let mut events = vec![at(positions[0]), button(ButtonState::Pressed)];
+        events.extend(positions[1..].iter().map(|x| at(*x)));
+        events.push(button(ButtonState::Released));
+        self.events(events);
+        self.settle();
+    }
+    fn succeeded(&mut self, command: ProjectCommand) -> Result<(), String> {
+        self.send(UiToBevy::ProjectCommand(command));
+        self.app
+            .world()
+            .resource::<OutboundUiMessages>()
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                BevyToUi::ProjectOperationFinished {
+                    success, message, ..
+                } => Some(if *success {
+                    Ok(())
+                } else {
+                    Err(message.clone())
+                }),
+                _ => None,
+            })
+            .unwrap()
+    }
+    /// Displayed sRGB color at a point of the cube.
+    fn color_at(&mut self, point: Vec3) -> [u8; 4] {
+        let world = self.app.world_mut();
+        let mesh = world.get::<Mesh3d>(self.cube).unwrap().0.id();
+        let surface = world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+            cache
+                .surface(&world.resource_ref::<Assets<Mesh>>(), mesh)
+                .unwrap()
+        });
+        let hit = surface
+            .closest_point(point, Mat3::IDENTITY, f32::INFINITY)
+            .unwrap();
+        let uv = surface.face_uvs(hit.face).unwrap();
+        let uv = uv[0] * hit.barycentric.x + uv[1] * hit.barycentric.y + uv[2] * hit.barycentric.z;
+        let material = &world
+            .get::<MeshMaterial3d<StandardMaterial>>(self.cube)
+            .unwrap()
+            .0;
+        let material = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(material)
+            .unwrap();
+        let Some(image) = &material.base_color_texture else {
+            return material.base_color.to_srgba().to_u8_array();
+        };
+        let image = world.resource::<Assets<Image>>().get(image).unwrap();
+        let size = image.texture_descriptor.size;
+        let x = ((uv.x * size.width as f32) as u32).min(size.width - 1);
+        let y = ((uv.y * size.height as f32) as u32).min(size.height - 1);
+        let at = (y * size.width + x) as usize * 4;
+        image.data.as_ref().unwrap()[at..at + 4].try_into().unwrap()
+    }
+}
+
+const SIDES: [Vec3; 5] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::NEG_Z];
+const WHITE: [u8; 4] = [255; 4];
+
+#[test]
+fn an_ordinary_object_is_painted_directly_and_through_a_canvas_and_saved() {
+    let mut s = Studio::new();
+    s.send(UiToBevy::SetEditMode {
+        mode: EditMode::Paint,
+    });
+    s.settle();
+    let mode = s.app.world().resource::<PaintMode>();
+    assert!(mode.active);
+    assert_eq!(mode.target, PaintTarget::DirectUv, "no canvas is needed");
+
+    // A red stroke across the middle of the front, straight onto the cube.
+    s.paint(PaintCommand::SetBrushSize { size: 20. });
+    s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+    s.paint(PaintCommand::SetBrushOpacity { opacity: 1. });
+    s.paint(PaintCommand::SetBrushColor {
+        color: [1., 0., 0., 1.],
+    });
+    s.drag(500.);
+    let middle = Vec3::new(0., 0., 0.75);
+    assert_eq!(s.color_at(middle), [255, 0, 0, 255]);
+    for side in SIDES {
+        assert_eq!(s.color_at(side * 0.75), WHITE, "{side} shares no paint");
+    }
+
+    // The canvas route opens its own canvas; cover its upper half in blue.
+    s.paint(PaintCommand::SetTarget {
+        target: PaintTarget::Canvas,
+    });
+    s.settle();
+    let brush = crate::direct_uv_tool::brush(s.app.world()).unwrap();
+    assert_eq!(
+        brush.brush_color,
+        [1., 0., 0., 1.],
+        "one color, both routes"
+    );
+    assert_ne!(
+        brush.brush_preset.max_size, 20.,
+        "canvas pixels and centimetres stay apart"
+    );
+    let canvas = s
+        .app
+        .world()
+        .resource::<ActiveCanvasPlane>()
+        .entity
+        .expect("choosing Canvas creates one");
+    s.app
+        .world_mut()
+        .entity_mut(canvas)
+        .insert(Transform::from_xyz(0., 0., 1.5));
+    let plane = s.app.world().get::<CanvasPlane>(canvas).unwrap();
+    let (id, width, height) = (plane.plane_id, plane.width, plane.height);
+    {
+        let mut painting = s.app.world_mut().resource_mut::<PaintingResource>();
+        let pipeline = painting.get_pipeline_mut(id).unwrap();
+        let layer = pipeline.layers.active_layer_mut().unwrap();
+        let pixels = layer.surface.surface_mut().pixels_mut();
+        pixels[..(width * height) as usize * 9 / 20].fill([0., 0., 1., 1.]);
+    }
+    s.settle();
+    s.paint(PaintCommand::ProjectToScene);
+    s.settle();
+    let upper = Vec3::new(0., 0.4, 0.75);
+    assert_eq!(s.color_at(upper), [0, 0, 255, 255]);
+    assert_eq!(
+        s.color_at(middle),
+        [255, 0, 0, 255],
+        "projection keeps direct paint"
+    );
+    // Our own projection is not an outside change to warn about.
+    let status = crate::direct_uv_tool::status(s.app.world_mut());
+    assert_eq!(status.notice, None);
+    assert!(!status.uv_layers.unwrap().conflicted);
+    assert_eq!(s.color_at(Vec3::NEG_Z * 0.75), WHITE);
+
+    // One file holds both.
+    let path = std::env::temp_dir().join(format!(
+        "pentimento-workflow-{}.pentimento.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let name = path.to_string_lossy().into_owned();
+    s.succeeded(ProjectCommand::Save { path: name.clone() })
+        .unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() < 16 * 1024 * 1024);
+    s.settle();
+    assert_eq!(s.color_at(middle), [255, 0, 0, 255]);
+    assert_eq!(s.color_at(upper), [0, 0, 255, 255]);
+
+    // Direct strokes continue over the projected paint, and undo returns it.
+    s.paint(PaintCommand::SetTarget {
+        target: PaintTarget::DirectUv,
+    });
+    s.settle();
+    s.paint(PaintCommand::SetBrushColor {
+        color: [0., 1., 0., 1.],
+    });
+    s.drag(500. - 0.4 / 3.25 / (std::f32::consts::FRAC_PI_8).tan() * 500.);
+    assert_eq!(s.color_at(upper), [0, 255, 0, 255]);
+    assert_eq!(s.color_at(middle), [255, 0, 0, 255]);
+    s.paint(PaintCommand::Undo);
+    s.settle();
+    assert_eq!(s.color_at(upper), [0, 0, 255, 255]);
+
+    s.succeeded(ProjectCommand::Open { path: name }).unwrap();
+    s.cube = {
+        let world = s.app.world_mut();
+        let mut names = world.query::<(Entity, &Name)>();
+        names
+            .iter(world)
+            .find(|(_, n)| n.as_str() == "Cube")
+            .unwrap()
+            .0
+    };
+    s.settle();
+    assert_eq!(s.color_at(middle), [255, 0, 0, 255]);
+    assert_eq!(s.color_at(upper), [0, 0, 255, 255]);
+    for side in SIDES {
+        assert_eq!(s.color_at(side * 0.75), WHITE);
+    }
+    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(path.with_file_name(format!(
+        ".{}.lock",
+        path.file_name().unwrap().to_string_lossy()
+    )));
+}
+
+#[test]
+fn projection_first_then_direct_paint_keeps_both() {
+    let mut s = Studio::new();
+    s.send(UiToBevy::SetEditMode {
+        mode: EditMode::Paint,
+    });
+    s.settle();
+    s.paint(PaintCommand::SetTarget {
+        target: PaintTarget::Canvas,
+    });
+    s.settle();
+    let canvas = s
+        .app
+        .world()
+        .resource::<ActiveCanvasPlane>()
+        .entity
+        .unwrap();
+    s.app
+        .world_mut()
+        .entity_mut(canvas)
+        .insert(Transform::from_xyz(0., 0., 1.5));
+    let id = s.app.world().get::<CanvasPlane>(canvas).unwrap().plane_id;
+    {
+        let mut painting = s.app.world_mut().resource_mut::<PaintingResource>();
+        let layers = &mut painting.get_pipeline_mut(id).unwrap().layers;
+        let layer = layers.active_layer_mut().unwrap();
+        layer.surface.surface_mut().clear([0., 0., 1., 1.]);
+    }
+    s.settle();
+    s.paint(PaintCommand::ProjectToScene);
+    s.settle();
+    let middle = Vec3::new(0., 0., 0.75);
+    let upper = Vec3::new(0., 0.4, 0.75);
+    assert_eq!(s.color_at(middle), [0, 0, 255, 255]);
+    for side in SIDES {
+        assert_eq!(
+            s.color_at(side * 0.75),
+            WHITE,
+            "{side} is hidden from the canvas"
+        );
+    }
+    s.paint(PaintCommand::SetTarget {
+        target: PaintTarget::DirectUv,
+    });
+    s.settle();
+    s.paint(PaintCommand::SetBrushSize { size: 20. });
+    s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+    s.paint(PaintCommand::SetBrushOpacity { opacity: 1. });
+    s.paint(PaintCommand::SetBrushColor {
+        color: [1., 0., 0., 1.],
+    });
+    s.drag(500.);
+    assert_eq!(s.color_at(middle), [255, 0, 0, 255]);
+    assert_eq!(s.color_at(upper), [0, 0, 255, 255]);
+}
+
+#[test]
+fn paint_mode_opens_ready_to_use_every_time() {
+    let mut s = Studio::new();
+    for visit in 1..=3 {
+        s.send(UiToBevy::SetEditMode {
+            mode: EditMode::Paint,
+        });
+        s.settle();
+        assert_eq!(
+            s.app.world().resource::<PaintMode>().target,
+            PaintTarget::DirectUv,
+            "visit {visit}"
+        );
+        s.send(UiToBevy::SetEditMode {
+            mode: EditMode::None,
+        });
+        s.settle();
+        assert!(!s.app.world().resource::<PaintMode>().active);
+    }
+}
+
+#[test]
+fn a_press_beside_an_object_paints_from_its_edge_as_one_stroke() {
+    let mut s = Studio::new();
+    s.send(UiToBevy::SetEditMode {
+        mode: EditMode::Paint,
+    });
+    s.settle();
+    s.paint(PaintCommand::SetBrushSize { size: 20. });
+    s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+    s.paint(PaintCommand::SetBrushOpacity { opacity: 1. });
+    s.paint(PaintCommand::SetBrushColor {
+        color: [1., 0., 0., 1.],
+    });
+    // Nothing is reached, so nothing is painted and no stroke is left open.
+    s.drag_through(500., &[20., 60., 100.]);
+    assert_eq!(s.color_at(Vec3::new(0., 0., 0.75)), WHITE);
+    // The front spans about 221 to 779 pixels. One fast move crosses all of it.
+    s.drag_through(500., &[100., 900.]);
+    for x in [-0.73, 0., 0.73] {
+        assert_eq!(
+            s.color_at(Vec3::new(x, 0., 0.75)),
+            [255, 0, 0, 255],
+            "{x} is on the path"
+        );
+    }
+    let id = s.app.world().get::<PaintableMesh>(s.cube).unwrap().mesh_id;
+    let painted = s.app.world().resource::<MeshPaintingResource>();
+    assert!(!painted.has_active_stroke());
+    assert_eq!(painted.undo_count(id), 1);
+}
+
+#[test]
+fn a_press_on_the_floor_paints_the_object_the_drag_reaches() {
+    let mut s = Studio::new();
+    let floor = s
+        .app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(50., 50., 0.1));
+    let material = s
+        .app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    // Scenery is not selectable and cannot be painted.
+    s.app.world_mut().spawn((
+        Mesh3d(floor),
+        MeshMaterial3d(material),
+        Transform::from_xyz(0., 0., -2.),
+        Visibility::Visible,
+    ));
+    s.send(UiToBevy::SetEditMode {
+        mode: EditMode::Paint,
+    });
+    s.settle();
+    s.paint(PaintCommand::SetBrushColor {
+        color: [1., 0., 0., 1.],
+    });
+    // Pointer events arrive over several frames.
+    let window = s.window;
+    let at = |x: f32| {
+        WindowEvent::CursorMoved(CursorMoved {
+            window,
+            position: Vec2::new(x, 500.),
+            delta: None,
+        })
+    };
+    let button = |state| {
+        WindowEvent::MouseButtonInput(MouseButtonInput {
+            button: MouseButton::Left,
+            state,
+            window,
+        })
+    };
+    s.events(vec![at(60.), button(ButtonState::Pressed)]);
+    let notice = |s: &Studio| s.app.world().resource::<PaintMode>().target_notice.clone();
+    assert_eq!(notice(&s), None, "the drag may still reach an object");
+    for x in [120., 300., 500.] {
+        s.events(vec![at(x)]);
+        s.app.update();
+    }
+    s.events(vec![button(ButtonState::Released)]);
+    s.settle();
+    assert_eq!(s.color_at(Vec3::new(0., 0., 0.75)), [255, 0, 0, 255]);
+    assert_eq!(notice(&s), None);
+    // A press that stays on the scenery explains why nothing happens.
+    s.events(vec![at(60.), button(ButtonState::Pressed)]);
+    s.events(vec![button(ButtonState::Released)]);
+    s.settle();
+    assert!(notice(&s).unwrap().contains("scene setup"));
+}

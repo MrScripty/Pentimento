@@ -91,6 +91,7 @@ pub(crate) fn dispatch_ui_commands(
             | UiToBevy::ProjectCommand(_)
             | UiToBevy::SculptCommand(_)
             | UiToBevy::RequestBrushState
+            | UiToBevy::SetEditMode { .. }
             | UiToBevy::SetUiInputCapture { .. }
             | UiToBevy::UiDirty
             | UiToBevy::LayoutUpdate(_)

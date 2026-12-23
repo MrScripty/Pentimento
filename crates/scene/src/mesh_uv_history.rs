@@ -2,18 +2,93 @@
 use std::collections::VecDeque;
 
 pub(crate) const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+const TILE: u32 = 64;
+
+struct UvPatch {
+    region: (u32, u32, u32, u32),
+    before: Vec<[f32; 4]>,
+    after: Vec<[f32; 4]>,
+}
+/// One stroke, holding only the atlas tiles it changed.
 pub(crate) struct UvEntry {
     pub mesh_id: u32,
-    pub dimensions: (u32, u32),
     pub before_bound: bool,
     pub after_bound: bool,
-    pub before: Vec<[f32; 4]>,
-    pub after: Vec<[f32; 4]>,
+    dimensions: (u32, u32),
+    patches: Vec<UvPatch>,
 }
 impl UvEntry {
-    fn bytes(&self) -> usize {
-        (self.before.len() + self.after.len()) * 16
+    pub fn capture(
+        mesh_id: u32,
+        dimensions: (u32, u32),
+        before: &[[f32; 4]],
+        after: &[[f32; 4]],
+        before_bound: bool,
+    ) -> Self {
+        let (width, height) = dimensions;
+        let mut patches = Vec::new();
+        for y in (0..height).step_by(TILE as usize) {
+            for x in (0..width).step_by(TILE as usize) {
+                let region = (x, y, TILE.min(width - x), TILE.min(height - y));
+                let old = read(before, width, region);
+                let new = read(after, width, region);
+                if !same_pixels(&old, &new) {
+                    patches.push(UvPatch {
+                        region,
+                        before: old,
+                        after: new,
+                    });
+                }
+            }
+        }
+        Self {
+            mesh_id,
+            before_bound,
+            after_bound: true,
+            dimensions,
+            patches,
+        }
     }
+    pub fn bytes(&self) -> usize {
+        self.patches
+            .iter()
+            .map(|p| (p.before.len() + p.after.len()) * 16)
+            .sum()
+    }
+    /// Swap this stroke in or out. Refuses, changing nothing, when the pixels it
+    /// would replace are not the ones it left behind.
+    pub fn exchange(&self, atlas: &mut painting::TiledSurface, redo: bool) -> bool {
+        let (width, height) = self.dimensions;
+        if (atlas.surface().width, atlas.surface().height) != (width, height) {
+            return false;
+        }
+        let pixels = atlas.surface().pixels();
+        if !self.patches.iter().all(|p| {
+            let expected = if redo { &p.before } else { &p.after };
+            same_pixels(&read(pixels, width, p.region), expected)
+        }) {
+            return false;
+        }
+        for patch in &self.patches {
+            let (x, y, w, h) = patch.region;
+            let source = if redo { &patch.after } else { &patch.before };
+            let pixels = atlas.surface_mut().pixels_mut();
+            for (row, source) in source.chunks_exact(w as usize).enumerate() {
+                let start = (y as usize + row) * width as usize + x as usize;
+                pixels[start..start + w as usize].copy_from_slice(source);
+            }
+            atlas.mark_region_dirty(x, y, w, h);
+        }
+        true
+    }
+}
+fn read(pixels: &[[f32; 4]], width: u32, (x, y, w, h): (u32, u32, u32, u32)) -> Vec<[f32; 4]> {
+    (y..y + h)
+        .flat_map(|y| {
+            let start = y as usize * width as usize + x as usize;
+            pixels[start..start + w as usize].iter().copied()
+        })
+        .collect()
 }
 #[derive(Default)]
 pub(crate) struct UvHistory {

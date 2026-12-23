@@ -44,12 +44,25 @@ pub(crate) fn brush(world: &World) -> Option<PaintBrushValue> {
         blend_mode: r.blend_mode,
     })
 }
+/// Change the current target's brush. Canvas and 3D brushes keep their own size
+/// and tip, because their units differ, but the painter works with one color.
 pub(crate) fn set_brush(world: &mut World, brush: PaintBrushValue) -> Result<(), String> {
+    #[cfg(feature = "mesh_painting")]
+    {
+        let color = brush.brush_color;
+        if is_direct(world) {
+            if let Some(mut canvas) = world.get_resource_mut::<crate::PaintingResource>() {
+                canvas.set_brush_color(color);
+            }
+        } else if let Some(mut direct) = world.get_resource_mut::<crate::MeshPaintingResource>() {
+            direct.set_brush_color(color);
+        }
+    }
     #[cfg(feature = "mesh_painting")]
     if is_direct(world) {
         let mut r = world
             .get_resource_mut::<crate::MeshPaintingResource>()
-            .ok_or("DirectUV brushes are unavailable")?;
+            .ok_or("3D paint brushes are unavailable")?;
         r.set_brush_preset(brush.brush_preset);
         r.set_brush_color(brush.brush_color);
         r.set_blend_mode(brush.blend_mode);
@@ -120,22 +133,29 @@ pub(crate) fn admitted(world: &World, entity: Entity) -> bool {
             .get_resource::<crate::MeshPaintingResource>()
             .is_some_and(|r| r.history_conflicted(p.mesh_id))
 }
+/// Object to start with: the last painted one, then the selection. `None` lets the
+/// user simply paint on whatever they press.
 #[cfg(feature = "mesh_painting")]
-fn candidate(world: &mut World) -> Option<Entity> {
+fn candidate(world: &mut World) -> Result<Option<Entity>, String> {
     if let Some(e) = world
         .get_resource::<crate::PaintMode>()
         .and_then(|p| p.direct_target)
-        .filter(|e| admitted(world, *e))
+        .filter(|e| crate::paint_receivers::eligible(world, *e))
+        && crate::paint_receivers::prepare(world, e).is_ok()
     {
-        return Some(e);
+        return Ok(Some(e));
     }
     #[cfg(feature = "selection")]
-    if let Some(e) = world
-        .query_filtered::<Entity, With<crate::Selected>>()
-        .iter(world)
-        .find(|e| admitted(world, *e))
     {
-        return Some(e);
+        let selected: Vec<_> = world
+            .query_filtered::<Entity, With<crate::Selected>>()
+            .iter(world)
+            .collect();
+        for entity in selected {
+            if crate::paint_receivers::eligible(world, entity) {
+                return crate::paint_receivers::prepare(world, entity).map(|()| Some(entity));
+            }
+        }
     }
     let mut meshes: Vec<_> = world
         .query::<(Entity, &crate::PaintableMesh)>()
@@ -143,10 +163,14 @@ fn candidate(world: &mut World) -> Option<Entity> {
         .map(|(e, p)| (p.mesh_id, e))
         .collect();
     meshes.sort_by_key(|(id, _)| *id);
-    meshes
-        .into_iter()
-        .map(|(_, e)| e)
-        .find(|e| admitted(world, *e))
+    if let Some((_, entity)) = meshes.into_iter().find(|(_, e)| admitted(world, *e)) {
+        return Ok(Some(entity));
+    }
+    if crate::paint_receivers::any_eligible(world) {
+        Ok(None)
+    } else {
+        Err("There is no object to paint on. Add an object to the scene first.".into())
+    }
 }
 pub(crate) fn set_target(world: &mut World, target: PaintTarget) {
     if crate::brush_presets::active(world)
@@ -167,6 +191,7 @@ pub(crate) fn set_target(world: &mut World, target: PaintTarget) {
         error(world, "Enter paint mode before choosing a painting target.");
         return;
     }
+    let color = brush(world).map(|b| b.brush_color);
     if target == PaintTarget::DirectUv {
         if world
             .get_resource::<Messages<crate::ProjectionEvent>>()
@@ -180,12 +205,12 @@ pub(crate) fn set_target(world: &mut World, target: PaintTarget) {
         }
         #[cfg(feature = "mesh_painting")]
         {
-            let Some(entity) = candidate(world) else {
-                error(
-                    world,
-                    "No supported DirectUV receiver is ready. Use a UV-mapped mesh with an owned RGBA8 sRGB appearance; PTex and mixed projection ownership are unsupported.",
-                );
-                return;
+            let entity = match candidate(world) {
+                Ok(entity) => entity,
+                Err(message) => {
+                    error(world, message);
+                    return;
+                }
             };
             let canvas = world
                 .get_resource::<crate::ActiveCanvasPlane>()
@@ -212,23 +237,57 @@ pub(crate) fn set_target(world: &mut World, target: PaintTarget) {
                 p.direct_camera_locked = locked;
             }
             p.target = target;
-            p.direct_target = Some(entity);
+            p.direct_target = entity;
             p.sample_color = false;
             p.target_notice = None;
+            carry_color(world, color);
             crate::brush_presets::clear_paint_selection(world);
             return;
         }
         #[cfg(not(feature = "mesh_painting"))]
         {
-            error(
-                world,
-                "DirectUV painting is unavailable in this renderer build.",
-            );
+            error(world, "3D painting is unavailable in this renderer build.");
             return;
         }
     }
     restore_canvas(world);
+    carry_color(world, color);
     crate::brush_presets::clear_paint_selection(world);
+    open_canvas(world);
+}
+/// A color sampled from the canvas is not set through `set_brush`.
+fn carry_color(world: &mut World, color: Option<[f32; 4]>) {
+    let (Some(color), Some(mut brush)) = (color, brush(world)) else {
+        return;
+    };
+    if brush.brush_color != color {
+        brush.brush_color = color;
+        // Refused only while a stroke is active, which was excluded above.
+        let _ = set_brush(world, brush);
+    }
+}
+/// The canvas route needs a canvas: use the one in the scene or lay out a new one.
+fn open_canvas(world: &mut World) {
+    if world
+        .get_resource::<crate::ActiveCanvasPlane>()
+        .is_none_or(|a| a.entity.is_some())
+    {
+        return;
+    }
+    let existing = world
+        .query::<(Entity, &crate::CanvasPlane)>()
+        .iter(world)
+        .max_by_key(|(_, plane)| plane.plane_id)
+        .map(|(entity, _)| entity);
+    if let Some(mut events) = world.get_resource_mut::<Messages<crate::CanvasPlaneEvent>>() {
+        events.write(match existing {
+            Some(entity) => crate::CanvasPlaneEvent::Select(entity),
+            None => crate::CanvasPlaneEvent::CreateInFrontOfCamera {
+                width: 1024,
+                height: 1024,
+            },
+        });
+    }
 }
 /// Return saved view properties to their original owner, including ordinary mode exit.
 pub(crate) fn restore_canvas(world: &mut World) {
@@ -301,7 +360,7 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
     if crate::brush_presets::active(world) {
         error(
             world,
-            "Finish or cancel the current DirectUV stroke before editing its brush or history.",
+            "Finish or cancel the current stroke before changing its brush or history.",
         );
         return true;
     }
@@ -322,10 +381,7 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
                 if restored {
                     world.resource_mut::<crate::PaintMode>().target_notice = None;
                 } else {
-                    error(
-                        world,
-                        "DirectUV history is unavailable or conflicted. Wait for display settlement, or reopen the owned project.",
-                    );
+                    error(world, "There is nothing to undo or redo on this object.");
                 }
             }
             true
@@ -344,7 +400,7 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
         | PaintCommand::RenameLayer { .. } => {
             error(
                 world,
-                "This control belongs to Canvas projection. Choose Canvas projection to use its source layers and sampler.",
+                "This control belongs to Canvas painting. Switch to Canvas to use its layers and color sampler.",
             );
             true
         }
@@ -365,10 +421,7 @@ pub(crate) fn status(world: &mut World) -> PaintTargetState {
             .uv_layers
             .as_ref()
             .is_some_and(|s| s.active && !s.projection_preview);
-        state.direct_available = world
-            .query::<(&crate::PaintableMesh, &crate::MeshPaintTexture)>()
-            .iter(world)
-            .any(|(p, _)| matches!(p.storage_mode, painting::MeshStorageMode::UvAtlas { .. }));
+        state.direct_available = crate::paint_receivers::any_eligible(world);
         let entity = world
             .get_resource::<crate::PaintMode>()
             .and_then(|p| p.direct_target);
@@ -390,11 +443,8 @@ pub(crate) fn status(world: &mut World) -> PaintTargetState {
                     });
             state.limit_bytes = r.history_limit_bytes();
             state.evicted_strokes = r.evicted_history_strokes();
-            if entity
-                .and_then(|e| world.get::<crate::PaintableMesh>(e))
-                .is_some_and(|p| r.history_conflicted(p.mesh_id))
-            {
-                state.notice=Some("DirectUV ownership changed. Reopen the owned project before editing this receiver.".into());
+            if entity.is_some_and(|e| crate::uv_layer_scene::conflicted(world, e)) {
+                state.notice=Some("This object's paint was changed outside the painting tools. Reopen the project to edit it.".into());
             }
         }
     }

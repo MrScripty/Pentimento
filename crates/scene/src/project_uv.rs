@@ -8,6 +8,7 @@ pub(crate) struct DirectUvDocument {
     pub width: u32,
     pub height: u32,
     pub seam_padding: u32,
+    #[serde(with = "painting::pixel_codec")]
     pub pixels: Vec<[f32; 4]>,
     pub display_bound: bool,
     pub original_linear_color: [f32; 4],

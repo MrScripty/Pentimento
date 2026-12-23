@@ -12,9 +12,13 @@ use painting::BrushPreset;
 use painting::mesh_surface::{MeshPtexSurface, MeshUvSurface};
 use painting::types::{BlendMode, MeshHit, MeshStorageMode};
 use painting::uv_layers::UvPaintTarget;
+use painting::{SurfaceAtlas, SurfaceBrush, SurfacePaint, SurfacePoint, SurfaceStroke};
+use std::sync::Arc;
 
 use crate::mesh_paint_mode::{MeshPaintEvent, PaintableMesh};
 use crate::mesh_uv_history::{UvEntry, UvHistory, same_pixels};
+use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
+use crate::surface_cache::SurfaceCache;
 
 struct UvProjectionPreview {
     mesh_id: u32,
@@ -31,8 +35,10 @@ struct ActiveMeshStroke {
     before_bound: bool,
     layer: Option<u32>,
     target: UvPaintTarget,
-    brush: painting::brush::BrushEngine,
-    last_face: Option<u32>,
+    preset: BrushPreset,
+    path: SurfaceStroke,
+    /// Object geometry for the whole stroke; edits to it end the stroke.
+    surface: Option<(Arc<SurfaceAtlas>, Mat3)>,
     color: [f32; 4],
     blend: BlendMode,
 }
@@ -71,6 +77,9 @@ pub struct MeshPaintingResource {
     image_tick: Option<bevy::ecs::change_detection::Tick>,
     image_conflicts: HashSet<u32>,
     display_bound: HashMap<u32, bool>,
+    /// Mesh contents that each object's undo history was painted on.
+    painted_geometry: HashMap<u32, u64>,
+    surface_brush: SurfaceBrush,
 }
 
 impl Default for MeshPaintingResource {
@@ -104,6 +113,8 @@ impl MeshPaintingResource {
             image_tick: None,
             image_conflicts: HashSet::new(),
             display_bound: HashMap::new(),
+            painted_geometry: HashMap::new(),
+            surface_brush: SurfaceBrush::default(),
         }
     }
 
@@ -494,16 +505,10 @@ impl MeshPaintingResource {
         let Some(index) = stack.iter().rposition(|e| e.mesh_id == id) else {
             return false;
         };
-        let entry = &stack[index];
-        let Some(surface) = self.uv_surfaces.get(&id) else {
+        let Some(surface) = self.uv_surfaces.get_mut(&id) else {
             return false;
         };
-        if surface.dimensions() != entry.dimensions
-            || !same_pixels(
-                surface.atlas.surface().pixels(),
-                if redo { &entry.before } else { &entry.after },
-            )
-        {
+        if !stack[index].exchange(&mut surface.atlas, redo) {
             self.history.clear_mesh(id);
             return false;
         }
@@ -513,15 +518,6 @@ impl MeshPaintingResource {
             self.history.undo.remove(index)
         }
         .unwrap();
-        let surface = self.uv_surfaces.get_mut(&id).unwrap();
-        surface
-            .atlas
-            .surface_mut()
-            .pixels_mut()
-            .copy_from_slice(if redo { &entry.after } else { &entry.before });
-        surface
-            .atlas
-            .mark_region_dirty(0, 0, entry.dimensions.0, entry.dimensions.1);
         self.display_bound.insert(
             id,
             if redo {
@@ -583,7 +579,6 @@ impl MeshPaintingResource {
             self.brush_color
         };
         self.active_stroke = Some(ActiveMeshStroke {
-            last_face: None,
             entity,
             mesh_id: paintable.mesh_id,
             before,
@@ -593,7 +588,9 @@ impl MeshPaintingResource {
                 .uv_layers
                 .get(&paintable.mesh_id)
                 .map(|l| l.document().active_layer),
-            brush: painting::brush::BrushEngine::new(self.brush_preset.clone()),
+            preset: self.brush_preset.clone(),
+            path: SurfaceStroke::default(),
+            surface: None,
             target,
             color,
             blend: self.blend_mode,
@@ -660,18 +657,17 @@ impl MeshPaintingResource {
             self.sync_active_layer(active.mesh_id);
             return;
         }
-        let after = surface.atlas.surface().pixels().to_vec();
+        let entry = UvEntry::capture(
+            active.mesh_id,
+            active.dimensions,
+            &before,
+            surface.atlas.surface().pixels(),
+            active.before_bound,
+        );
         self.discard_uv_redo();
-        self.history.reserve(before.len() * 32);
+        self.history.reserve(entry.bytes());
         self.display_bound.insert(active.mesh_id, true);
-        self.history.undo.push_back(UvEntry {
-            mesh_id: active.mesh_id,
-            dimensions: active.dimensions,
-            before_bound: active.before_bound,
-            after_bound: true,
-            before,
-            after,
-        });
+        self.history.undo.push_back(entry);
         self.trim_shared_history(active.mesh_id);
     }
 }
@@ -697,16 +693,18 @@ pub struct MeshPaintingSystemPlugin;
 
 impl Plugin for MeshPaintingSystemPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MeshPaintingResource>().add_systems(
-            Update,
-            (
-                setup_mesh_paint_textures,
-                sync_mesh_paint_owners,
-                process_mesh_paint_events,
-                upload_mesh_dirty_tiles,
-            )
-                .chain(),
-        );
+        app.init_resource::<MeshPaintingResource>()
+            .init_resource::<SurfaceCache>()
+            .add_systems(
+                Update,
+                (
+                    setup_mesh_paint_textures,
+                    sync_mesh_paint_owners,
+                    process_mesh_paint_events,
+                    upload_mesh_dirty_tiles,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -746,9 +744,49 @@ fn exchange_mesh_paint(world: &mut World, entity: Entity, redo: bool) -> bool {
     if redo { r.redo(id) } else { r.undo(id) }
 }
 
-/// Conservative conflict admission: any mutation of mesh assets invalidates local
-/// DirectUV history. Entity/storage/texture replacement and duplicate IDs also
-/// invalidate it. This uses Bevy change ticks, with no geometry hash collision.
+/// Objects whose geometry or UVs no longer match their undo history. Bevy marks
+/// all mesh assets changed together, so contents decide: adding or sculpting one
+/// object must not discard paint history of another.
+fn reshaped_meshes(world: &mut World, owners: &HashMap<u32, MeshOwner>) -> Vec<u32> {
+    if world.get_resource::<Assets<Mesh>>().is_none() {
+        return Vec::new();
+    }
+    let painted: Vec<_> = {
+        let r = world.resource::<MeshPaintingResource>();
+        owners
+            .iter()
+            .filter(|(id, _)| {
+                r.undo_count(**id) + r.redo_count(**id) > 0
+                    || r.active_stroke.as_ref().is_some_and(|s| s.mesh_id == **id)
+            })
+            .map(|(id, owner)| (*id, owner.mesh, r.painted_geometry.get(id).copied()))
+            .collect()
+    };
+    world.init_resource::<SurfaceCache>();
+    let current: Vec<_> = world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+        let meshes = world.resource_ref::<Assets<Mesh>>();
+        painted
+            .into_iter()
+            .map(|(id, mesh, known)| (id, known, cache.contents(&meshes, mesh)))
+            .collect()
+    });
+    let mut r = world.resource_mut::<MeshPaintingResource>();
+    let mut reshaped = Vec::new();
+    for (id, known, contents) in current {
+        match (known, contents) {
+            (Some(known), Some(contents)) if known == contents => {}
+            // Layer metadata edits create history before any stroke has.
+            (None, Some(contents)) => {
+                r.painted_geometry.insert(id, contents);
+            }
+            _ => reshaped.push(id),
+        }
+    }
+    reshaped
+}
+
+/// Conservative conflict admission: a changed mesh invalidates that object's local
+/// history. Entity/storage/texture replacement and duplicate IDs also invalidate it.
 pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
     let tick = world
         .get_resource_ref::<Assets<Mesh>>()
@@ -822,19 +860,19 @@ pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
             blocked.insert(p.mesh_id);
         }
     }
+    let reshaped = if world.resource::<MeshPaintingResource>().mesh_tick != tick {
+        reshaped_meshes(world, &owners)
+    } else {
+        Vec::new()
+    };
     let mut r = world.resource_mut::<MeshPaintingResource>();
     if external_images {
         r.image_conflicts.extend(blocked.iter().copied());
     }
     blocked.extend(r.image_conflicts.iter().copied());
-    if r.mesh_tick.is_some() && tick != r.mesh_tick {
-        r.history.undo.clear();
-        r.history.redo.clear();
-        for layers in r.uv_layers.values_mut() {
-            layers.clear_history();
-        }
-        r.active_stroke = None;
-        r.display_bound.clear();
+    for id in reshaped {
+        r.invalidate_mesh(id);
+        r.painted_geometry.remove(&id);
     }
     let invalid: Vec<_> = r
         .owners
@@ -989,8 +1027,9 @@ fn apply_mesh_paint_events(
     mut mesh_paint_events: MessageReader<MeshPaintEvent>,
     mut painting_res: ResMut<MeshPaintingResource>,
     mesh_query: Query<(&PaintableMesh, &MeshPaintTexture)>,
-    geometry: Query<&Mesh3d>,
+    geometry: Query<(&Mesh3d, &GlobalTransform)>,
     meshes: Res<Assets<Mesh>>,
+    mut cache: ResMut<SurfaceCache>,
 ) {
     for event in mesh_paint_events.read() {
         match event {
@@ -1014,59 +1053,58 @@ fn apply_mesh_paint_events(
                 if !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
                     continue;
                 }
-                info!(
+                debug!(
                     "Mesh stroke start: mesh_id={}, stroke_id={}",
                     mesh_id, stroke_id
                 );
-                if let Ok((paintable, texture)) = mesh_query.get(*mesh_entity)
-                    && paintable.mesh_id == *mesh_id
-                    && painting_res.begin(*mesh_entity, paintable, texture.has_paint)
+                let Ok((paintable, texture)) = mesh_query.get(*mesh_entity) else {
+                    continue;
+                };
+                if paintable.mesh_id != *mesh_id
+                    || !painting_res.begin(*mesh_entity, paintable, texture.has_paint)
                 {
-                    apply_dab_to_mesh(&mut painting_res, &mesh_query, *mesh_entity, hit, pressure);
-                    painting_res.active_stroke.as_mut().unwrap().last_face = Some(hit.face_id);
+                    continue;
                 }
+                if let MeshStorageMode::UvAtlas { resolution } = paintable.storage_mode
+                    && let Ok((mesh, transform)) = geometry.get(*mesh_entity)
+                {
+                    if let Some(contents) = cache.contents(&meshes, mesh.0.id()) {
+                        painting_res.painted_geometry.insert(*mesh_id, contents);
+                    }
+                    painting_res.active_stroke.as_mut().unwrap().surface = cache
+                        .atlas(&meshes, mesh.0.id(), resolution)
+                        .map(|atlas| (atlas, Mat3::from(transform.affine().matrix3)));
+                }
+                painting_res.apply_stroke_input(hit, pressure);
             }
             MeshPaintEvent::StrokeMove {
                 hit,
                 pressure,
                 speed: _,
             } => {
-                if let Some(active) = painting_res.active_stroke.as_ref() {
-                    let entity = active.entity;
-                    let id = active.mesh_id;
-                    if mesh_query.get(entity).is_ok_and(|(p, _)| p.mesh_id == id) {
-                        let continuous = active.last_face.is_some_and(|previous| {
-                            geometry
-                                .get(entity)
-                                .ok()
-                                .and_then(|h| meshes.get(&h.0))
-                                .is_some_and(|mesh| {
-                                    uv_faces_continuous(mesh, previous, hit.face_id)
-                                })
-                        });
-                        let active = painting_res.active_stroke.as_mut().unwrap();
-                        if !continuous {
-                            active.brush.begin_stroke();
-                        }
-                        active.last_face = Some(hit.face_id);
-                        apply_dab_for_move(&mut painting_res, id, hit, *pressure);
-                    } else {
-                        painting_res.finish(true);
-                    }
+                let Some(active) = painting_res.active_stroke.as_ref() else {
+                    continue;
+                };
+                if mesh_query
+                    .get(active.entity)
+                    .is_ok_and(|(p, _)| p.mesh_id == active.mesh_id)
+                {
+                    painting_res.apply_stroke_input(hit, *pressure);
+                } else {
+                    painting_res.finish(true);
                 }
             }
             MeshPaintEvent::StrokeEnd => {
                 painting_res.finish(false);
-                info!("Mesh stroke end");
+                debug!("Mesh stroke end");
             }
             MeshPaintEvent::StrokeCancel => {
                 painting_res.finish(true);
-                info!("Mesh stroke cancelled");
+                debug!("Mesh stroke cancelled");
             }
             MeshPaintEvent::StrokeBreak => {
                 if let Some(active) = painting_res.active_stroke.as_mut() {
-                    active.brush.begin_stroke();
-                    active.last_face = None;
+                    active.path.lift();
                 }
             }
             MeshPaintEvent::History { mesh_entity, redo } => {
@@ -1082,183 +1120,67 @@ fn apply_mesh_paint_events(
     }
 }
 
-/// Interpolation is admitted only within one face or across an exact shared UV edge.
-/// Duplicated seam vertices may share positions; their UV endpoints must also match.
-pub(crate) fn uv_faces_continuous(mesh: &Mesh, before: u32, after: u32) -> bool {
-    if before == after {
-        return true;
-    }
-    use bevy::mesh::{Indices, VertexAttributeValues};
-    let Some(VertexAttributeValues::Float32x3(positions)) =
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return false;
-    };
-    let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {
-        return false;
-    };
-    let index = |n: usize| -> Option<usize> {
-        match mesh.indices() {
-            Some(Indices::U32(v)) => v.get(n).map(|i| *i as usize),
-            Some(Indices::U16(v)) => v.get(n).map(|i| *i as usize),
-            None => (n < positions.len()).then_some(n),
+impl MeshPaintingResource {
+    /// Extend the active stroke to a surface point.
+    fn apply_stroke_input(&mut self, hit: &MeshHit, pressure: f32) {
+        if !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
+            return;
         }
-    };
-    let vertices = |face: u32| -> Option<Vec<([f32; 3], [f32; 2])>> {
-        (0..3)
-            .map(|offset| {
-                let i = index(face as usize * 3 + offset)?;
-                Some((*positions.get(i)?, *uvs.get(i)?))
-            })
-            .collect()
-    };
-    let (Some(a), Some(b)) = (vertices(before), vertices(after)) else {
-        return false;
-    };
-    a.iter().filter(|v| b.contains(v)).count() >= 2
-}
-
-/// Apply a dab to a mesh surface based on hit data.
-fn apply_dab_to_mesh(
-    painting_res: &mut MeshPaintingResource,
-    mesh_query: &Query<(&PaintableMesh, &MeshPaintTexture)>,
-    mesh_entity: Entity,
-    hit: &MeshHit,
-    pressure: f32,
-) {
-    let Ok((paintable, _)) = mesh_query.get(mesh_entity) else {
-        return;
-    };
-
-    if hit
-        .uv
-        .is_some_and(|uv| !uv.is_finite() || uv.min_element() < 0.0 || uv.max_element() > 1.0)
-    {
-        return;
-    }
-    let brush_size = painting_res.brush_preset.base_size;
-    let color = painting_res.brush_color;
-    let opacity = painting_res.brush_preset.opacity;
-    let hardness = painting_res.brush_preset.hardness;
-    let blend_mode = painting_res.blend_mode;
-
-    match paintable.storage_mode {
-        MeshStorageMode::UvAtlas { .. } => {
-            apply_uv_input(painting_res, paintable.mesh_id, hit, pressure);
-        }
-        MeshStorageMode::Ptex { face_resolution } => {
-            let surface =
-                painting_res.get_or_create_ptex_surface(paintable.mesh_id, face_resolution);
-
-            // Convert barycentric to face-local coordinates
-            let local_coords = Vec2::new(
-                hit.barycentric.x * face_resolution as f32,
-                hit.barycentric.y * face_resolution as f32,
-            );
-
-            surface.apply_dab(
-                hit.face_id,
-                local_coords,
-                brush_size,
-                color,
-                opacity,
-                hardness,
-                blend_mode,
-            );
-        }
-    }
-}
-
-/// Apply a dab for stroke move event.
-fn apply_dab_for_move(
-    painting_res: &mut MeshPaintingResource,
-    mesh_id: u32,
-    hit: &MeshHit,
-    pressure: f32,
-) {
-    if !pressure.is_finite()
-        || !(0.0..=1.0).contains(&pressure)
-        || hit
-            .uv
-            .is_some_and(|uv| !uv.is_finite() || uv.min_element() < 0.0 || uv.max_element() > 1.0)
-    {
-        return;
-    }
-    let brush_size = painting_res.brush_preset.size_for_pressure(pressure);
-    let color = painting_res.brush_color;
-    let opacity = painting_res.brush_preset.opacity;
-    let hardness = painting_res.brush_preset.hardness;
-    let blend_mode = painting_res.blend_mode;
-
-    if painting_res.uv_surfaces.contains_key(&mesh_id) {
-        apply_uv_input(painting_res, mesh_id, hit, pressure);
-        return;
-    }
-    // Try Ptex surface
-    if let Some(surface) = painting_res.get_ptex_surface_mut(mesh_id) {
-        let face_resolution = surface.default_resolution;
-        let local_coords = Vec2::new(
-            hit.barycentric.x * face_resolution as f32,
-            hit.barycentric.y * face_resolution as f32,
-        );
-
-        surface.apply_dab(
-            hit.face_id,
-            local_coords,
-            brush_size,
-            color,
-            opacity,
-            hardness,
-            blend_mode,
-        );
-    }
-}
-
-fn apply_uv_input(r: &mut MeshPaintingResource, id: u32, hit: &MeshHit, pressure: f32) {
-    let Some(uv) = hit
-        .uv
-        .filter(|uv| uv.is_finite() && uv.min_element() >= 0.0 && uv.max_element() <= 1.0)
-    else {
-        return;
-    };
-    let Some(active) = r.active_stroke.as_mut().filter(|a| a.mesh_id == id) else {
-        return;
-    };
-    let (w, h) = active.dimensions;
-    let dabs = active
-        .brush
-        .stroke_to(uv.x * w as f32, (1.0 - uv.y) * h as f32, pressure);
-    let color = active.color;
-    let blend = active.blend;
-    let Some(surface) = r.uv_surfaces.get_mut(&id) else {
-        return;
-    };
-    for dab in dabs {
-        let apply = if r.uv_layers.contains_key(&id) {
-            painting::tiles::TiledSurface::apply_dab_ellipse_uv
-        } else {
-            painting::tiles::TiledSurface::apply_dab_ellipse
+        let Some(active) = self.active_stroke.as_mut() else {
+            return;
         };
-        apply(
-            &mut surface.atlas,
-            dab.x,
-            dab.y,
-            dab.size / 2.0,
-            color,
-            dab.opacity,
-            dab.hardness,
-            blend,
-            0.0,
-            1.0,
-        );
+        let id = active.mesh_id;
+        let Some((atlas, linear)) = active.surface.clone() else {
+            // Per-face storage has no atlas and is not displayed.
+            if let Some(surface) = self.ptex_surfaces.get_mut(&id) {
+                let resolution = surface.default_resolution as f32;
+                surface.apply_dab(
+                    hit.face_id,
+                    Vec2::new(hit.barycentric.x, hit.barycentric.y) * resolution,
+                    active.preset.size_for_pressure(pressure),
+                    active.color,
+                    active.preset.opacity,
+                    active.preset.hardness,
+                    active.blend,
+                );
+            }
+            return;
+        };
+        let mesh = atlas.mesh().clone();
+        if hit.face_id as usize >= mesh.face_count() || !hit.barycentric.is_finite() {
+            return;
+        }
+        let weights = hit.barycentric.max(Vec3::ZERO);
+        let weights = weights / weights.element_sum().max(f32::MIN_POSITIVE);
+        let p = mesh.face_positions(hit.face_id);
+        let point = SurfacePoint {
+            face: hit.face_id,
+            barycentric: weights,
+            position: p[0] * weights.x + p[1] * weights.y + p[2] * weights.z,
+        };
+        let Some(surface) = self.uv_surfaces.get_mut(&id) else {
+            return;
+        };
+        let paint = SurfacePaint {
+            color: active.color,
+            blend: active.blend,
+            discard_transparent_color: self.uv_layers.contains_key(&id),
+        };
+        let brush = &mut self.surface_brush;
+        active
+            .path
+            .extend(&mesh, linear, &active.preset, point, pressure, |dab| {
+                brush.apply(&atlas, linear, &dab, &paint, &mut surface.atlas);
+            });
     }
 }
 
-/// Upload dirty tiles to GPU for UV surfaces, compositing paint over original texture.
+/// Show changed paint on the objects, compositing it over their original look.
 pub(crate) fn upload_mesh_dirty_tiles(
     mut painting_res: ResMut<MeshPaintingResource>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut uploads: Option<ResMut<DirtyTileUploadBuffer>>,
     mut query: Query<(
         &PaintableMesh,
         &mut MeshPaintTexture,
@@ -1266,99 +1188,119 @@ pub(crate) fn upload_mesh_dirty_tiles(
     )>,
 ) {
     for (paintable, mut paint_texture, material_handle) in query.iter_mut() {
-        if painting_res.blocked.contains(&paintable.mesh_id) {
+        let id = paintable.mesh_id;
+        if painting_res.blocked.contains(&id) {
+            // Pending tiles must not cover what someone else put there.
+            if let Some(uploads) = uploads.as_mut() {
+                uploads.discard(paint_texture.image_handle.id());
+            }
             continue;
         }
-        match paintable.storage_mode {
-            MeshStorageMode::UvAtlas { .. } => {
-                if let Some(surface) = painting_res.get_uv_surface(paintable.mesh_id) {
-                    if !surface.has_dirty_tiles() && !paint_texture.needs_full_upload {
-                        continue;
-                    }
-
-                    // Retain dirty tiles when the destination is temporarily absent.
-                    // The next frame retries from the same authoritative CPU source.
-                    if !images.contains(paint_texture.image_handle.id()) {
-                        continue;
-                    }
-                    let bound = if painting_res.uv_layers.contains_key(&paintable.mesh_id) {
-                        let Some(bound) = upload_layered_uv_tiles(
-                            &mut painting_res,
-                            &mut images,
-                            paintable.mesh_id,
-                            &paint_texture,
-                        ) else {
-                            continue;
-                        };
-                        bound
-                    } else {
-                        let original_data = paint_texture
-                            .original_texture
-                            .as_ref()
-                            .and_then(|handle| images.get(handle))
-                            .and_then(|image| image.data.as_deref());
-                        let data =
-                            composite_uv(surface, paint_texture.original_base_color, original_data);
-                        let bound = painting_res
-                            .display_bound
-                            .get(&paintable.mesh_id)
-                            .copied()
-                            .unwrap_or(true);
-                        let Some(mut image) = images.get_mut(&paint_texture.image_handle) else {
-                            continue;
-                        };
-                        painting_res
-                            .shared_display_bytes
-                            .insert(paintable.mesh_id, data.clone());
-                        image.data = Some(data);
-                        bound
-                    };
-                    if let Some(material_ref) = material_handle {
-                        if let Some(mut material) = materials.get_mut(&material_ref.0) {
-                            if bound {
-                                material.base_color_texture =
-                                    Some(paint_texture.image_handle.clone());
-                                material.base_color = Color::WHITE;
-                            } else {
-                                material.base_color_texture =
-                                    paint_texture.original_texture.clone();
-                                material.base_color = paint_texture.original_color_source;
-                            }
-                        }
-                    }
-                    paint_texture.has_paint = bound;
-                    painting_res.display_bound.remove(&paintable.mesh_id);
-
-                    paint_texture.needs_full_upload = false;
-                    painting_res
-                        .uv_surfaces
-                        .get_mut(&paintable.mesh_id)
-                        .unwrap()
-                        .atlas
-                        .take_dirty_tiles();
+        // Per-face storage has no display.
+        if !matches!(paintable.storage_mode, MeshStorageMode::UvAtlas { .. })
+            || painting_res
+                .get_uv_surface(id)
+                .is_none_or(|s| !s.has_dirty_tiles() && !paint_texture.needs_full_upload)
+        {
+            continue;
+        }
+        // Dirty tiles are kept while the destination is temporarily absent; the
+        // next frame retries from the same authoritative pixels.
+        let Some(display) = compose_uv_tiles(&painting_res, &images, id, &paint_texture) else {
+            continue;
+        };
+        let image_id = paint_texture.image_handle.id();
+        // Once the paint texture is on the material, only its changed tiles need
+        // to reach the GPU. Everything else goes through a normal asset change,
+        // which also rebuilds the material binding.
+        let incremental =
+            !display.full && display.bound && paint_texture.has_paint && uploads.is_some();
+        let image = if incremental {
+            images.bypass_change_detection().get_mut_untracked(image_id)
+        } else {
+            images.get_mut(image_id).map(|image| image.into_inner())
+        };
+        let Some(image) = image else {
+            continue;
+        };
+        let bytes = image.data.get_or_insert_with(Vec::new);
+        bytes.resize(display.byte_count, 0);
+        // The witness is patched alongside so outside edits are still detected.
+        let witness = painting_res.shared_display_bytes.entry(id).or_default();
+        witness.resize(display.byte_count, 0);
+        for (region, patch) in &display.patches {
+            copy_region(bytes, display.width, *region, patch);
+            copy_region(witness, display.width, *region, patch);
+        }
+        if incremental {
+            let tiles = display
+                .patches
+                .into_iter()
+                .map(|((x, y, w, h), data)| DirtyTileUpload {
+                    offset: (x, y),
+                    size: (w, h),
+                    data: data.into(),
+                })
+                .collect();
+            uploads.as_mut().unwrap().merge(image_id, tiles);
+        } else {
+            // The asset change carries every pixel; older tiles must not follow it.
+            if let Some(uploads) = uploads.as_mut() {
+                uploads.discard(image_id);
+            }
+            if let Some(mut material) = material_handle.and_then(|m| materials.get_mut(&m.0)) {
+                if display.bound {
+                    material.base_color_texture = Some(paint_texture.image_handle.clone());
+                    material.base_color = Color::WHITE;
+                } else {
+                    material.base_color_texture = paint_texture.original_texture.clone();
+                    material.base_color = paint_texture.original_color_source;
                 }
             }
-            MeshStorageMode::Ptex { .. } => {
-                // Ptex upload would require a different texture format
-                // or compositing faces into an atlas
-                // For now, this is a placeholder
-            }
+            paint_texture.has_paint = display.bound;
+            paint_texture.needs_full_upload = false;
         }
+        painting_res.display_bound.remove(&id);
+        painting_res
+            .uv_surfaces
+            .get_mut(&id)
+            .unwrap()
+            .atlas
+            .take_dirty_tiles();
     }
     painting_res.image_tick = Some(images.last_changed());
 }
 
-/// Recompose only invalidated atlas tiles. The authoritative display witness is
-/// patched alongside the Bevy image so external-edit detection stays exact.
-/// Bevy may still upload the whole changed Image asset to the GPU.
-fn upload_layered_uv_tiles(
-    painting: &mut MeshPaintingResource,
-    images: &mut Assets<Image>,
+type Region = (u32, u32, u32, u32);
+/// Rows composed together when the whole atlas is needed.
+const FULL_BAND: u32 = 64;
+
+struct UvDisplay {
+    patches: Vec<(Region, Vec<u8>)>,
+    width: usize,
+    byte_count: usize,
+    full: bool,
+    /// Whether the object should show paint at all.
+    bound: bool,
+}
+
+fn copy_region(bytes: &mut [u8], width: usize, (x, y, w, h): Region, patch: &[u8]) {
+    let count = w as usize * 4;
+    for row in 0..h as usize {
+        let destination = ((y as usize + row) * width + x as usize) * 4;
+        bytes[destination..destination + count]
+            .copy_from_slice(&patch[row * count..(row + 1) * count]);
+    }
+}
+
+/// Composite only the atlas tiles that changed.
+fn compose_uv_tiles(
+    painting: &MeshPaintingResource,
+    images: &Assets<Image>,
     mesh_id: u32,
     texture: &MeshPaintTexture,
-) -> Option<bool> {
+) -> Option<UvDisplay> {
     let surface = painting.uv_surfaces.get(&mesh_id)?;
-    let document = painting.uv_layers.get(&mesh_id)?.document();
     let (width, height) = surface.dimensions();
     let byte_count = width as usize * height as usize * 4;
     let image = images.get(&texture.image_handle)?;
@@ -1370,9 +1312,15 @@ fn upload_layered_uv_tiles(
         || painting
             .shared_display_bytes
             .get(&mesh_id)
-            .is_none_or(|data| data.len() != byte_count);
+            .is_none_or(|data| data.len() != byte_count)
+        // The first paint also has to fill in the untouched original.
+        || !texture.has_paint;
     let regions: Vec<_> = if full {
-        vec![(0, 0, width, height)]
+        // Bands, so that a whole atlas is spread over the processor cores.
+        (0..height)
+            .step_by(FULL_BAND as usize)
+            .map(|y| (0, y, width, FULL_BAND.min(height - y)))
+            .collect()
     } else {
         surface
             .atlas
@@ -1385,123 +1333,61 @@ fn upload_layered_uv_tiles(
         .as_ref()
         .and_then(|handle| images.get(handle))
         .and_then(|image| image.data.as_deref());
-    let active = Some(surface.atlas.surface().pixels());
-    let patches: Vec<_> = regions
-        .into_iter()
-        .map(|region @ (x, y, w, h)| {
-            let pixels = document.composite_active_region(active, x, y, w, h);
-            let bytes = crate::uv_layer_scene::display_region(
-                &pixels,
-                texture.original_base_color,
-                original,
-                width,
-                region,
-            );
-            (region, bytes)
-        })
-        .collect();
-    let bound = document.has_visible_paint(active);
-    let mut image = images.get_mut(&texture.image_handle)?;
-    let display = image.data.get_or_insert_with(|| vec![0; byte_count]);
-    display.resize(byte_count, 0);
-    let witness = painting.shared_display_bytes.entry(mesh_id).or_default();
-    witness.resize(byte_count, 0);
-    for ((x, y, w, h), bytes) in patches {
-        for row in 0..h as usize {
-            let destination = ((y as usize + row) * width as usize + x as usize) * 4;
-            let source = row * w as usize * 4;
-            let count = w as usize * 4;
-            display[destination..destination + count]
-                .copy_from_slice(&bytes[source..source + count]);
-            witness[destination..destination + count]
-                .copy_from_slice(&bytes[source..source + count]);
-        }
-    }
-    Some(bound)
+    let active = surface.atlas.surface().pixels();
+    let document = painting.uv_layers.get(&mesh_id).map(|l| l.document());
+    let compose = |region: Region| {
+        let (x, y, w, h) = region;
+        let pixels = match document {
+            Some(document) => document.composite_active_region(Some(active), x, y, w, h),
+            None => (y..y + h)
+                .flat_map(|y| {
+                    let start = y as usize * width as usize + x as usize;
+                    active[start..start + w as usize].iter().copied()
+                })
+                .collect(),
+        };
+        let bytes = crate::uv_layer_scene::display_region(
+            &pixels,
+            texture.original_base_color,
+            original,
+            width,
+            region,
+        );
+        (region, bytes)
+    };
+    let patches = if full {
+        crate::projection_mapping::in_parallel(regions.len(), |band| vec![compose(regions[band])])
+    } else {
+        regions.into_iter().map(compose).collect()
+    };
+    let bound = match document {
+        Some(document) => document.has_visible_paint(Some(active)),
+        None => painting
+            .display_bound
+            .get(&mesh_id)
+            .copied()
+            .unwrap_or(true),
+    };
+    Some(UvDisplay {
+        patches,
+        width: width as usize,
+        byte_count,
+        full,
+        bound,
+    })
 }
 
+/// Whole-atlas display of an unlayered surface.
 pub(crate) fn composite_uv(
     surface: &MeshUvSurface,
     original_base_color: [f32; 4],
     original_data: Option<&[u8]>,
 ) -> Vec<u8> {
-    let cpu_surface = surface.surface().surface();
-    let width = cpu_surface.width as usize;
-    let height = cpu_surface.height as usize;
-
-    // Composite paint over original
-    let mut data = vec![0u8; width * height * 4];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y * width + x) * 4;
-
-            // Get original pixel (from texture or base color)
-            let (orig_r, orig_g, orig_b, orig_a) = if let Some(orig) = original_data {
-                if idx + 3 < orig.len() {
-                    (orig[idx], orig[idx + 1], orig[idx + 2], orig[idx + 3])
-                } else {
-                    color_to_srgb_u8(original_base_color)
-                }
-            } else {
-                color_to_srgb_u8(original_base_color)
-            };
-
-            // Get paint pixel
-            if let Some(paint_pixel) = cpu_surface.get_pixel(x as u32, y as u32) {
-                let paint_alpha = paint_pixel[3];
-
-                if paint_alpha > 0.001 {
-                    // Alpha blend paint over original
-                    let paint_r = linear_to_srgb_u8(paint_pixel[0]);
-                    let paint_g = linear_to_srgb_u8(paint_pixel[1]);
-                    let paint_b = linear_to_srgb_u8(paint_pixel[2]);
-                    let paint_a = (paint_alpha * 255.0) as u8;
-
-                    let alpha = paint_a as f32 / 255.0;
-                    let inv_alpha = 1.0 - alpha;
-
-                    data[idx] = (paint_r as f32 * alpha + orig_r as f32 * inv_alpha) as u8;
-                    data[idx + 1] = (paint_g as f32 * alpha + orig_g as f32 * inv_alpha) as u8;
-                    data[idx + 2] = (paint_b as f32 * alpha + orig_b as f32 * inv_alpha) as u8;
-                    data[idx + 3] = orig_a.max(paint_a);
-                } else {
-                    // No paint, use original
-                    data[idx] = orig_r;
-                    data[idx + 1] = orig_g;
-                    data[idx + 2] = orig_b;
-                    data[idx + 3] = orig_a;
-                }
-            } else {
-                // No paint data, use original
-                data[idx] = orig_r;
-                data[idx + 1] = orig_g;
-                data[idx + 2] = orig_b;
-                data[idx + 3] = orig_a;
-            }
-        }
-    }
-
-    data
-}
-
-/// Convert linear [f32; 4] color to sRGB (u8, u8, u8, u8).
-fn color_to_srgb_u8(color: [f32; 4]) -> (u8, u8, u8, u8) {
-    (
-        linear_to_srgb_u8(color[0]),
-        linear_to_srgb_u8(color[1]),
-        linear_to_srgb_u8(color[2]),
-        (color[3] * 255.0) as u8,
+    crate::uv_layer_scene::display_pixels(
+        surface.surface().surface().pixels(),
+        original_base_color,
+        original_data,
     )
-}
-
-/// Convert linear color to sRGB u8.
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let srgb = if linear <= 0.0031308 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb.clamp(0.0, 1.0) * 255.0) as u8
 }
 
 #[cfg(test)]
@@ -1522,7 +1408,8 @@ mod mixed_history_regression_tests {
             .unwrap()
             .atlas
             .surface_mut()
-            .pixels_mut()[0] = [value, 0., 0., 1.];
+            .pixels_mut()
+            .fill([value, 0., 0., 1.]);
         r.finish(false);
         assert!(!r.has_active_stroke());
         assert_eq!(
@@ -1893,16 +1780,18 @@ mod incremental_upload_tests {
             for _ in 0..7 {
                 let start = Instant::now();
                 for _ in 0..8 {
-                    world.resource_scope(|world, mut r: Mut<MeshPaintingResource>| {
+                    world.resource_scope(|world, r: Mut<MeshPaintingResource>| {
                         let texture = world.get::<MeshPaintTexture>(entity).unwrap().clone();
-                        let mut images = world.resource_mut::<Assets<Image>>();
-                        black_box(upload_layered_uv_tiles(&mut r, &mut images, 44, &texture));
+                        let images = world.resource::<Assets<Image>>();
+                        black_box(compose_uv_tiles(&r, images, 44, &texture));
                     });
                 }
                 partial.push(start.elapsed().as_secs_f64() * 1000. / 8.);
             }
             baseline.sort_by(f64::total_cmp);
             partial.sort_by(f64::total_cmp);
+            // The timed calls only compose; show the result once to check it.
+            world.run_system_once(upload_mesh_dirty_tiles).unwrap();
             assert_display(&world, entity, &expected);
             let checksum: u64 = expected.iter().map(|&b| b as u64).sum();
             println!(

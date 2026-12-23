@@ -1,6 +1,7 @@
 //! Wireframe overlay rendering
 //!
-//! Provides a faint wireframe overlay on all 3D objects.
+//! Provides a faint wireframe overlay on all 3D objects while a mesh is edited.
+//! Painting and sculpting need an unobstructed view of the surface.
 //! This feature requires the `wireframe` feature flag and only works on native
 //! builds (not WASM/WebGL2 due to GPU feature requirements).
 
@@ -12,7 +13,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 /// Wireframe display settings
 #[derive(Resource)]
 pub struct WireframeSettings {
-    /// Whether wireframe is enabled
+    /// Show the wireframe in every mode, not only while editing a mesh
     pub enabled: bool,
     /// Wireframe color
     pub color: Color,
@@ -21,7 +22,7 @@ pub struct WireframeSettings {
 impl Default for WireframeSettings {
     fn default() -> Self {
         Self {
-            enabled: true, // Enabled by default for debugging sculpt topology
+            enabled: false,
             // Faint white wireframe
             color: Color::srgba(0.8, 0.8, 0.8, 0.5),
         }
@@ -59,16 +60,15 @@ fn invalidate_changed_wireframe_views(
     wireframe.views.extend(mesh.views.iter().copied());
 }
 
-/// Sync WireframeConfig with WireframeSettings
-fn sync_wireframe_config(settings: Res<WireframeSettings>, mut config: ResMut<WireframeConfig>) {
-    if settings.is_changed() {
-        config.global = settings.enabled;
+/// Sync WireframeConfig with the settings and the active mode
+fn sync_wireframe_config(
+    settings: Res<WireframeSettings>,
+    mode: Res<crate::EditModeState>,
+    mut config: ResMut<WireframeConfig>,
+) {
+    let global = settings.enabled || mode.mode == pentimento_ipc::EditMode::MeshEdit;
+    if config.global != global || config.default_color != settings.color {
+        config.global = global;
         config.default_color = settings.color;
-
-        if settings.enabled {
-            info!("Wireframe overlay enabled");
-        } else {
-            info!("Wireframe overlay disabled");
-        }
     }
 }

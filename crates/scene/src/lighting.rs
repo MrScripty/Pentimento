@@ -176,6 +176,22 @@ fn apply_pollution_to_ambient(base_ambient: [f32; 3], pollution: f32) -> [f32; 3
     ]
 }
 
+/// Tilt of the sun's daily arc away from vertical. A sun straight overhead at
+/// noon would leave every upright surface without direct light or visible form.
+#[cfg(feature = "atmosphere")]
+const SUN_ARC_TILT: f32 = 35.0;
+
+/// Orientation of the sun for a time in hours. It rises at 6:00, is highest at
+/// 12:00, sets at 18:00 and is below the horizon at night.
+#[cfg(feature = "atmosphere")]
+fn sun_transform(time_of_day: f32, azimuth_degrees: f32) -> Transform {
+    let (height, along) = ((time_of_day - 6.0) / 24.0 * std::f32::consts::TAU).sin_cos();
+    let (side, up) = SUN_ARC_TILT.to_radians().sin_cos();
+    let to_sun = Vec3::new(height * side, height * up, along);
+    let azimuth = Quat::from_rotation_y(azimuth_degrees.to_radians());
+    Transform::default().looking_to(-(azimuth * to_sun), Vec3::Y)
+}
+
 /// Marker component for the sun directional light
 #[derive(Component)]
 pub struct SunLight;
@@ -226,10 +242,6 @@ fn setup_lighting(
 ) {
     let settings = &lighting.settings;
 
-    // Calculate initial sun rotation from time of day
-    // Sun rotates around X-axis: midnight=0, noon=PI
-    let sun_angle = (settings.time_of_day / 24.0) * std::f32::consts::TAU;
-
     // Spawn directional light (sun) with raw sunlight - atmosphere will attenuate it
     commands.spawn((
         DirectionalLight {
@@ -238,7 +250,7 @@ fn setup_lighting(
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::from_rotation(Quat::from_rotation_x(sun_angle)),
+        sun_transform(settings.time_of_day, settings.azimuth_angle),
         SunLight,
     ));
 
@@ -310,14 +322,7 @@ fn update_lighting(
 
     for (mut light, mut transform) in sun_query.iter_mut() {
         if use_time_of_day {
-            // Convert time_of_day (0-24h) to sun rotation angle
-            // Sun rotates around X-axis: midnight=0, noon=PI
-            let sun_angle = (time_of_day / 24.0) * std::f32::consts::TAU;
-
-            // Combine rotations: sun arc (around X) + azimuth (around Y)
-            let azimuth_rad = azimuth_angle.to_radians();
-            let rotation = Quat::from_rotation_y(azimuth_rad) * Quat::from_rotation_x(sun_angle);
-            *transform = Transform::from_rotation(rotation);
+            *transform = sun_transform(time_of_day, azimuth_angle);
         } else {
             // Use explicit direction from settings (still apply azimuth rotation)
             let base_dir = Vec3::from_array(lighting.settings.sun_direction).normalize();
@@ -431,4 +436,29 @@ fn update_lighting(
         azimuth_angle,
         pollution * 100.0
     );
+}
+
+#[cfg(all(test, feature = "atmosphere"))]
+mod tests {
+    use super::*;
+
+    fn height(time: f32) -> f32 {
+        -sun_transform(time, 0.0).forward().y
+    }
+
+    #[test]
+    fn the_sun_is_high_at_noon_level_at_dawn_and_dusk_and_gone_at_midnight() {
+        assert!(height(12.0) > 0.8, "{}", height(12.0));
+        assert!(height(6.0).abs() < 1e-3 && height(18.0).abs() < 1e-3);
+        assert!(height(0.0) < -0.8 && height(24.0) < -0.8);
+        assert!(height(9.0) > height(7.0) && height(15.0) > height(17.0));
+    }
+
+    #[test]
+    fn noon_light_reaches_upright_surfaces_and_azimuth_turns_it() {
+        let to_sun = -*sun_transform(12.0, 0.0).forward();
+        assert!(to_sun.x > 0.5);
+        let turned = -*sun_transform(12.0, 90.0).forward();
+        assert!((turned.y - to_sun.y).abs() < 1e-5 && turned.z < -0.5);
+    }
 }

@@ -1,148 +1,157 @@
-//! Allocation-free sculpt picking against the currently published mesh asset.
+//! Pointer queries against the live sculpted surface.
 //!
-//! Keep the winning triangle identity: searching by approximate position can
-//! select the wrong normal on nearby shells. No cache can outlive mesh edits,
-//! stroke cancellation or history restoration in this path.
+//! Every query reads the chunks being edited, never the published mesh asset, so
+//! later samples of a stroke land on the surface its earlier samples left behind.
 
-use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
+use sculpting::ChunkedMesh;
 
-pub(crate) fn ray_mesh_intersection(
+/// Farthest the brush moves between two surface samples, in brush radii. Without
+/// intermediate samples a fast stroke would cut straight through a curved surface.
+const SAMPLE_STEP: f32 = 0.25;
+/// Samples closer than this many pixels add nothing.
+const MIN_SAMPLE_PIXELS: f32 = 4.0;
+/// Bounds the work of one pointer event.
+const MAX_SAMPLES: f32 = 32.0;
+
+/// World position and unit normal where a ray meets the surface.
+pub(crate) fn pick(
     ray: &Ray3d,
-    mesh: &Mesh,
+    mesh: &ChunkedMesh,
     transform: &GlobalTransform,
 ) -> Option<(Vec3, Vec3)> {
-    let VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
-    else {
-        return None;
-    };
     let inverse = transform.affine().inverse();
-    let origin = inverse.transform_point3(ray.origin);
-    let direction = inverse.transform_vector3(*ray.direction).try_normalize()?;
-    if !origin.is_finite() || !direction.is_finite() {
-        return None;
-    }
-    let hit = match mesh.indices()? {
-        Indices::U16(indices) => nearest_triangle(
-            indices.chunks_exact(3).map(|t| t.map_indices()),
-            positions,
-            origin,
-            direction,
-        ),
-        Indices::U32(indices) => nearest_triangle(
-            indices.chunks_exact(3).map(|t| t.map_indices()),
-            positions,
-            origin,
-            direction,
-        ),
-    }?;
-    let [a, b, c] = hit.indices;
-    let v0 = Vec3::from(positions[a]);
-    let v1 = Vec3::from(positions[b]);
-    let v2 = Vec3::from(positions[c]);
-    let weights = hit.weights;
-    let face_normal = (v1 - v0).cross(v2 - v0);
-    let normal = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-        Some(VertexAttributeValues::Float32x3(normals)) => normals
-            .get(a)
-            .zip(normals.get(b))
-            .zip(normals.get(c))
-            .map(|((n0, n1), n2)| {
-                Vec3::from(*n0) * weights.x
-                    + Vec3::from(*n1) * weights.y
-                    + Vec3::from(*n2) * weights.z
-            }),
-        _ => None,
-    }
-    .and_then(Vec3::try_normalize)
-    .or_else(|| face_normal.try_normalize())?;
+    let hit = mesh.raycast(
+        inverse.transform_point3(ray.origin),
+        inverse.transform_vector3(*ray.direction),
+    )?;
+    let position = transform.transform_point(hit.position);
     // Inverse transpose, including nonuniform scale; rotation alone is wrong.
-    let world_normal = (inverse.matrix3.transpose() * normal).try_normalize()?;
-    let world_position =
-        transform.transform_point(v0 * weights.x + v1 * weights.y + v2 * weights.z);
-    (world_position.is_finite() && world_normal.is_finite())
-        .then_some((world_position, world_normal))
+    let normal = (inverse.matrix3.transpose() * hit.normal).try_normalize()?;
+    (position.is_finite() && normal.is_finite()).then_some((position, normal))
 }
 
-trait TriangleIndices {
-    fn map_indices(&self) -> [usize; 3];
+/// The view through which the pointer reaches the sculpted object.
+#[derive(Clone, Copy)]
+pub(crate) struct PointerView<'a> {
+    pub camera: &'a Camera,
+    pub camera_transform: &'a GlobalTransform,
+    pub transform: &'a GlobalTransform,
 }
-impl TriangleIndices for [u16] {
-    fn map_indices(&self) -> [usize; 3] {
-        [self[0] as usize, self[1] as usize, self[2] as usize]
+
+impl PointerView<'_> {
+    pub fn hit(&self, cursor: Vec2, mesh: &ChunkedMesh) -> Option<(Vec3, Vec3)> {
+        let ray = self
+            .camera
+            .viewport_to_world(self.camera_transform, cursor)
+            .ok()?;
+        pick(&ray, mesh, self.transform)
     }
-}
-impl TriangleIndices for [u32] {
-    fn map_indices(&self) -> [usize; 3] {
-        [self[0] as usize, self[1] as usize, self[2] as usize]
+
+    /// The point under the cursor at the depth of `grabbed`, on or off the surface,
+    /// and the direction back toward the camera.
+    fn drag(&self, cursor: Vec2, grabbed: Vec3) -> Option<(Vec3, Vec3)> {
+        let ray = self
+            .camera
+            .viewport_to_world(self.camera_transform, cursor)
+            .ok()?;
+        let forward = *self.camera_transform.forward();
+        let slope = ray.direction.dot(forward);
+        if slope <= 1e-6 {
+            return None;
+        }
+        let point = ray.origin + *ray.direction * ((grabbed - ray.origin).dot(forward) / slope);
+        point.is_finite().then_some((point, -forward))
     }
-}
 
-struct Hit {
-    distance: f32,
-    indices: [usize; 3],
-    weights: Vec3,
-}
-
-#[inline]
-fn nearest_triangle(
-    triangles: impl Iterator<Item = [usize; 3]>,
-    positions: &[[f32; 3]],
-    origin: Vec3,
-    direction: Vec3,
-) -> Option<Hit> {
-    let mut closest: Option<Hit> = None;
-    for indices in triangles {
-        let [a, b, c] = indices;
-        let (Some(a), Some(b), Some(c)) = (positions.get(a), positions.get(b), positions.get(c))
-        else {
-            continue;
+    /// Cursor distance between samples for a brush of `radius` mesh units at `at`.
+    fn sample_pixels(&self, at: Vec3, radius: f32) -> f32 {
+        let scale = self.transform.affine().matrix3.determinant().abs().cbrt();
+        let side = at + *self.camera_transform.right() * (radius * scale);
+        let project = |point| {
+            self.camera
+                .world_to_viewport(self.camera_transform, point)
+                .ok()
         };
-        let (v0, v1, v2) = (Vec3::from(*a), Vec3::from(*b), Vec3::from(*c));
-        let Some((distance, u, v)) = ray_triangle_intersection(origin, direction, v0, v1, v2)
-        else {
-            continue;
-        };
-        if closest.as_ref().is_none_or(|hit| distance < hit.distance) {
-            closest = Some(Hit {
-                distance,
-                indices,
-                weights: Vec3::new(1.0 - u - v, u, v),
-            });
+        match (project(at), project(side)) {
+            (Some(a), Some(b)) => (a.distance(b) * SAMPLE_STEP).max(MIN_SAMPLE_PIXELS),
+            _ => f32::INFINITY,
         }
     }
-    closest
 }
 
-#[inline(always)]
-fn ray_triangle_intersection(
-    origin: Vec3,
-    direction: Vec3,
-    v0: Vec3,
-    v1: Vec3,
-    v2: Vec3,
-) -> Option<(f32, f32, f32)> {
-    const EPSILON: f32 = 1e-8;
-    let edge1 = v1 - v0;
-    let edge2 = v2 - v0;
-    let h = direction.cross(edge2);
-    let a = edge1.dot(h);
-    if a.abs() < EPSILON {
-        return None;
+/// How the pointer gesture of one stroke follows the surface.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StrokeTrace {
+    pub stroke_id: u64,
+    /// Where a Grab stroke took hold, in world space.
+    grabbed: Option<Vec3>,
+    cursor: Vec2,
+    last: Vec3,
+    lifted: bool,
+}
+
+/// One surface sample of a stroke.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StrokeSample {
+    pub world_pos: Vec3,
+    pub normal: Vec3,
+    /// The cursor left the surface since the previous sample.
+    pub landed: bool,
+}
+
+impl StrokeTrace {
+    pub fn new(stroke_id: u64, cursor: Vec2, hit: Vec3, grab: bool) -> Self {
+        Self {
+            stroke_id,
+            grabbed: grab.then_some(hit),
+            cursor,
+            last: hit,
+            lifted: false,
+        }
     }
-    let f = 1.0 / a;
-    let s = origin - v0;
-    let u = f * s.dot(h);
-    if !(0.0..=1.0).contains(&u) {
-        return None;
+
+    /// Cursor positions to sample on the way to `cursor`, ending there.
+    pub fn path(
+        &self,
+        cursor: Vec2,
+        view: &PointerView,
+        radius: f32,
+    ) -> impl Iterator<Item = Vec2> + use<> {
+        // A grab depends only on where the cursor is.
+        let step = match self.grabbed {
+            Some(_) => f32::INFINITY,
+            None => view.sample_pixels(self.last, radius),
+        };
+        let from = self.cursor;
+        let count = (from.distance(cursor) / step)
+            .ceil()
+            .clamp(1.0, MAX_SAMPLES) as u32;
+        (1..=count).map(move |i| from.lerp(cursor, i as f32 / count as f32))
     }
-    let q = s.cross(edge1);
-    let v = f * direction.dot(q);
-    if v < 0.0 || u + v > 1.0 {
-        return None;
+
+    pub fn sample(
+        &mut self,
+        cursor: Vec2,
+        view: &PointerView,
+        mesh: &ChunkedMesh,
+    ) -> Option<StrokeSample> {
+        self.cursor = cursor;
+        let sample = match self.grabbed {
+            Some(grabbed) => view.drag(cursor, grabbed),
+            None => view.hit(cursor, mesh),
+        };
+        let Some((world_pos, normal)) = sample else {
+            self.lifted = true;
+            return None;
+        };
+        self.last = world_pos;
+        Some(StrokeSample {
+            world_pos,
+            normal,
+            landed: std::mem::take(&mut self.lifted) && self.grabbed.is_none(),
+        })
     }
-    let t = f * edge2.dot(q);
-    (t > EPSILON && t.is_finite()).then_some((t, u, v))
 }
 
 #[cfg(test)]

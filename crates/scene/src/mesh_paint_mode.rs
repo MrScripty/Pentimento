@@ -1,29 +1,28 @@
-//! Mesh paint mode - 3D mesh painting with normal-based brush projection
+//! Input for painting directly on 3D objects.
 //!
-//! This module provides painting directly on 3D mesh surfaces. Unlike canvas plane
-//! painting which projects from the camera view, mesh painting projects brushes
-//! from surface normals to avoid distortion at oblique angles.
+//! The cursor only decides *where on the surface* the brush is. The brush itself
+//! lies on the object and is applied by `mesh_painting_system`, so the viewing
+//! angle never shapes a dab.
 //!
-//! # Architecture
-//!
-//! - `PaintableMesh` component marks meshes that can be painted on
-//! - Ray-mesh intersection finds the hit point and triangle
-//! - Vertex data (position, normal, UV, tangent) is interpolated using barycentric coords
-//! - `MeshPaintEvent` messages are emitted for the painting system to process
+//! - `PaintableMesh` marks objects with paint storage; `paint_receivers` adds it
+//!   to an object the first time it is painted.
+//! - Cursor paths are traced over the visible surface with the shared
+//!   `SurfaceCache` hierarchy.
+//! - `MeshPaintEvent` messages carry the resulting surface points.
 
 use bevy::ecs::message::Message;
 use bevy::ecs::message::MessageCursor;
 use bevy::input::mouse::MouseButton;
-use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowEvent};
 
-use painting::projection::build_tangent_space;
 use painting::types::{MeshHit, MeshStorageMode};
+use painting::{FaceSides, SurfaceHit, SurfaceMesh};
 
 use crate::camera::MainCamera;
 use crate::frontend_input::FrontendInputBlockState;
 use crate::paint_mode::{PaintMode, StrokeIdGenerator};
+use crate::surface_cache::{SurfaceCache, describe_hit, raycast_world, visible_sides};
 
 /// Component marking a mesh as paintable
 #[derive(Component, Clone, Copy)]
@@ -63,8 +62,10 @@ pub struct MeshStrokeState {
     pub mesh_id: u32,
     /// Timestamp when stroke started (milliseconds)
     pub start_time: u64,
-    /// Last world-space position for delta calculation
+    /// Last surface position, or `None` while the cursor is off the object.
     pub last_world_pos: Option<Vec3>,
+    /// Last cursor position and pressure, for tracing the path between events.
+    pub last_cursor: Option<(Vec2, f32)>,
     /// Last frame time for speed calculation
     pub last_time: f64,
 }
@@ -76,6 +77,8 @@ pub struct MeshPaintState {
     pub current_stroke: Option<MeshStrokeState>,
     /// Entity of the mesh currently being painted
     pub active_mesh: Option<Entity>,
+    /// Last cursor position of a press that has not reached an object yet
+    pub(crate) approach: Option<(Vec2, f32)>,
 }
 
 /// Message for mesh painting actions
@@ -392,6 +395,15 @@ fn collect_mesh_paint_input(world: &mut World, mut previous: Local<DirectPointer
     }
 }
 fn close_direct(world: &mut World, cancel: bool) {
+    let approach = world.resource_mut::<MeshPaintState>().approach.take();
+    if let Some((position, _)) = approach.filter(|_| !cancel) {
+        // The gesture reached nothing paintable. Say so if it was on something.
+        if let Some((entity, _)) = nearest(world, position)
+            && let Err(message) = crate::paint_receivers::prepare(world, entity)
+        {
+            crate::direct_uv_tool::error(world, message);
+        }
+    }
     if world
         .resource_mut::<MeshPaintState>()
         .current_stroke
@@ -406,53 +418,134 @@ fn close_direct(world: &mut World, cancel: bool) {
     }
     world.resource_mut::<MeshPaintState>().active_mesh = None;
 }
+/// Follow the cursor over the surface. Pointer events can be far apart, so the
+/// path between them is traced through the camera instead of cutting a straight
+/// line through the object.
 fn move_direct(world: &mut World, position: Vec2, pressure: f32) {
-    if world.resource::<MeshPaintState>().current_stroke.is_none() {
-        return;
+    if let Some(from) = world.resource::<MeshPaintState>().approach {
+        approach_direct(world, from, (position, pressure));
     }
-    let owner = world.resource::<MeshPaintState>().active_mesh;
-    if let Some((_, _, hit)) = nearest(world, position).filter(|(e, _, _)| Some(*e) == owner) {
-        world.write_message(MeshPaintEvent::StrokeMove {
-            hit,
-            pressure,
-            speed: 0.,
-        });
-    } else {
-        world.write_message(MeshPaintEvent::StrokeBreak);
+    let state = world.resource::<MeshPaintState>();
+    let (Some(stroke), Some(owner)) = (state.current_stroke.as_ref(), state.active_mesh) else {
+        return;
+    };
+    let from = stroke.last_cursor.unwrap_or((position, pressure));
+    let mut previous = stroke.last_world_pos;
+    let targets = pick_targets(world);
+    let Some((camera, view)) = main_camera(world) else {
+        return;
+    };
+    let radius = world
+        .get_resource::<crate::MeshPaintingResource>()
+        .map_or(0.1, |r| {
+            r.brush_preset.size_for_pressure(pressure) * painting::SURFACE_BRUSH_UNIT * 0.5
+        })
+        .max(1.0e-4);
+    let sample = |t: f32| {
+        let cursor = from.0.lerp(position, t);
+        let ray = camera.viewport_to_world(&view, cursor).ok()?;
+        pick(&targets, &ray)
+            .filter(|(target, _)| target.entity == owner)
+            .map(|(target, hit)| (target, hit, ray.get_point(hit.t)))
+    };
+    // Coarse steps first; only gaps that matter on the surface are refined.
+    let distance = from.0.distance(position);
+    let steps = (distance / 6.0).ceil().clamp(1.0, 512.0) as u32;
+    let finest = 0.5 / distance.max(0.5);
+    let mut events = Vec::new();
+    let mut at = 0.0f32;
+    for step in 1..=steps {
+        let goal = step as f32 / steps as f32;
+        // Pending samples between `at` and `goal`, nearest last.
+        let mut pending = vec![goal];
+        while let Some(&t) = pending.last() {
+            let hit = sample(t);
+            let gap = match (&hit, previous) {
+                (Some((_, _, p)), Some(q)) => p.distance(q),
+                _ => 0.0,
+            };
+            let lost_edge = hit.is_some() != previous.is_some();
+            if (gap > radius * 0.5 || lost_edge) && t - at > finest && pending.len() < 24 {
+                pending.push((at + t) * 0.5);
+                continue;
+            }
+            pending.pop();
+            at = t;
+            let Some((target, hit, point)) = hit else {
+                if previous.take().is_some() {
+                    events.push(MeshPaintEvent::StrokeBreak);
+                }
+                continue;
+            };
+            // Neighbouring pixels this far apart are different parts of the
+            // object, one in front of the other.
+            if gap > radius * 2.0 {
+                events.push(MeshPaintEvent::StrokeBreak);
+            }
+            previous = Some(point);
+            events.push(MeshPaintEvent::StrokeMove {
+                hit: target.describe(world, &hit),
+                pressure: from.1 + (pressure - from.1) * t,
+                speed: 0.,
+            });
+        }
+    }
+    if let Some(stroke) = world
+        .resource_mut::<MeshPaintState>()
+        .current_stroke
+        .as_mut()
+    {
+        stroke.last_cursor = Some((position, pressure));
+        stroke.last_world_pos = previous;
+    }
+    for event in events {
+        world.write_message(event);
+    }
+}
+/// A press beside an object starts painting where the drag first crosses onto
+/// one, so a stroke can sweep over the whole outline.
+fn approach_direct(world: &mut World, from: (Vec2, f32), to: (Vec2, f32)) {
+    let steps = (from.0.distance(to.0) / 2.0).ceil().clamp(1.0, 1024.0) as u32;
+    let entry = main_camera(world).and_then(|(camera, view)| {
+        let targets = pick_targets(world);
+        (1..=steps).map(|i| i as f32 / steps as f32).find(|t| {
+            camera
+                .viewport_to_world(&view, from.0.lerp(to.0, *t))
+                .ok()
+                .and_then(|ray| pick(&targets, &ray))
+                .is_some_and(|(hit, _)| crate::paint_receivers::eligible(world, hit.entity))
+        })
+    });
+    world.resource_mut::<MeshPaintState>().approach = entry.is_none().then_some(to);
+    if let Some(t) = entry {
+        start_direct(world, from.0.lerp(to.0, t), from.1 + (to.1 - from.1) * t);
     }
 }
 fn start_direct(world: &mut World, position: Vec2, pressure: f32) {
     if world.resource::<MeshPaintState>().current_stroke.is_some() {
         return;
     }
-    let Some((entity, paintable, hit)) = nearest(world, position) else {
-        return;
-    };
-    let Some(p) = paintable.filter(|p| matches!(p.storage_mode, MeshStorageMode::UvAtlas { .. }))
-    else {
-        crate::direct_uv_tool::error(
-            world,
-            "The visible surface is not a supported DirectUV receiver. PTex painting is unavailable.",
-        );
-        return;
-    };
-    if world
-        .get_resource::<PaintMode>()
-        .and_then(|m| m.direct_target)
-        .is_some_and(|selected| {
-            selected != entity
-                && world
-                    .resource::<crate::MeshPaintingResource>()
-                    .shared_id_for_entity(selected)
-                    .is_some()
-        })
-    {
-        crate::direct_uv_tool::error(
-            world,
-            "Paint on the explicitly selected UV receiver, or select another receiver first.",
-        );
+    let target = nearest(world, position).map(|(entity, _)| entity);
+    if !target.is_some_and(|entity| crate::paint_receivers::eligible(world, entity)) {
+        // The drag may still reach an object, see `approach_direct`.
+        world.resource_mut::<MeshPaintState>().approach = Some((position, pressure));
         return;
     }
+    let Some(entity) = target else {
+        return;
+    };
+    // Objects become paintable when first touched. That can replace the mesh
+    // with an unwrapped copy, so the hit is taken afterwards.
+    if let Err(message) = crate::paint_receivers::prepare(world, entity) {
+        crate::direct_uv_tool::error(world, message);
+        return;
+    }
+    let Some((_, hit)) = nearest(world, position).filter(|(hit, _)| *hit == entity) else {
+        return;
+    };
+    let Some(p) = world.get::<PaintableMesh>(entity).copied() else {
+        return;
+    };
     if !crate::direct_uv_tool::admitted(world, entity) {
         crate::direct_uv_tool::error(
             world,
@@ -477,6 +570,7 @@ fn start_direct(world: &mut World, position: Vec2, pressure: f32) {
         mesh_id: p.mesh_id,
         start_time: (time * 1000.) as u64,
         last_world_pos: Some(hit.world_pos),
+        last_cursor: Some((position, pressure)),
         last_time: time,
     });
     let mut mode = world.resource_mut::<PaintMode>();
@@ -490,326 +584,85 @@ fn start_direct(world: &mut World, position: Vec2, pressure: f32) {
         pressure,
     });
 }
-/// Nearest visible triangle is the occluder even if it cannot receive paint.
-fn nearest(world: &mut World, cursor: Vec2) -> Option<(Entity, Option<PaintableMesh>, MeshHit)> {
-    let (camera, transform) = world
+/// A visible object as seen by the picker.
+pub(crate) struct PickTarget {
+    pub entity: Entity,
+    pub transform: GlobalTransform,
+    mesh: AssetId<Mesh>,
+    surface: std::sync::Arc<SurfaceMesh>,
+    sides: FaceSides,
+}
+impl PickTarget {
+    pub(crate) fn describe(&self, world: &World, hit: &SurfaceHit) -> MeshHit {
+        // The asset was read to build this target within the same call.
+        let meshes = world.resource::<Assets<Mesh>>();
+        let mesh = meshes.get(self.mesh).expect("picked mesh asset");
+        describe_hit(mesh, &self.surface, &self.transform, &hit.point)
+    }
+}
+
+pub(crate) fn main_camera(world: &mut World) -> Option<(Camera, GlobalTransform)> {
+    world
         .query_filtered::<(&Camera, &GlobalTransform), With<MainCamera>>()
         .iter(world)
         .next()
-        .map(|(c, t)| (c.clone(), *t))?;
-    let ray = camera.viewport_to_world(&transform, cursor).ok()?;
+        .map(|(c, t)| (c.clone(), *t))
+}
+
+/// Every visible mesh occludes, even one that cannot receive paint.
+pub(crate) fn pick_targets(world: &mut World) -> Vec<PickTarget> {
     let candidates: Vec<_> = world
         .query::<(
             Entity,
             &Mesh3d,
             &GlobalTransform,
-            Option<&PaintableMesh>,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
             Option<&MeshMaterial3d<StandardMaterial>>,
         )>()
         .iter(world)
-        .filter(|(_, _, _, _, v, inherited, _)| {
+        .filter(|(_, _, _, v, inherited, _)| {
             v.is_none_or(|v| *v != Visibility::Hidden) && inherited.is_none_or(|v| v.get())
         })
-        .map(|(e, m, t, p, _, _, material)| {
-            (
-                e,
-                m.0.clone(),
-                *t,
-                p.copied(),
-                material.map(|m| m.0.clone()),
-            )
-        })
+        .map(|(e, m, t, _, _, material)| (e, m.0.id(), *t, material.map(|m| m.0.id())))
         .collect();
-    let meshes = world.resource::<Assets<Mesh>>();
-    let materials = world.resource::<Assets<StandardMaterial>>();
-    candidates
-        .into_iter()
-        .filter_map(|(entity, mesh, transform, p, material)| {
-            let mesh = meshes.get(&mesh)?;
-            let cull = material
-                .as_ref()
-                .and_then(|h| materials.get(h))
-                .and_then(|m| m.cull_mode);
-            let hit = ray_mesh_intersection_culled(&ray, mesh, &transform, cull)?;
-            Some((ray.origin.distance(hit.world_pos), entity, p, hit))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, e, p, h)| (e, p, h))
-}
-
-/// Perform ray-mesh intersection and return hit data
-///
-/// This performs a brute-force triangle intersection test. For large meshes,
-/// a BVH acceleration structure would be more efficient.
-pub fn ray_mesh_intersection(
-    ray: &Ray3d,
-    mesh: &Mesh,
-    transform: &GlobalTransform,
-) -> Option<MeshHit> {
-    ray_mesh_intersection_culled(ray, mesh, transform, None)
-}
-fn ray_mesh_intersection_culled(
-    ray: &Ray3d,
-    mesh: &Mesh,
-    transform: &GlobalTransform,
-    cull: Option<bevy::render::render_resource::Face>,
-) -> Option<MeshHit> {
-    // Get vertex positions
-    let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-        Some(VertexAttributeValues::Float32x3(v)) => v,
-        _ => return None,
-    };
-
-    // Get indices (required for triangle iteration)
-    let indices = match mesh.indices() {
-        Some(Indices::U32(i)) => i.iter().map(|&x| x as usize).collect::<Vec<_>>(),
-        Some(Indices::U16(i)) => i.iter().map(|&x| x as usize).collect::<Vec<_>>(),
-        None => (0..positions.len()).collect(),
-    };
-
-    // Get optional vertex attributes
-    let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-        Some(VertexAttributeValues::Float32x3(v)) => Some(v),
-        _ => None,
-    };
-
-    let uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
-        Some(VertexAttributeValues::Float32x2(v)) => Some(v),
-        _ => None,
-    };
-
-    let tangents = match mesh.attribute(Mesh::ATTRIBUTE_TANGENT) {
-        Some(VertexAttributeValues::Float32x4(v)) => Some(v),
-        _ => None,
-    };
-
-    // Transform ray to local space for intersection
-    if !transform.to_matrix().is_finite() || transform.to_matrix().determinant() == 0.0 {
-        return None;
-    }
-    let inv_transform = transform.affine().inverse();
-    let local_ray_origin = inv_transform.transform_point3(ray.origin);
-    let local_ray_dir = inv_transform.transform_vector3(*ray.direction).normalize();
-
-    let mut closest_hit: Option<(f32, u32, Vec3)> = None; // (t, face_id, barycentric)
-
-    // Iterate through triangles
-    for (face_id, triangle) in indices.chunks(3).enumerate() {
-        if triangle.len() != 3 {
-            continue;
-        }
-
-        let i0 = triangle[0];
-        let i1 = triangle[1];
-        let i2 = triangle[2];
-
-        let v0 = Vec3::from(*positions.get(i0)?);
-        let v1 = Vec3::from(*positions.get(i1)?);
-        let v2 = Vec3::from(*positions.get(i2)?);
-        if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
-            return None;
-        }
-        let a = transform.transform_point(v0);
-        let b = transform.transform_point(v1);
-        let c = transform.transform_point(v2);
-        let front = (b - a).cross(c - a).dot(*ray.direction) < 0.0;
-        if matches!(cull, Some(bevy::render::render_resource::Face::Back)) && !front
-            || matches!(cull, Some(bevy::render::render_resource::Face::Front)) && front
-        {
-            continue;
-        }
-
-        // Möller–Trumbore ray-triangle intersection
-        if let Some((t, u, v)) =
-            ray_triangle_intersection(local_ray_origin, local_ray_dir, v0, v1, v2)
-        {
-            if t > 0.0 && (closest_hit.is_none() || t < closest_hit.as_ref().unwrap().0) {
-                let w = 1.0 - u - v;
-                closest_hit = Some((t, face_id as u32, Vec3::new(w, u, v)));
-            }
-        }
-    }
-
-    let (_t, face_id, barycentric) = closest_hit?;
-
-    // Get triangle vertex indices
-    let base_idx = face_id as usize * 3;
-    let i0 = indices[base_idx];
-    let i1 = indices[base_idx + 1];
-    let i2 = indices[base_idx + 2];
-
-    // Interpolate position in local space
-    let v0 = Vec3::from(positions[i0]);
-    let v1 = Vec3::from(positions[i1]);
-    let v2 = Vec3::from(positions[i2]);
-    let local_pos = v0 * barycentric.x + v1 * barycentric.y + v2 * barycentric.z;
-
-    // Transform to world space
-    let world_pos = transform.transform_point(local_pos);
-
-    // Interpolate and transform normal
-    let normal = if let Some(normals) = normals {
-        let n0 = Vec3::from(*normals.get(i0)?);
-        let n1 = Vec3::from(*normals.get(i1)?);
-        let n2 = Vec3::from(*normals.get(i2)?);
-        let local_normal =
-            (n0 * barycentric.x + n1 * barycentric.y + n2 * barycentric.z).normalize();
-        // Transform normal (use rotation only, not scale)
-        transform
-            .to_matrix()
-            .inverse()
-            .transpose()
-            .transform_vector3(local_normal)
-            .normalize()
-    } else {
-        // Compute face normal from triangle edges
-        let edge1 = v1 - v0;
-        let edge2 = v2 - v0;
-        let local_normal = edge1.cross(edge2).normalize();
-        transform
-            .to_matrix()
-            .inverse()
-            .transpose()
-            .transform_vector3(local_normal)
-            .normalize()
-    };
-
-    // Interpolate UV if available
-    let uv = uvs.and_then(|uvs| {
-        let uv0 = Vec2::from(*uvs.get(i0)?);
-        let uv1 = Vec2::from(*uvs.get(i1)?);
-        let uv2 = Vec2::from(*uvs.get(i2)?);
-        Some(uv0 * barycentric.x + uv1 * barycentric.y + uv2 * barycentric.z)
-    });
-
-    // Build tangent space
-    let (tangent, bitangent) = if let Some(tangents) = tangents {
-        let t0 = Vec4::from(*tangents.get(i0)?);
-        let t1 = Vec4::from(*tangents.get(i1)?);
-        let t2 = Vec4::from(*tangents.get(i2)?);
-        let local_tangent4 = t0 * barycentric.x + t1 * barycentric.y + t2 * barycentric.z;
-        let local_tangent =
-            Vec3::new(local_tangent4.x, local_tangent4.y, local_tangent4.z).normalize();
-        let world_tangent = (transform.rotation() * local_tangent).normalize();
-        let bitangent = normal.cross(world_tangent) * local_tangent4.w;
-        (world_tangent, bitangent.normalize())
-    } else {
-        // Generate tangent from UV gradient or arbitrary
-        let (t, b, _) = build_tangent_space(normal, None);
-        (t, b)
-    };
-
-    Some(MeshHit {
-        world_pos,
-        face_id,
-        barycentric,
-        normal,
-        tangent,
-        bitangent,
-        uv,
+    world.init_resource::<SurfaceCache>();
+    world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+        let meshes = world.resource_ref::<Assets<Mesh>>();
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        candidates
+            .into_iter()
+            .filter_map(|(entity, mesh, transform, material)| {
+                let cull = material
+                    .and_then(|id| materials.get(id))
+                    .and_then(|m| m.cull_mode);
+                Some(PickTarget {
+                    entity,
+                    mesh,
+                    surface: cache.surface(&meshes, mesh)?,
+                    sides: visible_sides(cull, &transform),
+                    transform,
+                })
+            })
+            .collect()
     })
 }
 
-/// Möller–Trumbore ray-triangle intersection algorithm
-///
-/// Returns (t, u, v) where t is the ray parameter and (u, v) are barycentric coordinates.
-/// The third barycentric coordinate w = 1 - u - v.
-fn ray_triangle_intersection(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    v0: Vec3,
-    v1: Vec3,
-    v2: Vec3,
-) -> Option<(f32, f32, f32)> {
-    const EPSILON: f32 = 1e-8;
-
-    let edge1 = v1 - v0;
-    let edge2 = v2 - v0;
-
-    let h = ray_dir.cross(edge2);
-    let a = edge1.dot(h);
-
-    // Ray is parallel to triangle
-    if a.abs() < EPSILON {
-        return None;
-    }
-
-    let f = 1.0 / a;
-    let s = ray_origin - v0;
-    let u = f * s.dot(h);
-
-    // Intersection outside triangle
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-
-    let q = s.cross(edge1);
-    let v = f * ray_dir.dot(q);
-
-    // Intersection outside triangle
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-
-    let t = f * edge2.dot(q);
-
-    if t > EPSILON { Some((t, u, v)) } else { None }
+pub(crate) fn pick<'a>(
+    targets: &'a [PickTarget],
+    ray: &Ray3d,
+) -> Option<(&'a PickTarget, SurfaceHit)> {
+    targets
+        .iter()
+        .filter_map(|t| Some((t, raycast_world(&t.surface, &t.transform, ray, t.sides)?)))
+        .min_by(|a, b| a.1.t.total_cmp(&b.1.t))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_ray_triangle_intersection_hit() {
-        // Triangle in XY plane at z=0
-        let v0 = Vec3::new(0.0, 0.0, 0.0);
-        let v1 = Vec3::new(1.0, 0.0, 0.0);
-        let v2 = Vec3::new(0.0, 1.0, 0.0);
-
-        // Ray from z=1 pointing down, hitting center of triangle
-        let origin = Vec3::new(0.25, 0.25, 1.0);
-        let dir = Vec3::new(0.0, 0.0, -1.0);
-
-        let result = ray_triangle_intersection(origin, dir, v0, v1, v2);
-        assert!(result.is_some());
-
-        let (t, u, v) = result.unwrap();
-        assert!((t - 1.0).abs() < 0.001); // Should hit at z=0
-        assert!(u >= 0.0 && u <= 1.0);
-        assert!(v >= 0.0 && v <= 1.0);
-        assert!(u + v <= 1.0);
-    }
-
-    #[test]
-    fn test_ray_triangle_intersection_miss() {
-        // Triangle in XY plane at z=0
-        let v0 = Vec3::new(0.0, 0.0, 0.0);
-        let v1 = Vec3::new(1.0, 0.0, 0.0);
-        let v2 = Vec3::new(0.0, 1.0, 0.0);
-
-        // Ray that misses the triangle
-        let origin = Vec3::new(2.0, 2.0, 1.0);
-        let dir = Vec3::new(0.0, 0.0, -1.0);
-
-        let result = ray_triangle_intersection(origin, dir, v0, v1, v2);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_ray_triangle_intersection_parallel() {
-        // Triangle in XY plane at z=0
-        let v0 = Vec3::new(0.0, 0.0, 0.0);
-        let v1 = Vec3::new(1.0, 0.0, 0.0);
-        let v2 = Vec3::new(0.0, 1.0, 0.0);
-
-        // Ray parallel to triangle
-        let origin = Vec3::new(0.25, 0.25, 1.0);
-        let dir = Vec3::new(1.0, 0.0, 0.0);
-
-        let result = ray_triangle_intersection(origin, dir, v0, v1, v2);
-        assert!(result.is_none());
-    }
+/// The visible surface under a cursor position.
+pub(crate) fn nearest(world: &mut World, cursor: Vec2) -> Option<(Entity, MeshHit)> {
+    let (camera, view) = main_camera(world)?;
+    let ray = camera.viewport_to_world(&view, cursor).ok()?;
+    let targets = pick_targets(world);
+    let (target, hit) = pick(&targets, &ray)?;
+    Some((target.entity, target.describe(world, &hit)))
 }

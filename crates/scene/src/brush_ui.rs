@@ -11,6 +11,9 @@ use pentimento_ipc::{
     UiToBevy,
 };
 
+/// Brush diameter limit: canvas pixels on a canvas, centimetres on an object.
+pub(crate) const MAX_PAINT_BRUSH_SIZE: f32 = 512.0;
+
 pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool {
     match command {
         UiToBevy::ProjectCommand(command) => crate::project::dispatch(world, command),
@@ -25,25 +28,11 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
                 state.block_keyboard = *keyboard;
             }
         }
+        UiToBevy::SetEditMode { mode } => crate::edit_mode::request(world, *mode),
         UiToBevy::RequestBrushState => {
             crate::project::send_state(world);
             send_brush_state(world);
-            let mut mode = world
-                .get_resource::<crate::EditModeState>()
-                .map_or(pentimento_ipc::EditMode::None, |s| s.mode);
-            if world
-                .get_resource::<crate::PaintMode>()
-                .is_some_and(|s| s.active)
-            {
-                mode = pentimento_ipc::EditMode::Paint;
-            }
-            #[cfg(feature = "sculpting")]
-            if world
-                .get_resource::<crate::SculptState>()
-                .is_some_and(|s| s.active)
-            {
-                mode = pentimento_ipc::EditMode::Sculpt;
-            }
+            let mode = crate::edit_mode::current(world);
             if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
                 outbound.send(BevyToUi::EditModeChanged { mode });
             }
@@ -371,7 +360,12 @@ fn handle_brush_settings(world: &mut World, command: &PaintCommand) -> bool {
             painting.set_brush_color(color);
         }
         PaintCommand::SetBrushSize { size } => {
-            let size = finite_clamp(size, 1.0, 512.0, painting.brush_preset.max_size);
+            let size = finite_clamp(
+                size,
+                1.0,
+                MAX_PAINT_BRUSH_SIZE,
+                painting.brush_preset.max_size,
+            );
             let ratio = painting.brush_preset.min_size / painting.brush_preset.max_size.max(0.01);
             painting.brush_preset.base_size = size;
             painting.brush_preset.min_size = size * ratio.clamp(0.0, 1.0);

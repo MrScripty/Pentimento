@@ -289,6 +289,9 @@ fn main() {
             }),
             UiToBevy::UpdateLighting(LightingSettings::default()),
             UiToBevy::SetDepthView { enabled: true },
+            UiToBevy::SetEditMode {
+                mode: EditMode::Sculpt,
+            },
             UiToBevy::AddPaintCanvas(AddPaintCanvasRequest {
                 width: Some(1024),
                 height: Some(1024),

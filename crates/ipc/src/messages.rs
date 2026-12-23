@@ -231,6 +231,12 @@ pub enum UiToBevy {
     /// Paint-specific commands (brush settings, undo, etc.)
     PaintCommand(PaintCommand),
 
+    /// Leave the current editing mode and enter another. The backend answers with
+    /// `EditModeChanged`, or with an error that explains what is missing.
+    SetEditMode {
+        mode: EditMode,
+    },
+
     /// Synchronize controls after UI mount/reload or mode change.
     RequestBrushState,
 

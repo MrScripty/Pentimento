@@ -539,7 +539,7 @@ fn actual_app_mouse_and_pressure_contacts_layer_history_without_touching_canvas(
             .resource_mut::<crate::config::PentimentoConfig>()
             .composite_mode = mode;
         f.direct();
-        f.command(PaintCommand::SetBrushSize { size: 8. });
+        f.command(PaintCommand::SetBrushSize { size: 25. });
         f.command(PaintCommand::SetBrushOpacity { opacity: 0.4 });
         let before = f.raw();
         let source = f.source();
@@ -641,7 +641,7 @@ fn contact_first_dab_and_move_use_reported_pressure_and_left_button_is_not_requi
 fn native_cancel_escape_and_invalid_samples_restore_exact_pixels_and_keep_redo() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     pen_stroke(&mut f, 1, 0.5);
     f.command(PaintCommand::Undo);
     f.settle();
@@ -700,7 +700,7 @@ fn native_cancel_escape_and_invalid_samples_restore_exact_pixels_and_keep_redo()
 fn contact_capture_ui_origin_second_contact_and_companion_mouse_cannot_steal_owner() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.app.world_mut().resource_mut::<FrontendUiLayout>().regions =
         vec![pentimento_ipc::LayoutRegion {
             id: "panel".into(),
@@ -770,7 +770,7 @@ fn contact_capture_ui_origin_second_contact_and_companion_mouse_cannot_steal_own
 fn focus_loss_cancels_contact_and_keyboard_before_loss_keeps_prior_modifier_chronology() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     let before = f.raw();
     let w = f.window;
     f.batch(vec![
@@ -812,7 +812,7 @@ fn stationary_press_after_ui_hides_uses_current_origin_and_queued_target_cannot_
 {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     let w = f.window;
     f.batch(vec![movement(w, 450.)]);
     f.app.world_mut().resource_mut::<FrontendUiLayout>().regions =
@@ -848,7 +848,7 @@ fn stationary_press_after_ui_hides_uses_current_origin_and_queued_target_cannot_
     assert_eq!(counts(&f), (1, 0));
     let mut control = Fixture::new();
     control.direct();
-    control.command(PaintCommand::SetBrushSize { size: 8. });
+    control.command(PaintCommand::SetBrushSize { size: 25. });
     let w = control.window;
     control.batch(vec![movement(w, 550.), button(w, true), button(w, false)]);
     control.settle();
@@ -859,7 +859,7 @@ fn stationary_press_after_ui_hides_uses_current_origin_and_queued_target_cannot_
 fn contact_end_then_native_shortcut_one_batch_and_geometry_conflict_are_safe() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     let before = f.raw();
     let w = f.window;
     f.batch(vec![
@@ -977,7 +977,7 @@ fn browser_driver() {
 fn actual_native_contact_save_open_reentry_preserves_file_and_rejects_old_held_input() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     pen_stroke(&mut f, 1, 0.5);
     f.command(PaintCommand::SetBrushColor {
         color: [0.1, 0.4, 0.9, 0.6],
@@ -1092,17 +1092,30 @@ fn native_contact_dpi_ui_capture_and_canvas_ptex_mode_isolation_are_explicit() {
         .storage_mode = painting::MeshStorageMode::Ptex { face_resolution: 8 };
     f.settle();
     f.direct();
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     pen_stroke(&mut f, 2, 0.7);
+    // Per-face storage without any paint is replaced by a paintable atlas under
+    // a new identity. The earlier atlas is left alone.
     assert!(same(&before, &f.raw()));
     assert_eq!(counts(&f), (0, 0));
+    assert_eq!(f.app.world().resource::<PaintMode>().target_notice, None);
+    let paintable = *f.app.world().get::<PaintableMesh>(f.a).unwrap();
+    assert_ne!(paintable.mesh_id, 12);
+    assert!(matches!(
+        paintable.storage_mode,
+        painting::MeshStorageMode::UvAtlas { .. }
+    ));
+    let painted = f.app.world().resource::<MeshPaintingResource>();
+    assert_eq!(painted.undo_count(paintable.mesh_id), 1);
     assert!(
-        f.app
-            .world()
-            .resource::<PaintMode>()
-            .target_notice
-            .as_deref()
+        painted
+            .get_uv_surface(paintable.mesh_id)
             .unwrap()
-            .contains("PTex")
+            .atlas
+            .surface()
+            .pixels()
+            .iter()
+            .any(|p| p[3] > 0.)
     );
 }
 
@@ -1110,7 +1123,7 @@ fn native_contact_dpi_ui_capture_and_canvas_ptex_mode_isolation_are_explicit() {
 fn ui_filtered_modifier_release_does_not_leave_a_sticky_direct_history_shortcut() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     pen_stroke(&mut f, 1, 0.5);
     let raw = f.raw();
     let w = f.window;
@@ -1186,7 +1199,7 @@ fn focus_reset_releases_retained_direct_history_modifiers() {
     for keyboard_loss in [false, true] {
         let mut f = Fixture::new();
         f.direct();
-        f.command(PaintCommand::SetBrushSize { size: 8. });
+        f.command(PaintCommand::SetBrushSize { size: 25. });
         pen_stroke(&mut f, 1, 0.5);
         let raw = f.raw();
         let w = f.window;
@@ -2341,11 +2354,15 @@ fn shared_layers_actual_migration_keeps_both_legacy_direct_and_projection_author
         .to_vec();
     f.enable_layers();
     let doc = f.layers();
-    assert_eq!(doc.layers.len(), 2);
-    assert_eq!(doc.layers[1].pixels, direct);
-    assert!(doc.layers[0].pixels.iter().any(|p| p[3] > 0.));
+    // The canvas was projected over the direct paint, so it stays above it. New
+    // strokes get an empty layer on top.
+    assert_eq!(doc.layers.len(), 3);
+    assert_eq!(doc.layers[0].pixels, direct);
+    assert!(doc.layers[2].pixels.iter().all(|p| *p == [0.; 4]));
+    assert_eq!(doc.active_layer, doc.layers[2].meta.id);
+    assert!(doc.layers[1].pixels.iter().any(|p| p[3] > 0.));
     assert_eq!(
-        doc.layers[0].pixels, raw,
+        doc.layers[1].pixels, raw,
         "mixed migration preserves actual raw per-canvas snapshots bit for bit"
     );
     let path = f.path.join("migrated-mixed.json");
@@ -3034,8 +3051,8 @@ fn shared_masks_actual_direct_strokes_scalar_history_erase_cancel_noop_and_reope
         .history_bytes()
         - bytes;
     assert!(
-        delta >= 64 * 64 * 8 && delta < 64 * 64 * 16,
-        "retains two scalar snapshots, not color snapshots: {delta}"
+        delta > 0 && delta < 64 * 64 * 8,
+        "retains only the changed mask values, not whole snapshots: {delta}"
     );
     f.uv(UvLayerCommand::Undo);
     assert_eq!(f.layers(), baseline);
@@ -3749,7 +3766,7 @@ fn egui_widgets_restore_real_directuv_pixels_and_redo_via_shared_backend() {
         .resource_mut::<crate::config::PentimentoConfig>()
         .composite_mode = crate::config::CompositeMode::Egui;
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     let before = f.raw();
     pen_stroke(&mut f, 91, 0.7);
     let accepted = f.raw();
@@ -3784,7 +3801,7 @@ fn egui_hex_color_reaches_real_directuv_stroke_and_history_restores_pixels() {
     use pentimento_egui_ui::egui;
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.app
         .world_mut()
         .resource_mut::<crate::config::PentimentoConfig>()
@@ -3998,7 +4015,7 @@ fn egui_sculpt_settings_during_active_stroke_preserve_cancel_and_history_ownersh
 fn egui_actual_panel_regions_capture_stationary_press_and_drag_origin() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.app
         .world_mut()
         .resource_mut::<crate::config::PentimentoConfig>()
@@ -4222,7 +4239,7 @@ fn egui_fresh_field_history_case(direct: bool, prefix: bool, touch_field: bool) 
         f.enable_layers();
         f.direct();
     }
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.gesture();
     f.settle();
     let history_count = |f: &Fixture| {
@@ -4322,7 +4339,7 @@ fn egui_focus_return_cannot_replay_a_rejected_history_prefix() {
         if direct {
             f.direct();
         }
-        f.command(PaintCommand::SetBrushSize { size: 8. });
+        f.command(PaintCommand::SetBrushSize { size: 25. });
         f.gesture();
         f.settle();
         let pixels = if direct { f.image() } else { f.source() };
@@ -4369,7 +4386,7 @@ fn egui_history_keys_wait_for_own_layout_and_do_not_replay_after_startup() {
         if direct {
             f.direct();
         }
-        f.command(PaintCommand::SetBrushSize { size: 8. });
+        f.command(PaintCommand::SetBrushSize { size: 25. });
         f.gesture();
         f.settle();
         let pixels = if direct { f.image() } else { f.source() };
@@ -5337,7 +5354,7 @@ fn egui_history_mode_transitions_route_one_key_to_one_canvas_or_uv_owner() {
                 f.enable_layers();
                 f.direct();
             }
-            f.command(PaintCommand::SetBrushSize { size: 8. });
+            f.command(PaintCommand::SetBrushSize { size: 25. });
             f.gesture();
             f.settle();
             let accepted = if direct { f.image() } else { f.source() };
@@ -5427,7 +5444,7 @@ fn assert_egui_paint_history_and_pointer_order(direct: bool, undo_first: bool) {
             f.enable_layers();
             f.direct();
         }
-        f.command(PaintCommand::SetBrushSize { size: 8. });
+        f.command(PaintCommand::SetBrushSize { size: 25. });
         f.gesture();
         f.settle();
         f
@@ -5526,7 +5543,7 @@ fn shared_dispatch_paint_fixture(direct: bool) -> (Fixture, Entity) {
         f.enable_layers();
         f.direct();
     }
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.gesture();
     f.settle();
     (f, target)
@@ -5556,9 +5573,9 @@ fn shared_dispatch_public_start(f: &mut Fixture, direct: bool) {
                 mesh_id: 12,
                 stroke_id: 920,
                 hit: painting::MeshHit {
-                    world_pos: Vec3::ZERO,
-                    face_id: 0,
-                    barycentric: Vec3::new(0.2, 0.3, 0.5),
+                    world_pos: Vec3::new(0.6, -0.4, 0.),
+                    face_id: 1,
+                    barycentric: Vec3::new(0.3, 0.2, 0.5),
                     normal: Vec3::Z,
                     tangent: Vec3::X,
                     bitangent: Vec3::Y,
@@ -6045,6 +6062,12 @@ fn egui_shared_dispatch_public_canvas_takeover_detaches_native_stroke() {
 #[test]
 fn egui_shared_dispatch_public_direct_end_detaches_native_contact_for_next_contact() {
     let (mut f, _) = shared_dispatch_paint_fixture(true);
+    // Repeating opaque paint changes nothing and records no history, so let
+    // every contact here build up instead.
+    f.command(PaintCommand::SetBrushOpacity { opacity: 0.5 });
+    f.command(PaintCommand::SetBrushColor {
+        color: [0.9, 0.1, 0.2, 1.],
+    });
     let w = f.window;
     f.batch(vec![
         touch(w, 771, 550., TouchPhase::Started, 0.4),

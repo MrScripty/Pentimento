@@ -34,7 +34,15 @@ impl Plugin for EditModePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<EditModeState>()
             .add_message::<EditModeEvent>()
-            .add_systems(Update, handle_edit_mode_events);
+            .init_resource::<ModeRequest>()
+            .add_systems(
+                Update,
+                (
+                    handle_edit_mode_events,
+                    apply_mode_request,
+                    choose_initial_paint_target.after(crate::paint_mode::handle_paint_mode_toggle),
+                ),
+            );
     }
 }
 
@@ -59,5 +67,292 @@ fn handle_edit_mode_events(
                 // TODO: Send BevyToUi::EditModeChanged to UI
             }
         }
+    }
+}
+
+/// Mode chosen in a UI, applied once the current mode has closed its session.
+#[derive(Resource, Default)]
+struct ModeRequest {
+    mode: Option<EditMode>,
+    waited: u8,
+}
+
+/// Frames allowed for the current mode to finish before a request is dropped.
+const MODE_CHANGE_FRAMES: u8 = 8;
+
+/// The mode the user is working in, combining the separate session owners.
+pub(crate) fn current(world: &World) -> EditMode {
+    #[cfg(feature = "sculpting")]
+    if world
+        .get_resource::<crate::SculptState>()
+        .is_some_and(|s| s.active)
+    {
+        return EditMode::Sculpt;
+    }
+    if world
+        .get_resource::<crate::PaintMode>()
+        .is_some_and(|p| p.active)
+    {
+        return EditMode::Paint;
+    }
+    world
+        .get_resource::<EditModeState>()
+        .map_or(EditMode::None, |s| s.mode)
+}
+
+pub(crate) fn request(world: &mut World, mode: EditMode) {
+    #[cfg(feature = "sculpting")]
+    let sculpting = world
+        .get_resource::<crate::sculpt_mode::SculptingData>()
+        .and_then(|d| d.pipeline.as_ref())
+        .is_some_and(|p| p.is_stroke_active());
+    #[cfg(not(feature = "sculpting"))]
+    let sculpting = false;
+    if sculpting || crate::brush_presets::active(world) {
+        reject(
+            world,
+            "Finish or cancel the current stroke before changing modes.",
+        );
+        return;
+    }
+    world.insert_resource(ModeRequest {
+        mode: Some(mode),
+        waited: 0,
+    });
+}
+
+fn reject(world: &mut World, message: &str) {
+    if let Some(mut outbound) = world.get_resource_mut::<crate::OutboundUiMessages>() {
+        outbound.send(pentimento_ipc::BevyToUi::Error {
+            code: "mode_change_rejected".into(),
+            message: message.into(),
+        });
+    }
+}
+
+fn apply_mode_request(world: &mut World) {
+    let Some(wanted) = world.resource::<ModeRequest>().mode else {
+        return;
+    };
+    let now = current(world);
+    let mut state = world.resource_mut::<ModeRequest>();
+    if now == wanted || state.waited > MODE_CHANGE_FRAMES {
+        state.mode = None;
+        return;
+    }
+    let first = state.waited == 0;
+    state.waited += 1;
+    if now != EditMode::None {
+        if first {
+            leave(world, now);
+        }
+        return;
+    }
+    world.resource_mut::<ModeRequest>().mode = None;
+    match wanted {
+        EditMode::None => {}
+        EditMode::Paint => set_paint_active(world, true),
+        EditMode::Sculpt | EditMode::MeshEdit => {
+            if let Err(message) = enter_mesh_mode(world, wanted) {
+                reject(world, &message);
+            }
+        }
+    }
+}
+
+fn set_paint_active(world: &mut World, active: bool) {
+    let Some(mut paint) = world.get_resource_mut::<crate::PaintMode>() else {
+        return;
+    };
+    paint.active = active;
+    paint.sample_color = false;
+    if !active && let Some(mut canvas) = world.get_resource_mut::<crate::ActiveCanvasPlane>() {
+        // The locked painting view belongs to the mode being left.
+        canvas.camera_locked = false;
+    }
+    if let Some(mut outbound) = world.get_resource_mut::<crate::OutboundUiMessages>() {
+        outbound.send(pentimento_ipc::BevyToUi::EditModeChanged {
+            mode: if active {
+                EditMode::Paint
+            } else {
+                EditMode::None
+            },
+        });
+    }
+}
+
+fn leave(world: &mut World, mode: EditMode) {
+    match mode {
+        EditMode::Paint => set_paint_active(world, false),
+        #[cfg(feature = "sculpting")]
+        EditMode::Sculpt => {
+            world.write_message(crate::SculptEvent::Exit);
+        }
+        #[cfg(feature = "mesh_editing")]
+        EditMode::MeshEdit => {
+            world.write_message(crate::MeshEditEvent::Exit);
+        }
+        _ => {}
+    }
+}
+
+/// Sculpting and mesh editing work on one object: the selected one, the one last
+/// painted, or the only one there is.
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
+fn mesh_to_edit(world: &mut World) -> Result<Entity, String> {
+    let selected: Vec<_> = world
+        .query_filtered::<Entity, (
+            With<crate::Selected>,
+            With<Mesh3d>,
+            Without<crate::CanvasPlane>,
+        )>()
+        .iter(world)
+        .collect();
+    match selected[..] {
+        [entity] => return Ok(entity),
+        [] => {}
+        _ => return Err("Select only one object to edit its shape.".into()),
+    }
+    let objects: Vec<_> = world
+        .query_filtered::<Entity, (
+            With<crate::Selectable>,
+            With<Mesh3d>,
+            Without<crate::CanvasPlane>,
+        )>()
+        .iter(world)
+        .collect();
+    if let Some(painted) = world
+        .get_resource::<crate::PaintMode>()
+        .and_then(|p| p.direct_target)
+        .filter(|e| objects.contains(e))
+    {
+        return Ok(painted);
+    }
+    match objects[..] {
+        [entity] => Ok(entity),
+        [] => Err("Add an object to the scene first.".into()),
+        _ => Err("Click an object to select it, then choose this mode again.".into()),
+    }
+}
+
+fn enter_mesh_mode(world: &mut World, mode: EditMode) -> Result<(), String> {
+    #[cfg(feature = "sculpting")]
+    if mode == EditMode::Sculpt {
+        let entity = mesh_to_edit(world)?;
+        world.write_message(crate::SculptEvent::Enter { entity });
+        return Ok(());
+    }
+    #[cfg(feature = "mesh_editing")]
+    if mode == EditMode::MeshEdit {
+        let entity = mesh_to_edit(world)?;
+        world.write_message(crate::MeshEditEvent::Enter { entity });
+        return Ok(());
+    }
+    let _ = (world, mode);
+    Err("This editing mode is unavailable in this build.".into())
+}
+
+/// Paint mode opens ready to use: on the canvas when its view is open, otherwise
+/// directly on the objects in the scene.
+fn choose_initial_paint_target(world: &mut World, mut was_active: Local<bool>) {
+    let active = world
+        .get_resource::<crate::PaintMode>()
+        .is_some_and(|p| p.active);
+    let before = std::mem::replace(&mut *was_active, active);
+    let entered = active && !before;
+    let has_canvas = world
+        .get_resource::<crate::ActiveCanvasPlane>()
+        .is_some_and(|a| a.entity.is_some());
+    #[cfg(feature = "mesh_painting")]
+    if entered
+        && !has_canvas
+        && !crate::direct_uv_tool::is_direct(world)
+        && crate::paint_receivers::any_eligible(world)
+    {
+        crate::direct_uv_tool::set_target(world, pentimento_ipc::PaintTarget::DirectUv);
+    }
+    #[cfg(not(feature = "mesh_painting"))]
+    let _ = (entered, has_canvas);
+}
+
+#[cfg(all(test, feature = "sculpting", feature = "mesh_painting"))]
+mod tests {
+    use super::*;
+    use crate::{PaintMode, SculptEvent, Selectable, Selected};
+    use bevy::ecs::message::Messages;
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn world() -> World {
+        let mut world = World::new();
+        world.init_resource::<EditModeState>();
+        world.init_resource::<ModeRequest>();
+        world.init_resource::<PaintMode>();
+        world.init_resource::<crate::SculptState>();
+        world.init_resource::<crate::ActiveCanvasPlane>();
+        world.init_resource::<crate::OutboundUiMessages>();
+        world.init_resource::<Messages<SculptEvent>>();
+        world.init_resource::<Messages<crate::MeshEditEvent>>();
+        world
+    }
+    fn object(world: &mut World, id: &str) -> Entity {
+        world
+            .spawn((Mesh3d(Handle::default()), Selectable { id: id.into() }))
+            .id()
+    }
+    fn entered(world: &mut World) -> Vec<Entity> {
+        world
+            .resource_mut::<Messages<SculptEvent>>()
+            .drain()
+            .filter_map(|e| match e {
+                SculptEvent::Enter { entity } => Some(entity),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sculpt_button_uses_the_selection_and_explains_when_it_is_missing() {
+        let mut world = world();
+        let first = object(&mut world, "a");
+        request(&mut world, EditMode::Sculpt);
+        world.run_system_once(apply_mode_request).unwrap();
+        assert_eq!(
+            entered(&mut world),
+            [first],
+            "a single object needs no selection"
+        );
+        let second = object(&mut world, "b");
+        request(&mut world, EditMode::Sculpt);
+        world.run_system_once(apply_mode_request).unwrap();
+        assert!(entered(&mut world).is_empty());
+        world.entity_mut(second).insert(Selected);
+        request(&mut world, EditMode::Sculpt);
+        world.run_system_once(apply_mode_request).unwrap();
+        assert_eq!(entered(&mut world), [second]);
+    }
+
+    #[test]
+    fn switching_modes_closes_the_open_one_first() {
+        let mut world = world();
+        let entity = object(&mut world, "a");
+        world.resource_mut::<PaintMode>().active = true;
+        request(&mut world, EditMode::Sculpt);
+        world.run_system_once(apply_mode_request).unwrap();
+        assert!(!world.resource::<PaintMode>().active);
+        assert!(entered(&mut world).is_empty());
+        world.run_system_once(apply_mode_request).unwrap();
+        assert_eq!(entered(&mut world), [entity]);
+        // Sculpting stays open until its own exit has been processed.
+        world.resource_mut::<crate::SculptState>().active = true;
+        request(&mut world, EditMode::Paint);
+        world.run_system_once(apply_mode_request).unwrap();
+        assert!(!world.resource::<PaintMode>().active);
+        assert!(matches!(
+            world.resource_mut::<Messages<SculptEvent>>().drain().next(),
+            Some(SculptEvent::Exit)
+        ));
+        world.resource_mut::<crate::SculptState>().active = false;
+        world.run_system_once(apply_mode_request).unwrap();
+        assert!(world.resource::<PaintMode>().active);
     }
 }

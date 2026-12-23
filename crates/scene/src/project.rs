@@ -18,7 +18,8 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PIXELS: usize = 4_194_304;
+/// All paint pixels of a project together: 256 MiB once loaded.
+const MAX_PIXELS: usize = 16_777_216;
 const MAX_RECORDS: usize = 1_000_000;
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct ProjectObjectId(pub u64);
@@ -217,6 +218,7 @@ struct CanvasDocument {
 #[serde(deny_unknown_fields)]
 struct ProjectionDocument {
     resolution: (u32, u32),
+    #[serde(with = "painting::pixel_codec::keyed")]
     layers: Vec<(u32, Vec<[f32; 4]>)>,
 }
 struct PreparedObject {
@@ -882,10 +884,14 @@ impl ProjectDocument {
                     .checked_mul(h as usize)
                     .ok_or("Projection size overflow")?;
                 let mut layer_ids = HashSet::new();
-                if w == 0 || h == 0 || w > 1048 || h > 1048 || p.layers.len() > 256 {
+                if w == 0
+                    || h == 0
+                    || w > ProjectionTarget::MAX_EDGE
+                    || h > ProjectionTarget::MAX_EDGE
+                    || p.layers.len() > 256
+                {
                     return Err("Invalid project projection dimensions/count".into());
                 }
-                pixels = pixels.saturating_add(n);
                 for (plane, data) in &p.layers {
                     if !planes.contains(plane)
                         || !layer_ids.insert(*plane)
@@ -1088,7 +1094,6 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     world.insert_resource(crate::projection_painting::PendingUvApplies::default());
     #[cfg(feature = "mesh_painting")]
     world.insert_resource(crate::projection_painting::LiveUvPreview::default());
-    world.insert_resource(crate::MeshRaycastCache::default());
     if let Some(v) = &prepared.document.view {
         let e = world
             .query_filtered::<Entity, With<crate::MainCamera>>()
@@ -1348,7 +1353,8 @@ fn parse(bytes: &[u8]) -> Result<ProjectDocument, String> {
         ));
     }
     let document: ProjectDocument =
-        serde_json::from_slice(bytes).map_err(|e| format!("Invalid project schema: {e}"))?;
+        painting::pixel_codec::with_budget(MAX_PIXELS, || serde_json::from_slice(bytes))
+            .map_err(|e| format!("Invalid project schema: {e}"))?;
     document.validate()?;
     Ok(document)
 }
@@ -1510,6 +1516,8 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
             }
             ProjectCommand::Save { path } => {
                 save_ready(world)?;
+                #[cfg(feature = "mesh_painting")]
+                crate::uv_layer_scene::merge_mixed_paint(world)?;
                 let path = PathBuf::from(path);
                 let expected = world
                     .resource::<ProjectState>()

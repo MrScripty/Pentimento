@@ -22,6 +22,28 @@ impl Drop for OwnedDirectory {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+/// Pixels a receiver shows through its bound material.
+fn displayed(app: &App, target: Entity) -> Vec<u8> {
+    let world = app.world();
+    let handle = &world
+        .get::<MeshMaterial3d<StandardMaterial>>(target)
+        .unwrap()
+        .0;
+    let material = world
+        .resource::<Assets<StandardMaterial>>()
+        .get(handle)
+        .unwrap();
+    match &material.base_color_texture {
+        Some(image) => world
+            .resource::<Assets<Image>>()
+            .get(image)
+            .unwrap()
+            .data
+            .clone()
+            .unwrap(),
+        None => material.base_color.to_srgba().to_u8_array().to_vec(),
+    }
+}
 fn editor() -> (App, Entity) {
     let (mut app, target, _) = test_app();
     app.init_resource::<ProjectState>()
@@ -473,7 +495,7 @@ fn projection_layers_original_appearance_accepted_material_edits_and_clear_reope
                 .resource_mut::<Messages<crate::ProjectionEvent>>()
                 .clear();
         }
-        let expected = output(&app, target);
+        let expected = displayed(&app, target);
         assert!(save(&mut app, &path));
         let (mut reopened, _) = editor();
         assert!(open(&mut reopened, &path));
@@ -485,11 +507,11 @@ fn projection_layers_original_appearance_accepted_material_edits_and_clear_reope
                 .live_projection
         );
         reopened.update();
-        assert_eq!(expected, output(&reopened, target));
+        assert_eq!(expected, displayed(&reopened, target));
         reopened.update();
         assert_eq!(
             expected,
-            output(&reopened, target),
+            displayed(&reopened, target),
             "open must not reproject or double-blend"
         );
         if !clear {
@@ -696,7 +718,7 @@ fn live_mapping_changes_refuse_save_until_projection_matches_current_authoring_i
             app.world().resource::<ProjectState>().notice
         );
         let expected = document(&mut app);
-        let expected_pixels = (change != "delete").then(|| output(&app, target));
+        let expected_pixels = (change != "delete").then(|| displayed(&app, target));
         let (mut reopened, _) = editor();
         assert!(open(&mut reopened, &path));
         reopened.update();
@@ -706,7 +728,7 @@ fn live_mapping_changes_refuse_save_until_projection_matches_current_authoring_i
             let receiver = receiver(&mut reopened);
             assert_eq!(
                 pixels,
-                output(&reopened, receiver),
+                displayed(&reopened, receiver),
                 "{change} rendered pixels"
             );
         }

@@ -397,7 +397,7 @@ fn mode_brush_catalog_and_window_gesture_use_one_backend_with_exact_units() {
     );
     assert!(!f.app.world().resource::<ActiveCanvasPlane>().camera_locked);
     f.command(PaintCommand::SelectBrushPreset { preset_id: 2 });
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.command(PaintCommand::SetBrushOpacity { opacity: 0.4 });
     f.command(PaintCommand::SetBrushSpacing { spacing: 0.2 });
     f.command(PaintCommand::SetBrushColor {
@@ -406,7 +406,7 @@ fn mode_brush_catalog_and_window_gesture_use_one_backend_with_exact_units() {
     f.command(PaintCommand::SaveBrushPreset {
         name: "Direct tip".into(),
     });
-    f.command(PaintCommand::SetBrushSize { size: 16. });
+    f.command(PaintCommand::SetBrushSize { size: 50. });
     f.command(PaintCommand::SelectSavedBrushPreset { preset_id: 1 });
     assert_eq!(
         f.app
@@ -414,7 +414,7 @@ fn mode_brush_catalog_and_window_gesture_use_one_backend_with_exact_units() {
             .resource::<MeshPaintingResource>()
             .brush_preset
             .max_size,
-        8.
+        25.
     );
     assert_eq!(
         f.app.world().resource::<PaintingResource>().brush_preset,
@@ -469,7 +469,7 @@ fn mode_brush_catalog_and_window_gesture_use_one_backend_with_exact_units() {
 fn layered_strokes_history_cancel_and_owned_open_keep_exact_pixels_appearance_and_brush() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 10. });
+    f.command(PaintCommand::SetBrushSize { size: 31.25 });
     f.command(PaintCommand::SetBrushOpacity { opacity: 0.4 });
     f.command(PaintCommand::SetBrushColor {
         color: [0.9, 0.1, 0.5, 0.75],
@@ -551,7 +551,7 @@ fn fresh_stationary_press_escape_and_cancel_button_restore_first_original_bindin
     let raw = f.raw();
     let image = f.image();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.app
         .world_mut()
         .get_mut::<Window>(f.window)
@@ -588,7 +588,7 @@ fn fresh_stationary_press_escape_and_cancel_button_restore_first_original_bindin
 fn complete_pointer_then_shortcut_in_one_batch_undoes_that_stroke_and_held_history_refuses() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     let blank = f.raw();
     f.batch(vec![
         movement(f.window, 350.),
@@ -644,7 +644,7 @@ fn complete_pointer_then_shortcut_in_one_batch_undoes_that_stroke_and_held_histo
 fn ui_arbitration_focus_and_visibility_preserve_valid_prefix_without_inactive_replay() {
     let mut f = Fixture::new();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 8. });
+    f.command(PaintCommand::SetBrushSize { size: 25. });
     f.app
         .world_mut()
         .insert_resource(FrontendScenePointerInput::default());
@@ -723,7 +723,7 @@ fn ui_arbitration_focus_and_visibility_preserve_valid_prefix_without_inactive_re
 }
 
 #[test]
-fn unsupported_foreground_surface_and_canvas_only_controls_cannot_mutate_direct_work() {
+fn foreground_objects_take_their_own_paint_and_canvas_controls_cannot_mutate_direct_work() {
     let mut f = Fixture::new();
     f.direct();
     let raw = f.raw();
@@ -757,14 +757,19 @@ fn unsupported_foreground_surface_and_canvas_only_controls_cannot_mutate_direct_
             .undo_count(12),
         0
     );
-    assert!(
+    // The object in front becomes paintable and receives the stroke itself.
+    let front = *f.app.world().get::<PaintableMesh>(occluder).unwrap();
+    assert!(matches!(
+        front.storage_mode,
+        painting::MeshStorageMode::UvAtlas { .. }
+    ));
+    assert_ne!(front.mesh_id, 12);
+    assert_eq!(
         f.app
             .world()
-            .resource::<PaintMode>()
-            .target_notice
-            .as_ref()
-            .unwrap()
-            .contains("PTex")
+            .resource::<MeshPaintingResource>()
+            .undo_count(front.mesh_id),
+        1
     );
 }
 
@@ -853,9 +858,6 @@ fn disconnected_uv_faces_do_not_interpolate_across_the_atlas_and_undo_is_exact()
         ],
     )
     .with_inserted_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
-    assert!(!crate::mesh_painting_system::uv_faces_continuous(
-        &mesh, 0, 1
-    ));
     *f.app
         .world_mut()
         .resource_mut::<Assets<Mesh>>()
@@ -863,7 +865,7 @@ fn disconnected_uv_faces_do_not_interpolate_across_the_atlas_and_undo_is_exact()
         .unwrap() = mesh;
     f.settle();
     f.direct();
-    f.command(PaintCommand::SetBrushSize { size: 4. });
+    f.command(PaintCommand::SetBrushSize { size: 12.5 });
     let before = f.raw();
     f.gesture();
     f.settle();
@@ -886,12 +888,6 @@ fn disconnected_uv_faces_do_not_interpolate_across_the_atlas_and_undo_is_exact()
     f.command(PaintCommand::Undo);
     f.settle();
     assert!(same(&before, &f.raw()));
-    let continuous = Mesh::from(Rectangle::new(2., 2.));
-    assert!(crate::mesh_painting_system::uv_faces_continuous(
-        &continuous,
-        0,
-        1
-    ));
 }
 
 #[test]

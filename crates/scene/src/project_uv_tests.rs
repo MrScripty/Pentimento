@@ -43,9 +43,10 @@ fn editor() -> App {
     app.init_resource::<crate::SculptState>()
         .init_resource::<crate::sculpt_mode::SculptingData>();
     let mut brush = painting::BrushPreset::default();
-    brush.base_size = 2.;
-    brush.min_size = 2.;
-    brush.max_size = 2.;
+    // Two texels of the 8x8 atlas on a 2 m object, in centimetres.
+    brush.base_size = 50.;
+    brush.min_size = 50.;
+    brush.max_size = 50.;
     brush.opacity = 0.5;
     brush.hardness = 1.;
     let mut r = app.world_mut().resource_mut::<MeshPaintingResource>();
@@ -102,11 +103,33 @@ fn named(app: &mut App, id: u32) -> Entity {
         .unwrap()
         .0
 }
+/// Hit on the 2x2 test rectangle at a UV position; V runs down from the top.
+/// Without a finite position the hit names no usable surface point.
 fn hit(uv: Option<Vec2>) -> MeshHit {
+    let Some(at) = uv.filter(|uv| uv.is_finite()) else {
+        return MeshHit {
+            world_pos: Vec3::NAN,
+            face_id: 0,
+            barycentric: Vec3::NAN,
+            normal: Vec3::Z,
+            tangent: Vec3::X,
+            bitangent: Vec3::Y,
+            uv,
+        };
+    };
+    let point = Vec3::new(at.x * 2. - 1., 1. - at.y * 2., 0.);
+    let surface = painting::SurfaceMesh::new(
+        &[[1., 1., 0.], [-1., 1., 0.], [-1., -1., 0.], [1., -1., 0.]],
+        &[],
+        [0u32, 1, 2, 0, 2, 3].into_iter(),
+    )
+    .unwrap()
+    .closest_point(point, Mat3::IDENTITY, f32::INFINITY)
+    .unwrap();
     MeshHit {
-        world_pos: Vec3::ZERO,
-        face_id: 0,
-        barycentric: Vec3::new(0.2, 0.3, 0.5),
+        world_pos: point,
+        face_id: surface.face,
+        barycentric: surface.barycentric,
         normal: Vec3::Z,
         tangent: Vec3::X,
         bitangent: Vec3::Y,
@@ -469,7 +492,7 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     assert!(huge.prepare().is_err());
     let mut pixel_huge = good.clone();
     pixel_huge.objects.clear();
-    for id in 0..5 {
+    for id in 0..17 {
         let mut o = good.objects[0].clone();
         o.id = id + 1;
         o.paintable = Some((id as u32, StorageDocument::Uv(1024, 1024)));
@@ -480,8 +503,8 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
         uv.pixels = vec![[0.; 4]; 1024 * 1024];
         pixel_huge.objects.push(o);
     }
-    pixel_huge.next_object_id = 6;
-    pixel_huge.next_mesh_id = 5;
+    pixel_huge.next_object_id = 18;
+    pixel_huge.next_mesh_id = 17;
     assert!(pixel_huge.validate().unwrap_err().contains("budget"));
     app.world_mut()
         .entity_mut(a)
@@ -681,6 +704,8 @@ fn geometry_storage_entity_and_live_external_surface_edits_invalidate_history() 
             }
             3 => {
                 let _ = add(&mut app, 12, false);
+                // Two objects claiming one paint storage are ambiguous.
+                app.update();
             }
             _ => {
                 let _ = app
@@ -817,7 +842,18 @@ fn production_transactions_enforce_retained_pending_and_eviction_budgets() {
         },
     });
     app.update();
+    // Each stroke repaints the whole atlas, so each keeps 8 MiB.
+    let cover = |app: &mut App, n: u64| {
+        let mut r = app.world_mut().resource_mut::<MeshPaintingResource>();
+        r.brush_preset.base_size = 512.;
+        r.brush_preset.min_size = 512.;
+        r.brush_preset.max_size = 512.;
+        r.brush_preset.hardness = 1.;
+        r.brush_preset.opacity = 1.;
+        r.set_brush_color([n as f32 / 16., 0.5, 0.25, 1.]);
+    };
     for n in 0..9 {
+        cover(&mut app, n);
         event(
             &mut app,
             MeshPaintEvent::StrokeStart {

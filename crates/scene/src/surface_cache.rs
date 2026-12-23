@@ -1,0 +1,296 @@
+//! Shared geometry acceleration for picking, painting and projection.
+//!
+//! Entries follow mesh contents, not change ticks alone: Bevy marks the whole
+//! mesh collection changed when any mesh is touched, and rebuilding every
+//! object's hierarchy for that would stall unrelated tools.
+
+use bevy::ecs::change_detection::Tick;
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::prelude::*;
+use bevy::render::render_resource::{Face, PrimitiveTopology};
+use painting::{FaceSides, MeshHit, SurfaceAtlas, SurfaceHit, SurfaceMesh, SurfacePoint};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Mesh assets borrowed from a system parameter or directly from the world.
+pub trait MeshAssets: DetectChanges + std::ops::Deref<Target = Assets<Mesh>> {}
+impl<T: DetectChanges + std::ops::Deref<Target = Assets<Mesh>>> MeshAssets for T {}
+
+struct Entry {
+    checked: Tick,
+    fingerprint: u64,
+    /// Built on first use; sculpting changes contents far more often than
+    /// anything here needs the hierarchy.
+    surface: Option<Option<Arc<SurfaceMesh>>>,
+    atlases: Vec<Arc<SurfaceAtlas>>,
+}
+
+#[derive(Resource, Default)]
+pub struct SurfaceCache {
+    entries: HashMap<AssetId<Mesh>, Entry>,
+    pruned: Option<Tick>,
+}
+
+impl SurfaceCache {
+    /// Welded surface of a mesh asset, or `None` when it is not a usable triangle list.
+    pub fn surface(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+    ) -> Option<Arc<SurfaceMesh>> {
+        let entry = self.entry(meshes, id)?;
+        entry
+            .surface
+            .get_or_insert_with(|| build(meshes.get(id).expect("checked mesh asset")))
+            .clone()
+    }
+
+    /// Identity of a mesh's current geometry and UVs.
+    pub fn contents(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<u64> {
+        Some(self.entry(meshes, id)?.fingerprint)
+    }
+
+    /// Texel layout for painting this mesh into an atlas of the given size.
+    pub fn atlas(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+        (width, height): (u32, u32),
+    ) -> Option<Arc<SurfaceAtlas>> {
+        let surface = self.surface(meshes, id)?;
+        let entry = self.entry(meshes, id)?;
+        if let Some(atlas) = entry
+            .atlases
+            .iter()
+            .find(|a| a.dimensions() == (width, height))
+        {
+            return Some(atlas.clone());
+        }
+        let atlas = Arc::new(SurfaceAtlas::new(surface, width, height)?);
+        entry.atlases.push(atlas.clone());
+        Some(atlas)
+    }
+
+    fn entry(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<&mut Entry> {
+        let tick = meshes.last_changed();
+        if self.pruned != Some(tick) {
+            self.entries.retain(|id, _| meshes.contains(*id));
+            self.pruned = Some(tick);
+        }
+        let mesh = meshes.get(id)?;
+        let entry = self.entries.entry(id).or_insert_with(|| Entry {
+            checked: tick,
+            fingerprint: fingerprint(mesh),
+            surface: None,
+            atlases: Vec::new(),
+        });
+        if entry.checked != tick {
+            entry.checked = tick;
+            let current = fingerprint(mesh);
+            if entry.fingerprint != current {
+                *entry = Entry {
+                    checked: tick,
+                    fingerprint: current,
+                    surface: None,
+                    atlases: Vec::new(),
+                };
+            }
+        }
+        Some(entry)
+    }
+}
+
+pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
+    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+        return None;
+    }
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return None;
+    };
+    let uvs = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+        Some(VertexAttributeValues::Float32x2(uvs)) if uvs.len() == positions.len() => &uvs[..],
+        _ => &[],
+    };
+    match mesh.indices() {
+        Some(Indices::U16(i)) => SurfaceMesh::new(positions, uvs, i.iter().map(|i| *i as u32)),
+        Some(Indices::U32(i)) => SurfaceMesh::new(positions, uvs, i.iter().copied()),
+        None => SurfaceMesh::new(positions, uvs, 0..positions.len() as u32),
+    }
+    .ok()
+    .map(Arc::new)
+}
+
+fn fingerprint(mesh: &Mesh) -> u64 {
+    fn mix(hash: u64, word: u64) -> u64 {
+        (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn bytes(mut hash: u64, data: &[u8]) -> u64 {
+        hash = mix(hash, data.len() as u64);
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            hash = mix(hash, u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        for byte in chunks.remainder() {
+            hash = mix(hash, *byte as u64);
+        }
+        hash
+    }
+    let mut hash = mesh.primitive_topology() as u64;
+    for attribute in [
+        Mesh::ATTRIBUTE_POSITION,
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+    ] {
+        hash = mix(hash, 1);
+        if let Some(values) = mesh.attribute(attribute) {
+            hash = bytes(hash, values.get_bytes());
+        }
+    }
+    match mesh.indices() {
+        Some(Indices::U16(i)) => bytes(mix(hash, 2), bytemuck::cast_slice(i)),
+        Some(Indices::U32(i)) => bytes(mix(hash, 4), bytemuck::cast_slice(i)),
+        None => hash,
+    }
+}
+
+/// Visible sides under a material's culling, corrected for mirrored transforms.
+pub(crate) fn visible_sides(cull: Option<Face>, transform: &GlobalTransform) -> FaceSides {
+    let mirrored = transform.affine().matrix3.determinant() < 0.0;
+    match (cull, mirrored) {
+        (None, _) => FaceSides::Both,
+        (Some(Face::Back), false) | (Some(Face::Front), true) => FaceSides::Front,
+        (Some(Face::Front), false) | (Some(Face::Back), true) => FaceSides::Back,
+    }
+}
+
+/// Nearest surface hit of a world ray; `t` is the distance along that ray.
+pub(crate) fn raycast_world(
+    surface: &SurfaceMesh,
+    transform: &GlobalTransform,
+    ray: &Ray3d,
+    sides: FaceSides,
+) -> Option<SurfaceHit> {
+    let affine = transform.affine();
+    let determinant = affine.matrix3.determinant();
+    if !determinant.is_finite() || determinant == 0.0 {
+        return None;
+    }
+    let inverse = affine.inverse();
+    surface.raycast(
+        inverse.transform_point3(ray.origin),
+        inverse.transform_vector3(*ray.direction),
+        f32::INFINITY,
+        sides,
+    )
+}
+
+/// Interpolated world-space description of a surface point.
+pub(crate) fn describe_hit(
+    mesh: &Mesh,
+    surface: &SurfaceMesh,
+    transform: &GlobalTransform,
+    point: &SurfacePoint,
+) -> MeshHit {
+    let affine = transform.affine();
+    let linear = Mat3::from(affine.matrix3);
+    let corners = surface.render_corners(point.face).map(|i| i as usize);
+    let weights = point.barycentric;
+    let face_normal = {
+        let p = surface.face_positions(point.face);
+        (p[1] - p[0]).cross(p[2] - p[0]).normalize_or(Vec3::Y)
+    };
+    let local_normal = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(VertexAttributeValues::Float32x3(n)) if corners.iter().all(|c| *c < n.len()) => {
+            (Vec3::from(n[corners[0]]) * weights.x
+                + Vec3::from(n[corners[1]]) * weights.y
+                + Vec3::from(n[corners[2]]) * weights.z)
+                .normalize_or(face_normal)
+        }
+        _ => face_normal,
+    };
+    let normal = (linear.inverse().transpose() * local_normal).normalize_or(Vec3::Y);
+    let (tangent, bitangent, _) = painting::projection::build_tangent_space(normal, None);
+    MeshHit {
+        world_pos: affine.transform_point3(point.position),
+        face_id: point.face,
+        barycentric: weights,
+        normal,
+        tangent,
+        bitangent,
+        uv: surface.uv(point),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn world() -> (World, Handle<Mesh>) {
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<SurfaceCache>();
+        let handle = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(1.0, 1.0, 1.0));
+        (world, handle)
+    }
+    fn surface(world: &mut World, handle: &Handle<Mesh>) -> Arc<SurfaceMesh> {
+        world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+            cache
+                .surface(&world.resource_ref::<Assets<Mesh>>(), handle.id())
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn unrelated_mesh_edits_keep_the_hierarchy_and_real_edits_replace_it() {
+        let (mut world, handle) = world();
+        let first = surface(&mut world, &handle);
+        world.increment_change_tick();
+        let other = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(2.0, 2.0, 2.0));
+        assert!(Arc::ptr_eq(&first, &surface(&mut world, &handle)));
+        world.increment_change_tick();
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
+        let mut mesh = meshes.get_mut(&handle).unwrap();
+        let Some(VertexAttributeValues::Float32x3(p)) =
+            mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
+        else {
+            unreachable!()
+        };
+        p.iter_mut().for_each(|p| p[1] += 3.0);
+        drop(mesh);
+        let moved = surface(&mut world, &handle);
+        assert!(!Arc::ptr_eq(&first, &moved));
+        assert!((moved.bounds().0.y - 2.5).abs() < 1e-5);
+        world.increment_change_tick();
+        world.resource_mut::<Assets<Mesh>>().remove(&handle);
+        surface(&mut world, &other);
+        assert_eq!(world.resource::<SurfaceCache>().entries.len(), 1);
+    }
+
+    #[test]
+    fn world_ray_parameter_is_distance_under_scale_and_mirroring() {
+        let (mut world, handle) = world();
+        let surface = surface(&mut world, &handle);
+        let ray = Ray3d::new(Vec3::new(0.0, 0.0, 10.0), Dir3::NEG_Z);
+        // Mirroring reverses the winding the renderer culls by, so back-face
+        // culling shows the far wall of a mirrored closed object.
+        for (scale, distance) in [
+            (Vec3::new(1.0, 1.0, 4.0), 8.0),
+            (Vec3::new(-1.0, 1.0, 4.0), 12.0),
+        ] {
+            let transform = GlobalTransform::from(Transform::from_scale(scale));
+            let sides = visible_sides(Some(Face::Back), &transform);
+            let hit = raycast_world(&surface, &transform, &ray, sides).unwrap();
+            assert!((hit.t - distance).abs() < 1e-4, "{scale}: {}", hit.t);
+            let mesh = world.resource::<Assets<Mesh>>().get(&handle).unwrap();
+            let hit = describe_hit(mesh, &surface, &transform, &hit.point);
+            assert!((hit.normal.z.abs() - 1.0).abs() < 1e-4, "{}", hit.normal);
+            assert!((hit.world_pos.z - (10.0 - distance)).abs() < 1e-4);
+        }
+    }
+}

@@ -456,7 +456,7 @@ fn sampled_layered_color_paints_and_history_restores_exactly() {
         .unwrap();
     assert_eq!(
         app.world().resource::<PaintingResource>().brush_color,
-        [raw[0], raw[1], raw[2], 0.7]
+        [raw[0] / raw[3], raw[1] / raw[3], raw[2] / raw[3], 0.7]
     );
     completed(&app, 3);
     // Cancel a real subsequent stroke; all layer pixels and history survive.

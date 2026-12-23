@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use pentimento_ipc::{AddObjectRequest, PrimitiveType};
 
 #[cfg(feature = "selection")]
-use crate::selection::Selectable;
+use crate::selection::{Selectable, Selected, SelectionState};
 
 /// Event/Message for adding new objects to the scene
 #[derive(Message)]
@@ -34,6 +34,24 @@ impl Plugin for AddObjectPlugin {
     }
 }
 
+/// The nearest place to the scene's centre, resting on the ground, where a new
+/// object is not hidden inside another one.
+fn free_position(occupied: &[Vec3]) -> Vec3 {
+    const SPACING: f32 = 1.5;
+    let free = |p: &Vec3| occupied.iter().all(|o| o.distance(*p) >= SPACING * 0.99);
+    // Toward the default camera first.
+    (0..=8)
+        .flat_map(|ring: i32| {
+            (-ring..=ring)
+                .rev()
+                .flat_map(move |z| (-ring..=ring).map(move |x| (x, z)))
+                .filter(move |(x, z)| x.abs().max(z.abs()) == ring)
+        })
+        .map(|(x, z)| Vec3::new(x as f32 * SPACING, 0.5, z as f32 * SPACING))
+        .find(free)
+        .unwrap_or(Vec3::new(0.0, 0.5, 0.0))
+}
+
 /// Handle add object events by spawning appropriate meshes
 fn handle_add_object_event(
     mut commands: Commands,
@@ -41,7 +59,13 @@ fn handle_add_object_event(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut events: MessageReader<AddObjectEvent>,
     mut counter: ResMut<ObjectCounter>,
+    objects: Query<&GlobalTransform, With<Mesh3d>>,
+    #[cfg(feature = "selection")] selected: Query<Entity, With<Selected>>,
+    #[cfg(feature = "selection")] mut selection: Option<ResMut<SelectionState>>,
 ) {
+    let mut occupied: Vec<Vec3> = objects.iter().map(GlobalTransform::translation).collect();
+    #[cfg(feature = "selection")]
+    let mut previous: Vec<Entity> = selected.iter().collect();
     for event in events.read() {
         let request = &event.0;
 
@@ -53,7 +77,8 @@ fn handle_add_object_event(
         let position = request
             .position
             .map(Vec3::from_array)
-            .unwrap_or(Vec3::new(0.0, 0.5, 0.0)); // Slightly above ground by default
+            .unwrap_or_else(|| free_position(&occupied));
+        occupied.push(position);
 
         // Generate name
         let name = request
@@ -91,12 +116,69 @@ fn handle_add_object_event(
             ))
             .id();
 
-        // Add Selectable component if selection feature is enabled
+        // The new object becomes the selection, so the next tool acts on it.
         #[cfg(feature = "selection")]
-        commands
-            .entity(entity)
-            .insert(Selectable { id: id.clone() });
+        {
+            for entity in previous.drain(..) {
+                commands.entity(entity).remove::<Selected>();
+            }
+            commands
+                .entity(entity)
+                .insert((Selectable { id: id.clone() }, Selected));
+            previous.push(entity);
+            if let Some(selection) = &mut selection {
+                selection.selected_ids = vec![id.clone()];
+            }
+        }
 
         info!("Added object '{}' (id: {}) at {:?}", name, id, position);
+    }
+}
+
+#[cfg(all(test, feature = "selection"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn added_objects_are_selected_and_never_hidden_inside_another() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<SelectionState>()
+            .add_plugins(AddObjectPlugin);
+        let place = Transform::from_xyz(0.0, 0.5, 0.0);
+        app.world_mut().spawn((
+            Mesh3d(Handle::default()),
+            place,
+            GlobalTransform::from(place),
+            Selected,
+        ));
+        for _ in 0..3 {
+            app.world_mut()
+                .write_message(AddObjectEvent(AddObjectRequest {
+                    primitive_type: PrimitiveType::Sphere,
+                    position: None,
+                    name: None,
+                }));
+        }
+        app.update();
+        let world = app.world_mut();
+        let places: Vec<Vec3> = world
+            .query_filtered::<&Transform, With<Mesh3d>>()
+            .iter(world)
+            .map(|t| t.translation)
+            .collect();
+        assert_eq!(places.len(), 4);
+        for (i, a) in places.iter().enumerate() {
+            assert!(places[..i].iter().all(|b| a.distance(*b) > 1.2));
+        }
+        let selected: Vec<String> = world
+            .query_filtered::<&Selectable, With<Selected>>()
+            .iter(world)
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(selected, ["object_3"]);
+        assert_eq!(world.resource::<SelectionState>().selected_ids, selected);
+        assert_eq!(world.query::<&Selected>().iter(world).count(), 1);
     }
 }

@@ -36,7 +36,7 @@ use pentimento_ipc::EditMode;
 #[cfg(feature = "selection")]
 use crate::edit_mode::EditModeState;
 #[cfg(feature = "selection")]
-use crate::gizmo_raycast::GizmoGeometry;
+use crate::gizmo_raycast::{GizmoGeometry, GizmoHandle};
 
 // Re-export main types
 pub use state::GizmoState;
@@ -61,31 +61,89 @@ impl Plugin for GizmoPlugin {
                 Update,
                 (
                     sync_gizmo_visibility_with_edit_mode,
-                    detect_gizmo_hover.after(sync_gizmo_visibility_with_edit_mode),
-                    handle_gizmo_click.after(detect_gizmo_hover),
-                    handle_gizmo_hotkeys.after(handle_gizmo_click),
-                    handle_gizmo_mouse_input.after(handle_gizmo_hotkeys),
-                    apply_gizmo_transform.after(handle_gizmo_mouse_input),
-                    render_gizmo.after(apply_gizmo_transform),
-                ),
+                    (
+                        detect_gizmo_hover,
+                        handle_gizmo_click,
+                        handle_gizmo_hotkeys,
+                        handle_gizmo_mouse_input,
+                        apply_gizmo_transform,
+                        render_gizmo,
+                    )
+                        .chain()
+                        .run_if(|gizmo: Res<GizmoState>| gizmo.always_visible),
+                )
+                    .chain(),
             );
         }
     }
 }
 
-/// Disable gizmo visibility when in edit modes (Paint, Sculpt, MeshEdit).
+/// Keep the gizmo and its keys to object mode.
 ///
-/// The gizmo interferes with brush strokes and vertex selection in these modes,
-/// so we hide it until the user exits back to normal object mode.
+/// Elsewhere the handles would cover the surface under the brush, and a stroke on
+/// a handle or a press of G, R or S would transform the whole object.
 #[cfg(feature = "selection")]
 fn sync_gizmo_visibility_with_edit_mode(
     edit_mode: Res<EditModeState>,
+    paint_mode: Option<Res<crate::PaintMode>>,
     mut gizmo_state: ResMut<GizmoState>,
 ) {
-    // Gizmo should only be visible in None mode (normal object manipulation)
-    let should_show_gizmo = edit_mode.mode == EditMode::None;
+    let object_mode =
+        edit_mode.mode == EditMode::None && !paint_mode.is_some_and(|paint| paint.active);
+    if gizmo_state.always_visible == object_mode {
+        return;
+    }
+    gizmo_state.always_visible = object_mode;
+    if !object_mode {
+        gizmo_state.confirm();
+        gizmo_state.hovered_handle = GizmoHandle::None;
+        gizmo_state.hovered_hit_point = None;
+    }
+}
 
-    if gizmo_state.always_visible != should_show_gizmo {
-        gizmo_state.always_visible = should_show_gizmo;
+#[cfg(all(test, feature = "selection"))]
+mod tests {
+    use super::*;
+    use crate::selection::{Selected, SelectionState};
+
+    #[test]
+    fn transform_keys_belong_to_object_mode() {
+        let mut app = App::new();
+        app.init_resource::<GizmoState>()
+            .init_resource::<EditModeState>()
+            .init_resource::<crate::PaintMode>()
+            .init_resource::<crate::FrontendInputBlockState>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(SelectionState {
+                selected_ids: vec!["cube".into()],
+            })
+            .add_systems(
+                Update,
+                (
+                    sync_gizmo_visibility_with_edit_mode,
+                    input::handle_gizmo_hotkeys
+                        .run_if(|gizmo: Res<GizmoState>| gizmo.always_visible),
+                )
+                    .chain(),
+            );
+        app.world_mut().spawn((Transform::default(), Selected));
+        let press = |app: &mut App| {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.clear();
+            keys.press(KeyCode::KeyS);
+            app.update();
+            app.world().resource::<GizmoState>().is_active
+        };
+        assert!(press(&mut app));
+        // Entering a brush mode settles a transform in progress.
+        app.world_mut().resource_mut::<crate::PaintMode>().active = true;
+        assert!(!press(&mut app));
+        app.world_mut().resource_mut::<crate::PaintMode>().active = false;
+        app.world_mut().resource_mut::<EditModeState>().mode = EditMode::Sculpt;
+        assert!(!press(&mut app));
+        app.world_mut().resource_mut::<EditModeState>().mode = EditMode::None;
+        assert!(press(&mut app));
     }
 }

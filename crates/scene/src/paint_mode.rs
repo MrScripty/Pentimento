@@ -487,7 +487,7 @@ fn emit_move(
 ///
 /// Returns the world-space intersection point and UV coordinates on the plane.
 /// The plane is a Rectangle mesh (XY plane in local space, -Z is forward/normal).
-fn ray_plane_intersection(
+pub(crate) fn ray_plane_intersection(
     ray: Ray3d,
     plane_transform: &GlobalTransform,
     world_width: f32,

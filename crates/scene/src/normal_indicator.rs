@@ -1,13 +1,12 @@
 //! Surface normal indicator - displays mesh normal at cursor position.
 //!
 //! Shows a visual indicator of the surface normal wherever the cursor
-//! intersects meshes in the scene. In paint mode, constrained to the active mesh.
+//! intersects meshes in the scene, unless a brush tool shows its own outline.
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::camera::MainCamera;
-use crate::mesh_paint_mode::{MeshPaintState, PaintableMesh, ray_mesh_intersection};
+use crate::mesh_paint_mode::nearest;
 
 /// Resource controlling the normal indicator visualization
 #[derive(Resource)]
@@ -45,77 +44,37 @@ impl Default for NormalIndicatorState {
     }
 }
 
-/// System that raycasts from cursor to find mesh intersections
-fn update_normal_indicator(
-    mut indicator: ResMut<NormalIndicatorState>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
-    mesh_paint_state: Res<MeshPaintState>,
-    // Query all meshes for normal mode
-    all_meshes: Query<(Entity, &Mesh3d, &GlobalTransform)>,
-    // Query paintable meshes for paint mode
-    paintable_meshes: Query<(Entity, &Mesh3d, &GlobalTransform), With<PaintableMesh>>,
-    meshes: Res<Assets<Mesh>>,
-) {
-    // Clear previous hit
-    indicator.current_hit = None;
+/// Find the visible surface under the cursor while no brush tool is active.
+/// Painting and sculpting show their own outline there instead.
+fn update_normal_indicator(world: &mut World) {
+    let hit = locate(world);
+    world.resource_mut::<NormalIndicatorState>().current_hit = hit;
+}
 
-    // Skip if disabled
-    if !indicator.enabled {
-        return;
+fn locate(world: &mut World) -> Option<NormalIndicatorHit> {
+    if !world.resource::<NormalIndicatorState>().enabled
+        || world
+            .get_resource::<crate::PaintMode>()
+            .is_some_and(|p| p.active)
+        || world
+            .get_resource::<crate::EditModeState>()
+            .is_some_and(|m| m.mode != pentimento_ipc::EditMode::None)
+        || world
+            .get_resource::<crate::FrontendInputBlockState>()
+            .is_some_and(|b| b.blocks_pointer())
+    {
+        return None;
     }
-
-    // Get cursor position
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let Some(cursor_pos) = window.cursor_position() else {
-        return;
-    };
-
-    // Get camera for ray casting
-    let Ok((camera, camera_transform)) = camera_query.single() else {
-        return;
-    };
-
-    // Create ray from cursor
-    let Ok(ray) = camera.viewport_to_world(camera_transform, cursor_pos) else {
-        return;
-    };
-
-    // Determine which meshes to test based on mode
-    let mut closest: Option<(Vec3, Vec3, f32)> = None; // (position, normal, distance)
-
-    if let Some(active_entity) = mesh_paint_state.active_mesh {
-        // Paint mode: only test the active mesh
-        if let Ok((_, mesh_handle, transform)) = paintable_meshes.get(active_entity) {
-            if let Some(mesh) = meshes.get(&mesh_handle.0) {
-                if let Some(hit) = ray_mesh_intersection(&ray, mesh, transform) {
-                    let distance = ray.origin.distance(hit.world_pos);
-                    closest = Some((hit.world_pos, hit.normal, distance));
-                }
-            }
-        }
-    } else {
-        // Normal mode: test all meshes
-        for (_entity, mesh_handle, transform) in all_meshes.iter() {
-            let Some(mesh) = meshes.get(&mesh_handle.0) else {
-                continue;
-            };
-
-            if let Some(hit) = ray_mesh_intersection(&ray, mesh, transform) {
-                let distance = ray.origin.distance(hit.world_pos);
-                if closest.is_none() || distance < closest.as_ref().unwrap().2 {
-                    closest = Some((hit.world_pos, hit.normal, distance));
-                }
-            }
-        }
-    }
-
-    // Store the closest hit
-    if let Some((position, normal, _distance)) = closest {
-        indicator.current_hit = Some(NormalIndicatorHit { position, normal });
-    }
+    let cursor = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()?
+        .cursor_position()?;
+    let (_, hit) = nearest(world, cursor)?;
+    Some(NormalIndicatorHit {
+        position: hit.world_pos,
+        normal: hit.normal,
+    })
 }
 
 /// System that renders the normal indicator as a gizmo line

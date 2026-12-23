@@ -279,7 +279,13 @@ impl DirtyTileUploadBuffer {
         });
     }
 
-    fn merge(&mut self, image_id: AssetId<Image>, tiles: Vec<DirtyTileUpload>) {
+    /// Forget pending tiles of an image that is about to be replaced entirely.
+    #[cfg(feature = "mesh_painting")]
+    pub(crate) fn discard(&mut self, image_id: AssetId<Image>) {
+        self.canvases.retain(|canvas| canvas.image_id != image_id);
+    }
+
+    pub(crate) fn merge(&mut self, image_id: AssetId<Image>, tiles: Vec<DirtyTileUpload>) {
         if tiles.is_empty() {
             return;
         }
@@ -620,11 +626,17 @@ pub(crate) fn extract_dirty_tiles(
     canvas_query: Query<(&CanvasPlane, &CanvasTexture)>,
     mut buffer: ResMut<DirtyTileUploadBuffer>,
     mut images: Option<ResMut<Assets<Image>>>,
+    #[cfg(feature = "mesh_painting")] painted_meshes: Query<&crate::MeshPaintTexture>,
 ) {
-    let live_images = canvas_query
+    let canvas_images: HashSet<_> = canvas_query
         .iter()
         .map(|(_, texture)| texture.image_handle.id())
         .collect();
+    let live_images = canvas_images.iter().copied();
+    // Objects painted directly share this uploader.
+    #[cfg(feature = "mesh_painting")]
+    let live_images = live_images.chain(painted_meshes.iter().map(|t| t.image_handle.id()));
+    let live_images = live_images.collect();
     buffer.settle(&live_images);
 
     for (canvas_plane, canvas_texture) in canvas_query.iter() {
@@ -664,8 +676,13 @@ pub(crate) fn extract_dirty_tiles(
     }
     // Keep a CPU recovery copy without scheduling redundant whole-image
     // uploads. Retry pending patches too if an absent image is reinserted.
+    // Painted objects write their own copy and watch it for outside edits, which
+    // a late patch here would erase unnoticed.
     if let Some(images) = images.as_mut() {
         for canvas in &buffer.canvases {
+            if !canvas_images.contains(&canvas.image_id) {
+                continue;
+            }
             if let Some(image) = images
                 .bypass_change_detection()
                 .get_mut_untracked(canvas.image_id)

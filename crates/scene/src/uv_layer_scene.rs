@@ -50,6 +50,8 @@ pub(crate) fn display_region(
     if width == 0 {
         return Vec::new();
     }
+    // Unpainted and flat areas repeat one input; the color conversion is the slow part.
+    let mut last = None;
     pixels
         .iter()
         .enumerate()
@@ -58,11 +60,15 @@ pub(crate) fn display_region(
                 + x as usize
                 + i % width as usize)
                 * 4;
-            display_pixel(
-                *pixel,
-                color,
-                original.and_then(|v| v.get(index..index + 4)),
-            )
+            let input = (*pixel, original.and_then(|v| v.get(index..index + 4)));
+            match last {
+                Some((previous, bytes)) if previous == input => bytes,
+                _ => {
+                    let bytes = display_pixel(input.0, color, input.1);
+                    last = Some((input, bytes));
+                    bytes
+                }
+            }
         })
         .collect()
 }
@@ -271,9 +277,9 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
         })
         .collect();
     result.receivers.sort_by_key(|r| r.mesh_id);
-    if let Some((_, id)) = selected(world) {
+    if let Some((entity, id)) = selected(world) {
         result.receiver = Some(id);
-        result.conflicted = r.history_conflicted(id);
+        result.conflicted = conflicted(world, entity);
         if let Some(l) = r.uv_layers(id) {
             result.enabled = true;
             result.layers = l
@@ -321,10 +327,56 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
         .and_then(|p| p.target_notice.clone());
     result
 }
+/// Whether something other than the painting tools changed this object's paint.
+/// Canvas paint shown over direct paint is ours; layers merge the two on demand.
+pub(crate) fn conflicted(world: &World, entity: Entity) -> bool {
+    let (Some(p), Some(r)) = (
+        world.get::<PaintableMesh>(entity),
+        world.get_resource::<MeshPaintingResource>(),
+    ) else {
+        return false;
+    };
+    r.history_conflicted(p.mesh_id)
+        && !(r.uv_layers(p.mesh_id).is_none()
+            && world
+                .get_resource::<crate::ProjectionTargets>()
+                .is_some_and(|t| t.displays(entity)))
+}
 fn l_document_active(r: &MeshPaintingResource, id: u32) -> u32 {
     r.uv_layers(id).unwrap().document().active_layer
 }
 
+/// Objects painted both directly and through a canvas become layered, the only
+/// form that stores both.
+pub(crate) fn merge_mixed_paint(world: &mut World) -> Result<(), String> {
+    let mixed: Vec<Entity> = world
+        .query::<(Entity, &PaintableMesh)>()
+        .iter(world)
+        .filter(|(entity, p)| {
+            let r = world.get_resource::<MeshPaintingResource>();
+            r.is_some_and(|r| {
+                r.uv_layers(p.mesh_id).is_none()
+                    && r.get_uv_surface(p.mesh_id)
+                        .is_some_and(|s| s.atlas.surface().pixels().iter().any(|p| p[3] > 0.0))
+            }) && world
+                .get_resource::<crate::ProjectionTargets>()
+                .is_some_and(|t| t.painted_over(*entity).is_some())
+        })
+        .map(|(entity, _)| entity)
+        .collect();
+    if mixed.is_empty() {
+        return Ok(());
+    }
+    mixed
+        .into_iter()
+        .try_for_each(|entity| enable(world, entity))?;
+    // Saving checks the displayed image, so publish the merged one now.
+    world
+        .run_system_cached(crate::mesh_painting_system::upload_mesh_dirty_tiles)
+        .map_err(|_| "Merged paint could not be displayed.")?;
+    crate::mesh_painting_system::sync_mesh_paint_owners(world);
+    Ok(())
+}
 pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
     let p = world
         .get::<PaintableMesh>(entity)
@@ -447,33 +499,10 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         .get_resource::<crate::ProjectionTargets>()
         .map(|t| t.document_layers(entity))
         .unwrap_or_default();
-    let mut data = Vec::new();
-    for (plane, pixels) in projection {
-        if pixels.len() != w as usize * h as usize {
-            if pixels.iter().flatten().all(|v| v.to_bits() == 0) {
-                continue;
-            }
-            return Err("Legacy projection dimensions differ; keep the project unchanged and use a matching UV receiver".into());
-        }
-        data.push(UvLayerDocument {
-            meta: UvLayerMeta {
-                id: data.len() as u32,
-                name: format!("Canvas {plane} snapshot"),
-                blend_mode: UvBlendMode::Normal,
-                visible: true,
-                opacity: 1.,
-                locked: false,
-                mask_enabled: false,
-                paint_target: UvPaintTarget::Color,
-            },
-            mask: None,
-            pixels,
-        });
-    }
-    data.push(UvLayerDocument {
+    let layer = |id: usize, name: String, pixels: Vec<[f32; 4]>| UvLayerDocument {
         meta: UvLayerMeta {
-            id: data.len() as u32,
-            name: "UV Layer 1".into(),
+            id: id as u32,
+            name,
             blend_mode: UvBlendMode::Normal,
             visible: true,
             opacity: 1.,
@@ -482,8 +511,35 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
             paint_target: UvPaintTarget::Color,
         },
         mask: None,
-        pixels: raw,
-    });
+        pixels,
+    };
+    // A canvas projected over direct paint used that paint's texture as its base.
+    // Keep it on top, and give new strokes an empty layer above both.
+    let direct_below = !projection.is_empty()
+        && original.base_color_texture.as_ref() == Some(&texture.image_handle);
+    let mut data = Vec::new();
+    let mut raw = Some(raw);
+    if direct_below {
+        data.push(layer(0, "UV Layer 1".into(), raw.take().unwrap()));
+    }
+    for (plane, pixels) in projection {
+        if pixels.len() != w as usize * h as usize {
+            if pixels.iter().flatten().all(|v| v.to_bits() == 0) {
+                continue;
+            }
+            return Err("Legacy projection dimensions differ; keep the project unchanged and use a matching UV receiver".into());
+        }
+        data.push(layer(
+            data.len(),
+            format!("Canvas {plane} snapshot"),
+            pixels,
+        ));
+    }
+    let (name, pixels) = match raw {
+        Some(raw) => ("UV Layer 1", raw),
+        None => ("UV Layer 2", vec![[0.; 4]; w as usize * h as usize]),
+    };
+    data.push(layer(data.len(), name.into(), pixels));
     for layer in &data {
         if layer
             .pixels
