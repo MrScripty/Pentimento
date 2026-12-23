@@ -11,14 +11,14 @@
 
 use crate::brush::{BrushInput, BrushPreset, DabResult, SculptBrushEngine, StrokeModifiers};
 use crate::budget::VertexBudget;
-use crate::chunking::merge::rebalance_touched;
-use crate::chunking::{ChunkId, ChunkedMesh};
+use crate::chunking::{Aabb, ChunkId, ChunkedMesh, rebalance_touched};
 use crate::deformation::{DabInfo, autosmooth_step, displace, smooth_steps};
 use crate::history::{HistoryError, HistorySnapshot, HistoryStatus, RecordOutcome, SculptHistory};
-use crate::region::Region;
+use crate::normals::{Moved, refresh_normals};
+use crate::region::{Neighbors, Region};
 use crate::safety::{SafetyError, validate_sculpt_surface, validate_since};
 use crate::tessellation::{ScreenSpaceConfig, TessellationStats, refine_region};
-use crate::types::{ChunkConfig, DeformationType, SculptStrokePacket, TessellationConfig};
+use crate::types::{DeformationType, SculptStrokePacket, TessellationConfig};
 use glam::Vec3;
 use std::collections::BTreeSet;
 
@@ -55,10 +55,8 @@ pub struct PipelineConfig {
     pub tessellation_enabled: bool,
     /// Tessellation parameters.
     pub tessellation_config: TessellationConfig,
-    /// Chunk sizing parameters.
-    pub chunk_config: ChunkConfig,
-    /// Whether to keep chunks within `chunk_config`: oversized chunks split as soon
-    /// as a dab grows them, undersized ones merge after the stroke.
+    /// Whether to keep chunks within the sizes of the mesh: oversized chunks split
+    /// as soon as a dab grows them, undersized ones merge after the stroke.
     pub rebalance_after_stroke: bool,
 }
 
@@ -67,7 +65,6 @@ impl Default for PipelineConfig {
         Self {
             tessellation_enabled: true,
             tessellation_config: TessellationConfig::default(),
-            chunk_config: ChunkConfig::default(),
             rebalance_after_stroke: true,
         }
     }
@@ -343,28 +340,20 @@ impl SculptingPipeline {
         if refinement.chunks.is_empty() {
             return;
         }
-        // Later collapses can remove a vertex which an earlier edit created.
-        let edited: Vec<_> = refinement
-            .edited
-            .iter()
-            .filter_map(|(id, original)| {
-                Some((*id, *mesh.chunks.get(id)?.original_to_local.get(original)?))
-            })
-            .collect();
-        affected.extend(Region::around(mesh, &edited).refresh_normals(mesh));
+        let mut moved = Moved::default();
+        for &(id, vertex) in &refinement.edited {
+            moved.add(mesh, id, [vertex]);
+        }
+        affected.extend(refresh_normals(mesh, moved));
         for id in &refinement.chunks {
-            if let Some(chunk) = mesh.get_chunk_mut(*id) {
+            if let Some(chunk) = mesh.chunks.get_mut(id) {
                 chunk.mark_topology_changed();
             }
         }
         affected.extend(&refinement.chunks);
         if self.config.rebalance_after_stroke {
             // Merging waits for the end of the stroke, which may still add detail.
-            let split_only = ChunkConfig {
-                min_faces: 0,
-                ..self.config.chunk_config.clone()
-            };
-            let rebalanced = rebalance_touched(mesh, &split_only, refinement.chunks);
+            let rebalanced = rebalance_touched(mesh, 0, refinement.chunks);
             if let Some(state) = &mut self.active {
                 state.chunks_split += rebalanced.splits;
             }
@@ -389,13 +378,19 @@ impl SculptingPipeline {
 
     fn gather(&self, mesh: &ChunkedMesh, dab: &DabInfo) -> Region {
         let preset = self.brush_engine.stroke_preset();
-        Region::gather(
-            mesh,
-            dab.position,
-            dab.radius,
-            preset.falloff,
-            preset.hardness,
-        )
+        let (falloff, hardness) = (preset.falloff, preset.hardness);
+        let limit = dab.radius * dab.radius;
+        let mut region = Region::gather(mesh, &[(dab.position, dab.radius)], |position| {
+            let distance_squared = position.distance_squared(dab.position);
+            if distance_squared > limit {
+                return 0.0;
+            }
+            falloff.evaluate_with_hardness(distance_squared.sqrt() / dab.radius, hardness)
+        });
+        for sample in &mut region.samples {
+            sample.weight *= 1.0 - sample.mask;
+        }
+        region
     }
 
     /// Apply one dab of any tool except Grab.
@@ -419,28 +414,33 @@ impl SculptingPipeline {
         if region.is_empty() {
             return;
         }
-        let before: Vec<Vec3> = region.samples.iter().map(|s| s.position).collect();
         let tool = self.stroke_tool();
-        if tool == DeformationType::Inflate {
+        let autosmooth = autosmooth_step(&info, self.brush_engine.stroke_preset().autosmooth);
+        let by_ring = matches!(tool, DeformationType::Inflate | DeformationType::Smooth);
+        let neighbors = (by_ring || autosmooth > 0.0).then(|| region.neighbors(mesh));
+        if let (DeformationType::Inflate, Some(neighbors)) = (tool, &neighbors) {
             // Moving along each vertex's own normal amplifies any unevenness from
             // dab to dab until the surface crumples.
-            let neighbors = region.neighbors(mesh);
-            region.average_normals(mesh, &neighbors, INFLATE_NORMAL_RINGS);
+            region.average_normals(neighbors, INFLATE_NORMAL_RINGS);
         }
         if let Some(targets) = displace(tool, &info, &region.samples) {
-            region.write(mesh, &targets);
-        } else {
-            let (passes, step) = smooth_steps(&info);
-            smooth(&mut region, mesh, passes, step);
+            region.place(&targets);
         }
-        self.autosmooth(&mut region, mesh, &info);
-        result.vertices_modified += count_moved(&region, &before);
-        affected.extend(region.refresh_normals(mesh));
-    }
-
-    fn autosmooth(&self, region: &mut Region, mesh: &mut ChunkedMesh, dab: &DabInfo) {
-        let step = autosmooth_step(dab, self.brush_engine.stroke_preset().autosmooth);
-        smooth(region, mesh, usize::from(step > 0.0), step);
+        if let Some(neighbors) = &neighbors {
+            if tool == DeformationType::Smooth {
+                let (passes, step) = smooth_steps(&info);
+                smooth(&mut region, neighbors, passes, step);
+            }
+            smooth(
+                &mut region,
+                neighbors,
+                usize::from(autosmooth > 0.0),
+                autosmooth,
+            );
+        }
+        let (moved, chunks) = region.write(mesh);
+        result.vertices_modified += moved;
+        affected.extend(chunks);
     }
 
     /// Move the vertices picked up at the press by the drag since the press.
@@ -481,7 +481,6 @@ impl SculptingPipeline {
                 }
             }
         };
-        let before: Vec<Vec3> = grab.region.samples.iter().map(|s| s.position).collect();
         let strength = grab.dab.strength.clamp(0.0, 1.0);
         let targets: Vec<_> = grab
             .origins
@@ -489,10 +488,15 @@ impl SculptingPipeline {
             .zip(&grab.region.samples)
             .map(|(origin, sample)| *origin + drag * (sample.weight * strength))
             .collect();
-        grab.region.write(mesh, &targets);
-        self.autosmooth(&mut grab.region, mesh, &grab.dab);
-        result.vertices_modified += count_moved(&grab.region, &before);
-        affected.extend(grab.region.refresh_normals(mesh));
+        grab.region.place(&targets);
+        let autosmooth = autosmooth_step(&grab.dab, self.brush_engine.stroke_preset().autosmooth);
+        if autosmooth > 0.0 {
+            let neighbors = grab.region.neighbors(mesh);
+            smooth(&mut grab.region, &neighbors, 1, autosmooth);
+        }
+        let (moved, chunks) = grab.region.write(mesh);
+        result.vertices_modified += moved;
+        affected.extend(chunks);
         if let Some(state) = &mut self.active {
             state.grab = Some(grab);
         }
@@ -550,15 +554,18 @@ impl SculptingPipeline {
         let mut merges = 0;
         let touched = std::mem::take(&mut state.touched);
         if self.config.rebalance_after_stroke {
-            let rebalanced =
-                rebalance_touched(mesh, &self.config.chunk_config, touched.iter().copied());
+            let min_faces = mesh.config.min_faces;
+            let rebalanced = rebalance_touched(mesh, min_faces, touched.iter().copied());
             state.chunks_split += rebalanced.splits;
             merges = rebalanced.merges;
         }
         // Dabs only grow bounds; tighten them once per stroke.
         for id in touched {
             if let Some(chunk) = mesh.chunks.get_mut(&id) {
-                chunk.recalculate_bounds();
+                let bounds = Aabb::around(chunk.mesh.positions());
+                if bounds != chunk.bounds {
+                    chunk.bounds = bounds;
+                }
             }
         }
         mesh.recalculate_bounds();
@@ -600,8 +607,7 @@ impl SculptingPipeline {
             state.rejected = Some(error.clone());
         }
         self.roll_back(mesh, checkpoint);
-        let mut chunks_affected: Vec<_> = mesh.chunks.keys().copied().collect();
-        chunks_affected.sort_unstable_by_key(|id| id.0);
+        let chunks_affected = mesh.chunks.keys().copied().collect();
         DabProcessResult {
             rejected: Some(error),
             chunks_affected,
@@ -651,16 +657,27 @@ impl SculptingPipeline {
         validate_sculpt_surface(mesh)?;
         // External edits may leave derived bounds stale.
         for chunk in mesh.chunks.values_mut() {
-            chunk.recalculate_bounds();
-            chunk.mark_topology_changed();
+            let bounds = Aabb::around(chunk.mesh.positions());
+            if bounds != chunk.bounds {
+                chunk.bounds = bounds;
+            }
         }
         mesh.recalculate_bounds();
+        self.start_history(mesh_id, mesh, notice);
+        Ok(())
+    }
+
+    /// Begin a session on a surface that was validated before, such as one that a
+    /// pipeline released or that was just read from a file.
+    pub fn start_history(&mut self, mesh_id: u32, mesh: &mut ChunkedMesh, notice: Option<String>) {
+        for chunk in mesh.chunks.values_mut() {
+            chunk.mark_topology_changed();
+        }
         self.history.clear();
         self.history_owner = Some(mesh_id);
         self.history_notice = notice;
         self.validated = Some(mesh.clone());
         self.budget.update_current(mesh.total_vertex_count());
-        Ok(())
     }
 
     pub fn stroke_active(&self) -> bool {
@@ -710,29 +727,16 @@ impl SculptingPipeline {
 }
 
 /// Move every sample toward its neighbors' mean, `passes` times.
-fn smooth(region: &mut Region, mesh: &mut ChunkedMesh, passes: usize, step: f32) {
-    if passes == 0 {
-        return;
-    }
-    let neighbors = region.neighbors(mesh);
+fn smooth(region: &mut Region, neighbors: &Neighbors, passes: usize, step: f32) {
     for _ in 0..passes {
         let targets: Vec<_> = region
-            .neighbor_means(mesh, &neighbors)
+            .neighbor_means(neighbors)
             .into_iter()
             .zip(&region.samples)
             .map(|(mean, s)| s.position + (mean - s.position) * (step * s.weight))
             .collect();
-        region.write(mesh, &targets);
+        region.place(&targets);
     }
-}
-
-fn count_moved(region: &Region, before: &[Vec3]) -> usize {
-    region
-        .samples
-        .iter()
-        .zip(before)
-        .filter(|(sample, before)| sample.position != **before)
-        .count()
 }
 
 /// Install a snapshot, requesting uploads only for chunks that differ from the
@@ -760,7 +764,6 @@ mod tests {
         assert!(config.tessellation_enabled);
         assert!(config.rebalance_after_stroke);
         assert_eq!(config.tessellation_config.target_pixels, 6.0);
-        assert_eq!(config.chunk_config.target_faces, 1500);
         // Edge collapse is enabled with safety checks
         assert!(config.tessellation_config.collapse_enabled);
     }
@@ -807,7 +810,7 @@ mod tests {
         assert!(pipeline.is_stroke_active());
 
         // Cancel stroke
-        pipeline.cancel_stroke(&mut ChunkedMesh::new());
+        pipeline.cancel_stroke(&mut ChunkedMesh::default());
         assert!(!pipeline.is_stroke_active());
     }
 
@@ -839,7 +842,7 @@ mod tests {
 
     #[test]
     fn test_rebalance_chunks_empty_mesh() {
-        let mut chunked_mesh = ChunkedMesh::new();
+        let mut chunked_mesh = ChunkedMesh::default();
         // Rebalancing an empty mesh should not panic
         crate::rebalance_chunks(&mut chunked_mesh);
         assert_eq!(chunked_mesh.chunk_count(), 0);
@@ -849,21 +852,12 @@ mod tests {
 #[cfg(all(test, feature = "bevy"))]
 mod native_history_tests {
     use super::*;
-    use crate::{PartitionConfig, TessellationMode, partition_mesh};
+    use crate::{TessellationMode, test_mesh};
     use bevy::prelude::{Meshable, Sphere};
-    use painting::half_edge::{HalfEdgeMesh, VertexId};
 
     fn fixture() -> (ChunkedMesh, SculptingPipeline) {
         let source = Sphere::new(1.).mesh().uv(16, 8);
-        let imported = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-        let mesh = partition_mesh(
-            &imported,
-            &PartitionConfig {
-                target_faces: 1000,
-                min_faces: 1,
-                max_faces: 2000,
-            },
-        );
+        let mesh = test_mesh(&source, 2000);
         let preset = BrushPreset {
             radius: 0.75,
             strength: 0.015,
@@ -941,7 +935,7 @@ mod native_history_tests {
         pipeline.begin_stroke(7, input(0.));
         assert!(pipeline.restore_history(&mut mesh, false).is_err());
         pipeline.cancel_stroke(&mut mesh);
-        mesh.next_original_vertex_id += 1;
+        mesh.next_chunk_id += 1;
         let edited = mesh.clone();
         let status = pipeline.history_status();
         assert!(pipeline.restore_history(&mut mesh, false).is_err());
@@ -954,7 +948,7 @@ mod native_history_tests {
         stroke(&mut pipeline, &mut mesh);
         assert!(pipeline.restore_history(&mut mesh, false).unwrap());
         assert_eq!(pipeline.history_status().redo_strokes, 1);
-        mesh.next_original_vertex_id += 1;
+        mesh.next_chunk_id += 1;
         let external = mesh.clone();
         pipeline
             .reset_history(
@@ -993,20 +987,11 @@ mod native_history_tests {
         assert!(mesh.same_authoritative_state(&before));
         pipeline.cancel_stroke(&mut mesh);
         let mut invalid = mesh.clone();
-        invalid.next_original_vertex_id = 0;
+        invalid.next_chunk_id = 0;
         assert!(pipeline.reset_history(7, &mut invalid, None).is_err());
         assert_eq!(pipeline.history_status(), status);
         let mut invalid = mesh.clone();
-        invalid
-            .chunks
-            .values_mut()
-            .next()
-            .unwrap()
-            .mesh
-            .vertex_mut(painting::half_edge::VertexId(0))
-            .unwrap()
-            .position
-            .x = f32::NAN;
+        invalid.chunks.values_mut().next().unwrap().mesh.positions[0].x = f32::NAN;
         assert!(pipeline.reset_history(7, &mut invalid, None).is_err());
         assert_eq!(pipeline.history_status(), status);
         assert_eq!(pipeline.history_notice(), Some("existing notice"));
@@ -1017,13 +1002,8 @@ mod native_history_tests {
         let (mut mesh, mut pipeline) = fixture();
         stroke(&mut pipeline, &mut mesh);
         for chunk in mesh.chunks.values_mut() {
-            for index in 0..chunk.mesh.vertices().len() {
-                if let Some(vertex) = chunk
-                    .mesh
-                    .vertex_mut(painting::half_edge::VertexId(index as u32))
-                {
-                    vertex.position += Vec3::X * 10.;
-                }
+            for position in &mut chunk.mesh.positions {
+                *position += Vec3::X * 10.;
             }
         }
         let external = mesh.clone();
@@ -1049,7 +1029,7 @@ mod native_history_tests {
     fn native_history_reset_does_not_admit_a_conflicting_stroke() {
         let (mut mesh, mut pipeline) = fixture();
         stroke(&mut pipeline, &mut mesh);
-        mesh.next_original_vertex_id += 1;
+        mesh.next_chunk_id += 1;
         let external = mesh.clone();
         pipeline.begin_stroke(7, input(0.));
         assert!(
@@ -1074,7 +1054,7 @@ mod native_history_tests {
         let (mut mesh, mut pipeline) = fixture();
         let after = SculptSnapshot::capture(7, &mesh);
         let mut invalid = after.clone();
-        invalid.mesh.next_original_vertex_id = 0;
+        invalid.mesh.next_chunk_id = 0;
         // Simulate old persisted provenance: current validation must reject it.
         pipeline
             .history
@@ -1095,9 +1075,8 @@ mod native_history_tests {
             let mut target = after.clone();
             // Dragging one vertex through the whole sphere makes it self-intersect.
             let chunk = target.mesh.chunks.values_mut().next().unwrap();
-            let vertex = VertexId(40);
-            assert!(chunk.mesh.vertex(vertex).unwrap().position.x > -3.);
-            chunk.mesh.set_vertex_position(vertex, position);
+            assert!(chunk.mesh.positions()[40].x > -3.);
+            chunk.mesh.set_position(40, position);
             pipeline
                 .history
                 .record_accepted(target.clone(), after.clone(), |_| Ok::<_, SafetyError>(()))
@@ -1198,7 +1177,7 @@ mod native_history_tests {
                 .rejected
                 .is_none()
         );
-        mesh.next_original_vertex_id = 0;
+        mesh.next_chunk_id = 0;
         let end = pipeline.end_stroke(&mut mesh);
         assert!(end.rejected.is_some());
         assert!(end.packets.is_empty());
@@ -1224,14 +1203,7 @@ mod native_history_tests {
             .mesh()
             .subdivisions(60)
             .into();
-        partition_mesh(
-            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
-            &PartitionConfig {
-                target_faces: 300,
-                min_faces: 100,
-                max_faces: 600,
-            },
-        )
+        test_mesh(&source, 600)
     }
     fn plain(preset: BrushPreset) -> SculptingPipeline {
         SculptingPipeline::with_config(
@@ -1253,8 +1225,8 @@ mod native_history_tests {
     fn height(mesh: &ChunkedMesh) -> f32 {
         mesh.chunks
             .values()
-            .flat_map(|c| c.mesh.vertices())
-            .map(|v| v.position.z)
+            .flat_map(|c| c.mesh.positions())
+            .map(|p| p.z)
             .fold(0., |a, b| if b.abs() > f32::abs(a) { b } else { a })
     }
 
@@ -1322,10 +1294,7 @@ mod native_history_tests {
     #[test]
     fn a_strong_inflate_stroke_stays_smooth() {
         let source = Sphere::new(1.).mesh().uv(48, 24);
-        let mut mesh = partition_mesh(
-            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
-            &PartitionConfig::default(),
-        );
+        let mut mesh = ChunkedMesh::from_bevy_mesh(&source).unwrap();
         let mut pipeline = SculptingPipeline::new(BrushPreset {
             radius: 0.5,
             strength: 0.5,
@@ -1353,17 +1322,16 @@ mod native_history_tests {
         let farthest = |mesh: &ChunkedMesh| {
             mesh.chunks
                 .values()
-                .flat_map(|chunk| chunk.mesh.vertices())
-                .map(|vertex| vertex.position.length())
+                .flat_map(|chunk| chunk.mesh.positions())
+                .map(|position| position.length())
                 .fold(0., f32::max)
         };
         assert!(farthest(&mesh) > 1.1, "{}", farthest(&mesh));
         // A gentle bulge has no face turned toward the center of the sphere.
         let (mut inward, mut total) = (0, 0);
         for chunk in mesh.chunks.values() {
-            for face in chunk.mesh.faces() {
-                let corners = chunk.mesh.get_face_vertices(face.id);
-                let [a, b, c] = [0, 1, 2].map(|i| chunk.mesh.vertex(corners[i]).unwrap().position);
+            for face in 0..chunk.face_count() as u32 {
+                let [a, b, c] = chunk.mesh.corners(face);
                 inward += usize::from((b - a).cross(c - a).dot(a + b + c) < 0.);
                 total += 1;
             }
@@ -1423,8 +1391,7 @@ mod native_history_tests {
             let top = mesh
                 .chunks
                 .values()
-                .flat_map(|c| c.mesh.vertices())
-                .map(|v| v.position)
+                .flat_map(|c| c.mesh.positions().iter().copied())
                 .max_by(|a, b| a.z.total_cmp(&b.z))
                 .unwrap();
             assert!((top.z - target.z).abs() < 1e-5, "{top}");
@@ -1432,14 +1399,7 @@ mod native_history_tests {
         // Returning to the press undoes the drag exactly: nothing accumulated.
         pipeline.process_input(at(Vec3::ZERO), &mut mesh);
         for (id, chunk) in &mesh.chunks {
-            for (a, b) in chunk
-                .mesh
-                .vertices()
-                .iter()
-                .zip(original.chunks[id].mesh.vertices())
-            {
-                assert_eq!(a.position, b.position);
-            }
+            assert_eq!(chunk.mesh.positions(), original.chunks[id].mesh.positions());
         }
         pipeline.end_stroke(&mut mesh);
     }
@@ -1473,10 +1433,7 @@ mod native_history_tests {
     fn a_coarse_model_gains_detail_under_the_first_dab() {
         use bevy::prelude::{Cuboid, Mesh};
         let source: Mesh = Cuboid::new(1., 1., 1.).into();
-        let mut mesh = partition_mesh(
-            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
-            &PartitionConfig::default(),
-        );
+        let mut mesh = ChunkedMesh::from_bevy_mesh(&source).unwrap();
         let mut pipeline = SculptingPipeline::new(BrushPreset {
             radius: 0.2,
             ..BrushPreset::push()

@@ -1,5 +1,7 @@
-//! First canonical editable document format. Every load is prepared off-world.
+//! The editable project document: capturing it from the scene, checking it, and
+//! replacing the scene with it. Every load is prepared off-world.
 use crate::project_assets::{MaterialDocument, MeshDocument};
+use crate::project_file::{self, FileIdentity};
 use crate::{
     CanvasPlane, CanvasPlaneIdGenerator, OutboundUiMessages, PaintingResource, ProjectionTarget,
     ProjectionTargets,
@@ -13,30 +15,67 @@ use pentimento_ipc::{BevyToUi, BlendMode, ProjectCommand, SculptBrushSettings};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
-const MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// All paint pixels of a project together: 256 MiB once loaded.
-const MAX_PIXELS: usize = 16_777_216;
-const MAX_RECORDS: usize = 1_000_000;
+/// Version written by this editor.
+const VERSION: u32 = 4;
+
+/// What a project may hold in total.
+struct Limits {
+    pixels: usize,
+    /// Mesh vertices and sculpt topology records.
+    records: usize,
+    image_bytes: usize,
+}
+/// Limits of versions 1 to 3.
+const TEXT_LIMITS: Limits = Limits {
+    pixels: 16_777_216,
+    records: 1_000_000,
+    image_bytes: 32 * 1024 * 1024,
+};
+const LIMITS: Limits = Limits {
+    pixels: 1 << 28,
+    records: 1 << 28,
+    image_bytes: 2 << 30,
+};
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct ProjectObjectId(pub u64);
-#[cfg(feature = "sculpting")]
-#[derive(Component, Clone)]
-pub(crate) struct ProjectSculptGeometry {
-    pub mesh: sculpting::ChunkedMesh,
-    pub rendered: MeshDocument,
-}
 #[derive(Resource, Default)]
 pub struct ProjectState {
     path: Option<PathBuf>,
-    original: Option<Vec<u8>>,
+    /// Contents of the file at `path` that belong to this document.
+    owned: Option<FileIdentity>,
+    running: Option<Running>,
     next_object_id: u64,
     notice: Option<String>,
     blocked: bool,
     pub(crate) generation: u64,
+}
+/// A save or open that continues on its own thread.
+struct Running {
+    task: std::sync::Mutex<std::sync::mpsc::Receiver<Finished>>,
+}
+enum Finished {
+    Saved {
+        path: PathBuf,
+        file: Result<FileIdentity, String>,
+        assigned: Vec<(Entity, u64)>,
+        next_object_id: u64,
+    },
+    Opened {
+        path: PathBuf,
+        project: Result<(Box<PreparedProject>, FileIdentity), String>,
+    },
+}
+impl Finished {
+    fn operation(&self) -> &'static str {
+        match self {
+            Self::Saved { .. } => "Save",
+            Self::Opened { .. } => "Open",
+        }
+    }
 }
 impl ProjectState {
     /// Read-only native input boundary for document replacement.
@@ -163,7 +202,9 @@ struct ObjectDocument {
     rotation: [f32; 4],
     scale: [f32; 3],
     hidden: bool,
-    mesh: MeshDocument,
+    /// Absent if the mesh follows from `surface`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh: Option<MeshDocument>,
     material: MaterialDocument,
     canvas: Option<CanvasDocument>,
     projection: Option<ProjectionDocument>,
@@ -172,8 +213,46 @@ struct ObjectDocument {
     mesh_uv: Option<crate::project_uv::DirectUvDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     uv_layers: Option<painting::uv_layers::UvLayersDocument>,
+    /// The sculpted surface in versions 1 to 3.
     #[cfg(feature = "sculpting")]
+    #[serde(default, skip_serializing)]
     sculpt: Option<sculpting::chunking::ChunkedDocument>,
+    /// The sculpted surface since version 4.
+    #[cfg(feature = "sculpting")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    surface: Option<SurfaceDocument>,
+}
+/// A sculpted surface, which is saved as flat arrays.
+#[cfg(feature = "sculpting")]
+#[derive(Clone, Debug)]
+struct SurfaceDocument(sculpting::ChunkedMesh);
+#[cfg(feature = "sculpting")]
+impl Serialize for SurfaceDocument {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.data().serialize(serializer)
+    }
+}
+#[cfg(feature = "sculpting")]
+impl<'de> Deserialize<'de> for SurfaceDocument {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let data = sculpting::ChunkData::deserialize(deserializer)?;
+        sculpting::ChunkedMesh::from_data(data)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+impl ObjectDocument {
+    fn has_uv0(&self) -> bool {
+        // The mesh of a sculpted surface always has texture coordinates.
+        self.mesh.as_ref().is_none_or(MeshDocument::has_uv0)
+    }
+    fn vertex_count(&self) -> usize {
+        #[cfg(feature = "sculpting")]
+        if let Some(SurfaceDocument(mesh)) = &self.surface {
+            return mesh.total_vertex_count();
+        }
+        self.mesh.as_ref().map_or(0, |mesh| mesh.positions.len())
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum StorageDocument {
@@ -195,7 +274,7 @@ impl StorageDocument {
     }
     fn validate(&self) -> Result<(), String> {
         if match *self {
-            Self::Uv(w, h) => w == 0 || h == 0 || w > 1048 || h > 1048,
+            Self::Uv(w, h) => w == 0 || h == 0 || w.max(h) > painting::MAX_CANVAS_SIZE,
             Self::Ptex(r) => r == 0 || r > 64,
         } {
             Err("Invalid project mesh paint storage".into())
@@ -225,7 +304,7 @@ struct PreparedObject {
     document: ObjectDocument,
     mesh: Mesh,
     #[cfg(feature = "sculpting")]
-    sculpt: Option<sculpting::ChunkedMesh>,
+    sculpt: Option<crate::sculpt_mode::SculptSurface>,
 }
 struct PreparedProject {
     document: ProjectDocument,
@@ -261,6 +340,12 @@ fn capture_mesh_brush(world: &mut World) -> Option<MeshBrushDocument> {
     }
 }
 fn idle(world: &World) -> Result<(), String> {
+    if world
+        .get_resource::<ProjectState>()
+        .is_some_and(|s| s.running.is_some())
+    {
+        return Err("Wait until the project file is finished.".into());
+    }
     #[cfg(feature = "mesh_painting")]
     if world
         .get_resource::<crate::MeshPaintingResource>()
@@ -296,17 +381,15 @@ fn idle(world: &World) -> Result<(), String> {
     Ok(())
 }
 fn document_entities(world: &mut World) -> Vec<Entity> {
-    #[cfg(feature = "sculpting")]
-    let chunks = world
-        .get_resource::<crate::sculpt_mode::SculptingData>()
-        .map(|s| s.chunk_entities.clone())
-        .unwrap_or_default();
     world
         .query_filtered::<Entity, With<Mesh3d>>()
         .iter(world)
         .filter(|e| {
             #[cfg(feature = "sculpting")]
-            if chunks.contains(e) {
+            if world
+                .get::<crate::sculpt_mode::SculptChunkDisplay>(*e)
+                .is_some()
+            {
                 return false;
             }
             #[cfg(feature = "selection")]
@@ -377,33 +460,34 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         };
         let transform = world.get::<Transform>(entity).copied().unwrap_or_default();
         let mesh_handle = world.get::<Mesh3d>(entity).unwrap();
-        let mesh = MeshDocument::capture(
-            meshes
-                .get(&mesh_handle.0)
-                .ok_or("Missing project mesh asset")?,
-        )?;
+        let mesh = meshes
+            .get(&mesh_handle.0)
+            .ok_or("Missing project mesh asset")?;
         #[cfg(feature = "sculpting")]
-        let sculpt = {
+        let surface = {
             let active = world
                 .get_resource::<crate::SculptState>()
-                .filter(|s| s.active && s.target_entity == Some(entity));
-            if active.is_some() {
+                .is_some_and(|s| s.active && s.target_entity == Some(entity));
+            if active {
                 let chunks = world
                     .get_resource::<crate::sculpt_mode::SculptingData>()
                     .and_then(|s| s.chunked_mesh.as_ref())
                     .ok_or("Missing active sculpt geometry")?;
-                Some(chunks.document())
-            } else if let Some(saved) = world.get::<ProjectSculptGeometry>(entity) {
-                if serde_json::to_vec(&mesh).map_err(|e| e.to_string())?
-                    != serde_json::to_vec(&saved.rendered).map_err(|e| e.to_string())?
-                {
-                    return Err("Sculpt geometry changed outside its owner; re-enter/exit sculpt mode before saving.".into());
-                }
-                Some(saved.mesh.document())
+                Some(SurfaceDocument(chunks.clone()))
+            } else if let Some(saved) = world.get::<crate::sculpt_mode::SculptSurface>(entity) {
+                let chunks = saved.current(mesh).ok_or("Sculpt geometry changed outside its owner; re-enter/exit sculpt mode before saving.")?;
+                Some(SurfaceDocument(chunks.clone()))
             } else {
                 None
             }
         };
+        #[cfg(feature = "sculpting")]
+        let derived = surface.is_some();
+        #[cfg(not(feature = "sculpting"))]
+        let derived = false;
+        let mesh = (!derived)
+            .then(|| MeshDocument::capture(mesh))
+            .transpose()?;
         let canvas = world
             .get::<CanvasPlane>(entity)
             .map(|c| {
@@ -526,7 +610,9 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             mesh_uv,
             uv_layers,
             #[cfg(feature = "sculpting")]
-            sculpt,
+            sculpt: None,
+            #[cfg(feature = "sculpting")]
+            surface,
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -564,11 +650,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
     let sculpt_brush = None;
     let document = ProjectDocument {
         format: "pentimento-project".into(),
-        version: if objects.iter().any(|o| o.uv_layers.is_some()) {
-            3
-        } else {
-            2
-        },
+        version: VERSION,
         next_object_id: next,
         next_plane_id: next_plane,
         next_mesh_id: next_mesh,
@@ -627,7 +709,6 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             .map(|s| s.settings.clone()),
         mesh_brush,
     };
-    document.validate()?;
     Ok((document, assigned))
 }
 impl ProjectDocument {
@@ -635,12 +716,11 @@ impl ProjectDocument {
         if self.format != "pentimento-project" {
             return Err("Not a Pentimento project".into());
         }
-        if self.version != 1 && self.version != 2 && self.version != 3 {
-            return Err(format!(
-                "Unsupported Pentimento project version {} (supported: 1,2,3)",
-                self.version
-            ));
+        if !(1..=VERSION).contains(&self.version) {
+            return Err(unsupported_version(self.version));
         }
+        let text = self.version < 4;
+        let limits = if text { TEXT_LIMITS } else { LIMITS };
         if self.view.as_ref().is_some_and(|v| {
             !v.valid()
                 || !v.restore().calculate_position().is_finite()
@@ -776,9 +856,22 @@ impl ProjectDocument {
             {
                 return Err("Invalid selectable object allocation counter".into());
             }
-            o.mesh.validate()?;
+            #[cfg(feature = "sculpting")]
+            if (text && o.surface.is_some()) || (!text && o.sculpt.is_some()) {
+                return Err("Version-incompatible sculpt data".into());
+            }
+            #[cfg(feature = "sculpting")]
+            let derived = o.surface.is_some();
+            #[cfg(not(feature = "sculpting"))]
+            let derived = false;
+            match &o.mesh {
+                Some(mesh) if !derived && text => mesh.validate_text()?,
+                Some(mesh) if !derived => mesh.validate()?,
+                None if derived => {}
+                _ => return Err("Missing or duplicate project mesh".into()),
+            }
             o.material.validate()?;
-            records = records.saturating_add(o.mesh.positions.len());
+            records = records.saturating_add(o.vertex_count());
             image_bytes = image_bytes
                 .saturating_add(o.material.texture.as_ref().map_or(0, |i| i.byte_count()));
             if let Some(c) = &o.canvas {
@@ -813,10 +906,10 @@ impl ProjectDocument {
             }
             if let Some(layers) = &o.uv_layers {
                 layers.validate()?;
-                if self.version != 3
+                if self.version < 3
                     || o.mesh_uv.is_some()
                     || o.canvas.is_some()
-                    || !o.mesh.has_uv0()
+                    || !o.has_uv0()
                     || self.mesh_brush.is_none()
                 {
                     return Err("Version-incompatible or duplicate UV layer owner".into());
@@ -836,7 +929,7 @@ impl ProjectDocument {
             match (&o.paintable, &o.mesh_uv) {
                 (Some((_, StorageDocument::Uv(w, h))), Some(uv)) if self.version >= 2 => {
                     uv.validate((*w, *h))?;
-                    if self.mesh_brush.is_none() || o.canvas.is_some() || !o.mesh.has_uv0() {
+                    if self.mesh_brush.is_none() || o.canvas.is_some() || !o.has_uv0() {
                         return Err(
                             "Missing DirectUV brush/mesh UV0 or incompatible canvas owner".into(),
                         );
@@ -908,34 +1001,25 @@ impl ProjectDocument {
             }
         }
         if self.uv_receiver.is_some_and(|id| {
-            self.version != 3
+            self.version < 3
                 || !self.objects.iter().any(|o| {
                     o.id == id && matches!(o.paintable.as_ref(), Some((_, StorageDocument::Uv(..))))
                 })
         }) {
             return Err("Missing/version-incompatible active UV receiver".into());
         }
-        if pixels > MAX_PIXELS || records > MAX_RECORDS || image_bytes > 32 * 1024 * 1024 {
+        if pixels > limits.pixels || records > limits.records || image_bytes > limits.image_bytes {
             return Err("Project decoded pixel/topology/image budget exceeded".into());
         }
         Ok(())
     }
-    fn prepare(self) -> Result<PreparedProject, String> {
-        self.validate()?;
-        let mut painting = PaintingResource::new();
-        painting.set_brush_preset(self.brush.paint.clone());
-        painting.set_brush_color(self.brush.color);
-        painting.set_blend_mode_ipc(self.brush.blend);
-        let mut objects = Vec::new();
+    /// Everything `prepare` demands that `validate` does not see. Saving checks it as
+    /// well, so a file that was written can be opened.
+    fn check_paint(&self) -> Result<(), String> {
         for o in &self.objects {
-            if let Some(c) = &o.canvas {
-                painting.restore_document_layers(c.plane_id, c.layers.clone())?;
-            }
             if let Some(uv) = &o.mesh_uv {
-                let material = o.material.clone().restore(&mut Assets::<Image>::default());
-                let c = material.base_color.to_linear();
-                if [c.red, c.green, c.blue, c.alpha]
-                    .iter()
+                let c = o.material.linear_color();
+                if c.iter()
                     .zip(&uv.original_linear_color)
                     .any(|(a, b)| a.to_bits() != b.to_bits())
                 {
@@ -945,33 +1029,40 @@ impl ProjectDocument {
                     image.validate_direct_uv(uv.width, uv.height)?;
                 }
             }
-            if let Some(layers) = &o.uv_layers {
-                if let Some(image) = &o.material.texture {
-                    image.validate_direct_uv(layers.width, layers.height)?;
-                }
+            if let (Some(layers), Some(image)) = (&o.uv_layers, &o.material.texture) {
+                image.validate_direct_uv(layers.width, layers.height)?;
             }
-            #[cfg(feature = "sculpting")]
-            let sculpt = o.sculpt.clone().map(|s| s.restore()).transpose()?;
-            #[cfg(feature = "sculpting")]
-            if let Some(s) = &sculpt {
-                let rendered =
-                    MeshDocument::capture(&sculpting::merge_chunks(s).mesh.to_bevy_mesh())?;
-                let matches = rendered.same_sculpt_surface(&o.mesh)
-                    || painting::half_edge::HalfEdgeMesh::from_bevy_mesh_welded(
-                        &o.mesh.clone().restore(),
-                    )
-                    .ok()
-                    .and_then(|m| MeshDocument::capture(&m.to_bevy_mesh()).ok())
-                    .is_some_and(|m| rendered.same_sculpt_surface(&m));
-                if !matches {
-                    return Err("Project sculpt geometry and render mesh disagree".into());
-                }
+        }
+        Ok(())
+    }
+    fn prepare(mut self) -> Result<PreparedProject, String> {
+        self.validate()?;
+        self.check_paint()?;
+        let mut painting = PaintingResource::new();
+        painting.set_brush_preset(self.brush.paint.clone());
+        painting.set_brush_color(self.brush.color);
+        painting.set_blend_mode_ipc(self.brush.blend);
+        let mut objects = Vec::new();
+        for mut document in std::mem::take(&mut self.objects) {
+            if let Some(c) = &document.canvas {
+                painting.restore_document_layers(c.plane_id, c.layers.clone())?;
             }
+            let raw = document.mesh.take().map(MeshDocument::restore);
+            #[cfg(feature = "sculpting")]
+            let sculpt = match (document.surface.take(), document.sculpt.take()) {
+                (Some(SurfaceDocument(mesh)), _) => Some(mesh),
+                (None, Some(old)) => Some(restore_sculpt(old, raw.as_ref())?),
+                (None, None) => None,
+            };
+            #[cfg(feature = "sculpting")]
+            let raw = raw.or_else(|| sculpt.as_ref().map(|mesh| mesh.to_bevy_mesh()));
+            let mesh = raw.ok_or("Missing project mesh")?;
             objects.push(PreparedObject {
-                document: o.clone(),
-                mesh: o.mesh.clone().restore(),
                 #[cfg(feature = "sculpting")]
-                sculpt,
+                sculpt: sculpt
+                    .map(|surface| crate::sculpt_mode::SculptSurface::new(surface, &mesh)),
+                document,
+                mesh,
             });
         }
         Ok(PreparedProject {
@@ -980,6 +1071,28 @@ impl ProjectDocument {
             painting,
         })
     }
+}
+/// The sculpted surface of a version 1 to 3 project, which also holds the mesh made
+/// from it.
+#[cfg(feature = "sculpting")]
+fn restore_sculpt(
+    document: sculpting::chunking::ChunkedDocument,
+    rendered: Option<&Mesh>,
+) -> Result<sculpting::ChunkedMesh, String> {
+    let surface = document.restore()?;
+    let rendered = rendered.ok_or("Missing project mesh")?;
+    let own = MeshDocument::capture(&surface.to_bevy_mesh())?;
+    // The mesh is the untouched original if sculpt mode was entered and left without
+    // a change. Importing it again must then give the same surface.
+    let matches = own.same_sculpt_surface(&MeshDocument::capture(rendered)?)
+        || sculpting::ChunkedMesh::from_bevy_mesh(rendered)
+            .ok()
+            .and_then(|mesh| MeshDocument::capture(&mesh.to_bevy_mesh()).ok())
+            .is_some_and(|mesh| own.same_sculpt_surface(&mesh));
+    if !matches {
+        return Err("Project sculpt geometry and render mesh disagree".into());
+    }
+    Ok(surface)
 }
 fn clear_messages<T: Message>(world: &mut World) {
     if let Some(mut m) = world.get_resource_mut::<Messages<T>>() {
@@ -1018,7 +1131,7 @@ fn new_document(world: &mut World) -> ProjectDocument {
     let painting = PaintingResource::default();
     ProjectDocument {
         format: "pentimento-project".into(),
-        version: 2,
+        version: VERSION,
         next_object_id: 1,
         next_plane_id: 0,
         next_mesh_id: 0,
@@ -1081,11 +1194,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     }
     #[cfg(feature = "sculpting")]
     if let Some(mut s) = world.get_resource_mut::<crate::sculpt_mode::SculptingData>() {
-        let chunks = std::mem::take(&mut s.chunk_entities);
+        // The entities that showed the surface went with the object.
         *s = Default::default();
-        for e in chunks {
-            world.despawn(e);
-        }
     }
     crate::add_object::restore_project_counter(world, prepared.document.object_counter);
     world.insert_resource(prepared.painting);
@@ -1235,11 +1345,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
             entity = world.entity_mut(entity_id);
         }
         #[cfg(feature = "sculpting")]
-        if let Some(mesh) = object.sculpt {
-            entity.insert(ProjectSculptGeometry {
-                mesh,
-                rendered: o.mesh,
-            });
+        if let Some(surface) = object.sculpt {
+            entity.insert(surface);
         }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(
@@ -1312,29 +1419,12 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     crate::brush_ui::send_brush_state(world);
     Ok(())
 }
-fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
-    let metadata =
-        std::fs::symlink_metadata(path).map_err(|e| format!("Cannot inspect project file: {e}"))?;
-    if !metadata.is_file() {
-        return Err("Project path is not a regular file".into());
-    }
-    let f = std::fs::File::open(path).map_err(|e| format!("Cannot open project: {e}"))?;
-    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("Project path is not a regular file".into());
-    }
-    let mut bytes = Vec::new();
-    f.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("Project file exceeds 64 MiB".into());
-    }
-    Ok(bytes)
+fn unsupported_version(version: u32) -> String {
+    format!("Unsupported Pentimento project version {version} (supported: 1,2,3,4)")
 }
+/// Read a project written as text. Versions 1 to 3 always are; version 4 may be, for
+/// tools that edit projects.
 fn parse(bytes: &[u8]) -> Result<ProjectDocument, String> {
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("Project file exceeds 64 MiB".into());
-    }
     // Header probe gives a useful unsupported-version error before interpreting v1 fields.
     #[derive(Deserialize)]
     struct Header {
@@ -1346,117 +1436,197 @@ fn parse(bytes: &[u8]) -> Result<ProjectDocument, String> {
     if h.format != "pentimento-project" {
         return Err("Not a Pentimento project".into());
     }
-    if h.version != 1 && h.version != 2 && h.version != 3 {
-        return Err(format!(
-            "Unsupported Pentimento project version {} (supported: 1,2,3)",
-            h.version
-        ));
+    if !(1..=VERSION).contains(&h.version) {
+        return Err(unsupported_version(h.version));
     }
-    let document: ProjectDocument =
-        painting::pixel_codec::with_budget(MAX_PIXELS, || serde_json::from_slice(bytes))
-            .map_err(|e| format!("Invalid project schema: {e}"))?;
-    document.validate()?;
-    Ok(document)
+    // Room for the arrays of meshes, which `validate` limits on their own.
+    let budget = TEXT_LIMITS.pixels + project_file::MAX_TEXT_BYTES as usize;
+    painting::pixel_codec::with_budget(budget, || serde_json::from_slice(bytes))
+        .map_err(|e| format!("Invalid project schema: {e}"))
 }
-struct LimitedWriter(Vec<u8>);
-impl Write for LimitedWriter {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if self.0.len().saturating_add(b.len()) as u64 > MAX_BYTES {
-            return Err(std::io::Error::other("Project file exceeds 64 MiB"));
-        }
-        self.0.extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn serialize(document: &ProjectDocument) -> Result<Vec<u8>, String> {
-    document.validate()?;
-    let mut w = LimitedWriter(Vec::new());
-    serde_json::to_writer(&mut w, document).map_err(|e| e.to_string())?;
-    Ok(w.0)
-}
-fn atomic_save(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), String> {
-    atomic_save_with(path, bytes, expected, || Ok(()))
-}
-fn atomic_save_with(
-    path: &Path,
-    bytes: &[u8],
-    expected: Option<&[u8]>,
-    before_commit: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    if !path.is_absolute() || path.extension().is_none_or(|e| e != "json") {
-        return Err(
-            "Use an absolute local path ending in .json (recommended: .pentimento.json).".into(),
-        );
-    }
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("Project save refuses symbolic-link destinations".into());
-    }
-    let parent = path.parent().ok_or("Missing project directory")?;
-    let name = path
-        .file_name()
-        .ok_or("Missing project filename")?
-        .to_string_lossy();
-    let lock_path = parent.join(format!(".{name}.lock"));
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| format!("Cannot lock project save: {e}"))?;
-    lock.try_lock()
-        .map_err(|e| format!("Project is being saved elsewhere: {e}"))?;
-    let unchanged = || -> Result<(), String> {
-        match (expected,read_bounded(path)){(Some(old),Ok(current)) if old==current=>Ok(()),(None,Err(_)) if !path.exists()=>Ok(()),_=>Err("Project changed outside this editor or destination already exists. Open it again or save to a new path.".into())}
-    };
-    unchanged()?;
-    let permissions = if expected.is_some() {
-        Some(
-            std::fs::metadata(path)
-                .map_err(|e| format!("Cannot read owned project permissions: {e}"))?
-                .permissions(),
-        )
-    } else {
-        None
-    };
-    let mut temp = None;
-    for i in 0..32u32 {
-        let p = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), i));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&p)
-        {
-            Ok(f) => {
-                temp = Some((p, f));
-                break;
+/// Read and check a project file without touching the scene.
+fn read_project(path: &Path) -> Result<(PreparedProject, FileIdentity), String> {
+    let mut file = project_file::open_regular(path)?;
+    let identity = FileIdentity::of(&mut file).map_err(|e| format!("Cannot read project: {e}"))?;
+    let document = match project_file::decode(&mut file)? {
+        Some(document) => document,
+        None => {
+            let mut bytes = Vec::new();
+            std::io::Seek::rewind(&mut file).map_err(|e| e.to_string())?;
+            file.take(project_file::MAX_TEXT_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > project_file::MAX_TEXT_BYTES {
+                return Err("Project text exceeds 64 MiB".into());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("Cannot create project temporary file: {e}")),
+            parse(&bytes)?
+        }
+    };
+    Ok((document.prepare()?, identity))
+}
+/// Check and write a project file. What cannot be opened again is not written.
+fn write_project(
+    document: &ProjectDocument,
+    path: &Path,
+    expected: Option<&FileIdentity>,
+) -> Result<FileIdentity, String> {
+    document.validate()?;
+    document.check_paint()?;
+    #[cfg(feature = "sculpting")]
+    for SurfaceDocument(mesh) in document.objects.iter().filter_map(|o| o.surface.as_ref()) {
+        sculpting::validate_sculpt_surface(mesh).map_err(|e| e.to_string())?;
+    }
+    project_file::replace(path, expected, |file| project_file::encode(file, document))
+}
+/// The document of a project file as JSON with all arrays in place, for tools and
+/// tests. Written back as text, it opens like the original.
+pub fn project_file_as_json(path: &Path) -> Result<serde_json::Value, String> {
+    let mut file = project_file::open_regular(path)?;
+    match project_file::decode::<ProjectDocument>(&mut file)? {
+        Some(document) => serde_json::to_value(&document).map_err(|e| e.to_string()),
+        None => {
+            let text = std::fs::read(path).map_err(|e| e.to_string())?;
+            serde_json::from_slice(&text).map_err(|e| e.to_string())
         }
     }
-    let (tmp, mut file) = temp.ok_or("Project temporary paths unavailable")?;
-    let result = (|| {
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)
-                .map_err(|e| format!("Cannot preserve owned project permissions: {e}"))?;
-        }
-        file.write_all(bytes)
-            .map_err(|e| format!("Project write failed: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("Project sync failed: {e}"))?;
-        before_commit()?;
-        unchanged()?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("Project replacement failed: {e}"))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+}
+/// Vertices and pixels up to which a project is written while the editor waits.
+const QUICK_ELEMENTS: usize = 1 << 20;
+/// File size up to which a project is opened while the editor waits.
+const QUICK_BYTES: u64 = 8 << 20;
+impl ProjectDocument {
+    fn is_quick(&self) -> bool {
+        let elements = self.objects.iter().map(|o| {
+            let canvas = o
+                .canvas
+                .as_ref()
+                .map_or(0, |c| c.layers.layers.iter().map(|l| l.pixels.len()).sum());
+            let projection = o
+                .projection
+                .as_ref()
+                .map_or(0, |p| p.layers.iter().map(|(_, pixels)| pixels.len()).sum());
+            let image = o
+                .material
+                .texture
+                .as_ref()
+                .map_or(0, |i| i.byte_count() / 4);
+            o.vertex_count()
+                + image
+                + canvas
+                + projection
+                + o.mesh_uv.as_ref().map_or(0, |uv| uv.pixels.len())
+                + o.uv_layers.as_ref().map_or(0, |uv| uv.sample_count())
+        });
+        elements.sum::<usize>() <= QUICK_ELEMENTS
     }
-    result
+}
+/// Run slow file work on its own thread. `finish_project_operation` completes it.
+fn run_in_background(
+    world: &mut World,
+    notice: &str,
+    work: impl FnOnce() -> Finished + Send + 'static,
+) -> Result<(), String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("project file".into())
+        .spawn(move || {
+            // Without a receiver the editor is closing.
+            let _ = sender.send(work());
+        })
+        .map_err(|e| format!("Cannot start the file operation: {e}"))?;
+    let mut state = world.resource_mut::<ProjectState>();
+    state.running = Some(Running {
+        task: std::sync::Mutex::new(receiver),
+    });
+    state.notice = Some(notice.into());
+    Ok(())
+}
+/// Complete a save or open that ran in the background.
+pub(crate) fn finish_project_operation(world: &mut World) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(running) = world
+        .get_resource_mut::<ProjectState>()
+        .and_then(|mut s| s.running.take())
+    else {
+        return;
+    };
+    let received = running.task.lock().unwrap().try_recv();
+    match received {
+        Ok(finished) => {
+            // A stroke that began meanwhile ends first. Its document is replaced as a
+            // whole, exactly as if the project had opened at once.
+            if matches!(finished, Finished::Opened { project: Ok(_), .. }) && idle(world).is_err() {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let _ = sender.send(finished);
+                world.resource_mut::<ProjectState>().running = Some(Running {
+                    task: std::sync::Mutex::new(receiver),
+                });
+                return;
+            }
+            let operation = finished.operation();
+            let result = complete(world, finished);
+            report(world, operation, result);
+        }
+        Err(TryRecvError::Empty) => {
+            world.resource_mut::<ProjectState>().running = Some(running);
+        }
+        Err(TryRecvError::Disconnected) => report(
+            world,
+            "File operation",
+            Err("The file operation stopped unexpectedly.".into()),
+        ),
+    }
+}
+/// Run a save or open that went to the background to its end.
+#[cfg(test)]
+pub(crate) fn wait_for_project_operation(world: &mut World) {
+    while world.resource::<ProjectState>().running.is_some() {
+        finish_project_operation(world);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+/// Apply the outcome of file work to the editor.
+fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
+    match finished {
+        Finished::Saved {
+            path,
+            file,
+            assigned,
+            next_object_id,
+        } => {
+            let file = file.inspect_err(|e| {
+                if e.contains("outside this editor") {
+                    let mut state = world.resource_mut::<ProjectState>();
+                    state.blocked |= state.path.as_ref() == Some(&path);
+                }
+            })?;
+            for (entity, id) in assigned {
+                // Objects can be deleted while their project is being written.
+                if let Ok(mut entity) = world.get_entity_mut(entity) {
+                    entity.insert(ProjectObjectId(id));
+                }
+            }
+            let mut s = world.resource_mut::<ProjectState>();
+            s.path = Some(path);
+            s.owned = Some(file);
+            s.next_object_id = s.next_object_id.max(next_object_id);
+            s.blocked = false;
+            s.notice = Some(
+                "Project saved losslessly. Undo history is local to this editing session.".into(),
+            );
+        }
+        Finished::Opened { path, project } => {
+            let (prepared, file) = project?;
+            let was_live = prepared.document.live_projection;
+            install(world, *prepared)?;
+            let mut s = world.resource_mut::<ProjectState>();
+            s.path = Some(path);
+            s.owned = Some(file);
+            s.blocked = false;
+            s.notice=Some(if was_live{"Project opened. Live projection is paused; resume it to project again. Undo history starts fresh."}else{"Project opened. Undo history starts fresh."}.into());
+        }
+    }
+    Ok(())
 }
 pub(crate) fn send_state(world: &mut World) {
     world.init_resource::<ProjectState>();
@@ -1480,7 +1650,8 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
         send_state(world);
         return;
     }
-    let result = (|| -> Result<(), String> {
+    // Whether the operation is finished.
+    let result = (|| -> Result<bool, String> {
         if cfg!(target_arch = "wasm32") {
             return Err("Local project file access is available in the native editor.".into());
         }
@@ -1507,7 +1678,7 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
                 install(world, prepared)?;
                 let mut s = world.resource_mut::<ProjectState>();
                 s.path = None;
-                s.original = None;
+                s.owned = None;
                 s.blocked = false;
                 s.notice = Some(
                     "New empty project. Save As to choose a file. Undo history starts fresh."
@@ -1519,60 +1690,64 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
                 #[cfg(feature = "mesh_painting")]
                 crate::uv_layer_scene::merge_mixed_paint(world)?;
                 let path = PathBuf::from(path);
-                let expected = world
-                    .resource::<ProjectState>()
-                    .path
-                    .as_ref()
-                    .filter(|p| *p == &path)
-                    .and_then(|_| world.resource::<ProjectState>().original.clone());
-                if world.resource::<ProjectState>().blocked && expected.is_some() {
+                let state = world.resource::<ProjectState>();
+                let expected = state.owned.filter(|_| state.path.as_ref() == Some(&path));
+                if state.blocked && expected.is_some() {
                     return Err(
                         "Reopen the externally changed project or save to a new path.".into(),
                     );
                 }
                 let (document, assigned) = capture(world)?;
-                // Saving uses the same admission path as opening; no invalid editable geometry is published.
-                document.clone().prepare()?;
-                let bytes = serialize(&document)?;
-                if let Err(e) = atomic_save(&path, &bytes, expected.as_deref()) {
-                    if e.contains("outside this editor") {
-                        world.resource_mut::<ProjectState>().blocked = true;
-                    }
-                    return Err(e);
+                let quick = document.is_quick();
+                let work = move || Finished::Saved {
+                    file: write_project(&document, &path, expected.as_ref()),
+                    next_object_id: document.next_object_id,
+                    path,
+                    assigned,
+                };
+                if !quick {
+                    run_in_background(world, "Saving the project.", work)?;
+                    return Ok(false);
                 }
-                for (entity, id) in assigned {
-                    world.entity_mut(entity).insert(ProjectObjectId(id));
-                }
-                let mut s = world.resource_mut::<ProjectState>();
-                s.path = Some(path);
-                s.original = Some(bytes);
-                s.next_object_id = document.next_object_id;
-                s.blocked = false;
-                s.notice = Some(
-                    "Project saved losslessly. Undo history is local to this editing session."
-                        .into(),
-                );
+                complete(world, work())?;
             }
             ProjectCommand::Open { path } => {
                 let path = PathBuf::from(path);
                 if !path.is_absolute() {
                     return Err("Use an absolute local project path.".into());
                 }
-                let bytes = read_bounded(&path)?;
-                let document = parse(&bytes)?;
-                let was_live = document.live_projection;
-                let prepared = document.prepare()?;
-                install(world, prepared)?;
-                let mut s = world.resource_mut::<ProjectState>();
-                s.path = Some(path);
-                s.original = Some(bytes);
-                s.blocked = false;
-                s.notice=Some(if was_live{"Project opened. Live projection is paused; resume it to project again. Undo history starts fresh."}else{"Project opened. Undo history starts fresh."}.into());
+                let quick = std::fs::metadata(&path).is_ok_and(|m| m.len() <= QUICK_BYTES);
+                let work = move || Finished::Opened {
+                    project: read_project(&path).map(|(project, file)| (Box::new(project), file)),
+                    path,
+                };
+                if !quick {
+                    run_in_background(world, "Opening the project.", work)?;
+                    return Ok(false);
+                }
+                complete(world, work())?;
             }
             ProjectCommand::GetState => {}
         }
-        Ok(())
+        Ok(true)
     })();
+    let result = match result {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            send_state(world);
+            return;
+        }
+        Err(message) => Err(message),
+    };
+    let operation = match command {
+        ProjectCommand::New { .. } => "New",
+        ProjectCommand::Open { .. } => "Open",
+        _ => "Save",
+    };
+    report(world, operation, result);
+}
+/// Tell the user interface how an operation ended.
+fn report(world: &mut World, operation: &str, result: Result<(), String>) {
     let success = result.is_ok();
     if let Err(message) = result {
         world.resource_mut::<ProjectState>().notice = Some(message.clone());
@@ -1590,12 +1765,7 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
         .unwrap_or_default();
     if let Some(mut out) = world.get_resource_mut::<OutboundUiMessages>() {
         out.send(BevyToUi::ProjectOperationFinished {
-            operation: match command {
-                ProjectCommand::New { .. } => "New",
-                ProjectCommand::Open { .. } => "Open",
-                _ => "Save",
-            }
-            .into(),
+            operation: operation.into(),
             success,
             message,
         });

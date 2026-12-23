@@ -9,10 +9,9 @@ mod history;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
 use history::*;
-use painting::half_edge::{HalfEdgeMesh, VertexId};
 use sculpting::{
-    BrushInput, BrushPreset, ChunkedMesh, PartitionConfig, PipelineConfig, SculptingPipeline,
-    TessellationConfig, TessellationMode, merge_chunks, partition_mesh,
+    BrushInput, BrushPreset, ChunkConfig, ChunkedMesh, PipelineConfig, SculptingPipeline,
+    TessellationConfig, TessellationMode, validate_sculpt_surface,
 };
 use std::sync::Arc;
 
@@ -43,15 +42,7 @@ impl HistorySnapshot for Frozen {
 
 fn fixture() -> (Frozen, SculptingPipeline) {
     let source = Sphere::new(1.).mesh().uv(16, 8);
-    let imported = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    let chunks = partition_mesh(
-        &imported,
-        &PartitionConfig {
-            target_faces: 1000,
-            min_faces: 1,
-            max_faces: 2000,
-        },
-    );
+    let chunks = ChunkedMesh::from_bevy_mesh(&source).unwrap();
     let preset = BrushPreset {
         radius: 0.75,
         strength: 0.015,
@@ -75,45 +66,12 @@ fn fixture() -> (Frozen, SculptingPipeline) {
     (Frozen::capture(chunks), pipeline)
 }
 
-/// Test-only detached working copy for fixtures with contiguous chunk IDs and
-/// no removals/rebalances yet. This never stands in for a restore: restoration
-/// swaps the original fully owned opaque snapshot, including private state.
 fn trial_copy(snapshot: &Frozen) -> ChunkedMesh {
-    let source = &snapshot.0;
-    let mut trial = ChunkedMesh::with_config(source.config.clone());
-    let mut ids: Vec<_> = source.chunks.keys().copied().collect();
-    ids.sort_by_key(|id| id.0);
-    for (i, id) in ids.iter().enumerate() {
-        assert_eq!(id.0 as usize, i, "fixture must have contiguous chunk IDs");
-        assert_eq!(trial.add_chunk(source.chunks[id].clone()), *id);
-    }
-    trial.next_original_vertex_id = source.next_original_vertex_id;
-    trial
+    ChunkedMesh::clone(&snapshot.0)
 }
 
-// This checks fixture topology/finite attributes, not root's private overlap
-// guard. A separately supplied validator can reject any target before swapping.
 fn fixture_valid(snapshot: &Frozen) -> Result<(), &'static str> {
-    for chunk in snapshot.0.chunks.values() {
-        chunk
-            .mesh
-            .check_manifold()
-            .map_err(|_| "invalid topology")?;
-        if chunk
-            .mesh
-            .vertices()
-            .iter()
-            .any(|v| !v.position.is_finite() || !v.normal.is_finite())
-            || chunk
-                .mesh
-                .half_edges()
-                .iter()
-                .any(|e| e.corner_uv.is_some_and(|uv| !uv.is_finite()))
-        {
-            return Err("non-finite attributes");
-        }
-    }
-    Ok(())
+    validate_sculpt_surface(&snapshot.0).map_err(|_| "invalid surface")
 }
 
 fn sculpt(
@@ -163,7 +121,7 @@ fn sculpt(
 }
 
 fn exported(snapshot: &Frozen) -> Mesh {
-    merge_chunks(&snapshot.0).mesh.to_bevy_mesh()
+    snapshot.0.to_bevy_mesh()
 }
 
 fn assert_same_render(actual: &Frozen, expected: &Frozen) {
@@ -183,7 +141,7 @@ fn assert_same_render(actual: &Frozen, expected: &Frozen) {
 }
 
 #[test]
-fn real_strokes_restore_complete_topology_uv_positions_and_global_ids() {
+fn real_strokes_restore_complete_topology_uvs_and_positions() {
     let (baseline, mut pipeline) = fixture();
     let mut history = SculptHistory::default();
     let mut live = baseline.clone();
@@ -201,7 +159,6 @@ fn real_strokes_restore_complete_topology_uv_positions_and_global_ids() {
         accepted.push(live.clone());
     }
     assert!(live.0.total_face_count() > baseline.0.total_face_count());
-    assert!(live.0.next_original_vertex_id > baseline.0.next_original_vertex_id);
     let VertexAttributeValues::Float32x2(uvs) = exported(&live)
         .attribute(Mesh::ATTRIBUTE_UV_0)
         .unwrap()
@@ -227,20 +184,6 @@ fn real_strokes_restore_complete_topology_uv_positions_and_global_ids() {
         );
         assert!(live.same_state(expected));
         assert_same_render(&live, expected);
-        assert_eq!(
-            live.0.next_original_vertex_id,
-            expected.0.next_original_vertex_id
-        );
-        for (id, chunk) in &live.0.chunks {
-            assert_eq!(
-                chunk.local_to_original,
-                expected.0.chunks[id].local_to_original
-            );
-            assert_eq!(
-                chunk.original_to_local,
-                expected.0.chunks[id].original_to_local
-            );
-        }
     }
     for expected in &accepted[1..] {
         let current = live.clone();
@@ -279,10 +222,6 @@ fn off_target_stroke_and_rejected_trial_preserve_real_redo() {
     let _baseline_packets = sculpt(&mut pipeline, &mut miss, Vec3::splat(50.));
     let miss = Frozen::capture(miss);
     assert_same_render(&miss, &live);
-    assert_eq!(
-        miss.0.next_original_vertex_id,
-        live.0.next_original_vertex_id
-    );
     // The acceptance adapter detects the no-op, keeps its baseline provenance,
     // and withholds the raw pipeline packets; history never produces packets.
     assert_eq!(
@@ -347,7 +286,7 @@ fn invalid_restore_target_is_rejected_without_geometry_or_cursor_changes() {
 }
 
 #[test]
-fn continued_stroke_after_undo_clears_redo_and_preserves_identity_allocation() {
+fn continued_stroke_after_undo_clears_redo() {
     let (baseline, mut pipeline) = fixture();
     let mut trial = trial_copy(&baseline);
     sculpt(&mut pipeline, &mut trial, Vec3::X);
@@ -359,8 +298,6 @@ fn continued_stroke_after_undo_clears_redo_and_preserves_identity_allocation() {
     let mut live = accepted;
     history.undo(&mut live, fixture_valid).unwrap();
     let mut branch = trial_copy(&live);
-    let next_id = branch.next_original_vertex_id;
-    assert_eq!(branch.allocate_original_vertex_id(), VertexId(next_id));
     sculpt(&mut pipeline, &mut branch, Vec3::NEG_X);
     let branch = Frozen::capture(branch);
     history
@@ -371,7 +308,6 @@ fn continued_stroke_after_undo_clears_redo_and_preserves_identity_allocation() {
     assert!(!history.redo(&mut live, fixture_valid).unwrap());
     history.undo(&mut live, fixture_valid).unwrap();
     assert!(live.same_state(&baseline));
-    assert_eq!(live.0.next_original_vertex_id, next_id);
     history.redo(&mut live, fixture_valid).unwrap();
     assert_same_render(&live, &branch);
 }
@@ -388,7 +324,8 @@ fn external_geometry_edit_is_not_overwritten_by_history() {
         .unwrap();
     let mut external = trial_copy(&accepted);
     let chunk = external.chunks.values_mut().next().unwrap();
-    chunk.mesh.vertex_mut(VertexId(0)).unwrap().position += Vec3::splat(0.1);
+    let position = chunk.mesh.positions()[0] + Vec3::splat(0.1);
+    chunk.mesh.set_position(0, position);
     let mut live = Frozen::capture(external);
     let external = live.clone();
     let status = history.status();
@@ -405,18 +342,16 @@ fn external_geometry_edit_is_not_overwritten_by_history() {
 }
 
 #[test]
-fn post_stroke_rebalance_and_private_chunk_counter_restore_together() {
+fn post_stroke_rebalance_restores_chunks_and_their_links() {
     let (baseline, mut pipeline) = fixture();
-    let baseline_next_vertex = baseline.0.next_original_vertex_id;
     assert_eq!(baseline.0.chunk_count(), 1);
     pipeline.config.rebalance_after_stroke = true;
-    pipeline.config.chunk_config.max_faces = 48;
-    pipeline.config.chunk_config.min_faces = 1;
-    pipeline.config.chunk_config.target_faces = 32;
     let mut trial = trial_copy(&baseline);
-    // The current pipeline and chunk splitter each consult their own sizing
-    // config. Keep them aligned; mismatched limits can re-add chunks forever.
-    trial.config = pipeline.config.chunk_config.clone();
+    trial.config = ChunkConfig {
+        min_faces: 1,
+        target_faces: 32,
+        max_faces: 48,
+    };
     let end = sculpt(&mut pipeline, &mut trial, Vec3::X);
     assert!(end.chunks_split > 0);
     let accepted = Frozen::capture(trial);
@@ -432,34 +367,7 @@ fn post_stroke_rebalance_and_private_chunk_counter_restore_together() {
     assert_eq!(live.0.chunk_count(), 1);
     history.redo(&mut live, fixture_valid).unwrap();
     assert_same_render(&live, &accepted);
-    for (id, chunk) in &live.0.chunks {
-        assert_eq!(
-            chunk.boundary_vertices.len(),
-            accepted.0.chunks[id].boundary_vertices.len()
-        );
-        for (vertex, refs) in &chunk.boundary_vertices {
-            let expected = &accepted.0.chunks[id].boundary_vertices[vertex];
-            assert_eq!(refs.len(), expected.len());
-            for (actual, expected) in refs.iter().zip(expected) {
-                assert_eq!(actual.chunk_id, expected.chunk_id);
-                assert_eq!(actual.vertex_id, expected.vertex_id);
-                assert_eq!(actual.original_vertex_id, expected.original_vertex_id);
-            }
-        }
-    }
-    history.undo(&mut live, fixture_valid).unwrap();
-    history.clear();
-    drop(baseline);
-    drop(accepted);
-    // Recover the whole restored owning mesh after releasing history owners.
-    // This checks its PRIVATE allocation counter without adding a new API.
-    let mut restored = Arc::try_unwrap(live.0).unwrap();
-    let template = restored.chunks.values().next().unwrap().clone();
-    assert_eq!(restored.add_chunk(template), sculpting::ChunkId(1));
-    assert_eq!(
-        restored.allocate_original_vertex_id(),
-        VertexId(baseline_next_vertex)
-    );
+    assert!(live.0.same_authoritative_state(&accepted.0));
 }
 
 #[test]
@@ -468,12 +376,12 @@ fn malformed_actual_pipeline_endpoint_is_never_admitted() {
     let mut trial = trial_copy(&baseline);
     sculpt(&mut pipeline, &mut trial, Vec3::X);
     let chunk = trial.chunks.values_mut().next().unwrap();
-    chunk.mesh.vertex_mut(VertexId(0)).unwrap().position.x = f32::NAN;
+    chunk.mesh.set_position(0, Vec3::NAN);
     let invalid = Frozen::capture(trial);
     let mut history = SculptHistory::default();
     assert_eq!(
         history.record_accepted(baseline.clone(), invalid, fixture_valid),
-        Err(HistoryError::Validation("non-finite attributes"))
+        Err(HistoryError::Validation("invalid surface"))
     );
     assert_eq!(history.status().undo_strokes, 0);
     assert_eq!(history.status().retained_snapshot_bytes, 0);

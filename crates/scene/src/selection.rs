@@ -1,7 +1,7 @@
 //! Object selection system
 //!
 //! Provides click-to-select functionality for 3D objects.
-//! Uses Bevy's built-in MeshPickingPlugin for raycasting.
+//! The object under the pointer comes from the `picking` module.
 //! Outline rendering is handled by the separate outline module.
 
 use bevy::picking::prelude::*;
@@ -33,7 +33,7 @@ pub struct SelectionPlugin;
 
 impl Plugin for SelectionPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(MeshPickingPlugin)
+        app.add_plugins(crate::picking::ObjectPickingPlugin)
             .init_resource::<SelectionState>()
             .add_systems(Update, handle_click_selection);
     }

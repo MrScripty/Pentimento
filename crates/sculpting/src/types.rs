@@ -249,6 +249,19 @@ impl Default for ChunkConfig {
     }
 }
 
+impl ChunkConfig {
+    /// Sizes for a surface of this many faces. Large meshes use larger chunks, so
+    /// the number of chunks, and with it the cost of drawing them, stays moderate.
+    pub fn for_faces(faces: usize) -> Self {
+        let max_faces = (faces / 512).clamp(3000, 20_000);
+        Self {
+            min_faces: max_faces / 6,
+            max_faces,
+            target_faces: max_faces / 2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

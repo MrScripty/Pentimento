@@ -5,7 +5,6 @@
 
 use super::{Aabb, ChunkId, ChunkedMesh, MeshChunk};
 use glam::Vec3;
-use painting::half_edge::FaceId;
 
 /// Nearest intersection of a ray with the surface, in mesh-local space.
 #[derive(Debug, Clone, Copy)]
@@ -17,7 +16,7 @@ pub struct SurfaceHit {
     /// Multiple of the query direction from the origin to the hit.
     pub distance: f32,
     pub chunk: ChunkId,
-    pub face: FaceId,
+    pub face: u32,
 }
 
 impl Aabb {
@@ -75,36 +74,32 @@ fn nearest_in_chunk(
 ) {
     let mut nearest = best.map_or(f32::INFINITY, |hit| hit.distance);
     let mut found = None;
-    let vertices = chunk.mesh.vertices();
-    for face in chunk.mesh.faces() {
-        let Some(corners) = chunk.mesh.get_triangle_vertices(face.id) else {
-            continue;
-        };
-        let [a, b, c] = corners.map(|v| vertices[v.0 as usize].position);
+    for face in 0..chunk.face_count() as u32 {
+        let [a, b, c] = chunk.mesh.corners(face);
         if let Some((distance, u, v)) = intersect(origin, direction, a, b, c)
             && distance < nearest
         {
             nearest = distance;
-            found = Some((face.id, corners, u, v));
+            found = Some((face, u, v));
         }
     }
-    let Some((face, corners, u, v)) = found else {
+    let Some((face, u, v)) = found else {
         return;
     };
-    let [a, b, c] = corners.map(|v| &vertices[v.0 as usize]);
+    let mesh = &chunk.mesh;
+    let corners = mesh.triangles()[face as usize];
+    let [a, b, c] = corners.map(|v| mesh.normals()[v as usize]);
     let w = 1.0 - u - v;
-    let interpolated = (a.normal * w + b.normal * u + c.normal * v).try_normalize();
-    let normal = if interpolated.is_none() || a.hard || b.hard || c.hard {
-        (b.position - a.position)
-            .cross(c.position - a.position)
-            .try_normalize()
-            .or(interpolated)
+    let interpolated = (a * w + b * u + c * v).try_normalize();
+    let normal = if interpolated.is_none() || corners.iter().any(|&v| mesh.is_hard(v)) {
+        mesh.face_normal(face).try_normalize().or(interpolated)
     } else {
         interpolated
     };
+    let [a, b, c] = mesh.corners(face);
     if let Some(normal) = normal {
         *best = Some(SurfaceHit {
-            position: a.position * w + b.position * u + c.position * v,
+            position: a * w + b * u + c * v,
             normal,
             distance: nearest,
             chunk: id,
@@ -140,31 +135,21 @@ fn intersect(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option
 #[cfg(all(test, feature = "bevy"))]
 mod tests {
     use super::*;
-    use crate::{PartitionConfig, partition_mesh};
 
     #[test]
     fn a_flat_side_faces_its_own_way_right_up_to_the_hard_edge() {
         let cube = bevy::mesh::Mesh::from(bevy::prelude::Cuboid::new(1.0, 1.0, 1.0));
-        let imported = painting::half_edge::HalfEdgeMesh::from_bevy_mesh_welded(&cube).unwrap();
-        let mesh = partition_mesh(&imported, &PartitionConfig::default());
+        let mesh = ChunkedMesh::from_bevy_mesh(&cube).unwrap();
         for x in [-0.49, -0.2, 0.0, 0.3, 0.49] {
             let hit = mesh.raycast(Vec3::new(x, 0.4, 2.0), Vec3::NEG_Z).unwrap();
             assert_eq!(hit.normal, Vec3::Z);
         }
     }
     use bevy::prelude::{Meshable, Sphere};
-    use painting::half_edge::{HalfEdgeMesh, VertexId};
 
     fn sphere(scale: f32) -> ChunkedMesh {
         let source = Sphere::new(scale).mesh().uv(48, 24);
-        partition_mesh(
-            &HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap(),
-            &PartitionConfig {
-                target_faces: 100,
-                min_faces: 20,
-                max_faces: 200,
-            },
-        )
+        crate::test_mesh(&source.into(), 200)
     }
 
     #[test]
@@ -212,10 +197,8 @@ mod tests {
                 let direction = Vec3::new(angle.cos() * 0.05, 0.02, -1.0);
                 let mut nearest: Option<f32> = None;
                 for chunk in mesh.chunks.values() {
-                    for face in chunk.mesh.faces() {
-                        let corners = chunk.mesh.get_face_vertices(face.id);
-                        let [a, b, c] =
-                            [0, 1, 2].map(|i| chunk.mesh.vertex(corners[i]).unwrap().position);
+                    for face in 0..chunk.face_count() as u32 {
+                        let [a, b, c] = chunk.mesh.corners(face);
                         if let Some((t, ..)) = intersect(origin, direction, a, b, c) {
                             nearest = Some(nearest.map_or(t, |n| n.min(t)));
                         }
@@ -239,9 +222,8 @@ mod tests {
     fn edited_geometry_is_hit_without_an_index_rebuild() {
         let mut mesh = sphere(1.0);
         for chunk in mesh.chunks.values_mut() {
-            for index in 0..chunk.mesh.vertex_count() {
-                let vertex = chunk.mesh.vertex_mut(VertexId(index as u32)).unwrap();
-                vertex.position *= 2.0;
+            for position in &mut chunk.mesh.positions {
+                *position *= 2.0;
             }
             chunk.recalculate_bounds();
         }

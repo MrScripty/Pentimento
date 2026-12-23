@@ -3,15 +3,35 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use painting::half_edge::{HalfEdgeMesh, VertexId};
 use sculpting::{
-    BrushInput, BrushPreset, ChunkedMesh, DeformationType, FalloffCurve, PartitionConfig,
-    PipelineConfig, SafetyError, ScreenSpaceConfig, SculptingPipeline, TessellationConfig,
-    TessellationMode, VertexBudget, merge_chunks, partition_mesh, refine_region,
-    validate_sculpt_surface,
+    BrushInput, BrushPreset, ChunkConfig, ChunkId, ChunkedMesh, DeformationType, FalloffCurve,
+    PipelineConfig, SafetyError, ScreenSpaceConfig, SculptingPipeline, SurfaceMesh,
+    TessellationConfig, TessellationMode, VertexBudget, refine_region, validate_sculpt_surface,
 };
+use std::collections::BTreeMap;
 
-fn crossing_fixture() -> HalfEdgeMesh {
+/// Chunks of at most `max_faces`, without joining vertices.
+fn chunks(source: &SurfaceMesh, max_faces: usize) -> ChunkedMesh {
+    let config = ChunkConfig {
+        min_faces: 1.max(max_faces / 10),
+        target_faces: 1.max(max_faces / 2),
+        max_faces,
+    };
+    source.clone().into_chunks(config).unwrap()
+}
+
+fn joined(source: &Mesh, max_faces: usize) -> ChunkedMesh {
+    chunks(
+        &SurfaceMesh::from_bevy_mesh(source, true).unwrap(),
+        max_faces,
+    )
+}
+
+fn unjoined(source: &Mesh) -> SurfaceMesh {
+    SurfaceMesh::from_bevy_mesh(source, false).unwrap()
+}
+
+fn crossing_fixture() -> SurfaceMesh {
     let mut source = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
@@ -28,10 +48,10 @@ fn crossing_fixture() -> HalfEdgeMesh {
         ],
     );
     source.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
-    HalfEdgeMesh::from_bevy_mesh(&source).unwrap()
+    unjoined(&source)
 }
 
-fn thin_crossing_fixture(stationary_first: bool, height: f32) -> HalfEdgeMesh {
+fn thin_crossing_fixture(stationary_first: bool, height: f32) -> SurfaceMesh {
     let mut source = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
@@ -63,38 +83,30 @@ fn thin_crossing_fixture(stationary_first: bool, height: f32) -> HalfEdgeMesh {
     } else {
         vec![0, 1, 2, 3, 4, 5]
     }));
-    HalfEdgeMesh::from_bevy_mesh(&source).unwrap()
+    unjoined(&source)
 }
 
 fn ordered_crossing_chunks(
     face_order: bool,
     chunk_order: Option<bool>,
     height: f32,
-) -> sculpting::ChunkedMesh {
-    let mut mesh = partition_mesh(
-        &thin_crossing_fixture(face_order, height),
-        &PartitionConfig {
-            target_faces: 1,
-            min_faces: 1,
-            max_faces: if chunk_order.is_some() { 1 } else { 100 },
-        },
-    );
+) -> ChunkedMesh {
+    let source = thin_crossing_fixture(face_order, height);
+    let mut mesh = chunks(&source, if chunk_order.is_some() { 1 } else { 100 });
     if let Some(stationary_first) = chunk_order {
         assert_eq!(mesh.chunk_count(), 2);
-        let mut chunks = std::mem::take(&mut mesh.chunks);
-        for (_, mut chunk) in chunks.drain() {
-            let moving = chunk.original_to_local.contains_key(&VertexId(0));
-            chunk.id = sculpting::ChunkId(u32::from(moving == stationary_first));
+        for (_, mut chunk) in std::mem::take(&mut mesh.chunks) {
+            assert!(chunk.seams().is_empty());
+            let moving = chunk.bounds.max.z > 0.;
+            chunk.id = ChunkId(u32::from(moving == stationary_first));
             assert!(mesh.chunks.insert(chunk.id, chunk).is_none());
         }
-        mesh.rebuild_boundary_relationships();
     }
     mesh
 }
 
 fn snapshot(mesh: &ChunkedMesh) -> String {
-    // Includes geometry/UVs, topology, both global identity maps, boundary
-    // references, bounds and allocation counters. Dirty flags
+    // Includes geometry/UVs, topology, links, bounds and counters. Dirty flags
     // intentionally differ after rollback because the GPU needs a full upload.
     let mut copy = mesh.clone();
     for chunk in copy.chunks.values_mut() {
@@ -105,47 +117,41 @@ fn snapshot(mesh: &ChunkedMesh) -> String {
 
 fn assert_surface(mesh: &ChunkedMesh, label: &str) {
     validate_sculpt_surface(mesh).unwrap_or_else(|e| panic!("{label}: {e}"));
-    let merged = merge_chunks(mesh).mesh;
-    merged
-        .check_manifold()
-        .unwrap_or_else(|e| panic!("{label}: {e}"));
-    // Every exported half-edge has a live owner. No orphan/tombstone edges may
-    // escape compaction into the merged sculpt result.
-    assert!(
-        merged.half_edges().iter().all(|e| e.face.is_some()),
-        "{label}"
-    );
-    assert_eq!(
-        merged.half_edges().len(),
-        merged.face_count() * 3,
-        "{label}"
-    );
+    // Joining everything must give a manifold surface as well.
+    let whole = mesh.surface().into_chunks(ChunkConfig {
+        min_faces: 1,
+        target_faces: usize::MAX,
+        max_faces: usize::MAX,
+    });
+    let whole = whole.unwrap_or_else(|e| panic!("{label}: {e}"));
+    assert_eq!(whole.chunk_count(), 1, "{label}");
+    assert_eq!(whole.total_face_count(), mesh.total_face_count(), "{label}");
+    validate_sculpt_surface(&whole).unwrap_or_else(|e| panic!("{label}: {e}"));
 }
 
-fn global_positions(mesh: &ChunkedMesh) -> std::collections::BTreeMap<u32, Vec3> {
-    let mut positions = std::collections::BTreeMap::new();
-    for chunk in mesh.chunks.values() {
-        for vertex in chunk.mesh.vertices() {
-            let global = chunk.local_to_original[&vertex.id].0;
-            if let Some(previous) = positions.insert(global, vertex.position) {
-                assert_eq!(previous, vertex.position, "split global vertex {global}");
-            }
+/// The place of every vertex, by its place in an earlier state of the same mesh.
+fn moves(before: &ChunkedMesh, after: &ChunkedMesh) -> BTreeMap<[u32; 3], Vec3> {
+    let mut moves = BTreeMap::new();
+    for (id, chunk) in &after.chunks {
+        let old = before.chunks[id].mesh.positions();
+        assert_eq!(old.len(), chunk.vertex_count());
+        for (from, &to) in old.iter().zip(chunk.mesh.positions()) {
+            let previous = moves.insert(from.to_array().map(f32::to_bits), to);
+            assert!(
+                previous.is_none_or(|previous| previous == to),
+                "split at {from}"
+            );
         }
     }
-    positions
+    moves
+}
+
+fn moved(before: &ChunkedMesh, after: &ChunkedMesh, from: Vec3) -> Vec3 {
+    moves(before, after)[&from.to_array().map(f32::to_bits)]
 }
 
 fn smoothing_fixture(max_faces: usize) -> ChunkedMesh {
-    let source = Sphere::new(1.).mesh().uv(16, 8);
-    let mesh = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    partition_mesh(
-        &mesh,
-        &PartitionConfig {
-            target_faces: max_faces / 2,
-            min_faces: 1,
-            max_faces,
-        },
-    )
+    joined(&Sphere::new(1.).mesh().uv(16, 8), max_faces)
 }
 
 fn smoothing_pipeline(deformation_type: DeformationType, autosmooth: f32) -> SculptingPipeline {
@@ -166,23 +172,19 @@ fn smoothing_pipeline(deformation_type: DeformationType, autosmooth: f32) -> Scu
     )
 }
 
-fn without_positions_or_normals(mesh: &ChunkedMesh) -> ChunkedMesh {
-    let mut copy = mesh.clone();
-    for chunk in copy.chunks.values_mut() {
-        for index in 0..chunk.mesh.vertex_count() {
-            let vertex = chunk.mesh.vertex_mut(VertexId(index as u32)).unwrap();
-            vertex.position = Vec3::ZERO;
-            vertex.normal = Vec3::ZERO;
-        }
-        for index in 0..chunk.mesh.face_count() {
-            chunk
-                .mesh
-                .face_mut(painting::half_edge::FaceId(index as u32))
-                .unwrap()
-                .normal = Vec3::ZERO;
-        }
-    }
-    copy
+/// Everything about a mesh that must not change while vertices only move.
+fn structure(mesh: &ChunkedMesh) -> Vec<impl PartialEq + use<>> {
+    let chunks = mesh.chunks.values();
+    chunks
+        .map(|chunk| {
+            (
+                chunk.id,
+                chunk.mesh.triangles().to_vec(),
+                chunk.mesh.uvs().map(<[_]>::to_vec),
+                chunk.seams().to_vec(),
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -194,8 +196,7 @@ fn smoothing_uses_the_complete_one_ring_across_chunk_seams() {
         let mut split = smoothing_fixture(32);
         assert_eq!(whole.chunk_count(), 1);
         assert!(split.chunk_count() > 1);
-        let original = global_positions(&whole);
-        assert_eq!(original, global_positions(&split));
+        let originals = [whole.clone(), split.clone()];
         for mesh in [&mut whole, &mut split] {
             let mut pipeline = smoothing_pipeline(deformation, autosmooth);
             let input = BrushInput {
@@ -218,12 +219,18 @@ fn smoothing_uses_the_complete_one_ring_across_chunk_seams() {
             assert!(!end.packets.is_empty());
             assert_surface(mesh, "complete smoothing ring");
         }
-        let whole_positions = global_positions(&whole);
-        assert_ne!(whole_positions, original, "{deformation:?} must deform");
-        let split_positions = global_positions(&split);
-        let difference = whole_positions
+        let whole = moves(&originals[0], &whole);
+        let split = moves(&originals[1], &split);
+        assert_eq!(whole.len(), split.len());
+        assert!(
+            whole
+                .iter()
+                .any(|(from, to)| to.to_array().map(f32::to_bits) != *from),
+            "{deformation:?} must deform"
+        );
+        let difference = whole
             .iter()
-            .map(|(global, position)| position.distance(split_positions[global]))
+            .map(|(from, position)| position.distance(split[from]))
             .fold(0., f32::max);
         eprintln!("{deformation:?} autosmooth={autosmooth}: partition error {difference}");
         errors.push((deformation, difference));
@@ -237,14 +244,11 @@ fn smoothing_uses_the_complete_one_ring_across_chunk_seams() {
 #[test]
 fn intersecting_smoothing_paths_preserve_topology_uvs_and_exact_history() {
     let mut meshes = [smoothing_fixture(1000), smoothing_fixture(32)];
-    let structure = meshes.each_ref().map(without_positions_or_normals);
+    let originals = meshes.clone();
     assert!(
         meshes[0].chunks.values().any(|chunk| {
-            chunk
-                .mesh
-                .half_edges()
-                .iter()
-                .any(|edge| chunk.mesh.is_uv_seam_edge(edge.id))
+            let mut edges = 0..chunk.face_count() as u32 * 3;
+            edges.any(|edge| chunk.mesh.is_uv_seam_edge(edge))
         }),
         "fixture must contain real face-corner UV seams"
     );
@@ -296,10 +300,7 @@ fn intersecting_smoothing_paths_preserve_topology_uvs_and_exact_history() {
                     "stroke {stroke} dab {dab}: {result:?}"
                 );
                 assert_surface(&meshes[index], "intersecting smoothing dab");
-                assert!(
-                    structure[index]
-                        .same_authoritative_state(&without_positions_or_normals(&meshes[index]))
-                );
+                assert!(structure(&originals[index]) == structure(&meshes[index]));
             }
             let end = pipelines[index].end_stroke(&mut meshes[index]);
             assert!(end.rejected.is_none());
@@ -308,8 +309,8 @@ fn intersecting_smoothing_paths_preserve_topology_uvs_and_exact_history() {
             assert_surface(&meshes[index], "intersecting smoothing endpoint");
         }
         assert_eq!(
-            global_positions(&meshes[0]),
-            global_positions(&meshes[1]),
+            moves(&originals[0], &meshes[0]),
+            moves(&originals[1], &meshes[1]),
             "stroke {stroke}"
         );
         endpoints.push(meshes.clone());
@@ -354,14 +355,14 @@ fn intersecting_smoothing_paths_preserve_topology_uvs_and_exact_history() {
         );
         assert!(endpoints[0][index].same_authoritative_state(&meshes[index]));
     }
-    for target in 1..=12 {
+    for endpoint in &endpoints[1..=12] {
         for index in 0..2 {
             assert!(
                 pipelines[index]
                     .restore_history(&mut meshes[index], true)
                     .unwrap()
             );
-            assert!(endpoints[target][index].same_authoritative_state(&meshes[index]));
+            assert!(endpoint[index].same_authoritative_state(&meshes[index]));
             assert_surface(&meshes[index], "smoothing redo");
         }
     }
@@ -439,7 +440,7 @@ fn an_empty_or_zero_strength_dab_does_not_refresh_normals_into_a_history_entry()
 
 #[test]
 fn deformation_refreshes_normals_beyond_the_moved_vertex_query() {
-    let mut mesh = partition_mesh(&crossing_fixture(), &PartitionConfig::default());
+    let mut mesh = chunks(&crossing_fixture(), 3000);
     let mut pipeline = SculptingPipeline::with_config(
         BrushPreset {
             radius: 0.15,
@@ -454,7 +455,7 @@ fn deformation_refreshes_normals_beyond_the_moved_vertex_query() {
             ..Default::default()
         },
     );
-    let before = global_positions(&mesh);
+    let before = mesh.clone();
     let input = BrushInput {
         position: Vec3::new(0., 0., 0.06),
         normal: Vec3::Z,
@@ -471,20 +472,20 @@ fn deformation_refreshes_normals_beyond_the_moved_vertex_query() {
     );
     assert!(result.rejected.is_none());
     assert_eq!(result.vertices_modified, 1);
-    let after = global_positions(&mesh);
-    assert_ne!(before[&0], after[&0]);
-    assert_eq!(before[&1], after[&1]);
-    assert_eq!(before[&2], after[&2]);
+    let corners = [
+        Vec3::new(0., 0., 0.06),
+        Vec3::new(0.5, 0., 0.06),
+        Vec3::new(0., 0.5, 0.06),
+    ];
+    let after = corners.map(|corner| moved(&before, &mesh, corner));
+    assert_ne!(after[0], corners[0]);
+    assert_eq!(after[1..], corners[1..]);
+    let normal = (after[1] - after[0]).cross(after[2] - after[0]).normalize();
     let chunk = mesh.chunks.values().next().unwrap();
-    let normal = (after[&1] - after[&0])
-        .cross(after[&2] - after[&0])
-        .normalize();
-    for global in 0..3 {
-        let local = chunk.original_to_local[&VertexId(global)];
-        assert!(
-            chunk.mesh.vertex(local).unwrap().normal.distance(normal) < 1e-6,
-            "normal at {global}"
-        );
+    for corner in after {
+        let vertex = chunk.mesh.positions().iter().position(|p| *p == corner);
+        let shown = chunk.mesh.normals()[vertex.unwrap()];
+        assert!(shown.distance(normal) < 1e-6, "normal at {corner}");
     }
     assert_surface(&mesh, "normals outside query");
 }
@@ -526,16 +527,8 @@ fn every_chunk_with_changed_shared_normals_is_dirty_for_render_sync() {
         assert!(result.rejected.is_none());
         for (id, chunk) in &mesh.chunks {
             let old = &before.chunks[id];
-            let positions_changed = chunk
-                .mesh
-                .vertices()
-                .iter()
-                .any(|vertex| vertex.position != old.mesh.vertex(vertex.id).unwrap().position);
-            let normals_changed = chunk
-                .mesh
-                .vertices()
-                .iter()
-                .any(|vertex| vertex.normal != old.mesh.vertex(vertex.id).unwrap().normal);
+            let positions_changed = chunk.mesh.positions() != old.mesh.positions();
+            let normals_changed = chunk.mesh.normals() != old.mesh.normals();
             if positions_changed || normals_changed {
                 assert!(chunk.dirty, "changed chunk {id:?} missed render sync");
             }
@@ -551,16 +544,7 @@ fn every_chunk_with_changed_shared_normals_is_dirty_for_render_sync() {
 
 #[test]
 fn layered_brushes_at_uv_seams_poles_and_chunk_boundaries_stay_embedded() {
-    let source = Sphere::new(1.).mesh().uv(16, 8);
-    let mesh = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    let mut chunks = partition_mesh(
-        &mesh,
-        &PartitionConfig {
-            target_faces: 64,
-            min_faces: 8,
-            max_faces: 80,
-        },
-    );
+    let mut chunks = smoothing_fixture(80);
     assert!(chunks.chunk_count() > 1);
     let mut pipeline = SculptingPipeline::with_config(
         BrushPreset::default(),
@@ -571,11 +555,6 @@ fn layered_brushes_at_uv_seams_poles_and_chunk_boundaries_stay_embedded() {
                 max_tessellation_iterations: 1,
                 curvature_split_threshold: 0.01,
                 ..Default::default()
-            },
-            chunk_config: sculpting::ChunkConfig {
-                target_faces: 64,
-                min_faces: 8,
-                max_faces: 96,
             },
             ..Default::default()
         },
@@ -648,15 +627,7 @@ fn layered_brushes_at_uv_seams_poles_and_chunk_boundaries_stay_embedded() {
 fn repeated_adaptive_refinement_and_coarsening_strokes_stay_closed() {
     let mut source = Sphere::new(1.).mesh().ico(2).unwrap();
     source.remove_attribute(Mesh::ATTRIBUTE_UV_0);
-    let original = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    let mut chunks = partition_mesh(
-        &original,
-        &PartitionConfig {
-            target_faces: 10000,
-            min_faces: 1,
-            max_faces: 20000,
-        },
-    );
+    let mut chunks = joined(&source, 20_000);
     let mut pipeline = SculptingPipeline::with_config(
         BrushPreset {
             radius: 2.1,
@@ -710,13 +681,9 @@ fn repeated_adaptive_refinement_and_coarsening_strokes_stay_closed() {
                 collapses += t.edges_collapsed;
             }
         }
-        assert!(
-            merge_chunks(&chunks)
-                .mesh
-                .half_edges()
-                .iter()
-                .all(|e| e.twin.is_some())
-        );
+        // A closed surface has three edges for every two faces.
+        let faces = chunks.total_face_count();
+        assert_eq!(chunks.total_vertex_count(), faces / 2 + 2);
     }
     eprintln!("adaptive sequence: {accepted}/16 accepted, splits={splits}, collapses={collapses}");
     assert!(accepted >= 8);
@@ -728,16 +695,7 @@ fn repeated_adaptive_refinement_and_coarsening_strokes_stay_closed() {
 
 #[test]
 fn ordinary_opposing_strokes_across_chunk_boundaries_are_not_blocked() {
-    let source = Sphere::new(1.).mesh().uv(16, 8);
-    let mesh = HalfEdgeMesh::from_bevy_mesh_welded(&source).unwrap();
-    let mut chunks = partition_mesh(
-        &mesh,
-        &PartitionConfig {
-            target_faces: 32,
-            min_faces: 8,
-            max_faces: 40,
-        },
-    );
+    let mut chunks = smoothing_fixture(40);
     let mut pipeline = SculptingPipeline::with_config(
         BrushPreset {
             radius: 0.6,
@@ -798,16 +756,7 @@ fn high_valence_open_boundary_survives_neighboring_layered_strokes() {
     }
     source.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     source.insert_indices(Indices::U32(indices));
-    let mesh = HalfEdgeMesh::from_bevy_mesh(&source).unwrap();
-    assert_eq!(mesh.get_vertex_faces(VertexId(0)).len(), 128);
-    let mut chunks = partition_mesh(
-        &mesh,
-        &PartitionConfig {
-            target_faces: 32,
-            min_faces: 8,
-            max_faces: 40,
-        },
-    );
+    let mut chunks = chunks(&unjoined(&source), 40);
     let mut pipeline = SculptingPipeline::with_config(
         BrushPreset::push(),
         PipelineConfig {
@@ -870,14 +819,14 @@ fn high_valence_open_boundary_survives_neighboring_layered_strokes() {
     assert!(splits > 0);
 }
 
-fn raw_fixture(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> HalfEdgeMesh {
+fn raw_fixture(positions: Vec<[f32; 3]>, indices: Vec<u32>) -> SurfaceMesh {
     let mut m = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
     );
     m.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     m.insert_indices(Indices::U32(indices));
-    HalfEdgeMesh::from_bevy_mesh(&m).unwrap()
+    unjoined(&m)
 }
 
 fn cache_probe_mesh() -> ChunkedMesh {
@@ -897,14 +846,7 @@ fn cache_probe_mesh() -> ChunkedMesh {
         ],
     );
     m.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
-    partition_mesh(
-        &HalfEdgeMesh::from_bevy_mesh(&m).unwrap(),
-        &PartitionConfig {
-            target_faces: 1,
-            min_faces: 1,
-            max_faces: 1,
-        },
-    )
+    chunks(&unjoined(&m), 1)
 }
 fn cache_probe_pipeline() -> SculptingPipeline {
     SculptingPipeline::with_config(
@@ -982,14 +924,7 @@ fn deleting_opposite_fan_faces_must_recheck_complete_surviving_links() {
         ],
     );
     m.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1]));
-    let mut chunks = partition_mesh(
-        &HalfEdgeMesh::from_bevy_mesh(&m).unwrap(),
-        &PartitionConfig {
-            target_faces: 1,
-            min_faces: 1,
-            max_faces: 1,
-        },
-    );
+    let mut chunks = chunks(&unjoined(&m), 1);
     let mut p = cache_probe_pipeline();
     let far = BrushInput {
         position: Vec3::splat(100.),
@@ -1012,9 +947,9 @@ fn deleting_opposite_fan_faces_must_recheck_complete_surviving_links() {
         .chunks
         .iter()
         .filter(|(_, c)| {
-            let mut ids: Vec<_> = c.original_to_local.keys().map(|id| id.0).collect();
-            ids.sort();
-            ids == [0, 2, 3] || ids == [0, 1, 4]
+            // The second and fourth quadrant.
+            let center = c.bounds.center();
+            center.x * center.y < 0.
         })
         .map(|(id, _)| *id)
         .collect();
@@ -1050,8 +985,7 @@ fn flip_only_tessellation_marks_topology_dirty() {
         ],
         vec![0, 1, 3, 1, 2, 3, 2, 0, 3, 1, 0, 4, 2, 1, 4, 0, 2, 4],
     );
-    mesh.check_manifold().unwrap();
-    let mut chunks = partition_mesh(&mesh, &PartitionConfig::default());
+    let mut chunks = chunks(&mesh, 3000);
     validate_sculpt_surface(&chunks).unwrap();
     let before = chunks.clone();
     let refinement = refine_region(
@@ -1121,7 +1055,7 @@ fn a_stroke_may_push_one_sheet_through_another() {
             let end = hold(&mut pipeline, &mut mesh, input, 5);
             assert!(end.rejected.is_none() && !end.packets.is_empty());
             assert!(
-                global_positions(&mesh)[&0].z < 0.,
+                moved(&original, &mesh, Vec3::Z * 0.06).z < 0.,
                 "the moving sheet must reach the other side"
             );
             assert_surface(&mesh, "crossed sheets");
@@ -1132,7 +1066,7 @@ fn a_stroke_may_push_one_sheet_through_another() {
             assert!(crossed.same_authoritative_state(&mesh));
             // Sculpting continues on the self-intersecting surface.
             let input = BrushInput {
-                position: global_positions(&mesh)[&0],
+                position: moved(&original, &mesh, Vec3::Z * 0.06),
                 ..input
             };
             let end = hold(&mut pipeline, &mut mesh, input, 1);
@@ -1144,7 +1078,8 @@ fn a_stroke_may_push_one_sheet_through_another() {
 #[test]
 fn collapsing_and_inverting_faces_does_not_stop_a_stroke() {
     // Smoothing an isolated triangle converges to one point.
-    let mut mesh = partition_mesh(&crossing_fixture(), &PartitionConfig::default());
+    let mut mesh = chunks(&crossing_fixture(), 3000);
+    let original = mesh.clone();
     let mut pipeline = smoothing_pipeline(DeformationType::Smooth, 0.3);
     pipeline.set_brush_preset(BrushPreset {
         radius: 0.8,
@@ -1166,8 +1101,9 @@ fn collapsing_and_inverting_faces_does_not_stop_a_stroke() {
         assert!(pipeline.process_input(input, &mut mesh).rejected.is_none());
     }
     assert!(pipeline.end_stroke(&mut mesh).rejected.is_none());
-    let positions = global_positions(&mesh);
-    assert!(positions[&1].distance(positions[&2]) < 0.05);
+    let [a, b] = [Vec3::new(0.5, 0., 0.06), Vec3::new(0., 0.5, 0.06)]
+        .map(|corner| moved(&original, &mesh, corner));
+    assert!(a.distance(b) < 0.05);
     assert_surface(&mesh, "collapsed triangle");
 
     // Dragging one corner across the opposite edge turns the face over.
@@ -1175,7 +1111,8 @@ fn collapsing_and_inverting_faces_does_not_stop_a_stroke() {
         vec![[0.01, 0., 0.], [0., 1., 0.], [0., -1., 0.]],
         vec![0, 1, 2],
     );
-    let mut mesh = partition_mesh(&source, &PartitionConfig::default());
+    let mut mesh = chunks(&source, 3000);
+    let original = mesh.clone();
     let mut pipeline = smoothing_pipeline(DeformationType::Grab, 0.);
     pipeline.set_brush_preset(BrushPreset {
         radius: 0.2,
@@ -1198,7 +1135,7 @@ fn collapsing_and_inverting_faces_does_not_stop_a_stroke() {
     assert_eq!(result.vertices_modified, 1);
     let end = pipeline.end_stroke(&mut mesh);
     assert!(end.rejected.is_none() && !end.packets.is_empty());
-    assert!((global_positions(&mesh)[&0].x + 0.2).abs() < 1e-6);
+    assert!((moved(&original, &mesh, Vec3::X * 0.01).x + 0.2).abs() < 1e-6);
     assert_surface(&mesh, "inverted face");
 }
 
@@ -1211,15 +1148,16 @@ fn structural_damage_rolls_back_the_whole_stroke_and_keeps_redo() {
             .chunks
             .iter()
             .flat_map(|(&id, chunk)| {
-                chunk
-                    .boundary_vertices
-                    .keys()
-                    .map(move |&local| (id, local, chunk.mesh.vertex(local).unwrap().position))
+                let seams = chunk.seams().iter();
+                seams.map(move |seam| {
+                    let vertex = seam.vertex;
+                    (id, vertex, chunk.mesh.positions()[vertex as usize])
+                })
             })
             .find(|(.., position)| position.z < -0.5)
             .unwrap();
-        let chunk = mesh.get_chunk_mut(id).unwrap();
-        chunk.mesh.set_vertex_position(local, edit(position));
+        let chunk = mesh.chunks.get_mut(&id).unwrap();
+        chunk.mesh.set_position(local, edit(position));
     }
     type Damage = fn(&mut ChunkedMesh);
     let not_finite: Damage = |mesh| damage_with(mesh, |_| Vec3::splat(f32::NAN));
@@ -1279,10 +1217,10 @@ fn overlapping_and_flat_faces_survive_save_open_and_undo() {
     let mut source = crossing_fixture();
     // One sheet lies in the other, and two of its corners coincide exactly.
     for (id, position) in [(0, Vec3::ZERO), (1, Vec3::X * 0.5), (2, Vec3::X * 0.5)] {
-        source.set_vertex_position(VertexId(id), position);
+        source.positions[id] = position;
     }
-    let saved = partition_mesh(&source, &PartitionConfig::default());
-    let mut mesh = saved.document().restore().unwrap();
+    let saved = chunks(&source, 3000);
+    let mut mesh = ChunkedMesh::from_data(saved.data()).unwrap();
     assert!(saved.same_authoritative_state(&mesh));
     let mut pipeline = SculptingPipeline::new(BrushPreset::push());
     pipeline.reset_history(0, &mut mesh, None).unwrap();
@@ -1293,7 +1231,7 @@ fn overlapping_and_flat_faces_survive_save_open_and_undo() {
         timestamp_ms: 0,
     };
     assert!(hold(&mut pipeline, &mut mesh, input, 1).rejected.is_none());
-    let sculpted = mesh.document().restore().unwrap();
+    let sculpted = ChunkedMesh::from_data(mesh.data()).unwrap();
     assert!(sculpted.same_authoritative_state(&mesh));
     assert!(pipeline.restore_history(&mut mesh, false).unwrap());
     assert!(saved.same_authoritative_state(&mesh));
@@ -1303,11 +1241,9 @@ fn overlapping_and_flat_faces_survive_save_open_and_undo() {
 fn an_already_overlapping_surface_can_be_sculpted() {
     let mut source = crossing_fixture();
     for id in 0..3 {
-        let mut position = source.vertex(VertexId(id)).unwrap().position;
-        position.z = 0.;
-        source.set_vertex_position(VertexId(id), position);
+        source.positions[id].z = 0.;
     }
-    let mut mesh = partition_mesh(&source, &PartitionConfig::default());
+    let mut mesh = chunks(&source, 3000);
     let mut pipeline = SculptingPipeline::new(BrushPreset::push());
     let input = BrushInput {
         position: Vec3::ZERO,

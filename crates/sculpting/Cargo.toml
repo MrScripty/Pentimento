@@ -9,10 +9,11 @@ bevy = ["dep:bevy"]
 
 [dependencies]
 serde = { workspace = true }
-bytemuck = { workspace = true }
+bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-glam = { workspace = true }
+glam = { workspace = true, features = ["bytemuck"] }
+rayon = "1.12"
 bevy = { workspace = true, optional = true }
 
 # Reference painting crate for shared types and half-edge mesh

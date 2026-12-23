@@ -261,7 +261,7 @@ fn owned_direct_uv_roundtrip_keeps_two_surfaces_original_bytes_brush_and_real_hi
         app.world().resource::<ProjectState>().notice
     );
     let expected = capture(app.world_mut()).unwrap().0;
-    assert_eq!(expected.version, 2);
+    assert_eq!(expected.version, VERSION);
     let mut reopened = editor();
     assert!(open(&mut reopened, &path));
     let a = named(&mut reopened, 12);
@@ -273,8 +273,8 @@ fn owned_direct_uv_roundtrip_keeps_two_surfaces_original_bytes_brush_and_real_hi
     assert_eq!(pixels(&reopened, 12), raw_a);
     assert_eq!(pixels(&reopened, 44), raw_b);
     assert_eq!(
-        serialize(&capture(reopened.world_mut()).unwrap().0).unwrap(),
-        serialize(&expected).unwrap()
+        serde_json::to_vec(&capture(reopened.world_mut()).unwrap().0).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
     );
     assert_eq!(
         reopened
@@ -456,11 +456,11 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     old.mesh_brush = None;
     old.objects[0].mesh_uv = None;
     assert!(
-        parse(&serialize(&old).unwrap()).is_ok(),
+        parse(&serde_json::to_vec(&old).unwrap()).is_ok(),
         "old unpainted v1 component files retain read compatibility"
     );
     let old_path = owned.file("v1");
-    std::fs::write(&old_path, serialize(&old).unwrap()).unwrap();
+    std::fs::write(&old_path, serde_json::to_vec(&old).unwrap()).unwrap();
     let mut legacy = editor();
     assert!(open(&mut legacy, &old_path));
     settle(&mut legacy);
@@ -505,6 +505,9 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     }
     pixel_huge.next_object_id = 18;
     pixel_huge.next_mesh_id = 17;
+    pixel_huge.validate().unwrap();
+    // Earlier versions were JSON and had to stay small.
+    pixel_huge.version = 3;
     assert!(pixel_huge.validate().unwrap_err().contains("budget"));
     app.world_mut()
         .entity_mut(a)
@@ -1039,7 +1042,7 @@ fn new_releases_real_direct_uv_surfaces_and_history_without_touching_owned_file(
         1
     );
     assert!(save(&mut app, &path));
-    let bytes = read_bounded(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
     dispatch(
         app.world_mut(),
         &ProjectCommand::New {
@@ -1068,5 +1071,5 @@ fn new_releases_real_direct_uv_surfaces_and_history_without_touching_owned_file(
     assert_eq!(history.history_bytes(), 0);
     assert!(!history.has_active_stroke());
     assert!(save(&mut app, &fresh));
-    assert_eq!(read_bounded(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }

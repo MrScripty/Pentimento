@@ -231,10 +231,6 @@ impl HalfEdgeMesh {
         Ok(())
     }
 
-    pub fn validate_connectivity(&self) -> Result<(), String> {
-        self.validate().map_err(|error| error.to_string())
-    }
-
     /// A manifold vertex has one connected link: a cycle in the interior or a
     /// path on the boundary. Self-intersection is a separate geometric property.
     pub fn check_manifold(&self) -> Result<(), ManifoldError> {
@@ -286,12 +282,6 @@ impl HalfEdgeMesh {
             }
         }
         Ok(())
-    }
-
-    /// Compatibility predicate. This now checks complete incidence; sampling two
-    /// traversals of the same fan cannot establish manifoldness.
-    pub fn is_likely_manifold(&self) -> bool {
-        self.check_manifold().is_ok()
     }
 }
 
