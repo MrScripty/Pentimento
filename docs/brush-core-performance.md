@@ -1,5 +1,11 @@
 # Brush CPU performance and dirty-region correctness
 
+> **Historical record.** The sculpting engine and the 3D paint brush were rewritten after
+> this comparison. The sculpt collision checks it mentions no longer exist, and its
+> sculpt numbers do not describe the current code. See [sculpt safety and
+> cost](sculpt-safety.md) and [3D surface painting](surface_painting.md) for the current
+> design; the `core_profile` commands below still measure it.
+
 This qualification covers the actual `painting` and `sculpting` Rust engines.
 The comparison baseline is `cd85372`, using the same deterministic harness source,
 compiler and release settings. It is separate from rendered UI, physical GPU,

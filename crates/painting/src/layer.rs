@@ -16,6 +16,7 @@ pub struct LayerDocument {
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
+    #[serde(with = "crate::pixel_codec")]
     pub pixels: Vec<[f32; 4]>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +73,7 @@ impl LayerStackDocument {
             active_layer_id: self.active_layer_id,
             next_id: self.next_id,
             composite: TiledSurface::with_default_tile_size(self.width, self.height),
+            tile_revisions: Vec::new(),
             width: self.width,
             height: self.height,
         };
@@ -91,19 +93,20 @@ impl LayerStackDocument {
     }
 }
 
+/// Source-over for brush pixels, which are stored with associated alpha: their
+/// color is already scaled by coverage and must not be scaled by it again.
 fn composite_pixel(dst: &mut [f32; 4], src: [f32; 4], opacity: f32) {
-    let src_a = src[3] * opacity;
-    if src_a <= 0.0 {
+    let alpha = src[3] * opacity;
+    if alpha <= 0.0 {
         return;
     }
-    let inv_src_a = 1.0 - src_a;
-    *dst = [
-        src[0] * src_a + dst[0] * inv_src_a,
-        src[1] * src_a + dst[1] * inv_src_a,
-        src[2] * src_a + dst[2] * inv_src_a,
-        src_a + dst[3] * inv_src_a,
-    ];
+    for c in 0..4 {
+        dst[c] = src[c] * opacity + dst[c] * (1.0 - alpha);
+    }
 }
+
+/// Distinguishes composites of different stacks, including restored ones.
+static NEXT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A single painting layer
 pub struct Layer {
@@ -144,6 +147,8 @@ pub struct LayerStack {
     next_id: u32,
     /// Composited output surface (same dimensions as layers)
     composite: TiledSurface,
+    /// Revision of the composite that last rewrote each of its tiles, row by row.
+    tile_revisions: Vec<u64>,
     /// Surface dimensions
     width: u32,
     height: u32,
@@ -190,6 +195,7 @@ impl LayerStack {
             active_layer_id: 0,
             next_id: 1,
             composite: TiledSurface::with_default_tile_size(width, height),
+            tile_revisions: Vec::new(),
             width,
             height,
         }
@@ -359,7 +365,13 @@ impl LayerStack {
             .iter()
             .flat_map(|layer| layer.surface.dirty_tiles.iter().copied())
             .collect();
+        if dirty.is_empty() {
+            return;
+        }
+        let revision = NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tiles_x = self.width.div_ceil(DEFAULT_TILE_SIZE);
         for coord in dirty {
+            self.tile_revisions[(coord.y * tiles_x + coord.x) as usize] = revision;
             let (x, y, width, height) = self.composite.get_tile_bounds(coord);
             for row in y..y + height {
                 let start = row as usize * self.width as usize + x as usize;
@@ -416,6 +428,10 @@ impl LayerStack {
             .map(|layer| (layer.id, layer.visible, layer.opacity.to_bits()))
             .collect();
 
+        let revision = NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tile_revisions.clear();
+        self.tile_revisions
+            .resize((tiles_x * tiles_y) as usize, revision);
         // Mark all composite tiles as dirty
         for ty in 0..tiles_y {
             for tx in 0..tiles_x {
@@ -424,14 +440,30 @@ impl LayerStack {
         }
     }
 
+    /// Composite tiles rewritten after `revision`, as column and row, and the
+    /// revision to ask from next time. Independent of dirty flags, so several
+    /// consumers can follow the same canvas.
+    pub fn composite_changes(&self, revision: u64) -> (Vec<(u32, u32)>, u64) {
+        let tiles_x = self.width.div_ceil(DEFAULT_TILE_SIZE).max(1);
+        let changed = self
+            .tile_revisions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r > revision)
+            .map(|(i, _)| (i as u32 % tiles_x, i as u32 / tiles_x))
+            .collect();
+        let latest = self.tile_revisions.iter().copied().max().unwrap_or(0);
+        (changed, latest.max(revision))
+    }
+
     /// Read straight RGB from one canvas pixel without changing layers, dirty
     /// tiles or history. Visible layers use exactly the presentation compositor;
-    /// active-layer sampling reads raw layer RGB, ignoring visibility/opacity.
+    /// active-layer sampling reads the layer alone, ignoring visibility/opacity.
     pub fn sample_color(&self, x: u32, y: u32, visible_layers: bool) -> Option<[f32; 3]> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let color = if visible_layers {
+        let pixel = if visible_layers {
             let mut pixel = [0.; 4];
             for layer in &self.layers {
                 if layer.visible && layer.opacity > 0.0 {
@@ -442,22 +474,14 @@ impl LayerStack {
                     );
                 }
             }
-            if !pixel.iter().all(|v| v.is_finite()) || pixel[3] <= 0.0 {
-                return None;
-            }
-            [
-                pixel[0] / pixel[3],
-                pixel[1] / pixel[3],
-                pixel[2] / pixel[3],
-            ]
+            pixel
         } else {
-            let pixel = self.active_layer()?.surface.surface().get_pixel(x, y)?;
-            if !pixel.iter().all(|v| v.is_finite()) || pixel[3] <= 0.0 {
-                return None;
-            }
-            [pixel[0], pixel[1], pixel[2]]
+            self.active_layer()?.surface.surface().get_pixel(x, y)?
         };
-        Some(color.map(|channel| channel.clamp(0., 1.)))
+        if !pixel.iter().all(|v| v.is_finite()) || pixel[3] <= 0.0 {
+            return None;
+        }
+        Some([0, 1, 2].map(|c| (pixel[c] / pixel[3]).clamp(0., 1.)))
     }
 
     /// Get the composited output surface (after calling composite())
@@ -523,14 +547,14 @@ mod tests {
             .unwrap()
             .surface
             .surface_mut()
-            .clear([1., 0., 0., 0.5]);
+            .clear([0.5, 0., 0., 0.5]);
         let top = stack.add_layer("top".into());
         stack
             .active_layer_mut()
             .unwrap()
             .surface
             .surface_mut()
-            .clear([0., 0., 1., 0.5]);
+            .clear([0., 0., 0.5, 0.5]);
         stack.set_opacity(top, 0.5);
         stack.composite();
         stack.clear_layer_dirty_flags();
@@ -644,13 +668,13 @@ mod tests {
             .clear([1.0, 0.0, 0.0, 1.0]);
 
         // Add layer and paint blue
-        let id = stack.add_layer("Blue".to_string());
+        stack.add_layer("Blue".to_string());
         stack
             .active_layer_mut()
             .unwrap()
             .surface
             .surface_mut()
-            .clear([0.0, 0.0, 1.0, 0.5]);
+            .clear([0.0, 0.0, 0.5, 0.5]);
 
         stack.composite();
 
@@ -661,10 +685,53 @@ mod tests {
             .get_pixel(0, 0)
             .unwrap();
         // Blue at 0.5 alpha over red at 1.0 alpha:
-        // r = 0.0 * 0.5 + 1.0 * 0.5 = 0.5
-        // b = 1.0 * 0.5 + 0.0 * 0.5 = 0.5
+        // r = 0.0 + 1.0 * (1 - 0.5) = 0.5
+        // b = 0.5 (associated) + 0.0 * (1 - 0.5) = 0.5
         assert!((pixel[0] - 0.5).abs() < 0.01);
         assert!((pixel[2] - 0.5).abs() < 0.01);
+    }
+
+    /// A translucent stroke keeps its color however many times it is composited.
+    #[test]
+    fn translucent_strokes_keep_their_color() {
+        let mut stack = LayerStack::new(8, 8);
+        let surface = &mut stack.active_layer_mut().unwrap().surface;
+        surface
+            .surface_mut()
+            .blend_pixel(1, 1, [1.0, 0.5, 0.0, 1.0], 0.25);
+        stack.composite();
+        let pixel = stack
+            .composited_surface()
+            .surface()
+            .get_pixel(1, 1)
+            .unwrap();
+        assert_eq!(pixel, [0.25, 0.125, 0.0, 0.25]);
+        assert_eq!(stack.sample_color(1, 1, true), Some([1.0, 0.5, 0.0]));
+        assert_eq!(stack.sample_color(1, 1, false), Some([1.0, 0.5, 0.0]));
+    }
+
+    #[test]
+    fn composite_changes_report_only_rewritten_tiles_to_each_reader() {
+        let mut stack = LayerStack::new(DEFAULT_TILE_SIZE * 2, DEFAULT_TILE_SIZE * 2);
+        stack.composite();
+        let (all, start) = stack.composite_changes(0);
+        assert_eq!(all.len(), 4);
+        assert!(stack.composite_changes(start).0.is_empty());
+        stack.clear_layer_dirty_flags();
+        let surface = &mut stack.layer_mut_for_paint(0).unwrap().surface;
+        surface
+            .surface_mut()
+            .set_pixel(DEFAULT_TILE_SIZE, 3, [1.0; 4]);
+        surface.mark_dirty(DEFAULT_TILE_SIZE, 3);
+        stack.composite_dirty();
+        for _ in 0..2 {
+            assert_eq!(stack.composite_changes(start).0, [(1, 0)]);
+        }
+        let (_, end) = stack.composite_changes(start);
+        assert!(stack.composite_changes(end).0.is_empty());
+        // A restored stack is newer than anything seen before it.
+        let restored = stack.document().restore().unwrap();
+        assert_eq!(restored.composite_changes(end).0.len(), 4);
     }
 
     #[test]

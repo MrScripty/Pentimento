@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::tiles::TiledSurface;
+use crate::tiles::{TiledSurface, calculate_hardness_falloff};
 use crate::types::BlendMode;
 
 /// Surface storage for a paintable mesh using UV texture atlas.
@@ -360,19 +360,6 @@ impl MeshPtexSurface {
     /// Get face count.
     pub fn face_count(&self) -> usize {
         self.faces.len()
-    }
-}
-
-/// Calculate falloff based on hardness (same as in tiles.rs).
-#[inline]
-fn calculate_hardness_falloff(distance_normalized: f32, hardness: f32) -> f32 {
-    if hardness >= 1.0 {
-        if distance_normalized <= 1.0 { 1.0 } else { 0.0 }
-    } else {
-        let t = distance_normalized.clamp(0.0, 1.0);
-        let soft = 1.0 - t;
-        let hard = if t <= 1.0 { 1.0 } else { 0.0 };
-        soft * (1.0 - hardness) + hard * hardness
     }
 }
 

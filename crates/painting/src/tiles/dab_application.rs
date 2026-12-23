@@ -139,8 +139,9 @@ impl TiledSurface {
         let r_major_sq = radius_major * radius_major;
         let r_minor_sq = radius_minor * radius_minor;
 
-        let half_w = (r_major_sq * cos_sq + r_minor_sq * sin_sq).sqrt();
-        let half_h = (r_major_sq * sin_sq + r_minor_sq * cos_sq).sqrt();
+        // Half a pixel more on each side holds the antialiased rim.
+        let half_w = (r_major_sq * cos_sq + r_minor_sq * sin_sq).sqrt() + 0.5;
+        let half_h = (r_major_sq * sin_sq + r_minor_sq * cos_sq).sqrt() + 0.5;
 
         // Calculate bounding box
         let x_min_f = (center_x - half_w).floor();
@@ -175,16 +176,25 @@ impl TiledSurface {
                 let normalized_y = rotated_y / radius_minor;
                 let normalized_dist_sq = normalized_x * normalized_x + normalized_y * normalized_y;
 
-                // Skip if outside the ellipse (distance > 1 in normalized space)
-                if normalized_dist_sq > 1.0 {
-                    continue;
-                }
-
                 // Calculate normalized distance (0 at center, 1 at edge)
                 let distance_normalized = normalized_dist_sq.sqrt();
 
+                // How much of this pixel the tip covers, from the distance to
+                // its outline measured in pixels along the steepest direction.
+                let slope = (normalized_x / radius_major).hypot(normalized_y / radius_minor);
+                let coverage = if slope > 0.0 {
+                    let edge = (1.0 - distance_normalized) * distance_normalized / slope;
+                    (edge + 0.5).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                if coverage <= 0.0 {
+                    continue;
+                }
+
                 // Calculate falloff based on hardness
-                let falloff = calculate_hardness_falloff(distance_normalized, hardness);
+                let falloff =
+                    coverage * calculate_hardness_falloff(distance_normalized.min(1.0), hardness);
 
                 if falloff > 0.0 {
                     let effective_opacity = opacity * falloff;
@@ -218,19 +228,18 @@ impl TiledSurface {
     }
 }
 
-/// Calculate falloff based on hardness
-/// distance_normalized is 0 at center, 1 at edge
-/// hardness is 0.0 (soft) to 1.0 (hard)
+/// Brush profile across the tip: solid out to `hardness` of the radius, then
+/// easing to nothing at the edge without a visible ring at either end.
+/// `distance_normalized` is 0 at the center and 1 at the edge.
 #[inline]
 pub fn calculate_hardness_falloff(distance_normalized: f32, hardness: f32) -> f32 {
-    if hardness >= 1.0 {
-        // Pure hard edge
-        if distance_normalized <= 1.0 { 1.0 } else { 0.0 }
-    } else {
-        let t = distance_normalized.clamp(0.0, 1.0);
-        let soft = 1.0 - t; // Linear falloff for soft brush
-        let hard = if t <= 1.0 { 1.0 } else { 0.0 };
-        // Interpolate between soft and hard based on hardness
-        soft * (1.0 - hardness) + hard * hardness
+    if distance_normalized > 1.0 {
+        return 0.0;
     }
+    let core = hardness.clamp(0.0, 1.0);
+    if distance_normalized <= core {
+        return 1.0;
+    }
+    let t = (1.0 - distance_normalized) / (1.0 - core);
+    t * t * (3.0 - 2.0 * t)
 }

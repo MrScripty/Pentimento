@@ -119,6 +119,22 @@ impl UvAtlasTarget {
         true
     }
 
+    /// Replace single texels by atlas index, marking only real changes.
+    pub fn replace_texels(&mut self, texels: impl IntoIterator<Item = (u32, [f32; 4])>) {
+        for (index, pixel) in texels {
+            let (x, y) = (index % self.resolution.0, index / self.resolution.0);
+            if self
+                .surface
+                .surface()
+                .get_pixel(x, y)
+                .is_some_and(|p| p != pixel)
+            {
+                self.surface.surface_mut().set_pixel(x, y, pixel);
+                self.surface.mark_dirty(x, y);
+            }
+        }
+    }
+
     /// UVs address top-to-bottom image rows, matching Bevy's UV0 sampler.
     /// Clamp the inclusive upper edge to the last texel; never wrap invalid UVs.
     fn uv_pixel(&self, uv: Vec2) -> Option<(u32, u32)> {

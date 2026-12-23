@@ -59,8 +59,13 @@ pub struct UvLayerMeta {
 #[serde(deny_unknown_fields)]
 pub struct UvLayerDocument {
     pub meta: UvLayerMeta,
+    #[serde(with = "crate::pixel_codec")]
     pub pixels: Vec<[f32; 4]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::pixel_codec::optional"
+    )]
     pub mask: Option<Vec<f32>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -399,10 +404,68 @@ struct MaskChange {
     before: Option<Vec<f32>>,
     after: Option<Vec<f32>>,
 }
+/// The samples one stroke changed, as spans of the atlas in reading order.
+struct Delta<T> {
+    spans: Vec<(usize, usize)>,
+    before: Vec<T>,
+    after: Vec<T>,
+}
+impl<T: bytemuck::Pod> Delta<T> {
+    /// Unchanged gaps up to this length are kept inside one span.
+    const JOIN: usize = 4;
+
+    fn between(before: &[T], after: &[T]) -> Self {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for (i, (a, b)) in before.iter().zip(after).enumerate() {
+            if bytemuck::bytes_of(a) == bytemuck::bytes_of(b) {
+                continue;
+            }
+            match spans.last_mut() {
+                Some((_, end)) if i - *end <= Self::JOIN => *end = i + 1,
+                _ => spans.push((i, i + 1)),
+            }
+        }
+        let gather = |from: &[T]| {
+            let mut out = Vec::with_capacity(spans.iter().map(|(a, b)| b - a).sum());
+            for &(start, end) in &spans {
+                out.extend_from_slice(&from[start..end]);
+            }
+            out
+        };
+        Self {
+            before: gather(before),
+            after: gather(after),
+            spans,
+        }
+    }
+    fn apply(&self, samples: &mut [T], redo: bool) {
+        let mut source = if redo {
+            &self.after[..]
+        } else {
+            &self.before[..]
+        };
+        for &(start, end) in &self.spans {
+            let (now, rest) = source.split_at(end - start);
+            samples[start..end].copy_from_slice(now);
+            source = rest;
+        }
+    }
+    fn bytes(&self) -> usize {
+        std::mem::size_of_val(&self.spans[..])
+            + std::mem::size_of_val(&self.before[..])
+            + std::mem::size_of_val(&self.after[..])
+    }
+}
+/// Paint added to one existing layer.
+enum Stroke {
+    Color(u32, Delta<[f32; 4]>),
+    Mask(u32, Delta<f32>),
+}
 struct Change {
     before: Layout,
     after: Layout,
     pixels: Vec<PixelChange>,
+    stroke: Option<Stroke>,
 }
 impl Change {
     fn bytes(&self) -> usize {
@@ -420,6 +483,11 @@ impl Change {
                         })
                 })
                 .sum::<usize>()
+            + match &self.stroke {
+                Some(Stroke::Color(_, d)) => d.bytes(),
+                Some(Stroke::Mask(_, d)) => d.bytes(),
+                None => 0,
+            }
     }
 }
 pub struct UvLayers {
@@ -537,6 +605,25 @@ impl UvLayers {
         }
         self.undo.push_back(change);
         Ok(())
+    }
+    fn apply_change(&mut self, change: &Change, redo: bool) {
+        let layout = if redo { &change.after } else { &change.before };
+        self.apply_layout(layout, &change.pixels, redo);
+        let Some(stroke) = &change.stroke else {
+            return;
+        };
+        let (Stroke::Color(id, _) | Stroke::Mask(id, _)) = stroke;
+        let Some(layer) = self.document.layers.iter_mut().find(|l| l.meta.id == *id) else {
+            return;
+        };
+        match stroke {
+            Stroke::Color(_, delta) => delta.apply(&mut layer.pixels, redo),
+            Stroke::Mask(_, delta) => {
+                if let Some(mask) = &mut layer.mask {
+                    delta.apply(mask, redo);
+                }
+            }
+        }
     }
     fn apply_layout(&mut self, layout: &Layout, pixels: &[PixelChange], redo: bool) {
         let mut old = std::mem::take(&mut self.document.layers);
@@ -863,6 +950,7 @@ impl UvLayers {
             before,
             after,
             pixels,
+            stroke: None,
         };
         if change.bytes() > UV_HISTORY_BYTES {
             return Err("UV layer operation exceeds the history payload limit".into());
@@ -901,21 +989,21 @@ impl UvLayers {
         if before.len() * 16 > UV_PENDING_BYTES {
             return Err("UV stroke exceeds the pending baseline payload limit".into());
         }
+        let stroke = Stroke::Color(id, Delta::between(before, &after));
+        self.commit_stroke(stroke)
+    }
+    fn commit_stroke(&mut self, stroke: Stroke) -> Result<bool, String> {
         let layout = self.layout();
         let change = Change {
             before: layout.clone(),
             after: layout,
-            pixels: vec![PixelChange {
-                id,
-                before: Some(before.clone()),
-                after: Some(after),
-                mask: None,
-            }],
+            pixels: Vec::new(),
+            stroke: Some(stroke),
         };
         if change.bytes() > UV_HISTORY_BYTES {
             return Err("UV stroke exceeds the retained payload limit".into());
         }
-        self.apply_layout(&change.after, &change.pixels, true);
+        self.apply_change(&change, true);
         self.record(change)?;
         Ok(true)
     }
@@ -946,26 +1034,8 @@ impl UvLayers {
         if same_mask_pixels(before, &result) {
             return Ok(false);
         }
-        let layout = self.layout();
-        let change = Change {
-            before: layout.clone(),
-            after: layout,
-            pixels: vec![PixelChange {
-                id,
-                before: None,
-                after: None,
-                mask: Some(MaskChange {
-                    before: Some(before.clone()),
-                    after: Some(result),
-                }),
-            }],
-        };
-        if change.bytes() > UV_HISTORY_BYTES {
-            return Err("Mask stroke exceeds retained payload limit".into());
-        }
-        self.apply_layout(&change.after, &change.pixels, true);
-        self.record(change)?;
-        Ok(true)
+        let stroke = Stroke::Mask(id, Delta::between(before, &result));
+        self.commit_stroke(stroke)
     }
     pub fn projected_workspace(&self, source: &[[f32; 4]]) -> Result<Vec<[f32; 4]>, String> {
         self.paintable()?;
@@ -1007,11 +1077,7 @@ impl UvLayers {
         let Some(change) = change else {
             return false;
         };
-        self.apply_layout(
-            if redo { &change.after } else { &change.before },
-            &change.pixels,
-            redo,
-        );
+        self.apply_change(&change, redo);
         if redo {
             self.undo.push_back(change);
         } else {
@@ -1479,7 +1545,10 @@ mod mask_tests {
         l.clear_history();
         let layout_bytes = l.layout().bytes() * 2;
         l.paint(0, vec![[0.3, 0.3, 0.3, 1.]; 4]).unwrap();
-        assert_eq!(l.history_bytes(), layout_bytes + 4 * 8);
+        assert_eq!(
+            l.history_bytes(),
+            layout_bytes + 4 * 8 + size_of::<(usize, usize)>()
+        );
         let painted = l.document().clone();
         assert!(l.exchange(false));
         l.edit(UvLayerOp::PaintTarget(0, UvPaintTarget::Color))
@@ -1548,6 +1617,28 @@ mod mask_tests {
             }
             assert!(UvLayers::restore(bad).is_err());
         }
+    }
+    #[test]
+    fn strokes_on_a_large_layer_keep_a_deep_history() {
+        let (width, height) = (1024usize, 1024);
+        let mut l = UvLayers::new(width as u32, height as u32).unwrap();
+        for stroke in 0..100 {
+            let mut pixels = l.active().pixels.clone();
+            for y in 0..40 {
+                for x in 0..40 {
+                    pixels[(y + stroke * 9) * width + x + stroke] =
+                        [stroke as f32 / 200.0, 0.0, 0.1, 0.5];
+                }
+            }
+            assert!(l.paint(0, pixels).unwrap());
+        }
+        assert_eq!((l.undo_count(), l.evicted()), (100, 0));
+        assert!(l.history_bytes() < 100 * 1600 * 36);
+        let painted = l.active().pixels.clone();
+        while l.exchange(false) {}
+        assert!(l.active().pixels.iter().flatten().all(|v| *v == 0.0));
+        while l.exchange(true) {}
+        assert!(same_uv_pixels(&l.active().pixels, &painted));
     }
     #[test]
     fn masks_share_sample_bound_and_history_entry_cap() {

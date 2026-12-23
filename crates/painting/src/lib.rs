@@ -9,7 +9,10 @@
 //! - [`log`] - Stroke log storage and Iroh-ready hooks
 //! - [`brush`] - Brush engine for dab generation
 //! - [`pipeline`] - Complete painting pipeline
-//! - [`projection`] - Brush projection math for 3D mesh painting
+//! - [`projection`] - Tangent-space helpers
+//! - [`surface_mesh`] - Welded triangle surface with picking and closest-point queries
+//! - [`surface_brush`] - Brush that follows the curvature of a 3D surface
+//! - [`unwrap`] - Automatic UV layout for objects without paintable UVs
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
 
 pub mod brush;
@@ -20,12 +23,17 @@ pub mod layer;
 pub mod log;
 pub mod mesh_surface;
 pub mod pipeline;
+pub mod pixel_codec;
 pub mod projection;
 pub mod projection_target;
 pub mod raycast;
 pub mod surface;
+pub mod surface_brush;
+pub mod surface_mesh;
+mod surface_patch;
 pub mod tiles;
 pub mod types;
+pub mod unwrap;
 pub mod uv_layers;
 pub mod validation;
 
@@ -41,6 +49,10 @@ pub use projection::*;
 pub use projection_target::*;
 pub use raycast::*;
 pub use surface::*;
+pub use surface_brush::{
+    SURFACE_BRUSH_UNIT, SurfaceAtlas, SurfaceBrush, SurfaceDab, SurfacePaint, SurfaceStroke,
+};
+pub use surface_mesh::{FaceSides, SurfaceHit, SurfaceMesh, SurfaceMeshError, SurfacePoint};
 pub use tiles::*;
 pub use types::*;
 pub use validation::*;

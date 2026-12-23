@@ -214,9 +214,30 @@ mod tests {
         assert_eq!(calculate_hardness_falloff(0.5, 0.0), 0.5);
         assert_eq!(calculate_hardness_falloff(1.0, 0.0), 0.0);
 
-        // Medium brush (hardness = 0.5)
-        let mid = calculate_hardness_falloff(0.5, 0.5);
-        assert!(mid > 0.5 && mid < 1.0); // Between soft and hard
+        // Medium brush (hardness = 0.5): solid core, then a full fade to the edge
+        assert_eq!(calculate_hardness_falloff(0.5, 0.5), 1.0);
+        assert_eq!(calculate_hardness_falloff(0.75, 0.5), 0.5);
+        assert_eq!(calculate_hardness_falloff(1.0, 0.5), 0.0);
+        assert_eq!(calculate_hardness_falloff(1.1, 1.0), 0.0);
+    }
+
+    /// Painted area follows the brush size smoothly, wherever the tip lands.
+    #[test]
+    fn hard_dabs_have_antialiased_edges_of_the_right_size() {
+        for (radius, x, y) in [(0.7, 32.0, 32.0), (3.3, 32.2, 31.6), (10.0, 32.5, 32.5)] {
+            let mut surface = TiledSurface::new(64, 64, 128);
+            let color = [1.0, 0.0, 0.0, 1.0];
+            surface.apply_dab(x, y, radius, color, 1.0, 1.0, BlendMode::Normal);
+            let pixels = surface.surface().pixels();
+            let area: f32 = pixels.iter().map(|p| p[3]).sum();
+            // A one-pixel soft rim adds a little to a very small disc.
+            let expected = std::f32::consts::PI * (radius * radius + 1.0 / 12.0);
+            assert!(
+                (area - expected).abs() < 0.12 * expected,
+                "{area} for {expected}"
+            );
+            assert!(pixels.iter().any(|p| p[3] > 0.1 && p[3] < 0.9));
+        }
     }
 
     #[test]
