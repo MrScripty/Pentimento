@@ -38,8 +38,12 @@
     // Track which dropdown is open
     let openMenu = $state<string | null>(null);
 
-    // Track selected tool
-    let selectedTool = $state<string>('select');
+    const modes: { mode: EditMode; label: string; hint: string }[] = [
+        { mode: 'None', label: 'Object', hint: 'Select, move and add objects' },
+        { mode: 'Paint', label: 'Paint', hint: 'Paint on objects or a canvas (Shift+Tab)' },
+        { mode: 'Sculpt', label: 'Sculpt', hint: 'Shape the selected object (Ctrl+Tab)' },
+        { mode: 'MeshEdit', label: 'Edit mesh', hint: 'Move vertices, edges and faces of the selected object (Tab)' },
+    ];
 
     // Only backend messages can change the displayed depth state.
     let depthView = $state(initialDepthViewState());
@@ -98,10 +102,6 @@
             else if (mode === 'Sculpt') bridge.sculptCommand(command);
         }
         closeMenu();
-    }
-
-    function selectTool(tool: string) {
-        selectedTool = tool;
     }
 </script>
 
@@ -180,51 +180,19 @@
     </div>
 
     <div class="toolbar-center">
-        <div class="tool-group">
-            <button
-                type="button"
-                class="tool-button"
-                class:selected={selectedTool === 'select'}
-                title="Select"
-                aria-label="Select tool"
-                aria-pressed={selectedTool === 'select'}
-                onclick={() => selectTool('select')}
-            >
-                <span class="icon">↖</span>
-            </button>
-            <button
-                type="button"
-                class="tool-button"
-                class:selected={selectedTool === 'move'}
-                title="Move"
-                aria-label="Move tool"
-                aria-pressed={selectedTool === 'move'}
-                onclick={() => selectTool('move')}
-            >
-                <span class="icon">✥</span>
-            </button>
-            <button
-                type="button"
-                class="tool-button"
-                class:selected={selectedTool === 'rotate'}
-                title="Rotate"
-                aria-label="Rotate tool"
-                aria-pressed={selectedTool === 'rotate'}
-                onclick={() => selectTool('rotate')}
-            >
-                <span class="icon">↻</span>
-            </button>
-            <button
-                type="button"
-                class="tool-button"
-                class:selected={selectedTool === 'scale'}
-                title="Scale"
-                aria-label="Scale tool"
-                aria-pressed={selectedTool === 'scale'}
-                onclick={() => selectTool('scale')}
-            >
-                <span class="icon">⤢</span>
-            </button>
+        <div class="tool-group" role="group" aria-label="Editing mode">
+            {#each modes as item}
+                <button
+                    type="button"
+                    class="mode-button"
+                    class:selected={mode === item.mode}
+                    title={item.hint}
+                    aria-pressed={mode === item.mode}
+                    onclick={() => { if (mode !== item.mode) bridge.setEditMode(item.mode); }}
+                >
+                    {item.label}
+                </button>
+            {/each}
         </div>
     </div>
 
@@ -247,8 +215,10 @@
         </span>
         <button type="button" class="nav-button" onclick={handleResetCamera}>Reset Camera</button>
         <div class="stats">
-            <span class="stat">{renderStats.fps.toFixed(0)} FPS</span>
-            <span class="stat">{renderStats.frameTime.toFixed(1)}ms</span>
+            {#if renderStats.fps > 0}
+                <span class="stat">{renderStats.fps.toFixed(0)} FPS</span>
+                <span class="stat">{renderStats.frameTime.toFixed(1)}ms</span>
+            {/if}
         </div>
     </div>
 </header>
@@ -286,6 +256,16 @@
         gap: 16px;
     }
 
+    /* Equal sides keep the mode buttons in the middle whatever stands beside them. */
+    .toolbar-left,
+    .toolbar-right {
+        flex: 1;
+    }
+
+    .toolbar-right {
+        justify-content: flex-end;
+    }
+
     .title {
         font-size: 16px;
         font-weight: 600;
@@ -317,6 +297,7 @@
 
     .nav-button:focus-visible,
     .dropdown-item:focus-visible,
+    .mode-button:focus-visible,
     .tool-button:focus-visible {
         outline: 2px solid rgba(100, 150, 255, 0.9);
         outline-offset: 2px;
@@ -398,6 +379,26 @@
     }
 
     .tool-button.selected {
+        background: rgba(100, 150, 255, 0.3);
+        color: white;
+    }
+
+    .mode-button {
+        background: transparent;
+        border: none;
+        color: rgba(255, 255, 255, 0.75);
+        padding: 7px 14px;
+        border-radius: 4px;
+        font-size: 13px;
+        cursor: pointer;
+    }
+
+    .mode-button:hover {
+        background: rgba(255, 255, 255, 0.15);
+        color: white;
+    }
+
+    .mode-button.selected {
         background: rgba(100, 150, 255, 0.3);
         color: white;
     }

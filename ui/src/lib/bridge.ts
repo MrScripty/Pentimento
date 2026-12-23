@@ -6,7 +6,7 @@
  * - WASM modes (Tauri/Electron): Uses CustomEvents for WASM <-> JS communication
  */
 
-import type { BevyToUi, UiToBevy, LayoutInfo, PaintCommand, SculptCommand, ProjectCommand } from './types';
+import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, PaintCommand, SculptCommand, ProjectCommand } from './types';
 
 // Declare the IPC interface injected by Rust (native modes)
 declare global {
@@ -388,6 +388,10 @@ class BevyBridge {
 
     setDepthView(enabled: boolean): void {
         this.send({ type: 'SetDepthView', data: { enabled } });
+    }
+
+    setEditMode(mode: EditMode): void {
+        this.send({ type: 'SetEditMode', data: { mode } });
     }
 
     // Add paint canvas

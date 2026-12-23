@@ -170,6 +170,9 @@ pub(crate) fn show(
         ui.label(notice);
     }
     ui.separator();
+    ui.strong("While sculpting");
+    ui.small("Ctrl: reverse the brush, so Push lowers · Shift: smooth");
+    ui.separator();
     ui.strong("Navigation");
     ui.small("F: radius · Shift+F: strength · Click or Enter confirms; Escape cancels adjustment.");
     ui.small("Middle-drag: orbit · Shift+middle: pan · Scroll: zoom · Ctrl+Tab: leave sculpt mode");
@@ -177,12 +180,12 @@ pub(crate) fn show(
 
 fn description(tool: SculptTool) -> &'static str {
     match tool {
-        SculptTool::Push => "Move along the hit surface normal",
-        SculptTool::Pull => "Draw vertices toward the brush center",
+        SculptTool::Push => "Raise the surface along its normal",
+        SculptTool::Pull => "Draw the surface toward the brush center",
         SculptTool::Grab => "Drag the surface along your stroke",
-        SculptTool::Smooth => "Average neighboring vertex positions",
+        SculptTool::Smooth => "Even out bumps and creases",
         SculptTool::Flatten => "Level the surface toward a plane",
-        SculptTool::Inflate => "Expand along vertex normals",
+        SculptTool::Inflate => "Swell the surface outward",
         SculptTool::Pinch => "Gather the surface inward",
         SculptTool::Crease => "Carve a crease along the stroke",
     }

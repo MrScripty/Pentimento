@@ -1,9 +1,10 @@
 //! Paint toolbar component - shows brush tools when in paint mode
 
 use dioxus::prelude::*;
-use pentimento_ipc::BlendMode;
+use pentimento_ipc::{BlendMode, PaintTarget};
 
 use crate::bridge::DioxusBridge;
+use crate::components::ChoiceButton;
 
 const PAINT_TOOLBAR_CSS: &str = r#"
 .paint-toolbar {
@@ -39,36 +40,6 @@ const PAINT_TOOLBAR_CSS: &str = r#"
     border-right: 1px solid rgba(255, 255, 255, 0.1);
 }
 
-.paint-tool {
-    width: 36px;
-    height: 36px;
-    border-radius: 18px;
-    border: none;
-    background: transparent;
-    color: rgba(255, 255, 255, 0.7);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 18px;
-    transition: all 0.15s;
-}
-
-.paint-tool:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: white;
-}
-
-.paint-tool-selected {
-    background: rgba(100, 150, 255, 0.3);
-    color: white;
-}
-
-.paint-tool:disabled {
-    opacity: 0.3;
-    cursor: not-allowed;
-}
-
 .toolbar-hint {
     font-size: 11px;
     color: rgba(255, 255, 255, 0.5);
@@ -80,19 +51,7 @@ const PAINT_TOOLBAR_CSS: &str = r#"
     gap: 4px;
     padding-left: 4px;
 }
-
-.projection-toggle-active {
-    background: rgba(80, 200, 120, 0.3) !important;
-    color: white !important;
-}
 "#;
-
-/// Paint tool types
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PaintTool {
-    Brush,
-    Eraser,
-}
 
 #[derive(Props, Clone, PartialEq)]
 pub struct PaintToolbarProps {
@@ -106,117 +65,71 @@ pub fn PaintToolbar(props: PaintToolbarProps) -> Element {
         return rsx! {};
     }
 
-    // Current tool state
-    let mut current_tool = use_signal(|| PaintTool::Brush);
-    // Live projection state
-    let mut live_projection = use_signal(|| false);
-
-    // Tool selection handlers
-    let bridge = props.bridge.clone();
-    let handle_brush_click = move |_| {
-        current_tool.set(PaintTool::Brush);
-        bridge.set_blend_mode(BlendMode::Normal);
+    let state = props.bridge.get_shared_state();
+    let Some(paint) = state.paint.clone() else {
+        return rsx! {};
     };
-
-    let bridge = props.bridge.clone();
-    let handle_eraser_click = move |_| {
-        current_tool.set(PaintTool::Eraser);
-        bridge.set_blend_mode(BlendMode::Erase);
-    };
-
-    // Undo handler
-    let bridge = props.bridge.clone();
-    let handle_undo_click = move |_| {
-        bridge.paint_undo();
-    };
-
-    // Live projection toggle handler
-    let bridge = props.bridge.clone();
-    let handle_live_projection_toggle = move |_| {
-        let new_state = !live_projection();
-        live_projection.set(new_state);
-        bridge.set_live_projection(new_state);
-    };
-
-    // Project to scene handler
-    let bridge = props.bridge.clone();
-    let handle_project_to_scene = move |_| {
-        bridge.project_to_scene();
-    };
+    let direct = paint.target.mode == PaintTarget::DirectUv;
+    let live = state.live_projection;
+    let bridge = move || props.bridge.clone();
+    let (brush, eraser, undo, redo, live_toggle, project) =
+        (bridge(), bridge(), bridge(), bridge(), bridge(), bridge());
 
     rsx! {
         style { {PAINT_TOOLBAR_CSS} }
         div { class: "paint-toolbar panel",
-            // Tool selection group
             div { class: "tool-group",
-                if current_tool() == PaintTool::Brush {
-                    button {
-                        class: "paint-tool paint-tool-selected",
-                        title: "Brush (B)",
-                        onclick: handle_brush_click,
-                        "B"
-                    }
-                } else {
-                    button {
-                        class: "paint-tool",
-                        title: "Brush (B)",
-                        onclick: handle_brush_click,
-                        "B"
-                    }
+                ChoiceButton {
+                    selected: paint.settings.blend_mode == BlendMode::Normal,
+                    label: "Brush",
+                    on_choose: move |_| brush.set_blend_mode(BlendMode::Normal),
                 }
-                if current_tool() == PaintTool::Eraser {
-                    button {
-                        class: "paint-tool paint-tool-selected",
-                        title: "Eraser (E)",
-                        onclick: handle_eraser_click,
-                        "E"
-                    }
-                } else {
-                    button {
-                        class: "paint-tool",
-                        title: "Eraser (E)",
-                        onclick: handle_eraser_click,
-                        "E"
-                    }
+                ChoiceButton {
+                    selected: paint.settings.blend_mode == BlendMode::Erase,
+                    label: "Eraser",
+                    title: "E",
+                    on_choose: move |_| eraser.set_blend_mode(BlendMode::Erase),
                 }
             }
-
-            // Action group
             div { class: "action-group",
-                button {
-                    class: "paint-tool",
-                    title: "Undo (Ctrl+Z)",
-                    onclick: handle_undo_click,
-                    "↶"
+                ChoiceButton {
+                    selected: false,
+                    label: "Undo",
+                    title: "Ctrl+Z",
+                    on_choose: move |_| undo.paint_undo(),
+                }
+                ChoiceButton {
+                    selected: false,
+                    label: "Redo",
+                    title: "Ctrl+Shift+Z",
+                    on_choose: move |_| redo.paint_redo(),
                 }
             }
-
-            // Projection group
-            div { class: "projection-group",
-                if live_projection() {
-                    button {
-                        class: "paint-tool projection-toggle-active",
-                        title: "Live Projection (painting projects to meshes in real-time)",
-                        onclick: handle_live_projection_toggle,
-                        "L"
+            // Projection only applies to a canvas.
+            if !direct {
+                div { class: "projection-group",
+                    if live {
+                        ChoiceButton {
+                            selected: false,
+                            label: "Stop live projection",
+                            on_choose: move |_| live_toggle.set_live_projection(false),
+                        }
+                    } else {
+                        ChoiceButton {
+                            selected: false,
+                            label: "Live projection",
+                            title: "Project onto objects while painting",
+                            on_choose: move |_| live_toggle.set_live_projection(true),
+                        }
                     }
-                } else {
-                    button {
-                        class: "paint-tool",
-                        title: "Live Projection (painting projects to meshes in real-time)",
-                        onclick: handle_live_projection_toggle,
-                        "L"
+                    ChoiceButton {
+                        selected: false,
+                        label: "Project onto objects",
+                        on_choose: move |_| project.project_to_scene(),
                     }
-                }
-                button {
-                    class: "paint-tool",
-                    title: "Project to Scene (apply canvas paint to meshes)",
-                    onclick: handle_project_to_scene,
-                    "P"
                 }
             }
-
-            span { class: "toolbar-hint", "Tab to exit" }
+            span { class: "toolbar-hint", "[ and ]: brush size" }
         }
     }
 }

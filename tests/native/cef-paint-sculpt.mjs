@@ -483,7 +483,7 @@ try {
     assertNativeClickBounds(menuBounds, width, height);
     record('native_open_menu', { ...assertPaintedUiRegion(menuFrame, width, height, menuBounds, 'Add Object menu'), bounds: menuBounds, screenshot: menuFrame.screenshot });
     await nativeClick(page.getByRole('button', { name: 'Paint', exact: true }));
-    await page.getByRole('heading', { name: 'Projection paint' }).waitFor();
+    await page.getByRole('heading', { name: 'Canvas paint' }).waitFor();
     await fill(page.getByRole('textbox', { name: 'Hex color', exact: true }), '#ff00ff');
     await fill(page.getByRole('spinbutton', { name: 'Radius value', exact: true }), '24');
     await clickAt(35, height - 35); // Outside canvas bounds and any panel.
@@ -565,7 +565,7 @@ try {
         { x: width * .43, y: height * .52 }, { x: width * .43 + 90, y: height * .52 - 25 });
     await nativeClick(page.getByRole('checkbox', { name: 'Live projection', exact: true }));
     await until(() => page.getByRole('checkbox', { name: 'Live projection', exact: true }).isChecked(), 'live projection backend state');
-    await nativeClick(page.getByRole('button', { name: 'Apply canvas to UV surfaces', exact: true }));
+    await nativeClick(page.getByRole('button', { name: 'Project canvas onto objects', exact: true }));
     await until(() => log().includes('Live projection enabled') && log().includes('Project to scene requested'), 'production projection event handlers');
     const projectionFrame = await capture('paint-after-projection');
     record('projection_controls', { live_projection: true, applied: true, engine_event_log: true,
@@ -581,7 +581,7 @@ try {
     }
     async function returnToCanvas() {
         // Hidden source stays the active editable canvas; no synthetic mode change.
-        assert.equal(await page.getByRole('heading', { name: 'Projection paint' }).count(), 1);
+        assert.equal(await page.getByRole('heading', { name: 'Canvas paint' }).count(), 1);
     }
     await nativeClick(page.getByRole('checkbox', { name: 'Show source canvas', exact: true }));
     await until(() => page.getByRole('checkbox', { name: 'Show source canvas', exact: true }).isChecked().then(v => !v), 'backend source visibility');
@@ -604,7 +604,7 @@ try {
     const firstRendered = assertRenderedTarget(pristineTarget.frame, firstTarget.frame, width, height, firstTarget.state);
     record('projection_target_pixels', { ...firstRendered, engine: firstTarget.state, screenshot: firstTarget.frame.screenshot });
     await returnToCanvas();
-    const once = receiver(); await nativeClick(page.getByRole('button', { name: 'Apply canvas to UV surfaces', exact: true }));
+    const once = receiver(); await nativeClick(page.getByRole('button', { name: 'Project canvas onto objects', exact: true }));
     await capture('projection-repeat-apply');
     assert.equal(receiver().atlas, once.atlas, 'Repeat Apply accumulated paint');
     assert.equal(receiver().image, once.image, 'Repeat Apply changed target image');

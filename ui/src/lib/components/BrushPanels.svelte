@@ -38,7 +38,7 @@
     });
 </script>
 {#if mode === 'Paint' || mode === 'Sculpt'}
-    <aside class="brush-panel panel interactive" data-ui-region="brush-panel" aria-label={mode === 'Paint' ? 'Projection paint controls' : 'Sculpt controls'}>
+    <aside class="brush-panel panel interactive" data-ui-region="brush-panel" aria-label={mode === 'Paint' ? 'Paint controls' : 'Sculpt controls'}>
         {#if mode === 'Paint' && paint}<PaintBrushPanel settings={paint} {target} {presets} {canUndo} {canRedo} {sourceVisible} {liveProjection} {saved} {sampling} />
         {:else if mode === 'Sculpt' && sculpt}<SculptBrushPanel settings={sculpt} history={sculptHistory} {saved} />
         {:else if mode === 'Sculpt' && sculptReceived}<p class="notice">Sculpting is not available in this renderer build.</p>

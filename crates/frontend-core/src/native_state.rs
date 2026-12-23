@@ -148,6 +148,9 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             }
         }
         BevyToUi::EditModeChanged { mode } => {
+            if state.edit_mode != *mode {
+                state.error = None;
+            }
             state.edit_mode = *mode;
         }
         BevyToUi::MeshEditModeChanged {
@@ -182,6 +185,14 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             source_visible,
             target,
         } => {
+            // A painting refusal is also this notice; both end together.
+            let previous = state.paint.as_ref().and_then(|p| p.target.notice.as_ref());
+            if previous.is_some()
+                && previous == state.error.as_ref()
+                && target.notice != state.error
+            {
+                state.error = None;
+            }
             state.paint = Some(NativePaintState {
                 settings: settings.clone(),
                 presets: presets.clone(),
@@ -316,5 +327,68 @@ mod depth_tests {
         assert!(!state.depth_view_enabled);
         assert!(!state.depth_view_available);
         assert_eq!(state.depth_view_reason.as_deref(), Some("GL unsupported"));
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use pentimento_ipc::{BlendMode, PaintBrushSettings, PaintTargetState};
+
+    fn paint_state(notice: Option<&str>) -> BevyToUi {
+        BevyToUi::PaintBrushStateChanged {
+            settings: PaintBrushSettings {
+                preset_id: 0,
+                customized: false,
+                color: [0.0, 0.0, 0.0, 1.0],
+                size: 10.0,
+                opacity: 1.0,
+                hardness: 1.0,
+                spacing: 0.25,
+                blend_mode: BlendMode::Normal,
+            },
+            presets: Vec::new(),
+            can_undo: false,
+            can_redo: false,
+            source_visible: true,
+            target: PaintTargetState {
+                notice: notice.map(Into::into),
+                ..Default::default()
+            },
+        }
+    }
+    fn refuse(state: &mut NativeUiState, message: &str) {
+        apply_native_ui_message(
+            state,
+            &BevyToUi::Error {
+                code: "refused".into(),
+                message: message.into(),
+            },
+        );
+    }
+
+    #[test]
+    fn a_painting_refusal_ends_with_its_notice() {
+        let mut state = NativeUiState::default();
+        refuse(&mut state, "cannot paint this");
+        apply_native_ui_message(&mut state, &paint_state(Some("cannot paint this")));
+        assert_eq!(state.error.as_deref(), Some("cannot paint this"));
+        apply_native_ui_message(&mut state, &paint_state(None));
+        assert_eq!(state.error, None);
+        // Errors from elsewhere are not the painting notice's to clear.
+        refuse(&mut state, "could not save");
+        apply_native_ui_message(&mut state, &paint_state(None));
+        assert_eq!(state.error.as_deref(), Some("could not save"));
+    }
+
+    #[test]
+    fn an_error_ends_when_another_mode_is_entered() {
+        let mut state = NativeUiState::default();
+        refuse(&mut state, "select a mesh first");
+        let mode = |mode| BevyToUi::EditModeChanged { mode };
+        apply_native_ui_message(&mut state, &mode(EditMode::None));
+        assert!(state.error.is_some(), "still in the same mode");
+        apply_native_ui_message(&mut state, &mode(EditMode::Sculpt));
+        assert_eq!(state.error, None);
     }
 }

@@ -5,8 +5,9 @@
 use pentimento_frontend_core::{NativeUiState, apply_native_ui_message};
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, BevyToUi, BlendMode,
-    CameraCommand, DiffusionRequest, LightingSettings, MaterialCommand, MeshEditCommand,
-    MeshEditTool, MeshSelectionMode, ObjectCommand, PaintCommand, PrimitiveType, UiToBevy,
+    CameraCommand, DiffusionRequest, EditMode, LightingSettings, MaterialCommand, MeshEditCommand,
+    MeshEditTool, MeshSelectionMode, ObjectCommand, PaintCommand, PaintTarget, PrimitiveType,
+    SculptCommand, UiToBevy,
 };
 use std::sync::{
     Arc, Mutex,
@@ -242,6 +243,26 @@ impl DioxusBridge {
     // Paint commands
     // ========================================================================
 
+    /// Leave the current mode and enter another
+    pub fn set_edit_mode(&self, mode: EditMode) {
+        self.send(UiToBevy::SetEditMode { mode });
+    }
+
+    /// Ask for the current brush, history and mode state
+    pub fn request_brush_state(&self) {
+        self.send(UiToBevy::RequestBrushState);
+    }
+
+    /// Paint on the canvas or directly on objects
+    pub fn set_paint_target(&self, target: PaintTarget) {
+        self.send(UiToBevy::PaintCommand(PaintCommand::SetTarget { target }));
+    }
+
+    /// Send a sculpting command
+    pub fn sculpt(&self, command: SculptCommand) {
+        self.send(UiToBevy::SculptCommand(command));
+    }
+
     /// Select a brush preset by its ID
     pub fn select_brush_preset(&self, preset_id: u32) {
         self.send(UiToBevy::PaintCommand(PaintCommand::SelectBrushPreset {
@@ -256,7 +277,7 @@ impl DioxusBridge {
         }));
     }
 
-    /// Set brush size in pixels
+    /// Set brush diameter: canvas pixels, or centimetres on a 3D surface
     pub fn set_brush_size(&self, size: f32) {
         self.send(UiToBevy::PaintCommand(PaintCommand::SetBrushSize { size }));
     }
@@ -283,6 +304,22 @@ impl DioxusBridge {
     /// Undo last paint stroke
     pub fn paint_undo(&self) {
         self.send(UiToBevy::PaintCommand(PaintCommand::Undo));
+    }
+
+    /// Undo or redo in the mode being used
+    pub fn undo(&self, mode: EditMode, redo: bool) {
+        match (mode, redo) {
+            (EditMode::Sculpt, false) => self.sculpt(SculptCommand::Undo),
+            (EditMode::Sculpt, true) => self.sculpt(SculptCommand::Redo),
+            (EditMode::Paint, false) => self.paint_undo(),
+            (EditMode::Paint, true) => self.paint_redo(),
+            _ => {}
+        }
+    }
+
+    /// Restore the last undone paint stroke
+    pub fn paint_redo(&self) {
+        self.send(UiToBevy::PaintCommand(PaintCommand::Redo));
     }
 
     /// Enable/disable live projection mode (paint projects to meshes in real-time)

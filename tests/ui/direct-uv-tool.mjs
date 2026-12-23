@@ -102,8 +102,8 @@ try {
     const input = page.getByRole('spinbutton', { name: label, exact: true });
     await input.fill(String(value)); await input.press('Tab'); await settle();
   };
-  await page.getByRole('button', { name: 'DirectUV surface', exact: true }).click();
-  await settle(); await page.getByRole('heading', { name: 'DirectUV paint', exact: true }).waitFor();
+  await page.getByRole('button', { name: '3D surface', exact: true }).click();
+  await settle(); await page.getByRole('heading', { name: '3D surface paint', exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Sample canvas color', exact: true }).count(), 0);
   await field('Radius value', 5); await field('Opacity value', 45);
   await field('Hardness / falloff value', 70); await field('Dab spacing value', 15);
@@ -115,7 +115,7 @@ try {
   await page.getByLabel('Saved paint brushes', { exact: true }).selectOption({ label: 'DirectUV layered tip' });
   await page.getByRole('button', { name: 'Use paint brush', exact: true }).click(); await settle();
   assert.equal(await page.getByRole('spinbutton', { name: 'Radius value', exact: true }).inputValue(), '5');
-  await page.getByRole('heading',{name:'DirectUV paint',exact:true}).scrollIntoViewIfNeeded();
+  await page.getByRole('heading',{name:'3D surface paint',exact:true}).scrollIntoViewIfNeeded();
   await page.screenshot({path:`${output}/directuv-mode-brush.jpg`,type:'jpeg',quality:85});
   const canvas = page.locator('#qualified-texture');
   const box = await canvas.boundingBox();
@@ -130,7 +130,7 @@ try {
   await canvas.focus(); await page.keyboard.press('Control+z'); equal(await checkpoint(), one);
   await page.keyboard.press('Control+Shift+z'); equal(await checkpoint(), two);
   await move(.45); await page.mouse.down(); await move(.55); await settle();
-  for (const name of ['Canvas projection','DirectUV surface','Brush','Eraser','Undo surface stroke','Redo surface stroke','Save paint brush','Use paint brush']) {
+  for (const name of ['Canvas','3D surface','Brush','Eraser','Undo surface stroke','Redo surface stroke','Save paint brush','Use paint brush']) {
     assert.equal(await page.getByRole('button',{name,exact:true}).isDisabled(),true,`${name} locked during actual stroke`);
   }
   for (const name of ['Brush preset','Saved paint brushes','Hex color']) assert.equal(await page.getByLabel(name,{exact:true}).isDisabled(),true);
@@ -154,7 +154,7 @@ try {
   assert.equal(last.undo, 0); assert.equal(last.redo, 0);
   // Re-entry is a native window-key scenario, not an invented UI receipt.
   await canvas.focus(); await page.keyboard.press('Shift+Tab'); await settle();
-  await page.getByRole('button', { name: 'DirectUV surface', exact: true }).click(); await settle();
+  await page.getByRole('button', { name: '3D surface', exact: true }).click(); await settle();
   equal(await checkpoint(), two); await stroke(); const reopened = await checkpoint();
   assert.notDeepEqual(reopened.bits, two.bits); assert.equal(last.undo, 1);
   await page.getByRole('button', { name: 'Undo surface stroke', exact: true }).click(); equal(await checkpoint(), two);

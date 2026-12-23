@@ -1,13 +1,14 @@
 //! Paint side panel component - shows painting controls when in paint mode
 
 use dioxus::prelude::*;
+use pentimento_ipc::PaintTarget;
 
 use crate::bridge::DioxusBridge;
-use crate::components::Slider;
 use crate::components::brush_palette::BrushPalette;
 use crate::components::color_picker::ColorPicker;
+use crate::components::{ChoiceButton, Slider};
 
-const PAINT_SIDE_PANEL_CSS: &str = r#"
+pub(crate) const PAINT_SIDE_PANEL_CSS: &str = r#"
 .paint-side-panel {
     /* Normal flow layout - Blitz hit testing doesn't work with position:fixed */
     /* Use flexbox layout from parent to position on right side */
@@ -136,57 +137,59 @@ pub struct PaintSidePanelProps {
 
 #[component]
 pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
-    // Brush settings state
-    let mut brush_color = use_signal(|| [0.0f32, 0.0, 0.0, 1.0]); // Black default
-    let mut brush_size = use_signal(|| 20.0f32);
-    let mut brush_opacity = use_signal(|| 1.0f32);
-    let mut brush_hardness = use_signal(|| 0.8f32);
-    let mut active_preset_id = use_signal(|| 0u32);
-
     // Color history state
     let mut color_history = use_signal(|| Vec::<[f32; 4]>::new());
+
+    // The backend owns brush settings; shortcuts and presets change them too.
+    let state = props.bridge.get_shared_state();
+    let Some(paint) = state.paint.clone() else {
+        return rsx! {
+            style { {PAINT_SIDE_PANEL_CSS} }
+            aside { class: "paint-side-panel panel",
+                section { class: "section", "Waiting for brush settings…" }
+            }
+        };
+    };
+    let settings = paint.settings.clone();
+    let direct = paint.target.mode == PaintTarget::DirectUv;
+    let brush_color = settings.color;
+    let unit = if direct { "cm" } else { "px" };
+    let active_preset_id = if settings.customized {
+        u32::MAX
+    } else {
+        settings.preset_id
+    };
 
     // Color change handler
     let bridge = props.bridge.clone();
     let handle_color_change = move |color: [f32; 4]| {
         // Push previous color to history (deduplicated)
-        let prev = brush_color();
+        let prev = brush_color;
         let mut history = color_history();
         history.retain(|c| c != &prev);
         history.insert(0, prev);
         history.truncate(MAX_RECENT_COLORS);
         color_history.set(history);
 
-        brush_color.set(color);
         bridge.set_brush_color(color);
     };
 
     // Swatch click handler
     let bridge_swatch = props.bridge.clone();
     let handle_swatch_click = move |color: [f32; 4]| {
-        let prev = brush_color();
+        let prev = brush_color;
         let mut history = color_history();
         history.retain(|c| c != &prev);
         history.insert(0, prev);
         history.truncate(MAX_RECENT_COLORS);
         color_history.set(history);
 
-        brush_color.set(color);
         bridge_swatch.set_brush_color(color);
-    };
-
-    // Brush preset selection handler
-    let handle_preset_select = move |(id, size, opacity, hardness): (u32, f32, f32, f32)| {
-        active_preset_id.set(id);
-        brush_size.set(size);
-        brush_opacity.set(opacity);
-        brush_hardness.set(hardness);
     };
 
     // Brush size handler
     let bridge_size = props.bridge.clone();
     let handle_size_change = move |value: f32| {
-        brush_size.set(value);
         bridge_size.set_brush_size(value);
     };
 
@@ -194,7 +197,6 @@ pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
     let bridge_opacity = props.bridge.clone();
     let handle_opacity_change = move |value: f32| {
         let normalized = value / 100.0;
-        brush_opacity.set(normalized);
         bridge_opacity.set_brush_opacity(normalized);
     };
 
@@ -202,18 +204,45 @@ pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
     let bridge_hardness = props.bridge.clone();
     let handle_hardness_change = move |value: f32| {
         let normalized = value / 100.0;
-        brush_hardness.set(normalized);
         bridge_hardness.set_brush_hardness(normalized);
     };
 
     rsx! {
         style { {PAINT_SIDE_PANEL_CSS} }
         aside { class: "paint-side-panel panel",
+            section { class: "section",
+                h2 { class: "section-title", "Paint on" }
+                ChoiceButton {
+                    selected: !direct,
+                    label: "Canvas",
+                    title: "Paint a flat canvas and project it onto objects",
+                    on_choose: {
+                        let bridge = props.bridge.clone();
+                        move |_| bridge.set_paint_target(PaintTarget::Canvas)
+                    },
+                }
+                ChoiceButton {
+                    selected: direct,
+                    label: "3D surface",
+                    title: "Brush directly on objects",
+                    on_choose: {
+                        let bridge = props.bridge.clone();
+                        move |_| bridge.set_paint_target(PaintTarget::DirectUv)
+                    },
+                }
+                if let Some(notice) = paint.target.notice.clone() {
+                    p { class: "swatches-label", "{notice}" }
+                }
+                if let Some(error) = state.error.clone() {
+                    p { class: "swatches-label", "{error}" }
+                }
+            }
+
             // Color section
             section { class: "section",
                 h2 { class: "section-title", "Color" }
                 ColorPicker {
-                    color: brush_color(),
+                    color: brush_color,
                     on_change: handle_color_change
                 }
 
@@ -263,8 +292,7 @@ pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
                 h2 { class: "section-title", "Brushes" }
                 BrushPalette {
                     bridge: props.bridge.clone(),
-                    active_preset_id: active_preset_id(),
-                    on_select: handle_preset_select,
+                    active_preset_id: active_preset_id,
                 }
             }
 
@@ -276,47 +304,49 @@ pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
                     div { class: "property",
                         label { class: "property-label", "Size" }
                         Slider {
-                            value: brush_size(),
+                            value: settings.size,
                             min: 1.0,
-                            max: 100.0,
+                            max: 200.0,
                             step: 1.0,
                             on_change: handle_size_change
                         }
-                        span { class: "property-value", "{brush_size:.0}px" }
+                        span { class: "property-value", "{settings.size:.0}{unit}" }
                     }
 
                     div { class: "property",
                         label { class: "property-label", "Opacity" }
                         Slider {
-                            value: brush_opacity() * 100.0,
+                            value: settings.opacity * 100.0,
                             min: 0.0,
                             max: 100.0,
                             step: 1.0,
                             on_change: handle_opacity_change
                         }
-                        span { class: "property-value", "{(brush_opacity() * 100.0) as i32}%" }
+                        span { class: "property-value", "{(settings.opacity * 100.0) as i32}%" }
                     }
 
                     div { class: "property",
                         label { class: "property-label", "Hardness" }
                         Slider {
-                            value: brush_hardness() * 100.0,
+                            value: settings.hardness * 100.0,
                             min: 0.0,
                             max: 100.0,
                             step: 1.0,
                             on_change: handle_hardness_change
                         }
-                        span { class: "property-value", "{(brush_hardness() * 100.0) as i32}%" }
+                        span { class: "property-value", "{(settings.hardness * 100.0) as i32}%" }
                     }
                 }
             }
 
-            // Layers section
-            section { class: "section",
-                h2 { class: "section-title", "Layers" }
-                crate::components::layers_panel::LayersPanel {
-                    bridge: props.bridge.clone(),
-                    layers: props.layers.clone(),
+            // Canvas layers
+            if !direct {
+                section { class: "section",
+                    h2 { class: "section-title", "Layers" }
+                    crate::components::layers_panel::LayersPanel {
+                        bridge: props.bridge.clone(),
+                        layers: props.layers.clone(),
+                    }
                 }
             }
         }

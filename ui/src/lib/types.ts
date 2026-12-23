@@ -88,6 +88,7 @@ export type UiToBevy =
     | { type: 'RequestBrushState' }
     | { type: 'MeshEditCommand'; data: MeshEditCommand }
     | { type: 'SetDepthView'; data: { enabled: boolean } }
+    | { type: 'SetEditMode'; data: { mode: EditMode } }
     | { type: 'GetDepthViewState' };
 
 // Renderer-authoritative depth view capability and state.

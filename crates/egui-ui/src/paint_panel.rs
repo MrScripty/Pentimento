@@ -20,7 +20,7 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &m
         .is_some_and(|s| s.projection_preview);
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!target.active, |ui| {
-            if ui.selectable_label(!direct, "Canvas projection").clicked() {
+            if ui.selectable_label(!direct, "Canvas").clicked() {
                 paint(
                     commands,
                     PaintCommand::SetTarget {
@@ -31,7 +31,7 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &m
             if ui
                 .add_enabled(
                     !preview && target.direct_available,
-                    egui::Button::selectable(direct, "DirectUV surface"),
+                    egui::Button::selectable(direct, "3D surface"),
                 )
                 .clicked()
             {
@@ -78,7 +78,7 @@ pub(crate) fn toolbar(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &m
                 settings.size / 2.0,
                 0.5..=256.0,
                 if direct {
-                    "Radius (atlas px)"
+                    "Radius (cm)"
                 } else {
                     "Radius (canvas px)"
                 },
@@ -291,7 +291,7 @@ pub(crate) fn show(
             if layered {
                 "Apply canvas to active UV layer"
             } else {
-                "Apply canvas to UV surfaces"
+                "Project canvas onto objects"
             },
         ) {
             paint(commands, PaintCommand::ProjectToScene);
@@ -319,7 +319,8 @@ pub(crate) fn show(
         ));
     }
     ui.separator();
-    ui.small(if direct { "Paint the visible UV surface. Escape cancels a stroke. Source canvas and live projection are paused." } else { "Canvas Undo affects the source. UV Undo affects receiver layers. Shift+Tab leaves Paint; Tab leaves / returns to canvas view." });
+    ui.small(if direct { "Brush directly on any object; the stroke follows its surface. Escape cancels a stroke. The canvas and live projection are paused." } else { "Canvas Undo affects the source. UV Undo affects receiver layers. Shift+Tab leaves Paint; Tab leaves / returns to canvas view." });
+    ui.small("[ and ]: brush size · E: eraser");
     ui.small("Middle-drag: orbit · Shift+middle: pan · Scroll: zoom");
 }
 

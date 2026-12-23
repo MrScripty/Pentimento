@@ -4,6 +4,7 @@ use dioxus::prelude::*;
 use pentimento_ipc::{EditMode, MeshSelectionMode};
 
 use crate::bridge::{DioxusBridge, SharedUiState};
+use crate::components::ChoiceButton;
 use crate::state::RenderStats;
 
 const TOOLBAR_CSS: &str = r#"
@@ -26,6 +27,16 @@ const TOOLBAR_CSS: &str = r#"
     display: flex;
     align-items: center;
     gap: 16px;
+}
+
+/* Equal sides keep the mode buttons in the middle whatever stands beside them. */
+.toolbar-left,
+.toolbar-right {
+    flex: 1;
+}
+
+.toolbar-right {
+    justify-content: flex-end;
 }
 
 .title {
@@ -248,7 +259,6 @@ pub struct ToolbarProps {
 #[component]
 pub fn Toolbar(props: ToolbarProps) -> Element {
     let mut open_menu = props.open_menu;
-    let mut selected_tool = use_signal(|| "select".to_string());
     let shared_state = props.shared_state.clone();
     let depth_view_reason = shared_state.depth_view_reason.clone().or_else(|| {
         (!shared_state.depth_view_available).then(|| "Depth view is unavailable.".to_string())
@@ -261,14 +271,6 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
     let bridge_for_reset = bridge.clone();
     let handle_reset_camera = move |_| {
         bridge_for_reset.camera_reset();
-    };
-
-    // Determine edit mode display
-    let edit_mode_text = match shared_state.edit_mode {
-        EditMode::None => "Object Mode",
-        EditMode::Paint => "Paint Mode",
-        EditMode::MeshEdit => "Edit Mode",
-        EditMode::Sculpt => "Sculpt Mode",
     };
 
     let in_mesh_edit = shared_state.edit_mode == EditMode::MeshEdit;
@@ -381,7 +383,7 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
                 // Edit mode indicator (show when not in object mode)
                 if in_mesh_edit {
                     div { class: "edit-mode-indicator",
-                        span { class: "edit-mode-label", "{edit_mode_text}" }
+                        span { class: "edit-mode-label", "Edit Mode" }
 
                         // Selection mode buttons
                         div { class: "selection-mode-group",
@@ -448,90 +450,22 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
 
             div { class: "toolbar-center",
                 div { class: "tool-group",
-                    // Use structural changes (if blocks) instead of attribute changes
-                    // Blitz handles DOM add/remove but not attribute updates
-                    if selected_tool() == "select" {
-                        button {
-                            class: "tool-button-selected",
-                            title: "Select",
-                            onclick: move |_| {
-                                tracing::info!("Select tool clicked");
-                                selected_tool.set("select".to_string());
-                            },
-                            "↖"
-                        }
-                    } else {
-                        button {
-                            class: "tool-button",
-                            title: "Select",
-                            onclick: move |_| {
-                                tracing::info!("Select tool clicked");
-                                selected_tool.set("select".to_string());
-                            },
-                            "↖"
-                        }
-                    }
-                    if selected_tool() == "move" {
-                        button {
-                            class: "tool-button-selected",
-                            title: "Move",
-                            onclick: move |_| {
-                                tracing::info!("Move tool clicked");
-                                selected_tool.set("move".to_string());
-                            },
-                            "✥"
-                        }
-                    } else {
-                        button {
-                            class: "tool-button",
-                            title: "Move",
-                            onclick: move |_| {
-                                tracing::info!("Move tool clicked");
-                                selected_tool.set("move".to_string());
-                            },
-                            "✥"
-                        }
-                    }
-                    if selected_tool() == "rotate" {
-                        button {
-                            class: "tool-button-selected",
-                            title: "Rotate",
-                            onclick: move |_| {
-                                tracing::info!("Rotate tool clicked");
-                                selected_tool.set("rotate".to_string());
-                            },
-                            "↻"
-                        }
-                    } else {
-                        button {
-                            class: "tool-button",
-                            title: "Rotate",
-                            onclick: move |_| {
-                                tracing::info!("Rotate tool clicked");
-                                selected_tool.set("rotate".to_string());
-                            },
-                            "↻"
-                        }
-                    }
-                    if selected_tool() == "scale" {
-                        button {
-                            class: "tool-button-selected",
-                            title: "Scale",
-                            onclick: move |_| {
-                                tracing::info!("Scale tool clicked");
-                                selected_tool.set("scale".to_string());
-                            },
-                            "⤢"
-                        }
-                    } else {
-                        button {
-                            class: "tool-button",
-                            title: "Scale",
-                            onclick: move |_| {
-                                tracing::info!("Scale tool clicked");
-                                selected_tool.set("scale".to_string());
-                            },
-                            "⤢"
+                    for (mode, label, title) in [
+                        (EditMode::None, "Object", "Select, move and add objects"),
+                        (EditMode::Paint, "Paint", "Paint on objects or a canvas (Shift+Tab)"),
+                        (EditMode::Sculpt, "Sculpt", "Shape the selected object (Ctrl+Tab)"),
+                        (EditMode::MeshEdit, "Edit mesh", "Edit the selected object (Tab)"),
+                    ] {
+                        {
+                            let bridge = props.bridge.clone();
+                            rsx! {
+                                ChoiceButton {
+                                    selected: shared_state.edit_mode == mode,
+                                    label: label,
+                                    title: title,
+                                    on_choose: move |_| bridge.set_edit_mode(mode),
+                                }
+                            }
                         }
                     }
                 }
@@ -565,8 +499,10 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
                     "Reset Camera"
                 }
                 div { class: "stats",
-                    span { class: "stat", "{props.render_stats.fps:.0} FPS" }
-                    span { class: "stat", "{props.render_stats.frame_time:.1}ms" }
+                    if props.render_stats.fps > 0.0 {
+                        span { class: "stat", "{props.render_stats.fps:.0} FPS" }
+                        span { class: "stat", "{props.render_stats.frame_time:.1}ms" }
+                    }
                 }
             }
         }

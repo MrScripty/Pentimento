@@ -27,11 +27,25 @@ for (const mode of ['None', 'MeshEdit']) {
     assert.equal(await page.getByRole('alert').count(), 0);
 }
 
+// Entering another mode leaves an earlier refusal behind.
+await receive({ type: 'Error', data: { code: 'sculpt_target_unavailable', message: 'Stale refusal' } });
+await receive({ type: 'EditModeChanged', data: { mode: 'None' } });
+assert.equal(await page.getByRole('alert').count(), 0);
+
 let paint = { preset_id: 0, customized: true, color: [0.2158605, 0.2158605, 0.2158605, 1], size: 50, opacity: 1, hardness: 0.8, spacing: 0.25, blend_mode: 'Normal' };
 const paintState = () => receive({ type: 'PaintBrushStateChanged', data: { settings: paint, presets: [{ id: 0, name: 'Hard Round' }, { id: 1, name: 'Soft Round' }], can_undo: true, can_redo: true, source_visible: true } });
 await paintState();
 await receive({ type: 'EditModeChanged', data: { mode: 'Paint' } });
-await page.getByRole('heading', { name: 'Projection paint' }).waitFor();
+await page.getByRole('heading', { name: 'Canvas paint' }).waitFor();
+// A painting refusal lasts as long as the backend reports it.
+const refusal = 'This surface cannot be painted.';
+const withNotice = notice => receive({ type: 'PaintBrushStateChanged', data: { settings: paint, presets: [], can_undo: true, can_redo: true, source_visible: true, target: { mode: 'Canvas', direct_available: true, target_name: null, active: false, notice, retained_bytes: 0, pending_bytes: 0, limit_bytes: 1, evicted_strokes: 0 } } });
+await receive({ type: 'Error', data: { code: 'paint_target_rejected', message: refusal } });
+await withNotice(refusal);
+assert.equal(await page.getByRole('alert').count(), 1);
+await withNotice(null);
+assert.equal(await page.getByRole('alert').count(), 0);
+await paintState();
 await page.getByRole('button', { name: 'Eraser', exact: true }).click();
 assert.deepEqual((await lastCommand('PaintCommand')).data, { SetBlendMode: { mode: 'Erase' } });
 paint.blend_mode = 'Erase'; await paintState();
@@ -60,7 +74,7 @@ await page.getByRole('button', { name: 'Redo canvas stroke', exact: true }).clic
 assert.equal((await lastCommand('PaintCommand')).data, 'Redo');
 await page.getByLabel('Live projection', { exact: true }).check();
 assert.deepEqual((await lastCommand('PaintCommand')).data, { SetLiveProjection: { enabled: true } });
-await page.getByRole('button', { name: 'Apply canvas to UV surfaces' }).click();
+await page.getByRole('button', { name: 'Project canvas onto objects' }).click();
 assert.equal((await lastCommand('PaintCommand')).data, 'ProjectToScene');
 await page.getByRole('checkbox', { name: 'Show source canvas', exact: true }).uncheck();
 assert.deepEqual((await lastCommand('PaintCommand')).data, { SetSourceVisible: { visible: false } });
@@ -106,7 +120,7 @@ assert.equal(Number(await smoothingValue.inputValue()), smoothingRequested);
 await receive({ type: 'SculptHistoryChanged', data: { undo_strokes: 0, redo_strokes: 0, active: true, notice: null } });
 assert.equal(await smoothingSlider.inputValue(), '20');
 await receive({ type: 'SculptHistoryChanged', data: { undo_strokes: 0, redo_strokes: 0, active: false, notice: null } });
-assert.equal(await page.getByRole('heading', { name: 'Projection paint' }).count(), 0);
+assert.equal(await page.getByRole('heading', { name: 'Canvas paint' }).count(), 0);
 for (const tool of ['Push', 'Pull', 'Grab', 'Smooth', 'Flatten', 'Inflate', 'Pinch', 'Crease']) {
     await page.getByRole('button', { name: tool, exact: true }).click();
     assert.deepEqual((await lastCommand('SculptCommand')).data, { SetTool: { tool } });

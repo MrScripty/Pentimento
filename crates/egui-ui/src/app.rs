@@ -84,7 +84,7 @@ fn draw_top_panel(
                 ui.heading("Pentimento");
                 crate::project_dialog::toolbar(ui, snapshot, runtime, commands);
                 ui.separator();
-                ui.label(edit_mode_label(snapshot.edit_mode));
+                mode_switcher(ui, snapshot, commands);
                 ui.separator();
                 if ui.button("Add").clicked() {
                     runtime.add_object_menu_open = true;
@@ -194,7 +194,13 @@ fn draw_side_panel(
                         }
                         _ => draw_scene_panel(ui, runtime, commands),
                     }
-                    if let Some(error) = &snapshot.error {
+                    // Painting shows its own refusals beside the controls.
+                    let shown = snapshot
+                        .paint
+                        .as_ref()
+                        .filter(|_| snapshot.edit_mode == EditMode::Paint);
+                    let shown = shown.and_then(|p| p.target.notice.as_ref());
+                    if let Some(error) = snapshot.error.as_ref().filter(|e| Some(*e) != shown) {
                         ui.colored_label(egui::Color32::LIGHT_RED, error);
                     }
                 });
@@ -212,11 +218,15 @@ fn draw_scene_panel(ui: &mut egui::Ui, runtime: &mut EguiUiRuntime, commands: &m
             },
         ));
     }
-    ui.small("Creates a canvas and enters Paint. Shift+Tab leaves or returns to Paint mode.");
+    ui.small("Creates a flat canvas to paint on and project onto objects.");
+    ui.separator();
+    ui.strong("Paint in 3D");
+    ui.label("Choose Paint above, then brush directly on any object.");
+    ui.small("Shortcut: Shift+Tab");
     ui.separator();
     ui.strong("Sculpt a mesh");
-    ui.label("Select a mesh in the viewport, then press Ctrl+Tab to enter Sculpt. Ctrl+Tab leaves Sculpt.");
-    ui.small("Finish the current stroke before changing modes. Tab toggles mesh editing for a selected mesh.");
+    ui.label("Click an object to select it, then choose Sculpt above.");
+    ui.small("Shortcut: Ctrl+Tab. Tab toggles mesh editing for the selected object.");
     ui.separator();
     ui.strong("Add Object");
     ui.horizontal_wrapped(|ui| {
@@ -355,12 +365,34 @@ fn primitive_buttons(ui: &mut egui::Ui, commands: &mut Vec<UiToBevy>) -> bool {
     activated
 }
 
-fn edit_mode_label(mode: EditMode) -> &'static str {
-    match mode {
-        EditMode::None => "Object Mode",
-        EditMode::Paint => "Paint Mode",
-        EditMode::MeshEdit => "Edit Mode",
-        EditMode::Sculpt => "Sculpt Mode",
+fn mode_switcher(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Vec<UiToBevy>) {
+    for (mode, label, hint) in [
+        (EditMode::None, "Object", "Select, move and add objects"),
+        (
+            EditMode::Paint,
+            "Paint",
+            "Paint on objects or a canvas (Shift+Tab)",
+        ),
+        (
+            EditMode::Sculpt,
+            "Sculpt",
+            "Shape the selected object (Ctrl+Tab)",
+        ),
+        (
+            EditMode::MeshEdit,
+            "Edit mesh",
+            "Move vertices, edges and faces of the selected object (Tab)",
+        ),
+    ] {
+        let selected = snapshot.edit_mode == mode;
+        if ui
+            .selectable_label(selected, label)
+            .on_hover_text(hint)
+            .clicked()
+            && !selected
+        {
+            commands.push(UiToBevy::SetEditMode { mode });
+        }
     }
 }
 

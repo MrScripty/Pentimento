@@ -158,6 +158,9 @@ function assertUiToBevyMessage(message) {
     case 'SetDepthView':
       assert.equal(typeof message.data.enabled, 'boolean');
       return;
+    case 'SetEditMode':
+      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt)$/);
+      return;
     case 'AddPaintCanvas':
       assert.ok(message.data.width === null || typeof message.data.width === 'number');
       assert.ok(message.data.height === null || typeof message.data.height === 'number');
@@ -212,6 +215,7 @@ test('rust ipc samples cover the active frontend contract surface', () => {
   assert.ok(inboundTypes.has('MeshEditModeChanged'));
   assert.ok(outboundTypes.has('UpdateLighting'));
   assert.ok(outboundTypes.has('SetDepthView'));
+  assert.ok(outboundTypes.has('SetEditMode'));
   assert.ok(outboundTypes.has('PaintCommand'));
   assert.ok(outboundTypes.has('SculptCommand'));
   assert.ok(inboundTypes.has('PaintBrushStateChanged'));

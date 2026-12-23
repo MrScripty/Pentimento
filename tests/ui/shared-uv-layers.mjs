@@ -111,7 +111,7 @@ try {
   const baseline = last.uv_layers_document;
   await page.getByLabel('New UV layer name',{exact:true}).fill('Detail'); await uv('Create UV layer');
   let detail = last.uv_layers_document.active_layer;
-  await uv('DirectUV surface');
+  await uv('3D surface');
   await field('Radius value',5); await field('Opacity value',45);
   const color = async hex => { const input=page.getByLabel('Hex color',{exact:true}); await input.fill(hex); await input.press('Tab'); await settle(); };
   await color('#2244ff');
@@ -143,7 +143,7 @@ try {
   const reordered=last.uv_layers_document;await uv('Delete UV layer');await uv('Undo UV layer edit');assert.deepEqual(last.uv_layers_document,reordered);
   console.log('qualified layer structure and refusal controls');
   await page.screenshot({path:`${output}/uv-layers-structure.jpg`,type:'jpeg',quality:85});
-  await uv('Canvas projection');
+  await uv('Canvas');
   await uv('UV Layer 1');
   await color('#ff5522');await stroke();
   const source=last.source;const beforeApply=last.uv_layers_document;
@@ -189,7 +189,7 @@ try {
   const live=page.getByLabel('Live UV preview',{exact:true});
   const accepted=await checkpoint();const historyCount=last.undo;
   await live.click();await settle();assert.deepEqual(last.uv_layers_document,applied);assert.equal(last.undo,historyCount);
-  assert.equal(await page.getByRole('button',{name:'DirectUV surface',exact:true}).isDisabled(),true);
+  assert.equal(await page.getByRole('button',{name:'3D surface',exact:true}).isDisabled(),true);
   assert.equal(await page.getByRole('button',{name:'Create UV layer',exact:true}).isDisabled(),true);
   assert.equal(await modeControl.isDisabled(),true);
   const firstPreview=await checkpoint();assert.notDeepEqual(firstPreview.bits,accepted.bits);
@@ -211,7 +211,7 @@ try {
   await file();await page.getByRole('menuitem',{name:'Open...'}).click();await page.getByRole('button',{name:'Open',exact:true}).click();await settle();
   assert.deepEqual(last.uv_layers_document,applied);assert.equal(last.undo,0);assert.equal(last.redo,0);
   await canvas.focus();await page.keyboard.press('Shift+Tab');await settle();
-  await uv('DirectUV surface');
+  await uv('3D surface');
   assert.equal(await modeControl.inputValue(),'Overlay');
   await uv('Detail');await page.getByLabel('Show UV layer Detail',{exact:true}).click();await settle();
   const pen=async(phase,x,pressure)=>{await canvas.dispatchEvent(`pointer${phase}`,{pointerType:'pen',pointerId:17,isPrimary:true,clientX:box.x+box.width*x,clientY:box.y+box.height/2,pressure});await settle();};

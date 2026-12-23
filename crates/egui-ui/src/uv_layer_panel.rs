@@ -7,6 +7,7 @@ use pentimento_ipc::{
     UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerPaintTarget, UvLayerState,
 };
 
+/// The layer notice is also the paint target's, which the paint panel shows.
 pub(crate) fn show(
     ui: &mut egui::Ui,
     state: &UvLayerState,
@@ -41,9 +42,6 @@ pub(crate) fn show(
                 }
             });
     });
-    if let Some(notice) = &state.notice {
-        ui.label(notice);
-    }
     let ready = !state.active && !state.conflicted && !state.projection_preview;
     if !state.enabled {
         ui.small("Enable to edit independent layers. Existing pixels are preserved and use linear compositing; their appearance may change.");

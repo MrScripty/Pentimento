@@ -13,6 +13,7 @@
 
     let errorMessage = $state('');
     let projectNotice=$state('');
+    let paintNotice: string | null = null;
 
     // Edit mode state
     let editMode = $state<'None' | 'Paint' | 'MeshEdit' | 'Sculpt'>('None');
@@ -54,7 +55,15 @@
                     projectNotice=msg.data.success?msg.data.message:'';
                     if(msg.data.success)errorMessage='';
                     break;
+                case 'PaintBrushStateChanged': {
+                    // A painting refusal is also the panel's notice; both end together.
+                    const notice = msg.data.target?.notice ?? null;
+                    if (paintNotice && paintNotice === errorMessage && notice !== paintNotice) errorMessage = '';
+                    paintNotice = notice;
+                    break;
+                }
                 case 'EditModeChanged':
+                    if (msg.data.mode !== editMode) errorMessage = '';
                     editMode = msg.data.mode;
                     break;
             }

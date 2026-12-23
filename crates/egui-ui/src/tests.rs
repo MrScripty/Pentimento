@@ -353,7 +353,7 @@ fn actual_paint_widgets_route_history_tools_without_optimistic_state() {
         h.snapshot.paint.as_ref().unwrap().settings.blend_mode,
         BlendMode::Normal
     );
-    assert!(h.click("DirectUV surface").iter().any(|c| matches!(
+    assert!(h.click("3D surface").iter().any(|c| matches!(
         c,
         UiToBevy::PaintCommand(PaintCommand::SetTarget {
             target: PaintTarget::DirectUv
@@ -371,7 +371,7 @@ fn active_paint_locks_history_and_target_but_can_cancel() {
     h.snapshot.paint.as_mut().unwrap().target.active = true;
     h.snapshot.paint.as_mut().unwrap().target.mode = PaintTarget::DirectUv;
     assert!(h.click("Undo surface stroke").is_empty());
-    assert!(h.click("DirectUV surface").is_empty());
+    assert!(h.click("3D surface").is_empty());
     assert!(h.click("Eraser").is_empty());
     assert!(
         h.click("Cancel current stroke")
@@ -556,7 +556,7 @@ fn uv_mask_and_history_controls_obey_preview_conflict_and_active_guards() {
         .projection_preview = true;
     assert!(h.click("Paint mask").is_empty());
     assert!(h.click("Undo UV layer edit").is_empty());
-    assert!(h.click("DirectUV surface").is_empty());
+    assert!(h.click("3D surface").is_empty());
     h.snapshot.paint.as_mut().unwrap().target.active = true;
     assert!(
         h.click("Cancel UV preview")
@@ -1103,7 +1103,25 @@ fn startup_exposes_real_paint_creation_and_sculpt_entry_guidance() {
     let mut h = Harness::new();
     let (output, _) = h.frame(vec![]);
     assert!(!visible_text_rects(&output, "Sculpt a mesh").is_empty());
-    assert!(!visible_text_rects(&output, "Select a mesh in the viewport, then press Ctrl+Tab to enter Sculpt. Ctrl+Tab leaves Sculpt.").is_empty());
+    assert!(
+        !visible_text_rects(
+            &output,
+            "Click an object to select it, then choose Sculpt above."
+        )
+        .is_empty()
+    );
+    for (label, mode) in [
+        ("Paint", EditMode::Paint),
+        ("Sculpt", EditMode::Sculpt),
+        ("Edit mesh", EditMode::MeshEdit),
+    ] {
+        assert!(
+            h.click(label)
+                .iter()
+                .any(|c| matches!(c, UiToBevy::SetEditMode { mode: m } if *m == mode))
+        );
+    }
+    assert!(h.click("Object").is_empty(), "already in object mode");
     for _ in 0..2 {
         assert!(h.click("Paint Canvas").iter().any(|c| matches!(
             c,

@@ -5,7 +5,9 @@ use dioxus::prelude::*;
 use pentimento_ipc::{BevyToUi, EditMode, LayerInfo};
 
 use crate::bridge::DioxusBridge;
-use crate::components::{AddObjectMenu, PaintSidePanel, PaintToolbar, SidePanel, Toolbar};
+use crate::components::{
+    AddObjectMenu, PaintSidePanel, PaintToolbar, SculptSidePanel, SidePanel, Toolbar,
+};
 use crate::state::RenderStats;
 
 const APP_CSS: &str = r#"
@@ -123,6 +125,7 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
         let shared = props.bridge.get_shared_state();
         if shared.edit_mode != edit_mode() {
             edit_mode.set(shared.edit_mode);
+            props.bridge.request_brush_state();
         }
     }
 
@@ -204,7 +207,10 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
         let is_z = matches!(&key, Key::Character(c) if c == "z" || c == "Z");
         if mods.ctrl() && !mods.shift() && is_z {
             tracing::info!("Dioxus: Ctrl+Z detected, performing undo");
-            bridge_for_keydown.paint_undo();
+            bridge_for_keydown.undo(edit_mode(), false);
+        }
+        if mods.ctrl() && mods.shift() && is_z {
+            bridge_for_keydown.undo(edit_mode(), true);
         }
     };
 
@@ -267,6 +273,8 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
                         bridge: props.bridge.clone(),
                         layers: paint_layers(),
                     }
+                } else if edit_mode() == EditMode::Sculpt {
+                    SculptSidePanel { bridge: props.bridge.clone() }
                 } else {
                     SidePanel {
                         selected_objects: selected_objects(),
