@@ -22,11 +22,14 @@ use std::collections::BinaryHeap;
 use std::f64::consts::PI;
 
 use crate::surface_mesh::{NO_FACE, SurfaceMesh, SurfacePoint};
+use crate::threads;
 
 /// Above this many nearby triangles the per-vertex solver is accurate and faster.
 const UNFOLD_FACES: usize = 400;
 /// Unfolding work bound; heavily folded geometry falls back to the dense solver.
 const UNFOLD_WINDOWS: usize = 12_000;
+/// Triangles flattened by one thread at a time.
+const FACE_SHARE: usize = 4_000;
 const NONE: u32 = u32::MAX;
 
 /// One flattened view of a triangle. A triangle can have several when more than
@@ -610,25 +613,21 @@ impl PatchSolver {
                     continue;
                 }
                 for (other, target) in [(x, y), (y, x)] {
+                    let limit = self
+                        .known(target)
+                        .map_or(f64::INFINITY, |old| old - self.tolerance);
                     if self.known(other).is_some()
-                        && let Some((d, angle)) = self.advance(frame, v, other, target)
-                        && self
-                            .known(target)
-                            .is_none_or(|old| d < old - self.tolerance)
+                        && let Some((d, angle)) = self.advance(frame, v, other, target, limit)
                     {
                         self.set_polar(target, d, angle);
                     }
                 }
             }
         }
-        for &f in domain.iter().chain([&face]) {
-            // `face` can appear twice; its head is set by the first record.
-            if self.face_head[f as usize] != NONE {
-                continue;
-            }
+        let view = |f: u32| {
             let ids = frame.mesh.triangle(f);
             if ids.iter().any(|v| self.known(*v).is_none()) {
-                continue;
+                return None;
             }
             let distances = ids.map(|v| self.distance[v as usize]);
             let positions =
@@ -640,8 +639,7 @@ impl PatchSolver {
                     positions[e].distance(positions[n])
                         <= 1.6 * world[e].distance(world[n]) + self.tolerance
                 });
-            self.face_head[f as usize] = self.records.len() as u32;
-            self.records.push(PatchFace {
+            Some(PatchFace {
                 face: f,
                 next: NONE,
                 corners: if f == face { corners } else { positions },
@@ -649,8 +647,22 @@ impl PatchSolver {
                     distances,
                     coherent,
                 },
-            });
-            self.faces.push(f);
+            })
+        };
+        let shares: Vec<_> = domain.chunks(FACE_SHARE).collect();
+        let threads = threads::for_work(domain.len(), FACE_SHARE);
+        let mut found = threads::in_order(threads, shares.len(), |i| {
+            shares[i].iter().filter_map(|f| view(*f)).collect()
+        });
+        found.push(Vec::from_iter(view(face)));
+        for view in found.into_iter().flatten() {
+            // `face` can appear twice; its head is set by the first record.
+            let head = &mut self.face_head[view.face as usize];
+            if *head == NONE {
+                *head = self.records.len() as u32;
+                self.faces.push(view.face);
+                self.records.push(view);
+            }
         }
         self.near = domain;
     }
@@ -663,8 +675,9 @@ impl PatchSolver {
     }
 
     /// Polar coordinates of `c` from known `a` and `b` in the same triangle, by
-    /// placing the brush centre in that triangle's plane.
-    fn advance(&self, frame: &Frame, a: u32, b: u32, c: u32) -> Option<(f64, f64)> {
+    /// placing the brush centre in that triangle's plane. None unless `c` comes
+    /// out nearer than `limit`, which is known before the costly angles are.
+    fn advance(&self, frame: &Frame, a: u32, b: u32, c: u32, limit: f64) -> Option<(f64, f64)> {
         let (pa, pb, pc) = (frame.vertex(a), frame.vertex(b), frame.vertex(c));
         let (ra, rb) = (self.distance[a as usize], self.distance[b as usize]);
         let (ta, tb) = (self.angle[a as usize], self.angle[b as usize]);
@@ -684,10 +697,12 @@ impl PatchSolver {
             sx
         };
         if crossing <= 0.0 {
-            return Some((ra + ac.length(), ta));
+            let d = ra + ac.length();
+            return (d < limit).then_some((d, ta));
         }
         if crossing >= e {
-            return Some((rb + (pc - pb).length(), tb));
+            let d = rb + (pc - pb).length();
+            return (d < limit).then_some((d, tb));
         }
         let source = DVec2::new(sx, -sy);
         let (va, vb, vc) = (
@@ -695,6 +710,10 @@ impl PatchSolver {
             DVec2::new(e, 0.0) - source,
             DVec2::new(cx, cy) - source,
         );
+        let distance = vc.length();
+        if distance >= limit {
+            return None;
+        }
         let full = va.angle_to(vb).abs();
         let part = va.angle_to(vc).abs();
         let weight = if full > 1.0e-9 {
@@ -706,7 +725,7 @@ impl PatchSolver {
         if delta > PI {
             delta -= 2.0 * PI;
         }
-        Some((vc.length(), ta + weight * delta))
+        Some((distance, ta + weight * delta))
     }
 }
 

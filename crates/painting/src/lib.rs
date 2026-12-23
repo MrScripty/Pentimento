@@ -37,6 +37,7 @@ pub mod surface_brush;
 pub mod surface_fill;
 pub mod surface_mesh;
 mod surface_patch;
+mod threads;
 pub mod tiles;
 pub mod tip;
 pub mod types;

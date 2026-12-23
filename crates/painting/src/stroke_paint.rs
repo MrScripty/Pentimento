@@ -7,9 +7,11 @@
 
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 use crate::blend::{LayerBlend, blend_inside, blend_over};
 use crate::material::MaterialPaint;
+use crate::threads;
 use crate::tiles::TiledSurface;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +105,8 @@ impl StrokeStyle {
 const BLOCK: u32 = 32;
 const BLOCK_TEXELS: usize = (BLOCK * BLOCK) as usize;
 const NONE: u32 = u32::MAX;
+/// Texels under a dab from which another thread pays for itself.
+const PARALLEL_TEXELS: usize = 30_000;
 
 /// Texels as they were before the stroke, with the paint it has laid since.
 struct Block {
@@ -110,6 +114,33 @@ struct Block {
     before: Vec<[f32; 4]>,
     /// Associated colour; empty for effects that rework pixels in place.
     laid: Vec<[f32; 4]>,
+}
+
+impl Block {
+    /// Lay `amount` of a colour on one texel and return what it then shows. The
+    /// colour is associated: its alpha scales the amount too.
+    fn add(&mut self, offset: usize, c: [f32; 4], amount: f32, style: &StrokeStyle) -> [f32; 4] {
+        let laid = &mut self.laid[offset];
+        let rest = 1.0 - amount * c[3];
+        for i in 0..4 {
+            laid[i] = c[i] * amount + laid[i] * rest;
+        }
+        let before = self.before[offset];
+        let shown = laid.map(|v| v * style.opacity);
+        if !style.color {
+            before
+        } else if style.effect == BrushEffect::Erase {
+            if style.alpha_lock {
+                before
+            } else {
+                before.map(|v| v * (1.0 - shown[3]).max(0.0))
+            }
+        } else if style.alpha_lock {
+            blend_inside(shown, before, style.blend)
+        } else {
+            blend_over(shown, before, style.blend)
+        }
+    }
 }
 
 /// State of the stroke in progress. Memory follows the area painted.
@@ -249,40 +280,72 @@ impl StrokePaint {
         target: &mut TiledSurface,
         texels: &[BrushTexel],
         flow: f32,
-        color: impl Fn(Vec2) -> Option<[f32; 4]>,
+        color: impl Fn(Vec2) -> Option<[f32; 4]> + Sync,
     ) {
         let style = self.style;
         let mut marked = NONE;
-        for t in texels {
-            let amount = (t.coverage * flow).clamp(0.0, 1.0);
-            // Colour comes back associated: its alpha scales the amount too.
-            let Some(c) = (amount > 0.0).then(|| color(t.position)).flatten() else {
-                continue;
-            };
-            let (block, offset) = self.block(t.index, target.surface().pixels());
-            let block = &mut self.blocks[block];
-            let laid = &mut block.laid[offset];
-            let rest = 1.0 - amount * c[3];
-            for i in 0..4 {
-                laid[i] = c[i] * amount + laid[i] * rest;
+        let amount = |t: &BrushTexel| (t.coverage * flow).clamp(0.0, 1.0);
+        let threads = threads::for_work(texels.len(), PARALLEL_TEXELS);
+        if threads == 1 {
+            for t in texels {
+                let amount = amount(t);
+                let Some(c) = (amount > 0.0).then(|| color(t.position)).flatten() else {
+                    continue;
+                };
+                let (block, offset) = self.block(t.index, target.surface().pixels());
+                let out = self.blocks[block].add(offset, c, amount, &style);
+                write(target, t.index, out, &mut marked);
             }
-            let before = block.before[offset];
-            let shown = laid.map(|v| v * style.opacity);
-            let out = if !style.color {
-                before
-            } else if style.effect == BrushEffect::Erase {
-                if style.alpha_lock {
-                    before
-                } else {
-                    before.map(|v| v * (1.0 - shown[3]).max(0.0))
-                }
-            } else if style.alpha_lock {
-                blend_inside(shown, before, style.blend)
-            } else {
-                blend_over(shown, before, style.blend)
-            };
-            write(target, t.index, out, &mut marked);
+            return;
         }
+        // Rows of blocks share no texel, so each can be painted by itself.
+        struct Row<'a> {
+            texels: Vec<BrushTexel>,
+            blocks: Vec<Option<&'a mut Block>>,
+            pixels: &'a mut [[f32; 4]],
+        }
+        let (width, across) = (self.width, self.width.div_ceil(BLOCK));
+        let mut by_row = vec![Vec::new(); self.height.div_ceil(BLOCK) as usize];
+        for t in texels.iter().filter(|t| amount(t) > 0.0) {
+            self.block(t.index, target.surface().pixels());
+            mark(target, t.index, &mut marked);
+            by_row[(t.index / width / BLOCK) as usize].push(*t);
+        }
+        let pixels = target.surface_mut().pixels_mut();
+        let mut rows: Vec<_> = by_row
+            .into_iter()
+            .zip(pixels.chunks_mut((width * BLOCK) as usize))
+            .map(|(texels, pixels)| Row {
+                texels,
+                blocks: (0..across).map(|_| None).collect(),
+                pixels,
+            })
+            .collect();
+        for block in &mut self.blocks {
+            let index = block.index;
+            rows[(index / across) as usize].blocks[(index % across) as usize] = Some(block);
+        }
+        rows.retain(|row| !row.texels.is_empty());
+        let rows: Vec<_> = rows.into_iter().map(Mutex::new).collect();
+        threads::in_order(threads, rows.len(), |i| {
+            let mut row = rows[i].lock().expect("each row is painted once");
+            let Row {
+                texels,
+                blocks,
+                pixels,
+            } = &mut *row;
+            for t in texels {
+                let Some(c) = color(t.position) else {
+                    continue;
+                };
+                let (x, y) = (t.index % width, t.index / width % BLOCK);
+                if let Some(block) = &mut blocks[(x / BLOCK) as usize] {
+                    let offset = (y * BLOCK + x % BLOCK) as usize;
+                    let out = block.add(offset, c, amount(t), &style);
+                    pixels[(y * width + x) as usize] = associated(out);
+                }
+            }
+        });
     }
 
     /// Change existing texels in place.
@@ -468,17 +531,26 @@ fn same_bits(a: &[[f32; 4]], b: &[[f32; 4]]) -> bool {
     bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
 }
 
-/// Store an associated colour, keeping it one: roundoff must not leave the range.
-/// `marked` remembers the last tile flagged, since neighbours share theirs.
-fn write(target: &mut TiledSurface, texel: u32, color: [f32; 4], marked: &mut u32) {
+/// An associated colour kept one: roundoff must not leave the range.
+fn associated(color: [f32; 4]) -> [f32; 4] {
     let alpha = color[3].clamp(0.0, 1.0);
-    let width = target.surface().width;
-    target.surface_mut().pixels_mut()[texel as usize] = [
+    [
         color[0].clamp(0.0, alpha),
         color[1].clamp(0.0, alpha),
         color[2].clamp(0.0, alpha),
         alpha,
-    ];
+    ]
+}
+
+fn write(target: &mut TiledSurface, texel: u32, color: [f32; 4], marked: &mut u32) {
+    target.surface_mut().pixels_mut()[texel as usize] = associated(color);
+    mark(target, texel, marked);
+}
+
+/// Flag the texel's tile as changed. `marked` remembers the last tile flagged,
+/// since neighbours share theirs.
+fn mark(target: &mut TiledSurface, texel: u32, marked: &mut u32) {
+    let width = target.surface().width;
     let (x, y, size) = (texel % width, texel / width, target.tile_size());
     let tile = y / size * width.div_ceil(size) + x / size;
     if *marked != tile {
@@ -695,6 +767,38 @@ mod tests {
     }
     fn valid(target: &TiledSurface) -> bool {
         crate::uv_layers::valid_uv_pixels(target.surface().pixels(), (SIZE * SIZE) as usize)
+    }
+
+    #[test]
+    fn a_dab_laid_by_many_threads_equals_one_laid_in_parts() {
+        const WIDE: u32 = 300;
+        let texels: Vec<_> = (0..WIDE * WIDE)
+            .map(|index| BrushTexel {
+                index,
+                coverage: (index % 7) as f32 / 6.0,
+                position: Vec2::ZERO,
+            })
+            .collect();
+        assert!(texels.len() > PARALLEL_TEXELS);
+        for effect in [BrushEffect::Paint, BrushEffect::Erase] {
+            let paint = |share: usize| {
+                let mut target = TiledSurface::new(WIDE, WIDE, 64);
+                target.surface_mut().pixels_mut().fill([0.1, 0.3, 0.2, 0.6]);
+                let mut paint = StrokePaint::default();
+                let style = StrokeStyle {
+                    effect,
+                    opacity: 0.8,
+                    ..Default::default()
+                };
+                paint.begin(style, WIDE, WIDE);
+                for part in texels.chunks(share).chain(texels.chunks(share)) {
+                    paint.dab(&mut target, part, [0.9, 0.2, 0.4, 1.0], 0.5, 0, &[]);
+                }
+                target
+            };
+            let (whole, parts) = (paint(texels.len()), paint(1_000));
+            assert!(whole.surface().pixels() == parts.surface().pixels());
+        }
     }
 
     #[test]

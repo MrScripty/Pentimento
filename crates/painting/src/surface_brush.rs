@@ -12,6 +12,7 @@ use crate::brush::BrushPreset;
 use crate::stroke_paint::BrushTexel;
 use crate::surface_mesh::{NO_FACE, SurfaceMesh, SurfacePoint};
 use crate::surface_patch::PatchSolver;
+use crate::threads;
 use crate::tip::{BrushRandom, DabShape, DabVariation, grain};
 
 /// Scene units per unit of brush size. One scene unit is a metre, so brush sizes
@@ -250,7 +251,7 @@ pub struct SurfaceBrush {
 }
 
 /// Rough cost of a dab in texel visits above which threads pay for themselves.
-const PARALLEL_WORK: f64 = 40_000.0;
+const PARALLEL_WORK: usize = 40_000;
 
 impl SurfaceBrush {
     /// Texels covered by a dab. Each appears once even if charts overlap.
@@ -285,46 +286,20 @@ impl SurfaceBrush {
         let area = std::f64::consts::PI * (dab.radius as f64).powi(2);
         let texel = texel_size(atlas, linear, dab.center.face).unwrap_or(f64::INFINITY);
         let work = area / (texel * texel) + faces.len() as f64 * 8.0;
-        let threads = if work < PARALLEL_WORK {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min((work / PARALLEL_WORK) as usize + 1)
-                .min(8)
-        };
+        let threads = threads::for_work(work as usize, PARALLEL_WORK);
         if threads == 1 {
             rasterize(atlas, solver, linear, dab, faces, &mut merge);
         } else {
             // Small shares keep one crowded chart from holding up the rest.
-            let share = faces.len().div_ceil(threads * 4).max(1);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let found: Vec<Vec<BrushTexel>> = std::thread::scope(|scope| {
-                let workers: Vec<_> = (0..threads)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut out = Vec::new();
-                            loop {
-                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(part) = faces.chunks(share).nth(i) else {
-                                    break out;
-                                };
-                                rasterize(atlas, solver, linear, dab, part, &mut |t| out.push(t));
-                            }
-                        })
-                    })
-                    .collect();
-                workers
-                    .into_iter()
-                    .map(|w| w.join().expect("brush rasterizer panicked"))
-                    .collect()
+            let shares: Vec<_> = faces
+                .chunks(faces.len().div_ceil(threads * 4).max(1))
+                .collect();
+            let found = threads::in_order(threads, shares.len(), |i| {
+                let mut out = Vec::new();
+                rasterize(atlas, solver, linear, dab, shares[i], &mut |t| out.push(t));
+                out
             });
             found.into_iter().flatten().for_each(merge);
-            // Thread timing must not reach the result.
-            texels.sort_unstable_by_key(|t| t.index);
-            for (i, t) in texels.iter().enumerate() {
-                slots[t.index as usize] = i as u32 + 1;
-            }
         }
         &self.texels
     }
@@ -942,7 +917,7 @@ mod tests {
         let big = dab(at(&mesh, Vec3::new(0.2, 0.3, 0.4)), 0.4);
         let mut brush = SurfaceBrush::default();
         let together = brush.cover(&atlas, Mat3::IDENTITY, &big).to_vec();
-        assert!(together.len() > PARALLEL_WORK as usize);
+        assert!(together.len() > PARALLEL_WORK);
         let mut alone = std::collections::HashMap::new();
         rasterize(
             &atlas,
@@ -1053,12 +1028,23 @@ mod tests {
                     })
                     .collect();
                 brush.apply(&atlas, &dabs[0], &mut target);
+                let (mut solve, mut cover) = (0.0, 0.0);
+                for d in &dabs {
+                    let start = Instant::now();
+                    let reach = d.radius * d.shape.reach() * 1.05;
+                    let solver = &mut brush.brush.solver;
+                    solver.solve(&mesh, Mat3::IDENTITY, &d.center, reach, d.axis);
+                    solve += start.elapsed().as_secs_f64() * 1000.0 / dabs.len() as f64;
+                    let start = Instant::now();
+                    brush.brush.cover(&atlas, Mat3::IDENTITY, d);
+                    cover += start.elapsed().as_secs_f64() * 1000.0 / dabs.len() as f64;
+                }
                 let start = Instant::now();
                 for d in &dabs {
                     brush.apply(&atlas, d, &mut target);
                 }
                 println!(
-                    "surface_dab,faces={name},radius={radius},ms_per_dab={:.4},atlas_build_ms={:.1}",
+                    "surface_dab,faces={name},radius={radius},ms_per_dab={:.4},solve={solve:.3},solve_and_cover={cover:.3},atlas_build_ms={:.1}",
                     start.elapsed().as_secs_f64() * 1000.0 / dabs.len() as f64,
                     built.as_secs_f64() * 1000.0
                 );
