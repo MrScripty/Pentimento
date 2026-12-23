@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::commands::{
     AddPaintCanvasRequest, CameraCommand, ColorSampleSource, EditMode, GizmoCommand, GizmoMode,
     LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ObjectCommand,
-    PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintTargetState, SculptBrushSettings,
-    SculptCommand,
+    PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintTargetState, SculptAlphaInfo,
+    SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptToolInfo,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -127,6 +127,13 @@ pub enum BevyToUi {
     /// None means sculpting is unavailable in this build.
     SculptBrushStateChanged {
         settings: Option<SculptBrushSettings>,
+    },
+    /// Size and state of the sculpted object; None outside sculpt mode.
+    SculptMeshChanged { mesh: Option<SculptMeshInfo> },
+    /// Tools this build offers. Sent on request, before the brush states.
+    ToolCatalog {
+        sculpt_tools: Vec<SculptToolInfo>,
+        sculpt_alphas: Vec<SculptAlphaInfo>,
     },
     /// Device-local named presets; paint and sculpt IDs are separate namespaces.
     SavedBrushPresetsChanged {

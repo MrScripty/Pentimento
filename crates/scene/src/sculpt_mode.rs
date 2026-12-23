@@ -3771,7 +3771,33 @@ pub(crate) fn sculpt_snapshot(state: &SculptState) -> SculptBrushSettings {
             FalloffCurve::Constant => SculptFalloff::Constant,
             FalloffCurve::Sphere => SculptFalloff::Sphere,
         },
+        spacing: configured_sculpt_preset(state).spacing,
+        subtract: false,
+        symmetry: [false; 3],
+        stabilizer: 0.0,
+        front_faces_only: false,
+        pressure_size: false,
+        pressure_strength: true,
+        alpha: Default::default(),
+        detail: Default::default(),
+        shading: Default::default(),
+        wireframe: false,
     }
+}
+
+/// Engine tool of a shelf tool; None while the engine lacks it.
+fn engine_tool(tool: SculptTool) -> Option<DeformationType> {
+    Some(match tool {
+        SculptTool::Push => DeformationType::Push,
+        SculptTool::Pull => DeformationType::Pull,
+        SculptTool::Grab => DeformationType::Grab,
+        SculptTool::Smooth => DeformationType::Smooth,
+        SculptTool::Flatten => DeformationType::Flatten,
+        SculptTool::Inflate => DeformationType::Inflate,
+        SculptTool::Pinch => DeformationType::Pinch,
+        SculptTool::Crease => DeformationType::Crease,
+        _ => return None,
+    })
 }
 
 fn sculpt_preset(tool: DeformationType) -> BrushPreset {
@@ -3807,16 +3833,8 @@ pub(crate) fn preset_from_saved_settings(
     autosmooth_override: Option<f32>,
 ) -> Result<BrushPreset, String> {
     let mut candidate = SculptState::default();
-    candidate.deformation_type = match settings.tool {
-        SculptTool::Push => DeformationType::Push,
-        SculptTool::Pull => DeformationType::Pull,
-        SculptTool::Grab => DeformationType::Grab,
-        SculptTool::Smooth => DeformationType::Smooth,
-        SculptTool::Flatten => DeformationType::Flatten,
-        SculptTool::Inflate => DeformationType::Inflate,
-        SculptTool::Pinch => DeformationType::Pinch,
-        SculptTool::Crease => DeformationType::Crease,
-    };
+    candidate.deformation_type =
+        engine_tool(settings.tool).ok_or("This sculpt tool is unavailable.")?;
     candidate.brush_radius = settings.radius;
     candidate.brush_strength = settings.strength;
     candidate.brush_hardness = settings.hardness;
@@ -3909,15 +3927,9 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
     };
     match command {
         SculptCommand::SetTool { tool } => {
-            state.deformation_type = match tool {
-                SculptTool::Push => DeformationType::Push,
-                SculptTool::Pull => DeformationType::Pull,
-                SculptTool::Grab => DeformationType::Grab,
-                SculptTool::Smooth => DeformationType::Smooth,
-                SculptTool::Flatten => DeformationType::Flatten,
-                SculptTool::Inflate => DeformationType::Inflate,
-                SculptTool::Pinch => DeformationType::Pinch,
-                SculptTool::Crease => DeformationType::Crease,
+            state.deformation_type = match engine_tool(*tool) {
+                Some(tool) => tool,
+                None => return,
             }
         }
         SculptCommand::SetRadius { radius } if radius.is_finite() => {

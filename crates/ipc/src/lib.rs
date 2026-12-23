@@ -27,9 +27,10 @@ pub use commands::{
     AddPaintCanvasRequest, BlendMode, CameraCommand, ColorSampleSource, CoordinateSpace, EditMode,
     GizmoAxis, GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool,
     MeshSelectionMode, ObjectCommand, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
-    PaintTarget, PaintTargetState, SculptBrushSettings, SculptCommand, SculptFalloff, SculptTool,
-    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerPaintTarget, UvLayerState,
-    UvReceiverInfo,
+    PaintTarget, PaintTargetState, SculptAlpha, SculptAlphaInfo, SculptAxis, SculptBrushSettings,
+    SculptCommand, SculptDetail, SculptFalloff, SculptFilter, SculptMeshInfo, SculptOperation,
+    SculptShading, SculptTool, SculptToolGroup, SculptToolInfo, UvLayerBlendMode, UvLayerCommand,
+    UvLayerInfo, UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
 };
 
 // Input types
