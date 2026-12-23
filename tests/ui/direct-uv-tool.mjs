@@ -102,20 +102,23 @@ try {
     const input = page.getByRole('spinbutton', { name: label, exact: true });
     await input.fill(String(value)); await input.press('Tab'); await settle();
   };
-  await page.getByRole('button', { name: '3D surface', exact: true }).click();
-  await settle(); await page.getByRole('heading', { name: '3D surface paint', exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Sample canvas color', exact: true }).count(), 0);
-  await field('Radius value', 5); await field('Opacity value', 45);
-  await field('Hardness / falloff value', 70); await field('Dab spacing value', 15);
+  // One pair of history buttons serves whatever is being painted.
+  const press = async name => { await page.getByRole('button', { name, exact: true }).click(); await settle(); };
+  const pick = async (menu, option) => { await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).click(); await page.getByRole('option', { name: option, exact: true }).click(); await settle(); };
+  const chosen = async menu => (await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).getAttribute('aria-label')).slice(menu.length + 2);
+  await press('3D surface');
+  assert.equal(await page.getByRole('button', { name: '3D surface', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByRole('button', { name: 'Project onto objects', exact: true }).count(), 0);
+  await press('Brush settings');
+  await field('Size value', 10); await field('Opacity value', 45);
+  await field('Hardness value', 70); await field('Spacing value', 15);
   const color = async hex => { const input = page.getByLabel('Hex color', { exact: true }); await input.fill(hex); await input.press('Tab'); await settle(); };
   await color('#ff5522');
-  await page.getByLabel('Paint preset name', { exact: true }).fill('DirectUV layered tip');
-  await page.getByRole('button', { name: 'Save paint brush', exact: true }).click(); await settle();
-  await field('Radius value', 8);
-  await page.getByLabel('Saved paint brushes', { exact: true }).selectOption({ label: 'DirectUV layered tip' });
-  await page.getByRole('button', { name: 'Use paint brush', exact: true }).click(); await settle();
-  assert.equal(await page.getByRole('spinbutton', { name: 'Radius value', exact: true }).inputValue(), '5');
-  await page.getByRole('heading',{name:'3D surface paint',exact:true}).scrollIntoViewIfNeeded();
+  await press('Save this brush');
+  await page.getByLabel('Brush name', { exact: true }).fill('DirectUV layered tip'); await page.keyboard.press('Enter'); await settle();
+  await field('Size value', 16);
+  await press('DirectUV layered tip');
+  assert.equal(await page.getByRole('spinbutton', { name: 'Size value', exact: true }).inputValue(), '10');
   await page.screenshot({path:`${output}/directuv-mode-brush.jpg`,type:'jpeg',quality:85});
   const canvas = page.locator('#qualified-texture');
   const box = await canvas.boundingBox();
@@ -125,23 +128,17 @@ try {
   assert.notDeepEqual(one.bits, baseline.bits); assert.equal(last.undo, 1);
   await color('#2255ff'); await stroke(); const two = await checkpoint();
   assert.notDeepEqual(two.bits, one.bits); assert.equal(last.undo, 2);
-  await page.getByRole('button', { name: 'Undo surface stroke', exact: true }).click(); equal(await checkpoint(), one);
-  await page.getByRole('button', { name: 'Redo surface stroke', exact: true }).click(); equal(await checkpoint(), two);
+  await press('Undo'); equal(await checkpoint(), one);
+  await press('Redo'); equal(await checkpoint(), two);
   await canvas.focus(); await page.keyboard.press('Control+z'); equal(await checkpoint(), one);
   await page.keyboard.press('Control+Shift+z'); equal(await checkpoint(), two);
   await move(.45); await page.mouse.down(); await move(.55); await settle();
-  for (const name of ['Canvas','3D surface','Brush','Eraser','Undo surface stroke','Redo surface stroke','Save paint brush','Use paint brush']) {
+  for (const name of ['Canvas','3D surface','Brush','Eraser','Undo','Redo','Save this brush','DirectUV layered tip','New layer','Swap colors']) {
     assert.equal(await page.getByRole('button',{name,exact:true}).isDisabled(),true,`${name} locked during actual stroke`);
   }
-  for (const name of ['Brush preset','Saved paint brushes','Hex color']) assert.equal(await page.getByLabel(name,{exact:true}).isDisabled(),true);
-  for (const name of ['Radius value','Opacity value','Hardness / falloff value','Dab spacing value']) assert.equal(await page.getByRole('spinbutton',{name,exact:true}).isDisabled(),true);
-  for (const id of ['paint-radius','paint-opacity','paint-hardness','paint-spacing','paint-color']) assert.equal(await page.locator(`#${id}`).isDisabled(),true);
-  assert.equal(await page.getByRole('button',{name:'Cancel current stroke',exact:true}).isDisabled(),false);
+  for (const name of ['Hex color']) assert.equal(await page.getByLabel(name,{exact:true}).isDisabled(),true);
+  for (const name of ['Size value','Opacity value','Hardness value','Spacing value']) assert.equal(await page.getByRole('spinbutton',{name,exact:true}).isDisabled(),true);
   await page.keyboard.press('Escape'); await page.mouse.up(); equal(await checkpoint(), two); assert.equal(last.undo, 2);
-  await move(.45); await page.mouse.down(); await move(.55); await settle();
-  // Activate the real Cancel control without leaving the scene with the held pointer.
-  await page.getByRole('button', { name: 'Cancel current stroke', exact: true }).focus();
-  await page.keyboard.press('Enter'); await page.mouse.up(); equal(await checkpoint(), two);
   const file = () => page.getByRole('button', { name: 'File', exact: true }).click();
   await file(); await page.getByRole('menuitem', { name: 'Save', exact: true }).click();
   await page.getByLabel('Absolute local file path').fill(first.project_path);
@@ -157,7 +154,7 @@ try {
   await page.getByRole('button', { name: '3D surface', exact: true }).click(); await settle();
   equal(await checkpoint(), two); await stroke(); const reopened = await checkpoint();
   assert.notDeepEqual(reopened.bits, two.bits); assert.equal(last.undo, 1);
-  await page.getByRole('button', { name: 'Undo surface stroke', exact: true }).click(); equal(await checkpoint(), two);
+  await press('Undo'); equal(await checkpoint(), two);
   await page.screenshot({ path: `${output}/directuv-reopened-undo.jpg`, type: 'jpeg', quality: 85 });
   const penChecks = [];
   if (first.native_input_forwarding) {
@@ -166,13 +163,12 @@ try {
       await settle();
     };
     await pen('down',.4,.25);
-    assert.equal(await page.getByRole('button',{name:'Cancel current stroke',exact:true}).isDisabled(),false);
-    await pen('move',.5,.5); await pen('up',.6,.7); const penOne=await checkpoint();
+      await pen('move',.5,.5); await pen('up',.6,.7); const penOne=await checkpoint();
     assert.notDeepEqual(penOne.bits,two.bits); assert.equal(last.undo,1); assert.equal(last.redo,0);
     await color('#00cc99'); await pen('down',.4,.5); await pen('move',.5,.8); await pen('up',.6,.8); const penTwo=await checkpoint();
     assert.notDeepEqual(penTwo.bits,penOne.bits); assert.equal(last.undo,2);
-    await page.getByRole('button',{name:'Undo surface stroke',exact:true}).click(); equal(await checkpoint(),penOne);
-    await page.getByRole('button',{name:'Redo surface stroke',exact:true}).click(); equal(await checkpoint(),penTwo);
+    await press('Undo'); equal(await checkpoint(),penOne);
+    await press('Redo'); equal(await checkpoint(),penTwo);
     await pen('down',.45,.7); await pen('move',.55,.8); await pen('cancel',.55,0.); equal(await checkpoint(),penTwo); assert.equal(last.undo,2);
     await page.screenshot({path:`${output}/directuv-native-pen-history.jpg`,type:'jpeg',quality:85});
     penChecks.push('native-app-held-pressure-contact','native-app-layered-pen-Undo-Redo','native-app-pointercancel');
@@ -180,7 +176,7 @@ try {
   assert.deepEqual(errors, []);
   const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   const report = { status: 'passed', qualification: first.native_input_forwarding ? 'real Svelte controls and DOM pointer samples, existing native app UI dispatcher and input forwarding, recording CompositeBackend, production CPU image assets and owned file I/O' : 'real Svelte controls, shared scene dispatcher, production Bevy window input and CPU image assets, owned file I/O', native_cef_gpu: false, native_input_forwarding: !!first.native_input_forwarding,
-    checks: [...penChecks, 'supported-mode', 'shared-brush-settings-and-catalog', 'two-layered-strokes', 'exact-float-and-display-Undo-Redo', 'chronological-keyboard-history', 'Escape-cancel', 'Cancel-control', 'active-control-gating', 'owned-save-open', 'fresh-history-and-post-open-edit'],
+    checks: [...penChecks, 'supported-mode', 'shared-brush-settings-and-catalog', 'two-layered-strokes', 'exact-float-and-display-Undo-Redo', 'chronological-keyboard-history', 'Escape-cancel', 'active-control-gating', 'owned-save-open', 'fresh-history-and-post-open-edit'],
     baseline: hash(baseline), first_stroke: hash(one), layered: hash(two), reopened_stroke: hash(reopened) };
   await writeFile(`${output}/browser-directuv-report.json`, `${JSON.stringify(report, null, 2)}\n`);
   console.log(JSON.stringify(report));

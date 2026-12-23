@@ -57,6 +57,9 @@ export type BevyToUi =
     | { type: 'PaintBrushStateChanged'; data: { settings: PaintBrushSettings; presets: PaintBrushPresetInfo[]; can_undo: boolean; can_redo: boolean; source_visible: boolean; target?: PaintTargetState } }
     | { type: 'SculptBrushStateChanged'; data: { settings: SculptBrushSettings | null } }
     | { type: 'SculptHistoryChanged'; data: SculptHistoryState }
+    | { type: 'SculptMeshChanged'; data: { mesh: SculptMeshInfo | null } }
+    | { type: 'ToolCatalog'; data: ToolCatalog }
+    | { type: 'BrushPreviews'; data: BrushPreviews }
     | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
@@ -276,6 +279,9 @@ export interface LayerInfo {
     visible: boolean;
     opacity: number;
     is_active: boolean;
+    blend_mode: LayerBlendMode;
+    locked: boolean;
+    alpha_locked: boolean;
 }
 
 export type GizmoCommand =
@@ -291,16 +297,19 @@ export interface PaintTargetState {
     pending_bytes: number; limit_bytes: number; evicted_strokes: number; uv_layers?: UvLayerState;
 }
 
-export type UvLayerBlendMode = 'Normal' | 'Multiply' | 'Screen' | 'Overlay';
+export type LayerBlendMode = 'Normal' | 'Multiply' | 'Screen' | 'Overlay' | 'Darken' | 'Lighten'
+    | 'ColorDodge' | 'ColorBurn' | 'HardLight' | 'SoftLight' | 'Difference' | 'Exclusion' | 'Add'
+    | 'Subtract' | 'Hue' | 'Saturation' | 'Color' | 'Luminosity';
 export type UvLayerPaintTarget = 'Color' | 'Mask';
-export interface UvLayerInfo { id:number; name:string; visible:boolean; opacity:number; locked:boolean; is_active:boolean; blend_mode:UvLayerBlendMode; has_mask:boolean; mask_enabled:boolean; paint_target:UvLayerPaintTarget }
-export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
+export interface UvLayerInfo { id:number; name:string; visible:boolean; opacity:number; locked:boolean; alpha_locked:boolean; is_active:boolean; blend_mode:LayerBlendMode; has_mask:boolean; mask_enabled:boolean; paint_target:UvLayerPaintTarget }
+export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; size:[number,number]; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
 export type UvLayerCommand = 'Enable' | 'Undo' | 'Redo'
     | {SelectReceiver:{mesh_id:number}} | {Create:{name:string}} | {Duplicate:{layer_id:number}}
     | {Delete:{layer_id:number}} | {Select:{layer_id:number}} | {Rename:{layer_id:number;name:string}}
     | {Reorder:{layer_id:number;new_index:number}} | {Visible:{layer_id:number;visible:boolean}}
     | {Opacity:{layer_id:number;opacity:number}} | {Lock:{layer_id:number;locked:boolean}}
-    | {BlendMode:{layer_id:number;mode:UvLayerBlendMode}}
+    | {AlphaLock:{layer_id:number;locked:boolean}} | {MergeDown:{layer_id:number}}
+    | {BlendMode:{layer_id:number;mode:LayerBlendMode}}
     | {AddMask:{layer_id:number}} | {RemoveMask:{layer_id:number}}
     | {MaskEnabled:{layer_id:number;enabled:boolean}} | {PaintTarget:{layer_id:number;target:UvLayerPaintTarget}};
 export type PaintCommand =
@@ -316,6 +325,17 @@ export type PaintCommand =
     | { SetBrushHardness: { hardness: number } }
     | { SetBrushSpacing: { spacing: number } }
     | { SetBlendMode: { mode: 'Normal' | 'Erase' } }
+    | { SelectTool: { tool: PaintTool } }
+    | { SetDynamics: { dynamics: PaintDynamics } }
+    | { SetBrushBlend: { mode: LayerBlendMode } }
+    | { SetSecondaryColor: { color: Rgba } }
+    | 'SwapColors'
+    | { SetSymmetry: { axes: Axes } }
+    | { SetStabilizer: { amount: number } }
+    | { SetFill: { fill: PaintFillSettings } }
+    | { SetMaterial: { material: PaintMaterial } }
+    | { Operation: { operation: PaintOperation } }
+    | { ExportImages: { folder: string } }
     | { SelectBrushPreset: { preset_id: number } }
     | { SaveBrushPreset: { name: string } }
     | { SelectSavedBrushPreset: { preset_id: number } }
@@ -330,7 +350,68 @@ export type PaintCommand =
     | { SetLayerVisibility: { layer_id: number; visible: boolean } }
     | { SetLayerOpacity: { layer_id: number; opacity: number } }
     | { ReorderLayer: { layer_id: number; new_index: number } }
-    | { RenameLayer: { layer_id: number; name: string } };
+    | { RenameLayer: { layer_id: number; name: string } }
+    | { DuplicateLayer: { layer_id: number } }
+    | { MergeLayerDown: { layer_id: number } }
+    | { SetLayerBlend: { layer_id: number; mode: LayerBlendMode } }
+    | { SetLayerLock: { layer_id: number; locked: boolean } }
+    | { SetLayerAlphaLock: { layer_id: number; locked: boolean } };
+
+export type Rgba = [number, number, number, number];
+export type Axes = [boolean, boolean, boolean];
+export type PaintTool = 'Brush' | 'Eraser' | 'Smudge' | 'Blur' | 'Sharpen' | 'Clone' | 'Dodge'
+    | 'Burn' | 'Fill' | 'Gradient' | 'Picker';
+export type PaintTip = 'Round' | 'Square' | 'Bristle' | 'Chalk' | 'Charcoal' | 'Sponge' | 'Cloud'
+    | 'Spray' | 'Splatter';
+/** How the brush varies along a stroke. Fractions run from 0 to 1. */
+export interface PaintDynamics {
+    tip: PaintTip; flow: number; angle: number; follow_path: boolean; roundness: number;
+    size_jitter: number; flow_jitter: number; angle_jitter: number; color_jitter: number;
+    scatter: number; pressure_size: boolean; pressure_flow: boolean; grain: number; grain_scale: number;
+}
+export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null }
+export type PaintFillArea = 'Similar' | 'Everything' | 'Face' | 'Part' | 'Island';
+export interface PaintFillSettings { area: PaintFillArea; tolerance: number; sample_all: boolean; radial: boolean; fade: boolean }
+export interface PaintToolSettings {
+    tool: PaintTool; secondary: Rgba; blend: LayerBlendMode; symmetry: Axes; stabilizer: number;
+    fill: PaintFillSettings; material: PaintMaterial; clone_source: boolean;
+}
+export type PaintFilter = 'Invert'
+    | { BrightnessContrast: { brightness: number; contrast: number } }
+    | { HueSaturation: { hue: number; saturation: number; lightness: number } }
+    | { Levels: { black: number; white: number; gamma: number } }
+    | { Blur: { radius: number } }
+    | { Sharpen: { amount: number; radius: number } }
+    | { Noise: { amount: number; size: number } }
+    | { Posterize: { steps: number } };
+export type SurfaceMaskKind = 'Edges' | 'Cavities' | 'Top' | 'Height' | 'Noise';
+export interface SurfaceMaskSettings { kind: SurfaceMaskKind; size: number; amount: number; contrast: number; breakup: number; invert: boolean }
+export type PaintOperation = 'Clear' | 'FillLayer'
+    | { Filter: { filter: PaintFilter } }
+    | { FillSurface: { mask: SurfaceMaskSettings } }
+    | { MaskSurface: { mask: SurfaceMaskSettings } }
+    | { Resize: { size: number } };
+
+/** One tool of a strip. `icon` is SVG path data in a 24 by 24 box. */
+export interface ToolInfo<Tool extends string, Group extends string> {
+    tool: Tool; label: string; hint: string; group: Group; shortcut: string | null; icon: string;
+}
+export type PaintToolInfo = ToolInfo<PaintTool, 'Paint' | 'Retouch' | 'Fill' | 'Sample'>;
+export type SculptToolInfo = ToolInfo<SculptTool, 'Build' | 'Surface' | 'Move' | 'Mask'>;
+/** What this build offers. No frontend adds a tool of its own. */
+export interface ToolCatalog {
+    sculpt_tools: SculptToolInfo[];
+    sculpt_alphas: { alpha: SculptAlpha; label: string }[];
+    paint_tools: PaintToolInfo[];
+    paint_tips: { tip: PaintTip; label: string }[];
+    blend_modes: { mode: LayerBlendMode; label: string }[];
+    fill_areas: { area: PaintFillArea; label: string; on_canvas: boolean }[];
+    surface_masks: { kind: SurfaceMaskKind; label: string }[];
+    texture_sizes: number[];
+}
+/** Sample strokes drawn by the engine; coverage is two hexadecimal digits a pixel. */
+export interface BrushPreview { id: number; coverage: string }
+export interface BrushPreviews { width: number; height: number; built_in: BrushPreview[]; saved: BrushPreview[] }
 
 export type MeshEditCommand =
     | { SetSelectionMode: MeshSelectionMode }
@@ -349,9 +430,24 @@ export interface PaintBrushSettings {
     hardness: number;
     spacing: number;
     blend_mode: 'Normal' | 'Erase';
+    dynamics: PaintDynamics;
+    tools: PaintToolSettings;
 }
 export interface PaintBrushPresetInfo { id: number; name: string }
-export type SculptTool = 'Push' | 'Pull' | 'Grab' | 'Smooth' | 'Flatten' | 'Inflate' | 'Pinch' | 'Crease';
+export type SculptTool = 'Push' | 'Pull' | 'Grab' | 'Smooth' | 'Flatten' | 'Inflate' | 'Pinch' | 'Crease'
+    | 'DrawSharp' | 'Clay' | 'ClayStrips' | 'Layer' | 'Blob' | 'Fill' | 'Scrape' | 'ElasticGrab'
+    | 'SnakeHook' | 'Thumb' | 'Nudge' | 'Twist' | 'Mask';
+export type SculptAlpha = 'None' | 'Noise' | 'Pores' | 'Scales' | 'Cracks' | 'Fabric' | 'Bark';
+export type SculptDetail = 'Fixed' | { Screen: { pixels: number } } | { Constant: { size: number } };
+export type SculptShading = 'Object' | 'Clay' | 'Wax' | 'Metal' | 'Normals';
+export type SculptAxis = 'X' | 'Y' | 'Z';
+export type SculptFilter = 'Smooth' | 'Sharpen' | 'Inflate' | 'Relax' | 'Noise';
+export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMask' | 'SharpenMask'
+    | 'GrowMask' | 'ShrinkMask' | 'Subdivide'
+    | { Remesh: { faces: number } } | { Decimate: { ratio: number } }
+    | { Symmetrize: { axis: SculptAxis; positive: boolean } }
+    | { Filter: { filter: SculptFilter; amount: number } };
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null }
 export type SculptFalloff = 'Linear' | 'Smooth' | 'Sharp' | 'Constant' | 'Sphere';
 export interface SculptBrushSettings {
     tool: SculptTool;
@@ -360,6 +456,17 @@ export interface SculptBrushSettings {
     hardness: number;
     autosmooth: number;
     falloff: SculptFalloff;
+    spacing: number;
+    subtract: boolean;
+    symmetry: Axes;
+    stabilizer: number;
+    front_faces_only: boolean;
+    pressure_size: boolean;
+    pressure_strength: boolean;
+    alpha: SculptAlpha;
+    detail: SculptDetail;
+    shading: SculptShading;
+    wireframe: boolean;
 }
 export interface SculptHistoryState { undo_strokes: number; redo_strokes: number; active: boolean; notice: string | null }
 export type SculptCommand =
@@ -372,7 +479,19 @@ export type SculptCommand =
     | { SetStrength: { strength: number } }
     | { SetHardness: { hardness: number } }
     | { SetAutoSmooth: { amount: number } }
-    | { SetFalloff: { falloff: SculptFalloff } };
+    | { SetFalloff: { falloff: SculptFalloff } }
+    | { SetSpacing: { spacing: number } }
+    | { SetSubtract: { subtract: boolean } }
+    | { SetSymmetry: { axes: Axes } }
+    | { SetStabilizer: { amount: number } }
+    | { SetFrontFacesOnly: { enabled: boolean } }
+    | { SetPressure: { size: boolean; strength: boolean } }
+    | { SetAlpha: { alpha: SculptAlpha } }
+    | { SetDetail: { detail: SculptDetail } }
+    | { SetShading: { shading: SculptShading } }
+    | { SetWireframe: { visible: boolean } }
+    | 'ResetTool'
+    | { Operation: { operation: SculptOperation } };
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }

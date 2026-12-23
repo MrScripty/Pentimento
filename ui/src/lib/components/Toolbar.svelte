@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { bridge } from '$lib/bridge';
+    import { studio } from '$lib/studio.svelte';
     import { connectDepthView, initialDepthViewState } from '$lib/depth-view';
     import type { DepthViewController } from '$lib/depth-view';
     import type { EditMode, SculptHistoryState } from '$lib/types';
@@ -101,6 +102,7 @@
             if (mode === 'Paint') bridge.paintCommand(command);
             else if (mode === 'Sculpt') bridge.sculptCommand(command);
         }
+        if (action === 'export') studio.exporting = true;
         closeMenu();
     }
 </script>
@@ -130,7 +132,7 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save')}>Save</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save-as')}>Save As...</button>
                         <div class="dropdown-divider"></div>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled>Export...</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={mode !== 'Paint'} onclick={() => handleMenuAction('export')}>Export images...</button>
                         {#if project.notice}<p class="project-notice" role="status">{project.notice}</p>{/if}
                     </div>
                 {/if}
@@ -245,7 +247,7 @@
         align-items: center;
         justify-content: space-between;
         padding: 0 16px;
-        z-index: 100;
+        z-index: 140;
     }
 
     .toolbar-left,
@@ -299,7 +301,7 @@
     .dropdown-item:focus-visible,
     .mode-button:focus-visible,
     .tool-button:focus-visible {
-        outline: 2px solid rgba(100, 150, 255, 0.9);
+        outline: 2px solid var(--accent);
         outline-offset: 2px;
     }
 
@@ -379,8 +381,8 @@
     }
 
     .tool-button.selected {
-        background: rgba(100, 150, 255, 0.3);
-        color: white;
+        background: var(--accent);
+        color: var(--on-accent);
     }
 
     .mode-button {
@@ -399,8 +401,8 @@
     }
 
     .mode-button.selected {
-        background: rgba(100, 150, 255, 0.3);
-        color: white;
+        background: var(--accent);
+        color: var(--on-accent);
     }
 
     .icon {

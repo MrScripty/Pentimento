@@ -1,0 +1,69 @@
+// The rendered sculpting workspace and the commands it sends. What the tools do to
+// a mesh is tested in Rust; nothing here imitates the renderer.
+import assert from 'node:assert/strict';
+import { catalog, openWorkspace, sculptSettings } from './workspace-fixture.mjs';
+const { browser, page, errors, receive, last, reportSculpt, enter } = await openWorkspace();
+try {
+    const button = (name, scope = page) => scope.getByRole('button', { name, exact: true });
+    const sent = () => last('SculptCommand');
+    const type = async (label, value) => { const input = page.getByRole('spinbutton', { name: `${label} value`, exact: true }); await input.fill(String(value)); await input.press('Enter'); };
+    const choose = async (menu, option) => { await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).click(); await page.getByRole('option', { name: option, exact: true }).click(); };
+    const history = (undo, redo, active = false) => receive('SculptHistoryChanged', { undo_strokes: undo, redo_strokes: redo, active, notice: null });
+    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, ...change } });
+
+    await receive('SculptBrushStateChanged', { settings: null }); await enter('Sculpt');
+    await page.getByText('This build has no sculpting engine.').waitFor();
+    await reportSculpt(); await history(1, 0); await mesh();
+
+    const strip = page.getByRole('toolbar', { name: 'Sculpt tools', exact: true });
+    assert.equal(await strip.getByRole('button').count(), 20);
+    for (const { label, tool } of catalog.sculpt_tools) {
+        await button(label, strip).click();
+        assert.deepEqual(await sent(), { SetTool: { tool } });
+    }
+    for (const [label, value, expected] of [
+        ['Radius', '1.25', { SetRadius: { radius: 1.25 } }], ['Strength', '42', { SetStrength: { strength: 0.42 } }],
+        ['Smoothing', '-10', { SetAutoSmooth: { amount: 0 } }], ['Hardness', '25', { SetHardness: { hardness: 0.25 } }],
+        ['Spacing', '30', { SetSpacing: { spacing: 0.3 } }], ['Steady', '60', { SetStabilizer: { amount: 0.6 } }],
+        ['Triangle size', '3', { SetDetail: { detail: { Screen: { pixels: 3 } } } }],
+    ]) { await type(label, value); assert.deepEqual(await sent(), expected); }
+    await button('Carve').click(); assert.deepEqual(await sent(), { SetSubtract: { subtract: true } });
+    await button('Mirror across the object’s Y axis').click(); assert.deepEqual(await sent(), { SetSymmetry: { axes: [false, true, false] } });
+    await button('Sharp falloff').click(); assert.deepEqual(await sent(), { SetFalloff: { falloff: 'Sharp' } });
+    await choose('Relief', 'Pores relief'); assert.deepEqual(await sent(), { SetAlpha: { alpha: 'Pores' } });
+    await page.getByRole('checkbox', { name: 'Pen pressure changes size' }).click(); assert.deepEqual(await sent(), { SetPressure: { size: true, strength: true } });
+    await button('Reset this tool').click(); assert.equal(await sent(), 'ResetTool');
+
+    // Mesh, mask, filters and display.
+    await page.getByText('5,012,480 faces').waitFor();
+    await button('None').click(); assert.deepEqual(await sent(), { SetDetail: { detail: 'Fixed' } });
+    const operation = async () => (await sent()).Operation.operation;
+    await type('Faces', 200000); await button('Remesh').click(); assert.deepEqual(await operation(), { Remesh: { faces: 200000 } });
+    await type('Keep', 25); await button('Reduce').click(); assert.deepEqual(await operation(), { Decimate: { ratio: 0.25 } });
+    await choose('Side to copy', 'Copy Z− side over'); await button('Mirror').click(); assert.deepEqual(await operation(), { Symmetrize: { axis: 'Z', positive: false } });
+    assert.equal(await button('Clear').isDisabled(), true, 'nothing is masked yet');
+    await button('Mask all').click(); assert.equal(await operation(), 'FillMask');
+    await mesh({ masked: true }); await button('Grow').click(); assert.equal(await operation(), 'GrowMask');
+    await choose('Filter', 'Roughen'); await type('Amount', 10); await button('Apply').click(); assert.deepEqual(await operation(), { Filter: { filter: 'Noise', amount: 0.1 } });
+    await choose('Shading', 'Red wax'); assert.deepEqual(await sent(), { SetShading: { shading: 'Wax' } });
+    await page.getByRole('checkbox', { name: 'Show triangles' }).click(); assert.deepEqual(await sent(), { SetWireframe: { visible: true } });
+
+    // Tools that only move the surface have neither a direction nor smoothing.
+    await reportSculpt({ ...sculptSettings, tool: 'Grab', autosmooth: 0 });
+    assert.equal(await page.getByRole('group', { name: 'Direction' }).count(), 0);
+    assert.equal(await page.getByRole('spinbutton', { name: 'Smoothing value' }).count(), 0);
+    await reportSculpt({ ...sculptSettings, autosmooth: 0.17 });
+
+    // The refused edit of a stale control rolls back; strokes and long work hold all of them.
+    const smoothing = page.getByRole('spinbutton', { name: 'Smoothing value', exact: true });
+    await smoothing.fill('80'); await smoothing.press('Enter'); await history(1, 0, true);
+    assert.equal(await smoothing.inputValue(), '17'); assert.equal(await smoothing.isDisabled(), true);
+    await history(1, 1); await mesh({ busy: 'Remeshing' });
+    await page.getByRole('status').filter({ hasText: 'Remeshing' }).waitFor();
+    assert.equal(await button('Remesh').isDisabled(), true); assert.equal(await button('Undo').isDisabled(), true);
+    await mesh();
+    await button('Undo').click(); assert.equal(await sent(), 'Undo');
+    await button('Redo').click(); assert.equal(await sent(), 'Redo');
+    assert.deepEqual(errors, []);
+    console.log('Sculpting workspace passed.');
+} finally { await browser.close(); }

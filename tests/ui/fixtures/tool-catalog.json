@@ -1,0 +1,451 @@
+{
+  "sculpt_tools": [
+    {
+      "tool": "Push",
+      "label": "Draw",
+      "hint": "Raise the surface along its normal.",
+      "group": "Build",
+      "shortcut": "D",
+      "icon": "M3 17 L6 17 C9.5 17 9.5 7 12 7 C14.5 7 14.5 17 18 17 L21 17"
+    },
+    {
+      "tool": "DrawSharp",
+      "label": "Draw sharp",
+      "hint": "Raise or cut with a sharp edge. Good for wrinkles and panel lines.",
+      "group": "Build",
+      "shortcut": null,
+      "icon": "M3 17 L8.5 17 L12 5 L15.5 17 L21 17"
+    },
+    {
+      "tool": "Clay",
+      "label": "Clay",
+      "hint": "Add flat layers of clay and fill the hollows first.",
+      "group": "Build",
+      "shortcut": "C",
+      "icon": "M3 17 L5 17 C7 17 7 11 9 11 L15 11 C17 11 17 17 19 17 L21 17 M9 14 L15 14"
+    },
+    {
+      "tool": "ClayStrips",
+      "label": "Clay strips",
+      "hint": "Lay down square strips of clay to block out forms.",
+      "group": "Build",
+      "shortcut": null,
+      "icon": "M3 18 L5 18 L5 14 L9 14 L9 10 L13 10 L13 6 L18 6 L18 18 L21 18"
+    },
+    {
+      "tool": "Layer",
+      "label": "Layer",
+      "hint": "Raise to one even height, however often the stroke crosses itself.",
+      "group": "Build",
+      "shortcut": "L",
+      "icon": "M3 18 L7 18 L7 11 L17 11 L17 18 L21 18 M4 7 L20 7"
+    },
+    {
+      "tool": "Inflate",
+      "label": "Inflate",
+      "hint": "Swell the surface outward.",
+      "group": "Build",
+      "shortcut": "I",
+      "icon": "M3 19 L7 19 C5 14 7 10 12 10 C17 10 19 14 17 19 L21 19 M12 7 L12 3.5 M6.5 8.5 L4 6 M17.5 8.5 L20 6"
+    },
+    {
+      "tool": "Blob",
+      "label": "Blob",
+      "hint": "Push the surface out into a round ball.",
+      "group": "Build",
+      "shortcut": null,
+      "icon": "M3 19 L9 19 C4.5 16 5.5 6 12 6 C18.5 6 19.5 16 15 19 L21 19"
+    },
+    {
+      "tool": "Crease",
+      "label": "Crease",
+      "hint": "Cut a line and pinch its sides together.",
+      "group": "Build",
+      "shortcut": null,
+      "icon": "M3 8 L7 8 C10.5 8 11.5 13 12 19 C12.5 13 13.5 8 17 8 L21 8"
+    },
+    {
+      "tool": "Smooth",
+      "label": "Smooth",
+      "hint": "Even out bumps and creases.",
+      "group": "Surface",
+      "shortcut": "S",
+      "icon": "M3 9 L6 5 L9 10 L12 5 L15 10 L18 5 L21 9 M3 18 C9 15 15 15 21 18"
+    },
+    {
+      "tool": "Flatten",
+      "label": "Flatten",
+      "hint": "Press the area to its average plane.",
+      "group": "Surface",
+      "shortcut": null,
+      "icon": "M3 18 C6 18 6 13 8 13 L16 13 C18 13 18 18 21 18 M12 3 L12 9 M9 6.5 L12 9.5 L15 6.5"
+    },
+    {
+      "tool": "Fill",
+      "label": "Fill",
+      "hint": "Raise only the hollows to the average plane.",
+      "group": "Surface",
+      "shortcut": null,
+      "icon": "M3 9 L6 9 C9 9 9 18 12 18 C15 18 15 9 18 9 L21 9 M8.5 12 L15.5 12 M10 15 L14 15"
+    },
+    {
+      "tool": "Scrape",
+      "label": "Scrape",
+      "hint": "Shave only the bumps down to the average plane.",
+      "group": "Surface",
+      "shortcut": null,
+      "icon": "M3 17 L6 17 C8 17 8 11 9.5 11 L14.5 11 C16 11 16 17 18 17 L21 17 M4 11 L6 11 M18 11 L20 11 M9.5 7 L14.5 7 M11 4 L13 4"
+    },
+    {
+      "tool": "Pinch",
+      "label": "Pinch",
+      "hint": "Pull the surface together to sharpen edges.",
+      "group": "Surface",
+      "shortcut": "P",
+      "icon": "M3 19 L8 19 C11 19 12 14 12 8 C12 14 13 19 16 19 L21 19 M3 11 L8 11 M5.5 8.5 L8 11 L5.5 13.5 M21 11 L16 11 M18.5 8.5 L16 11 L18.5 13.5"
+    },
+    {
+      "tool": "Grab",
+      "label": "Grab",
+      "hint": "Drag the area under the brush.",
+      "group": "Move",
+      "shortcut": "G",
+      "icon": "M3 19 L6 19 C10 19 9 11 15 10 C14 14 15 19 18 19 L21 19 M11 5 L19 5 M16 2.5 L19 5 L16 7.5"
+    },
+    {
+      "tool": "ElasticGrab",
+      "label": "Elastic grab",
+      "hint": "Drag the area like rubber, keeping its volume.",
+      "group": "Move",
+      "shortcut": null,
+      "icon": "M3 19 C8 19 9 11 12 11 C15 11 16 19 21 19 M12 8 L12 3 M9.5 5.5 L12 3 L14.5 5.5"
+    },
+    {
+      "tool": "SnakeHook",
+      "label": "Snake hook",
+      "hint": "Pull out horns, tentacles and other long shapes.",
+      "group": "Move",
+      "shortcut": "K",
+      "icon": "M3 20 L5 20 C9 20 8.5 13 9.5 9.5 C11 4 19 3 19.5 8 C19.8 11 16 11 16 8.5 M21 20 L17 20 C13.5 20 13 15 14 11"
+    },
+    {
+      "tool": "Thumb",
+      "label": "Thumb",
+      "hint": "Smear the area along the surface, like a thumb in clay.",
+      "group": "Move",
+      "shortcut": null,
+      "icon": "M3 18 L6 18 C9 18 9 12 13 12 C17 12 17 18 19 18 L21 18 M5 8 C9 4.5 14 5 18 7.5 M14.5 8.5 L18.2 7.6 L17 4"
+    },
+    {
+      "tool": "Nudge",
+      "label": "Nudge",
+      "hint": "Push the surface along the stroke.",
+      "group": "Move",
+      "shortcut": null,
+      "icon": "M3 18 L9 18 C12 18 11 10 14.5 10 C18 10 17 18 20 18 L21 18 M3 11 L8.5 11 M6 8.5 L8.5 11 L6 13.5"
+    },
+    {
+      "tool": "Twist",
+      "label": "Twist",
+      "hint": "Turn the area under the brush while dragging.",
+      "group": "Move",
+      "shortcut": null,
+      "icon": "M18 6 C15 3 9 3 6 7 C3 11 5 18 11 19 C16 20 19 16 18 12.5 C17 9 12 8.5 10.5 11 C9.5 13 11 15 13 14 M18.5 2.5 L18.2 6.3 L14.4 6"
+    },
+    {
+      "tool": "Mask",
+      "label": "Mask",
+      "hint": "Paint protection. Other tools leave masked areas alone.",
+      "group": "Mask",
+      "shortcut": "M",
+      "icon": "M4 5 C8 7 16 7 20 5 C21 13 17 19.5 12 20 C7 19.5 3 13 4 5 Z M7.5 11 L10.5 12 M16.5 11 L13.5 12"
+    }
+  ],
+  "sculpt_alphas": [
+    {
+      "alpha": "None",
+      "label": "None"
+    },
+    {
+      "alpha": "Noise",
+      "label": "Noise"
+    },
+    {
+      "alpha": "Pores",
+      "label": "Pores"
+    },
+    {
+      "alpha": "Scales",
+      "label": "Scales"
+    },
+    {
+      "alpha": "Cracks",
+      "label": "Cracks"
+    },
+    {
+      "alpha": "Fabric",
+      "label": "Fabric"
+    },
+    {
+      "alpha": "Bark",
+      "label": "Bark"
+    }
+  ],
+  "paint_tools": [
+    {
+      "tool": "Brush",
+      "label": "Brush",
+      "hint": "Paint with the current color. Shift-click draws a straight line.",
+      "group": "Paint",
+      "shortcut": "B",
+      "icon": "M10.5 12.5 L18.5 4 C19.5 3 21 4.5 20 5.5 L12 14 M10.5 12.5 C7 12 6 14.5 6 16.5 C6 18.5 4.5 19.5 3 20 C7 21.5 12.5 20 12 14 Z"
+    },
+    {
+      "tool": "Eraser",
+      "label": "Eraser",
+      "hint": "Remove paint from the active layer.",
+      "group": "Paint",
+      "shortcut": "E",
+      "icon": "M8 20 L3.5 15.5 L14.5 4.5 L20.5 10.5 L11 20 Z M8.5 10.5 L14.5 16.5 M8 20 L20 20"
+    },
+    {
+      "tool": "Smudge",
+      "label": "Smudge",
+      "hint": "Drag wet paint along the stroke.",
+      "group": "Retouch",
+      "shortcut": "S",
+      "icon": "M9 14 L9 5 C9 3 12 3 12 5 L12 11 L16 12 C19 12.8 19 15 18.5 17 L17.5 21 L10.5 21 L6 15.5 C4.5 13.5 7 12 9 14 Z M3 7 L6 7 M3 4 L6 4"
+    },
+    {
+      "tool": "Blur",
+      "label": "Blur",
+      "hint": "Soften detail under the brush.",
+      "group": "Retouch",
+      "shortcut": "J",
+      "icon": "M12 3 C15 8 18 11 18 15 C18 18.5 15.5 21 12 21 C8.5 21 6 18.5 6 15 C6 11 9 8 12 3 Z"
+    },
+    {
+      "tool": "Sharpen",
+      "label": "Sharpen",
+      "hint": "Bring out detail under the brush.",
+      "group": "Retouch",
+      "shortcut": "K",
+      "icon": "M12 4 L20 20 L4 20 Z M12 4 L12 20"
+    },
+    {
+      "tool": "Clone",
+      "label": "Clone",
+      "hint": "Copy paint from elsewhere. Ctrl-click sets where it is copied from.",
+      "group": "Retouch",
+      "shortcut": "C",
+      "icon": "M5 20 L19 20 M6 16.5 L18 16.5 L18 13 L14 13 C14 10 15.5 9 15.5 7 C15.5 5 14 3.5 12 3.5 C10 3.5 8.5 5 8.5 7 C8.5 9 10 10 10 13 L6 13 Z"
+    },
+    {
+      "tool": "Dodge",
+      "label": "Dodge",
+      "hint": "Lighten what is already painted.",
+      "group": "Retouch",
+      "shortcut": "O",
+      "icon": "M12 8 C14.2 8 16 9.8 16 12 C16 14.2 14.2 16 12 16 C9.8 16 8 14.2 8 12 C8 9.8 9.8 8 12 8 Z M12 2.5 L12 5 M12 19 L12 21.5 M2.5 12 L5 12 M19 12 L21.5 12 M5.3 5.3 L7 7 M17 17 L18.7 18.7 M5.3 18.7 L7 17 M17 7 L18.7 5.3"
+    },
+    {
+      "tool": "Burn",
+      "label": "Burn",
+      "hint": "Darken what is already painted.",
+      "group": "Retouch",
+      "shortcut": "U",
+      "icon": "M12 3 C13 8 18 10 18 15 C18 18.5 15.5 21 12 21 C8.5 21 6 18.5 6 15 C6 13 7 11.5 8 10.5 C8.3 12.5 9.3 13.2 10.5 13 C10.3 9 10.5 6 12 3 Z"
+    },
+    {
+      "tool": "Fill",
+      "label": "Fill",
+      "hint": "Click to fill an area with the current color.",
+      "group": "Fill",
+      "shortcut": "F",
+      "icon": "M10.5 4 L18.5 12 L10.5 20 L3 12.5 Z M3.2 12.3 L18.2 12.3 M10.5 4 L8.5 2 M20.5 15 C21.5 17 22 18 22 19 C22 20 21.3 20.7 20.5 20.7 C19.7 20.7 19 20 19 19 C19 18 19.5 17 20.5 15 Z"
+    },
+    {
+      "tool": "Gradient",
+      "label": "Gradient",
+      "hint": "Drag to blend from the current color to the second one.",
+      "group": "Fill",
+      "shortcut": "G",
+      "icon": "M3.5 5 L20.5 5 L20.5 19 L3.5 19 Z M5.5 5 L5.5 19 M7.5 5 L7.5 19 M10 5 L10 19 M13 5 L13 19 M16.5 5 L16.5 19"
+    },
+    {
+      "tool": "Picker",
+      "label": "Pick color",
+      "hint": "Click to take a color from the picture. Hold Alt for this with any tool.",
+      "group": "Sample",
+      "shortcut": "I",
+      "icon": "M14.5 6 L16.8 3.7 C18.5 2 22 5.5 20.3 7.2 L18 9.5 M12.8 5 L19 11.2 M14.3 6.5 L5.5 15.3 L4 20 L8.7 18.5 L17.5 9.7"
+    }
+  ],
+  "paint_tips": [
+    {
+      "tip": "Round",
+      "label": "Round"
+    },
+    {
+      "tip": "Square",
+      "label": "Square"
+    },
+    {
+      "tip": "Bristle",
+      "label": "Bristle"
+    },
+    {
+      "tip": "Chalk",
+      "label": "Chalk"
+    },
+    {
+      "tip": "Charcoal",
+      "label": "Charcoal"
+    },
+    {
+      "tip": "Sponge",
+      "label": "Sponge"
+    },
+    {
+      "tip": "Cloud",
+      "label": "Clouds"
+    },
+    {
+      "tip": "Spray",
+      "label": "Spray"
+    },
+    {
+      "tip": "Splatter",
+      "label": "Splatter"
+    }
+  ],
+  "blend_modes": [
+    {
+      "mode": "Normal",
+      "label": "Normal"
+    },
+    {
+      "mode": "Darken",
+      "label": "Darken"
+    },
+    {
+      "mode": "Multiply",
+      "label": "Multiply"
+    },
+    {
+      "mode": "ColorBurn",
+      "label": "Color burn"
+    },
+    {
+      "mode": "Subtract",
+      "label": "Subtract"
+    },
+    {
+      "mode": "Lighten",
+      "label": "Lighten"
+    },
+    {
+      "mode": "Screen",
+      "label": "Screen"
+    },
+    {
+      "mode": "ColorDodge",
+      "label": "Color dodge"
+    },
+    {
+      "mode": "Add",
+      "label": "Add"
+    },
+    {
+      "mode": "Overlay",
+      "label": "Overlay"
+    },
+    {
+      "mode": "SoftLight",
+      "label": "Soft light"
+    },
+    {
+      "mode": "HardLight",
+      "label": "Hard light"
+    },
+    {
+      "mode": "Difference",
+      "label": "Difference"
+    },
+    {
+      "mode": "Exclusion",
+      "label": "Exclusion"
+    },
+    {
+      "mode": "Hue",
+      "label": "Hue"
+    },
+    {
+      "mode": "Saturation",
+      "label": "Saturation"
+    },
+    {
+      "mode": "Color",
+      "label": "Color"
+    },
+    {
+      "mode": "Luminosity",
+      "label": "Luminosity"
+    }
+  ],
+  "fill_areas": [
+    {
+      "area": "Similar",
+      "label": "Similar color",
+      "on_canvas": true
+    },
+    {
+      "area": "Everything",
+      "label": "Everything",
+      "on_canvas": true
+    },
+    {
+      "area": "Face",
+      "label": "Flat side",
+      "on_canvas": false
+    },
+    {
+      "area": "Part",
+      "label": "Separate part",
+      "on_canvas": false
+    },
+    {
+      "area": "Island",
+      "label": "UV island",
+      "on_canvas": false
+    }
+  ],
+  "surface_masks": [
+    {
+      "kind": "Edges",
+      "label": "Edge wear"
+    },
+    {
+      "kind": "Cavities",
+      "label": "Dirt in creases"
+    },
+    {
+      "kind": "Top",
+      "label": "Dust from above"
+    },
+    {
+      "kind": "Height",
+      "label": "Bottom to top"
+    },
+    {
+      "kind": "Noise",
+      "label": "Patches"
+    }
+  ],
+  "texture_sizes": [
+    512,
+    1024,
+    2048,
+    4096
+  ]
+}
