@@ -86,6 +86,7 @@ pub struct LinuxCefWebview {
     state: CefState,
     shared: Arc<SharedState>,
     browser: Option<Browser>,
+    buttons: pentimento_frontend_core::cef_mouse::CefMouseButtons,
     #[allow(dead_code)]
     from_ui_tx: mpsc::UnboundedSender<UiToBevy>,
 }
@@ -469,6 +470,7 @@ impl LinuxCefWebview {
             state: CefState::Loading,
             shared,
             browser,
+            buttons: Default::default(),
             from_ui_tx,
         })
     }
@@ -549,35 +551,37 @@ impl LinuxCefWebview {
                 let mouse_event = cef::MouseEvent {
                     x: x as c_int,
                     y: y as c_int,
-                    modifiers: 0,
+                    modifiers: self.buttons.modifiers(),
                 };
                 host.send_mouse_move_event(Some(&mouse_event), 0); // mouse_leave = false
             }
             MouseEvent::ButtonDown { button, x, y } => {
+                let clicks = self.buttons.press(button, x, y, std::time::Instant::now());
                 let mouse_event = cef::MouseEvent {
                     x: x as c_int,
                     y: y as c_int,
-                    modifiers: 0,
+                    modifiers: self.buttons.modifiers(),
                 };
                 let cef_button = match button {
                     MouseButton::Left => MouseButtonType::LEFT,
                     MouseButton::Middle => MouseButtonType::MIDDLE,
                     MouseButton::Right => MouseButtonType::RIGHT,
                 };
-                host.send_mouse_click_event(Some(&mouse_event), cef_button, 0, 1); // mouse_up = false
+                host.send_mouse_click_event(Some(&mouse_event), cef_button, 0, clicks); // mouse_up = false
             }
             MouseEvent::ButtonUp { button, x, y } => {
+                let clicks = self.buttons.release(button);
                 let mouse_event = cef::MouseEvent {
                     x: x as c_int,
                     y: y as c_int,
-                    modifiers: 0,
+                    modifiers: self.buttons.modifiers(),
                 };
                 let cef_button = match button {
                     MouseButton::Left => MouseButtonType::LEFT,
                     MouseButton::Middle => MouseButtonType::MIDDLE,
                     MouseButton::Right => MouseButtonType::RIGHT,
                 };
-                host.send_mouse_click_event(Some(&mouse_event), cef_button, 1, 1); // mouse_up = true
+                host.send_mouse_click_event(Some(&mouse_event), cef_button, 1, clicks); // mouse_up = true
             }
             MouseEvent::Scroll {
                 x,
@@ -588,7 +592,7 @@ impl LinuxCefWebview {
                 let mouse_event = cef::MouseEvent {
                     x: x as c_int,
                     y: y as c_int,
-                    modifiers: 0,
+                    modifiers: self.buttons.modifiers(),
                 };
                 let (delta_x, delta_y) =
                     pentimento_frontend_core::cef_mouse::wheel_deltas(delta_x, delta_y);
