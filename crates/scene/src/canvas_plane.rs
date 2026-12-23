@@ -1,7 +1,7 @@
 //! CanvasPlane entity and management
 //!
 //! A CanvasPlane is a planar surface that can be painted on.
-//! It has a resolution (up to 1048x1048), a unique ID, and can be selected
+//! It has a resolution (up to 4096x4096), a unique ID, and can be selected
 //! for painting. When a plane is active, the camera can be locked to it
 //! using the Tab key.
 
@@ -25,9 +25,9 @@ use crate::selection::{Selectable, Selected};
 pub struct CanvasPlane {
     /// Unique ID for this plane (used in StrokeHeader.space_id)
     pub plane_id: u32,
-    /// Resolution width in pixels (max 1048)
+    /// Resolution width in pixels (max 4096)
     pub width: u32,
-    /// Resolution height in pixels (max 1048)
+    /// Resolution height in pixels (max 4096)
     pub height: u32,
     /// Whether this plane is currently selected for painting
     pub active: bool,
@@ -43,7 +43,7 @@ pub struct CanvasPlane {
 
 impl CanvasPlane {
     /// Maximum resolution for a canvas plane
-    pub const MAX_RESOLUTION: u32 = 1048;
+    pub const MAX_RESOLUTION: u32 = painting::MAX_CANVAS_SIZE;
 
     /// Create a new canvas plane with the given ID, resolution, and world dimensions
     pub fn new(

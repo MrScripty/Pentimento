@@ -12,8 +12,7 @@ use crate::{MeshIdGenerator, MeshPaintingResource, PaintableMesh};
 
 /// Atlas edge for objects without their own texture.
 const RESOLUTION: u32 = 1024;
-/// Existing project and authoring limit for a paint atlas edge.
-const MAX_RESOLUTION: u32 = 1048;
+const MAX_RESOLUTION: u32 = painting::MAX_CANVAS_SIZE;
 
 /// Whether an object may be painted, now or after preparation.
 pub(crate) fn eligible(world: &World, entity: Entity) -> bool {
@@ -41,8 +40,18 @@ pub(crate) fn any_eligible(world: &mut World) -> bool {
     entities.into_iter().any(|e| eligible(world, e))
 }
 
-/// Ensure an object can receive direct paint. Existing paint is never replaced.
+/// Ensure an object can receive direct paint, on layers. Existing paint is never
+/// replaced.
 pub(crate) fn prepare(world: &mut World, entity: Entity) -> Result<(), String> {
+    prepare_storage(world, entity)?;
+    // Paint from old files that cannot be layered exactly stays as it is.
+    if let Err(reason) = crate::uv_layer_scene::enable(world, entity) {
+        warn!("Painting without layers: {reason}");
+    }
+    Ok(())
+}
+
+fn prepare_storage(world: &mut World, entity: Entity) -> Result<(), String> {
     if !eligible(world, entity) {
         return Err("This surface is part of the scene setup and cannot be painted.".into());
     }

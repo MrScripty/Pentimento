@@ -32,6 +32,8 @@ mod gizmo;
 #[cfg(feature = "selection")]
 mod gizmo_raycast;
 mod lighting;
+#[cfg(feature = "mesh_painting")]
+mod material_paint;
 #[cfg(feature = "mesh_editing")]
 mod mesh_edit_highlight;
 #[cfg(feature = "mesh_editing")]
@@ -50,9 +52,11 @@ mod normal_indicator;
 mod outline;
 #[cfg(feature = "mesh_painting")]
 mod paint_cursor;
+mod paint_export;
 mod paint_mode;
 #[cfg(feature = "mesh_painting")]
 mod paint_receivers;
+mod paint_tools;
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 mod paint_workflow_tests;
 mod painting_system;
@@ -120,6 +124,7 @@ pub use normal_indicator::{NormalIndicatorPlugin, NormalIndicatorState};
 #[cfg(feature = "selection")]
 pub use outline::{OutlineCamera, OutlinePlugin};
 pub use paint_mode::{PaintEvent, PaintMode, PaintModePlugin, StrokeIdGenerator, StrokeState};
+pub use paint_tools::PaintTools;
 pub use painting_system::{CanvasTexture, PaintingResource, PaintingSystemPlugin};
 pub use pixel_coverage::{PixelCoveragePlugin, PixelCoverageState, estimate_pixel_coverage_cpu};
 pub use project::{ProjectState as ProjectOwner, project_generation};

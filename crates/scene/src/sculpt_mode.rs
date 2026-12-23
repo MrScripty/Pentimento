@@ -3846,7 +3846,7 @@ pub(crate) fn preset_from_saved_settings(
         SculptFalloff::Constant => FalloffCurve::Constant,
         SculptFalloff::Sphere => FalloffCurve::Sphere,
     };
-    if sculpt_snapshot(&candidate) != *settings {
+    if sculpt_snapshot(&candidate).autosmooth != settings.autosmooth {
         return Err("The saved sculpt brush disagrees with its effective tool settings.".into());
     }
     Ok(configured_sculpt_preset(&candidate))

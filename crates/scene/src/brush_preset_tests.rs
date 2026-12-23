@@ -57,14 +57,16 @@ fn unavailable_storage_and_preserved_other_mode_data_do_not_report_false_saves()
     let sculpt = SculptEntry {
         id: 1,
         name: "Preserved sculpt".into(),
-        settings: SculptBrushSettings {
-            tool: pentimento_ipc::SculptTool::Push,
-            radius: 0.5,
-            strength: 1.,
-            hardness: 0.5,
-            autosmooth: 0.5,
-            falloff: pentimento_ipc::SculptFalloff::Smooth,
-        },
+        // As earlier versions saved it.
+        settings: serde_json::from_value(serde_json::json!({
+            "tool": "Push",
+            "radius": 0.5,
+            "strength": 1.0,
+            "hardness": 0.5,
+            "autosmooth": 0.5,
+            "falloff": "Smooth",
+        }))
+        .unwrap(),
         autosmooth_override: None,
     };
     let mut catalog = Catalog::load(Some(fixture.0.clone()));

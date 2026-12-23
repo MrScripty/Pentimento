@@ -1,8 +1,7 @@
 //! Bounded local DirectUV pixel transactions. No geometry writes or replay packets.
 use std::collections::VecDeque;
 
-pub(crate) const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
-const TILE: u32 = 64;
+pub(crate) const MAX_HISTORY_BYTES: usize = painting::uv_layers::UV_HISTORY_BYTES;
 
 struct UvPatch {
     region: (u32, u32, u32, u32),
@@ -18,29 +17,26 @@ pub(crate) struct UvEntry {
     patches: Vec<UvPatch>,
 }
 impl UvEntry {
+    /// Keep what a stroke changed. `blocks` hold the texels from before it.
     pub fn capture(
         mesh_id: u32,
         dimensions: (u32, u32),
-        before: &[[f32; 4]],
+        blocks: Vec<painting::ChangedBlock>,
         after: &[[f32; 4]],
         before_bound: bool,
     ) -> Self {
-        let (width, height) = dimensions;
-        let mut patches = Vec::new();
-        for y in (0..height).step_by(TILE as usize) {
-            for x in (0..width).step_by(TILE as usize) {
-                let region = (x, y, TILE.min(width - x), TILE.min(height - y));
-                let old = read(before, width, region);
-                let new = read(after, width, region);
-                if !same_pixels(&old, &new) {
-                    patches.push(UvPatch {
-                        region,
-                        before: old,
-                        after: new,
-                    });
-                }
-            }
-        }
+        let patches = blocks
+            .into_iter()
+            .filter_map(|b| {
+                let region = (b.x, b.y, b.width, b.height);
+                let after = read(after, dimensions.0, region);
+                (!same_pixels(&b.before, &after)).then_some(UvPatch {
+                    region,
+                    before: b.before,
+                    after,
+                })
+            })
+            .collect();
         Self {
             mesh_id,
             before_bound,
@@ -48,6 +44,9 @@ impl UvEntry {
             dimensions,
             patches,
         }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.patches.is_empty()
     }
     pub fn bytes(&self) -> usize {
         self.patches
@@ -100,11 +99,11 @@ impl UvHistory {
     pub fn bytes(&self) -> usize {
         self.undo.iter().chain(&self.redo).map(UvEntry::bytes).sum()
     }
-    pub fn reserve(&mut self, bytes: usize) -> bool {
-        if bytes > MAX_HISTORY_BYTES {
+    pub fn reserve(&mut self, bytes: usize, limit: usize) -> bool {
+        if bytes > limit {
             return false;
         }
-        while self.bytes() > MAX_HISTORY_BYTES - bytes || self.undo.len() + self.redo.len() >= 128 {
+        while self.bytes() > limit - bytes || self.undo.len() + self.redo.len() >= 128 {
             if self.undo.pop_front().is_none() {
                 self.redo.pop_front();
             }

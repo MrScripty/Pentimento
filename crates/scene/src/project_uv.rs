@@ -18,8 +18,8 @@ impl DirectUvDocument {
         if (self.width, self.height) != resolution
             || self.width == 0
             || self.height == 0
-            || self.width > 1048
-            || self.height > 1048
+            || self.width > painting::MAX_CANVAS_SIZE
+            || self.height > painting::MAX_CANVAS_SIZE
             || self.seam_padding > self.width.min(self.height)
             || self.pixels.len() != self.width as usize * self.height as usize
             || (!self.display_bound && self.pixels.iter().flatten().any(|v| v.to_bits() != 0))

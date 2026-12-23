@@ -388,6 +388,29 @@ pub(crate) fn message(world: &World) -> Option<BevyToUi> {
         notice: catalog.notice.clone(),
     })
 }
+/// Sample strokes of the built-in and saved paint brushes.
+pub(crate) fn previews(world: &mut World) -> BevyToUi {
+    const SIZE: (u32, u32) = (120, 30);
+    ensure(world);
+    let draw = |id: u32, brush: &painting::BrushPreset| pentimento_ipc::BrushPreview {
+        id,
+        coverage: painting::stroke_preview(brush, SIZE.0, SIZE.1)
+            .iter()
+            .map(|c| format!("{c:02x}"))
+            .collect(),
+    };
+    BevyToUi::BrushPreviews {
+        width: SIZE.0,
+        height: SIZE.1,
+        built_in: painting::builtin_presets()
+            .iter()
+            .map(|b| draw(b.id, b))
+            .collect(),
+        saved: (world.resource::<Catalog>().document.paint.iter())
+            .map(|p| draw(p.id, &p.brush))
+            .collect(),
+    }
+}
 pub(crate) fn reject(world: &mut World, error: impl Into<String>) {
     let message = error.into();
     if let Some(mut catalog) = world.get_resource_mut::<Catalog>() {
@@ -544,6 +567,12 @@ fn select(world: &mut World, id: u32, sculpt: bool) -> Result<(), String> {
         // A recalled brush is ready to paint; retain consumed-press ownership.
         if let Some(mut mode) = world.get_resource_mut::<crate::PaintMode>() {
             mode.sample_color = false;
+            let tool = &mut mode.tools.settings.tool;
+            if entry.blend == pentimento_ipc::BlendMode::Erase {
+                *tool = pentimento_ipc::PaintTool::Eraser;
+            } else if !tool.is_brush() || *tool == pentimento_ipc::PaintTool::Eraser {
+                *tool = pentimento_ipc::PaintTool::Brush;
+            }
         }
     }
     let mut catalog = world.resource_mut::<Catalog>();
@@ -583,8 +612,15 @@ fn handle(world: &mut World, command: Option<(Option<&str>, Option<u32>)>, sculp
     } else {
         select(world, id.unwrap(), sculpt)
     };
-    if let Err(error) = result {
-        reject(world, error);
+    match result {
+        Err(error) => reject(world, error),
+        Ok(()) if name.is_some() && !sculpt => {
+            let message = previews(world);
+            if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+                outbound.send(message);
+            }
+        }
+        Ok(()) => {}
     }
     true
 }

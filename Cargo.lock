@@ -6613,6 +6613,7 @@ dependencies = [
  "bytemuck",
  "painting",
  "pentimento-ipc",
+ "png 0.18.1",
  "sculpting",
  "serde",
  "serde_json",

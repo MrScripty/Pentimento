@@ -5,7 +5,7 @@
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use pentimento_ipc::{BlendMode, PaintCommand, PaintTarget, UiToBevy};
+use pentimento_ipc::{PaintCommand, PaintTarget, PaintTool, UiToBevy};
 
 use crate::frontend_input::FrontendInputBlockState;
 use crate::mesh_paint_mode::{main_camera, nearest};
@@ -37,6 +37,102 @@ impl Plugin for PaintCursorPlugin {
     }
 }
 
+/// Letters and digits that work while painting. Tool letters come from the
+/// catalog the panels show, so a tooltip and its key cannot disagree.
+fn shortcut(world: &World, keys: &ButtonInput<KeyCode>) -> Option<PaintCommand> {
+    let settings = crate::paint_tools::snapshot(world);
+    if keys.just_pressed(KeyCode::KeyX) {
+        return Some(PaintCommand::SwapColors);
+    }
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let step = i32::from(keys.just_pressed(KeyCode::BracketRight))
+        - i32::from(keys.just_pressed(KeyCode::BracketLeft));
+    if step != 0 {
+        let brush = crate::direct_uv_tool::brush(world)?.brush_preset;
+        if shift {
+            return Some(PaintCommand::SetBrushHardness {
+                hardness: (brush.hardness + step as f32 * 0.1).clamp(0.0, 1.0),
+            });
+        }
+        let size = brush.max_size;
+        // Proportional steps feel even across the range, but always change.
+        let size = if step > 0 {
+            (size * 1.15).max(size + 1.0)
+        } else {
+            (size / 1.15).min(size - 1.0)
+        };
+        return Some(PaintCommand::SetBrushSize {
+            size: size
+                .round()
+                .clamp(1.0, crate::brush_ui::MAX_PAINT_BRUSH_SIZE),
+        });
+    }
+    if shift {
+        return None;
+    }
+    const DIGITS: [KeyCode; 10] = [
+        KeyCode::Digit0,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    if let Some(digit) = DIGITS.iter().position(|k| keys.just_pressed(*k)) {
+        let opacity = if digit == 0 { 1.0 } else { digit as f32 / 10.0 };
+        return Some(PaintCommand::SetBrushOpacity { opacity });
+    }
+    let tool = PaintTool::STRIP.into_iter().find(|tool| {
+        tool.info()
+            .shortcut
+            .and_then(|letter| letter_key(&letter))
+            .is_some_and(|key| keys.just_pressed(key))
+    })?;
+    // The eraser key also puts the eraser down again.
+    let tool = if tool == PaintTool::Eraser && settings.tool == PaintTool::Eraser {
+        PaintTool::Brush
+    } else {
+        tool
+    };
+    Some(PaintCommand::SelectTool { tool })
+}
+
+pub(crate) fn letter_key(letter: &str) -> Option<KeyCode> {
+    Some(match letter {
+        "A" => KeyCode::KeyA,
+        "B" => KeyCode::KeyB,
+        "C" => KeyCode::KeyC,
+        "D" => KeyCode::KeyD,
+        "E" => KeyCode::KeyE,
+        "F" => KeyCode::KeyF,
+        "G" => KeyCode::KeyG,
+        "H" => KeyCode::KeyH,
+        "I" => KeyCode::KeyI,
+        "J" => KeyCode::KeyJ,
+        "K" => KeyCode::KeyK,
+        "L" => KeyCode::KeyL,
+        "M" => KeyCode::KeyM,
+        "N" => KeyCode::KeyN,
+        "O" => KeyCode::KeyO,
+        "P" => KeyCode::KeyP,
+        "Q" => KeyCode::KeyQ,
+        "R" => KeyCode::KeyR,
+        "S" => KeyCode::KeyS,
+        "T" => KeyCode::KeyT,
+        "U" => KeyCode::KeyU,
+        "V" => KeyCode::KeyV,
+        "W" => KeyCode::KeyW,
+        "X" => KeyCode::KeyX,
+        "Y" => KeyCode::KeyY,
+        "Z" => KeyCode::KeyZ,
+        _ => return None,
+    })
+}
+
 fn handle_paint_shortcuts(world: &mut World) {
     let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
         return;
@@ -49,11 +145,8 @@ fn handle_paint_shortcuts(world: &mut World) {
         KeyCode::SuperLeft,
         KeyCode::SuperRight,
     ]);
-    let smaller = keys.just_pressed(KeyCode::BracketLeft);
-    let larger = keys.just_pressed(KeyCode::BracketRight);
-    let eraser = keys.just_pressed(KeyCode::KeyE);
     if modified
-        || !(smaller || larger || eraser)
+        || keys.get_just_pressed().next().is_none()
         || !world.get_resource::<PaintMode>().is_some_and(|p| p.active)
         || world
             .get_resource::<FrontendInputBlockState>()
@@ -62,32 +155,9 @@ fn handle_paint_shortcuts(world: &mut World) {
     {
         return;
     }
-    let Some(brush) = crate::direct_uv_tool::brush(world) else {
-        return;
-    };
-    let command = if eraser {
-        PaintCommand::SetBlendMode {
-            mode: if brush.blend_mode == painting::BlendMode::Erase {
-                BlendMode::Normal
-            } else {
-                BlendMode::Erase
-            },
-        }
-    } else {
-        let size = brush.brush_preset.max_size;
-        // Proportional steps feel even across the range, but always change.
-        let size = if larger {
-            (size * 1.15).max(size + 1.0)
-        } else {
-            (size / 1.15).min(size - 1.0)
-        };
-        PaintCommand::SetBrushSize {
-            size: size
-                .round()
-                .clamp(1.0, crate::brush_ui::MAX_PAINT_BRUSH_SIZE),
-        }
-    };
-    crate::dispatch_brush_ui_command(world, &UiToBevy::PaintCommand(command));
+    if let Some(command) = shortcut(world, keys) {
+        crate::dispatch_brush_ui_command(world, &UiToBevy::PaintCommand(command));
+    }
 }
 
 fn update_paint_cursor(world: &mut World) {
@@ -112,7 +182,15 @@ fn locate(world: &mut World) -> Option<PaintCursor> {
         .iter(world)
         .next()?
         .cursor_position()?;
-    let size = crate::direct_uv_tool::brush(world)?.brush_preset.max_size;
+    let tools = &world.get_resource::<PaintMode>()?.tools;
+    // A steadied brush trails behind the pointer.
+    let cursor = tools.trail.filter(|_| painting).unwrap_or(cursor);
+    let size = if tools.settings.tool.is_brush() {
+        crate::direct_uv_tool::brush(world)?.brush_preset.max_size
+    } else {
+        // Fill, gradient and picker work from a point.
+        1.0
+    };
     match target {
         PaintTarget::DirectUv => surface_outline(world, cursor, size),
         PaintTarget::Canvas => canvas_outline(world, cursor, size),
@@ -239,7 +317,11 @@ fn draw_canvas_frame(
 }
 
 /// Light and dark lines side by side stay visible over any paint color.
-fn draw_paint_cursor(cursor: Res<PaintCursor>, mut gizmos: Gizmos) {
+fn draw_paint_cursor(cursor: Res<PaintCursor>, mode: Res<PaintMode>, mut gizmos: Gizmos) {
+    if let Some((from, to)) = mode.tools.gradient {
+        gizmos.line(from, to, Color::WHITE);
+        gizmos.line(from + Vec3::Y * 0.002, to + Vec3::Y * 0.002, Color::BLACK);
+    }
     if cursor.outline.is_empty() {
         return;
     }

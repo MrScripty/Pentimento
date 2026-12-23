@@ -12,11 +12,15 @@ use painting::BrushPreset;
 use painting::mesh_surface::{MeshPtexSurface, MeshUvSurface};
 use painting::types::{BlendMode, MeshHit, MeshStorageMode};
 use painting::uv_layers::UvPaintTarget;
-use painting::{SurfaceAtlas, SurfaceBrush, SurfacePaint, SurfacePoint, SurfaceStroke};
+use painting::{
+    BrushEffect, ChangedBlock, LayerBlend, StrokePaint, StrokeStyle, SurfaceAtlas, SurfaceBrush,
+    SurfaceDab, SurfacePoint, SurfaceStroke, SurfaceTracker, mirrored_dabs,
+};
 use std::sync::Arc;
 
 use crate::mesh_paint_mode::{MeshPaintEvent, PaintableMesh};
-use crate::mesh_uv_history::{UvEntry, UvHistory, same_pixels};
+use crate::mesh_uv_history::{UvEntry, UvHistory};
+use crate::paint_tools::PressAction;
 use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
 use crate::surface_cache::SurfaceCache;
 
@@ -27,16 +31,49 @@ struct UvProjectionPreview {
     pixels: Vec<[f32; 4]>,
 }
 
+/// What the held tool does along a stroke.
+#[derive(Clone, Copy, Debug, Default)]
+struct StrokeSetup {
+    effect: BrushEffect,
+    blend: LayerBlend,
+    symmetry: [bool; 3],
+    /// World direction in which an unturned tip lies.
+    axis: Vec3,
+    source: Option<SurfacePoint>,
+    /// Colour, material or both.
+    channels: PaintChannels,
+}
+
+/// What a stroke lays down.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PaintChannels {
+    pub color: bool,
+    pub material: painting::MaterialPaint,
+}
+
+impl Default for PaintChannels {
+    fn default() -> Self {
+        Self {
+            color: true,
+            material: painting::MaterialPaint::default(),
+        }
+    }
+}
+
 struct ActiveMeshStroke {
     entity: Entity,
     mesh_id: u32,
-    before: Option<Vec<[f32; 4]>>,
+    /// The stroke's own paint and what it covers; unused by per-face storage.
+    paint: StrokePaint,
     dimensions: (u32, u32),
     before_bound: bool,
     layer: Option<u32>,
     target: UvPaintTarget,
     preset: BrushPreset,
     path: SurfaceStroke,
+    /// Where a clone stroke copies from.
+    source: Option<SurfaceTracker>,
+    symmetry: [bool; 3],
     /// Object geometry for the whole stroke; edits to it end the stroke.
     surface: Option<(Arc<SurfaceAtlas>, Mat3)>,
     color: [f32; 4],
@@ -80,6 +117,8 @@ pub struct MeshPaintingResource {
     /// Mesh contents that each object's undo history was painted on.
     painted_geometry: HashMap<u32, u64>,
     surface_brush: SurfaceBrush,
+    /// Most memory all undo steps may hold together.
+    pub(crate) history_limit: usize,
 }
 
 impl Default for MeshPaintingResource {
@@ -115,6 +154,7 @@ impl MeshPaintingResource {
             display_bound: HashMap::new(),
             painted_geometry: HashMap::new(),
             surface_brush: SurfaceBrush::default(),
+            history_limit: crate::mesh_uv_history::MAX_HISTORY_BYTES,
         }
     }
 
@@ -191,6 +231,14 @@ impl MeshPaintingResource {
             original,
         ));
     }
+    /// Drop everything known about an object's storage before it is replaced.
+    pub(crate) fn forget_owner(&mut self, id: u32) {
+        self.invalidate_mesh(id);
+        self.installed_owners.remove(&id);
+        self.owners.remove(&id);
+        self.uv_layers.remove(&id);
+        self.uv_surfaces.remove(&id);
+    }
     pub(crate) fn verified_installed_owner(
         &self,
         id: u32,
@@ -219,14 +267,15 @@ impl MeshPaintingResource {
     pub fn uv_layers(&self, id: u32) -> Option<&painting::uv_layers::UvLayers> {
         self.uv_layers.get(&id)
     }
-    fn discard_uv_redo(&mut self) {
-        self.history.redo.clear();
-        for layers in self.uv_layers.values_mut() {
+    /// New work on an object replaces what could be redone on it.
+    fn discard_uv_redo(&mut self, id: u32) {
+        self.history.redo.retain(|e| e.mesh_id != id);
+        if let Some(layers) = self.uv_layers.get_mut(&id) {
             layers.clear_redo();
         }
     }
     fn trim_shared_history(&mut self, keep: u32) {
-        while self.history_bytes() > crate::mesh_uv_history::MAX_HISTORY_BYTES
+        while self.history_bytes() > self.history_limit
             || self.history.undo.len()
                 + self.history.redo.len()
                 + self
@@ -266,6 +315,64 @@ impl MeshPaintingResource {
         let (w, h) = surface.dimensions();
         surface.atlas.mark_region_dirty(0, 0, w, h);
     }
+    /// Show an undone or redone stroke, touching only its own texels. Returns
+    /// false when the step changed more than that.
+    fn sync_exchanged_texels(&mut self, id: u32) -> bool {
+        let Some(layers) = self.uv_layers.get(&id) else {
+            return false;
+        };
+        let (Some(spans), Some(surface)) = (layers.exchanged(), self.uv_surfaces.get_mut(&id))
+        else {
+            return false;
+        };
+        let active = layers.active();
+        let width = surface.dimensions().0;
+        for &(start, end) in spans {
+            let pixels = &mut surface.atlas.surface_mut().pixels_mut()[start..end];
+            for (i, p) in (start..end).zip(pixels) {
+                *p = active.working_pixel(i);
+            }
+            // Spans follow texel order, so a long one can run over several rows.
+            let mut at = start as u32;
+            while at < end as u32 {
+                let next = ((at / width + 1) * width).min(end as u32);
+                surface
+                    .atlas
+                    .mark_region_dirty(at % width, at / width, next - at, 1);
+                at = next;
+            }
+        }
+        true
+    }
+    /// Rework the active layer, or its mask when that is being painted, as one
+    /// undoable step.
+    pub(crate) fn edit_layer_pixels(
+        &mut self,
+        id: u32,
+        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
+    ) -> Result<bool, String> {
+        self.edit_layer(id, |layers| layers.edit_pixels(change))
+    }
+    fn edit_layer(
+        &mut self,
+        id: u32,
+        change: impl FnOnce(&mut painting::uv_layers::UvLayers) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        if self.has_active_stroke() || self.has_projection_preview() || self.blocked.contains(&id) {
+            return Err("Finish or cancel the stroke or projection preview first".into());
+        }
+        let changed = change(
+            self.uv_layers
+                .get_mut(&id)
+                .ok_or("This object's paint has no layers")?,
+        )?;
+        if changed {
+            self.discard_uv_redo(id);
+            self.trim_shared_history(id);
+            self.sync_active_layer(id);
+        }
+        Ok(changed)
+    }
     pub(crate) fn edit_uv_layer(
         &mut self,
         id: u32,
@@ -285,7 +392,7 @@ impl MeshPaintingResource {
             .ok_or("Enable UV layers first")?
             .edit(op)?;
         if changed && authoring {
-            self.discard_uv_redo();
+            self.discard_uv_redo(id);
         }
         if changed {
             self.trim_shared_history(id);
@@ -307,7 +414,7 @@ impl MeshPaintingResource {
             .ok_or("Enable UV layers first")?
             .project(pixels)?;
         if changed {
-            self.discard_uv_redo();
+            self.discard_uv_redo(id);
         }
         if changed {
             self.trim_shared_history(id);
@@ -344,7 +451,7 @@ impl MeshPaintingResource {
         let layers = self.uv_layers.get(&id).ok_or("Enable UV layers first")?;
         layers.paintable()?;
         if layers.active().pixels.len() * 16 > painting::uv_layers::UV_PENDING_BYTES {
-            return Err("UV preview exceeds the 32 MiB pending payload limit".into());
+            return Err("This texture is too large for a live projection preview".into());
         }
         self.projection_preview = Some(UvProjectionPreview {
             mesh_id: id,
@@ -401,7 +508,7 @@ impl MeshPaintingResource {
             .unwrap()
             .paint_on(p.layer, p.target, p.pixels);
         if result.as_ref().is_ok_and(|v| *v) {
-            self.discard_uv_redo();
+            self.discard_uv_redo(p.mesh_id);
             self.trim_shared_history(p.mesh_id);
         }
         self.sync_active_layer(p.mesh_id);
@@ -437,6 +544,11 @@ impl MeshPaintingResource {
     pub fn set_blend_mode(&mut self, mode: BlendMode) {
         self.blend_mode = mode;
     }
+    /// Paint of a stroke in progress on one object.
+    pub(crate) fn stroke_on(&self, id: u32) -> Option<&StrokePaint> {
+        let stroke = self.active_stroke.as_ref()?;
+        (stroke.mesh_id == id && stroke.dimensions != (0, 0)).then_some(&stroke.paint)
+    }
     pub fn has_active_stroke(&self) -> bool {
         self.active_stroke.is_some()
     }
@@ -450,16 +562,13 @@ impl MeshPaintingResource {
                 .sum::<usize>()
     }
     pub fn history_limit_bytes(&self) -> usize {
-        crate::mesh_uv_history::MAX_HISTORY_BYTES
+        self.history_limit
     }
     pub fn history_conflicted(&self, id: u32) -> bool {
         self.blocked.contains(&id)
     }
     pub fn pending_history_bytes(&self) -> usize {
-        self.active_stroke
-            .as_ref()
-            .and_then(|s| s.before.as_ref())
-            .map_or(0, |p| p.len() * 16)
+        self.active_stroke.as_ref().map_or(0, |s| s.paint.bytes())
             + self
                 .projection_preview
                 .as_ref()
@@ -492,7 +601,7 @@ impl MeshPaintingResource {
         }
         if let Some(layers) = self.uv_layers.get_mut(&id) {
             let changed = layers.exchange(redo);
-            if changed {
+            if changed && !self.sync_exchanged_texels(id) {
                 self.sync_active_layer(id);
             }
             return changed;
@@ -533,63 +642,88 @@ impl MeshPaintingResource {
         }
         true
     }
-    fn begin(&mut self, entity: Entity, paintable: &PaintableMesh, before_bound: bool) -> bool {
+    /// How a stroke on an object's active layer behaves.
+    fn stroke_style(&self, id: u32, setup: &StrokeSetup) -> StrokeStyle {
+        let on_color = |l: &&painting::uv_layers::UvLayers| {
+            l.active().meta.paint_target == UvPaintTarget::Color
+        };
+        let layer = self.uv_layers.get(&id).filter(on_color);
+        // Masks and paint without layers have no material.
+        let channels = layer.map_or_else(PaintChannels::default, |_| setup.channels);
+        StrokeStyle {
+            effect: if self.blend_mode == BlendMode::Erase {
+                BrushEffect::Erase
+            } else {
+                setup.effect
+            },
+            opacity: self.brush_preset.opacity,
+            blend: setup.blend,
+            alpha_lock: layer.is_some_and(|l| l.active().meta.alpha_lock),
+            color: channels.color,
+            material: channels.material,
+        }
+    }
+    fn begin(
+        &mut self,
+        entity: Entity,
+        paintable: &PaintableMesh,
+        before_bound: bool,
+        setup: StrokeSetup,
+    ) -> bool {
+        let id = paintable.mesh_id;
+        let layers = self.uv_layers.get(&id);
         if self.has_active_stroke()
             || self.has_projection_preview()
-            || self.blocked.contains(&paintable.mesh_id)
-            || self
-                .uv_layers
-                .get(&paintable.mesh_id)
-                .is_some_and(|l| l.paintable().is_err())
+            || self.blocked.contains(&id)
+            || layers.is_some_and(|l| l.paintable().is_err())
         {
             return false;
         }
-        let (before, dimensions) = match paintable.storage_mode {
+        let style = self.stroke_style(id, &setup);
+        if layers.is_some_and(|l| l.admits(&style).is_err()) {
+            return false;
+        }
+        let effect = style.effect;
+        let target = layers.map_or(UvPaintTarget::Color, |l| l.active().meta.paint_target);
+        let mut paint = StrokePaint::default();
+        let dimensions = match paintable.storage_mode {
             MeshStorageMode::UvAtlas { resolution } => {
-                let Some(surface) = self.uv_surfaces.get(&paintable.mesh_id) else {
+                let Some(surface) = self.uv_surfaces.get(&id) else {
                     return false;
                 };
                 if surface.dimensions() != resolution
-                    || !surface
-                        .atlas
-                        .surface()
-                        .pixels()
-                        .iter()
-                        .flatten()
-                        .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+                    // Layers check what is committed to them.
+                    || layers.is_none() && !valid_pixels(surface.atlas.surface().pixels())
                 {
                     return false;
                 }
-                let count = surface.atlas.surface().pixels().len();
-                if count.saturating_mul(32) > crate::mesh_uv_history::MAX_HISTORY_BYTES {
-                    return false;
-                }
-                (Some(surface.atlas.surface().pixels().to_vec()), resolution)
+                paint.begin(style, resolution.0, resolution.1);
+                resolution
             }
-            MeshStorageMode::Ptex { .. } => (None, (0, 0)),
+            MeshStorageMode::Ptex { .. } => (0, 0),
         };
-        let target = self
-            .uv_layers
-            .get(&paintable.mesh_id)
-            .map_or(UvPaintTarget::Color, |l| l.active().meta.paint_target);
         let color = if target == UvPaintTarget::Mask {
             let gray = painting::uv_layers::uv_luminance(self.brush_color);
             [gray, gray, gray, self.brush_color[3]]
         } else {
             self.brush_color
         };
+        let mut preset = self.brush_preset.clone();
+        preset.spacing = preset.spacing.min(effect.widest_spacing());
         self.active_stroke = Some(ActiveMeshStroke {
             entity,
-            mesh_id: paintable.mesh_id,
-            before,
+            mesh_id: id,
+            paint,
             dimensions,
             before_bound,
-            layer: self
-                .uv_layers
-                .get(&paintable.mesh_id)
-                .map(|l| l.document().active_layer),
-            preset: self.brush_preset.clone(),
-            path: SurfaceStroke::default(),
+            layer: layers.map(|l| l.document().active_layer),
+            preset,
+            path: SurfaceStroke::new(setup.axis),
+            source: setup
+                .source
+                .filter(|_| effect == BrushEffect::Clone)
+                .map(|s| SurfaceTracker::new(s, setup.axis)),
+            symmetry: setup.symmetry,
             surface: None,
             target,
             color,
@@ -598,78 +732,94 @@ impl MeshPaintingResource {
         true
     }
     fn finish(&mut self, cancel: bool) {
-        let Some(active) = self.active_stroke.take() else {
+        if !cancel {
+            self.settle_stroke();
+        }
+        let Some(mut active) = self.active_stroke.take() else {
             return;
         };
-        let Some(before) = active.before else {
+        let id = active.mesh_id;
+        let Some(surface) = self.uv_surfaces.get_mut(&id) else {
             return;
         };
-        let Some(surface) = self.uv_surfaces.get_mut(&active.mesh_id) else {
+        if active.dimensions == (0, 0) {
             return;
-        };
+        }
         if surface.dimensions() != active.dimensions {
-            self.history.clear_mesh(active.mesh_id);
+            self.history.clear_mesh(id);
             return;
         }
-        let valid = surface
-            .atlas
-            .surface()
-            .pixels()
-            .iter()
-            .flatten()
-            .all(|p| p.is_finite() && (0.0..=1.0).contains(p));
-        if cancel || !valid {
-            surface
-                .atlas
-                .surface_mut()
-                .pixels_mut()
-                .copy_from_slice(&before);
-            surface
-                .atlas
-                .mark_region_dirty(0, 0, active.dimensions.0, active.dimensions.1);
-            self.display_bound
-                .insert(active.mesh_id, active.before_bound);
-            return;
-        }
-        if same_pixels(&before, surface.atlas.surface().pixels()) {
+        let style = *active.paint.style();
+        let blocks = active.paint.finish();
+        let restore = |surface: &mut MeshUvSurface| {
+            for block in &blocks {
+                block.restore(&mut surface.atlas);
+            }
+        };
+        if cancel {
+            restore(surface);
+            self.display_bound.insert(id, active.before_bound);
             return;
         }
         if let Some(layer_id) = active.layer {
-            let result = self.uv_layers.get_mut(&active.mesh_id).unwrap().paint_on(
+            let result = self.uv_layers.get_mut(&id).unwrap().paint_blocks(
                 layer_id,
                 active.target,
-                surface.atlas.surface().pixels().to_vec(),
+                surface.atlas.surface().pixels(),
+                &blocks,
+                &style,
             );
-            if result.is_err() {
-                surface
-                    .atlas
-                    .surface_mut()
-                    .pixels_mut()
-                    .copy_from_slice(&before);
-                surface
-                    .atlas
-                    .mark_region_dirty(0, 0, active.dimensions.0, active.dimensions.1);
+            match result {
+                Ok(true) => {
+                    self.discard_uv_redo(id);
+                    self.trim_shared_history(id);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!("3D stroke was not kept: {error}");
+                    restore(surface);
+                }
             }
-            if matches!(result, Ok(true)) {
-                self.discard_uv_redo();
-            }
-            self.trim_shared_history(active.mesh_id);
-            self.sync_active_layer(active.mesh_id);
+            return;
+        }
+        if !valid_blocks(surface, &blocks) {
+            restore(surface);
+            self.display_bound.insert(id, active.before_bound);
             return;
         }
         let entry = UvEntry::capture(
-            active.mesh_id,
+            id,
             active.dimensions,
-            &before,
+            blocks,
             surface.atlas.surface().pixels(),
             active.before_bound,
         );
-        self.discard_uv_redo();
-        self.history.reserve(entry.bytes());
-        self.display_bound.insert(active.mesh_id, true);
+        if entry.is_empty() {
+            return;
+        }
+        self.discard_uv_redo(id);
+        self.history.reserve(entry.bytes(), self.history_limit);
+        self.display_bound.insert(id, true);
         self.history.undo.push_back(entry);
-        self.trim_shared_history(active.mesh_id);
+        self.trim_shared_history(id);
     }
+}
+
+fn valid_pixels(pixels: &[[f32; 4]]) -> bool {
+    pixels
+        .iter()
+        .flatten()
+        .all(|p| p.is_finite() && (0.0..=1.0).contains(p))
+}
+fn valid_blocks(surface: &MeshUvSurface, blocks: &[ChangedBlock]) -> bool {
+    let (width, _) = surface.dimensions();
+    let pixels = surface.atlas.surface().pixels();
+    blocks.iter().all(|b| {
+        (b.y..b.y + b.height).all(|y| {
+            let start = (y * width + b.x) as usize;
+            valid_pixels(&pixels[start..start + b.width as usize])
+        })
+    })
 }
 
 /// Component linking a PaintableMesh to its GPU texture.
@@ -701,6 +851,8 @@ impl Plugin for MeshPaintingSystemPlugin {
                     setup_mesh_paint_textures,
                     sync_mesh_paint_owners,
                     process_mesh_paint_events,
+                    // Reads the same changed tiles, which the next one clears.
+                    crate::material_paint::upload_painted_material,
                     upload_mesh_dirty_tiles,
                 )
                     .chain(),
@@ -1005,7 +1157,8 @@ pub(crate) fn setup_mesh_paint_textures(
                 ),
                 |m| m.base_color,
             ),
-            needs_full_upload: false, // Don't upload until we have paint
+            // Prepares the display before the first dab needs it.
+            needs_full_upload: true,
             has_paint: false,
         });
 
@@ -1023,15 +1176,37 @@ pub(crate) fn process_mesh_paint_events(world: &mut World) {
         .expect("DirectUV owner resources available");
 }
 
+type StrokeWorld<'w, 's> = (
+    Query<'w, 's, (&'static PaintableMesh, &'static MeshPaintTexture)>,
+    Query<'w, 's, (&'static Mesh3d, &'static GlobalTransform)>,
+    Query<'w, 's, &'static GlobalTransform, With<crate::MainCamera>>,
+);
+
 fn apply_mesh_paint_events(
     mut mesh_paint_events: MessageReader<MeshPaintEvent>,
     mut painting_res: ResMut<MeshPaintingResource>,
-    mesh_query: Query<(&PaintableMesh, &MeshPaintTexture)>,
-    geometry: Query<(&Mesh3d, &GlobalTransform)>,
+    (mesh_query, geometry, cameras): StrokeWorld,
     meshes: Res<Assets<Mesh>>,
+    images: Res<Assets<Image>>,
     mut cache: ResMut<SurfaceCache>,
+    mut mode: Option<ResMut<crate::PaintMode>>,
+    mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
 ) {
+    let mut refuse = |message: String| {
+        if let Some(outbound) = outbound.as_mut() {
+            outbound.send(pentimento_ipc::BevyToUi::Error {
+                code: "paint_target_rejected".into(),
+                message,
+            });
+        }
+    };
+    let mut fallback = crate::PaintMode::default();
     for event in mesh_paint_events.read() {
+        let mode = match mode.as_mut() {
+            Some(mode) => mode.bypass_change_detection(),
+            None => &mut fallback,
+        };
+        let tools = &mut mode.tools;
         match event {
             MeshPaintEvent::StrokeStart {
                 mesh_entity,
@@ -1060,28 +1235,106 @@ fn apply_mesh_paint_events(
                 let Ok((paintable, texture)) = mesh_query.get(*mesh_entity) else {
                     continue;
                 };
-                if paintable.mesh_id != *mesh_id
-                    || !painting_res.begin(*mesh_entity, paintable, texture.has_paint)
-                {
+                if paintable.mesh_id != *mesh_id {
                     continue;
                 }
-                if let MeshStorageMode::UvAtlas { resolution } = paintable.storage_mode
-                    && let Ok((mesh, transform)) = geometry.get(*mesh_entity)
-                {
-                    if let Some(contents) = cache.contents(&meshes, mesh.0.id()) {
-                        painting_res.painted_geometry.insert(*mesh_id, contents);
+                let surface = match (paintable.storage_mode, geometry.get(*mesh_entity)) {
+                    (MeshStorageMode::UvAtlas { resolution }, Ok((mesh, transform))) => {
+                        if let Some(contents) = cache.contents(&meshes, mesh.0.id()) {
+                            painting_res.painted_geometry.insert(*mesh_id, contents);
+                        }
+                        cache
+                            .atlas(&meshes, mesh.0.id(), resolution)
+                            .map(|atlas| (atlas, Mat3::from(transform.affine().matrix3)))
                     }
-                    painting_res.active_stroke.as_mut().unwrap().surface = cache
-                        .atlas(&meshes, mesh.0.id(), resolution)
-                        .map(|atlas| (atlas, Mat3::from(transform.affine().matrix3)));
+                    _ => None,
+                };
+                let action = tools.action();
+                tools.press = Some(action);
+                if action != PressAction::Stroke {
+                    let Some((atlas, linear)) = surface else {
+                        continue;
+                    };
+                    let Some(point) = surface_point(atlas.mesh(), hit) else {
+                        continue;
+                    };
+                    match action {
+                        PressAction::Pick => {
+                            if let Some(color) =
+                                displayed_color(texture, &images, atlas.mesh(), &point)
+                            {
+                                let alpha = painting_res.brush_color[3];
+                                painting_res.brush_color = [color[0], color[1], color[2], alpha];
+                            }
+                        }
+                        PressAction::Source => {
+                            tools.surface_source = Some((*mesh_entity, point));
+                        }
+                        PressAction::Fill => {
+                            if let Err(error) =
+                                painting_res.fill_surface(*mesh_id, tools, &atlas, linear, &point)
+                            {
+                                refuse(error);
+                            }
+                        }
+                        PressAction::Gradient => {
+                            tools.gradient = Some((hit.world_pos, hit.world_pos));
+                            tools.surface_end = Some((*mesh_entity, hit.world_pos));
+                        }
+                        PressAction::Stroke => unreachable!(),
+                    }
+                    continue;
                 }
+                let effect = tools.effect();
+                let source = tools
+                    .surface_source
+                    .filter(|(entity, _)| entity == mesh_entity)
+                    .map(|(_, point)| point);
+                if effect == BrushEffect::Clone && source.is_none() {
+                    tools.press = None;
+                    refuse("Ctrl-click this object to choose where to copy from.".into());
+                    continue;
+                }
+                let setup = StrokeSetup {
+                    effect,
+                    blend: tools.blend(),
+                    symmetry: tools.settings.symmetry,
+                    axis: cameras.iter().next().map_or(Vec3::X, |c| *c.right()),
+                    source,
+                    channels: tools.channels(),
+                };
+                if let Some(layers) = painting_res.uv_layers.get(mesh_id)
+                    && let Err(error) = layers.admits(&painting_res.stroke_style(*mesh_id, &setup))
+                {
+                    tools.press = None;
+                    refuse(error);
+                    continue;
+                }
+                if !painting_res.begin(*mesh_entity, paintable, texture.has_paint, setup) {
+                    continue;
+                }
+                painting_res.active_stroke.as_mut().unwrap().surface = surface;
                 painting_res.apply_stroke_input(hit, pressure);
+                tools.surface_end = Some((*mesh_entity, hit.world_pos));
             }
             MeshPaintEvent::StrokeMove {
                 hit,
                 pressure,
                 speed: _,
             } => {
+                if let Some(end) = tools.surface_end.as_mut() {
+                    end.1 = hit.world_pos;
+                }
+                match tools.press {
+                    Some(PressAction::Gradient) => {
+                        if let Some(gradient) = tools.gradient.as_mut() {
+                            gradient.1 = hit.world_pos;
+                        }
+                        continue;
+                    }
+                    Some(PressAction::Stroke) | None => {}
+                    Some(_) => continue,
+                }
                 let Some(active) = painting_res.active_stroke.as_ref() else {
                     continue;
                 };
@@ -1095,10 +1348,29 @@ fn apply_mesh_paint_events(
                 }
             }
             MeshPaintEvent::StrokeEnd => {
+                let target = tools.surface_end.map(|(entity, _)| entity);
+                if let (Some(PressAction::Gradient), Some(ends), Some(entity)) =
+                    (tools.press.take(), tools.gradient.take(), target)
+                    && let Ok((p, _)) = mesh_query.get(entity)
+                    && let MeshStorageMode::UvAtlas { resolution } = p.storage_mode
+                    && let Ok((mesh, transform)) = geometry.get(entity)
+                    && let Some(atlas) = cache.atlas(&meshes, mesh.0.id(), resolution)
+                    && let Err(error) = painting_res.gradient_surface(
+                        p.mesh_id,
+                        tools,
+                        &atlas,
+                        &transform.affine(),
+                        ends,
+                    )
+                {
+                    refuse(error);
+                }
                 painting_res.finish(false);
                 debug!("Mesh stroke end");
             }
             MeshPaintEvent::StrokeCancel => {
+                tools.press = None;
+                tools.gradient = None;
                 painting_res.finish(true);
                 debug!("Mesh stroke cancelled");
             }
@@ -1108,19 +1380,176 @@ fn apply_mesh_paint_events(
                 }
             }
             MeshPaintEvent::History { mesh_entity, redo } => {
-                if let Ok((p, _)) = mesh_query.get(*mesh_entity) {
-                    if !painting_res.blocked.contains(&p.mesh_id)
-                        && matches!(p.storage_mode, MeshStorageMode::UvAtlas { .. })
-                    {
-                        let _ = painting_res.exchange(p.mesh_id, *redo);
-                    }
+                if let Ok((p, _)) = mesh_query.get(*mesh_entity)
+                    && !painting_res.blocked.contains(&p.mesh_id)
+                    && matches!(p.storage_mode, MeshStorageMode::UvAtlas { .. })
+                {
+                    let _ = painting_res.exchange(p.mesh_id, *redo);
                 }
             }
         }
     }
 }
 
+/// The point of a hit on the welded mesh that paint is laid out on.
+fn surface_point(mesh: &painting::SurfaceMesh, hit: &MeshHit) -> Option<SurfacePoint> {
+    if hit.face_id as usize >= mesh.face_count() || !hit.barycentric.is_finite() {
+        return None;
+    }
+    let weights = hit.barycentric.max(Vec3::ZERO);
+    let weights = weights / weights.element_sum().max(f32::MIN_POSITIVE);
+    let p = mesh.face_positions(hit.face_id);
+    Some(SurfacePoint {
+        face: hit.face_id,
+        barycentric: weights,
+        position: p[0] * weights.x + p[1] * weights.y + p[2] * weights.z,
+    })
+}
+
+/// Straight linear colour an object shows at a point, before lighting.
+fn displayed_color(
+    texture: &MeshPaintTexture,
+    images: &Assets<Image>,
+    mesh: &painting::SurfaceMesh,
+    point: &SurfacePoint,
+) -> Option<[f32; 3]> {
+    let (image, tint) = if texture.has_paint {
+        (images.get(&texture.image_handle), [1.0; 3])
+    } else {
+        let c = texture.original_base_color;
+        (
+            texture
+                .original_texture
+                .as_ref()
+                .and_then(|h| images.get(h)),
+            [c[0], c[1], c[2]],
+        )
+    };
+    let Some(image) = image else {
+        return Some(tint);
+    };
+    let uv = mesh.uv(point)?;
+    let size = image.texture_descriptor.size;
+    let x = ((uv.x * size.width as f32) as u32).min(size.width - 1);
+    let y = ((uv.y * size.height as f32) as u32).min(size.height - 1);
+    let at = (y * size.width + x) as usize * 4;
+    let raw = image.data.as_ref()?.get(at..at + 4)?;
+    Some(std::array::from_fn(|c| {
+        painting::pixel_filter::decode(raw[c] as f32 / 255.0) * tint[c]
+    }))
+}
+
 impl MeshPaintingResource {
+    /// Colour and layer settings for work on a whole layer.
+    fn whole_layer(&self, id: u32) -> Result<([f32; 4], bool, bool), String> {
+        let layer = self
+            .uv_layers
+            .get(&id)
+            .ok_or("This object's paint has no layers")?
+            .active();
+        let on_mask = layer.meta.paint_target == UvPaintTarget::Mask;
+        let mut color = self.brush_color;
+        color[3] *= self.brush_preset.opacity;
+        Ok((color, layer.meta.alpha_lock && !on_mask, on_mask))
+    }
+
+    /// Lay the chosen colour and material over the active layer in one step.
+    /// `coverage` is how far the material covers each texel; `change` lays colour.
+    pub(crate) fn fill_layer(
+        &mut self,
+        id: u32,
+        effect: BrushEffect,
+        channels: PaintChannels,
+        coverage: impl Fn(usize) -> f32,
+        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
+    ) -> Result<bool, String> {
+        let setup = StrokeSetup {
+            channels,
+            ..Default::default()
+        };
+        let style = StrokeStyle {
+            // A brush set to erase does not turn fills into erasing.
+            effect,
+            ..self.stroke_style(id, &setup)
+        };
+        self.edit_layer(id, |layers| layers.fill(&style, coverage, change))
+    }
+
+    fn fill_surface(
+        &mut self,
+        id: u32,
+        tools: &crate::paint_tools::PaintTools,
+        atlas: &SurfaceAtlas,
+        linear: Mat3,
+        point: &SurfacePoint,
+    ) -> Result<bool, String> {
+        let (color, inside, on_mask) = self.whole_layer(id)?;
+        let area = tools.fill_area();
+        let look = match area {
+            painting::FillArea::Similar(_) if tools.settings.fill.sample_all && !on_mask => {
+                self.uv_layers[&id].document().composite()
+            }
+            painting::FillArea::Similar(_) => self.uv_layers[&id].active().working_pixels(),
+            _ => Vec::new(),
+        };
+        let coverage = painting::surface_fill::fill_coverage(atlas, linear, area, point, &look);
+        self.fill_layer(
+            id,
+            BrushEffect::Paint,
+            tools.channels(),
+            |i| coverage[i] * color[3],
+            |pixels, _, _| {
+                let blend = tools.blend();
+                painting::pixel_filter::fill(pixels, Some(&coverage), blend, inside, |_| color);
+            },
+        )
+    }
+
+    /// Lay a gradient between two world points through the whole object.
+    fn gradient_surface(
+        &mut self,
+        id: u32,
+        tools: &crate::paint_tools::PaintTools,
+        atlas: &SurfaceAtlas,
+        transform: &bevy::math::Affine3A,
+        (from, to): (Vec3, Vec3),
+    ) -> Result<bool, String> {
+        if from.distance(to) < 1.0e-4 {
+            return Ok(false);
+        }
+        let (color, inside, _) = self.whole_layer(id)?;
+        let opacity = self.brush_preset.opacity;
+        let colors = tools.gradient_colors([color[0], color[1], color[2], self.brush_color[3]]);
+        let mesh = atlas.mesh();
+        let faces: Vec<u32> = (0..mesh.face_count() as u32).collect();
+        let place = painting::surface_fill::map_texels(atlas, &faces, |face, w| {
+            let p = mesh.face_positions(face);
+            let at = transform.transform_point3(p[0] * w.x + p[1] * w.y + p[2] * w.z);
+            painting::gradient_position(at, from, to, tools.settings.fill.radial)
+        });
+        let coverage: Vec<f32> = place
+            .iter()
+            .map(|t| if t.is_nan() { 0.0 } else { 1.0 })
+            .collect();
+        let color_at = |i: usize| painting::gradient_color(colors, place[i], opacity);
+        self.fill_layer(
+            id,
+            BrushEffect::Paint,
+            tools.channels(),
+            |i| {
+                if coverage[i] > 0.0 {
+                    color_at(i)[3]
+                } else {
+                    0.0
+                }
+            },
+            |pixels, _, _| {
+                let blend = tools.blend();
+                painting::pixel_filter::fill(pixels, Some(&coverage), blend, inside, color_at);
+            },
+        )
+    }
+
     /// Extend the active stroke to a surface point.
     fn apply_stroke_input(&mut self, hit: &MeshHit, pressure: f32) {
         if !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
@@ -1146,32 +1575,99 @@ impl MeshPaintingResource {
             }
             return;
         };
-        let mesh = atlas.mesh().clone();
-        if hit.face_id as usize >= mesh.face_count() || !hit.barycentric.is_finite() {
+        let Some(point) = surface_point(atlas.mesh(), hit) else {
             return;
-        }
-        let weights = hit.barycentric.max(Vec3::ZERO);
-        let weights = weights / weights.element_sum().max(f32::MIN_POSITIVE);
-        let p = mesh.face_positions(hit.face_id);
-        let point = SurfacePoint {
-            face: hit.face_id,
-            barycentric: weights,
-            position: p[0] * weights.x + p[1] * weights.y + p[2] * weights.z,
         };
         let Some(surface) = self.uv_surfaces.get_mut(&id) else {
             return;
         };
-        let paint = SurfacePaint {
-            color: active.color,
-            blend: active.blend,
-            discard_transparent_color: self.uv_layers.contains_key(&id),
-        };
         let brush = &mut self.surface_brush;
-        active
-            .path
-            .extend(&mesh, linear, &active.preset, point, pressure, |dab| {
-                brush.apply(&atlas, linear, &dab, &paint, &mut surface.atlas);
-            });
+        let ActiveMeshStroke {
+            path,
+            preset,
+            paint,
+            source,
+            symmetry,
+            color,
+            ..
+        } = active;
+        path.extend(atlas.mesh(), linear, preset, point, pressure, |dab| {
+            let from = source
+                .as_mut()
+                .map(|s| s.follow(atlas.mesh(), linear, &dab));
+            stamp(
+                brush, paint, surface, &atlas, linear, &dab, from, *symmetry, *color,
+            );
+        });
+    }
+
+    /// Lay the held-back dab of a tap with a tip that turns along the stroke.
+    fn settle_stroke(&mut self) {
+        let Some(active) = self.active_stroke.as_mut() else {
+            return;
+        };
+        let (Some((atlas, linear)), Some(surface)) = (
+            active.surface.clone(),
+            self.uv_surfaces.get_mut(&active.mesh_id),
+        ) else {
+            return;
+        };
+        if let Some(dab) = active.path.settle(atlas.mesh(), linear, &active.preset) {
+            let from = active
+                .source
+                .as_mut()
+                .map(|s| s.follow(atlas.mesh(), linear, &dab));
+            stamp(
+                &mut self.surface_brush,
+                &mut active.paint,
+                surface,
+                &atlas,
+                linear,
+                &dab,
+                from,
+                active.symmetry,
+                active.color,
+            );
+        }
+    }
+}
+
+/// Lay one dab and its mirrored copies.
+#[allow(clippy::too_many_arguments)]
+fn stamp(
+    brush: &mut SurfaceBrush,
+    paint: &mut StrokePaint,
+    surface: &mut MeshUvSurface,
+    atlas: &SurfaceAtlas,
+    linear: Mat3,
+    dab: &SurfaceDab,
+    source: Option<SurfaceDab>,
+    symmetry: [bool; 3],
+    color: [f32; 4],
+) {
+    let color = dab.variation.color(color);
+    let dabs = mirrored_dabs(atlas.mesh(), linear, dab, symmetry);
+    let sources = source.map(|s| mirrored_dabs(atlas.mesh(), linear, &s, symmetry));
+    for (copy, dab) in dabs.iter().enumerate() {
+        let Some(dab) = dab else {
+            continue;
+        };
+        let from = match &sources {
+            Some(sources) => match &sources[copy] {
+                Some(source) => brush.cover(atlas, linear, source).to_vec(),
+                None => continue,
+            },
+            None => Vec::new(),
+        };
+        let texels = brush.cover(atlas, linear, dab);
+        paint.dab(
+            &mut surface.atlas,
+            texels,
+            color,
+            dab.variation.flow,
+            copy,
+            &from,
+        );
     }
 }
 
@@ -1210,11 +1706,10 @@ pub(crate) fn upload_mesh_dirty_tiles(
             continue;
         };
         let image_id = paint_texture.image_handle.id();
-        // Once the paint texture is on the material, only its changed tiles need
-        // to reach the GPU. Everything else goes through a normal asset change,
-        // which also rebuilds the material binding.
-        let incremental =
-            !display.full && display.bound && paint_texture.has_paint && uploads.is_some();
+        // Only changed tiles need to reach the GPU. A whole new picture goes
+        // through a normal asset change.
+        let rebind = display.full || display.bound != paint_texture.has_paint;
+        let incremental = !display.full && uploads.is_some();
         let image = if incremental {
             images.bypass_change_detection().get_mut_untracked(image_id)
         } else {
@@ -1243,11 +1738,11 @@ pub(crate) fn upload_mesh_dirty_tiles(
                 })
                 .collect();
             uploads.as_mut().unwrap().merge(image_id, tiles);
-        } else {
+        } else if let Some(uploads) = uploads.as_mut() {
             // The asset change carries every pixel; older tiles must not follow it.
-            if let Some(uploads) = uploads.as_mut() {
-                uploads.discard(image_id);
-            }
+            uploads.discard(image_id);
+        }
+        if rebind {
             if let Some(mut material) = material_handle.and_then(|m| materials.get_mut(&m.0)) {
                 if display.bound {
                     material.base_color_texture = Some(paint_texture.image_handle.clone());
@@ -1271,7 +1766,7 @@ pub(crate) fn upload_mesh_dirty_tiles(
     painting_res.image_tick = Some(images.last_changed());
 }
 
-type Region = (u32, u32, u32, u32);
+pub(crate) type Region = (u32, u32, u32, u32);
 /// Rows composed together when the whole atlas is needed.
 const FULL_BAND: u32 = 64;
 
@@ -1284,7 +1779,7 @@ struct UvDisplay {
     bound: bool,
 }
 
-fn copy_region(bytes: &mut [u8], width: usize, (x, y, w, h): Region, patch: &[u8]) {
+pub(crate) fn copy_region(bytes: &mut [u8], width: usize, (x, y, w, h): Region, patch: &[u8]) {
     let count = w as usize * 4;
     for row in 0..h as usize {
         let destination = ((y as usize + row) * width + x as usize) * 4;
@@ -1312,9 +1807,7 @@ fn compose_uv_tiles(
         || painting
             .shared_display_bytes
             .get(&mesh_id)
-            .is_none_or(|data| data.len() != byte_count)
-        // The first paint also has to fill in the untouched original.
-        || !texture.has_paint;
+            .is_none_or(|data| data.len() != byte_count);
     let regions: Vec<_> = if full {
         // Bands, so that a whole atlas is spread over the processor cores.
         (0..height)
@@ -1355,18 +1848,16 @@ fn compose_uv_tiles(
         );
         (region, bytes)
     };
-    let patches = if full {
-        crate::projection_mapping::in_parallel(regions.len(), |band| vec![compose(regions[band])])
-    } else {
-        regions.into_iter().map(compose).collect()
-    };
+    let patches =
+        crate::projection_mapping::in_parallel(regions.len(), |i| vec![compose(regions[i])]);
     let bound = match document {
         Some(document) => document.has_visible_paint(Some(active)),
         None => painting
             .display_bound
             .get(&mesh_id)
             .copied()
-            .unwrap_or(true),
+            // Until the first stroke ends, what is there decides.
+            .unwrap_or_else(|| active.iter().any(|p| *p != [0.0; 4])),
     };
     Some(UvDisplay {
         patches,
@@ -1395,6 +1886,22 @@ mod mixed_history_regression_tests {
     use super::*;
     use painting::uv_layers::{UvBlendMode, UvLayerOp, UvLayers};
 
+    /// Lay solid paint on some texels, as a dab would.
+    fn cover(r: &mut MeshPaintingResource, texels: std::ops::Range<u32>, red: f32) {
+        let texels: Vec<_> = texels
+            .map(|index| painting::BrushTexel {
+                index,
+                coverage: 1.0,
+                position: Vec2::ZERO,
+            })
+            .collect();
+        let active = r.active_stroke.as_mut().unwrap();
+        let surface = r.uv_surfaces.get_mut(&active.mesh_id).unwrap();
+        active
+            .paint
+            .dab(&mut surface.atlas, &texels, [red, 0., 0., 1.], 1.0, 0, &[]);
+    }
+
     fn legacy_commit(r: &mut MeshPaintingResource, size: u32, value: f32) {
         let p = PaintableMesh {
             mesh_id: 44,
@@ -1402,14 +1909,8 @@ mod mixed_history_regression_tests {
                 resolution: (size, size),
             },
         };
-        assert!(r.begin(Entity::PLACEHOLDER, &p, false));
-        r.uv_surfaces
-            .get_mut(&44)
-            .unwrap()
-            .atlas
-            .surface_mut()
-            .pixels_mut()
-            .fill([value, 0., 0., 1.]);
+        assert!(r.begin(Entity::PLACEHOLDER, &p, false, StrokeSetup::default()));
+        cover(r, 0..size * size, value);
         r.finish(false);
         assert!(!r.has_active_stroke());
         assert_eq!(
@@ -1456,15 +1957,10 @@ mod mixed_history_regression_tests {
                 mesh_id: 44,
                 storage_mode: MeshStorageMode::UvAtlas { resolution: (2, 2) },
             };
-            assert!(r.begin(Entity::PLACEHOLDER, &p, true));
+            assert!(r.begin(Entity::PLACEHOLDER, &p, true, StrokeSetup::default()));
             r.finish(false); // no-op
-            assert!(r.begin(Entity::PLACEHOLDER, &p, true));
-            r.uv_surfaces
-                .get_mut(&44)
-                .unwrap()
-                .atlas
-                .surface_mut()
-                .pixels_mut()[0] = [0.4, 0., 0., 1.];
+            assert!(r.begin(Entity::PLACEHOLDER, &p, true, StrokeSetup::default()));
+            cover(&mut r, 0..1, 0.4);
             r.finish(true); // cancellation
             assert_eq!(r.evicted_history_strokes(), evicted);
             assert_eq!(r.undo_count(12) + r.undo_count(44), 128);
@@ -1478,6 +1974,7 @@ mod mixed_history_regression_tests {
     #[test]
     fn legacy_commit_enforces_combined_shared_history_byte_limit() {
         let mut r = MeshPaintingResource::default();
+        r.history_limit = 64 * 1024 * 1024;
         r.get_or_create_uv_surface(44, 512, 512);
         let mut shared = UvLayers::new(512, 512).unwrap();
         shared
