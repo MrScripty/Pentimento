@@ -12,4 +12,4 @@
 <Check label="Project while painting" checked={studio.liveProjection} disabled={busy || !!object?.conflicted} onchange={enabled => paintWith({ SetLiveProjection: { enabled } })} />
 <Check label="Show canvas" checked={studio.sourceVisible} hint="Hide it to see the objects while still painting on it." onchange={visible => paintWith({ SetSourceVisible: { visible } })} />
 <button type="button" class="action" disabled={busy} onclick={() => bridge.addPaintCanvas()}>New canvas in this view</button>
-<p class="hint">Projected paint lands on the active layer of each object the canvas covers.</p>
+<p class="hint">Projected paint lands on the active layer of each object the canvas covers. While painting, only the selected object shows it.</p>
