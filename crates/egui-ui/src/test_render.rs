@@ -7,6 +7,9 @@ use std::{collections::HashMap, io::Write, path::Path};
 #[derive(Default)]
 pub(crate) struct Textures(HashMap<egui::TextureId, egui::ColorImage>);
 impl Textures {
+    pub(crate) fn images(&self) -> impl Iterator<Item = &egui::ColorImage> {
+        self.0.values()
+    }
     pub(crate) fn apply(&mut self, delta: &mut egui::TexturesDelta) {
         for (id, updates) in delta.set.drain() {
             for update in updates {

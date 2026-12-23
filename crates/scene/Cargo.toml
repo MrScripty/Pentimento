@@ -30,6 +30,7 @@ bytemuck = { workspace = true }
 blake3 = { version = "1.8", features = ["rayon"] }
 rayon = "1.12"
 wgpu = "=30.0.1"
+png = "0.18"
 
 bevy = { workspace = true, default-features = false, features = [
     "bevy_core_pipeline",

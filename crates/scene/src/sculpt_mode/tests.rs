@@ -1228,7 +1228,7 @@ fn shown_surface(app: &App) -> Vec<[[u32; 5]; 3]> {
 fn displayed_app() -> (App, Entity) {
     let mut app = App::new();
     app.init_resource::<Assets<Mesh>>();
-    let source = Mesh::from(Sphere::new(1.).mesh().uv(24, 12));
+    let source = Sphere::new(1.).mesh().uv(24, 12);
     let config = sculpting::ChunkConfig {
         min_faces: 20,
         target_faces: 80,

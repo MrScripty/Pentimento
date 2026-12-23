@@ -68,7 +68,7 @@ mod bench {
         let faces: usize = argument(1).unwrap_or(270_000);
         let trials = argument(2).unwrap_or(3).max(1);
         let rings = ((faces as f32 / 4.0).sqrt() as u32).max(4);
-        let source = Mesh::from(Sphere::new(1.0).mesh().uv(rings * 2, rings));
+        let source = Sphere::new(1.0).mesh().uv(rings * 2, rings);
         once("source mesh", 0.0);
         let (mut mesh, time) = timed(|| ChunkedMesh::from_bevy_mesh(&source).unwrap());
         drop(source);

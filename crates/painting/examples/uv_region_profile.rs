@@ -21,6 +21,7 @@ fn main() {
                     visible: true,
                     opacity: 0.7,
                     locked: false,
+                    alpha_lock: false,
                     blend_mode: UvBlendMode::Normal,
                     mask_enabled: false,
                     paint_target: UvPaintTarget::Color,
@@ -32,6 +33,7 @@ fn main() {
                     })
                     .collect(),
                 mask: None,
+                material: None,
             })
             .collect(),
     };

@@ -24,13 +24,17 @@ pub use types::{
 
 // Commands
 pub use commands::{
-    AddPaintCanvasRequest, BlendMode, CameraCommand, ColorSampleSource, CoordinateSpace, EditMode,
-    GizmoAxis, GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ObjectCommand, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
-    PaintTarget, PaintTargetState, SculptAlpha, SculptAlphaInfo, SculptAxis, SculptBrushSettings,
-    SculptCommand, SculptDetail, SculptFalloff, SculptFilter, SculptMeshInfo, SculptOperation,
-    SculptShading, SculptTool, SculptToolGroup, SculptToolInfo, UvLayerBlendMode, UvLayerCommand,
-    UvLayerInfo, UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
+    AddPaintCanvasRequest, BlendMode, BlendModeInfo, BrushPreview, CameraCommand,
+    ColorSampleSource, CoordinateSpace, EditMode, GizmoAxis, GizmoCommand, GizmoMode, LayerInfo,
+    MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ObjectCommand,
+    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintDynamics,
+    PaintFillArea, PaintFillAreaInfo, PaintFillSettings, PaintFilter, PaintMaterial,
+    PaintOperation, PaintTarget, PaintTargetState, PaintTip, PaintTipInfo, PaintTool,
+    PaintToolGroup, PaintToolInfo, PaintToolSettings, SculptAlpha, SculptAlphaInfo, SculptAxis,
+    SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFilter, SculptMeshInfo,
+    SculptOperation, SculptShading, SculptTool, SculptToolGroup, SculptToolInfo, SurfaceMaskInfo,
+    SurfaceMaskKind, SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
+    UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
 };
 
 // Input types

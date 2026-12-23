@@ -149,7 +149,7 @@ mod tests {
 
     fn sphere(scale: f32) -> ChunkedMesh {
         let source = Sphere::new(scale).mesh().uv(48, 24);
-        crate::test_mesh(&source.into(), 200)
+        crate::test_mesh(&source, 200)
     }
 
     #[test]

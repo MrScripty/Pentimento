@@ -12,7 +12,7 @@ export function setupInputLayout(root: HTMLElement): () => void {
         frame = 0;
         if (fallback !== null) clearTimeout(fallback);
         fallback = null;
-        const regions = [...root.querySelectorAll<HTMLElement>('.toolbar, .side-panel, .brush-panel, .add-menu, .add-menu-backdrop, .dropdown, .global-error, .project-backdrop, .global-project-notice')].map((element, index) => {
+        const regions = [...root.querySelectorAll<HTMLElement>('[data-ui-region], .toolbar, .side-panel, .add-menu, .add-menu-backdrop, .dropdown, .global-error, .project-backdrop, .global-project-notice')].map((element, index) => {
             const rect = element.getBoundingClientRect();
             return { id: element.dataset.uiRegion ?? `ui-${index}`, x: rect.x, y: rect.y, width: rect.width, height: rect.height, z_index: 150, accepts_keyboard: true };
         }).filter(region => region.width > 0 && region.height > 0);
@@ -27,7 +27,11 @@ export function setupInputLayout(root: HTMLElement): () => void {
         fallback = setTimeout(refresh, 16);
     };
     const focus = () => queueMicrotask(() => {
-        if (!disposed) bridge.setUiInputCapture(root.contains(document.activeElement) && document.activeElement !== root);
+        if (disposed) return;
+        // A control that was only clicked leaves the keyboard to the viewport, so tool
+        // shortcuts keep working. Typing and keyboard navigation claim it.
+        const element = document.activeElement;
+        bridge.setUiInputCapture(!!element && element !== root && root.contains(element) && element.matches(':focus-visible'));
     });
     const blur = () => { bridge.setUiInputCapture(false); };
     const observer = new MutationObserver(schedule);

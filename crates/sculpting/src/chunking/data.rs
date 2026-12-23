@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn a_surface_reads_back_exactly() {
         for source in [
-            Mesh::from(Sphere::new(1.0).mesh().uv(48, 24)),
+            Sphere::new(1.0).mesh().uv(48, 24),
             Mesh::from(Cuboid::new(1.0, 2.0, 3.0)),
         ] {
             let mut mesh = test_mesh(&source, 100);

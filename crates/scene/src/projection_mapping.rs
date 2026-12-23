@@ -17,6 +17,8 @@ const MAX_REACH: f32 = 6.0;
 /// Cosine of the viewing angle over which projection fades out. Closer to
 /// edge-on, one canvas pixel would smear over many times its width.
 const GRAZING: (f32, f32) = (0.03, 0.1);
+/// Limits on where a coarse curved surface starts to lose paint as it turns away.
+const TURNING: (f32, f32) = (0.5, 0.75);
 const BAND: u32 = 16;
 
 #[derive(Clone, PartialEq)]
@@ -222,7 +224,7 @@ impl Scene<'_> {
         let ray = (point - self.context.camera).normalize_or_zero();
         let (low, high) = GRAZING;
         let t = ((face.normal.dot(ray).abs() - low) / (high - low)).clamp(0.0, 1.0);
-        let weight = t * t * (3.0 - 2.0 * t);
+        let weight = t * t * (3.0 - 2.0 * t) * face.turning(uv);
         if weight <= 0.0 || self.occluded(owner, point) {
             return None;
         }
@@ -251,6 +253,8 @@ struct Face {
     normal: Vec3,
     uvs: [Vec2; 3],
     texel: Vec2,
+    /// Paint kept at each corner where the surface turns out of sight.
+    kept: [f32; 3],
 }
 impl Face {
     fn new(mesh: &ProjectionMesh, camera: Vec3, id: u32, resolution: (u32, u32)) -> Option<Self> {
@@ -276,6 +280,25 @@ impl Face {
         let (p1, p2) = (b - a, c - a);
         let u = (p1 * e2.y - p2 * e1.y) / determinant;
         let v = (p2 * e1.x - p1 * e2.x) / determinant;
+        // Visibility ends at whole triangles, which draws a staircase on a coarse
+        // curved surface. A corner that touches a hidden triangle lies closer to
+        // edge-on than the surface bends there, so paint fades out before it.
+        // Flat surfaces do not bend and keep all of it.
+        let linear = Mat3::from(mesh.transform.affine().matrix3);
+        let eye = mesh.transform.transform_point(camera);
+        let world = [a, b, c];
+        let side = p1.cross(p2).dot(eye - a).signum();
+        let kept = std::array::from_fn(|corner| {
+            let (normal, bend) = mesh.surface.corner_bend(id, corner, linear);
+            let facing = side * normal.dot((eye - world[corner]).normalize_or_zero());
+            let low = bend.min(TURNING.0);
+            let high = (bend * 3.0).min(TURNING.1);
+            if high <= low + 1e-4 {
+                1.0
+            } else {
+                ((facing - low) / (high - low)).clamp(0.0, 1.0)
+            }
+        });
         Some(Self {
             id,
             origin: a - u * uvs[0].x - v * uvs[0].y,
@@ -283,7 +306,17 @@ impl Face {
             normal: p1.cross(p2).try_normalize()?,
             uvs,
             texel: Vec2::new(1.0 / resolution.0 as f32, 1.0 / resolution.1 as f32),
+            kept,
         })
+    }
+    fn turning(&self, uv: Vec2) -> f32 {
+        let [a, b, c] = self.uvs;
+        let area = (b - a).perp_dot(c - a);
+        let v = (uv - a).perp_dot(c - a) / area;
+        let w = (b - a).perp_dot(uv - a) / area;
+        let t =
+            (self.kept[0] * (1.0 - v - w) + self.kept[1] * v + self.kept[2] * w).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
     fn point(&self, uv: Vec2) -> Vec3 {
         self.origin + self.axes[0] * uv.x + self.axes[1] * uv.y
@@ -369,9 +402,16 @@ fn map_receiver(
     camera: Vec3,
 ) -> Vec<Sample> {
     let (width, height) = receiver.resolution;
-    let faces: Vec<_> = (0..mesh.surface.face_count() as u32)
-        .filter_map(|id| Face::new(mesh, camera, id, receiver.resolution))
-        .collect();
+    const FACES: usize = 2048;
+    let count = mesh.surface.face_count();
+    let mut faces = in_parallel(count.div_ceil(FACES), |chunk| {
+        let start = chunk * FACES;
+        (start..(start + FACES).min(count))
+            .filter_map(|id| Face::new(mesh, camera, id as u32, receiver.resolution))
+            .collect()
+    });
+    // The first triangle wins a shared texel, whichever thread was quicker.
+    faces.sort_unstable_by_key(|face| face.id);
     let mut bands = vec![Vec::new(); height.div_ceil(BAND) as usize];
     for (index, face) in faces.iter().enumerate() {
         let rows = face.rows(height);
@@ -622,6 +662,64 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 200, "{checked}");
+    }
+
+    #[test]
+    fn paint_fades_out_before_a_coarse_surface_turns_away() {
+        let context = context(256);
+        let pixels = vec![[1.0; 4]; 256 * 256];
+        let entity = Entity::from_bits(1);
+        let sphere = mesh(
+            1,
+            Sphere::new(0.6).mesh().uv(24, 12),
+            Transform::from_xyz(0.0, 0.0, -1.0),
+            Some(256),
+        );
+        let surface = sphere.surface.clone();
+        let mapping = build_mapping(&context, &[sphere]);
+        let painted = project(&mapping, entity, &pixels);
+        let camera = context.camera - Vec3::new(0.0, 0.0, -1.0);
+        let texel = |uv: Vec2| (uv.y * 256.0) as u32 * 256 + (uv.x * 256.0) as u32;
+        let shown = |face: u32| {
+            let [a, b, c] = surface.face_positions(face);
+            (b - a).cross(c - a).dot(camera - a) > 0.0
+        };
+        let (mut rim, mut middle) = (0, 0);
+        for face in (0..surface.face_count() as u32).filter(|&f| shown(f)) {
+            let uvs = surface.face_uvs(face).unwrap();
+            for (edge, neighbor) in surface.neighbors(face).into_iter().enumerate() {
+                if neighbor != painting::surface_mesh::NO_FACE && !shown(neighbor) {
+                    let inside = uvs[0].lerp(uvs[1], 0.5).lerp(uvs[2], 0.34);
+                    let middle_of_edge = uvs[edge].lerp(uvs[(edge + 1) % 3], 0.5);
+                    let at = middle_of_edge.lerp(inside, 0.1);
+                    let alpha = painted.get(&texel(at)).map_or(0.0, |color| color[3]);
+                    assert!(alpha < 0.1, "paint ends abruptly with {alpha}");
+                    rim += 1;
+                }
+            }
+            let p = surface.face_positions(face);
+            let center = (p[0] + p[1] + p[2]) / 3.0;
+            if center.normalize().dot((camera - center).normalize()) > 0.75 {
+                let color = painted[&texel((uvs[0] + uvs[1] + uvs[2]) / 3.0)];
+                assert!(color[3] > 0.9999, "{color:?}");
+                middle += 1;
+            }
+        }
+        assert!(rim > 10 && middle > 20, "{rim} {middle}");
+
+        // A flat surface keeps its paint right up to a grazing view.
+        let floor = mesh(
+            1,
+            Plane3d::new(Vec3::Y, Vec2::splat(0.5))
+                .mesh()
+                .subdivisions(4)
+                .build(),
+            Transform::from_xyz(0.0, -0.35, 0.0),
+            Some(64),
+        );
+        let painted = project(&build_mapping(&context, &[floor]), entity, &pixels);
+        assert!(painted.len() > 3000, "{}", painted.len());
+        assert!(painted.values().all(|color| color[3] > 0.9999));
     }
 
     #[test]

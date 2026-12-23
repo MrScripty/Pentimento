@@ -393,8 +393,10 @@ pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>, 
     }
     let (table, json) = index.split_at(table as usize);
     let entries: Vec<_> = table
-        .chunks_exact(ENTRY_BYTES)
-        .map(Entry::from_bytes)
+        .as_chunks::<ENTRY_BYTES>()
+        .0
+        .iter()
+        .map(|entry| Entry::from_bytes(entry))
         .collect();
     for entry in &entries {
         let stride = entry.stride as u64;

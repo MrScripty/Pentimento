@@ -4,10 +4,19 @@
 //! visibility, and opacity. Layers are composited bottom-to-top into a
 //! flattened output surface for GPU upload.
 
-use crate::constants::DEFAULT_TILE_SIZE;
+use crate::blend::{LayerBlend, blend_over};
+use crate::constants::{DEFAULT_TILE_SIZE, MAX_CANVAS_SIZE};
+use crate::pipeline::CanvasLayerOp;
 use crate::tiles::TiledSurface;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// Most layers in one canvas.
+pub const MAX_CANVAS_LAYERS: usize = 64;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +25,12 @@ pub struct LayerDocument {
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
+    #[serde(default, skip_serializing_if = "LayerBlend::is_normal")]
+    pub blend: LayerBlend,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alpha_lock: bool,
     #[serde(with = "crate::pixel_codec")]
     pub pixels: Vec<[f32; 4]>,
 }
@@ -35,10 +50,10 @@ impl LayerStackDocument {
             .ok_or("Layer dimensions overflow")?;
         if self.width == 0
             || self.height == 0
-            || self.width > 1048
-            || self.height > 1048
+            || self.width > MAX_CANVAS_SIZE
+            || self.height > MAX_CANVAS_SIZE
             || self.layers.is_empty()
-            || self.layers.len() > 64
+            || self.layers.len() > MAX_CANVAS_LAYERS
             || self.next_id == u32::MAX
         {
             return Err("Invalid or over-limit project layer dimensions/count/counter".into());
@@ -81,6 +96,9 @@ impl LayerStackDocument {
             let mut restored = Layer::new(layer.id, layer.name, self.width, self.height);
             restored.visible = layer.visible;
             restored.opacity = layer.opacity;
+            restored.blend = layer.blend;
+            restored.locked = layer.locked;
+            restored.alpha_lock = layer.alpha_lock;
             restored
                 .surface
                 .surface_mut()
@@ -95,9 +113,14 @@ impl LayerStackDocument {
 
 /// Source-over for brush pixels, which are stored with associated alpha: their
 /// color is already scaled by coverage and must not be scaled by it again.
-fn composite_pixel(dst: &mut [f32; 4], src: [f32; 4], opacity: f32) {
+#[inline]
+fn composite_pixel(dst: &mut [f32; 4], src: [f32; 4], opacity: f32, blend: LayerBlend) {
     let alpha = src[3] * opacity;
     if alpha <= 0.0 {
+        return;
+    }
+    if blend != LayerBlend::Normal {
+        *dst = blend_over(src.map(|v| v * opacity), *dst, blend);
         return;
     }
     for c in 0..4 {
@@ -118,6 +141,12 @@ pub struct Layer {
     pub visible: bool,
     /// Layer opacity (0.0-1.0), applied during compositing
     pub opacity: f32,
+    /// How the layer mixes with the ones below it
+    pub blend: LayerBlend,
+    /// Refuse painting and pixel edits
+    pub locked: bool,
+    /// Recolour existing paint without adding or removing any
+    pub alpha_lock: bool,
     /// The pixel data for this layer
     pub surface: TiledSurface,
 }
@@ -130,8 +159,61 @@ impl Layer {
             name,
             visible: true,
             opacity: 1.0,
+            blend: LayerBlend::Normal,
+            locked: false,
+            alpha_lock: false,
             surface: TiledSurface::with_default_tile_size(width, height),
         }
+    }
+}
+
+/// A layer's settings without its pixels.
+#[derive(Clone, Debug, PartialEq)]
+struct LayerMeta {
+    id: u32,
+    name: String,
+    visible: bool,
+    opacity: f32,
+    blend: LayerBlend,
+    locked: bool,
+    alpha_lock: bool,
+}
+
+impl Layer {
+    fn meta(&self) -> LayerMeta {
+        LayerMeta {
+            id: self.id,
+            name: self.name.clone(),
+            visible: self.visible,
+            opacity: self.opacity,
+            blend: self.blend,
+            locked: self.locked,
+            alpha_lock: self.alpha_lock,
+        }
+    }
+    fn apply(&mut self, meta: &LayerMeta) {
+        self.name.clone_from(&meta.name);
+        self.visible = meta.visible;
+        self.opacity = meta.opacity;
+        self.blend = meta.blend;
+        self.locked = meta.locked;
+        self.alpha_lock = meta.alpha_lock;
+    }
+}
+
+/// The layers a stack had at some moment. Layers it no longer has travel along,
+/// so going back needs no copies.
+pub struct Arrangement {
+    metas: Vec<LayerMeta>,
+    active: u32,
+    spare: Vec<Layer>,
+}
+impl Arrangement {
+    pub(crate) fn bytes(&self) -> usize {
+        self.spare
+            .iter()
+            .map(|l| l.surface.surface().pixels().len() * 16)
+            .sum()
     }
 }
 
@@ -140,7 +222,7 @@ pub struct LayerStack {
     /// Ordered layers, index 0 = bottom
     layers: Vec<Layer>,
     /// Exact visible layout at the last composite; catches public metadata edits.
-    composited_layout: Vec<(u32, bool, u32)>,
+    composited_layout: Vec<(u32, bool, u32, LayerBlend)>,
     /// ID of the currently active (painting target) layer
     active_layer_id: u32,
     /// Next ID to assign
@@ -161,7 +243,7 @@ impl LayerStack {
         for layer in &self.layers {
             if layer.visible && layer.opacity > 0.0 {
                 for (dst, src) in pixels.iter_mut().zip(layer.surface.surface().pixels()) {
-                    composite_pixel(dst, *src, layer.opacity);
+                    composite_pixel(dst, *src, layer.opacity, layer.blend);
                 }
             }
         }
@@ -181,6 +263,9 @@ impl LayerStack {
                     name: l.name.clone(),
                     visible: l.visible,
                     opacity: l.opacity,
+                    blend: l.blend,
+                    locked: l.locked,
+                    alpha_lock: l.alpha_lock,
                     pixels: l.surface.surface().pixels().to_vec(),
                 })
                 .collect(),
@@ -332,11 +417,179 @@ impl LayerStack {
         }
     }
 
+    fn metas(&self) -> Vec<LayerMeta> {
+        self.layers.iter().map(Layer::meta).collect()
+    }
+
+    /// Whether every layer an arrangement needs is here or stored with it.
+    pub(crate) fn accepts(&self, arrangement: &Arrangement) -> bool {
+        arrangement.metas.iter().all(|m| {
+            self.layers
+                .iter()
+                .chain(&arrangement.spare)
+                .any(|l| l.id == m.id)
+        })
+    }
+
+    /// Put an earlier arrangement in place and return the one it replaces.
+    /// Pixels move between the two and are never copied.
+    pub(crate) fn exchange_arrangement(&mut self, mut arrangement: Arrangement) -> Arrangement {
+        let metas = self.metas();
+        let active = self.active_layer_id;
+        let mut pool = std::mem::take(&mut self.layers);
+        pool.append(&mut arrangement.spare);
+        self.layers = arrangement
+            .metas
+            .iter()
+            .filter_map(|meta| {
+                let i = pool.iter().position(|l| l.id == meta.id)?;
+                let mut layer = pool.swap_remove(i);
+                layer.apply(meta);
+                Some(layer)
+            })
+            .collect();
+        self.active_layer_id = arrangement.active;
+        Arrangement {
+            metas,
+            active,
+            spare: pool,
+        }
+    }
+
+    /// Change the stack. Returns the arrangement it had, or `None` if nothing
+    /// changed.
+    pub(crate) fn edit(&mut self, op: CanvasLayerOp) -> Result<Option<Arrangement>, String> {
+        let metas = self.metas();
+        let active = self.active_layer_id;
+        let index = |id: u32| {
+            metas
+                .iter()
+                .position(|m| m.id == id)
+                .ok_or_else(|| "Unknown canvas layer".to_string())
+        };
+        let room = || {
+            if metas.len() < MAX_CANVAS_LAYERS && self.next_id < u32::MAX - 1 {
+                Ok(())
+            } else {
+                Err(format!("A canvas holds at most {MAX_CANVAS_LAYERS} layers"))
+            }
+        };
+        let mut spare = Vec::new();
+        match op {
+            CanvasLayerOp::Add(name) => {
+                room()?;
+                if name.len() > 256 {
+                    return Err("Use a layer name up to 256 bytes".into());
+                }
+                self.add_layer(name);
+            }
+            CanvasLayerOp::Remove(id) => {
+                let i = index(id)?;
+                if metas.len() == 1 {
+                    return Err("Keep at least one layer".into());
+                }
+                spare.push(self.layers.remove(i));
+                if active == id {
+                    self.active_layer_id = self.layers[i.min(self.layers.len() - 1)].id;
+                }
+            }
+            CanvasLayerOp::Duplicate(id) => {
+                let i = index(id)?;
+                room()?;
+                let source = &self.layers[i];
+                let name: String = format!("{} copy", source.name).chars().take(60).collect();
+                let mut copy = Layer::new(self.next_id, name, self.width, self.height);
+                copy.apply(&LayerMeta {
+                    id: copy.id,
+                    name: copy.name.clone(),
+                    ..source.meta()
+                });
+                let from = source.surface.surface().pixels();
+                copy.surface
+                    .surface_mut()
+                    .pixels_mut()
+                    .copy_from_slice(from);
+                self.next_id += 1;
+                self.active_layer_id = copy.id;
+                self.layers.insert(i + 1, copy);
+            }
+            CanvasLayerOp::MergeDown(id) => {
+                let i = index(id)?;
+                if i == 0 {
+                    return Err("There is no layer below to merge into".into());
+                }
+                let (lower, upper) = (&self.layers[i - 1], &self.layers[i]);
+                if lower.locked || upper.locked {
+                    return Err("Unlock both layers before merging them".into());
+                }
+                let mut merged =
+                    Layer::new(self.next_id, lower.name.clone(), self.width, self.height);
+                merged.apply(&LayerMeta {
+                    id: merged.id,
+                    opacity: 1.0,
+                    ..lower.meta()
+                });
+                let pixels = merged.surface.surface_mut().pixels_mut();
+                for source in [lower, upper] {
+                    if !source.visible {
+                        continue;
+                    }
+                    // The lower layer's own blend stays with the merged layer.
+                    let blend = if source.id == lower.id {
+                        LayerBlend::Normal
+                    } else {
+                        source.blend
+                    };
+                    for (dst, src) in pixels.iter_mut().zip(source.surface.surface().pixels()) {
+                        composite_pixel(dst, *src, source.opacity, blend);
+                    }
+                }
+                merged.visible = lower.visible || upper.visible;
+                self.next_id += 1;
+                self.active_layer_id = merged.id;
+                spare.push(self.layers.remove(i));
+                spare.push(std::mem::replace(&mut self.layers[i - 1], merged));
+            }
+            CanvasLayerOp::Rename(id, name) => {
+                let i = index(id)?;
+                if name.trim().is_empty() || name.len() > 256 {
+                    return Err("Use a layer name of 1 to 256 bytes".into());
+                }
+                self.layers[i].name = name;
+            }
+            CanvasLayerOp::Reorder(id, to) => {
+                index(id)?;
+                self.reorder(id, to);
+            }
+            CanvasLayerOp::Visible(id, visible) => self.layers[index(id)?].visible = visible,
+            CanvasLayerOp::Opacity(id, opacity) => {
+                if !opacity.is_finite() {
+                    return Err("Layer opacity must be a number".into());
+                }
+                self.layers[index(id)?].opacity = opacity.clamp(0.0, 1.0);
+            }
+            CanvasLayerOp::Blend(id, blend) => self.layers[index(id)?].blend = blend,
+            CanvasLayerOp::Lock(id, locked) => self.layers[index(id)?].locked = locked,
+            CanvasLayerOp::AlphaLock(id, locked) => self.layers[index(id)?].alpha_lock = locked,
+        }
+        if spare.is_empty() && self.metas() == metas {
+            return Ok(None);
+        }
+        Ok(Some(Arrangement {
+            metas,
+            active,
+            spare,
+        }))
+    }
+
     fn layout_matches_composite(&self) -> bool {
         self.composited_layout.len() == self.layers.len()
             && self.composited_layout.iter().zip(&self.layers).all(
-                |(&(id, visible, opacity), layer)| {
-                    id == layer.id && visible == layer.visible && opacity == layer.opacity.to_bits()
+                |(&(id, visible, opacity, blend), layer)| {
+                    id == layer.id
+                        && visible == layer.visible
+                        && opacity == layer.opacity.to_bits()
+                        && blend == layer.blend
                 },
             )
     }
@@ -384,7 +637,7 @@ impl LayerStack {
                             .iter_mut()
                             .zip(&layer.surface.surface().pixels()[start..end])
                         {
-                            composite_pixel(dst, *src, layer.opacity);
+                            composite_pixel(dst, *src, layer.opacity, layer.blend);
                         }
                     }
                 }
@@ -418,14 +671,14 @@ impl LayerStack {
             let layer_opacity = layer.opacity;
 
             for (dst, src) in dst_pixels.iter_mut().zip(src_pixels.iter()) {
-                composite_pixel(dst, *src, layer_opacity);
+                composite_pixel(dst, *src, layer_opacity, layer.blend);
             }
         }
 
         self.composited_layout = self
             .layers
             .iter()
-            .map(|layer| (layer.id, layer.visible, layer.opacity.to_bits()))
+            .map(|l| (l.id, l.visible, l.opacity.to_bits(), l.blend))
             .collect();
 
         let revision = NEXT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -471,6 +724,7 @@ impl LayerStack {
                         &mut pixel,
                         layer.surface.surface().get_pixel(x, y)?,
                         layer.opacity,
+                        layer.blend,
                     );
                 }
             }
@@ -503,6 +757,9 @@ impl LayerStack {
                 name: l.name.clone(),
                 visible: l.visible,
                 opacity: l.opacity,
+                blend: l.blend,
+                locked: l.locked,
+                alpha_lock: l.alpha_lock,
                 is_active: l.id == self.active_layer_id,
             })
             .collect()
@@ -534,6 +791,9 @@ pub struct LayerInfo {
     pub name: String,
     pub visible: bool,
     pub opacity: f32,
+    pub blend: LayerBlend,
+    pub locked: bool,
+    pub alpha_lock: bool,
     pub is_active: bool,
 }
 

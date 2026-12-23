@@ -4,10 +4,9 @@
 
 use pentimento_frontend_core::{NativeUiState, apply_native_ui_message};
 use pentimento_ipc::{
-    AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, BevyToUi, BlendMode,
-    CameraCommand, DiffusionRequest, EditMode, LightingSettings, MaterialCommand, MeshEditCommand,
-    MeshEditTool, MeshSelectionMode, ObjectCommand, PaintCommand, PaintTarget, PrimitiveType,
-    SculptCommand, UiToBevy,
+    AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, BevyToUi, CameraCommand,
+    DiffusionRequest, EditMode, LightingSettings, MaterialCommand, MeshEditCommand, MeshEditTool,
+    MeshSelectionMode, ObjectCommand, PaintCommand, PrimitiveType, SculptCommand, UiToBevy,
 };
 use std::sync::{
     Arc, Mutex,
@@ -253,9 +252,9 @@ impl DioxusBridge {
         self.send(UiToBevy::RequestBrushState);
     }
 
-    /// Paint on the canvas or directly on objects
-    pub fn set_paint_target(&self, target: PaintTarget) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetTarget { target }));
+    /// Send a painting command
+    pub fn paint(&self, command: PaintCommand) {
+        self.send(UiToBevy::PaintCommand(command));
     }
 
     /// Send a sculpting command
@@ -263,130 +262,15 @@ impl DioxusBridge {
         self.send(UiToBevy::SculptCommand(command));
     }
 
-    /// Select a brush preset by its ID
-    pub fn select_brush_preset(&self, preset_id: u32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SelectBrushPreset {
-            preset_id,
-        }));
-    }
-
-    /// Set brush color (RGBA, 0.0-1.0)
-    pub fn set_brush_color(&self, color: [f32; 4]) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetBrushColor {
-            color,
-        }));
-    }
-
-    /// Set brush diameter: canvas pixels, or centimetres on a 3D surface
-    pub fn set_brush_size(&self, size: f32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetBrushSize { size }));
-    }
-
-    /// Set brush opacity (0.0-1.0)
-    pub fn set_brush_opacity(&self, opacity: f32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetBrushOpacity {
-            opacity,
-        }));
-    }
-
-    /// Set brush hardness (0.0-1.0)
-    pub fn set_brush_hardness(&self, hardness: f32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetBrushHardness {
-            hardness,
-        }));
-    }
-
-    /// Set blend mode (Normal or Erase)
-    pub fn set_blend_mode(&self, mode: BlendMode) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetBlendMode { mode }));
-    }
-
-    /// Undo last paint stroke
-    pub fn paint_undo(&self) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::Undo));
-    }
-
     /// Undo or redo in the mode being used
     pub fn undo(&self, mode: EditMode, redo: bool) {
         match (mode, redo) {
             (EditMode::Sculpt, false) => self.sculpt(SculptCommand::Undo),
             (EditMode::Sculpt, true) => self.sculpt(SculptCommand::Redo),
-            (EditMode::Paint, false) => self.paint_undo(),
-            (EditMode::Paint, true) => self.paint_redo(),
+            (EditMode::Paint, false) => self.paint(PaintCommand::Undo),
+            (EditMode::Paint, true) => self.paint(PaintCommand::Redo),
             _ => {}
         }
-    }
-
-    /// Restore the last undone paint stroke
-    pub fn paint_redo(&self) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::Redo));
-    }
-
-    /// Enable/disable live projection mode (paint projects to meshes in real-time)
-    pub fn set_live_projection(&self, enabled: bool) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetLiveProjection {
-            enabled,
-        }));
-    }
-
-    /// Project current canvas contents to all visible meshes (one-shot)
-    pub fn project_to_scene(&self) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::ProjectToScene));
-    }
-
-    // ========================================================================
-    // Layer commands
-    // ========================================================================
-
-    /// Add a new layer (empty name for auto-generated)
-    pub fn add_layer(&self, name: String) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::AddLayer { name }));
-    }
-
-    /// Remove a layer by ID
-    pub fn remove_layer(&self, layer_id: u32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::RemoveLayer {
-            layer_id,
-        }));
-    }
-
-    /// Set the active (painting target) layer
-    pub fn set_active_layer(&self, layer_id: u32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetActiveLayer {
-            layer_id,
-        }));
-    }
-
-    /// Toggle layer visibility
-    pub fn set_layer_visibility(&self, layer_id: u32, visible: bool) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetLayerVisibility {
-            layer_id,
-            visible,
-        }));
-    }
-
-    /// Set layer opacity (0.0-1.0)
-    pub fn set_layer_opacity(&self, layer_id: u32, opacity: f32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::SetLayerOpacity {
-            layer_id,
-            opacity,
-        }));
-    }
-
-    /// Reorder layer to a new index position
-    pub fn reorder_layer(&self, layer_id: u32, new_index: u32) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::ReorderLayer {
-            layer_id,
-            new_index,
-        }));
-    }
-
-    /// Rename a layer
-    pub fn rename_layer(&self, layer_id: u32, name: String) {
-        self.send(UiToBevy::PaintCommand(PaintCommand::RenameLayer {
-            layer_id,
-            name,
-        }));
     }
 
     // ========================================================================

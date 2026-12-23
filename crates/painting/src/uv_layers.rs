@@ -2,28 +2,21 @@
 //! preserve every float bit. History contains changed pixel payloads and metadata,
 //! never geometry or derived RGBA8 images. Blend functions use straight linear RGB
 //! only in the overlap term, then return associated source-over output.
+pub use crate::blend::{LayerBlend as UvBlendMode, blend_over as uv_blend_over, over as uv_over};
+use crate::material;
+use crate::stroke_paint::{ChangedBlock, StrokePaint, StrokeStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 
-pub const UV_HISTORY_BYTES: usize = 64 * 1024 * 1024;
-pub const UV_PENDING_BYTES: usize = 32 * 1024 * 1024;
+/// Undo memory for one object. Strokes keep only the texels they changed.
+pub const UV_HISTORY_BYTES: usize = 1024 * 1024 * 1024;
+/// Largest working copy of one layer: a 4096 by 4096 atlas.
+pub const UV_PENDING_BYTES: usize = 256 * 1024 * 1024;
 pub const UV_HISTORY_ENTRIES: usize = 128;
 pub const UV_MAX_LAYERS: usize = 64;
-pub const UV_MAX_PIXELS: usize = 4_194_304;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum UvBlendMode {
-    #[default]
-    Normal,
-    Multiply,
-    Screen,
-    Overlay,
-}
-impl UvBlendMode {
-    fn is_normal(&self) -> bool {
-        *self == Self::Normal
-    }
-}
+/// Texels over all layers and masks: 64 layers at 1K, 16 at 2K or 4 at 4K.
+pub const UV_MAX_PIXELS: usize = 67_108_864;
+pub const UV_MAX_SIDE: u32 = crate::constants::MAX_CANVAS_SIZE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UvPaintTarget {
@@ -48,6 +41,9 @@ pub struct UvLayerMeta {
     pub visible: bool,
     pub opacity: f32,
     pub locked: bool,
+    /// Painting recolours existing paint without adding or removing any.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alpha_lock: bool,
     #[serde(default, skip_serializing_if = "UvBlendMode::is_normal")]
     pub blend_mode: UvBlendMode,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -67,6 +63,13 @@ pub struct UvLayerDocument {
         with = "crate::pixel_codec::optional"
     )]
     pub mask: Option<Vec<f32>>,
+    /// Painted roughness and metalness; see [`crate::material`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::pixel_codec::optional"
+    )]
+    pub material: Option<Vec<[f32; 4]>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +87,26 @@ pub const UV_COMPOSITOR: &str = "linear-premultiplied-normal-v1";
 /// Older Normal-only readers reject this policy rather than reinterpret a stack.
 pub const UV_BLEND_COMPOSITOR: &str = "linear-premultiplied-separable-v1";
 pub const UV_MASK_COMPOSITOR: &str = "linear-premultiplied-masked-separable-v1";
+/// Every layer feature, including painted material and the blend modes added after
+/// the first four.
+pub const UV_FULL_COMPOSITOR: &str = "linear-premultiplied-layers-v2";
+
+/// The oldest policy that describes a stack, so older readers keep what they can.
+fn compositor_for(
+    modes: impl Iterator<Item = UvBlendMode> + Clone,
+    has_mask: bool,
+    has_material: bool,
+) -> &'static str {
+    if has_material || modes.clone().any(|m| !m.is_original()) {
+        UV_FULL_COMPOSITOR
+    } else if has_mask {
+        UV_MASK_COMPOSITOR
+    } else if modes.clone().any(|m| m != UvBlendMode::Normal) {
+        UV_BLEND_COMPOSITOR
+    } else {
+        UV_COMPOSITOR
+    }
+}
 
 /// Associated linear brightness; identical gray channels keep their exact bits.
 pub fn uv_luminance(p: [f32; 4]) -> f32 {
@@ -107,6 +130,18 @@ pub fn same_mask_pixels(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 impl UvLayerDocument {
+    /// Texels over every plane this layer has.
+    fn samples(&self) -> usize {
+        self.pixels.len()
+            + self.mask.as_ref().map_or(0, Vec::len)
+            + self.material.as_ref().map_or(0, Vec::len)
+    }
+    /// Memory an undo step needs to keep the whole layer.
+    fn bytes(&self) -> usize {
+        self.pixels.len() * 16
+            + self.mask.as_ref().map_or(0, |m| m.len() * 4)
+            + self.material.as_ref().map_or(0, |m| m.len() * 16)
+    }
     pub fn working_pixels(&self) -> Vec<[f32; 4]> {
         match self.meta.paint_target {
             UvPaintTarget::Color => self.pixels.clone(),
@@ -117,6 +152,13 @@ impl UvLayerDocument {
                 .iter()
                 .map(|&m| [m, m, m, 1.])
                 .collect(),
+        }
+    }
+    /// One texel as the brush sees it.
+    pub fn working_pixel(&self, i: usize) -> [f32; 4] {
+        match (&self.mask, self.meta.paint_target) {
+            (Some(mask), UvPaintTarget::Mask) => [mask[i], mask[i], mask[i], 1.],
+            _ => self.pixels[i],
         }
     }
     pub fn working_matches(&self, pixels: &[[f32; 4]]) -> bool {
@@ -148,51 +190,22 @@ pub fn valid_uv_pixels(pixels: &[[f32; 4]], count: usize) -> bool {
             .flatten()
             .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
-/// Associated source-over. Transparent hidden RGB stays in authoring data but
-/// contributes no light to the composite; no conversion mutates those raw bits.
-pub fn uv_over(src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
-    if src[3] == 0. {
-        return dst;
+/// Lay one layer over a picture of the same size.
+fn composite_layer(
+    meta: &UvLayerMeta,
+    pixels: &[[f32; 4]],
+    mask: Option<&[f32]>,
+    output: &mut [[f32; 4]],
+) {
+    if !meta.visible {
+        return;
     }
-    let dst = if dst[3] == 0. { [0.; 4] } else { dst };
-    let inv = 1. - src[3];
-    [
-        src[0] + dst[0] * inv,
-        src[1] + dst[1] * inv,
-        src[2] + dst[2] * inv,
-        src[3] + dst[3] * inv,
-    ]
-}
-/// Separable blend followed by source-over, in the existing linear working space.
-/// Inputs are associated RGBA, with opacity already applied to the source once.
-/// C = (1-as)*Pb + (1-ab)*Ps + as*ab*B(Cb,Cs); a = as + ab*(1-as).
-/// Transparent hidden RGB is never divided or introduced into visible output.
-/// Normal retains the original arithmetic, including its exact rounding behavior.
-pub fn uv_blend_over(src: [f32; 4], dst: [f32; 4], mode: UvBlendMode) -> [f32; 4] {
-    if mode == UvBlendMode::Normal || src[3] == 0. || dst[3] == 0. {
-        return uv_over(src, dst);
+    let mask = mask.filter(|_| meta.mask_enabled);
+    for (i, (dst, src)) in output.iter_mut().zip(pixels).enumerate() {
+        let scale = mask.map_or(1., |m| m[i]);
+        let source = src.map(|v| v * scale).map(|v| v * meta.opacity);
+        *dst = uv_blend_over(source, *dst, meta.blend_mode);
     }
-    let a = src[3];
-    let b = dst[3];
-    let mut out = [0.; 4];
-    for c in 0..3 {
-        let cs = (src[c] / a).clamp(0., 1.);
-        let cb = (dst[c] / b).clamp(0., 1.);
-        let blend = match mode {
-            UvBlendMode::Normal => unreachable!(),
-            UvBlendMode::Multiply => cb * cs,
-            UvBlendMode::Screen => cb + cs - cb * cs,
-            UvBlendMode::Overlay if cb <= 0.5 => 2. * cb * cs,
-            UvBlendMode::Overlay => 1. - 2. * (1. - cb) * (1. - cs),
-        };
-        out[c] = (1. - a) * dst[c] + (1. - b) * src[c] + a * b * blend;
-    }
-    out[3] = a + b * (1. - a);
-    // Only roundoff can leave the associated unit gamut for valid inputs.
-    for c in 0..3 {
-        out[c] = out[c].clamp(0., out[3]);
-    }
-    out
 }
 impl UvLayersDocument {
     pub fn validate(&self) -> Result<(), String> {
@@ -201,16 +214,26 @@ impl UvLayersDocument {
             .ok_or("UV layer dimensions overflow")?;
         if self.width == 0
             || self.height == 0
-            || self.width > 1048
-            || self.height > 1048
+            || self.width > UV_MAX_SIDE
+            || self.height > UV_MAX_SIDE
             || self.seam_padding > self.width.min(self.height)
             || self.layers.is_empty()
             || self.layers.len() > UV_MAX_LAYERS
             || self.sample_count() > UV_MAX_PIXELS
-            || ![UV_COMPOSITOR, UV_BLEND_COMPOSITOR, UV_MASK_COMPOSITOR]
-                .contains(&self.compositor.as_str())
-            || (self.compositor != UV_MASK_COMPOSITOR
+            || ![
+                UV_COMPOSITOR,
+                UV_BLEND_COMPOSITOR,
+                UV_MASK_COMPOSITOR,
+                UV_FULL_COMPOSITOR,
+            ]
+            .contains(&self.compositor.as_str())
+            || (![UV_MASK_COMPOSITOR, UV_FULL_COMPOSITOR].contains(&self.compositor.as_str())
                 && self.layers.iter().any(|l| l.mask.is_some()))
+            || (self.compositor != UV_FULL_COMPOSITOR
+                && self
+                    .layers
+                    .iter()
+                    .any(|l| l.material.is_some() || !l.meta.blend_mode.is_original()))
             || (self.compositor == UV_COMPOSITOR
                 && self
                     .layers
@@ -232,6 +255,9 @@ impl UvLayersDocument {
                 || l.mask.as_ref().is_some_and(|m| {
                     m.len() != count || !m.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
                 })
+                || l.material
+                    .as_ref()
+                    .is_some_and(|m| m.len() != count || !material::is_valid(m))
                 || (l.meta.mask_enabled && l.mask.is_none())
                 || (l.meta.paint_target == UvPaintTarget::Mask
                     && (!l.meta.mask_enabled || l.mask.is_none()))
@@ -245,14 +271,56 @@ impl UvLayersDocument {
         Ok(())
     }
     pub fn sample_count(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| {
-                l.pixels
-                    .len()
-                    .saturating_add(l.mask.as_ref().map_or(0, Vec::len))
-            })
-            .sum()
+        self.layers.iter().map(UvLayerDocument::samples).sum()
+    }
+    /// Whether any layer has painted roughness or metalness.
+    pub fn has_material(&self) -> bool {
+        self.layers.iter().any(|l| l.material.is_some())
+    }
+    /// Roughness and metalness of a rectangle inside the atlas, over all layers.
+    /// `active` is the working surface as in `composite_active`; `stroke` adds the
+    /// material of a stroke in progress on the active layer.
+    pub fn material_region(
+        &self,
+        active: Option<&[[f32; 4]]>,
+        stroke: Option<&StrokePaint>,
+        (x, y, width, height): (u32, u32, u32, u32),
+    ) -> Vec<[f32; 4]> {
+        let mut output = vec![[0.; 4]; width as usize * height as usize];
+        for l in &self.layers {
+            let on = l.meta.id == self.active_layer;
+            let stroke = stroke.filter(|s| {
+                on && l.meta.paint_target == UvPaintTarget::Color
+                    && s.style().changes_material(l.material.is_some())
+            });
+            if !l.meta.visible || (l.material.is_none() && stroke.is_none()) {
+                continue;
+            }
+            let texels = (y..y + height).flat_map(|y| {
+                let start = y as usize * self.width as usize;
+                start + x as usize..start + (x + width) as usize
+            });
+            for (dst, i) in output.iter_mut().zip(texels) {
+                let mut own = l.material.as_ref().map_or([0.; 4], |m| m[i]);
+                if let Some(stroke) = stroke {
+                    let coverage = stroke.coverage(i as u32);
+                    if coverage > 0. {
+                        own = stroke.style().material_after(own, coverage, l.pixels[i][3]);
+                    }
+                }
+                let mask = match &l.mask {
+                    Some(mask) if l.meta.mask_enabled => match active {
+                        Some(work) if on && l.meta.paint_target == UvPaintTarget::Mask => {
+                            uv_mask_coverage(work[i])
+                        }
+                        _ => mask[i],
+                    },
+                    _ => 1.,
+                };
+                *dst = material::over(own, mask * l.meta.opacity, *dst);
+            }
+        }
+        output
     }
     pub fn composite(&self) -> Vec<[f32; 4]> {
         self.composite_active(None)
@@ -377,8 +445,13 @@ pub enum UvLayerOp {
     Visible(u32, bool),
     Opacity(u32, f32),
     Lock(u32, bool),
+    AlphaLock(u32, bool),
+    /// Combine a layer with the one below it.
+    MergeDown(u32),
     BlendMode(u32, UvBlendMode),
     AddMask(u32),
+    /// Give a layer a finished mask, replacing any it has.
+    SetMask(u32, Vec<f32>),
     RemoveMask(u32),
     MaskEnabled(u32, bool),
     PaintTarget(u32, UvPaintTarget),
@@ -394,15 +467,51 @@ impl Layout {
         self.metas.iter().map(|m| m.name.len() + 48).sum::<usize>() + 8 + self.compositor.len()
     }
 }
+#[derive(Default)]
 struct PixelChange {
     id: u32,
+    /// No pixels at all stands for a clear layer, which needs no storage.
     before: Option<Vec<[f32; 4]>>,
     after: Option<Vec<[f32; 4]>>,
-    mask: Option<MaskChange>,
+    /// Absent if the layer keeps the mask or material it has.
+    mask: Option<Swap<f32>>,
+    material: Option<Swap<[f32; 4]>>,
 }
-struct MaskChange {
-    before: Option<Vec<f32>>,
-    after: Option<Vec<f32>>,
+/// A plane of a layer that comes, goes or is replaced as a whole.
+struct Swap<T> {
+    before: Option<Vec<T>>,
+    after: Option<Vec<T>>,
+}
+impl<T: Clone> Swap<T> {
+    fn side(&self, redo: bool) -> Option<Vec<T>> {
+        if redo {
+            self.after.clone()
+        } else {
+            self.before.clone()
+        }
+    }
+    fn bytes(&self) -> usize {
+        let samples = |v: &Option<Vec<T>>| v.as_ref().map_or(0, Vec::len);
+        (samples(&self.before) + samples(&self.after)) * size_of::<T>()
+    }
+}
+impl PixelChange {
+    /// A layer that is taken away.
+    fn removed(layer: &UvLayerDocument) -> Self {
+        Self {
+            id: layer.meta.id,
+            before: Some(layer.pixels.clone()),
+            after: None,
+            mask: Some(Swap {
+                before: layer.mask.clone(),
+                after: None,
+            }),
+            material: Some(Swap {
+                before: layer.material.clone(),
+                after: None,
+            }),
+        }
+    }
 }
 /// The samples one stroke changed, as spans of the atlas in reading order.
 struct Delta<T> {
@@ -438,6 +547,55 @@ impl<T: bytemuck::Pod> Delta<T> {
             spans,
         }
     }
+    /// As `between`, looking only inside the given blocks. `value` turns a texel
+    /// and how far the stroke covered it into the stored sample, given the sample
+    /// now stored there. A missing plane counts as clear.
+    fn within<S: Copy>(
+        stored: Option<&[T]>,
+        work: &[S],
+        width: u32,
+        blocks: &[ChangedBlock],
+        value: impl Fn(T, S, f32) -> T,
+    ) -> Self {
+        let mut rows: Vec<(usize, usize, &[f32])> = blocks
+            .iter()
+            .flat_map(|b| {
+                (0..b.height).map(move |row| {
+                    let start = ((b.y + row) * width + b.x) as usize;
+                    let from = (row * b.width) as usize;
+                    let coverage = b.coverage.get(from..from + b.width as usize);
+                    (start, start + b.width as usize, coverage.unwrap_or(&[]))
+                })
+            })
+            .collect();
+        rows.sort_unstable_by_key(|row| row.0);
+        let (mut spans, mut before, mut after) = (Vec::new(), Vec::new(), Vec::new());
+        for (start, end, coverage) in rows {
+            let mut span: Option<usize> = None;
+            for i in start..end {
+                let old = stored.map_or_else(T::zeroed, |s| s[i]);
+                let covered = coverage.get(i - start).copied().unwrap_or(0.);
+                let new = value(old, work[i], covered);
+                if bytemuck::bytes_of(&old) == bytemuck::bytes_of(&new) {
+                    if let Some(from) = span.take() {
+                        spans.push((from, i));
+                    }
+                    continue;
+                }
+                span.get_or_insert(i);
+                before.push(old);
+                after.push(new);
+            }
+            if let Some(from) = span {
+                spans.push((from, end));
+            }
+        }
+        Self {
+            spans,
+            before,
+            after,
+        }
+    }
     fn apply(&self, samples: &mut [T], redo: bool) {
         let mut source = if redo {
             &self.after[..]
@@ -457,9 +615,58 @@ impl<T: bytemuck::Pod> Delta<T> {
     }
 }
 /// Paint added to one existing layer.
-enum Stroke {
-    Color(u32, Delta<[f32; 4]>),
-    Mask(u32, Delta<f32>),
+#[derive(Default)]
+struct Stroke {
+    layer: u32,
+    color: Option<Delta<[f32; 4]>>,
+    mask: Option<Delta<f32>>,
+    material: Option<Delta<[f32; 4]>>,
+    /// The layer had no material before.
+    first_material: bool,
+}
+impl Stroke {
+    fn color(layer: u32, delta: Delta<[f32; 4]>) -> Self {
+        Self {
+            layer,
+            color: Some(delta),
+            ..Self::default()
+        }
+    }
+    fn mask(layer: u32, delta: Delta<f32>) -> Self {
+        Self {
+            layer,
+            mask: Some(delta),
+            ..Self::default()
+        }
+    }
+    fn spans(&self) -> impl Iterator<Item = (usize, usize)> {
+        let color = self.color.iter().flat_map(|d| &d.spans);
+        let mask = self.mask.iter().flat_map(|d| &d.spans);
+        let material = self.material.iter().flat_map(|d| &d.spans);
+        color.chain(mask).chain(material).copied()
+    }
+    fn bytes(&self) -> usize {
+        self.color.as_ref().map_or(0, Delta::bytes)
+            + self.mask.as_ref().map_or(0, Delta::bytes)
+            + self.material.as_ref().map_or(0, Delta::bytes)
+    }
+    fn apply(&self, layer: &mut UvLayerDocument, redo: bool) {
+        if let Some(delta) = &self.color {
+            delta.apply(&mut layer.pixels, redo);
+        }
+        if let (Some(delta), Some(mask)) = (&self.mask, &mut layer.mask) {
+            delta.apply(mask, redo);
+        }
+        if let Some(delta) = &self.material {
+            if self.first_material && !redo {
+                layer.material = None;
+            } else {
+                let count = layer.pixels.len();
+                let plane = layer.material.get_or_insert_with(|| vec![[0.; 4]; count]);
+                delta.apply(plane, redo);
+            }
+        }
+    }
 }
 struct Change {
     before: Layout,
@@ -477,17 +684,11 @@ impl Change {
                 .map(|p| {
                     p.before.as_ref().map_or(0, |v| v.len() * 16)
                         + p.after.as_ref().map_or(0, |v| v.len() * 16)
-                        + p.mask.as_ref().map_or(0, |m| {
-                            m.before.as_ref().map_or(0, |v| v.len() * 4)
-                                + m.after.as_ref().map_or(0, |v| v.len() * 4)
-                        })
+                        + p.mask.as_ref().map_or(0, Swap::bytes)
+                        + p.material.as_ref().map_or(0, Swap::bytes)
                 })
                 .sum::<usize>()
-            + match &self.stroke {
-                Some(Stroke::Color(_, d)) => d.bytes(),
-                Some(Stroke::Mask(_, d)) => d.bytes(),
-                None => 0,
-            }
+            + self.stroke.as_ref().map_or(0, Stroke::bytes)
     }
 }
 pub struct UvLayers {
@@ -495,10 +696,12 @@ pub struct UvLayers {
     undo: VecDeque<Change>,
     redo: VecDeque<Change>,
     evicted: usize,
+    /// Texels changed by the last undo or redo, when it changed only those.
+    exchanged: Option<Vec<(usize, usize)>>,
 }
 impl UvLayers {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        if width == 0 || height == 0 || width > 1048 || height > 1048 {
+        if width == 0 || height == 0 || width > UV_MAX_SIDE || height > UV_MAX_SIDE {
             return Err("Invalid UV layer dimensions".into());
         }
         Self::restore(UvLayersDocument {
@@ -511,16 +714,18 @@ impl UvLayers {
             layers: vec![UvLayerDocument {
                 meta: UvLayerMeta {
                     id: 0,
-                    name: "UV Layer 1".into(),
+                    name: "Layer 1".into(),
                     visible: true,
                     opacity: 1.,
                     locked: false,
+                    alpha_lock: false,
                     blend_mode: UvBlendMode::Normal,
                     mask_enabled: false,
                     paint_target: UvPaintTarget::Color,
                 },
                 pixels: vec![[0.; 4]; width as usize * height as usize],
                 mask: None,
+                material: None,
             }],
         })
     }
@@ -531,6 +736,7 @@ impl UvLayers {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             evicted: 0,
+            exchanged: None,
         })
     }
     pub fn document(&self) -> &UvLayersDocument {
@@ -612,17 +818,9 @@ impl UvLayers {
         let Some(stroke) = &change.stroke else {
             return;
         };
-        let (Stroke::Color(id, _) | Stroke::Mask(id, _)) = stroke;
-        let Some(layer) = self.document.layers.iter_mut().find(|l| l.meta.id == *id) else {
-            return;
-        };
-        match stroke {
-            Stroke::Color(_, delta) => delta.apply(&mut layer.pixels, redo),
-            Stroke::Mask(_, delta) => {
-                if let Some(mask) = &mut layer.mask {
-                    delta.apply(mask, redo);
-                }
-            }
+        let mut layers = self.document.layers.iter_mut();
+        if let Some(layer) = layers.find(|l| l.meta.id == stroke.layer) {
+            stroke.apply(layer, redo);
         }
     }
     fn apply_layout(&mut self, layout: &Layout, pixels: &[PixelChange], redo: bool) {
@@ -647,16 +845,25 @@ impl UvLayers {
                     .find(|p| p.id == m.id)
                     .and_then(|p| p.mask.as_ref())
                 {
-                    if redo {
-                        change.after.clone()
-                    } else {
-                        change.before.clone()
-                    }
+                    change.side(redo)
                 } else {
                     old_layer.as_mut().and_then(|l| l.mask.take())
                 };
+                let material = if let Some(change) = pixels
+                    .iter()
+                    .find(|p| p.id == m.id)
+                    .and_then(|p| p.material.as_ref())
+                {
+                    change.side(redo)
+                } else {
+                    old_layer.as_mut().and_then(|l| l.material.take())
+                };
                 let data = if let Some(p) = replacement {
-                    p.clone()
+                    if p.is_empty() {
+                        vec![[0.; 4]; self.document.width as usize * self.document.height as usize]
+                    } else {
+                        p.clone()
+                    }
                 } else {
                     old_layer.unwrap().pixels
                 };
@@ -664,6 +871,7 @@ impl UvLayers {
                     meta: m.clone(),
                     pixels: data,
                     mask,
+                    material,
                 }
             })
             .collect();
@@ -732,6 +940,7 @@ impl UvLayers {
                         visible: true,
                         opacity: 1.,
                         locked: false,
+                        alpha_lock: false,
                         blend_mode: UvBlendMode::Normal,
                         mask_enabled: false,
                         paint_target: UvPaintTarget::Color,
@@ -741,13 +950,8 @@ impl UvLayers {
                 allocated = Some(id);
                 pixels.push(PixelChange {
                     id,
-                    before: None,
-                    after: Some(vec![
-                        [0.; 4];
-                        self.document.width as usize
-                            * self.document.height as usize
-                    ]),
-                    mask: None,
+                    after: Some(Vec::new()),
+                    ..Default::default()
                 });
             }
             UvLayerOp::Duplicate(source) => {
@@ -755,21 +959,15 @@ impl UvLayers {
                 let id = self.document.next_id;
                 if id >= u32::MAX - 1
                     || after.metas.len() >= UV_MAX_LAYERS
-                    || self.document.sample_count().saturating_add(
-                        self.document.layers[index].pixels.len()
-                            + self.document.layers[index]
-                                .mask
-                                .as_ref()
-                                .map_or(0, Vec::len),
-                    ) > UV_MAX_PIXELS
+                    || self
+                        .document
+                        .sample_count()
+                        .saturating_add(self.document.layers[index].samples())
+                        > UV_MAX_PIXELS
                 {
                     return Err("UV layer count/pixel/identity limit reached".into());
                 }
-                if self.document.layers[index].pixels.len() * 16
-                    + self.document.layers[index]
-                        .mask
-                        .as_ref()
-                        .map_or(0, |m| m.len() * 4)
+                if self.document.layers[index].bytes()
                     + before.bytes()
                     + after.bytes()
                     + 48
@@ -792,9 +990,13 @@ impl UvLayers {
                     id,
                     before: None,
                     after: Some(self.document.layers[index].pixels.clone()),
-                    mask: Some(MaskChange {
+                    mask: Some(Swap {
                         before: None,
                         after: self.document.layers[index].mask.clone(),
+                    }),
+                    material: Some(Swap {
+                        before: None,
+                        after: self.document.layers[index].material.clone(),
                     }),
                 });
             }
@@ -803,13 +1005,7 @@ impl UvLayers {
                 if after.metas.len() == 1 {
                     return Err("Keep at least one UV layer".into());
                 }
-                if self.document.layers[index].pixels.len() * 16
-                    + self.document.layers[index]
-                        .mask
-                        .as_ref()
-                        .map_or(0, |m| m.len() * 4)
-                    + before.bytes()
-                    + after.bytes()
+                if self.document.layers[index].bytes() + before.bytes() + after.bytes()
                     > UV_HISTORY_BYTES
                 {
                     return Err("Delete exceeds retained payload limit".into());
@@ -818,15 +1014,7 @@ impl UvLayers {
                 if after.active == id {
                     after.active = after.metas[index.min(after.metas.len() - 1)].id;
                 }
-                pixels.push(PixelChange {
-                    id,
-                    before: Some(self.document.layers[index].pixels.clone()),
-                    after: None,
-                    mask: Some(MaskChange {
-                        before: self.document.layers[index].mask.clone(),
-                        after: None,
-                    }),
-                });
+                pixels.push(PixelChange::removed(&self.document.layers[index]));
             }
             UvLayerOp::Select(id) => {
                 find(id, &after.metas)?;
@@ -862,6 +1050,69 @@ impl UvLayers {
                 let i = find(id, &after.metas)?;
                 after.metas[i].locked = value;
             }
+            UvLayerOp::AlphaLock(id, value) => {
+                let i = find(id, &after.metas)?;
+                after.metas[i].alpha_lock = value;
+            }
+            UvLayerOp::MergeDown(id) => {
+                let i = find(id, &after.metas)?;
+                if i == 0 {
+                    return Err("There is no layer below to merge into".into());
+                }
+                let (lower, upper) = (&self.document.layers[i - 1], &self.document.layers[i]);
+                if lower.meta.locked || upper.meta.locked {
+                    return Err("Unlock both layers before merging them".into());
+                }
+                let merged = self.document.next_id;
+                if merged >= u32::MAX - 1 {
+                    return Err("UV layer count/pixel/identity limit reached".into());
+                }
+                let mut meta = lower.meta.clone();
+                meta.id = merged;
+                meta.opacity = 1.;
+                meta.visible = lower.meta.visible || upper.meta.visible;
+                meta.mask_enabled = false;
+                meta.paint_target = UvPaintTarget::Color;
+                // The lower layer's own blend stays with the merged layer.
+                let mut lower_meta = lower.meta.clone();
+                lower_meta.blend_mode = UvBlendMode::Normal;
+                let mut output = vec![[0.; 4]; lower.pixels.len()];
+                for (meta, layer) in [(&lower_meta, lower), (&upper.meta, upper)] {
+                    composite_layer(meta, &layer.pixels, layer.mask.as_deref(), &mut output);
+                }
+                let has_material = lower.material.is_some() || upper.material.is_some();
+                let material = has_material.then(|| {
+                    let mut output = vec![[0.; 4]; lower.pixels.len()];
+                    for layer in [lower, upper] {
+                        let Some(plane) = layer.material.as_ref().filter(|_| layer.meta.visible)
+                        else {
+                            continue;
+                        };
+                        let mask = layer.mask.as_ref().filter(|_| layer.meta.mask_enabled);
+                        for (i, (dst, src)) in output.iter_mut().zip(plane).enumerate() {
+                            let scale = mask.map_or(1., |m| m[i]) * layer.meta.opacity;
+                            *dst = material::over(*src, scale, *dst);
+                        }
+                    }
+                    output
+                });
+                for removed in [lower, upper] {
+                    pixels.push(PixelChange::removed(removed));
+                }
+                pixels.push(PixelChange {
+                    id: merged,
+                    after: Some(output),
+                    material: material.map(|after| Swap {
+                        before: None,
+                        after: Some(after),
+                    }),
+                    ..Default::default()
+                });
+                after.metas.remove(i);
+                after.metas[i - 1] = meta;
+                after.active = merged;
+                allocated = Some(merged);
+            }
             UvLayerOp::BlendMode(id, mode) => {
                 let i = find(id, &after.metas)?;
                 after.metas[i].blend_mode = mode;
@@ -881,12 +1132,40 @@ impl UvLayers {
                 after.metas[i].mask_enabled = true;
                 pixels.push(PixelChange {
                     id,
-                    before: None,
-                    after: None,
-                    mask: Some(MaskChange {
+                    mask: Some(Swap {
                         before: None,
                         after: Some(vec![1.; count]),
                     }),
+                    ..Default::default()
+                });
+            }
+            UvLayerOp::SetMask(id, mask) => {
+                let i = find(id, &after.metas)?;
+                let layer = &self.document.layers[i];
+                if layer.meta.locked {
+                    return Err("This layer is locked".into());
+                }
+                let count = layer.pixels.len();
+                if mask.len() != count
+                    || mask
+                        .iter()
+                        .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                {
+                    return Err("Invalid layer mask".into());
+                }
+                if layer.mask.is_none()
+                    && self.document.sample_count().saturating_add(count) > UV_MAX_PIXELS
+                {
+                    return Err("This object's layers are at their size limit".into());
+                }
+                after.metas[i].mask_enabled = true;
+                pixels.push(PixelChange {
+                    id,
+                    mask: Some(Swap {
+                        before: layer.mask.clone(),
+                        after: Some(mask),
+                    }),
+                    ..Default::default()
                 });
             }
             UvLayerOp::RemoveMask(id) => {
@@ -901,12 +1180,11 @@ impl UvLayers {
                 after.metas[i].paint_target = UvPaintTarget::Color;
                 pixels.push(PixelChange {
                     id,
-                    before: None,
-                    after: None,
-                    mask: Some(MaskChange {
+                    mask: Some(Swap {
                         before: Some(mask.clone()),
                         after: None,
                     }),
+                    ..Default::default()
                 });
             }
             UvLayerOp::MaskEnabled(id, enabled) => {
@@ -934,17 +1212,21 @@ impl UvLayers {
         }) || pixels
             .iter()
             .any(|p| p.mask.as_ref().is_some_and(|m| m.after.is_some()));
-        after.compositor = if has_mask {
-            UV_MASK_COMPOSITOR
-        } else if after
-            .metas
+        let has_material = pixels
             .iter()
-            .any(|m| m.blend_mode != UvBlendMode::Normal)
-        {
-            UV_BLEND_COMPOSITOR
-        } else {
-            UV_COMPOSITOR
-        }
+            .any(|p| p.material.as_ref().is_some_and(|m| m.after.is_some()))
+            || self.document.layers.iter().any(|l| {
+                l.material.is_some()
+                    && after.metas.iter().any(|m| m.id == l.meta.id)
+                    && !pixels
+                        .iter()
+                        .any(|p| p.id == l.meta.id && p.material.is_some())
+            });
+        after.compositor = compositor_for(
+            after.metas.iter().map(|m| m.blend_mode),
+            has_mask,
+            has_material,
+        )
         .into();
         let change = Change {
             before,
@@ -989,14 +1271,178 @@ impl UvLayers {
         if before.len() * 16 > UV_PENDING_BYTES {
             return Err("UV stroke exceeds the pending baseline payload limit".into());
         }
-        let stroke = Stroke::Color(id, Delta::between(before, &after));
+        let stroke = Stroke::color(id, Delta::between(before, &after));
+        self.commit_stroke(stroke)
+    }
+    /// Whether the active layer can take a stroke of this style, which may need
+    /// room for its first material.
+    pub fn admits(&self, style: &StrokeStyle) -> Result<(), String> {
+        let layer = self.active();
+        if layer.meta.paint_target == UvPaintTarget::Color
+            && layer.material.is_none()
+            && style.changes_material(false)
+            && self.document.sample_count() + layer.pixels.len() > UV_MAX_PIXELS
+        {
+            return Err(
+                "This object's layers leave no room for roughness and metalness. Merge some first."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    /// Commit a stroke that touched only `blocks` of the working surface. Cost
+    /// follows the painted area, not the size of the atlas.
+    pub fn paint_blocks(
+        &mut self,
+        id: u32,
+        target: UvPaintTarget,
+        work: &[[f32; 4]],
+        blocks: &[ChangedBlock],
+        style: &StrokeStyle,
+    ) -> Result<bool, String> {
+        self.paintable()?;
+        self.admits(style)?;
+        if id != self.document.active_layer || target != self.active().meta.paint_target {
+            return Err("The UV paint target changed during the transaction".into());
+        }
+        let width = self.document.width;
+        let active = self.active();
+        if work.len() != active.pixels.len() {
+            return Err("Invalid UV paint result".into());
+        }
+        let valid = blocks.iter().all(|b| {
+            (b.y..b.y + b.height).all(|y| {
+                let start = (y * width + b.x) as usize;
+                let row = &work[start..start + b.width as usize];
+                valid_uv_pixels(row, row.len())
+            })
+        });
+        if !valid {
+            return Err("Invalid UV paint result".into());
+        }
+        let stroke = match target {
+            UvPaintTarget::Color => {
+                let mut stroke = Stroke::color(
+                    id,
+                    Delta::within(Some(&active.pixels), work, width, blocks, |_, p, _| p),
+                );
+                let plane = active.material.as_deref();
+                if style.changes_material(plane.is_some()) {
+                    stroke.first_material = plane.is_none();
+                    stroke.material = Some(Delta::within(
+                        plane,
+                        &active.pixels,
+                        width,
+                        blocks,
+                        |m, p, coverage| {
+                            if coverage > 0. {
+                                style.material_after(m, coverage, p[3])
+                            } else {
+                                m
+                            }
+                        },
+                    ));
+                }
+                stroke
+            }
+            UvPaintTarget::Mask => {
+                let mask = active.mask.as_ref().ok_or("Missing active mask")?;
+                let delta = Delta::within(Some(mask), work, width, blocks, |m, p, _| {
+                    if same_uv_pixels(&[[m, m, m, 1.]], &[p]) {
+                        m
+                    } else {
+                        uv_mask_coverage(p)
+                    }
+                });
+                Stroke::mask(id, delta)
+            }
+        };
+        if stroke.spans().next().is_none() {
+            return Ok(false);
+        }
+        self.commit_stroke(stroke)
+    }
+    /// Rework the working pixels of the active layer, or its mask when that is
+    /// what is being painted, as one undoable step.
+    pub fn edit_pixels(
+        &mut self,
+        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
+    ) -> Result<bool, String> {
+        self.paintable()?;
+        let (id, target) = (self.document.active_layer, self.active().meta.paint_target);
+        let before = self.active().working_pixels();
+        let mut work = before.clone();
+        change(&mut work, self.document.width, self.document.height);
+        let locked = self.active().meta.alpha_lock && target == UvPaintTarget::Color;
+        crate::pixel_filter::keep_valid(&mut work, locked.then_some(&before[..]));
+        if target == UvPaintTarget::Mask {
+            for p in &mut work {
+                let gray = uv_mask_coverage([uv_luminance(*p), 0., 0., p[3]]);
+                *p = [gray, gray, gray, 1.];
+            }
+        }
+        self.paint_on(id, target, work)
+    }
+    /// Lay one style over the active layer, as far as `coverage` says for each
+    /// texel, as one undoable step. `change` does the same to its colour.
+    pub fn fill(
+        &mut self,
+        style: &StrokeStyle,
+        coverage: impl Fn(usize) -> f32,
+        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
+    ) -> Result<bool, String> {
+        self.paintable()?;
+        self.admits(style)?;
+        let layer = self.active();
+        let plane = layer.material.as_deref();
+        if layer.meta.paint_target == UvPaintTarget::Mask
+            || !style.changes_material(plane.is_some())
+        {
+            return self.edit_pixels(change);
+        }
+        let first_material = plane.is_none();
+        let clear;
+        let before = match plane {
+            Some(plane) => plane,
+            None => {
+                clear = vec![[0.; 4]; layer.pixels.len()];
+                &clear
+            }
+        };
+        let after: Vec<[f32; 4]> = before
+            .iter()
+            .zip(&layer.pixels)
+            .enumerate()
+            .map(|(i, (m, p))| style.material_after(*m, coverage(i).clamp(0., 1.), p[3]))
+            .collect();
+        let material = Delta::between(before, &after);
+        let mut stroke = Stroke {
+            layer: layer.meta.id,
+            first_material,
+            ..Default::default()
+        };
+        if style.color {
+            let mut work = layer.pixels.clone();
+            change(&mut work, self.document.width, self.document.height);
+            let locked = layer.meta.alpha_lock.then_some(&layer.pixels[..]);
+            crate::pixel_filter::keep_valid(&mut work, locked);
+            stroke.color = Some(Delta::between(&layer.pixels, &work));
+        }
+        stroke.material = Some(material);
+        if stroke.spans().next().is_none() {
+            return Ok(false);
+        }
         self.commit_stroke(stroke)
     }
     fn commit_stroke(&mut self, stroke: Stroke) -> Result<bool, String> {
-        let layout = self.layout();
+        let before = self.layout();
+        let mut after = before.clone();
+        if stroke.first_material {
+            after.compositor = UV_FULL_COMPOSITOR.into();
+        }
         let change = Change {
-            before: layout.clone(),
-            after: layout,
+            before,
+            after,
             pixels: Vec::new(),
             stroke: Some(stroke),
         };
@@ -1034,7 +1480,7 @@ impl UvLayers {
         if same_mask_pixels(before, &result) {
             return Ok(false);
         }
-        let stroke = Stroke::Mask(id, Delta::between(before, &result));
+        let stroke = Stroke::mask(id, Delta::between(before, &result));
         self.commit_stroke(stroke)
     }
     pub fn projected_workspace(&self, source: &[[f32; 4]]) -> Result<Vec<[f32; 4]>, String> {
@@ -1068,6 +1514,11 @@ impl UvLayers {
         let output = self.projected_workspace(source)?;
         self.paint(self.document.active_layer, output)
     }
+    /// Spans of the atlas changed by the last undo or redo. `None` when it also
+    /// changed the layers themselves.
+    pub fn exchanged(&self) -> Option<&[(usize, usize)]> {
+        self.exchanged.as_deref()
+    }
     pub fn exchange(&mut self, redo: bool) -> bool {
         let change = if redo {
             self.redo.pop_back()
@@ -1077,6 +1528,20 @@ impl UvLayers {
         let Some(change) = change else {
             return false;
         };
+        let target = if redo { &change.after } else { &change.before };
+        let same = self.document.active_layer == target.active
+            && self.document.layers.len() == target.metas.len()
+            && self
+                .document
+                .layers
+                .iter()
+                .zip(&target.metas)
+                .all(|(l, m)| l.meta == *m);
+        self.exchanged = change
+            .stroke
+            .as_ref()
+            .filter(|_| same && change.pixels.is_empty())
+            .map(|stroke| stroke.spans().collect());
         self.apply_change(&change, redo);
         if redo {
             self.undo.push_back(change);
@@ -1156,6 +1621,7 @@ mod tests {
                                         1. - 2. * (1. - cb) * (1. - cs)
                                     }
                                 }
+                                _ => unreachable!("not one of the original modes"),
                             };
                             let mixed_source = (1. - b) * cs + b * blended;
                             let reference = (a * mixed_source + (1. - a) * b * cb) as f32;
@@ -1272,7 +1738,7 @@ mod tests {
         unsafe_doc.compositor = UV_COMPOSITOR.into();
         assert!(unsafe_doc.validate().is_err());
         let mut unknown = old;
-        unknown["layers"][0]["meta"]["blend_mode"] = serde_json::json!("SoftLight");
+        unknown["layers"][0]["meta"]["blend_mode"] = serde_json::json!("Glow");
         assert!(serde_json::from_value::<UvLayersDocument>(unknown).is_err());
     }
     fn layer() -> UvLayers {
@@ -1396,8 +1862,8 @@ mod tests {
         let mut d = layer().document.clone();
         d.active_layer = 99;
         assert!(d.validate().is_err());
-        let mut l = UvLayers::new(1024, 1024).unwrap();
-        for _ in 0..3 {
+        let mut l = UvLayers::new(16, 16).unwrap();
+        for _ in 1..UV_MAX_LAYERS {
             l.edit(UvLayerOp::Create("x".into())).unwrap();
         }
         let count = l.undo_count();
@@ -1641,10 +2107,209 @@ mod mask_tests {
         assert!(same_uv_pixels(&l.active().pixels, &painted));
     }
     #[test]
-    fn masks_share_sample_bound_and_history_entry_cap() {
-        let mut l = UvLayers::new(1024, 1024).unwrap();
+    fn strokes_committed_by_block_equal_whole_surface_commits() {
+        let block = |x, y| ChangedBlock {
+            x,
+            y,
+            width: 32,
+            height: 32,
+            before: Vec::new(),
+            coverage: Vec::new(),
+        };
+        for mask in [false, true] {
+            let mut whole = UvLayers::new(96, 64).unwrap();
+            if mask {
+                whole.edit(UvLayerOp::AddMask(0)).unwrap();
+                whole
+                    .edit(UvLayerOp::PaintTarget(0, UvPaintTarget::Mask))
+                    .unwrap();
+            }
+            let mut blocks = UvLayers::restore(whole.document().clone()).unwrap();
+            let mut work = whole.active().working_pixels();
+            for y in 20..50 {
+                for x in 25..60 {
+                    let v = (x + y) as f32 / 200.;
+                    work[y * 96 + x] = [v, v, v, 1.];
+                }
+            }
+            let target = whole.active().meta.paint_target;
+            assert!(whole.paint(0, work.clone()).unwrap());
+            let touched = [block(0, 0), block(32, 0), block(0, 32), block(32, 32)];
+            assert!(
+                blocks
+                    .paint_blocks(0, target, &work, &touched, &StrokeStyle::default())
+                    .unwrap()
+            );
+            assert_eq!(whole.document(), blocks.document());
+            assert!(
+                !blocks
+                    .paint_blocks(0, target, &work, &touched, &StrokeStyle::default())
+                    .unwrap()
+            );
+            assert!(blocks.exchange(false) && whole.exchange(false));
+            assert_eq!(whole.document(), blocks.document());
+        }
+    }
+    #[test]
+    fn a_stroke_carries_its_material_and_undoes_with_it() {
+        use crate::material::MaterialPaint;
+        use crate::stroke_paint::BrushTexel;
+        use crate::tiles::TiledSurface;
+        const ALL: (u32, u32, u32, u32) = (0, 0, 40, 40);
+        let mut layers = UvLayers::new(40, 40).unwrap();
+        let clear = layers.document().clone();
+        let mut target = TiledSurface::new(40, 40, 32);
+        let mut stroke = StrokePaint::default();
+        let mut run = |layers: &mut UvLayers, style: StrokeStyle, flow: f32| {
+            let texels: Vec<_> = (0..20)
+                .map(|x| BrushTexel {
+                    index: 35 * 40 + 20 + x,
+                    coverage: 1.,
+                    position: glam::Vec2::ZERO,
+                })
+                .collect();
+            stroke.begin(style, 40, 40);
+            stroke.dab(&mut target, &texels, [1., 0., 0., 1.], flow, 0, &[]);
+            let shown = layers.document().material_region(
+                Some(target.surface().pixels()),
+                Some(&stroke),
+                ALL,
+            );
+            let blocks = stroke.finish();
+            let work = target.surface().pixels();
+            let changed = layers
+                .paint_blocks(0, UvPaintTarget::Color, work, &blocks, &style)
+                .unwrap();
+            assert_eq!(shown, layers.document().material_region(None, None, ALL));
+            layers.document().validate().unwrap();
+            changed
+        };
+        let metal = StrokeStyle {
+            opacity: 0.5,
+            color: false,
+            material: MaterialPaint {
+                roughness: Some(0.2),
+                metallic: Some(1.),
+            },
+            ..Default::default()
+        };
+        assert!(run(&mut layers, metal, 1.));
+        let texel = 35 * 40 + 25;
+        let plane = layers.active().material.as_ref().unwrap();
+        assert_eq!(plane[texel], [0.1, 0.5, 0.5, 0.5]);
+        assert_eq!(plane[texel - 10], [0.; 4]);
+        assert!(same_uv_pixels(
+            &layers.active().pixels,
+            &clear.layers[0].pixels
+        ));
+        assert_eq!(layers.document().compositor, UV_FULL_COMPOSITOR);
+        let painted = layers.document().clone();
+        // Colour alone leaves the material; erasing takes both.
+        assert!(run(&mut layers, StrokeStyle::default(), 1.));
+        assert_eq!(layers.active().material, painted.layers[0].material);
+        let erase = StrokeStyle {
+            effect: crate::stroke_paint::BrushEffect::Erase,
+            ..Default::default()
+        };
+        assert!(run(&mut layers, erase, 1.));
+        assert_eq!(layers.active().material.as_ref().unwrap()[texel], [0.; 4]);
+        assert_eq!(layers.active().pixels[texel], [0.; 4]);
+        assert!(layers.exchange(false) && layers.exchange(false));
+        assert_eq!(layers.document(), &painted);
+        assert!(layers.exchange(false));
+        assert_eq!(layers.document(), &clear);
+        assert!(layers.exchange(true));
+        assert_eq!(layers.document(), &painted);
+        // Whole layers keep it too.
+        layers.edit(UvLayerOp::Duplicate(0)).unwrap();
+        layers.edit(UvLayerOp::Opacity(1, 0.5)).unwrap();
+        let picture = layers.document().material_region(None, None, ALL);
+        layers.edit(UvLayerOp::MergeDown(1)).unwrap();
+        let merged = layers.document().material_region(None, None, ALL);
+        for (a, b) in merged.iter().flatten().zip(picture.iter().flatten()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+        layers.document().validate().unwrap();
+        while layers.exchange(false) {}
+        assert_eq!(layers.document().layers, clear.layers);
+        let text = serde_json::to_string(&painted).unwrap();
+        assert_eq!(
+            serde_json::from_str::<UvLayersDocument>(&text).unwrap(),
+            painted
+        );
+    }
+    #[test]
+    fn a_fill_lays_material_inside_its_coverage() {
+        use crate::material::MaterialPaint;
+        let mut layers = UvLayers::new(2, 1).unwrap();
+        let style = StrokeStyle {
+            material: MaterialPaint {
+                roughness: Some(0.5),
+                metallic: None,
+            },
+            ..Default::default()
+        };
+        let red = [1., 0., 0., 1.];
+        assert!(
+            layers
+                .fill(&style, |i| [1., 0.][i], |p, _, _| p[0] = red)
+                .unwrap()
+        );
+        assert_eq!(layers.active().pixels, [red, [0.; 4]]);
+        let plane = layers.active().material.as_ref().unwrap();
+        assert_eq!(plane, &[[0.5, 1., 0., 0.], [0.; 4]]);
+        assert!(!layers.fill(&style, |i| [1., 0.][i], |_, _, _| {}).unwrap());
+        assert!(layers.exchange(false));
+        assert!(layers.active().material.is_none());
+    }
+    #[test]
+    fn merging_down_keeps_the_picture_and_undoes() {
+        let mut l = UvLayers::new(2, 2).unwrap();
+        l.paint(0, vec![[0.4, 0.2, 0.1, 0.5]; 4]).unwrap();
+        l.edit(UvLayerOp::Opacity(0, 0.8)).unwrap();
+        l.edit(UvLayerOp::Create("top".into())).unwrap();
+        l.paint(1, vec![[0.1, 0.5, 0.3, 0.6]; 4]).unwrap();
+        l.edit(UvLayerOp::BlendMode(1, UvBlendMode::SoftLight))
+            .unwrap();
+        l.edit(UvLayerOp::AddMask(1)).unwrap();
+        l.edit(UvLayerOp::PaintTarget(1, UvPaintTarget::Mask))
+            .unwrap();
+        l.paint(1, vec![[0.7, 0.7, 0.7, 1.]; 4]).unwrap();
+        assert_eq!(l.document().compositor, UV_FULL_COMPOSITOR);
+        l.document().validate().unwrap();
+        let before = l.document().clone();
+        let picture = before.composite();
+        assert!(l.edit(UvLayerOp::MergeDown(0)).is_err());
+        assert!(l.edit(UvLayerOp::MergeDown(1)).unwrap());
+        assert_eq!(l.document().layers.len(), 1);
+        for (a, b) in l.document().composite().iter().zip(&picture) {
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+        l.document().validate().unwrap();
+        assert!(l.exchange(false));
+        assert_eq!(l.document().layers, before.layers);
+        assert_eq!(l.document().compositor, UV_FULL_COMPOSITOR);
+    }
+    #[test]
+    fn pixel_edits_keep_locked_alpha_and_reach_the_mask() {
+        let mut l = UvLayers::new(2, 1).unwrap();
+        l.paint(0, vec![[0.5, 0., 0., 0.5], [0.; 4]]).unwrap();
+        l.edit(UvLayerOp::AlphaLock(0, true)).unwrap();
+        l.edit_pixels(|p, _, _| p.fill([0., 1., 0., 1.])).unwrap();
+        assert_eq!(l.active().pixels, [[0., 0.5, 0., 0.5], [0.; 4]]);
         l.edit(UvLayerOp::AddMask(0)).unwrap();
-        l.edit(UvLayerOp::Duplicate(0)).unwrap();
+        l.edit(UvLayerOp::PaintTarget(0, UvPaintTarget::Mask))
+            .unwrap();
+        l.edit_pixels(|p, _, _| p[1] = [0.25, 0.25, 0.25, 1.])
+            .unwrap();
+        assert_eq!(l.active().mask, Some(vec![1., 0.25]));
+    }
+    #[test]
+    fn masks_share_sample_bound_and_history_entry_cap() {
+        let mut l = UvLayers::new(4096, 4096).unwrap();
+        l.edit(UvLayerOp::AddMask(0)).unwrap();
+        l.edit(UvLayerOp::Create("top".into())).unwrap();
+        l.edit(UvLayerOp::AddMask(1)).unwrap();
         assert_eq!(l.document().sample_count(), UV_MAX_PIXELS);
         let d = l.document().clone();
         let n = l.undo_count();

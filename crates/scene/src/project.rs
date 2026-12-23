@@ -1395,26 +1395,9 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
             selected_ids: Vec::new(),
         });
     }
-    let layers = active
-        .and_then(|e| world.get::<CanvasPlane>(e))
-        .and_then(|c| {
-            world
-                .resource::<PaintingResource>()
-                .get_pipeline(c.plane_id)
-        })
-        .map(|p| p.layers.layer_info())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| pentimento_ipc::LayerInfo {
-            id: l.id,
-            name: l.name,
-            visible: l.visible,
-            opacity: l.opacity,
-            is_active: l.is_active,
-        })
-        .collect();
+    let layers = crate::brush_ui::layer_message(world);
     if let Some(mut out) = world.get_resource_mut::<OutboundUiMessages>() {
-        out.send(BevyToUi::LayerStateChanged { layers });
+        out.send(layers);
     }
     crate::brush_ui::send_brush_state(world);
     Ok(())

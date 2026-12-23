@@ -1,179 +1,163 @@
 use crate::{
-    controls::{button, paint, slider},
-    egui, paint_color, presets,
+    brush_panel,
+    controls::{
+        button, check, choose, mirror, paint, percent, pick, tool_button, toolbar_percent,
+        toolbar_value,
+    },
+    egui, layers_panel, paint_color, paint_operations,
     state::{EguiUiRuntime, EguiUiSnapshot},
-    uv_layer_panel,
 };
+use pentimento_frontend_core::NativePaintState;
 use pentimento_ipc::{
-    BlendMode, ColorSampleSource, PaintCommand, PaintTarget, UiToBevy, UvLayerPaintTarget,
+    AddPaintCanvasRequest, ColorSampleSource, PaintCommand, PaintFillArea, PaintTarget, PaintTool,
+    UiToBevy, UvLayerBlendMode, UvLayerCommand,
 };
 
-/// High-frequency controls stay above the viewport, outside scrolling dock content.
-pub(crate) fn toolbar(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Vec<UiToBevy>) {
+/// Every paint tool, always in reach on the left.
+pub(crate) fn strip(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Vec<UiToBevy>) {
     let Some(state) = &snapshot.paint else { return };
-    let target = &state.target;
-    let direct = target.mode == PaintTarget::DirectUv;
-    let layered = target.uv_layers.as_ref().is_some_and(|s| s.enabled);
-    let preview = target
-        .uv_layers
-        .as_ref()
-        .is_some_and(|s| s.projection_preview);
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!target.active, |ui| {
-            if ui.selectable_label(!direct, "Canvas").clicked() {
-                paint(
-                    commands,
-                    PaintCommand::SetTarget {
-                        target: PaintTarget::Canvas,
-                    },
-                );
-            }
-            if ui
-                .add_enabled(
-                    !preview && target.direct_available,
-                    egui::Button::selectable(direct, "3D surface"),
-                )
-                .clicked()
-            {
-                paint(
-                    commands,
-                    PaintCommand::SetTarget {
-                        target: PaintTarget::DirectUv,
-                    },
-                );
-            }
-        });
-        ui.separator();
-        ui.add_enabled_ui(!(direct && target.active), |ui| {
-            for (mode, label) in [(BlendMode::Normal, "Brush"), (BlendMode::Erase, "Eraser")] {
-                if ui
-                    .selectable_label(state.settings.blend_mode == mode, label)
-                    .clicked()
-                {
-                    paint(commands, PaintCommand::SetBlendMode { mode });
+    ui.add_enabled_ui(!state.target.active, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+            for tool in PaintTool::STRIP {
+                let info = tool.info();
+                let selected = state.settings.tools.tool == tool;
+                let key = info.shortcut.as_deref();
+                if tool_button(ui, selected, &info.label, &info.hint, key, &info.icon) {
+                    paint(commands, PaintCommand::SelectTool { tool });
                 }
             }
         });
+    });
+}
+
+/// What the chosen tool offers, above the viewport.
+pub(crate) fn toolbar(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Vec<UiToBevy>) {
+    let Some(state) = &snapshot.paint else { return };
+    let target = &state.target;
+    let layers = target.uv_layers.as_ref();
+    let preview = layers.is_some_and(|s| s.projection_preview);
+    let free = !target.active;
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label, open) in [
+            (
+                PaintTarget::DirectUv,
+                "3D surface",
+                target.direct_available && !preview,
+            ),
+            (PaintTarget::Canvas, "Canvas", true),
+        ] {
+            let choice = egui::Button::selectable(target.mode == mode, label);
+            if ui.add_enabled(free && open, choice).clicked() {
+                paint(commands, PaintCommand::SetTarget { target: mode });
+            }
+        }
         ui.separator();
-        let (undo, redo) = match (direct, layered) {
-            (false, _) => ("Undo canvas stroke", "Redo canvas stroke"),
-            (true, false) => ("Undo surface stroke", "Redo surface stroke"),
-            (true, true) => ("Undo UV edit", "Redo UV edit"),
-        };
-        if button(ui, state.can_undo && !target.active, undo) {
+        if button(ui, free && state.can_undo, "Undo") {
             paint(commands, PaintCommand::Undo);
         }
-        if button(ui, state.can_redo && !target.active, redo) {
+        if button(ui, free && state.can_redo, "Redo") {
             paint(commands, PaintCommand::Redo);
         }
-        if target.active && ui.button("Cancel current stroke").clicked() {
+        if button(ui, target.active, "Cancel stroke") {
             paint(commands, PaintCommand::CancelStroke);
         }
-    });
-    ui.add_enabled_ui(!(direct && target.active), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            let settings = &state.settings;
-            if let Some(radius) = crate::controls::toolbar_value(
-                ui,
-                settings.size / 2.0,
-                0.5..=256.0,
-                if direct {
-                    "Radius (cm)"
-                } else {
-                    "Radius (canvas px)"
-                },
-            ) {
-                paint(commands, PaintCommand::SetBrushSize { size: radius * 2.0 });
-            }
-            if let Some(opacity) = crate::controls::toolbar_value(
-                ui,
-                settings.opacity * 100.0,
-                0.0..=100.0,
-                "Opacity %",
-            ) {
-                paint(
-                    commands,
-                    PaintCommand::SetBrushOpacity {
-                        opacity: opacity / 100.0,
-                    },
-                );
-            }
-            if let Some(hardness) = crate::controls::toolbar_value(
-                ui,
-                settings.hardness * 100.0,
-                0.0..=100.0,
-                "Hardness %",
-            ) {
-                paint(
-                    commands,
-                    PaintCommand::SetBrushHardness {
-                        hardness: hardness / 100.0,
-                    },
-                );
-            }
-            if let Some(spacing) = crate::controls::toolbar_value(
-                ui,
-                settings.spacing * 100.0,
-                1.0..=100.0,
-                "Dab spacing %",
-            ) {
-                paint(
-                    commands,
-                    PaintCommand::SetBrushSpacing {
-                        spacing: spacing / 100.0,
-                    },
-                );
-            }
-        });
+        ui.separator();
+        // The rest of the row, without a nested area that would not wrap.
+        if target.active {
+            ui.disable();
+        }
+        options(ui, snapshot, state, commands);
     });
 }
 
-pub(crate) fn shelf(
+fn options(
     ui: &mut egui::Ui,
     snapshot: &EguiUiSnapshot,
-    runtime: &mut EguiUiRuntime,
+    state: &NativePaintState,
     commands: &mut Vec<UiToBevy>,
 ) {
-    if ui.available_width() >= 500.0 {
-        ui.columns(2, |columns| {
-            brush_tiles(&mut columns[0], snapshot, commands);
-            presets::show(&mut columns[1], snapshot, runtime, false, commands);
-        });
-    } else {
-        brush_tiles(ui, snapshot, commands);
-        presets::show(ui, snapshot, runtime, false, commands);
+    let settings = &state.settings;
+    let tools = &settings.tools;
+    let tool = tools.tool;
+    let flat = !state.on_object();
+    if tool.is_brush() {
+        let label = if flat { "Size (px)" } else { "Size (cm)" };
+        if let Some(size) = toolbar_value(ui, settings.size, 1.0..=512.0, label) {
+            paint(commands, PaintCommand::SetBrushSize { size });
+        }
     }
-}
-
-fn brush_tiles(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Vec<UiToBevy>) {
-    ui.strong("Brush presets");
-    if let Some(state) = &snapshot.paint {
-        ui.add_enabled_ui(
-            !snapshot.saved_brushes.active
-                && !(state.target.mode == PaintTarget::DirectUv && state.target.active),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for preset in &state.presets {
-                        if crate::controls::tile(
-                            ui,
-                            !state.settings.customized && state.settings.preset_id == preset.id,
-                            &preset.name,
-                        )
-                        .clicked()
-                        {
-                            paint(
-                                commands,
-                                PaintCommand::SelectBrushPreset {
-                                    preset_id: preset.id,
-                                },
-                            );
-                        }
-                    }
-                });
-            },
-        );
-        if state.settings.customized {
-            ui.small("Custom round brush");
+    if tool != PaintTool::Picker {
+        let label = if matches!(
+            tool,
+            PaintTool::Brush | PaintTool::Eraser | PaintTool::Fill | PaintTool::Gradient
+        ) {
+            "Opacity"
+        } else {
+            "Strength"
+        };
+        if let Some(opacity) = toolbar_percent(ui, settings.opacity, label) {
+            paint(commands, PaintCommand::SetBrushOpacity { opacity });
+        }
+    }
+    if tool.is_brush() {
+        let dynamics = settings.dynamics;
+        if let Some(flow) = toolbar_percent(ui, dynamics.flow, "Flow") {
+            brush_panel::set_dynamics(commands, pentimento_ipc::PaintDynamics { flow, ..dynamics });
+        }
+    }
+    let mut fill = tools.fill;
+    match tool {
+        PaintTool::Fill => {
+            let areas = PaintFillArea::ALL
+                .into_iter()
+                .filter(|a| !flat || a.on_canvas())
+                .map(|a| (a, a.label()));
+            if let Some(area) = choose(ui, "Fill", fill.area, areas) {
+                fill.area = area;
+            }
+            if tools.fill.area == PaintFillArea::Similar {
+                if let Some(tolerance) = toolbar_percent(ui, fill.tolerance, "Tolerance") {
+                    fill.tolerance = tolerance;
+                }
+                ui.checkbox(&mut fill.sample_all, "Judge all layers");
+            }
+        }
+        PaintTool::Gradient => {
+            if let Some(radial) = pick(ui, fill.radial, [(false, "Straight"), (true, "Round")]) {
+                fill.radial = radial;
+            }
+            ui.checkbox(&mut fill.fade, "Fade out");
+        }
+        PaintTool::Picker => {
+            let sources = [
+                (ColorSampleSource::VisibleLayers, "All layers"),
+                (ColorSampleSource::ActiveLayer, "Active layer"),
+            ];
+            if let Some(source) = pick(ui, snapshot.color_sampling.source, sources) {
+                paint(commands, PaintCommand::SetColorSampleSource { source });
+            }
+        }
+        PaintTool::Clone if !tools.clone_source => {
+            ui.label("Ctrl-click where to copy from.");
+        }
+        _ => {}
+    }
+    if fill != tools.fill {
+        paint(commands, PaintCommand::SetFill { fill });
+    }
+    if tool.uses_color() {
+        let modes = UvLayerBlendMode::ALL.map(|mode| (mode, mode.label()));
+        if let Some(mode) = choose(ui, "Mix", tools.blend, modes) {
+            paint(commands, PaintCommand::SetBrushBlend { mode });
+        }
+    }
+    if tool.is_brush() {
+        if let Some(amount) = toolbar_percent(ui, tools.stabilizer, "Steady") {
+            paint(commands, PaintCommand::SetStabilizer { amount });
+        }
+        if let Some(axes) = mirror(ui, tools.symmetry, flat) {
+            paint(commands, PaintCommand::SetSymmetry { axes });
         }
     }
 }
@@ -188,274 +172,144 @@ pub(crate) fn show(
         ui.label("Waiting for paint settings…");
         return;
     };
-    let target = &state.target;
-    let direct = target.mode == PaintTarget::DirectUv;
-    let preview = target
-        .uv_layers
-        .as_ref()
-        .is_some_and(|s| s.projection_preview);
-    let conflicted = target
-        .uv_layers
-        .as_ref()
-        .is_some_and(|s| s.enabled && s.conflicted);
-    let layered = target.uv_layers.as_ref().is_some_and(|s| s.enabled);
-    let locked = target.active;
-    let settings = &state.settings;
-    ui.strong("Brush color & tip");
-    paint_color::preview(ui, settings);
-    let mask = target.uv_layers.as_ref().is_some_and(|s| {
-        s.layers
-            .iter()
-            .any(|l| l.is_active && l.paint_target == UvLayerPaintTarget::Mask)
+    let free = !state.target.active;
+    let section = |title: &str, open: bool| {
+        egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+            .id_salt(title)
+            .default_open(open)
+    };
+    section("Color", true).show_unindented(ui, |ui| {
+        ui.add_enabled_ui(free, |ui| color(ui, state, runtime, free, commands));
     });
-    ui.add_enabled_ui(!(direct && locked) && settings.blend_mode != BlendMode::Erase, |ui| {
-        if direct && mask {
-            let gray = settings.color[0] * 0.2126 + settings.color[1] * 0.7152 + settings.color[2] * 0.0722;
-            if let Some(gray) = slider(ui, gray * 100.0, 0.0..=100.0, "Mask grayscale %") {
-                let g = gray / 100.0;
-                paint(commands, PaintCommand::SetBrushColor { color: [g, g, g, 1.0] });
-            }
-            ui.small("Black conceals; white reveals. Eraser reveals white.");
-        } else {
-            paint_color::edit(ui, settings, runtime, !(direct && locked) && settings.blend_mode != BlendMode::Erase, commands);
-            if mask { ui.small("Canvas brightness supplies mask coverage; transparency leaves it unchanged."); }
-        }
+    section("Layers", true).show_unindented(ui, |ui| {
+        layers_panel::show(ui, snapshot, runtime, commands);
     });
-    if !direct {
-        ui.add_enabled_ui(!snapshot.color_sampling.active, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(if snapshot.color_sampling.enabled {
-                        "Cancel color sampling"
-                    } else {
-                        "Sample canvas color"
-                    })
-                    .clicked()
-                {
-                    paint(
-                        commands,
-                        PaintCommand::SetColorSampling {
-                            enabled: !snapshot.color_sampling.enabled,
-                        },
-                    );
-                }
-                egui::ComboBox::from_id_salt("sample_source")
-                    .selected_text(match snapshot.color_sampling.source {
-                        ColorSampleSource::VisibleLayers => "Visible layers",
-                        ColorSampleSource::ActiveLayer => "Active layer",
-                    })
-                    .show_ui(ui, |ui| {
-                        for (source, label) in [
-                            (ColorSampleSource::VisibleLayers, "Visible layers"),
-                            (ColorSampleSource::ActiveLayer, "Active layer"),
-                        ] {
-                            if ui
-                                .selectable_label(snapshot.color_sampling.source == source, label)
-                                .clicked()
-                            {
-                                paint(commands, PaintCommand::SetColorSampleSource { source });
-                            }
-                        }
-                    });
-            });
+    section("Brushes", true).show_unindented(ui, |ui| {
+        brush_panel::shelf(ui, snapshot, runtime, false, commands);
+    });
+    section("Brush settings", false).show_unindented(ui, |ui| {
+        ui.add_enabled_ui(free, |ui| brush_panel::settings(ui, state, commands));
+    });
+    if state.on_object() {
+        section("Material", false).show_unindented(ui, |ui| {
+            ui.add_enabled_ui(free, |ui| material(ui, state, commands));
         });
-        canvas_layers(ui, snapshot, runtime, locked, commands);
-        ui.separator();
-        ui.strong("Projection");
-        ui.horizontal_wrapped(|ui| {
-            let mut live = snapshot.live_projection;
-            if ui
-                .add_enabled(
-                    !locked && !conflicted,
-                    egui::Checkbox::new(
-                        &mut live,
-                        if layered {
-                            "Live UV preview"
-                        } else {
-                            "Live projection"
-                        },
-                    ),
-                )
-                .changed()
-            {
-                paint(commands, PaintCommand::SetLiveProjection { enabled: live });
-            }
-            let mut source = state.source_visible;
-            if ui.checkbox(&mut source, "Show source canvas").changed() {
-                paint(commands, PaintCommand::SetSourceVisible { visible: source });
-            }
+    } else {
+        section("Canvas", true).show_unindented(ui, |ui| {
+            canvas(ui, snapshot, state, commands);
         });
-        if button(
-            ui,
-            !locked && !conflicted,
-            if layered {
-                "Apply canvas to active UV layer"
-            } else {
-                "Project canvas onto objects"
-            },
-        ) {
-            paint(commands, PaintCommand::ProjectToScene);
-        }
-        if layered {
-            if preview && ui.button("Cancel UV preview").clicked() {
-                paint(commands, PaintCommand::CancelUvProjection);
-            }
-            ui.small("Apply commits once and pauses live. Apply or Cancel before editing UV layers or saving.");
-        }
     }
-    if let Some(layers) = &target.uv_layers {
-        uv_layer_panel::show(ui, layers, runtime, commands);
-    }
-    if let Some(notice) = &target.notice {
+    section("Whole layer", false).show_unindented(ui, |ui| {
+        ui.add_enabled_ui(free, |ui| {
+            paint_operations::show(ui, state, runtime, commands);
+        });
+    });
+    if let Some(notice) = &state.target.notice {
         ui.label(notice);
     }
-    if direct || layered {
-        ui.small(format!(
-            "UV history: {:.1} / {:.1} MiB retained · {:.1} MiB pending · {} expired",
-            target.retained_bytes as f64 / 1048576.0,
-            target.limit_bytes as f64 / 1048576.0,
-            target.pending_bytes as f64 / 1048576.0,
-            target.evicted_strokes
-        ));
-    }
     ui.separator();
-    ui.small(if direct { "Brush directly on any object; the stroke follows its surface. Escape cancels a stroke. The canvas and live projection are paused." } else { "Canvas Undo affects the source. UV Undo affects receiver layers. Shift+Tab leaves Paint; Tab leaves / returns to canvas view." });
-    ui.small("[ and ]: brush size · E: eraser");
+    ui.small("[ and ]: size · Shift-click: straight line · Alt-click: pick color · X: swap colors · Escape: cancel the stroke");
     ui.small("Middle-drag: orbit · Shift+middle: pan · Scroll: zoom");
 }
 
-fn canvas_layers(
+fn color(
     ui: &mut egui::Ui,
-    snapshot: &EguiUiSnapshot,
+    state: &NativePaintState,
     runtime: &mut EguiUiRuntime,
-    locked: bool,
+    enabled: bool,
     commands: &mut Vec<UiToBevy>,
 ) {
-    ui.separator();
-    ui.strong("Canvas layers");
-    ui.add_enabled_ui(!locked, |ui| {
-        // The snapshot is bottom-to-top; present the topmost layer first.
-        egui::ScrollArea::vertical()
-            .id_salt("canvas_stack")
-            .max_height(140.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for layer in snapshot.layers.iter().rev() {
-                    ui.push_id(("canvas_row", layer.id), |ui| {
-                        ui.horizontal(|ui| {
-                            let mut visible = layer.visible;
-                            if ui
-                                .checkbox(&mut visible, "")
-                                .on_hover_text("Layer visibility")
-                                .changed()
-                            {
-                                paint(
-                                    commands,
-                                    PaintCommand::SetLayerVisibility {
-                                        layer_id: layer.id,
-                                        visible,
-                                    },
-                                );
-                            }
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 26.0],
-                                    egui::Button::selectable(layer.is_active, &layer.name)
-                                        .truncate(),
-                                )
-                                .clicked()
-                            {
-                                paint(
-                                    commands,
-                                    PaintCommand::SetActiveLayer { layer_id: layer.id },
-                                );
-                            }
-                        });
-                    });
-                }
-            });
-        if let Some((index, layer)) = snapshot
-            .layers
-            .iter()
-            .enumerate()
-            .find(|(_, l)| l.is_active)
-        {
-            ui.push_id(("canvas_properties", layer.id), |ui| {
-                if let Some(opacity) =
-                    slider(ui, layer.opacity * 100.0, 0.0..=100.0, "Layer opacity %")
-                {
-                    paint(
-                        commands,
-                        PaintCommand::SetLayerOpacity {
-                            layer_id: layer.id,
-                            opacity: opacity / 100.0,
-                        },
-                    );
-                }
-                let name = runtime
-                    .canvas_layer_names
-                    .entry(layer.id)
-                    .or_insert_with(|| (layer.name.clone(), layer.name.clone()));
-                if name.0 != layer.name {
-                    *name = (layer.name.clone(), layer.name.clone());
-                }
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut name.1)
-                            .desired_width((ui.available_width() - 65.0).max(40.0)),
-                    );
-                    if button(ui, !name.1.trim().is_empty(), "Rename") {
-                        paint(
-                            commands,
-                            PaintCommand::RenameLayer {
-                                layer_id: layer.id,
-                                name: name.1.trim().into(),
-                            },
-                        );
-                        name.1 = layer.name.clone();
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if button(ui, index + 1 < snapshot.layers.len(), "Up") {
-                        paint(
-                            commands,
-                            PaintCommand::ReorderLayer {
-                                layer_id: layer.id,
-                                new_index: (index + 1) as u32,
-                            },
-                        );
-                    }
-                    if button(ui, index > 0, "Down") {
-                        paint(
-                            commands,
-                            PaintCommand::ReorderLayer {
-                                layer_id: layer.id,
-                                new_index: (index - 1) as u32,
-                            },
-                        );
-                    }
-                    if button(ui, snapshot.layers.len() > 1, "Delete") {
-                        paint(commands, PaintCommand::RemoveLayer { layer_id: layer.id });
-                    }
-                });
-            });
-        } else {
-            ui.small("Select a layer to edit its properties.");
+    let settings = &state.settings;
+    if state.paints_mask() {
+        // The renderer reads a color on a mask as its brightness.
+        let [r, g, b, _] = settings.color;
+        let shade = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        if let Some(v) = percent(ui, shade, 0.0..=100.0, "Shows the layer") {
+            let color = [v, v, v, 1.0];
+            paint(commands, PaintCommand::SetBrushColor { color });
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut runtime.new_canvas_layer_name)
-                    .hint_text("New layer name")
-                    .desired_width((ui.available_width() - 120.0).max(40.0)),
-            );
-            if ui.button("Add canvas layer").clicked() {
-                paint(
-                    commands,
-                    PaintCommand::AddLayer {
-                        name: runtime.new_canvas_layer_name.trim().into(),
-                    },
-                );
-            }
-        });
+        ui.small(
+            "You are painting the mask of the active layer. Click its mask again to paint color.",
+        );
+        return;
+    }
+    paint_color::edit(ui, settings, runtime, enabled, commands);
+    ui.horizontal(|ui| {
+        ui.label("Second color");
+        let [r, g, b, _] = settings.tools.secondary;
+        let mut rgb = [r, g, b];
+        if ui.color_edit_button_rgb(&mut rgb).changed() {
+            let color = [rgb[0], rgb[1], rgb[2], 1.0];
+            paint(commands, PaintCommand::SetSecondaryColor { color });
+        }
+        if ui.button("Swap colors").clicked() {
+            paint(commands, PaintCommand::SwapColors);
+        }
     });
+}
+
+fn material(ui: &mut egui::Ui, state: &NativePaintState, commands: &mut Vec<UiToBevy>) {
+    let old = state.settings.tools.material;
+    let mut new = old;
+    ui.checkbox(&mut new.color, "Paint color");
+    for (value, start, on, label) in [
+        (&mut new.roughness, 0.5, "Paint roughness", "Roughness"),
+        (&mut new.metallic, 1.0, "Paint metal", "Metal"),
+    ] {
+        if let Some(on) = check(ui, value.is_some(), on) {
+            *value = on.then_some(start);
+        }
+        if let Some(edited) = value.and_then(|v| percent(ui, v, 0.0..=100.0, label)) {
+            *value = Some(edited);
+        }
+    }
+    if new != old {
+        paint(commands, PaintCommand::SetMaterial { material: new });
+    }
+}
+
+/// Getting the canvas onto the objects behind it.
+fn canvas(
+    ui: &mut egui::Ui,
+    snapshot: &EguiUiSnapshot,
+    state: &NativePaintState,
+    commands: &mut Vec<UiToBevy>,
+) {
+    let free = !state.target.active;
+    let object = state.target.uv_layers.as_ref();
+    let conflicted = object.is_some_and(|s| s.conflicted);
+    let preview = object.is_some_and(|s| s.projection_preview);
+    if button(ui, free && !conflicted, "Project onto objects") {
+        paint(commands, PaintCommand::ProjectToScene);
+    }
+    if preview && ui.button("Discard preview").clicked() {
+        paint(commands, PaintCommand::CancelUvProjection);
+    }
+    if let Some(object) = object.filter(|o| o.can_undo && !o.projection_preview) {
+        let receiver = object
+            .receivers
+            .iter()
+            .find(|r| Some(r.mesh_id) == object.receiver);
+        let name = receiver.map_or("the object", |r| r.name.as_str());
+        let label = format!("Undo last change on {name}");
+        if button(ui, free && !object.active, &label) {
+            let command = UvLayerCommand::Undo;
+            paint(commands, PaintCommand::UvLayers { command });
+        }
+    }
+    ui.add_enabled_ui(free && !conflicted, |ui| {
+        if let Some(enabled) = check(ui, snapshot.live_projection, "Project while painting") {
+            paint(commands, PaintCommand::SetLiveProjection { enabled });
+        }
+    });
+    if let Some(visible) = check(ui, state.source_visible, "Show canvas") {
+        paint(commands, PaintCommand::SetSourceVisible { visible });
+    }
+    if button(ui, free, "New canvas in this view") {
+        commands.push(UiToBevy::AddPaintCanvas(AddPaintCanvasRequest {
+            width: None,
+            height: None,
+        }));
+    }
+    ui.small("Projected paint lands on the active layer of each object the canvas covers.");
 }

@@ -15,44 +15,60 @@
 //! - [`unwrap`] - Automatic UV layout for objects without paintable UVs
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
 
+pub mod blend;
 pub mod brush;
 pub mod constants;
 #[cfg(feature = "bevy")]
 pub mod half_edge;
 pub mod layer;
 pub mod log;
+pub mod material;
 pub mod mesh_surface;
 pub mod pipeline;
 pub mod pixel_codec;
+pub mod pixel_filter;
+pub mod preview;
 pub mod projection;
 pub mod projection_target;
 pub mod raycast;
+pub mod stroke_paint;
 pub mod surface;
 pub mod surface_brush;
+pub mod surface_fill;
 pub mod surface_mesh;
 mod surface_patch;
+mod threads;
 pub mod tiles;
+pub mod tip;
 pub mod types;
 pub mod unwrap;
 pub mod uv_layers;
 pub mod validation;
 
+pub use blend::LayerBlend;
 pub use brush::*;
 pub use constants::*;
 #[cfg(feature = "bevy")]
 pub use half_edge::*;
 pub use layer::{Layer, LayerStack};
 pub use log::*;
+pub use material::MaterialPaint;
 pub use mesh_surface::*;
 pub use pipeline::*;
+pub use pixel_filter::PixelFilter;
+pub use preview::stroke_preview;
 pub use projection::*;
 pub use projection_target::*;
 pub use raycast::*;
+pub use stroke_paint::{BrushEffect, BrushTexel, ChangedBlock, StrokePaint, StrokeStyle};
 pub use surface::*;
 pub use surface_brush::{
-    SURFACE_BRUSH_UNIT, SurfaceAtlas, SurfaceBrush, SurfaceDab, SurfacePaint, SurfaceStroke,
+    SURFACE_BRUSH_UNIT, SurfaceAtlas, SurfaceBrush, SurfaceDab, SurfaceStroke, SurfaceTracker,
+    mirrored_dabs,
 };
+pub use surface_fill::{FillArea, SurfaceMask, SurfaceMaskKind};
 pub use surface_mesh::{FaceSides, SurfaceHit, SurfaceMesh, SurfaceMeshError, SurfacePoint};
 pub use tiles::*;
+pub use tip::{BrushDynamics, BrushRandom, BrushTip, DabShape, DabVariation, grain};
 pub use types::*;
 pub use validation::*;

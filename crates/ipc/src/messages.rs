@@ -3,10 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::commands::{
-    AddPaintCanvasRequest, CameraCommand, ColorSampleSource, EditMode, GizmoCommand, GizmoMode,
-    LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ObjectCommand,
-    PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintTargetState, SculptAlphaInfo,
-    SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptToolInfo,
+    AddPaintCanvasRequest, BlendModeInfo, BrushPreview, CameraCommand, ColorSampleSource, EditMode,
+    GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool,
+    MeshSelectionMode, ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo,
+    PaintBrushSettings, PaintCommand, PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip,
+    PaintTipInfo, PaintTool, PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings,
+    SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
+    UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -134,6 +137,20 @@ pub enum BevyToUi {
     ToolCatalog {
         sculpt_tools: Vec<SculptToolInfo>,
         sculpt_alphas: Vec<SculptAlphaInfo>,
+        paint_tools: Vec<PaintToolInfo>,
+        paint_tips: Vec<PaintTipInfo>,
+        blend_modes: Vec<BlendModeInfo>,
+        fill_areas: Vec<PaintFillAreaInfo>,
+        surface_masks: Vec<SurfaceMaskInfo>,
+        texture_sizes: Vec<u32>,
+    },
+    /// Sample strokes of the paint brushes, drawn by the engine. Sent on request
+    /// and when a brush is saved.
+    BrushPreviews {
+        width: u32,
+        height: u32,
+        built_in: Vec<BrushPreview>,
+        saved: Vec<BrushPreview>,
     },
     /// Device-local named presets; paint and sculpt IDs are separate namespaces.
     SavedBrushPresetsChanged {
@@ -179,6 +196,53 @@ pub enum BevyToUi {
 
     /// Layer state changed (full layer stack info for UI sync)
     LayerStateChanged { layers: Vec<LayerInfo> },
+}
+
+impl BevyToUi {
+    /// The catalog of a build with, or without, the sculpting engine.
+    pub fn tool_catalog(sculpting: bool) -> Self {
+        let sculpt = |on: bool| if on { usize::MAX } else { 0 };
+        Self::ToolCatalog {
+            sculpt_tools: SculptTool::SHELF
+                .iter()
+                .take(sculpt(sculpting))
+                .map(|t| t.info())
+                .collect(),
+            sculpt_alphas: SculptAlpha::ALL
+                .iter()
+                .take(sculpt(sculpting))
+                .map(|a| SculptAlphaInfo {
+                    alpha: *a,
+                    label: a.label().into(),
+                })
+                .collect(),
+            paint_tools: PaintTool::STRIP.iter().map(|t| t.info()).collect(),
+            paint_tips: PaintTip::ALL.iter().map(|t| t.info()).collect(),
+            blend_modes: UvLayerBlendMode::ALL
+                .iter()
+                .map(|m| BlendModeInfo {
+                    mode: *m,
+                    label: m.label().into(),
+                })
+                .collect(),
+            fill_areas: PaintFillArea::ALL
+                .iter()
+                .map(|a| PaintFillAreaInfo {
+                    area: *a,
+                    label: a.label().into(),
+                    on_canvas: a.on_canvas(),
+                })
+                .collect(),
+            surface_masks: SurfaceMaskKind::ALL
+                .iter()
+                .map(|k| SurfaceMaskInfo {
+                    kind: *k,
+                    label: k.label().into(),
+                })
+                .collect(),
+            texture_sizes: PAINT_TEXTURE_SIZES.to_vec(),
+        }
+    }
 }
 
 /// Messages from Svelte UI to Bevy.

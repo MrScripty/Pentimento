@@ -6615,6 +6615,7 @@ dependencies = [
  "bytemuck",
  "painting",
  "pentimento-ipc",
+ "png 0.18.1",
  "rayon",
  "sculpting",
  "serde",

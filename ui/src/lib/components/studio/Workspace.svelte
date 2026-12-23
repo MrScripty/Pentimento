@@ -1,0 +1,58 @@
+<script lang="ts">
+    // The painting or sculpting workspace: tools at the left, their options along the
+    // top, and what they work on at the right.
+    import { onMount } from 'svelte';
+    import { bridge } from '$lib/bridge';
+    import { paintWith, sculptWith, studio } from '$lib/studio.svelte';
+    import type { ColorSampleSource, EditMode } from '$lib/types';
+    import BrushSettings from './BrushSettings.svelte';
+    import BrushShelf from './BrushShelf.svelte';
+    import CanvasPanel from './CanvasPanel.svelte';
+    import ColorPicker from './ColorPicker.svelte';
+    import LayerPanel from './LayerPanel.svelte';
+    import MaskShade from './MaskShade.svelte';
+    import MaterialPanel from './MaterialPanel.svelte';
+    import PaintOptions from './PaintOptions.svelte';
+    import SculptOptions from './SculptOptions.svelte';
+    import SculptPanel from './SculptPanel.svelte';
+    import Section from './Section.svelte';
+    import ToolStrip from './ToolStrip.svelte';
+    let { mode }: { mode: EditMode } = $props();
+    let sampleSource = $state<ColorSampleSource>('VisibleLayers');
+    onMount(() => {
+        const stop = bridge.subscribe(message => { if (message.type === 'PaintColorSamplingChanged') sampleSource = message.data.source; });
+        const disconnect = studio.connect();
+        return () => { stop(); disconnect(); };
+    });
+    const masking = $derived(studio.onObject && studio.target.uv_layers?.layers.find(l => l.is_active)?.paint_target === 'Mask');
+    const painting = $derived(mode === 'Paint');
+    const ready = $derived(painting ? studio.paint !== null : studio.sculpt !== null);
+</script>
+{#if mode === 'Paint' || mode === 'Sculpt'}
+    <div class="studio">
+        <div class="options interactive" data-ui-region="tool-options" role="toolbar" aria-label="Tool options">
+            {#if !ready}
+                <p class="hint">{!painting && studio.sculptKnown ? 'This build has no sculpting engine.' : 'Waiting for the renderer.'}</p>
+            {:else if painting}<PaintOptions {sampleSource} />
+            {:else}<SculptOptions />{/if}
+        </div>
+        {#if ready}
+            {#if painting}
+                <ToolStrip label="Paint tools" tools={studio.catalog.paint_tools} chosen={studio.paint!.tools.tool} disabled={studio.painting} onselect={tool => paintWith({ SelectTool: { tool } })} />
+            {:else}
+                <ToolStrip label="Sculpt tools" tools={studio.catalog.sculpt_tools} chosen={studio.sculpt!.tool} disabled={studio.sculpting} onselect={tool => sculptWith({ SetTool: { tool } })} />
+            {/if}
+            <aside class="dock interactive" data-ui-region="dock" aria-label={painting ? 'Paint controls' : 'Sculpt controls'}>
+                {#if painting}
+                    {#if masking}<Section title="Mask"><MaskShade /></Section>
+                    {:else}<Section title="Color"><ColorPicker /></Section>{/if}
+                    <Section title="Brushes"><BrushShelf mode="Paint" /></Section>
+                    <Section title="Brush settings" open={false}><BrushSettings /></Section>
+                    {#if studio.onObject}<Section title="Material" open={false}><MaterialPanel /></Section>
+                    {:else}<Section title="Projection"><CanvasPanel /></Section>{/if}
+                    <Section title="Layers" note={studio.onObject ? studio.target.target_name ?? undefined : undefined} grow><LayerPanel /></Section>
+                {:else}<SculptPanel />{/if}
+            </aside>
+        {/if}
+    </div>
+{/if}

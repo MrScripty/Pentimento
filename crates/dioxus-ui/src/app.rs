@@ -2,12 +2,10 @@
 
 use dioxus::prelude::*;
 
-use pentimento_ipc::{BevyToUi, EditMode, LayerInfo};
+use pentimento_ipc::{BevyToUi, EditMode};
 
 use crate::bridge::DioxusBridge;
-use crate::components::{
-    AddObjectMenu, PaintSidePanel, PaintToolbar, SculptSidePanel, SidePanel, Toolbar,
-};
+use crate::components::{AddObjectMenu, PaintSidePanel, SculptSidePanel, SidePanel, Toolbar};
 use crate::state::RenderStats;
 
 const APP_CSS: &str = r#"
@@ -116,9 +114,6 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
     // Toolbar menu state - lifted from Toolbar for cross-component control
     let mut open_menu = use_signal(|| None::<String>);
 
-    // Layer state
-    let mut paint_layers = use_signal(|| Vec::<LayerInfo>::new());
-
     // Sync edit mode from shared state (updated immediately by bridge handle)
     // This is more reliable than depending solely on channel messages
     {
@@ -154,9 +149,6 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
             BevyToUi::CloseMenus => {
                 // Close toolbar menus when clicking outside UI (e.g., in viewport)
                 open_menu.set(None);
-            }
-            BevyToUi::LayerStateChanged { layers } => {
-                paint_layers.set(layers);
             }
             _ => {
                 // Other messages not yet handled
@@ -249,7 +241,7 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
             }
             // Main content area - flexbox row with spacer and side panel
             // Uses normal flow layout so Blitz hit testing works
-            // Has position: relative to anchor the keyboard-focus-trap and paint toolbar
+            // Has position: relative to anchor the keyboard-focus-trap
             div {
                 class: "main-content",
                 // Focus trap for viewport area - clicking here maintains keyboard focus.
@@ -260,18 +252,12 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
                     tabindex: 0,
                     onclick: move |_| open_menu.set(None),
                 }
-                // Paint toolbar - position: absolute within main-content
-                PaintToolbar {
-                    visible: edit_mode() == EditMode::Paint,
-                    bridge: props.bridge.clone()
-                }
                 // Spacer fills remaining space, pushes side panel to right
                 div { class: "content-spacer" }
                 // Side panel in normal flow (no position:absolute)
                 if edit_mode() == EditMode::Paint {
                     PaintSidePanel {
                         bridge: props.bridge.clone(),
-                        layers: paint_layers(),
                     }
                 } else if edit_mode() == EditMode::Sculpt {
                     SculptSidePanel { bridge: props.bridge.clone() }

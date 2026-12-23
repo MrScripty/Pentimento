@@ -110,6 +110,7 @@ fn document(mode: UvBlendMode, target: UvPaintTarget) -> UvLayersDocument {
                     visible: id != 3,
                     opacity: 0.73,
                     locked: false,
+                    alpha_lock: false,
                     blend_mode: mode,
                     mask_enabled: id != 0,
                     paint_target: if id == 2 {
@@ -133,6 +134,7 @@ fn document(mode: UvBlendMode, target: UvPaintTarget) -> UvLayersDocument {
                         .map(|i| ((i + id as usize) % 7) as f32 / 6.)
                         .collect(),
                 ),
+                material: None,
             })
             .collect(),
     }

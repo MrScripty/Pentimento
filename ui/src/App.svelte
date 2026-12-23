@@ -2,7 +2,7 @@
     import Toolbar from '$lib/components/Toolbar.svelte';
     import SidePanel from '$lib/components/SidePanel.svelte';
     import AddObjectMenu from '$lib/components/AddObjectMenu.svelte';
-    import BrushPanels from '$lib/components/BrushPanels.svelte';
+    import Workspace from '$lib/components/studio/Workspace.svelte';
     import { bridge } from '$lib/bridge';
     import { onMount } from 'svelte';
 
@@ -83,7 +83,7 @@
         position={addMenuPosition}
         onClose={() => (showAddMenu = false)}
     />
-    <BrushPanels mode={editMode} />
+    <Workspace mode={editMode} />
     {#if projectNotice}<div class="global-project-notice panel interactive" data-ui-region="project-notice" role="status"><span>{projectNotice}</span><button type="button" aria-label="Dismiss project notice" onclick={()=>projectNotice=''}>Dismiss</button></div>{/if}
     {#if errorMessage}
         <div class="global-error panel interactive" data-ui-region="global-error" role="alert">
@@ -116,8 +116,7 @@
     .app :global(.interactive),
     .app :global(.toolbar),
     .app :global(.side-panel),
-    .app :global(.add-menu-backdrop),
-    .app :global(.paint-toolbar) {
+    .app :global(.add-menu-backdrop) {
         pointer-events: auto;
     }
 </style>

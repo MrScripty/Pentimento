@@ -3,6 +3,7 @@
 // exercised separately by the production scene and input pipeline tests.
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
+import { paintSettings } from './workspace-fixture.mjs';
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core');
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH ?? '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
 try {
@@ -18,7 +19,7 @@ try {
     const receive = message => page.evaluate(message => window.__PENTIMENTO_RECEIVE__(JSON.stringify(message)), message);
     const mode = value => receive({ type: 'EditModeChanged', data: { mode: value } });
     const paint = (undo, redo) => receive({ type: 'PaintBrushStateChanged', data: {
-        settings: { preset_id: 0, customized: false, color: [1, 0, 1, 1], size: 14, opacity: 1, hardness: 0.7, spacing: 0.1, blend_mode: 'Normal' },
+        settings: paintSettings,
         presets: [], can_undo: undo, can_redo: redo, source_visible: false,
     } });
     const sculpt = (undo, redo, active = false) => receive({ type: 'SculptHistoryChanged', data: {

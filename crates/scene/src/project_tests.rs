@@ -1654,7 +1654,7 @@ fn benchmark_large_sculpt_file() {
     let dir = OwnedDirectory::new();
     let path = dir.file("large");
     let (mut app, target) = editor();
-    let source = Sphere::new(1.).mesh().uv(rings * 2, rings).into();
+    let source = Sphere::new(1.).mesh().uv(rings * 2, rings);
     let sphere = sculpting::ChunkedMesh::from_bevy_mesh(&source).unwrap();
     drop(source);
     println!("{} faces", sphere.total_face_count());

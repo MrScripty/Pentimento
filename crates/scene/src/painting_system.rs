@@ -17,10 +17,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use painting::{BlendMode, BrushPreset, PaintingPipeline};
-use pentimento_ipc::{BevyToUi, BlendMode as IpcBlendMode, LayerInfo};
+use pentimento_ipc::BlendMode as IpcBlendMode;
 
 use crate::canvas_plane::{ActiveCanvasPlane, CanvasPlane};
 use crate::paint_mode::PaintEvent;
+use crate::paint_tools::PressAction;
 
 #[cfg(test)]
 #[path = "paint_input_batch_tests.rs"]
@@ -422,19 +423,7 @@ pub(crate) fn setup_canvas_textures(
         let pipeline = painting_res.get_or_create_pipeline(canvas_plane.plane_id, width, height);
 
         // Send initial layer state to UI
-        let layers = pipeline
-            .layers
-            .layer_info()
-            .into_iter()
-            .map(|l| LayerInfo {
-                id: l.id,
-                name: l.name,
-                visible: l.visible,
-                opacity: l.opacity,
-                is_active: l.is_active,
-            })
-            .collect();
-        outbound.send(BevyToUi::LayerStateChanged { layers });
+        outbound.send(crate::brush_ui::make_layer_state_message(pipeline));
 
         // Get the surface data and convert to RGBA8
         let surface_bytes = pipeline.surface_as_bytes();
@@ -493,106 +482,186 @@ pub(crate) fn process_paint_events(world: &mut World) {
 fn apply_paint_events(
     mut paint_events: MessageReader<PaintEvent>,
     mut painting_res: ResMut<PaintingResource>,
-    canvas_query: Query<&CanvasPlane>,
+    canvas_query: Query<(&CanvasPlane, Option<&GlobalTransform>)>,
     active_plane: Res<ActiveCanvasPlane>,
+    mut mode: Option<ResMut<crate::PaintMode>>,
+    mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
 ) {
-    // Get the active plane info if available
-    let active_plane_info = active_plane.entity.and_then(|e| {
-        canvas_query
-            .get(e)
-            .ok()
-            .map(|cp| (cp.plane_id, cp.width, cp.height))
-    });
-
+    let mut refuse = |message: &str| {
+        if let Some(outbound) = outbound.as_mut() {
+            outbound.send(pentimento_ipc::BevyToUi::Error {
+                code: "paint_target_rejected".into(),
+                message: message.into(),
+            });
+        }
+    };
+    let active_canvas = active_plane
+        .entity
+        .and_then(|e| canvas_query.get(e).ok())
+        .map(|(canvas, _)| canvas);
+    let mut fallback = crate::PaintMode::default();
     for event in paint_events.read() {
+        let mode = match mode.as_mut() {
+            Some(mode) => mode.bypass_change_detection(),
+            None => &mut fallback,
+        };
+        let sample = mode.sample_source;
+        let tools = &mut mode.tools;
         match event {
             PaintEvent::StrokeStart {
                 plane_entity,
-                world_pos: _,
+                world_pos,
                 uv_pos,
                 stroke_id,
                 space_id,
             } => {
-                // Get canvas plane dimensions
-                if let Ok(canvas_plane) = canvas_query.get(*plane_entity) {
-                    // Convert UV to pixel coordinates
-                    let x = uv_pos.x * canvas_plane.width as f32;
-                    let y = uv_pos.y * canvas_plane.height as f32;
-                    let brush_color = painting_res.brush_color;
-                    let plane_id = canvas_plane.plane_id;
-
-                    info!(
-                        "StrokeStart: plane={}, pixel=({:.1}, {:.1}), uv={:?}, color={:?}",
-                        plane_id, x, y, uv_pos, brush_color
-                    );
-
-                    let pipeline = painting_res.get_or_create_pipeline(
-                        plane_id,
-                        canvas_plane.width,
-                        canvas_plane.height,
-                    );
-
-                    pipeline.begin_stroke(*space_id, *stroke_id, 0);
-                    pipeline.stroke_to(x, y, 1.0); // First point
-
-                    info!(
-                        "  After stroke_to: has_dirty_tiles={}",
-                        pipeline.has_dirty_tiles()
-                    );
+                let Ok((canvas, _)) = canvas_query.get(*plane_entity) else {
+                    continue;
+                };
+                let plane = canvas.plane_id;
+                let at = *uv_pos * Vec2::new(canvas.width as f32, canvas.height as f32);
+                let action = tools.action();
+                tools.press = Some(action);
+                if action == PressAction::Pick {
+                    painting_res.sample_brush_color(canvas, *uv_pos, sample);
+                    continue;
+                }
+                let color = painting_res.brush_color;
+                let opacity = painting_res.brush_preset.opacity;
+                let pipeline =
+                    painting_res.get_or_create_pipeline(plane, canvas.width, canvas.height);
+                let problem = match pipeline.layers.active_layer() {
+                    Some(layer) if layer.locked => Some("Unlock the active layer to paint on it."),
+                    Some(layer) if !layer.visible => Some("Show the active layer to paint on it."),
+                    _ => None,
+                };
+                if let Some(problem) = problem.filter(|_| action != PressAction::Source) {
+                    tools.press = None;
+                    refuse(problem);
+                    continue;
+                }
+                match action {
+                    PressAction::Pick => {}
+                    PressAction::Source => tools.canvas_source = Some((plane, at)),
+                    PressAction::Fill => {
+                        let fill = tools.canvas_fill(opacity);
+                        if let Err(error) = pipeline.fill_at(at.x as u32, at.y as u32, color, &fill)
+                        {
+                            refuse(&error);
+                        }
+                    }
+                    PressAction::Gradient => {
+                        tools.gradient = Some((*world_pos, *world_pos));
+                        tools.canvas_end = Some((plane, at));
+                    }
+                    PressAction::Stroke => {
+                        let effect = tools.effect();
+                        let source = tools
+                            .canvas_source
+                            .filter(|(id, _)| *id == plane)
+                            .map(|(_, at)| at);
+                        if effect == painting::BrushEffect::Clone && source.is_none() {
+                            tools.press = None;
+                            refuse("Ctrl-click the canvas to choose where to copy from.");
+                            continue;
+                        }
+                        let [left_right, top_bottom, _] = tools.settings.symmetry;
+                        pipeline.set_effect(effect, tools.blend());
+                        pipeline.set_symmetry(left_right, top_bottom);
+                        pipeline.set_clone_source(source);
+                        pipeline.begin_stroke(*space_id, *stroke_id, 0);
+                        // Shift draws a straight line from the last stroke.
+                        if let Some((_, from)) = tools
+                            .canvas_end
+                            .filter(|(id, _)| tools.keys.shift && *id == plane)
+                        {
+                            pipeline.stroke_to(from.x, from.y, 1.0);
+                        }
+                        pipeline.stroke_to(at.x, at.y, 1.0);
+                        tools.canvas_end = Some((plane, at));
+                    }
                 }
             }
             PaintEvent::StrokeMove {
-                world_pos: _,
+                world_pos,
                 uv_pos,
                 pressure,
                 speed: _,
             } => {
-                // Use active plane for stroke continuation
-                if let Some((plane_id, width, height)) = active_plane_info {
-                    if let Some(pipeline) = painting_res.get_pipeline_mut(plane_id) {
-                        let x = uv_pos.x * width as f32;
-                        let y = uv_pos.y * height as f32;
-                        info!(
-                            "process_paint_events: StrokeMove pixel=({:.1}, {:.1}), pressure={}, is_stroking={}",
-                            x,
-                            y,
-                            pressure,
-                            pipeline.is_stroking()
-                        );
-                        pipeline.stroke_to(x, y, *pressure);
-                    } else {
-                        info!(
-                            "process_paint_events: StrokeMove but no pipeline for plane_id={}",
-                            plane_id
-                        );
+                let Some(canvas) = active_canvas else {
+                    continue;
+                };
+                let at = *uv_pos * Vec2::new(canvas.width as f32, canvas.height as f32);
+                match tools.press {
+                    Some(PressAction::Pick) => {
+                        painting_res.sample_brush_color(canvas, *uv_pos, sample);
                     }
-                } else {
-                    info!(
-                        "process_paint_events: StrokeMove but active_plane_info is None (entity={:?})",
-                        active_plane.entity
-                    );
+                    Some(PressAction::Gradient) => {
+                        if let Some(gradient) = tools.gradient.as_mut() {
+                            gradient.1 = *world_pos;
+                        }
+                    }
+                    Some(PressAction::Stroke) | None => {
+                        if let Some(pipeline) = painting_res.get_pipeline_mut(canvas.plane_id)
+                            && pipeline.is_stroking()
+                        {
+                            pipeline.stroke_to(at.x, at.y, *pressure);
+                            tools.canvas_end = Some((canvas.plane_id, at));
+                        }
+                    }
+                    Some(PressAction::Source | PressAction::Fill) => {}
                 }
             }
             PaintEvent::StrokeEnd => {
-                if let Some((plane_id, _, _)) = active_plane_info {
-                    if let Some(pipeline) = painting_res.get_pipeline_mut(plane_id) {
-                        pipeline.end_stroke();
+                let press = tools.press.take();
+                let ends = tools.gradient.take();
+                let Some((canvas, transform)) =
+                    active_plane.entity.and_then(|e| canvas_query.get(e).ok())
+                else {
+                    continue;
+                };
+                let color = painting_res.brush_color;
+                let opacity = painting_res.brush_preset.opacity;
+                let Some(pipeline) = painting_res.get_pipeline_mut(canvas.plane_id) else {
+                    continue;
+                };
+                if let (Some(PressAction::Gradient), Some((from, to)), Some(transform)) =
+                    (press, ends, transform)
+                {
+                    let inverse = transform.affine().inverse();
+                    let place = |p: Vec3| {
+                        let p = inverse.transform_point3(p);
+                        // Canvas rows run downward from the top edge.
+                        Vec2::new(
+                            (p.x / canvas.world_width + 0.5) * canvas.width as f32,
+                            (0.5 - p.y / canvas.world_height) * canvas.height as f32,
+                        )
+                    };
+                    if let Err(error) = pipeline.gradient(
+                        place(from),
+                        place(to),
+                        tools.gradient_colors(color),
+                        tools.settings.fill.radial,
+                        &tools.canvas_fill(opacity),
+                    ) {
+                        refuse(&error);
                     }
                 }
+                pipeline.end_stroke();
             }
             PaintEvent::StrokeCancel => {
-                if let Some((plane_id, _, _)) = active_plane_info {
-                    if let Some(pipeline) = painting_res.get_pipeline_mut(plane_id) {
-                        pipeline.cancel_stroke();
-                    }
+                tools.press = None;
+                tools.gradient = None;
+                if let Some(pipeline) =
+                    active_canvas.and_then(|c| painting_res.get_pipeline_mut(c.plane_id))
+                {
+                    pipeline.cancel_stroke();
                 }
             }
             PaintEvent::History { plane_entity, redo } => {
-                if let Ok(canvas) = canvas_query.get(*plane_entity)
+                if let Ok((canvas, _)) = canvas_query.get(*plane_entity)
                     && let Some(pipeline) = painting_res.get_pipeline_mut(canvas.plane_id)
                 {
-                    let active = pipeline.is_stroking();
-                    let before = (pipeline.undo_count(), pipeline.redo_count());
                     let restored = if *redo {
                         pipeline.redo()
                     } else {
@@ -600,17 +669,13 @@ fn apply_paint_events(
                     };
                     debug!(
                         target: "pentimento_scene::native_history",
-                        "Native canvas history applied: plane={} redo={} restored={} active_before={} history_before={:?} history_after={:?}",
+                        "Canvas history applied: plane={} redo={} restored={} undo={} redo={}",
                         canvas.plane_id,
                         redo,
                         restored,
-                        active,
-                        before,
-                        (pipeline.undo_count(), pipeline.redo_count())
+                        pipeline.undo_count(),
+                        pipeline.redo_count()
                     );
-                    if restored {
-                        info!("Paint history restored (redo={})", redo);
-                    }
                 }
             }
         }

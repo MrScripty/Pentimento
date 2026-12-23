@@ -147,6 +147,10 @@ fn pixels(app: &App) -> Vec<u8> {
         .to_vec()
 }
 fn completed(app: &App, count: usize) {
+    completed_after(app, count, 0);
+}
+/// As `completed`, after other undoable steps such as adding a layer.
+fn completed_after(app: &App, count: usize, other_steps: usize) {
     let pipeline = app
         .world()
         .resource::<PaintingResource>()
@@ -157,7 +161,11 @@ fn completed(app: &App, count: usize) {
         count,
         "real completion packets"
     );
-    assert_eq!(pipeline.undo_count(), count, "real undo entries");
+    assert_eq!(
+        pipeline.undo_count(),
+        count + other_steps,
+        "real undo entries"
+    );
     assert!(!pipeline.is_stroking(), "pipeline ownership released");
     assert!(
         app.world().resource::<PaintMode>().current_stroke.is_none(),
@@ -410,12 +418,12 @@ fn sampled_layered_color_paints_and_history_restores_exactly() {
             button(window, false),
         ],
     );
-    completed(&app, 2);
+    completed_after(&app, 2, 1);
     assert_eq!(layer_pixels(&app), before);
     assert_eq!(pixels(&app), composite_before);
     // Successful sampling consumed the press; only a fresh press paints.
     batch(&mut app, gesture(window));
-    completed(&app, 3);
+    completed_after(&app, 3, 1);
     let after = layer_pixels(&app);
     let composite_after = pixels(&app);
     assert_ne!(after, before);
@@ -458,7 +466,7 @@ fn sampled_layered_color_paints_and_history_restores_exactly() {
         app.world().resource::<PaintingResource>().brush_color,
         [raw[0] / raw[3], raw[1] / raw[3], raw[2] / raw[3], 0.7]
     );
-    completed(&app, 3);
+    completed_after(&app, 3, 1);
     // Cancel a real subsequent stroke; all layer pixels and history survive.
     batch(
         &mut app,
@@ -472,7 +480,7 @@ fn sampled_layered_color_paints_and_history_restores_exactly() {
     );
     assert_eq!(layer_pixels(&app), after);
     assert_eq!(pixels(&app), composite_after);
-    completed(&app, 3);
+    completed_after(&app, 3, 1);
 }
 
 #[test]
@@ -804,7 +812,7 @@ fn integrated_sampled_preset_recall_paints_with_exact_history_and_consumed_press
             button(window, false),
         ],
     );
-    completed(&app, 2);
+    completed_after(&app, 2, 1);
     assert_eq!(layer_pixels(&app), before);
     // Neither recall nor a refused restore clears the outstanding redo stack.
     paint_command(&mut app, C::Undo);
@@ -852,7 +860,8 @@ fn integrated_sampled_preset_recall_paints_with_exact_history_and_consumed_press
         .get_pipeline(7)
         .unwrap();
     assert_eq!(pipeline.log().total_packet_count(), 3);
-    assert_eq!(pipeline.undo_count(), 2);
+    // Two strokes and the added layer.
+    assert_eq!(pipeline.undo_count(), 3);
     assert!(!pipeline.can_redo());
     paint_command(&mut app, C::Undo);
     app.update();

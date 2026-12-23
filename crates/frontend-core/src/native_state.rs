@@ -1,9 +1,11 @@
 use pentimento_ipc::{
-    BevyToUi, ColorSampleSource, EditMode, LayerInfo, MeshEditTool, MeshSelectionMode,
-    PaintBrushPresetInfo, PaintBrushSettings, PaintTargetState, SculptBrushSettings,
+    BevyToUi, BrushPreview, ColorSampleSource, EditMode, LayerInfo, MeshEditTool,
+    MeshSelectionMode, PaintBrushPresetInfo, PaintBrushSettings, PaintTarget, PaintTargetState,
+    SculptBrushSettings, SculptMeshInfo, UvLayerPaintTarget,
 };
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NativePaintState {
     pub settings: PaintBrushSettings,
     pub presets: Vec<PaintBrushPresetInfo>,
@@ -11,6 +13,48 @@ pub struct NativePaintState {
     pub can_redo: bool,
     pub source_visible: bool,
     pub target: PaintTargetState,
+}
+impl NativePaintState {
+    pub fn on_object(&self) -> bool {
+        self.target.mode == PaintTarget::DirectUv
+    }
+    /// The active layer takes strokes on its mask.
+    pub fn paints_mask(&self) -> bool {
+        let layers = self.target.uv_layers.iter().flat_map(|s| &s.layers);
+        self.on_object()
+            && layers
+                .filter(|l| l.is_active)
+                .any(|l| l.paint_target == UvLayerPaintTarget::Mask)
+    }
+}
+/// Sample strokes of the brushes, one coverage byte a pixel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NativeBrushPreviews {
+    pub size: [u32; 2],
+    pub built_in: Vec<(u32, Arc<[u8]>)>,
+    pub saved: Vec<(u32, Arc<[u8]>)>,
+}
+impl NativeBrushPreviews {
+    /// Drops samples that do not hold exactly one byte for each pixel.
+    fn decode(size: [u32; 2], previews: &[BrushPreview]) -> Vec<(u32, Arc<[u8]>)> {
+        let pixels = size[0] as usize * size[1] as usize;
+        let digit = |byte: u8| (byte as char).to_digit(16);
+        let decode = |text: &str| -> Option<Arc<[u8]>> {
+            let coverage: Option<Vec<u8>> = text
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| match pair {
+                    [high, low] => Some((digit(*high)? * 16 + digit(*low)?) as u8),
+                    _ => None,
+                })
+                .collect();
+            coverage.filter(|c| c.len() == pixels).map(Into::into)
+        };
+        previews
+            .iter()
+            .filter_map(|p| Some((p.id, decode(&p.coverage)?)))
+            .collect()
+    }
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NativeSculptHistory {
@@ -84,6 +128,8 @@ pub struct NativeUiState {
     pub sculpt: Option<SculptBrushSettings>,
     pub sculpt_received: bool,
     pub sculpt_history: NativeSculptHistory,
+    pub sculpt_mesh: Option<SculptMeshInfo>,
+    pub brush_previews: NativeBrushPreviews,
     pub saved_brushes: NativeSavedBrushState,
     pub color_sampling: NativeColorSampling,
     pub live_projection: bool,
@@ -114,6 +160,8 @@ impl Default for NativeUiState {
             sculpt: None,
             sculpt_received: false,
             sculpt_history: NativeSculptHistory::default(),
+            sculpt_mesh: None,
+            brush_previews: NativeBrushPreviews::default(),
             saved_brushes: NativeSavedBrushState::default(),
             color_sampling: NativeColorSampling::default(),
             live_projection: false,
@@ -122,6 +170,13 @@ impl Default for NativeUiState {
             project_receipts: [None, None, None],
             error: None,
         }
+    }
+}
+
+impl NativeUiState {
+    /// A stroke or a long operation holds the sculpt controls.
+    pub fn sculpt_locked(&self) -> bool {
+        self.sculpt_history.active || self.sculpt_mesh.as_ref().is_some_and(|m| m.busy.is_some())
     }
 }
 
@@ -205,6 +260,20 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
         BevyToUi::SculptBrushStateChanged { settings } => {
             state.sculpt = settings.clone();
             state.sculpt_received = true;
+        }
+        BevyToUi::SculptMeshChanged { mesh } => state.sculpt_mesh = mesh.clone(),
+        BevyToUi::BrushPreviews {
+            width,
+            height,
+            built_in,
+            saved,
+        } => {
+            let size = [*width, *height];
+            state.brush_previews = NativeBrushPreviews {
+                size,
+                built_in: NativeBrushPreviews::decode(size, built_in),
+                saved: NativeBrushPreviews::decode(size, saved),
+            };
         }
         BevyToUi::SculptHistoryChanged {
             undo_strokes,
@@ -346,6 +415,7 @@ mod error_tests {
                 hardness: 1.0,
                 spacing: 0.25,
                 blend_mode: BlendMode::Normal,
+                ..Default::default()
             },
             presets: Vec::new(),
             can_undo: false,
@@ -390,5 +460,31 @@ mod error_tests {
         assert!(state.error.is_some(), "still in the same mode");
         apply_native_ui_message(&mut state, &mode(EditMode::Sculpt));
         assert_eq!(state.error, None);
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn sample_strokes_are_decoded_and_malformed_ones_dropped() {
+        let preview = |id, coverage: &str| BrushPreview {
+            id,
+            coverage: coverage.into(),
+        };
+        let mut state = NativeUiState::default();
+        apply_native_ui_message(
+            &mut state,
+            &BevyToUi::BrushPreviews {
+                width: 2,
+                height: 1,
+                built_in: vec![preview(4, "00ff"), preview(5, "00"), preview(6, "00f")],
+                saved: vec![preview(4, "zz00"), preview(7, "8001")],
+            },
+        );
+        let previews = &state.brush_previews;
+        assert_eq!(previews.built_in, [(4, [0, 255].into())]);
+        assert_eq!(previews.saved, [(7, [128, 1].into())]);
     }
 }

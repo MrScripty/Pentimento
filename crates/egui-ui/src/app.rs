@@ -7,8 +7,7 @@ use pentimento_ipc::{
 use crate::state::{EguiUiRuntime, EguiUiSnapshot};
 
 const SIDE_PANEL_WIDTH: f32 = 310.0;
-const BRUSH_SHELF_WIDTH: f32 = 220.0;
-const WIDE_WORKSPACE: f32 = 1100.0;
+const TOOL_STRIP_WIDTH: f32 = 76.0;
 const WINDOW_PADDING: f32 = 12.0;
 const ADD_MENU_DEFAULT_X: f32 = 24.0;
 const ADD_MENU_DEFAULT_Y: f32 = 72.0;
@@ -47,7 +46,7 @@ pub fn show_root_ui(
     draw_top_panel(&mut viewport_ui, snapshot, runtime, &mut commands);
     if matches!(snapshot.edit_mode, EditMode::Paint | EditMode::Sculpt) {
         draw_context_toolbar(&mut viewport_ui, snapshot, runtime, &mut commands);
-        draw_brush_shelf(&mut viewport_ui, snapshot, runtime, &mut commands);
+        draw_tool_strip(&mut viewport_ui, snapshot, runtime, &mut commands);
     }
     draw_side_panel(&mut viewport_ui, snapshot, runtime, &mut commands);
     draw_add_object_menu(ctx, snapshot, runtime, &mut commands);
@@ -145,29 +144,24 @@ fn draw_context_toolbar(
     runtime.ui_regions.push(panel.response.rect);
 }
 
-fn draw_brush_shelf(
+fn draw_tool_strip(
     viewport_ui: &mut egui::Ui,
     snapshot: &EguiUiSnapshot,
     runtime: &mut EguiUiRuntime,
     commands: &mut Vec<UiToBevy>,
 ) {
-    // On smaller screens the shelf moves below the viewport rather than stealing
-    // another side column or disappearing into a disclosure/menu.
-    let wide = viewport_ui.ctx().viewport_rect().width() >= WIDE_WORKSPACE;
-    let panel = if wide {
-        egui::Panel::left("brush_shelf_wide").exact_size(BRUSH_SHELF_WIDTH)
-    } else {
-        egui::Panel::bottom("brush_shelf_compact").exact_size(190.0)
-    };
-    let response = panel.resizable(false).show(viewport_ui, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("brush_shelf_scroll")
-            .show(ui, |ui| match snapshot.edit_mode {
-                EditMode::Paint => crate::paint_panel::shelf(ui, snapshot, runtime, commands),
-                EditMode::Sculpt => crate::sculpt_panel::shelf(ui, snapshot, runtime, commands),
-                _ => {}
-            });
-    });
+    let response = egui::Panel::left("tool_strip")
+        .exact_size(TOOL_STRIP_WIDTH)
+        .resizable(false)
+        .show(viewport_ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("tool_strip_scroll")
+                .show(ui, |ui| match snapshot.edit_mode {
+                    EditMode::Paint => crate::paint_panel::strip(ui, snapshot, commands),
+                    EditMode::Sculpt => crate::sculpt_panel::strip(ui, snapshot, commands),
+                    _ => {}
+                });
+        });
     runtime.ui_regions.push(response.response.rect);
 }
 

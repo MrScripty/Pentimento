@@ -1,0 +1,266 @@
+//! The painting tools on an object, driven by commands and window input.
+//!
+//! The object is a 2 m square facing the camera with 64 by 64 texels, so a texel is
+//! about 3 cm and the middle of the window lies on its middle.
+use super::*;
+use crate::material_paint::PaintedMaterial;
+use pentimento_ipc::{
+    PaintFillArea, PaintFillSettings, PaintMaterial, PaintOperation, PaintTool, UvLayerCommand,
+};
+
+const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+impl Fixture {
+    fn painting() -> Self {
+        let mut f = Self::new();
+        f.direct();
+        f.command(PaintCommand::SetBrushSize { size: 30.0 });
+        f.command(PaintCommand::SetBrushHardness { hardness: 1.0 });
+        f.command(PaintCommand::SetBrushOpacity { opacity: 1.0 });
+        f.color(RED);
+        f
+    }
+    fn color(&mut self, color: [f32; 4]) {
+        self.command(PaintCommand::SetBrushColor { color });
+    }
+    fn tool(&mut self, tool: PaintTool) {
+        self.command(PaintCommand::SelectTool { tool });
+    }
+    fn drag(&mut self, from: f32, to: f32) {
+        self.batch(vec![
+            movement(self.window, from),
+            button(self.window, true),
+            movement(self.window, (from + to) / 2.0),
+            movement(self.window, to),
+            button(self.window, false),
+        ]);
+    }
+    fn click(&mut self, x: f32) {
+        self.batch(vec![
+            movement(self.window, x),
+            button(self.window, true),
+            button(self.window, false),
+        ]);
+    }
+    fn hold(&mut self, key_code: KeyCode, down: bool) {
+        let event = key(self.window, key_code, down);
+        self.batch(vec![event]);
+    }
+    /// Paint of the active layer under a window position on the middle line.
+    fn at(&self, x: f32) -> [f32; 4] {
+        let world = (x - 500.0) / 500.0 * 4.0 * (std::f32::consts::FRAC_PI_8).tan();
+        let column = ((world + 1.0) / 2.0 * 64.0) as usize;
+        self.raw()[32 * 64 + column]
+    }
+    fn layers(&self) -> &painting::uv_layers::UvLayers {
+        let r = self.app.world().resource::<MeshPaintingResource>();
+        r.uv_layers(12).unwrap()
+    }
+    fn material(&self) -> StandardMaterial {
+        let world = self.app.world();
+        let handle = &world
+            .get::<MeshMaterial3d<StandardMaterial>>(self.a)
+            .unwrap()
+            .0;
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        materials.get(handle).unwrap().clone()
+    }
+    /// Roughness and metalness shown at a texel of the bound texture.
+    fn shown_material(&self, texel: usize) -> [u8; 2] {
+        let handle = self.material().metallic_roughness_texture.unwrap();
+        let images = self.app.world().resource::<Assets<Image>>();
+        let data = images.get(&handle).unwrap().data.as_ref().unwrap();
+        [data[texel * 4 + 1], data[texel * 4 + 2]]
+    }
+    fn errors(&self) -> Vec<String> {
+        let messages = &self.app.world().resource::<OutboundUiMessages>().messages;
+        let errors = messages.iter().filter_map(|m| match m {
+            BevyToUi::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        });
+        errors.collect()
+    }
+}
+
+#[test]
+fn eraser_smudge_and_clone_work_on_the_surface() {
+    let mut f = Fixture::painting();
+    f.click(400.0);
+    assert_eq!(f.at(400.0), RED);
+    assert_eq!(f.at(600.0), [0.0; 4]);
+
+    f.tool(PaintTool::Clone);
+    f.click(600.0);
+    assert_eq!(f.at(600.0), [0.0; 4]);
+    assert!(f.errors().iter().any(|e| e.contains("Ctrl-click")));
+    f.hold(KeyCode::ControlLeft, true);
+    f.click(400.0);
+    f.hold(KeyCode::ControlLeft, false);
+    f.click(600.0);
+    assert!(f.at(600.0)[0] > 0.9, "{:?}", f.at(600.0));
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert_eq!(f.at(600.0), [0.0; 4]);
+
+    f.tool(PaintTool::Smudge);
+    f.drag(400.0, 460.0);
+    assert!(f.at(445.0)[3] > 0.05, "{:?}", f.at(445.0));
+
+    f.tool(PaintTool::Eraser);
+    f.drag(380.0, 480.0);
+    assert!(f.at(400.0)[3] < 0.01 && f.at(445.0)[3] < 0.01);
+    f.layers().document().validate().unwrap();
+}
+
+#[test]
+fn mirrored_and_straight_strokes_reach_where_they_should() {
+    let mut f = Fixture::painting();
+    f.command(PaintCommand::SetSymmetry {
+        axes: [true, false, false],
+    });
+    f.click(400.0);
+    assert_eq!(f.at(400.0), RED);
+    assert_eq!(f.at(600.0), RED);
+    f.command(PaintCommand::SetSymmetry { axes: [false; 3] });
+    assert_eq!(f.at(500.0), [0.0; 4]);
+    f.hold(KeyCode::ShiftLeft, true);
+    f.click(600.0);
+    f.hold(KeyCode::ShiftLeft, false);
+    assert_eq!(f.at(500.0), RED);
+}
+
+#[test]
+fn fill_gradient_and_picker_use_one_step_each() {
+    let mut f = Fixture::painting();
+    f.click(400.0);
+    let steps = f.layers().undo_count();
+    f.command(PaintCommand::SetFill {
+        fill: PaintFillSettings {
+            area: PaintFillArea::Similar,
+            tolerance: 0.1,
+            ..default()
+        },
+    });
+    f.tool(PaintTool::Fill);
+    f.color(BLUE);
+    f.click(600.0);
+    assert_eq!(f.at(600.0), BLUE);
+    assert_eq!(f.at(400.0), RED, "a fill stops at another color");
+    assert_eq!(f.layers().undo_count(), steps + 1);
+
+    f.settle();
+    f.tool(PaintTool::Picker);
+    f.click(400.0);
+    let picked = f.app.world().resource::<MeshPaintingResource>().brush_color;
+    assert!(picked[0] > 0.99 && picked[2] < 0.01, "{picked:?}");
+
+    f.tool(PaintTool::Gradient);
+    f.command(PaintCommand::SetSecondaryColor { color: BLUE });
+    f.drag(350.0, 650.0);
+    assert!(f.at(360.0)[0] > 0.9 && f.at(640.0)[2] > 0.9);
+    let middle = f.at(500.0);
+    // Halfway to the eye, which is darker than half in linear light.
+    assert!(middle[0] > 0.15 && middle[2] > 0.15, "{middle:?}");
+    assert_eq!(f.layers().undo_count(), steps + 2);
+}
+
+#[test]
+fn painted_material_is_shown_undone_and_saved() {
+    let mut f = Fixture::painting();
+    let own = f.material();
+    f.command(PaintCommand::SetMaterial {
+        material: PaintMaterial {
+            color: false,
+            roughness: Some(0.2),
+            metallic: Some(1.0),
+        },
+    });
+    f.click(500.0);
+    f.settle();
+    let middle = 32 * 64 + 32;
+    assert_eq!(f.at(500.0), [0.0; 4], "color stays");
+    assert_eq!(f.shown_material(middle), [51, 255]);
+    let bare = [(own.perceptual_roughness * 255.0).round() as u8, 0];
+    assert_eq!(f.shown_material(0), bare);
+    let shown = f.material();
+    assert_eq!((shown.perceptual_roughness, shown.metallic), (1.0, 1.0));
+
+    f.command(PaintCommand::Undo);
+    f.settle();
+    let undone = f.material();
+    assert!(undone.metallic_roughness_texture.is_none());
+    assert_eq!(undone.perceptual_roughness, own.perceptual_roughness);
+    f.command(PaintCommand::Redo);
+    f.settle();
+    assert_eq!(f.shown_material(middle), [51, 255]);
+
+    let path = f.path.join("material.pentimento.json");
+    assert!(f.save(&path), "{:?}", f.errors());
+    f.click(400.0);
+    assert!(f.open(&path), "{:?}", f.errors());
+    f.settle();
+    assert_eq!(f.shown_material(middle), [51, 255]);
+    assert_eq!(f.shown_material(0), bare);
+    let painted = f.app.world().get::<PaintedMaterial>(f.a).unwrap();
+    assert!(painted.bound);
+
+    // Clearing the layer takes the material with it. Opening ends paint mode.
+    f.app.world_mut().resource_mut::<PaintMode>().active = true;
+    f.direct();
+    f.command(PaintCommand::UvLayers {
+        command: UvLayerCommand::SelectReceiver { mesh_id: 12 },
+    });
+    f.command(PaintCommand::Operation {
+        operation: PaintOperation::Clear,
+    });
+    f.settle();
+    assert_eq!(f.shown_material(middle), bare, "{:?}", f.errors());
+}
+
+#[test]
+fn resizing_and_exporting_keep_color_and_material() {
+    let mut f = Fixture::painting();
+    f.command(PaintCommand::SetMaterial {
+        material: PaintMaterial {
+            color: true,
+            roughness: Some(0.0),
+            metallic: None,
+        },
+    });
+    f.click(500.0);
+    f.settle();
+    f.command(PaintCommand::Operation {
+        operation: PaintOperation::Resize { size: 512 },
+    });
+    f.settle();
+    assert_eq!(f.layers().document().width, 512, "{:?}", f.errors());
+    let middle = 256 * 512 + 256;
+    assert_eq!(f.raw()[middle], RED);
+    assert_eq!(f.shown_material(middle)[0], 0);
+    assert_eq!(f.image().len(), 512 * 512 * 4);
+
+    let folder = f.path.join("textures");
+    std::fs::create_dir(&folder).unwrap();
+    let export = PaintCommand::ExportImages {
+        folder: folder.to_string_lossy().into_owned(),
+    };
+    f.command(export.clone());
+    f.command(export);
+    let mut names: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "uv12-color-2.png",
+            "uv12-color.png",
+            "uv12-metalness-2.png",
+            "uv12-metalness.png",
+            "uv12-roughness-2.png",
+            "uv12-roughness.png",
+        ]
+    );
+}

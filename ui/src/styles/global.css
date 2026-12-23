@@ -3,6 +3,23 @@
 :root {
     background: transparent;
     color-scheme: dark;
+
+    /* Neutral greys keep the interface from tinting how colors are judged. The one
+       accent is verdaccio, the green underpainting of the old masters. */
+    --line: #1b1b1b;
+    --well: #232323;
+    --panel: #303030;
+    --raised: #3a3a3a;
+    --hover: #4a4a4a;
+    --edge: #5a5a5a;
+    --active: #4b5247;
+    --fill-color: #565c51;
+    --accent: #a9bf93;
+    --on-accent: #161a13;
+    --text: #e2e2e2;
+    --muted: #a9a9a9;
+    --under-options: 88px;
+    --dock: 304px;
 }
 
 html, body {
@@ -40,4 +57,119 @@ html, body {
 
 ::-webkit-scrollbar-thumb:hover {
     background: rgba(255, 255, 255, 0.3);
+}
+
+/* Painting and sculpting workspace; see lib/components/studio. */
+.studio {
+    font: 12px/1.35 system-ui, sans-serif;
+    color: var(--text);
+}
+.studio .options {
+    position: fixed;
+    z-index: 130;
+    top: 48px;
+    left: 0;
+    right: 0;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 10px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+}
+.studio .options > * { flex: none; }
+.studio .options > .wide { flex: 0 1 150px; min-width: 100px; }
+.studio .options > .spring { flex: 1; }
+.studio .options > .current { display: flex; align-items: center; gap: 6px; min-width: 84px; font-weight: 600; }
+.studio .dock {
+    position: fixed;
+    z-index: 120;
+    top: var(--under-options);
+    right: 0;
+    bottom: 0;
+    width: var(--dock);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden auto;
+    background: var(--panel);
+    border-left: 1px solid var(--line);
+}
+.studio h3 { margin: 6px 0 0; font: inherit; color: var(--muted); }
+.studio p { margin: 0; }
+.studio .hint { color: var(--muted); }
+.studio .notice { padding: 6px 8px; border-radius: 3px; background: var(--active); }
+.studio .line { display: flex; align-items: center; gap: 5px; }
+.studio .line > :first-child { flex: 1; min-width: 0; }
+.studio .text {
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    background: var(--well);
+    color: var(--text);
+    font: inherit;
+    user-select: text;
+}
+.studio .action {
+    min-height: 26px;
+    padding: 3px 10px;
+    border: none;
+    border-radius: 3px;
+    background: var(--raised);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+}
+.studio .action:hover { background: var(--hover); }
+.studio .strong { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.studio .strong:hover { background: #bccfa8; }
+.studio .tool {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+}
+.studio .tool:hover { background: var(--hover); }
+.studio .options .tool[aria-pressed='true'], .studio .line .tool[aria-pressed='true'], .studio .layer .tool[aria-pressed='true']:not(:first-child) {
+    background: var(--accent);
+    color: var(--on-accent);
+}
+.studio :is(.tool, .action, .text):disabled { opacity: .45; cursor: default; }
+.studio :is(button, input, [role='slider']):focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.studio .number:focus-visible { outline: none; }
+
+.studio-tooltip {
+    position: fixed;
+    z-index: 500;
+    max-width: 240px;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: #1f1f1f;
+    color: var(--muted);
+    font: 12px/1.4 system-ui, sans-serif;
+    pointer-events: none;
+    box-shadow: 0 4px 14px rgb(0 0 0 / .45);
+}
+.studio-tooltip strong { display: flex; justify-content: space-between; gap: 14px; color: var(--text); font-weight: 600; }
+.studio-tooltip kbd { padding: 0 5px; border-radius: 3px; background: var(--raised); font: inherit; }
+.studio-tooltip span { display: block; margin-top: 2px; }
+
+/* Narrow windows keep every control and drop what the tool strip already says. */
+@media (max-width: 1350px) {
+    .studio .options { gap: 5px; padding: 0 6px; }
+    .studio .options > .current, .studio .options > .hint, .studio .options [role='group'] > span { display: none; }
+    .studio .options > .wide { min-width: 88px; }
+}
+@media (max-width: 1100px) {
+    .studio .options { overflow-x: auto; scrollbar-width: none; }
+    .studio .options > .wide { min-width: 76px; }
 }

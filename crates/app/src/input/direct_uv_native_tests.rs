@@ -4498,18 +4498,28 @@ fn sculpt_counts(f: &mut Fixture) -> (usize, usize) {
         snapshot.sculpt_history.redo_strokes,
     )
 }
-fn sculpt_mesh(f: &Fixture, entity: Entity) -> String {
-    let mesh = f
-        .app
-        .world()
-        .resource::<Assets<Mesh>>()
-        .get(&f.app.world().get::<Mesh3d>(entity).unwrap().0)
-        .unwrap();
-    format!(
-        "{:?}/{:?}",
-        mesh.attributes().collect::<Vec<_>>(),
-        mesh.indices()
-    )
+/// Every displayed triangle in canonical order. While sculpting, the chunks below the
+/// object are displayed and not its own mesh.
+fn sculpt_mesh(f: &Fixture, entity: Entity) -> Vec<[[u32; 3]; 3]> {
+    let world = f.app.world();
+    let children = world.get::<Children>(entity).into_iter().flatten();
+    let mut shown: Vec<_> = children.filter_map(|&c| world.get::<Mesh3d>(c)).collect();
+    if shown.is_empty() {
+        shown.push(world.get::<Mesh3d>(entity).unwrap());
+    }
+    let meshes = world.resource::<Assets<Mesh>>();
+    let mut triangles: Vec<_> = shown
+        .into_iter()
+        .flat_map(|mesh| meshes.get(&mesh.0).unwrap().triangles().unwrap())
+        .map(|triangle| {
+            let mut corners = triangle.vertices.map(|v| v.to_array().map(f32::to_bits));
+            let first = (0..3).min_by_key(|&corner| corners[corner]).unwrap();
+            corners.rotate_left(first);
+            corners
+        })
+        .collect();
+    triangles.sort_unstable();
+    triangles
 }
 fn egui_sculpt_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
     use pentimento_egui_ui::egui;

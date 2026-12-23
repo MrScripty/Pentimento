@@ -97,7 +97,7 @@ mod tests {
             .init_resource::<RayMap>()
             .add_message::<PointerHits>()
             .add_systems(Update, pick_objects);
-        let mesh = Mesh::from(Sphere::new(1.0).mesh().uv(16, 8));
+        let mesh = Sphere::new(1.0).mesh().uv(16, 8);
         let surface = sculpting::ChunkedMesh::from_bevy_mesh(&mesh).unwrap();
         let surface = SculptSurface::new(surface, &mesh);
         let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);

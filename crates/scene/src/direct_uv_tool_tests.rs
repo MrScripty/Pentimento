@@ -987,3 +987,6 @@ fn pending_projection_and_unreported_focus_loss_are_settled_without_cross_backen
     );
     assert!(same(&prefix, &f.raw()));
 }
+
+#[path = "paint_tool_tests.rs"]
+mod paint_tool_tests;

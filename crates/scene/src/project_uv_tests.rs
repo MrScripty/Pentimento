@@ -377,8 +377,8 @@ fn direct_transactions_cancel_noop_active_conflict_and_move_ownership_are_real()
         app.world()
             .resource::<MeshPaintingResource>()
             .redo_count(12),
-        0,
-        "new accepted stroke clears redo"
+        1,
+        "a stroke on another object keeps this one's redo"
     );
     assert_eq!(
         app.world()
@@ -845,6 +845,10 @@ fn production_transactions_enforce_retained_pending_and_eviction_budgets() {
         },
     });
     app.update();
+    const BUDGET: usize = 64 * 1024 * 1024;
+    app.world_mut()
+        .resource_mut::<MeshPaintingResource>()
+        .history_limit = BUDGET;
     // Each stroke repaints the whole atlas, so each keeps 8 MiB.
     let cover = |app: &mut App, n: u64| {
         let mut r = app.world_mut().resource_mut::<MeshPaintingResource>();
@@ -867,9 +871,9 @@ fn production_transactions_enforce_retained_pending_and_eviction_budgets() {
             },
         );
         let r = app.world().resource::<MeshPaintingResource>();
-        assert_eq!(r.pending_history_bytes(), 4 * 1024 * 1024);
-        assert!(r.history_bytes() <= crate::mesh_uv_history::MAX_HISTORY_BYTES);
-        assert!(r.history_bytes() + r.pending_history_bytes() <= 96 * 1024 * 1024);
+        // What was there before, and the paint laid since.
+        assert_eq!(r.pending_history_bytes(), 8 * 1024 * 1024);
+        assert!(r.history_bytes() <= BUDGET);
         event(&mut app, MeshPaintEvent::StrokeEnd);
     }
     let r = app.world().resource::<MeshPaintingResource>();
@@ -895,7 +899,7 @@ fn production_transactions_enforce_retained_pending_and_eviction_budgets() {
 }
 
 #[test]
-fn metadata_cap_and_oversize_stroke_admission_are_real() {
+fn step_count_is_capped_and_large_atlases_keep_only_what_changed() {
     let mut app = editor();
     let a = add(&mut app, 12, false);
     app.update();
@@ -928,18 +932,11 @@ fn metadata_cap_and_oversize_stroke_admission_are_real() {
     stroke(&mut large, b, 44, Some(Vec2::splat(0.5)), false);
     let r = large.world().resource::<MeshPaintingResource>();
     assert_eq!(r.pending_history_bytes(), 0);
-    assert_eq!(r.history_bytes(), 0);
-    assert!(!r.has_active_stroke());
-    assert!(
-        r.get_uv_surface(44)
-            .unwrap()
-            .atlas
-            .surface()
-            .pixels()
-            .iter()
-            .flatten()
-            .all(|v| v.to_bits() == 0)
-    );
+    let kept = r.history_bytes();
+    assert!(kept > 0 && kept < 2048 * 2048 * 32, "{kept}");
+    assert_eq!(r.undo_count(44), 1);
+    assert!(crate::undo_mesh_paint(large.world_mut(), b));
+    assert!(pixels(&large, 44).iter().flatten().all(|v| *v == 0.));
 }
 
 #[test]

@@ -5,7 +5,7 @@ use crate::{
 };
 use bevy::ecs::message::Messages;
 use bevy::prelude::*;
-use painting::PaintingPipeline;
+use painting::{CanvasLayerOp, PaintingPipeline};
 use pentimento_ipc::{
     BevyToUi, BlendMode, LayerInfo, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     UiToBevy,
@@ -31,7 +31,16 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
         UiToBevy::SetEditMode { mode } => crate::edit_mode::request(world, *mode),
         UiToBevy::RequestBrushState => {
             crate::project::send_state(world);
+            let previews = crate::brush_presets::previews(world);
+            if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+                outbound.send(BevyToUi::tool_catalog(cfg!(feature = "sculpting")));
+                outbound.send(previews);
+            }
             send_brush_state(world);
+            let layers = layer_message(world);
+            if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+                outbound.send(layers);
+            }
             let mode = crate::edit_mode::current(world);
             if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
                 outbound.send(BevyToUi::EditModeChanged { mode });
@@ -127,7 +136,7 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
     true
 }
 
-fn active_plane_id(world: &World) -> Option<u32> {
+pub(crate) fn active_plane_id(world: &World) -> Option<u32> {
     world
         .get_resource::<ActiveCanvasPlane>()
         .and_then(|active| active.entity)
@@ -189,6 +198,7 @@ pub(crate) fn paint_settings(
                 && p.opacity == preset.opacity
                 && p.hardness == preset.hardness
                 && p.spacing == preset.spacing
+                && p.dynamics == preset.dynamics
         }),
         color,
         size: preset.max_size,
@@ -199,6 +209,8 @@ pub(crate) fn paint_settings(
             painting::BlendMode::Normal => BlendMode::Normal,
             painting::BlendMode::Erase => BlendMode::Erase,
         },
+        dynamics: crate::paint_tools::wire_dynamics(preset),
+        tools: pentimento_ipc::PaintToolSettings::default(),
     }
 }
 
@@ -227,7 +239,10 @@ fn paint_message(world: &mut World) -> Option<BevyToUi> {
         });
     }
     Some(BevyToUi::PaintBrushStateChanged {
-        settings: paint_settings(&brush.brush_preset, brush.brush_color, brush.blend_mode),
+        settings: PaintBrushSettings {
+            tools: crate::paint_tools::snapshot(world),
+            ..paint_settings(&brush.brush_preset, brush.brush_color, brush.blend_mode)
+        },
         presets: painting::builtin_presets()
             .into_iter()
             .map(|preset| PaintBrushPresetInfo {
@@ -351,6 +366,10 @@ fn handle_brush_settings(world: &mut World, command: &PaintCommand) -> bool {
                 painting.set_brush_preset(preset);
                 if let Some(mut mode) = world.get_resource_mut::<crate::PaintMode>() {
                     mode.sample_color = false;
+                    // Picking a brush means to paint with it.
+                    if !mode.tools.settings.tool.is_brush() {
+                        mode.tools.settings.tool = pentimento_ipc::PaintTool::Brush;
+                    }
                 }
             }
         }
@@ -440,19 +459,6 @@ fn handle_paint_command(
         PaintCommand::ProjectToScene => {
             debug!("Project-to-scene requested");
         }
-        PaintCommand::AddLayer { name } => {
-            with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
-                let _ = pipeline.layers.add_layer(name);
-                outbound_layer_messages.push(make_layer_state_message(pipeline));
-            });
-        }
-        PaintCommand::RemoveLayer { layer_id } => {
-            with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
-                if pipeline.layers.remove_layer(layer_id) {
-                    outbound_layer_messages.push(make_layer_state_message(pipeline));
-                }
-            });
-        }
         PaintCommand::SetActiveLayer { layer_id } => {
             with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
                 if pipeline.layers.set_active(layer_id) {
@@ -460,35 +466,72 @@ fn handle_paint_command(
                 }
             });
         }
-        PaintCommand::SetLayerVisibility { layer_id, visible } => {
+        PaintCommand::AddLayer { .. }
+        | PaintCommand::RemoveLayer { .. }
+        | PaintCommand::SetLayerVisibility { .. }
+        | PaintCommand::SetLayerOpacity { .. }
+        | PaintCommand::ReorderLayer { .. }
+        | PaintCommand::RenameLayer { .. }
+        | PaintCommand::DuplicateLayer { .. }
+        | PaintCommand::MergeLayerDown { .. }
+        | PaintCommand::SetLayerBlend { .. }
+        | PaintCommand::SetLayerLock { .. }
+        | PaintCommand::SetLayerAlphaLock { .. } => {
+            let op = layer_op(command);
             with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
-                pipeline.layers.set_visibility(layer_id, visible);
+                if let Some(op) = op
+                    && let Err(message) = pipeline.edit_layers(op)
+                {
+                    outbound_layer_messages.push(BevyToUi::Error {
+                        code: "layer_rejected".into(),
+                        message,
+                    });
+                }
                 outbound_layer_messages.push(make_layer_state_message(pipeline));
             });
         }
+        // Handled for both painting targets by `paint_tools`.
+        PaintCommand::SelectTool { .. }
+        | PaintCommand::SetDynamics { .. }
+        | PaintCommand::SetBrushBlend { .. }
+        | PaintCommand::SetSecondaryColor { .. }
+        | PaintCommand::SwapColors
+        | PaintCommand::SetSymmetry { .. }
+        | PaintCommand::SetStabilizer { .. }
+        | PaintCommand::SetFill { .. }
+        | PaintCommand::SetMaterial { .. }
+        | PaintCommand::Operation { .. }
+        | PaintCommand::ExportImages { .. } => {}
+        PaintCommand::UvLayers { .. } => {}
+    }
+}
+
+fn layer_op(command: PaintCommand) -> Option<CanvasLayerOp> {
+    Some(match command {
+        PaintCommand::AddLayer { name } => CanvasLayerOp::Add(name),
+        PaintCommand::RemoveLayer { layer_id } => CanvasLayerOp::Remove(layer_id),
+        PaintCommand::SetLayerVisibility { layer_id, visible } => {
+            CanvasLayerOp::Visible(layer_id, visible)
+        }
         PaintCommand::SetLayerOpacity { layer_id, opacity } => {
-            with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
-                pipeline.layers.set_opacity(layer_id, opacity);
-                outbound_layer_messages.push(make_layer_state_message(pipeline));
-            });
+            CanvasLayerOp::Opacity(layer_id, opacity)
         }
         PaintCommand::ReorderLayer {
             layer_id,
             new_index,
-        } => {
-            with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
-                pipeline.layers.reorder(layer_id, new_index as usize);
-                outbound_layer_messages.push(make_layer_state_message(pipeline));
-            });
+        } => CanvasLayerOp::Reorder(layer_id, new_index as usize),
+        PaintCommand::RenameLayer { layer_id, name } => CanvasLayerOp::Rename(layer_id, name),
+        PaintCommand::DuplicateLayer { layer_id } => CanvasLayerOp::Duplicate(layer_id),
+        PaintCommand::MergeLayerDown { layer_id } => CanvasLayerOp::MergeDown(layer_id),
+        PaintCommand::SetLayerBlend { layer_id, mode } => {
+            CanvasLayerOp::Blend(layer_id, crate::paint_tools::engine_blend(mode))
         }
-        PaintCommand::RenameLayer { layer_id, name } => {
-            with_active_pipeline(active_plane_id, &mut painting, |pipeline| {
-                pipeline.layers.rename(layer_id, name);
-                outbound_layer_messages.push(make_layer_state_message(pipeline));
-            });
+        PaintCommand::SetLayerLock { layer_id, locked } => CanvasLayerOp::Lock(layer_id, locked),
+        PaintCommand::SetLayerAlphaLock { layer_id, locked } => {
+            CanvasLayerOp::AlphaLock(layer_id, locked)
         }
-        PaintCommand::UvLayers { .. } => {}
-    }
+        _ => return None,
+    })
 }
 
 fn with_active_pipeline(
@@ -507,7 +550,23 @@ fn with_active_pipeline(
     apply(pipeline);
 }
 
-fn make_layer_state_message(pipeline: &PaintingPipeline) -> BevyToUi {
+/// Layers of the canvas being painted; none without a canvas.
+pub(crate) fn layer_message(world: &World) -> BevyToUi {
+    world
+        .get_resource::<crate::canvas_plane::ActiveCanvasPlane>()
+        .and_then(|active| world.get::<crate::CanvasPlane>(active.entity?))
+        .and_then(|canvas| {
+            world
+                .get_resource::<PaintingResource>()?
+                .get_pipeline(canvas.plane_id)
+        })
+        .map_or(
+            BevyToUi::LayerStateChanged { layers: Vec::new() },
+            make_layer_state_message,
+        )
+}
+
+pub(crate) fn make_layer_state_message(pipeline: &PaintingPipeline) -> BevyToUi {
     let layers = pipeline
         .layers
         .layer_info()
@@ -518,6 +577,9 @@ fn make_layer_state_message(pipeline: &PaintingPipeline) -> BevyToUi {
             visible: layer.visible,
             opacity: layer.opacity,
             is_active: layer.is_active,
+            blend_mode: crate::paint_tools::wire_blend(layer.blend),
+            locked: layer.locked,
+            alpha_locked: layer.alpha_lock,
         })
         .collect();
 

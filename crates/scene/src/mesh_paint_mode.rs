@@ -278,6 +278,7 @@ fn collect_mesh_paint_input(world: &mut World, mut previous: Local<DirectPointer
             WindowEvent::CursorMoved(e) if e.window == window && previous.touch.is_none() => {
                 previous.cursor = (!focus_lost && e.position.is_finite()).then_some(e.position);
                 if let Some(position) = previous.cursor {
+                    let position = steadied(world, position);
                     move_direct(world, position, 1.);
                 }
             }
@@ -288,7 +289,7 @@ fn collect_mesh_paint_input(world: &mut World, mut previous: Local<DirectPointer
             {
                 if e.state.is_pressed() && !focus_lost {
                     if let Some(position) = previous.cursor {
-                        start_direct(world, position, 1.);
+                        press_direct(world, position, 1., &keys);
                     }
                 } else if !e.state.is_pressed() {
                     close_direct(world, false);
@@ -330,10 +331,14 @@ fn collect_mesh_paint_input(world: &mut World, mut previous: Local<DirectPointer
                 previous.pressure = pressure;
                 previous.cursor = Some(e.position);
                 match e.phase {
-                    TouchPhase::Started => start_direct(world, e.position, pressure),
-                    TouchPhase::Moved => move_direct(world, e.position, pressure),
+                    TouchPhase::Started => press_direct(world, e.position, pressure, &keys),
+                    TouchPhase::Moved => {
+                        let position = steadied(world, e.position);
+                        move_direct(world, position, pressure);
+                    }
                     TouchPhase::Ended => {
-                        move_direct(world, e.position, pressure);
+                        let position = steadied(world, e.position);
+                        move_direct(world, position, pressure);
                         close_direct(world, false);
                         previous.touch = None;
                         previous.cursor = None;
@@ -417,6 +422,39 @@ fn close_direct(world: &mut World, cancel: bool) {
         });
     }
     world.resource_mut::<MeshPaintState>().active_mesh = None;
+}
+/// Where a steadied brush is while the pointer is at `position`.
+fn steadied(world: &mut World, position: Vec2) -> Vec2 {
+    if world.resource::<MeshPaintState>().current_stroke.is_none() {
+        return position;
+    }
+    world.resource_mut::<PaintMode>().tools.steady(position)
+}
+/// Press the brush. With Shift it first draws a straight line from where the last
+/// stroke on this object ended.
+fn press_direct(world: &mut World, position: Vec2, pressure: f32, keys: &ButtonInput<KeyCode>) {
+    let mut mode = world.resource_mut::<PaintMode>();
+    mode.tools.hold_keys(keys);
+    mode.tools.trail = Some(position);
+    let line =
+        mode.tools.keys.shift && mode.tools.action() == crate::paint_tools::PressAction::Stroke;
+    let end = mode.tools.surface_end.filter(|_| line);
+    if let Some((entity, end)) = end
+        && nearest(world, position).is_some_and(|(hit, _)| hit == entity)
+        && let Some((camera, view)) = main_camera(world)
+        && let Ok(from) = camera.world_to_viewport(&view, end)
+        // The end may have turned out of sight since.
+        && nearest(world, from).is_some_and(|(hit, at)| {
+            hit == entity && at.world_pos.distance(end) < 0.02 * view.translation().distance(end)
+        })
+    {
+        start_direct(world, from, pressure);
+        if world.resource::<MeshPaintState>().current_stroke.is_some() {
+            move_direct(world, position, pressure);
+            return;
+        }
+    }
+    start_direct(world, position, pressure);
 }
 /// Follow the cursor over the surface. Pointer events can be far apart, so the
 /// path between them is traced through the camera instead of cutting a straight

@@ -9,19 +9,21 @@
 //! The pipeline is designed to be used from Bevy systems but does not
 //! depend on Bevy itself.
 
+mod fill;
 mod stroke;
 mod surface_ops;
 mod undo;
 
-use std::collections::{HashMap, HashSet};
+use glam::Vec2;
 
 use crate::brush::{BrushEngine, BrushPreset};
 use crate::layer::LayerStack;
 use crate::log::{StrokeLog, StrokeRecorder};
-use crate::tiles::TileCoord;
+use crate::stroke_paint::{BrushEffect, BrushTexel, StrokePaint, StrokeStyle};
 use crate::types::BlendMode;
 
-pub use undo::UndoEntry;
+pub use fill::{CanvasFill, gradient_color, gradient_position};
+pub use undo::{CanvasLayerOp, UndoEntry};
 
 /// Complete painting pipeline for a canvas
 ///
@@ -50,10 +52,18 @@ pub struct PaintingPipeline {
     pub(crate) current_space_id: Option<u32>,
     /// Layer owned by the active stroke, independent of later UI selection.
     pub(crate) current_layer_id: Option<u32>,
-    /// Tiles captured for undo during current stroke
-    pub(crate) pending_undo_captures: HashMap<TileCoord, Vec<[f32; 4]>>,
-    /// Set of tiles already captured this stroke (to avoid re-capturing)
-    pub(crate) captured_tiles: HashSet<TileCoord>,
+    /// Tool and blend chosen for the brush; opacity comes from its preset.
+    style: StrokeStyle,
+    /// Effect of the active stroke.
+    effect: BrushEffect,
+    paint: StrokePaint,
+    /// Mirror strokes left-right and top-bottom.
+    symmetry: [bool; 2],
+    /// Where clone strokes copy from.
+    clone_source: Option<Vec2>,
+    stroke_start: Option<Vec2>,
+    texels: Vec<BrushTexel>,
+    source_texels: Vec<BrushTexel>,
     /// Undo stack (most recent at end)
     pub(crate) undo_stack: Vec<UndoEntry>,
     /// Undone strokes, with tile snapshots of their committed result.
@@ -75,11 +85,17 @@ impl PaintingPipeline {
             current_stroke_id: None,
             current_space_id: None,
             current_layer_id: None,
-            pending_undo_captures: HashMap::new(),
-            captured_tiles: HashSet::new(),
+            style: StrokeStyle::default(),
+            effect: BrushEffect::Paint,
+            paint: StrokePaint::default(),
+            symmetry: [false; 2],
+            clone_source: None,
+            stroke_start: None,
+            texels: Vec::new(),
+            source_texels: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            max_undo_levels: 20,
+            max_undo_levels: 100,
         }
     }
 
@@ -116,6 +132,25 @@ impl PaintingPipeline {
     /// Set the blend mode
     pub fn set_blend_mode(&mut self, mode: BlendMode) {
         self.blend_mode = mode;
+    }
+
+    /// Choose what strokes do and how their colour mixes. Erasing by blend mode
+    /// takes precedence.
+    pub fn set_effect(&mut self, effect: BrushEffect, blend: crate::blend::LayerBlend) {
+        self.style.effect = effect;
+        self.style.blend = blend;
+    }
+
+    pub fn set_symmetry(&mut self, left_right: bool, top_bottom: bool) {
+        self.symmetry = [left_right, top_bottom];
+    }
+
+    /// Pixel that clone strokes start copying from.
+    pub fn set_clone_source(&mut self, source: Option<Vec2>) {
+        self.clone_source = source;
+    }
+    pub fn clone_source(&self) -> Option<Vec2> {
+        self.clone_source
     }
 
     /// Get the current blend mode

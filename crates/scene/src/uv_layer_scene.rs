@@ -7,8 +7,8 @@ use painting::uv_layers::{
     UvLayersDocument, UvPaintTarget,
 };
 use pentimento_ipc::{
-    PaintCommand, UvLayerBlendMode as WireBlend, UvLayerCommand as Command, UvLayerInfo,
-    UvLayerPaintTarget as WireTarget, UvLayerState, UvReceiverInfo,
+    PaintCommand, UvLayerCommand as Command, UvLayerInfo, UvLayerPaintTarget as WireTarget,
+    UvLayerState, UvReceiverInfo,
 };
 
 pub(crate) fn composite_display(
@@ -95,27 +95,101 @@ fn display_pixel(pixel: [f32; 4], mut base: [f32; 4], raw: Option<&[u8]>) -> [u8
     let [r, g, b] = rgb.map(linear_to_srgb);
     [r, g, b, (out[3].clamp(0., 1.) * 255.).round() as u8]
 }
-fn srgb_to_linear(v: u8) -> f32 {
-    let v = v as f32 / 255.;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
+/// Colour conversion by table. Every changed texel passes through here on the way
+/// to the screen, and the powers of the exact curve were most of that time.
+struct SrgbTables {
+    linear: [f32; 256],
+    /// Smallest linear value of each byte.
+    from: [f32; 257],
+    /// Byte at the start of each step of [`Self::STEP`] in a float's bits.
+    start: Vec<u8>,
+}
+impl SrgbTables {
+    /// Darker values all encode to zero.
+    const DARKEST: u32 = (1.0f32 / 8192.).to_bits();
+    const ONE: u32 = 1.0f32.to_bits();
+    const STEP: u32 = 16;
+
+    fn exact(v: f32) -> u8 {
+        let s = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        };
+        (s * 255.).round() as u8
+    }
+    fn new() -> Self {
+        let linear = std::array::from_fn(|i| {
+            let v = i as f32 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let from = std::array::from_fn(|byte| match byte {
+            0 => 0.,
+            256 => f32::INFINITY,
+            _ => {
+                let (mut below, mut at) = (0, Self::ONE);
+                while at - below > 1 {
+                    let middle = (below + at) / 2;
+                    if Self::exact(f32::from_bits(middle)) as usize >= byte {
+                        at = middle;
+                    } else {
+                        below = middle;
+                    }
+                }
+                f32::from_bits(at)
+            }
+        });
+        let start = (Self::DARKEST >> Self::STEP..=Self::ONE >> Self::STEP)
+            .map(|step| Self::exact(f32::from_bits(step << Self::STEP)))
+            .collect();
+        Self {
+            linear,
+            from,
+            start,
+        }
+    }
+    fn encode(&self, v: f32) -> u8 {
+        let bits = v.to_bits();
+        if !(v > 0.) || bits < Self::DARKEST {
+            return 0;
+        }
+        if bits >= Self::ONE {
+            return 255;
+        }
+        let step = (bits >> Self::STEP) - (Self::DARKEST >> Self::STEP);
+        let mut byte = self.start[step as usize] as usize;
+        while v >= self.from[byte + 1] {
+            byte += 1;
+        }
+        byte as u8
     }
 }
+static SRGB: std::sync::LazyLock<SrgbTables> = std::sync::LazyLock::new(SrgbTables::new);
+fn srgb_to_linear(v: u8) -> f32 {
+    SRGB.linear[v as usize]
+}
 fn linear_to_srgb(v: f32) -> u8 {
-    let v = v.clamp(0., 1.);
-    let s = if v <= 0.0031308 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1. / 2.4) - 0.055
-    };
-    (s * 255.).round() as u8
+    SRGB.encode(v)
 }
 
 #[cfg(test)]
 mod blend_display_tests {
     use super::*;
+    #[test]
+    fn color_tables_follow_the_exact_curve() {
+        for i in 0..=1_000_000 {
+            let v = i as f32 / 1_000_000.;
+            assert_eq!(linear_to_srgb(v), SrgbTables::exact(v), "{v}");
+        }
+        assert_eq!([-1., f32::NAN, 2.].map(linear_to_srgb), [0, 0, 255]);
+        for byte in 0..=255 {
+            assert_eq!(linear_to_srgb(srgb_to_linear(byte)), byte);
+        }
+    }
     #[test]
     fn lone_blended_layer_keeps_isolated_stack_over_colored_original() {
         let mut d = UvLayers::new(2, 2).unwrap();
@@ -186,6 +260,12 @@ pub(crate) fn validate_display(
     {
         return Err("Shared UV original binding changed outside its owner".into());
     }
+    if world
+        .get::<crate::material_paint::PaintedMaterial>(entity)
+        .is_some_and(|m| !m.owns(current))
+    {
+        return Err("Painted roughness and metalness changed outside their owner".into());
+    }
     let original = t
         .original_texture
         .as_ref()
@@ -242,6 +322,9 @@ pub(crate) fn capture(
     let mut original = current.clone();
     original.base_color = t.original_color_source;
     original.base_color_texture = t.original_texture.clone();
+    if let Some(painted) = world.get::<crate::material_paint::PaintedMaterial>(entity) {
+        painted.unpainted(&mut original);
+    }
     Ok(Some((layers.document().clone(), original)))
 }
 fn selected(world: &World) -> Option<(Entity, u32)> {
@@ -282,6 +365,7 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
         result.conflicted = conflicted(world, entity);
         if let Some(l) = r.uv_layers(id) {
             result.enabled = true;
+            result.size = [l.document().width, l.document().height];
             result.layers = l
                 .document()
                 .layers
@@ -293,12 +377,8 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
                     visible: l.meta.visible,
                     opacity: l.meta.opacity,
                     locked: l.meta.locked,
-                    blend_mode: match l.meta.blend_mode {
-                        UvBlendMode::Normal => WireBlend::Normal,
-                        UvBlendMode::Multiply => WireBlend::Multiply,
-                        UvBlendMode::Screen => WireBlend::Screen,
-                        UvBlendMode::Overlay => WireBlend::Overlay,
-                    },
+                    alpha_locked: l.meta.alpha_lock,
+                    blend_mode: crate::paint_tools::wire_blend(l.meta.blend_mode),
                     has_mask: l.mask.is_some(),
                     mask_enabled: l.meta.mask_enabled,
                     paint_target: match l.meta.paint_target {
@@ -507,10 +587,12 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
             visible: true,
             opacity: 1.,
             locked: false,
+            alpha_lock: false,
             mask_enabled: false,
             paint_target: UvPaintTarget::Color,
         },
         mask: None,
+        material: None,
         pixels,
     };
     // A canvas projected over direct paint used that paint's texture as its base.
@@ -520,7 +602,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
     let mut data = Vec::new();
     let mut raw = Some(raw);
     if direct_below {
-        data.push(layer(0, "UV Layer 1".into(), raw.take().unwrap()));
+        data.push(layer(0, "Layer 1".into(), raw.take().unwrap()));
     }
     for (plane, pixels) in projection {
         if pixels.len() != w as usize * h as usize {
@@ -536,8 +618,8 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         ));
     }
     let (name, pixels) = match raw {
-        Some(raw) => ("UV Layer 1", raw),
-        None => ("UV Layer 2", vec![[0.; 4]; w as usize * h as usize]),
+        Some(raw) => ("Layer 1", raw),
+        None => ("Layer 2", vec![[0.; 4]; w as usize * h as usize]),
     };
     data.push(layer(data.len(), name.into(), pixels));
     for layer in &data {
@@ -603,7 +685,6 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
     if let Some(mut projection) = world.get_resource_mut::<crate::ProjectionMode>() {
         projection.live_projection = false;
     }
-    world.resource_mut::<PaintMode>().target_notice=Some("UV layers enabled: exact raw textures retained; display now uses linear Normal compositing. Imported projection snapshots are independent of their source canvases. Apply commits to the selected UV layer.".into());
     Ok(())
 }
 
@@ -785,15 +866,11 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
             Command::Visible { layer_id, visible } => UvLayerOp::Visible(*layer_id, *visible),
             Command::Opacity { layer_id, opacity } => UvLayerOp::Opacity(*layer_id, *opacity),
             Command::Lock { layer_id, locked } => UvLayerOp::Lock(*layer_id, *locked),
-            Command::BlendMode { layer_id, mode } => UvLayerOp::BlendMode(
-                *layer_id,
-                match mode {
-                    WireBlend::Normal => UvBlendMode::Normal,
-                    WireBlend::Multiply => UvBlendMode::Multiply,
-                    WireBlend::Screen => UvBlendMode::Screen,
-                    WireBlend::Overlay => UvBlendMode::Overlay,
-                },
-            ),
+            Command::BlendMode { layer_id, mode } => {
+                UvLayerOp::BlendMode(*layer_id, crate::paint_tools::engine_blend(*mode))
+            }
+            Command::AlphaLock { layer_id, locked } => UvLayerOp::AlphaLock(*layer_id, *locked),
+            Command::MergeDown { layer_id } => UvLayerOp::MergeDown(*layer_id),
             _ => unreachable!(),
         };
         world
@@ -869,4 +946,186 @@ pub(crate) fn install(
     r.uv_layers.insert(id, UvLayers::restore(document).unwrap());
     r.shared_display_bytes.insert(id, display);
     r.shared_original_bytes.insert(id, original_bytes);
+}
+
+/// Give an object's paint another texture size, carrying every layer over.
+pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(), String> {
+    if !pentimento_ipc::PAINT_TEXTURE_SIZES.contains(&size) {
+        return Err("Choose one of the offered texture sizes".into());
+    }
+    let paintable = *world
+        .get::<PaintableMesh>(entity)
+        .ok_or("Choose an object first")?;
+    let id = paintable.mesh_id;
+    let r = world.resource::<MeshPaintingResource>();
+    if r.has_active_stroke() || r.has_projection_preview() || r.history_conflicted(id) {
+        return Err("Finish or cancel the stroke or projection preview first".into());
+    }
+    let mut document = r
+        .uv_layers(id)
+        .ok_or("This object's paint has no layers")?
+        .document()
+        .clone();
+    let (width, height) = (document.width, document.height);
+    let longest = width.max(height);
+    if longest == size {
+        return Ok(());
+    }
+    let scaled = |v: u32| (v as u64 * size as u64 / longest as u64).max(1) as u32;
+    (document.width, document.height) = (scaled(width), scaled(height));
+    let samples = document.width as usize
+        * document.height as usize
+        * document
+            .layers
+            .iter()
+            .map(|l| 1 + l.mask.is_some() as usize + l.material.is_some() as usize)
+            .sum::<usize>();
+    if samples > painting::uv_layers::UV_MAX_PIXELS {
+        return Err("This many layers do not fit at that size. Merge some first.".into());
+    }
+    let handle = world
+        .get::<MeshMaterial3d<StandardMaterial>>(entity)
+        .ok_or("Missing material")?
+        .0
+        .clone();
+    let current = world
+        .resource::<Assets<StandardMaterial>>()
+        .get(&handle)
+        .ok_or("Missing material")?
+        .clone();
+    validate_display(world, entity, &current)?;
+    let texture = world
+        .get::<MeshPaintTexture>(entity)
+        .ok_or("Missing paint texture")?
+        .clone();
+    let surface = {
+        let mesh = world.get::<Mesh3d>(entity).ok_or("Missing mesh")?.0.id();
+        world.init_resource::<crate::surface_cache::SurfaceCache>();
+        world
+            .resource_scope(
+                |world, mut cache: Mut<crate::surface_cache::SurfaceCache>| {
+                    cache.atlas(
+                        &world.resource_ref::<Assets<Mesh>>(),
+                        mesh,
+                        (document.width, document.height),
+                    )
+                },
+            )
+            .ok_or("This object's layout does not fit that size")?
+    };
+    for layer in &mut document.layers {
+        layer.pixels = painting::surface_fill::resample(&surface, &layer.pixels, width);
+        painting::pixel_filter::keep_valid(&mut layer.pixels, None);
+        if let Some(material) = &mut layer.material {
+            *material = painting::surface_fill::resample(&surface, material, width)
+                .into_iter()
+                .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
+                .collect();
+        }
+        if let Some(mask) = &mut layer.mask {
+            let old: Vec<[f32; 1]> = mask.iter().map(|v| [*v]).collect();
+            *mask = painting::surface_fill::resample(&surface, &old, width)
+                .into_iter()
+                .map(|[v]| v.clamp(0.0, 1.0))
+                .collect();
+        }
+    }
+    crate::material_paint::release(world, entity);
+    // The object's own texture lies below the paint texel for texel.
+    let original_texture = match &texture.original_texture {
+        None => None,
+        Some(handle) => {
+            let mut images = world.resource_mut::<Assets<Image>>();
+            let image = images.get(handle).ok_or("Missing original texture")?;
+            let resized = resized_image(image, document.width, document.height)
+                .ok_or("This object's own texture cannot be resized")?;
+            Some(images.add(resized))
+        }
+    };
+    {
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut material = materials.get_mut(&handle).ok_or("Missing material")?;
+        material.base_color = texture.original_color_source;
+        material.base_color_texture = original_texture;
+    }
+    let resolution = (document.width, document.height);
+    world
+        .entity_mut(entity)
+        .remove::<MeshPaintTexture>()
+        .insert(PaintableMesh {
+            storage_mode: painting::MeshStorageMode::UvAtlas { resolution },
+            ..paintable
+        });
+    if let Some(mut target) = world.get_mut::<crate::ProjectionTarget>(entity) {
+        target.storage_mode = painting::MeshStorageMode::UvAtlas { resolution };
+    }
+    if let Some(mut targets) = world.get_resource_mut::<crate::ProjectionTargets>() {
+        targets.detach_shared(entity, resolution);
+    }
+    world
+        .resource_mut::<MeshPaintingResource>()
+        .forget_owner(id);
+    install(world, entity, id, document, handle);
+    crate::mesh_painting_system::sync_mesh_paint_owners(world);
+    Ok(())
+}
+
+/// A copy of an sRGB image at another size.
+fn resized_image(image: &Image, width: u32, height: u32) -> Option<Image> {
+    let size = image.texture_descriptor.size;
+    let data = image.data.as_ref()?;
+    if data.len() != size.width as usize * size.height as usize * 4 {
+        return None;
+    }
+    let taps = size
+        .width
+        .div_ceil(width)
+        .max(size.height.div_ceil(height))
+        .max(1);
+    let texel = |x: i64, y: i64| {
+        let x = x.clamp(0, size.width as i64 - 1) as usize;
+        let y = y.clamp(0, size.height as i64 - 1) as usize;
+        let raw = &data[(y * size.width as usize + x) * 4..][..4];
+        let a = raw[3] as f32 / 255.0;
+        [
+            srgb_to_linear(raw[0]) * a,
+            srgb_to_linear(raw[1]) * a,
+            srgb_to_linear(raw[2]) * a,
+            a,
+        ]
+    };
+    let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let mut sum = [0.0f32; 4];
+            for ty in 0..taps {
+                for tx in 0..taps {
+                    let place = |v: u32, t: u32, to: u32, from: u32| {
+                        (v as f32 + (t as f32 + 0.5) / taps as f32) / to as f32 * from as f32 - 0.5
+                    };
+                    let (u, v) = (
+                        place(x, tx, width, size.width),
+                        place(y, ty, height, size.height),
+                    );
+                    let (fx, fy) = (u - u.floor(), v - v.floor());
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let k = (if dx == 1 { fx } else { 1.0 - fx })
+                            * (if dy == 1 { fy } else { 1.0 - fy });
+                        let p = texel(u.floor() as i64 + dx, v.floor() as i64 + dy);
+                        for (s, p) in sum.iter_mut().zip(p) {
+                            *s += p * k;
+                        }
+                    }
+                }
+            }
+            let a = sum[3] / (taps * taps) as f32;
+            let c = |v: f32| linear_to_srgb(if sum[3] > 0.0 { v / sum[3] } else { 0.0 });
+            bytes.extend([c(sum[0]), c(sum[1]), c(sum[2]), (a * 255.0).round() as u8]);
+        }
+    }
+    let mut out = image.clone();
+    out.texture_descriptor.size.width = width;
+    out.texture_descriptor.size.height = height;
+    out.data = Some(bytes);
+    Some(out)
 }

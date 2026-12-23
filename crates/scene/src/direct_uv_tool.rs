@@ -164,7 +164,7 @@ fn candidate(world: &mut World) -> Result<Option<Entity>, String> {
         .collect();
     meshes.sort_by_key(|(id, _)| *id);
     if let Some((_, entity)) = meshes.into_iter().find(|(_, e)| admitted(world, *e)) {
-        return Ok(Some(entity));
+        return crate::paint_receivers::prepare(world, entity).map(|()| Some(entity));
     }
     if crate::paint_receivers::any_eligible(world) {
         Ok(None)
@@ -343,6 +343,9 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
     if crate::uv_layer_scene::command(world, command) {
         return true;
     }
+    if crate::paint_tools::command(world, command) {
+        return true;
+    }
     match command {
         PaintCommand::SetTarget { target } => {
             set_target(world, *target);
@@ -397,7 +400,12 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
         | PaintCommand::SetLayerVisibility { .. }
         | PaintCommand::SetLayerOpacity { .. }
         | PaintCommand::ReorderLayer { .. }
-        | PaintCommand::RenameLayer { .. } => {
+        | PaintCommand::RenameLayer { .. }
+        | PaintCommand::DuplicateLayer { .. }
+        | PaintCommand::MergeLayerDown { .. }
+        | PaintCommand::SetLayerBlend { .. }
+        | PaintCommand::SetLayerLock { .. }
+        | PaintCommand::SetLayerAlphaLock { .. } => {
             error(
                 world,
                 "This control belongs to Canvas painting. Switch to Canvas to use its layers and color sampler.",

@@ -49,6 +49,8 @@ pub struct SculptToolInfo {
     pub group: SculptToolGroup,
     /// Letter that selects the tool while sculpting.
     pub shortcut: Option<String>,
+    /// Outline as SVG path data in a 24 by 24 box; see `tool_icons`.
+    pub icon: String,
 }
 
 impl SculptTool {
@@ -182,6 +184,7 @@ impl SculptTool {
             hint: hint.into(),
             group,
             shortcut: (!shortcut.is_empty()).then(|| shortcut.into()),
+            icon: self.icon().into(),
         }
     }
 }

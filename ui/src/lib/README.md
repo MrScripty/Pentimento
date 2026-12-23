@@ -8,6 +8,12 @@ This directory contains the browser-side interop layer and reusable primitives t
 |-------------|-------------|
 | `bridge.ts` | Runtime transport for native IPC injection and Electron/Tauri custom-event delivery. |
 | `types.ts` | TypeScript mirror of the active Rust IPC contract. |
+| `studio.svelte.ts` | The renderer's last report on brushes, tools and layers, and the commands that change them. |
+| `layers.ts` | One layer model for canvases and objects. |
+| `color.ts`, `brush-values.ts` | Color and value conversions. |
+| `layout.ts` | Reports the interface's rectangles and keyboard focus to the viewport. |
+| `tooltip.ts`, `menuPosition.ts` | Tooltips and menu placement drawn by the page itself. |
+| `depth-view.ts` | Depth view availability. |
 | `components/` | Shared UI pieces used by `App.svelte`. |
 
 ## Problem
@@ -61,4 +67,7 @@ bridge.subscribe((message) => console.log(message.type));
 - Contract changes require updates in `crates/ipc/examples/contract_samples.rs` and `tests/contracts/ipc-contract.test.mjs`.
 
 ## Brush control boundary
-`brush-values.ts` converts sRGB color inputs to/from linear IPC colors. `layout.ts` publishes interactive rectangles and keyboard focus with teardown, so native hit-testing blocks viewport strokes during widget drags. Brush state lives in the renderer, not browser storage.
+`brush-values.ts` and `color.ts` convert between displayed sRGB and the linear color
+of the contract. `layout.ts` publishes interactive rectangles, so viewport strokes
+stop at panels, and claims the keyboard only for a field that is being typed in.
+Brush state lives in the renderer, not in browser storage.

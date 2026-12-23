@@ -1,11 +1,13 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
-    BlendMode, ColorSampleSource, DiffusionRequest, EditMode, GizmoCommand, GizmoMode,
-    KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand, MeshEditTool, MeshSelectionMode,
-    Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintTarget,
-    PaintTargetState, PrimitiveType, SceneInfo, SceneObject, SculptBrushSettings, SculptCommand,
-    SculptFalloff, SculptTool, Transform3D, UiToBevy, UvLayerCommand, UvLayerInfo, UvLayerState,
-    UvReceiverInfo,
+    BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, GizmoCommand,
+    GizmoMode, KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand, MeshEditTool,
+    MeshSelectionMode, Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
+    PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
+    PrimitiveType, SceneInfo, SceneObject, SculptAlpha, SculptBrushSettings, SculptCommand,
+    SculptDetail, SculptFalloff, SculptMeshInfo, SculptOperation, SculptShading, SculptTool,
+    SurfaceMaskSettings, Transform3D, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
+    UvLayerState, UvReceiverInfo,
 };
 use serde::Serialize;
 
@@ -100,6 +102,7 @@ fn main() {
                         visible: true,
                         opacity: 1.0,
                         is_active: true,
+                        ..LayerInfo::default()
                     },
                     LayerInfo {
                         id: 2,
@@ -107,6 +110,9 @@ fn main() {
                         visible: true,
                         opacity: 0.45,
                         is_active: false,
+                        blend_mode: UvLayerBlendMode::Screen,
+                        locked: true,
+                        alpha_locked: true,
                     },
                 ],
             },
@@ -125,6 +131,7 @@ fn main() {
                     hardness: 0.8,
                     spacing: 0.25,
                     blend_mode: BlendMode::Normal,
+                    ..PaintBrushSettings::default()
                 },
                 presets: vec![PaintBrushPresetInfo {
                     id: 0,
@@ -141,7 +148,7 @@ fn main() {
                     notice: None,
                     retained_bytes: 4096,
                     pending_bytes: 0,
-                    limit_bytes: 67108864,
+                    limit_bytes: 1 << 30,
                     evicted_strokes: 0,
                     uv_layers: Some(UvLayerState {
                         receivers: vec![UvReceiverInfo {
@@ -151,16 +158,18 @@ fn main() {
                         }],
                         receiver: Some(12),
                         enabled: true,
+                        size: [1024, 1024],
                         layers: vec![UvLayerInfo {
                             id: 3,
                             name: "Detail".into(),
-                            blend_mode: pentimento_ipc::UvLayerBlendMode::Overlay,
+                            blend_mode: UvLayerBlendMode::Overlay,
                             has_mask: true,
                             mask_enabled: true,
                             paint_target: pentimento_ipc::UvLayerPaintTarget::Mask,
                             visible: true,
                             opacity: 0.5,
                             locked: false,
+                            alpha_locked: false,
                             is_active: true,
                         }],
                         can_undo: true,
@@ -180,9 +189,39 @@ fn main() {
                     hardness: 0.5,
                     autosmooth: 0.5,
                     falloff: SculptFalloff::Smooth,
+                    spacing: 0.1,
+                    subtract: false,
+                    symmetry: [true, false, false],
+                    stabilizer: 0.0,
+                    front_faces_only: false,
+                    pressure_size: false,
+                    pressure_strength: true,
+                    alpha: SculptAlpha::None,
+                    detail: SculptDetail::default(),
+                    shading: SculptShading::Object,
+                    wireframe: false,
                 }),
             },
             BevyToUi::SculptBrushStateChanged { settings: None },
+            BevyToUi::SculptMeshChanged {
+                mesh: Some(SculptMeshInfo {
+                    name: Some("Bust".into()),
+                    faces: 5_000_000,
+                    vertices: 2_500_002,
+                    masked: true,
+                    busy: Some("Remeshing".into()),
+                }),
+            },
+            BevyToUi::tool_catalog(true),
+            BevyToUi::BrushPreviews {
+                width: 2,
+                height: 1,
+                built_in: vec![BrushPreview {
+                    id: 0,
+                    coverage: "00ff".into(),
+                }],
+                saved: vec![],
+            },
             BevyToUi::SavedBrushPresetsChanged {
                 paint: vec![PaintBrushPresetInfo {
                     id: 1,
@@ -219,7 +258,7 @@ fn main() {
             UiToBevy::PaintCommand(PaintCommand::UvLayers {
                 command: UvLayerCommand::BlendMode {
                     layer_id: 3,
-                    mode: pentimento_ipc::UvLayerBlendMode::Multiply,
+                    mode: UvLayerBlendMode::Multiply,
                 },
             }),
             UiToBevy::PaintCommand(PaintCommand::UvLayers {
@@ -330,6 +369,30 @@ fn main() {
             UiToBevy::SculptCommand(SculptCommand::SetFalloff {
                 falloff: SculptFalloff::Sharp,
             }),
+            UiToBevy::PaintCommand(PaintCommand::SelectTool {
+                tool: PaintTool::Smudge,
+            }),
+            UiToBevy::PaintCommand(PaintCommand::SetDynamics {
+                dynamics: PaintDynamics::default(),
+            }),
+            UiToBevy::PaintCommand(PaintCommand::SwapColors),
+            UiToBevy::PaintCommand(PaintCommand::Operation {
+                operation: PaintOperation::Filter {
+                    filter: PaintFilter::Invert,
+                },
+            }),
+            UiToBevy::PaintCommand(PaintCommand::Operation {
+                operation: PaintOperation::MaskSurface {
+                    mask: SurfaceMaskSettings::default(),
+                },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::SetDetail {
+                detail: SculptDetail::Fixed,
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Operation {
+                operation: SculptOperation::Remesh { faces: 200_000 },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::ResetTool),
             UiToBevy::RequestBrushState,
             UiToBevy::SetUiInputCapture { keyboard: true },
             UiToBevy::GizmoCommand(GizmoCommand::SetMode(GizmoMode::Translate)),

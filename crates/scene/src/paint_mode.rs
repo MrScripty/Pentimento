@@ -7,6 +7,7 @@
 //! The actual dab generation is handled elsewhere (Phase 3) - this module
 //! just emits PaintEvents with world-space positions.
 
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::message::Message;
 use bevy::input::mouse::MouseButton;
 use bevy::prelude::*;
@@ -33,6 +34,8 @@ pub struct PaintMode {
     pub sample_color: bool,
     pub sample_source: pentimento_ipc::ColorSampleSource,
     pub sample_press_owned: bool,
+    /// The held tool and its settings.
+    pub tools: crate::paint_tools::PaintTools,
 }
 
 /// State for an in-progress stroke
@@ -118,8 +121,27 @@ impl Plugin for PaintModePlugin {
                 (
                     handle_paint_mode_toggle,
                     handle_paint_input.after(handle_paint_mode_toggle),
+                    show_true_colors.after(handle_paint_mode_toggle),
                 ),
             );
+    }
+}
+
+/// Film-like tone mapping darkens and desaturates, so paint would not match its
+/// swatch. It is off while painting on a canvas, which shows colours unlit.
+fn show_true_colors(
+    paint_mode: Res<PaintMode>,
+    mut cameras: Query<&mut Tonemapping, With<MainCamera>>,
+    mut usual: Local<Option<Tonemapping>>,
+) {
+    let wanted = paint_mode.active && paint_mode.target == pentimento_ipc::PaintTarget::Canvas;
+    for mut tonemapping in &mut cameras {
+        if wanted && usual.is_none() {
+            *usual = Some(*tonemapping);
+            *tonemapping = Tonemapping::None;
+        } else if !wanted && let Some(usual) = usual.take() {
+            *tonemapping = usual;
+        }
     }
 }
 
@@ -214,11 +236,12 @@ fn collect_paint_input(
         Option<Res<crate::FrontendSceneKeyboardInput>>,
         Option<Res<crate::NativeSceneHistoryOwner>>,
         Option<ResMut<crate::frontend_input::NativePointerSegment>>,
+        Option<Res<ButtonInput<KeyCode>>>,
     ),
     mut painting: ResMut<crate::PaintingResource>,
     mut outbound: ResMut<crate::OutboundUiMessages>,
 ) {
-    let (input_blocks, scene_input, keyboard, native_owner, mut segment) = frontend;
+    let (input_blocks, scene_input, keyboard, native_owner, mut segment, keys) = frontend;
     let generation = project.as_ref().map_or(0, |p| p.generation);
     if last_cursor.1 != generation {
         *last_cursor = (None, generation);
@@ -347,8 +370,13 @@ fn collect_paint_input(
             WindowEvent::CursorMoved(event) if event.window == window_entity => {
                 cursor = (!focus_lost).then_some(event.position);
                 last_cursor.0 = cursor;
+                let brush = if paint_mode.current_stroke.is_some() {
+                    paint_mode.tools.steady(event.position)
+                } else {
+                    event.position
+                };
                 if let Some(state) = paint_mode.current_stroke.as_mut() {
-                    if let Some((world_pos, uv_pos)) = hit(event.position) {
+                    if let Some((world_pos, uv_pos)) = hit(brush) {
                         emit_move(state, world_pos, uv_pos, current_time, &mut paint_events);
                         moved = true;
                     }
@@ -381,6 +409,10 @@ fn collect_paint_input(
                             continue;
                         }
                         if let Some((world_pos, uv_pos)) = cursor.and_then(hit) {
+                            if let Some(keys) = &keys {
+                                paint_mode.tools.hold_keys(keys);
+                            }
+                            paint_mode.tools.trail = cursor;
                             let stroke_id = stroke_id_gen.next();
                             let space_id = canvas_plane.plane_id;
                             paint_mode.current_stroke = Some(StrokeState {

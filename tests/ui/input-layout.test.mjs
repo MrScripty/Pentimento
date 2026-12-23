@@ -12,7 +12,7 @@ const source = ts.transpileModule(readFileSync(new URL('../../ui/src/lib/layout.
 function fixture() {
     const layouts = [], capture = [], frames = new Map(), timers = new Map(), microtasks = [];
     let id = 0, observer, rect = { x: 600, y: 40, width: 200, height: 560 };
-    const element = { dataset: { uiRegion: 'brush-panel' }, getBoundingClientRect: () => rect };
+    const element = { dataset: { uiRegion: 'brush-panel' }, getBoundingClientRect: () => rect, matches: selector => selector === ':focus-visible' && element.typing, typing: true };
     const root = { querySelectorAll: () => [element], contains: item => item === element };
     const window = new EventTarget();
     const document = Object.assign(new EventTarget(), { activeElement: element });
@@ -33,7 +33,7 @@ function fixture() {
     });
     const cleanup = exports.setupInputLayout(root);
     const run = pending => { for (const [handle, callback] of [...pending]) { if (pending.delete(handle)) callback(); } };
-    return { layouts, capture, frames, timers, microtasks, observer, window, document, cleanup,
+    return { element, layouts, capture, frames, timers, microtasks, observer, window, document, cleanup,
         mutate: next => { rect = next; observer.callback(); }, run };
 }
 
@@ -63,6 +63,16 @@ test('RAF and fallback share one job and deliver the latest rectangles', () => {
         assert.equal(f.layouts[1].regions[0].x, 400);
         f.cleanup();
     }
+});
+
+test('typing claims the keyboard and a clicked control leaves it to the viewport', () => {
+    const f = fixture();
+    f.microtasks.splice(0).forEach(callback => callback());
+    f.element.typing = false;
+    f.document.dispatchEvent(new Event('focusin'));
+    f.microtasks.splice(0).forEach(callback => callback());
+    assert.deepEqual(f.capture, [true, false]);
+    f.cleanup();
 });
 
 test('layout cleanup cancels scheduled work and guards queued focus callbacks', () => {
