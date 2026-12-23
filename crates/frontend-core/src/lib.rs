@@ -4,15 +4,18 @@
 
 pub mod cef_keyboard;
 pub mod cef_mouse;
+mod layers;
 mod native_state;
 
 use std::sync::Arc;
 
 use pentimento_ipc::{BevyToUi, KeyboardEvent, MouseEvent, UiToBevy};
 
+pub use layers::{add_layer, layer_command, layer_rows, LayerEdit, LayerMask, LayerRow};
 pub use native_state::{
-    apply_native_ui_message, NativeColorSampling, NativePaintState, NativeProjectReceipt,
-    NativeProjectState, NativeSavedBrushState, NativeSculptHistory, NativeUiState,
+    apply_native_ui_message, NativeBrushPreviews, NativeColorSampling, NativePaintState,
+    NativeProjectReceipt, NativeProjectState, NativeSavedBrushState, NativeSculptHistory,
+    NativeUiState,
 };
 
 /// Result of capturing the UI framebuffer

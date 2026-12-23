@@ -10,6 +10,7 @@ frontend implementations depend on at runtime.
 | `lib.rs` | Public facade for shared frontend abstractions and contracts. |
 | `cef_keyboard.rs` | Framework-independent Linux CEF virtual-key and UTF-16 text encoding. |
 | `native_state.rs` | Shared native frontend snapshot state and backend message application helpers. |
+| `layers.rs` | One layer list and its commands for canvases and objects. |
 
 ## Problem
 Pentimento now has multiple native frontend implementations. They need a shared

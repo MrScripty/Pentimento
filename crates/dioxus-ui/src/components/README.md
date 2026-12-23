@@ -8,8 +8,10 @@ This directory contains the reusable Dioxus widgets that make up the native Rust
 |-------------|-------------|
 | `toolbar.rs` | Top toolbar for global actions and mode toggles. |
 | `side_panel.rs` | General scene/material controls for the native UI path. |
-| `paint_side_panel.rs` | Paint-layer, brush, and projection controls. |
-| `paint_toolbar.rs` | Paint-mode toolbar actions. |
+| `paint_panel.rs` | Paint tools, color, brushes, projection and whole-layer work. |
+| `layers_panel.rs` | Layers of the canvas or of the painted object. |
+| `sculpt_side_panel.rs` | Sculpt tools, brush, mesh, mask and display. |
+| `panel.rs` | Sections, labelled sliders, toggles and in-place lists shared by the panels. |
 | `slider.rs` | Shared slider primitive used by multiple controls. |
 
 ## Problem
