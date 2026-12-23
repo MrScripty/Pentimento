@@ -209,6 +209,26 @@ impl SurfaceMesh {
         let end = self.vertex_start[vertex as usize + 1] as usize;
         &self.vertex_faces[start..end]
     }
+    /// How the surface curves around a corner of a triangle under a linear map:
+    /// the mean unit normal, and the sine of the widest angle between it and a
+    /// triangle there. Triangles beyond a hard edge do not count.
+    pub fn corner_bend(&self, face: u32, corner: usize, linear: Mat3) -> (Vec3, f32) {
+        const HARD_ANGLE_COS: f32 = 0.766; // 40 degrees
+        let normal = |face| {
+            let [a, b, c] = self.face_positions(face).map(|p| linear * p);
+            (b - a).cross(c - a).normalize_or_zero()
+        };
+        let own = normal(face);
+        let fan = || {
+            self.vertex_faces(self.triangle(face)[corner])
+                .iter()
+                .map(|&f| normal(f))
+                .filter(|n| n.dot(own) >= HARD_ANGLE_COS)
+        };
+        let mean = fan().fold(Vec3::ZERO, |sum, n| sum + n).normalize_or(own);
+        let sine = fan().fold(0.0f32, |widest, n| widest.max(mean.cross(n).length()));
+        (mean, sine)
+    }
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.nodes[0].min, self.nodes[0].max)
     }

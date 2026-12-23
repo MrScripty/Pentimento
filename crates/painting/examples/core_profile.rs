@@ -120,6 +120,7 @@ fn main() {
                         visible: true,
                         opacity: 0.7,
                         locked: false,
+                        alpha_lock: false,
                         blend_mode: if masked && id == 2 {
                             UvBlendMode::Overlay
                         } else {
@@ -135,6 +136,7 @@ fn main() {
                         })
                         .collect(),
                     mask: masked.then(|| (0..count).map(|i| (i % 17) as f32 / 16.).collect()),
+                    material: None,
                 })
                 .collect(),
         };

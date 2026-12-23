@@ -5,14 +5,14 @@
 //! layout therefore decides only where paint is stored, never the shape of the
 //! stroke, and strokes continue across UV seams.
 
-use glam::{DVec2, DVec3, Mat3, Vec3};
+use glam::{DVec2, DVec3, Mat3, Vec2, Vec3};
 use std::sync::Arc;
 
 use crate::brush::BrushPreset;
+use crate::stroke_paint::BrushTexel;
 use crate::surface_mesh::{NO_FACE, SurfaceMesh, SurfacePoint};
 use crate::surface_patch::PatchSolver;
-use crate::tiles::{TiledSurface, calculate_hardness_falloff};
-use crate::types::BlendMode;
+use crate::tip::{BrushRandom, DabShape, DabVariation, grain};
 
 /// Scene units per unit of brush size. One scene unit is a metre, so brush sizes
 /// on 3D surfaces read as centimetres and mean the same on every object.
@@ -129,6 +129,24 @@ impl SurfaceAtlas {
         &self.gutter[self.gutter_start[f] as usize..self.gutter_start[f + 1] as usize]
     }
 
+    /// Every texel of one triangle with its corner weights, then the texels just
+    /// outside its chart with those of the border point each one repeats.
+    pub fn visit_face(&self, face: u32, mut visit: impl FnMut(u32, Vec3)) {
+        let Some(map) = TexelMap::new(&self.mesh, face, self.width, self.height) else {
+            return;
+        };
+        let (min, max) = map.bounds();
+        for_texels(min, max, self.width, self.height, |x, y, center| {
+            let weights = map.weights(center);
+            if map.contains(weights) {
+                visit(y * self.width + x, weights.as_vec3());
+            }
+        });
+        for g in self.gutter(face) {
+            visit(g.texel, g.weights);
+        }
+    }
+
     /// Texels just outside this triangle's chart, with the corner weights of the
     /// border point each one repeats. For tools that fill whole atlases.
     pub fn gutter_texels(&self, face: u32) -> impl Iterator<Item = (u32, Vec3)> + '_ {
@@ -136,7 +154,7 @@ impl SurfaceAtlas {
     }
 }
 
-fn is_chart_border(mesh: &SurfaceMesh, face: u32, edge: usize) -> bool {
+pub(crate) fn is_chart_border(mesh: &SurfaceMesh, face: u32, edge: usize) -> bool {
     let neighbor = mesh.neighbors(face)[edge];
     if neighbor == NO_FACE {
         return true;
@@ -212,144 +230,180 @@ fn for_texels(
 pub struct SurfaceDab {
     pub center: SurfacePoint,
     pub radius: f32,
-    pub hardness: f32,
-    pub opacity: f32,
+    /// World direction of the brush's x axis; only its part along the surface counts.
+    pub axis: Vec3,
+    /// A mirrored copy, whose y axis runs the other way.
+    pub mirrored: bool,
+    pub shape: DabShape,
+    pub variation: DabVariation,
+    /// Texture fixed to the object: strength, and grain size in world units.
+    pub grain: (f32, f32),
 }
 
-/// How a dab changes the atlas.
-#[derive(Clone, Copy, Debug)]
-pub struct SurfacePaint {
-    pub color: [f32; 4],
-    pub blend: BlendMode,
-    /// Hidden colour under fully transparent texels must not reappear.
-    pub discard_transparent_color: bool,
-}
-
-/// Reusable dab rasterizer.
+/// Finds the atlas texels under a dab and their places on the brush.
 #[derive(Default)]
 pub struct SurfaceBrush {
     solver: PatchSolver,
-    coverage: Vec<f32>,
-    touched: Vec<u32>,
+    /// One more than each texel's place in `texels`; zero when not covered.
+    slots: Vec<u32>,
+    texels: Vec<BrushTexel>,
 }
+
+/// Rough cost of a dab in texel visits above which threads pay for themselves.
+const PARALLEL_WORK: f64 = 40_000.0;
 
 impl SurfaceBrush {
-    /// Paint one dab. Returns whether any texel was covered.
-    pub fn apply(
-        &mut self,
-        atlas: &SurfaceAtlas,
-        linear: Mat3,
-        dab: &SurfaceDab,
-        paint: &SurfacePaint,
-        target: &mut TiledSurface,
-    ) -> bool {
-        let surface = target.surface();
-        if (surface.width, surface.height) != atlas.dimensions()
-            || !(dab.opacity > 0.0)
-            || !(dab.radius > 0.0)
-        {
-            return false;
+    /// Texels covered by a dab. Each appears once even if charts overlap.
+    pub fn cover(&mut self, atlas: &SurfaceAtlas, linear: Mat3, dab: &SurfaceDab) -> &[BrushTexel] {
+        for t in self.texels.drain(..) {
+            self.slots[t.index as usize] = 0;
         }
-        self.cover(atlas, linear, dab);
-        let width = atlas.width;
-        for &texel in &self.touched {
-            let coverage = std::mem::take(&mut self.coverage[texel as usize]) * dab.opacity;
-            let (x, y) = (texel % width, texel / width);
-            let surface = target.surface_mut();
-            match paint.blend {
-                BlendMode::Normal => {
-                    if paint.discard_transparent_color
-                        && paint.color[3] * coverage > 0.0
-                        && surface.get_pixel(x, y).is_some_and(|p| p[3] == 0.0)
-                    {
-                        surface.set_pixel(x, y, [0.0; 4]);
-                    }
-                    surface.blend_pixel(x, y, paint.color, coverage);
-                }
-                BlendMode::Erase => surface.erase_pixel(x, y, coverage),
-            }
-            target.mark_dirty(x, y);
+        if !(dab.radius > 0.0) {
+            return &self.texels;
         }
-        !self.touched.is_empty()
-    }
-
-    /// Texel coverage of a dab, before opacity. Values are valid until the next
-    /// call and each texel appears once even if charts overlap in the atlas.
-    fn cover(&mut self, atlas: &SurfaceAtlas, linear: Mat3, dab: &SurfaceDab) {
-        for texel in self.touched.drain(..) {
-            self.coverage[texel as usize] = 0.0;
-        }
-        self.coverage
-            .resize(atlas.width as usize * atlas.height as usize, 0.0);
-        let mesh = &atlas.mesh;
-        let radius = dab.radius as f64;
+        self.slots
+            .resize(atlas.width as usize * atlas.height as usize, 0);
         // The antialiased rim reaches slightly past the radius.
+        let reach = dab.radius * dab.shape.reach() * 1.05;
         self.solver
-            .solve(mesh, linear, &dab.center, dab.radius * 1.05, Vec3::X);
+            .solve(&atlas.mesh, linear, &dab.center, reach, dab.axis);
         let Self {
             solver,
-            coverage,
-            touched,
+            slots,
+            texels,
         } = self;
-        for &face in solver.faces() {
-            let Some(map) = TexelMap::new(mesh, face, atlas.width, atlas.height) else {
-                continue;
-            };
-            let p = mesh.face_positions(face).map(|p| linear * p);
-            let world_area = (p[1] - p[0]).cross(p[2] - p[0]).length() as f64;
-            // World size of one texel here, for an antialiased rim.
-            let texel_size = (world_area * map.inverse_area.abs()).sqrt();
-            let mut add = |texel: u32, weights: DVec3| {
-                let Some(sample) = solver.sample(face, weights) else {
-                    return;
-                };
-                let value = rim(sample.distance, radius, texel_size)
-                    * calculate_hardness_falloff(
-                        (sample.distance / radius).min(1.0) as f32,
-                        dab.hardness,
-                    );
-                let slot = &mut coverage[texel as usize];
-                if value > *slot {
-                    if *slot == 0.0 {
-                        touched.push(texel);
-                    }
-                    *slot = value;
-                }
-            };
-            // Restrict large triangles to the part the brush can reach.
-            let reach = radius + texel_size;
-            let (mut min, mut max) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
-            for view in solver.views(face) {
-                let (low, high) = view.texel_bounds(&map.corners, reach);
-                min = min.min(low);
-                max = max.max(high);
+        let mut merge = |t: BrushTexel| {
+            let slot = &mut slots[t.index as usize];
+            if *slot == 0 {
+                texels.push(t);
+                *slot = texels.len() as u32;
+            } else if texels[*slot as usize - 1].coverage < t.coverage {
+                texels[*slot as usize - 1] = t;
             }
-            let (face_min, face_max) = map.bounds();
-            for_texels(
-                min.max(face_min),
-                max.min(face_max),
-                atlas.width,
-                atlas.height,
-                |x, y, center| {
-                    let weights = map.weights(center);
-                    if map.contains(weights) {
-                        add(y * atlas.width + x, weights);
-                    }
-                },
-            );
-            for g in atlas.gutter(face) {
-                add(g.texel, g.weights.as_dvec3());
+        };
+        let faces = solver.faces();
+        let area = std::f64::consts::PI * (dab.radius as f64).powi(2);
+        let texel = texel_size(atlas, linear, dab.center.face).unwrap_or(f64::INFINITY);
+        let work = area / (texel * texel) + faces.len() as f64 * 8.0;
+        let threads = if work < PARALLEL_WORK {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min((work / PARALLEL_WORK) as usize + 1)
+                .min(8)
+        };
+        if threads == 1 {
+            rasterize(atlas, solver, linear, dab, faces, &mut merge);
+        } else {
+            // Small shares keep one crowded chart from holding up the rest.
+            let share = faces.len().div_ceil(threads * 4).max(1);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let found: Vec<Vec<BrushTexel>> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(part) = faces.chunks(share).nth(i) else {
+                                    break out;
+                                };
+                                rasterize(atlas, solver, linear, dab, part, &mut |t| out.push(t));
+                            }
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|w| w.join().expect("brush rasterizer panicked"))
+                    .collect()
+            });
+            found.into_iter().flatten().for_each(merge);
+            // Thread timing must not reach the result.
+            texels.sort_unstable_by_key(|t| t.index);
+            for (i, t) in texels.iter().enumerate() {
+                slots[t.index as usize] = i as u32 + 1;
             }
         }
+        &self.texels
     }
 }
 
-/// Fraction of a texel inside the brush outline.
-fn rim(distance: f64, radius: f64, texel_size: f64) -> f32 {
-    if texel_size <= 0.0 {
-        return if distance <= radius { 1.0 } else { 0.0 };
+/// World size of one texel on a triangle.
+fn texel_size(atlas: &SurfaceAtlas, linear: Mat3, face: u32) -> Option<f64> {
+    let map = TexelMap::new(&atlas.mesh, face, atlas.width, atlas.height)?;
+    let p = atlas.mesh.face_positions(face).map(|p| linear * p);
+    let world_area = (p[1] - p[0]).cross(p[2] - p[0]).length() as f64;
+    Some((world_area * map.inverse_area.abs()).sqrt())
+}
+
+fn rasterize(
+    atlas: &SurfaceAtlas,
+    solver: &PatchSolver,
+    linear: Mat3,
+    dab: &SurfaceDab,
+    faces: &[u32],
+    found: &mut impl FnMut(BrushTexel),
+) {
+    let mesh = &atlas.mesh;
+    let radius = dab.radius as f64;
+    let flip = if dab.mirrored { -1.0 } else { 1.0 };
+    for &face in faces {
+        let Some(map) = TexelMap::new(mesh, face, atlas.width, atlas.height) else {
+            continue;
+        };
+        let p = mesh.face_positions(face).map(|p| linear * p);
+        let world_area = (p[1] - p[0]).cross(p[2] - p[0]).length() as f64;
+        // World size of one texel here, for an antialiased rim.
+        let texel_size = (world_area * map.inverse_area.abs()).sqrt();
+        let edge = (texel_size / radius) as f32;
+        let mut add = |texel: u32, weights: DVec3| {
+            let Some(sample) = solver.sample(face, weights) else {
+                return;
+            };
+            let place = (sample.position / radius).as_vec2() * Vec2::new(1.0, flip);
+            let distance = (sample.distance / radius) as f32;
+            let mut coverage = dab.shape.coverage(place, distance, edge);
+            if coverage <= 0.0 {
+                return;
+            }
+            let (strength, size) = dab.grain;
+            if strength > 0.0 && size > 0.0 {
+                let w = weights.as_vec3();
+                coverage *= grain((p[0] * w.x + p[1] * w.y + p[2] * w.z) / size, strength);
+            }
+            found(BrushTexel {
+                index: texel,
+                coverage,
+                position: place,
+            });
+        };
+        // Restrict large triangles to the part the brush can reach.
+        let reach = radius * dab.shape.reach() as f64 + texel_size;
+        let (mut min, mut max) = (DVec2::INFINITY, DVec2::NEG_INFINITY);
+        for view in solver.views(face) {
+            let (low, high) = view.texel_bounds(&map.corners, reach);
+            min = min.min(low);
+            max = max.max(high);
+        }
+        let (face_min, face_max) = map.bounds();
+        for_texels(
+            min.max(face_min),
+            max.min(face_max),
+            atlas.width,
+            atlas.height,
+            |x, y, center| {
+                let weights = map.weights(center);
+                if map.contains(weights) {
+                    add(y * atlas.width + x, weights);
+                }
+            },
+        );
+        for g in atlas.gutter(face) {
+            add(g.texel, g.weights.as_dvec3());
+        }
     }
-    ((radius - distance) / texel_size + 0.5).clamp(0.0, 1.0) as f32
 }
 
 /// Places dabs at even distances along the surface.
@@ -358,12 +412,77 @@ pub struct SurfaceStroke {
     last: Option<(SurfacePoint, f32)>,
     /// Distance travelled since the last dab.
     travelled: f32,
+    /// Brush axis carried along the path, so the tip never spins by itself.
+    axis: Vec3,
+    random: BrushRandom,
+    /// First dab of a tip that turns with the stroke, held until it has a direction.
+    waiting: Option<(SurfacePoint, f32)>,
 }
 
 impl SurfaceStroke {
+    /// Start a stroke whose tip is upright along `axis`, usually the view's x axis.
+    pub fn new(axis: Vec3) -> Self {
+        Self {
+            axis,
+            ..Default::default()
+        }
+    }
+
     /// Lift the brush: the next input starts with a fresh dab.
     pub fn lift(&mut self) {
-        *self = Self::default();
+        self.last = None;
+        self.travelled = 0.0;
+        self.waiting = None;
+    }
+
+    /// The dab of a tap too short to have a direction.
+    pub fn settle(
+        &mut self,
+        mesh: &SurfaceMesh,
+        linear: Mat3,
+        preset: &BrushPreset,
+    ) -> Option<SurfaceDab> {
+        let (point, pressure) = self.waiting.take()?;
+        Some(self.dab(mesh, linear, preset, point, pressure, Vec3::ZERO))
+    }
+
+    fn dab(
+        &mut self,
+        mesh: &SurfaceMesh,
+        linear: Mat3,
+        preset: &BrushPreset,
+        center: SurfacePoint,
+        pressure: f32,
+        direction: Vec3,
+    ) -> SurfaceDab {
+        let normal = world_normal(mesh, linear, center.face);
+        let flat = |v: Vec3| (v - normal * v.dot(normal)).try_normalize();
+        self.axis = flat(self.axis).unwrap_or_else(|| normal.any_orthonormal_vector());
+        let dynamics = &preset.dynamics;
+        let along = flat(direction).unwrap_or(self.axis);
+        let axis = if dynamics.follow_path {
+            along
+        } else {
+            self.axis
+        };
+        let variation = dynamics.vary(pressure, &mut self.random);
+        let radius = preset.size_for_pressure(pressure) * variation.size * SURFACE_BRUSH_UNIT * 0.5;
+        let center = if variation.offset == Vec2::ZERO {
+            center
+        } else {
+            let side = normal.cross(along);
+            let offset = (along * variation.offset.x + side * variation.offset.y) * radius * 2.0;
+            displaced(mesh, linear, &center, offset)
+        };
+        SurfaceDab {
+            center,
+            radius,
+            axis,
+            mirrored: false,
+            shape: DabShape::new(preset, &variation),
+            variation,
+            grain: (dynamics.grain, dynamics.grain_scale * SURFACE_BRUSH_UNIT),
+        }
     }
 
     /// Continue to `point`, emitting dabs centred on the surface.
@@ -377,15 +496,13 @@ impl SurfaceStroke {
         mut emit: impl FnMut(SurfaceDab),
     ) {
         let pressure = pressure.clamp(0.0, 1.0);
-        let dab = |center: SurfacePoint, pressure: f32| SurfaceDab {
-            center,
-            radius: preset.size_for_pressure(pressure) * SURFACE_BRUSH_UNIT * 0.5,
-            hardness: preset.hardness,
-            opacity: preset.opacity,
-        };
         let Some((from, from_pressure)) = self.last.replace((point, pressure)) else {
             self.travelled = 0.0;
-            emit(dab(point, pressure));
+            if preset.dynamics.follow_path {
+                self.waiting = Some((point, pressure));
+            } else {
+                emit(self.dab(mesh, linear, preset, point, pressure, Vec3::ZERO));
+            }
             return;
         };
         let mut path = vec![from];
@@ -403,6 +520,10 @@ impl SurfaceStroke {
             if *length <= 0.0 {
                 continue;
             }
+            let direction = linear * (pair[1].position - pair[0].position);
+            if let Some((point, pressure)) = self.waiting.take() {
+                emit(self.dab(mesh, linear, preset, point, pressure, direction));
+            }
             let mut at = 0.0;
             loop {
                 let pressure_at =
@@ -418,9 +539,109 @@ impl SurfaceStroke {
                 at = next;
                 self.travelled = 0.0;
                 let center = between(mesh, linear, &pair[0], &pair[1], at / length);
-                emit(dab(center, pressure_at(done + at)));
+                let pressure = pressure_at(done + at);
+                emit(self.dab(mesh, linear, preset, center, pressure, direction));
             }
             done += length;
+        }
+    }
+}
+
+fn world_normal(mesh: &SurfaceMesh, linear: Mat3, face: u32) -> Vec3 {
+    let p = mesh.face_positions(face).map(|p| linear * p);
+    (p[1] - p[0]).cross(p[2] - p[0]).normalize_or(Vec3::Y)
+}
+
+/// The surface point reached by a short world-space offset.
+fn displaced(mesh: &SurfaceMesh, linear: Mat3, from: &SurfacePoint, offset: Vec3) -> SurfacePoint {
+    let target = from.position + linear.inverse() * offset;
+    if !target.is_finite() {
+        return *from;
+    }
+    mesh.closest_point(target, linear, offset.length() * 1.5)
+        .unwrap_or(*from)
+}
+
+/// Mirrored copies of a dab across the object's own axes, with the original
+/// first. Copies keep their place in the list; `None` marks one with no surface
+/// where the mirror falls.
+pub fn mirrored_dabs(
+    mesh: &SurfaceMesh,
+    linear: Mat3,
+    dab: &SurfaceDab,
+    axes: [bool; 3],
+) -> Vec<Option<SurfaceDab>> {
+    let mut signs = vec![Vec3::ONE];
+    for (axis, enabled) in axes.into_iter().enumerate() {
+        if enabled {
+            for i in 0..signs.len() {
+                let mut s = signs[i];
+                s[axis] = -1.0;
+                signs.push(s);
+            }
+        }
+    }
+    let local_axis = linear.inverse() * dab.axis;
+    signs
+        .into_iter()
+        .map(|sign| {
+            if sign == Vec3::ONE {
+                return Some(*dab);
+            }
+            let center = mesh.closest_point(dab.center.position * sign, linear, dab.radius)?;
+            Some(SurfaceDab {
+                center,
+                axis: (linear * (local_axis * sign)).normalize_or(dab.axis),
+                mirrored: dab.mirrored != (sign.x * sign.y * sign.z < 0.0),
+                ..*dab
+            })
+        })
+        .collect()
+}
+
+/// Follows the brush at a distance: where a clone stroke copies from.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceTracker {
+    brush: Option<(SurfacePoint, Vec3)>,
+    source: SurfacePoint,
+    axis: Vec3,
+}
+impl SurfaceTracker {
+    pub fn new(source: SurfacePoint, axis: Vec3) -> Self {
+        Self {
+            brush: None,
+            source,
+            axis,
+        }
+    }
+    /// The dab to copy from for `dab`, after the same movement on the surface.
+    pub fn follow(&mut self, mesh: &SurfaceMesh, linear: Mat3, dab: &SurfaceDab) -> SurfaceDab {
+        let frame = |axis: Vec3, face: u32| {
+            let n = world_normal(mesh, linear, face);
+            let x = (axis - n * axis.dot(n))
+                .try_normalize()
+                .unwrap_or_else(|| n.any_orthonormal_vector());
+            (x, n.cross(x))
+        };
+        if let Some((last, axis)) = self.brush {
+            let moved = linear * (dab.center.position - last.position);
+            let (x, y) = frame(axis, last.face);
+            let (sx, sy) = frame(self.axis, self.source.face);
+            self.source = displaced(
+                mesh,
+                linear,
+                &self.source,
+                sx * moved.dot(x) + sy * moved.dot(y),
+            );
+            self.axis = frame(sx, self.source.face).0;
+        }
+        self.brush = Some((dab.center, dab.axis));
+        SurfaceDab {
+            center: self.source,
+            axis: self.axis,
+            shape: DabShape::round(1.0),
+            grain: (0.0, 0.0),
+            ..*dab
         }
     }
 }
@@ -472,14 +693,37 @@ fn between(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stroke_paint::{StrokePaint, StrokeStyle};
     use crate::surface_mesh::fixtures;
+    use crate::tiles::TiledSurface;
+    use crate::tip::{BrushDynamics, BrushTip};
     use std::f32::consts::{PI, TAU};
 
-    const RED: SurfacePaint = SurfacePaint {
-        color: [1.0, 0.0, 0.0, 1.0],
-        blend: BlendMode::Normal,
-        discard_transparent_color: true,
-    };
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+
+    /// Covers a dab and lays red paint, each dab as its own stroke.
+    #[derive(Default)]
+    struct Painter {
+        brush: SurfaceBrush,
+        paint: StrokePaint,
+        opacity: Option<f32>,
+    }
+    impl Painter {
+        fn apply(&mut self, atlas: &SurfaceAtlas, dab: &SurfaceDab, target: &mut TiledSurface) {
+            let (w, h) = atlas.dimensions();
+            let opacity = self.opacity.unwrap_or(1.0);
+            self.paint.begin(
+                StrokeStyle {
+                    opacity,
+                    ..Default::default()
+                },
+                w,
+                h,
+            );
+            let texels = self.brush.cover(atlas, Mat3::IDENTITY, dab);
+            self.paint.dab(target, texels, RED, 1.0, 0, &[]);
+        }
+    }
 
     fn preset(size: f32, spacing: f32) -> BrushPreset {
         BrushPreset {
@@ -500,8 +744,11 @@ mod tests {
         SurfaceDab {
             center,
             radius,
-            hardness: 1.0,
-            opacity: 1.0,
+            axis: Vec3::X,
+            mirrored: false,
+            shape: DabShape::round(1.0),
+            variation: BrushDynamics::default().vary(1.0, &mut BrushRandom::default()),
+            grain: (0.0, 0.0),
         }
     }
     /// Paint seen by the renderer: bilinear, clamped at the atlas border.
@@ -524,7 +771,7 @@ mod tests {
     fn dabs_are_round_on_the_object_everywhere_including_poles_and_seams() {
         let mesh = Arc::new(fixtures::sphere(0.5, 64, 32));
         let atlas = SurfaceAtlas::new(mesh.clone(), 1024, 512).unwrap();
-        let mut brush = SurfaceBrush::default();
+        let mut brush = Painter::default();
         let radius = 0.12;
         for direction in [
             Vec3::new(1.0, 0.0, 0.0), // the UV seam
@@ -535,13 +782,7 @@ mod tests {
         ] {
             let mut target = TiledSurface::new(1024, 512, 128);
             let n = direction.normalize();
-            assert!(brush.apply(
-                &atlas,
-                Mat3::IDENTITY,
-                &dab(at(&mesh, n * 0.5), radius),
-                &RED,
-                &mut target
-            ));
+            brush.apply(&atlas, &dab(at(&mesh, n * 0.5), radius), &mut target);
             let side = n.any_orthonormal_vector();
             for i in 0..48 {
                 let turn = TAU * i as f32 / 48.0;
@@ -566,13 +807,13 @@ mod tests {
         let mesh = Arc::new(fixtures::sphere(0.5, 64, 32));
         let atlas = SurfaceAtlas::new(mesh.clone(), 1024, 512).unwrap();
         let mut target = TiledSurface::new(1024, 512, 128);
-        let (mut brush, mut stroke) = (SurfaceBrush::default(), SurfaceStroke::default());
+        let (mut brush, mut stroke) = (Painter::default(), SurfaceStroke::default());
         let preset = preset(10.0, 0.1);
         for i in 0..=60 {
             let a = PI * i as f32 / 60.0;
             let p = at(&mesh, Vec3::new(a.cos(), 0.0, a.sin()) * 0.5);
             stroke.extend(&mesh, Mat3::IDENTITY, &preset, p, 1.0, |d| {
-                brush.apply(&atlas, Mat3::IDENTITY, &d, &RED, &mut target);
+                brush.apply(&atlas, &d, &mut target);
             });
         }
         for i in 2..58 {
@@ -596,7 +837,7 @@ mod tests {
         let atlas = SurfaceAtlas::new(mesh.clone(), 512, 512).unwrap();
         let mut target = TiledSurface::new(512, 512, 128);
         let start = at(&mesh, Vec3::new(0.45, 0.5, 0.45));
-        SurfaceBrush::default().apply(&atlas, Mat3::IDENTITY, &dab(start, 0.2), &RED, &mut target);
+        Painter::default().apply(&atlas, &dab(start, 0.2), &mut target);
         let e = 1.0e-4;
         for i in 0..14 {
             let s = 0.5 - 0.01 * i as f32;
@@ -629,11 +870,9 @@ mod tests {
         );
         let atlas = SurfaceAtlas::new(mesh.clone(), 64, 64).unwrap();
         let mut target = TiledSurface::new(64, 64, 32);
-        SurfaceBrush::default().apply(
+        Painter::default().apply(
             &atlas,
-            Mat3::IDENTITY,
             &dab(at(&mesh, Vec3::new(-0.5, 0.75, 0.0)), 0.1),
-            &RED,
             &mut target,
         );
         assert_eq!(target.surface().get_pixel(16, 8).unwrap()[3], 1.0);
@@ -681,9 +920,12 @@ mod tests {
         );
         let atlas = SurfaceAtlas::new(mesh.clone(), 32, 32).unwrap();
         let mut target = TiledSurface::new(32, 32, 32);
-        let mut half = dab(at(&mesh, Vec3::new(0.5, 0.5, 0.0)), 5.0);
-        half.opacity = 0.5;
-        SurfaceBrush::default().apply(&atlas, Mat3::IDENTITY, &half, &RED, &mut target);
+        let whole = dab(at(&mesh, Vec3::new(0.5, 0.5, 0.0)), 5.0);
+        let mut half = Painter {
+            opacity: Some(0.5),
+            ..Default::default()
+        };
+        half.apply(&atlas, &whole, &mut target);
         let max = target
             .surface()
             .pixels()
@@ -691,6 +933,104 @@ mod tests {
             .map(|p| p[3])
             .fold(0.0, f32::max);
         assert!((max - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn many_threads_find_exactly_the_texels_one_finds() {
+        let mesh = Arc::new(fixtures::sphere(0.5, 128, 80));
+        let atlas = SurfaceAtlas::new(mesh.clone(), 1024, 1024).unwrap();
+        let big = dab(at(&mesh, Vec3::new(0.2, 0.3, 0.4)), 0.4);
+        let mut brush = SurfaceBrush::default();
+        let together = brush.cover(&atlas, Mat3::IDENTITY, &big).to_vec();
+        assert!(together.len() > PARALLEL_WORK as usize);
+        let mut alone = std::collections::HashMap::new();
+        rasterize(
+            &atlas,
+            &brush.solver,
+            Mat3::IDENTITY,
+            &big,
+            brush.solver.faces(),
+            &mut |t| {
+                let best = alone.entry(t.index).or_insert(t.coverage);
+                *best = t.coverage.max(*best);
+            },
+        );
+        assert_eq!(alone.len(), together.len());
+        assert!(together.iter().all(|t| alone[&t.index] == t.coverage));
+    }
+
+    #[test]
+    fn mirrored_dabs_land_opposite_and_face_the_other_way() {
+        let mesh = fixtures::sphere(0.5, 64, 32);
+        let mut first = dab(at(&mesh, Vec3::new(0.3, 0.2, 0.35)), 0.05);
+        first.axis = Vec3::new(0.0, 1.0, 0.0);
+        let all = mirrored_dabs(&mesh, Mat3::IDENTITY, &first, [true, false, true]);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0], Some(first));
+        for (copy, sign) in all.iter().zip([
+            Vec3::ONE,
+            Vec3::new(-1.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+        ]) {
+            let copy = copy.unwrap();
+            assert!(copy.center.position.distance(first.center.position * sign) < 0.005);
+            assert_eq!(copy.mirrored, sign.x * sign.z < 0.0);
+        }
+    }
+
+    #[test]
+    fn a_turning_tip_waits_for_its_direction_and_then_follows_the_path() {
+        let mesh = fixtures::sphere(0.5, 64, 32);
+        let mut preset = preset(6.0, 0.25);
+        preset.dynamics.follow_path = true;
+        preset.dynamics.tip = BrushTip::Bristle;
+        let mut stroke = SurfaceStroke::new(Vec3::X);
+        let mut dabs = Vec::new();
+        let point = |i: i32| {
+            let a = i as f32 * 0.1;
+            at(&mesh, Vec3::new(a.sin(), 0.0, a.cos()) * 0.5)
+        };
+        stroke.extend(&mesh, Mat3::IDENTITY, &preset, point(0), 1.0, |d| {
+            dabs.push(d)
+        });
+        assert!(dabs.is_empty());
+        for i in 1..12 {
+            stroke.extend(&mesh, Mat3::IDENTITY, &preset, point(i), 1.0, |d| {
+                dabs.push(d)
+            });
+        }
+        assert!(dabs.len() > 10);
+        assert!(stroke.settle(&mesh, Mat3::IDENTITY, &preset).is_none());
+        for pair in dabs.windows(2) {
+            let step = (pair[1].center.position - pair[0].center.position).normalize();
+            assert!(pair[1].axis.dot(step) > 0.97, "{} {step}", pair[1].axis);
+        }
+        // A tap still leaves its mark.
+        let mut tap = SurfaceStroke::new(Vec3::X);
+        tap.extend(&mesh, Mat3::IDENTITY, &preset, point(0), 1.0, |_| panic!());
+        assert!(tap.settle(&mesh, Mat3::IDENTITY, &preset).is_some());
+    }
+
+    #[test]
+    fn a_clone_source_keeps_its_distance_from_the_brush() {
+        let mesh = fixtures::sphere(0.5, 64, 32);
+        let point = |a: f32, up: f32| at(&mesh, Vec3::new(a.sin(), up, a.cos()) * 0.5);
+        let along = |a: f32| Vec3::new(a.cos(), 0.0, -a.sin());
+        let mut tracker = SurfaceTracker::new(point(1.2, 0.0), along(1.2));
+        for i in 0..8 {
+            let a = i as f32 * 0.05;
+            let mut d = dab(point(a, 0.0), 0.05);
+            d.axis = along(a);
+            let source = tracker.follow(&mesh, Mat3::IDENTITY, &d);
+            let expected = point(1.2 + a, 0.0);
+            assert!(
+                source.center.position.distance(expected.position) < 0.01,
+                "{i}: {} {}",
+                source.center.position,
+                expected.position
+            );
+        }
     }
 
     #[test]
@@ -704,7 +1044,7 @@ mod tests {
             let built = start.elapsed();
             for radius in [0.02, 0.1, 0.4] {
                 let mut target = TiledSurface::new(1024, 1024, 128);
-                let mut brush = SurfaceBrush::default();
+                let mut brush = Painter::default();
                 let dabs: Vec<_> = (0..64)
                     .map(|i| {
                         let a = i as f32 * 0.09;
@@ -712,10 +1052,10 @@ mod tests {
                         dab(at(&mesh, p), radius)
                     })
                     .collect();
-                brush.apply(&atlas, Mat3::IDENTITY, &dabs[0], &RED, &mut target);
+                brush.apply(&atlas, &dabs[0], &mut target);
                 let start = Instant::now();
                 for d in &dabs {
-                    brush.apply(&atlas, Mat3::IDENTITY, d, &RED, &mut target);
+                    brush.apply(&atlas, d, &mut target);
                 }
                 println!(
                     "surface_dab,faces={name},radius={radius},ms_per_dab={:.4},atlas_build_ms={:.1}",

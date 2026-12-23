@@ -1,74 +1,55 @@
-//! Undo functionality for the painting pipeline
+//! Undo and redo for the painting pipeline.
 
-use std::collections::HashMap;
-
-use crate::tiles::{TileCoord, TiledSurface};
+use crate::blend::LayerBlend;
+use crate::layer::Arrangement;
+use crate::stroke_paint::ChangedBlock;
 
 use super::PaintingPipeline;
 
-/// An undo entry containing captured tile data before a stroke
-#[derive(Clone)]
-pub struct UndoEntry {
-    /// Stroke ID this entry corresponds to
-    pub stroke_id: u64,
-    /// Layer ID this stroke was painted on
-    pub layer_id: u32,
-    /// Captured tile data (tile coord -> pixel data)
-    pub tiles: HashMap<TileCoord, Vec<[f32; 4]>>,
+/// Most memory kept for undoing canvas work.
+const HISTORY_BYTES: usize = 512 * 1024 * 1024;
+
+/// One undoable step, holding what the canvas looked like on the other side.
+pub enum UndoEntry {
+    /// Changed pixels of one layer.
+    Pixels {
+        layer_id: u32,
+        blocks: Vec<ChangedBlock>,
+    },
+    /// Layers added, removed, moved or changed in their settings.
+    Layers(Arrangement),
+}
+
+impl UndoEntry {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Pixels { blocks, .. } => blocks.iter().map(|b| b.before.len() * 16).sum(),
+            Self::Layers(arrangement) => arrangement.bytes(),
+        }
+    }
+}
+
+/// A change to the canvas layers. Every one can be undone.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CanvasLayerOp {
+    /// An empty name picks one.
+    Add(String),
+    Remove(u32),
+    Duplicate(u32),
+    MergeDown(u32),
+    Rename(u32, String),
+    Reorder(u32, usize),
+    Visible(u32, bool),
+    Opacity(u32, f32),
+    Blend(u32, LayerBlend),
+    Lock(u32, bool),
+    AlphaLock(u32, bool),
 }
 
 impl PaintingPipeline {
-    /// Capture tile data before a dab modifies them (for undo support)
-    pub(crate) fn capture_tiles_for_dab(&mut self, center_x: f32, center_y: f32, radius: f32) {
-        if radius <= 0.0 {
-            return;
-        }
-
-        let Some(layer) = self.current_layer_id.and_then(|id| self.layers.layer(id)) else {
-            return;
-        };
-
-        let tile_size = layer.surface.tile_size() as f32;
-        let width = layer.surface.surface().width as f32;
-        let height = layer.surface.surface().height as f32;
-
-        // Calculate bounding box of the dab
-        let x_min = (center_x - radius).max(0.0);
-        let y_min = (center_y - radius).max(0.0);
-        let x_max = (center_x + radius).min(width);
-        let y_max = (center_y + radius).min(height);
-
-        if x_min >= x_max || y_min >= y_max {
-            return;
-        }
-
-        // Calculate affected tile range
-        let tile_x_start = (x_min / tile_size) as u32;
-        let tile_y_start = (y_min / tile_size) as u32;
-        let tile_x_end = (x_max / tile_size) as u32;
-        let tile_y_end = (y_max / tile_size) as u32;
-
-        // Capture any tiles not yet captured this stroke
-        for ty in tile_y_start..=tile_y_end {
-            for tx in tile_x_start..=tile_x_end {
-                let coord = TileCoord { x: tx, y: ty };
-                if !self.captured_tiles.contains(&coord) {
-                    // Capture tile data before modification from the active layer
-                    let tile_data = layer.surface.get_tile_data(coord);
-                    self.pending_undo_captures.insert(coord, tile_data);
-                    self.captured_tiles.insert(coord);
-                }
-            }
-        }
-    }
-
     /// Check if undo is available
     pub fn can_undo(&self) -> bool {
-        !self.is_stroking()
-            && self
-                .undo_stack
-                .last()
-                .is_some_and(|e| self.layers.layer(e.layer_id).is_some())
+        !self.is_stroking() && self.undo_stack.last().is_some_and(|e| self.applies(e))
     }
 
     /// Get the number of undo levels available
@@ -78,18 +59,14 @@ impl PaintingPipeline {
 
     /// Redo is unavailable while a live transaction owns its pixel baseline.
     pub fn can_redo(&self) -> bool {
-        !self.is_stroking()
-            && self
-                .redo_stack
-                .last()
-                .is_some_and(|e| self.layers.layer(e.layer_id).is_some())
+        !self.is_stroking() && self.redo_stack.last().is_some_and(|e| self.applies(e))
     }
 
     pub fn redo_count(&self) -> usize {
         self.redo_stack.len()
     }
 
-    /// Restore a committed stroke's captured preimage and retain its result for Redo.
+    /// Restore a committed step's captured preimage and retain its result for Redo.
     pub fn undo(&mut self) -> bool {
         self.exchange_history(false)
     }
@@ -99,35 +76,54 @@ impl PaintingPipeline {
         self.exchange_history(true)
     }
 
+    fn applies(&self, entry: &UndoEntry) -> bool {
+        match entry {
+            UndoEntry::Pixels { layer_id, .. } => self.layers.layer(*layer_id).is_some(),
+            UndoEntry::Layers(arrangement) => self.layers.accepts(arrangement),
+        }
+    }
+
     fn exchange_history(&mut self, redo: bool) -> bool {
         if self.is_stroking() {
             return false;
         }
         let stack = if redo {
-            &mut self.redo_stack
+            &self.redo_stack
         } else {
-            &mut self.undo_stack
-        };
-        let Some(entry) = stack.last() else {
-            return false;
+            &self.undo_stack
         };
         // Refusal leaves the cursor intact if an external layer edit removed the owner.
-        let Some(layer) = self.layers.layer_mut_for_paint(entry.layer_id) else {
+        if !stack.last().is_some_and(|e| self.applies(e)) {
             return false;
-        };
-        let inverse = UndoEntry {
-            stroke_id: entry.stroke_id,
-            layer_id: entry.layer_id,
-            tiles: entry
-                .tiles
-                .keys()
-                .map(|coord| (*coord, layer.surface.get_tile_data(*coord)))
-                .collect(),
-        };
-        for (coord, pixels) in &entry.tiles {
-            restore_tile(&mut layer.surface, *coord, pixels);
         }
-        stack.pop();
+        let entry = if redo {
+            self.redo_stack.pop()
+        } else {
+            self.undo_stack.pop()
+        }
+        .expect("checked above");
+        let inverse = match entry {
+            UndoEntry::Pixels { layer_id, blocks } => {
+                let surface = &mut self
+                    .layers
+                    .layer_mut_for_paint(layer_id)
+                    .expect("checked above")
+                    .surface;
+                let blocks = blocks
+                    .into_iter()
+                    .map(|block| {
+                        let before =
+                            surface.get_region_data(block.x, block.y, block.width, block.height);
+                        block.restore(surface);
+                        ChangedBlock { before, ..block }
+                    })
+                    .collect();
+                UndoEntry::Pixels { layer_id, blocks }
+            }
+            UndoEntry::Layers(arrangement) => {
+                UndoEntry::Layers(self.layers.exchange_arrangement(arrangement))
+            }
+        };
         if redo {
             self.undo_stack.push(inverse);
         } else {
@@ -135,34 +131,76 @@ impl PaintingPipeline {
         }
         true
     }
-}
 
-/// Restore a tile's pixel data from an undo entry on a specific surface
-pub(super) fn restore_tile(surface: &mut TiledSurface, coord: TileCoord, tile_data: &[[f32; 4]]) {
-    let tile_size = surface.tile_size();
-    let tile_start_x = coord.x * tile_size;
-    let tile_start_y = coord.y * tile_size;
-
-    let surface_width = surface.surface().width;
-    let surface_height = surface.surface().height;
-
-    // Calculate actual tile dimensions (may be smaller at edges)
-    let tile_width = tile_size.min(surface_width.saturating_sub(tile_start_x));
-    let tile_height = tile_size.min(surface_height.saturating_sub(tile_start_y));
-
-    // Write pixels back
-    let mut idx = 0;
-    for dy in 0..tile_height {
-        for dx in 0..tile_width {
-            if idx < tile_data.len() {
-                let x = tile_start_x + dx;
-                let y = tile_start_y + dy;
-                surface.surface_mut().set_pixel(x, y, tile_data[idx]);
-                idx += 1;
-            }
+    /// Keep a finished step. A step that changed nothing leaves Redo available.
+    pub(super) fn record(&mut self, entry: UndoEntry) {
+        self.redo_stack.clear();
+        self.undo_stack.push(entry);
+        let mut bytes: usize = self.undo_stack.iter().map(UndoEntry::bytes).sum();
+        while self.undo_stack.len() > self.max_undo_levels
+            || (bytes > HISTORY_BYTES && self.undo_stack.len() > 1)
+        {
+            bytes -= self.undo_stack.remove(0).bytes();
         }
     }
 
-    // Mark the tile as dirty for GPU upload
-    surface.mark_dirty(tile_start_x, tile_start_y);
+    /// Keep the changed blocks of a layer. Returns whether any pixel changed.
+    pub(super) fn record_pixels(&mut self, layer_id: u32, mut blocks: Vec<ChangedBlock>) -> bool {
+        let Some(layer) = self.layers.layer(layer_id) else {
+            return false;
+        };
+        blocks.retain(|b| layer.surface.get_region_data(b.x, b.y, b.width, b.height) != b.before);
+        let changed = !blocks.is_empty();
+        if changed {
+            self.record(UndoEntry::Pixels { layer_id, blocks });
+        }
+        changed
+    }
+
+    /// Change the layer stack as one undoable step.
+    pub fn edit_layers(&mut self, op: CanvasLayerOp) -> Result<bool, String> {
+        if self.is_stroking() {
+            return Err("Finish the stroke before changing layers".into());
+        }
+        let before = self.layers.edit(op)?;
+        let changed = before.is_some();
+        if let Some(before) = before {
+            self.record(UndoEntry::Layers(before));
+        }
+        Ok(changed)
+    }
+
+    /// Rework the active layer's pixels as one undoable step.
+    pub fn edit_pixels(
+        &mut self,
+        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
+    ) -> Result<bool, String> {
+        if self.is_stroking() {
+            return Err("Finish the stroke first".into());
+        }
+        let layer_id = self.layers.active_layer_id();
+        let layer = self
+            .layers
+            .layer_mut_for_paint(layer_id)
+            .ok_or("Select a layer first")?;
+        if layer.locked {
+            return Err("The active layer is locked".into());
+        }
+        if !layer.visible {
+            return Err("Show the active layer first".into());
+        }
+        let (width, height) = (
+            layer.surface.surface().width,
+            layer.surface.surface().height,
+        );
+        let before = layer.surface.surface().pixels().to_vec();
+        let pixels = layer.surface.surface_mut().pixels_mut();
+        change(pixels, width, height);
+        crate::pixel_filter::keep_valid(pixels, layer.alpha_lock.then_some(&before[..]));
+        let blocks = ChangedBlock::between(&before, pixels, width, height);
+        for b in &blocks {
+            layer.surface.mark_region_dirty(b.x, b.y, b.width, b.height);
+        }
+        Ok(self.record_pixels(layer_id, blocks))
+    }
 }

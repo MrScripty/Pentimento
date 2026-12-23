@@ -1,5 +1,5 @@
-/// Maximum canvas size (DCI 1K). Not a magic number - may change.
-pub const MAX_CANVAS_SIZE: u32 = 1048;
+/// Largest canvas or paint atlas side, in pixels.
+pub const MAX_CANVAS_SIZE: u32 = 4096;
 
 /// Coordinate scale factor (1/4 pixel precision).
 pub const COORD_SCALE: f32 = 4.0;
