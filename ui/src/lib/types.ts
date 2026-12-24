@@ -409,7 +409,7 @@ export type LayerBlendMode = 'Normal' | 'Multiply' | 'Screen' | 'Overlay' | 'Dar
     | 'Subtract' | 'Hue' | 'Saturation' | 'Color' | 'Luminosity';
 export type UvLayerPaintTarget = 'Color' | 'Mask';
 export interface UvLayerInfo { id:number; name:string; visible:boolean; opacity:number; locked:boolean; alpha_locked:boolean; is_active:boolean; blend_mode:LayerBlendMode; has_mask:boolean; mask_enabled:boolean; paint_target:UvLayerPaintTarget }
-export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; size:[number,number]; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
+export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; size:[number,number]; finer_levels?:boolean; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
 export type UvLayerCommand = 'Enable' | 'Undo' | 'Redo'
     | {SelectReceiver:{mesh_id:number}} | {Create:{name:string}} | {Duplicate:{layer_id:number}}
     | {Delete:{layer_id:number}} | {Select:{layer_id:number}} | {Rename:{layer_id:number;name:string}}
@@ -478,7 +478,7 @@ export interface PaintDynamics {
 }
 /** `height` is in centimetres; `level` brings the surface to it instead of adding it. */
 export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null; height: number | null; level: boolean }
-export type PaintHeightEdit = 'Clear' | { FromColor: { height: number } } | { Scale: { factor: number } } | { Smooth: { radius: number } };
+export type PaintHeightEdit = 'Clear' | 'FromSculpt' | { FromColor: { height: number } } | { Scale: { factor: number } } | { Smooth: { radius: number } };
 export type PaintFillArea = 'Similar' | 'Everything' | 'Face' | 'Part' | 'Island';
 export interface PaintFillSettings { area: PaintFillArea; tolerance: number; sample_all: boolean; radial: boolean; fade: boolean }
 export interface PaintToolSettings {

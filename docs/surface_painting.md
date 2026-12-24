@@ -81,7 +81,11 @@ Height shows as a normal map, worked out from its slope on the object
 (crates/painting/src/relief.rs), and is added to the normal map the object came with.
 Because it is a length, a bump looks equally steep however large its chart is, and the
 geometry and its outline do not change. A mesh without tangents gets them with its
-first relief. Export writes a 16-bit height image, whose middle gray is the surface,
+first relief. Adjust > Height from sculpted detail fills the layer with what the sculpted levels
+above the shown one add to it, so a light object can look like the full sculpt. Where
+the sculpt is finer than the texture, its height is averaged.
+
+Export writes a 16-bit height image, whose middle gray is the surface,
 and a 16-bit normal map with green pointing up the texture.
 
 ## Layers and size

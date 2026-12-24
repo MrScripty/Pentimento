@@ -214,11 +214,91 @@ impl Relief {
 
 /// Soften heights within each chart, then repeat its border around it.
 pub fn smooth(atlas: &SurfaceAtlas, heights: &mut [f32], radius: f32) {
+    let (width, height) = atlas.dimensions();
+    as_gray(heights, |gray| {
+        let within = crate::surface_fill::chart_coverage(atlas);
+        let blur = crate::pixel_filter::PixelFilter::Blur { radius };
+        crate::pixel_filter::apply(gray, width, height, blur, Some(&within));
+        crate::surface_fill::refresh_gutters(atlas, gray);
+    });
+}
+
+/// Heights of a finer surface as texels of the coarser one that shares its texture
+/// layout, one height for each vertex and three coordinates for each triangle.
+pub fn bake(
+    atlas: &SurfaceAtlas,
+    triangles: &[[u32; 3]],
+    uvs: &[[Vec2; 3]],
+    heights: &[f32],
+) -> Vec<f32> {
+    const JOB: usize = 1 << 16;
+    /// Triangles this small are averaged; picking single ones would show as grain.
+    const FINE: f32 = 0.125;
+    let (width, height) = atlas.dimensions();
+    let last = Vec2::new(width as f32 - 1.0, height as f32 - 1.0);
+    let count = triangles.len().min(uvs.len());
+    let found = threads::in_order(threads::for_work(count, JOB), count.div_ceil(JOB), |job| {
+        let mut found: Vec<(u32, f32, f32)> = Vec::new();
+        for i in job * JOB..((job + 1) * JOB).min(count) {
+            // Whole numbers are the centres of texels.
+            let [a, b, c] = uvs[i].map(|uv| uv * (last + 1.0) - 0.5);
+            let tall = triangles[i].map(|v| heights[v as usize]);
+            let area = (b - a).perp_dot(c - a);
+            if area == 0.0 || !area.is_finite() {
+                continue;
+            }
+            if area.abs() * 0.5 < FINE {
+                let at = ((a + b + c) / 3.0).round().clamp(Vec2::ZERO, last);
+                let mean = tall.iter().sum::<f32>() / 3.0;
+                let texel = at.y as u32 * width + at.x as u32;
+                found.push((texel, mean, area.abs()));
+            }
+            let low = (a.min(b).min(c) - EDGE).ceil().max(Vec2::ZERO);
+            let high = (a.max(b).max(c) + EDGE).floor().min(last);
+            for y in low.y as i64..=high.y as i64 {
+                for x in low.x as i64..=high.x as i64 {
+                    let at = Vec2::new(x as f32, y as f32) - a;
+                    let v = at.perp_dot(c - a) / area;
+                    let w = (b - a).perp_dot(at) / area;
+                    let u = 1.0 - v - w;
+                    if u.min(v).min(w) >= -EDGE {
+                        let value = tall[0] * u + tall[1] * v + tall[2] * w;
+                        // Counts only where nothing was averaged.
+                        found.push((y as u32 * width + x as u32, value, 1.0e-6));
+                    }
+                }
+            }
+        }
+        found
+    });
+    let mut sums = vec![[0.0f32; 2]; width as usize * height as usize];
+    for (texel, value, weight) in found.into_iter().flatten() {
+        let sum = &mut sums[texel as usize];
+        sum[0] += value * weight;
+        sum[1] += weight;
+    }
+    let mut baked: Vec<f32> = sums
+        .into_iter()
+        .map(|[sum, weight]| match weight > 0.0 {
+            true => valid_height(sum / weight),
+            false => 0.0,
+        })
+        .collect();
+    as_gray(&mut baked, |gray| {
+        crate::surface_fill::refresh_gutters(atlas, gray);
+    });
+    baked
+}
+
+/// Slack at the border of a triangle, for texels that lie exactly on it.
+const EDGE: f32 = 1.0e-3;
+
+/// Work on heights with a tool for opaque pixels.
+fn as_gray(heights: &mut [f32], change: impl FnOnce(&mut [[f32; 4]])) {
     let most = heights.iter().fold(0.0f32, |most, h| most.max(h.abs()));
     if most == 0.0 {
         return;
     }
-    // The filters work on opaque gray.
     let mut gray: Vec<[f32; 4]> = heights
         .iter()
         .map(|h| {
@@ -226,11 +306,7 @@ pub fn smooth(atlas: &SurfaceAtlas, heights: &mut [f32], radius: f32) {
             [v, v, v, 1.0]
         })
         .collect();
-    let (width, height) = atlas.dimensions();
-    let within = crate::surface_fill::chart_coverage(atlas);
-    let blur = crate::pixel_filter::PixelFilter::Blur { radius };
-    crate::pixel_filter::apply(&mut gray, width, height, blur, Some(&within));
-    crate::surface_fill::refresh_gutters(atlas, &mut gray);
+    change(&mut gray);
     for (h, v) in heights.iter_mut().zip(gray) {
         *h = (v[0] * 2.0 - 1.0) * most;
     }
@@ -504,5 +580,39 @@ mod tests {
         assert_eq!(level.over(1.0, 0.5), 0.75);
         assert_eq!(raise.over(f32::NAN, 1.0), 0.0);
         assert!(!is_valid(&[0.0, f32::INFINITY]));
+    }
+
+    #[test]
+    fn a_finer_surface_is_baked_where_it_lies() {
+        // One square in the texture, as two triangles and as a fine grid.
+        let positions = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let place = |p: Vec2| p * 0.75 + 0.125;
+        let uvs = positions.map(|p| place(p.truncate()));
+        let mesh = SurfaceMesh::new(&positions, &uvs, [0, 1, 2, 0, 2, 3].into_iter()).unwrap();
+        let atlas = SurfaceAtlas::new(Arc::new(mesh), 32, 32).unwrap();
+        let shape = |p: Vec2| p.x * 0.5 - p.y * 0.25;
+        for cells in [3u32, 200] {
+            let at = |v: u32| Vec2::new((v % (cells + 1)) as f32, (v / (cells + 1)) as f32);
+            let at = |v: u32| at(v) / cells as f32;
+            let count = (cells + 1) * (cells + 1);
+            let heights: Vec<f32> = (0..count).map(|v| shape(at(v))).collect();
+            let triangles: Vec<[u32; 3]> = (0..cells * cells)
+                .flat_map(|i| {
+                    let v = i / cells * (cells + 1) + i % cells;
+                    let up = v + cells + 1;
+                    [[v, v + 1, up + 1], [v, up + 1, up]]
+                })
+                .collect();
+            let uvs: Vec<_> = triangles.iter().map(|t| t.map(|v| place(at(v)))).collect();
+            let baked = bake(&atlas, &triangles, &uvs, &heights);
+            for (i, h) in baked.iter().enumerate() {
+                let uv = Vec2::new((i % 32) as f32 + 0.5, (i / 32) as f32 + 0.5) / 32.0;
+                let p = (uv - 0.125) / 0.75;
+                if p.min_element() >= 0.0 && p.max_element() <= 1.0 {
+                    assert!((h - shape(p)).abs() < 0.01, "{cells} {p} {h}");
+                }
+            }
+            assert_eq!(baked[0], 0.0);
+        }
     }
 }

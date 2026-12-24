@@ -138,6 +138,37 @@ pub(crate) fn lay_out_levels(
     Some(Ok(()))
 }
 
+/// Whether an object has sculpted levels above the shown one.
+pub(crate) fn has_finer_levels(world: &World, entity: Entity) -> bool {
+    let surface = world.get::<SculptSurface>(entity);
+    surface.is_some_and(|s| s.mesh().level() + 1 < s.mesh().level_count())
+}
+
+/// What the levels above the shown one add to it, as height for each texel.
+pub(crate) fn finer_height(
+    world: &World,
+    entity: Entity,
+    atlas: &SurfaceAtlas,
+) -> Result<Vec<f32>, String> {
+    let mesh = world
+        .get::<Mesh3d>(entity)
+        .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
+        .and_then(|asset| world.get::<SculptSurface>(entity)?.current(asset))
+        .ok_or("The shape of this object changed since it was sculpted.")?;
+    let fine = sculpting::levels::relief(mesh, mesh.level_count() - 1, mesh.level())
+        .map_err(|e| e.to_string())?;
+    let lower = &fine.lower;
+    if lower.uvs.is_empty() {
+        return Err("This object has no texture layout yet. Paint on it first.".into());
+    }
+    Ok(painting::relief::bake(
+        atlas,
+        &lower.triangles,
+        &lower.uvs,
+        &fine.heights,
+    ))
+}
+
 /// Make the object's paint match the layout of its current surface.
 pub(super) fn follow(world: &mut World) {
     let target = world

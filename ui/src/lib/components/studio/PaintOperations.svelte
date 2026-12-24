@@ -57,7 +57,7 @@
     $effect(() => { if (studio.exporting) { open = 'export'; studio.exporting = false; } });
     function adjust(key: string) {
         if (key === 'invert') { operate({ Filter: { filter: 'Invert' } }); return; }
-        if (key === 'flatten') { operate({ Height: { edit: 'Clear' } }); return; }
+        if (key === 'flatten' || key === 'sculpt') { operate({ Height: { edit: key === 'sculpt' ? 'FromSculpt' : 'Clear' } }); return; }
         values = Object.fromEntries([...filters, ...heights].find(f => f.key === key)!.controls.map(c => [c.key, c.start]));
         open = key;
     }
@@ -82,7 +82,7 @@
     ...(studio.onObject ? studio.catalog.surface_masks.map((m, i) => ({ value: m.kind as string | null, label: `${m.label}...`, line: i === 0 })) : []),
 ]} />
 <Menu actions label="Adjust" value={null} disabled={locked} onchange={key => adjust(key!)} options={[...filters.map(f => ({ value: f.key as string | null, label: `${f.label}...` })), { value: 'invert', label: 'Invert', line: true },
-    ...(studio.onObject ? [...heights.map((h, i) => ({ value: h.key as string | null, label: `${h.label}...`, line: i === 0 })), { value: 'flatten', label: 'Flatten height' }] : [])]} />
+    ...(studio.onObject ? [...heights.map((h, i) => ({ value: h.key as string | null, label: `${h.label}...`, line: i === 0 })), ...(object?.finer_levels ? [{ value: 'sculpt', label: 'Height from sculpted detail' }] : []), { value: 'flatten', label: 'Flatten height' }] : [])]} />
 <Menu actions label="Texture" value={null} disabled={locked} onchange={key => { if (key === 'export') open = 'export'; else operate({ Resize: { size: Number(key) } }); }} options={[
     { value: 'export' as string | null, label: 'Export images...' },
     ...(studio.onObject ? studio.catalog.texture_sizes.map((size, i) => ({ value: String(size) as string | null, label: `${object?.size?.[0] === size ? '✓ ' : ''}${size} × ${size} pixels`, line: i === 0, disabled: !object?.enabled || object.size[0] === size })) : []),

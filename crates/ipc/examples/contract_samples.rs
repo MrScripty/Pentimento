@@ -213,6 +213,7 @@ fn main() {
                         receiver: Some(12),
                         enabled: true,
                         size: [1024, 1024],
+                        finer_levels: true,
                         layers: vec![UvLayerInfo {
                             id: 3,
                             name: "Detail".into(),

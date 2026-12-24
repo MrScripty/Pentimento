@@ -361,6 +361,10 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
         if let Some(l) = r.uv_layers(id) {
             result.enabled = true;
             result.size = [l.document().width, l.document().height];
+            #[cfg(feature = "sculpting")]
+            {
+                result.finer_levels = crate::sculpt_mode::has_finer_levels(world, entity);
+            }
             result.layers = l
                 .document()
                 .layers
