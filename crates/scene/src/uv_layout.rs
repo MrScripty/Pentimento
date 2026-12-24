@@ -38,6 +38,10 @@ pub(crate) fn separate(
     if mapped.into_iter().any(Option::is_some) {
         return Err("This object's textures share overlapping UVs. Give it non-overlapping UVs to paint it.".into());
     }
+    #[cfg(feature = "sculpting")]
+    if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, (width, height)) {
+        return done;
+    }
     let layout = unwrap(&surface, width, height)
         .ok_or("This object's geometry is too fragmented to unwrap for painting.")?;
     let source = world

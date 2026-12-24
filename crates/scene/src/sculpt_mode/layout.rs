@@ -5,7 +5,7 @@
 //! follows the layout of the current surface: it is carried over once, and undoing
 //! the operation brings the earlier paint back unchanged.
 
-use super::SculptingData;
+use super::{SculptSurface, SculptingData};
 use crate::uv_layer_scene::PlacedPaint;
 use bevy::prelude::*;
 use painting::surface_fill::carry_map;
@@ -111,6 +111,31 @@ pub(super) fn lay_out(
         places,
     };
     Ok(Some((mesh, carried)))
+}
+
+/// Give an object with detail levels texture coordinates that all of them share, so
+/// that paint stays in place whichever is shown. `None` if it has no levels.
+pub(crate) fn lay_out_levels(
+    world: &mut World,
+    entity: Entity,
+    (width, height): (u32, u32),
+) -> Option<Result<(), String>> {
+    let handle = &world.get::<Mesh3d>(entity)?.0;
+    let asset = world.resource::<Assets<Mesh>>().get(handle)?;
+    let mesh = world.get::<SculptSurface>(entity)?.current(asset)?;
+    let lowest = mesh.lowest_level()?;
+    let laid_out = painted(lowest)
+        .and_then(|lowest| unwrap(&lowest, width, height))
+        .and_then(|layout| mesh.with_uvs_by_lowest_level(layout.uvs));
+    let Some(mesh) = laid_out else {
+        let message = "This object's geometry is too fragmented to unwrap for painting.";
+        return Some(Err(message.into()));
+    };
+    let asset = mesh.to_bevy_mesh();
+    let surface = SculptSurface::new(mesh, &asset);
+    let handle = world.resource_mut::<Assets<Mesh>>().add(asset);
+    world.entity_mut(entity).insert((Mesh3d(handle), surface));
+    Some(Ok(()))
 }
 
 /// Make the object's paint match the layout of its current surface.

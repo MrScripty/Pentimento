@@ -257,7 +257,7 @@ impl ObjectDocument {
     fn vertex_count(&self) -> usize {
         #[cfg(feature = "sculpting")]
         if let Some(SurfaceDocument(mesh)) = &self.surface {
-            return mesh.total_vertex_count();
+            return mesh.total_vertex_count() + mesh.level_records();
         }
         self.mesh.as_ref().map_or(0, |mesh| mesh.positions.len())
     }
