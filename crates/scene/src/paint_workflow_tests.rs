@@ -511,6 +511,49 @@ fn a_canvas_paints_every_object_it_covers() {
 }
 
 #[test]
+fn returning_to_the_canvas_returns_to_its_view() {
+    let mut s = Studio::new();
+    s.send(UiToBevy::SetEditMode {
+        mode: EditMode::Paint,
+    });
+    s.settle();
+    let to = |s: &mut Studio, target| {
+        s.paint(PaintCommand::SetTarget { target });
+        s.settle();
+    };
+    let orbit = |s: &mut Studio| {
+        let world = s.app.world_mut();
+        let camera = world.query::<&OrbitCamera>().single(world).unwrap();
+        (camera.calculate_position(), camera.target, camera.distance)
+    };
+    let turn = |s: &mut Studio| {
+        let world = s.app.world_mut();
+        let mut camera = world.query::<&mut OrbitCamera>().single_mut(world).unwrap();
+        camera.yaw += 1.2;
+        camera.pitch = 0.3;
+        camera.distance += 2.0;
+    };
+    to(&mut s, PaintTarget::Canvas);
+    let canvas = s.app.world().resource::<ActiveCanvasPlane>().entity;
+    let plane = s.app.world().get::<CanvasPlane>(canvas.unwrap()).unwrap();
+    let view = plane.paint_camera_pos.unwrap();
+    let center = plane.paint_camera_target.unwrap();
+    for _ in 0..2 {
+        to(&mut s, PaintTarget::DirectUv);
+        assert!(!s.app.world().resource::<ActiveCanvasPlane>().camera_locked);
+        turn(&mut s);
+        to(&mut s, PaintTarget::Canvas);
+        let (position, target, distance) = orbit(&mut s);
+        assert!(position.distance(view) < 1e-3);
+        let ahead = (target - view).normalize();
+        assert!(ahead.dot((center - view).normalize()) > 0.99999);
+        assert!(distance > center.distance(view), "turns about the objects");
+        let active = s.app.world().resource::<ActiveCanvasPlane>();
+        assert!(active.camera_locked && active.entity == canvas);
+    }
+}
+
+#[test]
 fn paint_mode_opens_ready_to_use_every_time() {
     let mut s = Studio::new();
     for visit in 1..=3 {

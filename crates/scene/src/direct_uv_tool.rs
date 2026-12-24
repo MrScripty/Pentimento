@@ -250,7 +250,11 @@ pub(crate) fn set_target(world: &mut World, target: PaintTarget) {
             return;
         }
     }
+    let from_surface = is_direct(world);
     restore_canvas(world);
+    if from_surface {
+        show_locked_canvas(world);
+    }
     carry_color(world, color);
     crate::brush_presets::clear_paint_selection(world);
     open_canvas(world);
@@ -266,6 +270,20 @@ fn carry_color(world: &mut World, color: Option<[f32; 4]>) {
         let _ = set_brush(world, brush);
     }
 }
+/// The view may have turned while painting in 3D. A canvas that holds the camera
+/// is painted from its own view.
+fn show_locked_canvas(world: &mut World) {
+    let plane = world
+        .get_resource::<crate::ActiveCanvasPlane>()
+        .filter(|a| a.camera_locked)
+        .and_then(|a| a.entity)
+        .and_then(|e| world.get::<crate::CanvasPlane>(e).cloned());
+    if let Some(plane) = plane {
+        for mut orbit in world.query::<&mut crate::OrbitCamera>().iter_mut(world) {
+            plane.show_in(&mut orbit);
+        }
+    }
+}
 /// The canvas route needs a canvas: use the one in the scene or lay out a new one.
 fn open_canvas(world: &mut World) {
     if world
@@ -274,19 +292,28 @@ fn open_canvas(world: &mut World) {
     {
         return;
     }
+    let locked = world.resource::<crate::ActiveCanvasPlane>().camera_locked;
     let existing = world
         .query::<(Entity, &crate::CanvasPlane)>()
         .iter(world)
         .max_by_key(|(_, plane)| plane.plane_id)
         .map(|(entity, _)| entity);
     if let Some(mut events) = world.get_resource_mut::<Messages<crate::CanvasPlaneEvent>>() {
-        events.write(match existing {
-            Some(entity) => crate::CanvasPlaneEvent::Select(entity),
-            None => crate::CanvasPlaneEvent::CreateInFrontOfCamera {
-                width: 1024,
-                height: 1024,
-            },
-        });
+        match existing {
+            Some(entity) => {
+                events.write(crate::CanvasPlaneEvent::Select(entity));
+                // Hold the camera at its view, as for a new one.
+                if !locked {
+                    events.write(crate::CanvasPlaneEvent::ToggleCameraLock);
+                }
+            }
+            None => {
+                events.write(crate::CanvasPlaneEvent::CreateInFrontOfCamera {
+                    width: 1024,
+                    height: 1024,
+                });
+            }
+        }
     }
 }
 /// Return saved view properties to their original owner, including ordinary mode exit.
