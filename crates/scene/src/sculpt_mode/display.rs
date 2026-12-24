@@ -23,6 +23,9 @@ pub(crate) struct SculptChunkDisplay;
 struct ShownChunk {
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// Its triangles lie in pairs that make four-sided faces, so a wireframe leaves
+    /// their diagonals out.
+    quads: bool,
 }
 
 /// Entities that currently show the surface.
@@ -108,6 +111,17 @@ impl ChunkDisplay {
     }
 }
 
+/// Draw the edges of faces or of triangles in a wireframe.
+fn outline_faces(entity: &mut EntityCommands, quads: bool) {
+    #[cfg(feature = "wireframe")]
+    match quads {
+        true => entity.insert(bevy::pbr::wireframe::WireframeTopology::Quads),
+        false => entity.remove::<bevy::pbr::wireframe::WireframeTopology>(),
+    };
+    #[cfg(not(feature = "wireframe"))]
+    let _ = (entity, quads);
+}
+
 /// Show the changed chunks of the sculpted surface.
 pub(super) fn show_sculpted_surface(
     state: Res<SculptState>,
@@ -136,7 +150,12 @@ pub(super) fn show_sculpted_surface(
             commands.entity(target).insert(RenderLayers::none());
         }
         for (id, changed) in mesh.take_changed_meshes() {
-            if let Some(shown) = display.chunks.get(&id) {
+            let quads = mesh.chunks[&id].mesh.has_quads();
+            if let Some(shown) = display.chunks.get_mut(&id) {
+                if shown.quads != quads {
+                    shown.quads = quads;
+                    outline_faces(&mut commands.entity(shown.entity), quads);
+                }
                 // The handle keeps the ID in use, so this cannot fail.
                 let _ = meshes.insert(shown.mesh.id(), changed);
                 continue;
@@ -151,10 +170,18 @@ pub(super) fn show_sculpted_surface(
             if let Some(layers) = &display.layers {
                 entity.insert(layers.clone());
             }
+            if quads {
+                outline_faces(&mut entity, true);
+            }
             let entity = entity.id();
             added.push(entity);
             let mesh = shown;
-            display.chunks.insert(id, ShownChunk { mesh, entity });
+            let shown = ShownChunk {
+                mesh,
+                entity,
+                quads,
+            };
+            display.chunks.insert(id, shown);
         }
         display.chunks.retain(|id, shown| {
             let kept = mesh.chunks.contains_key(id);

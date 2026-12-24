@@ -271,10 +271,17 @@ fn sculpt_history_message(world: &World) -> BevyToUi {
         .get_resource::<crate::SculptState>()
         .is_some_and(|s| s.active)
     {
-        if let Some(pipeline) = world
-            .get_resource::<crate::sculpt_mode::SculptingData>()
-            .and_then(|d| d.pipeline.as_ref())
-        {
+        let data = world.get_resource::<crate::sculpt_mode::SculptingData>();
+        if let Some(guides) = data.map(|d| &d.guides).filter(|g| g.is_drawing()) {
+            let (undo_strokes, redo_strokes) = guides.steps();
+            return BevyToUi::SculptHistoryChanged {
+                undo_strokes,
+                redo_strokes,
+                active: guides.is_stroke_active(),
+                notice: None,
+            };
+        }
+        if let Some(pipeline) = data.and_then(|d| d.pipeline.as_ref()) {
             let status = pipeline.history_status();
             return BevyToUi::SculptHistoryChanged {
                 undo_strokes: status.undo_strokes,

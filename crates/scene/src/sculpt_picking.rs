@@ -74,6 +74,24 @@ impl PointerView<'_> {
         point.is_finite().then_some((point, -forward))
     }
 
+    /// Length in the space of the object that covers `pixels` on screen at `at`.
+    pub fn length_of(&self, pixels: f32, at: Vec3) -> f32 {
+        let scale = self.transform.affine().matrix3.determinant().abs().cbrt();
+        let project = |point| {
+            self.camera
+                .world_to_viewport(self.camera_transform, point)
+                .ok()
+        };
+        let probe = at.distance(self.camera_transform.translation()).max(1e-3) * 0.01;
+        match (
+            project(at),
+            project(at + *self.camera_transform.right() * probe),
+        ) {
+            (Some(a), Some(b)) if a != b => probe * pixels / (a.distance(b) * scale),
+            _ => 0.0,
+        }
+    }
+
     /// Cursor distance between samples for a brush of `radius` mesh units at `at`.
     fn sample_pixels(&self, at: Vec3, radius: f32) -> f32 {
         let scale = self.transform.affine().matrix3.determinant().abs().cbrt();

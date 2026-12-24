@@ -66,16 +66,40 @@ Leaving sculpt mode abandons it.
   is 24 million faces.
 - **Remesh** rebuilds the surface on a grid from about the given number of faces. Overlapping
   parts become one, openings are closed.
+- **Remesh to quads** rebuilds the surface from about the given number of four-sided faces
+  whose edges follow its shape, see below. Parts and openings stay as they are. A part too
+  small for about a dozen such faces stays a few triangles.
 - **Reduce** collapses edges by quadric error. Borders and texture seams stay.
 - **Symmetrize** cuts the object at the plane and replaces one side by the mirrored other.
 - **Filters** smooth, sharpen, inflate, relax or roughen everything outside the mask.
 
-Remesh and Symmetrize give an object with paint or a base color texture a new texture layout
-in which every triangle has its own texels (`sculpt_mode/layout.rs`). All layers, masks and
-the texture are resampled once into it, from the nearest point of the surface before. Undoing
-the operation brings the earlier pixels back unchanged. Paint history starts fresh. An
-operation is refused if the new surface is too fragmented for one texture. Other maps of an
-imported material, such as normal maps, are not moved.
+Remesh, Remesh to quads and Symmetrize give an object with paint or a base color texture a
+new texture layout in which every triangle has its own texels (`sculpt_mode/layout.rs`). All
+layers, masks and the texture are resampled once into it, from the nearest point of the
+surface before. Undoing the operation brings the earlier pixels back unchanged. Paint
+history starts fresh. An operation is refused if the new surface is too fragmented for one
+texture. Other maps of an imported material, such as normal maps, are not moved.
+
+## Four-sided faces and guides
+
+Remesh to quads (`operations/flow`) turns the edges into the directions in which the surface
+bends, as strongly as **Follow curvature** says. With **Keep sharp edges**, rows of edges
+run along every edge sharper than 40 degrees; fine roughness does not count. **Smaller on
+bends** and **Smaller on the mask** shift faces to where they are needed; their number stays
+about the same.
+
+While **Draw guides** is on, strokes draw lines on the object instead of sculpting. A row of
+edges of the next remesh lies on each line, and the faces beside it turn along with it as far
+as **Guide reach** says. Strokes are smoothed lightly. They are mirrored like sculpt strokes,
+and a line drawn along the mirror plane is put exactly into it. Ctrl-drag removes the guides
+it touches. Undo and redo apply to the guides meanwhile; choosing a sculpt tool or starting a
+remesh ends the drawing. Guides stay with the object after sculpt mode, follow the surface
+when it is sculpted, and are saved with the project.
+
+The surface stays a triangle mesh in which some triangles are marked as halves of a
+four-sided face. The wireframe leaves out the edge between them. Moving vertices keeps the
+faces; a stroke that adds or removes triangles dissolves the faces it changes. Subdividing
+makes four such faces of each.
 
 ## Display
 

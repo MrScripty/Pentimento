@@ -448,7 +448,10 @@ export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMas
     | { Remesh: { faces: number } } | { Decimate: { ratio: number } }
     | { Symmetrize: { axis: SculptAxis; positive: boolean } }
     | { Filter: { filter: SculptFilter; amount: number } };
-export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null }
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; quads: number; guides: SculptGuideInfo }
+export interface SculptGuideInfo { count: number; drawing: boolean }
+export interface SculptFlowSettings { faces: number; curvature: number; adapt: number; sharp_edges: boolean; finer_in_mask: boolean; reach: number }
+export type SculptFlowCommand = 'RemoveLast' | 'ClearGuides' | { SetDrawing: { enabled: boolean } } | { Remesh: { settings: SculptFlowSettings } };
 export type SculptFalloff = 'Linear' | 'Smooth' | 'Sharp' | 'Constant' | 'Sphere';
 export interface SculptBrushSettings {
     tool: SculptTool;
@@ -492,7 +495,8 @@ export type SculptCommand =
     | { SetShading: { shading: SculptShading } }
     | { SetWireframe: { visible: boolean } }
     | 'ResetTool'
-    | { Operation: { operation: SculptOperation } };
+    | { Operation: { operation: SculptOperation } }
+    | { Flow: { command: SculptFlowCommand } };
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }

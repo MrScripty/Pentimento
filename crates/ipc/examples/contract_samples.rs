@@ -5,9 +5,9 @@ use pentimento_ipc::{
     MeshSelectionMode, Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
     PrimitiveType, SceneInfo, SceneObject, SculptAlpha, SculptBrushSettings, SculptCommand,
-    SculptDetail, SculptFalloff, SculptMeshInfo, SculptOperation, SculptShading, SculptTool,
-    SurfaceMaskSettings, Transform3D, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
-    UvLayerState, UvReceiverInfo,
+    SculptDetail, SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo,
+    SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SurfaceMaskSettings, Transform3D,
+    UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
 };
 use serde::Serialize;
 
@@ -210,6 +210,11 @@ fn main() {
                     vertices: 2_500_002,
                     masked: true,
                     busy: Some("Remeshing".into()),
+                    quads: 0,
+                    guides: SculptGuideInfo {
+                        count: 2,
+                        drawing: true,
+                    },
                 }),
             },
             BevyToUi::tool_catalog(true),
@@ -393,6 +398,14 @@ fn main() {
                 operation: SculptOperation::Remesh { faces: 200_000 },
             }),
             UiToBevy::SculptCommand(SculptCommand::ResetTool),
+            UiToBevy::SculptCommand(SculptCommand::Flow {
+                command: SculptFlowCommand::SetDrawing { enabled: true },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Flow {
+                command: SculptFlowCommand::Remesh {
+                    settings: SculptFlowSettings::default(),
+                },
+            }),
             UiToBevy::RequestBrushState,
             UiToBevy::SetUiInputCapture { keyboard: true },
             UiToBevy::GizmoCommand(GizmoCommand::SetMode(GizmoMode::Translate)),

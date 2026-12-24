@@ -9,7 +9,7 @@ try {
     const type = async (label, value) => { const input = page.getByRole('spinbutton', { name: `${label} value`, exact: true }); await input.fill(String(value)); await input.press('Enter'); };
     const choose = async (menu, option) => { await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).click(); await page.getByRole('option', { name: option, exact: true }).click(); };
     const history = (undo, redo, active = false) => receive('SculptHistoryChanged', { undo_strokes: undo, redo_strokes: redo, active, notice: null });
-    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, ...change } });
+    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, quads: 0, guides: { count: 0, drawing: false }, ...change } });
 
     await receive('SculptBrushStateChanged', { settings: null }); await enter('Sculpt');
     await page.getByText('This build has no sculpting engine.').waitFor();
@@ -46,7 +46,22 @@ try {
     await mesh({ masked: true }); await button('Grow').click(); assert.equal(await operation(), 'GrowMask');
     await choose('Filter', 'Roughen'); await type('Amount', 10); await button('Apply').click(); assert.deepEqual(await operation(), { Filter: { filter: 'Noise', amount: 0.1 } });
     await choose('Shading', 'Red wax'); assert.deepEqual(await sent(), { SetShading: { shading: 'Wax' } });
-    await page.getByRole('checkbox', { name: 'Show triangles' }).click(); assert.deepEqual(await sent(), { SetWireframe: { visible: true } });
+    await page.getByRole('checkbox', { name: 'Show edges' }).click(); assert.deepEqual(await sent(), { SetWireframe: { visible: true } });
+
+    // Four-sided faces and the guides for them.
+    const flow = async () => (await sent()).Flow.command;
+    await type('Quads', 4000); await type('Follow curvature', 80); await page.getByRole('checkbox', { name: 'Keep sharp edges' }).click();
+    await button('Remesh to quads').click();
+    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, curvature: 0.8, adapt: 0, sharp_edges: false, finer_in_mask: false, reach: 6 } } });
+    assert.equal(await button('Remove all guides').count(), 0);
+    await page.getByRole('checkbox', { name: 'Draw guides' }).click(); assert.deepEqual(await flow(), { SetDrawing: { enabled: true } });
+    await mesh({ masked: true, faces: 8010, quads: 4001, guides: { count: 2, drawing: true } });
+    await page.getByText('8,010 faces, 4,001 quads').waitFor(); await page.getByText('2 guides').waitFor();
+    assert.equal(await page.getByRole('checkbox', { name: 'Draw guides' }).getAttribute('aria-checked'), 'true');
+    await type('Guide reach', 9); await type('Smaller on bends', 30); await page.getByRole('checkbox', { name: 'Smaller on the mask' }).click(); await button('Remesh to quads').click();
+    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, curvature: 0.8, adapt: 0.3, sharp_edges: false, finer_in_mask: true, reach: 9 } } });
+    await button('Remove last guide').click(); assert.equal(await flow(), 'RemoveLast');
+    await button('Remove all guides').click(); assert.equal(await flow(), 'ClearGuides');
 
     // Tools that only move the surface have neither a direction nor smoothing.
     await reportSculpt({ ...sculptSettings, tool: 'Grab', autosmooth: 0 });

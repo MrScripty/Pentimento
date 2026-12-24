@@ -410,6 +410,10 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
             super::operations::start(world, operation);
             return;
         }
+        SculptCommand::Flow { command } => {
+            super::operations::apply_flow_command(world, command);
+            return;
+        }
         SculptCommand::SetAutoSmooth { .. } if stroking || state.deformation_type.is_anchored() => {
             let message = match stroking {
                 true => "Finish or cancel the active sculpt stroke before changing auto smoothing.",
@@ -425,7 +429,13 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
             }
             return;
         }
-        SculptCommand::SetTool { tool } => state.select_tool(engine_tool(tool)),
+        SculptCommand::SetTool { tool } => {
+            state.select_tool(engine_tool(tool));
+            // Choosing a tool means going on with it.
+            if !stroking && let Some(mut data) = world.get_resource_mut::<SculptingData>() {
+                data.guides.set_drawing(false);
+            }
+        }
         SculptCommand::ResetTool => {
             let tool = state.deformation_type;
             state.use_settings(ToolSettings::of(tool));

@@ -4,6 +4,7 @@
 //! - `native`: ordering of native input between sculpting and painting
 //! - `session`: entering, leaving, strokes and history
 //! - `display`: what the scene shows of the surface
+//! - `guides`: lines drawn on the object for a remesh to follow
 //! - `brush`: tool settings shared with the user interface
 //! - `operations`: changes of the whole object
 //! - `shading`: looks of the surface that replace its material on screen
@@ -11,6 +12,7 @@
 
 mod brush;
 mod display;
+mod guides;
 mod input;
 #[cfg(feature = "mesh_painting")]
 mod layout;
@@ -23,6 +25,8 @@ mod view;
 #[cfg(test)]
 mod brush_tests;
 #[cfg(test)]
+mod guide_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 pub(crate) use brush::{
@@ -30,6 +34,7 @@ pub(crate) use brush::{
     sculpt_snapshot,
 };
 pub(crate) use display::SculptChunkDisplay;
+pub(crate) use guides::SculptGuides;
 pub(crate) use operations::mesh_message;
 pub(crate) use session::SculptSurface;
 
@@ -118,6 +123,8 @@ pub struct SculptState {
     pub adjust_start_value: f32,
     /// A brush-adjustment confirmation owns its whole left-button press.
     pub suppress_left_until_release: bool,
+    /// How far from the pointer an active stroke removes guides, in mesh units
+    pub(crate) guide_reach: f32,
 }
 
 impl Default for SculptState {
@@ -154,6 +161,7 @@ impl Default for SculptState {
             adjust_start_cursor: None,
             adjust_start_value: 0.0,
             suppress_left_until_release: false,
+            guide_reach: 0.0,
         }
     }
 }
@@ -182,6 +190,8 @@ pub struct SculptingData {
     /// Texture layouts of this session's surfaces.
     #[cfg(feature = "mesh_painting")]
     pub(crate) layouts: layout::Layouts,
+    /// Lines drawn on the object.
+    pub(crate) guides: guides::GuideSession,
     /// The surface the target's mesh asset shows, if it is known.
     pub(crate) published: Option<ChunkedMesh>,
     /// Counts published geometry changes, so derived values know when to refresh.
@@ -302,6 +312,7 @@ impl Plugin for SculptModePlugin {
                     #[cfg(feature = "mesh_painting")]
                     layout::follow,
                     display::show_sculpted_surface,
+                    guides::show_guides,
                     operations::report_mesh,
                     view::render_sculpt_brush_gizmo,
                 )
@@ -325,6 +336,7 @@ pub(crate) fn headless(app: &mut App) {
                 native::handle_sculpt_events,
                 layout::follow,
                 display::show_sculpted_surface,
+                guides::show_guides,
             )
                 .chain(),
         );

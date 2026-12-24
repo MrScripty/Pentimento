@@ -5,9 +5,13 @@ use super::{SculptState, SculptingData};
 use crate::OutboundUiMessages;
 use bevy::prelude::*;
 use pentimento_ipc::{
-    BevyToUi, SculptAxis, SculptFilter, SculptMeshInfo, SculptOperation as Request,
+    BevyToUi, SculptAxis, SculptFilter, SculptFlowCommand, SculptFlowSettings, SculptMeshInfo,
+    SculptOperation as Request,
 };
-use sculpting::{ChunkedMesh, Filter, MaskOperation, Operation, OperationError};
+use sculpting::{
+    ChunkedMesh, FLOW_FACES, Filter, FlowSettings, GuideCurve, MaskOperation, Operation,
+    OperationError,
+};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
@@ -24,14 +28,34 @@ struct Made {
 
 type Outcome = Result<Made, OperationError>;
 
+/// What the background thread does to the surface.
+enum Task {
+    Plain(Operation),
+    /// Four-sided faces along the shape and the guides.
+    Flow(FlowSettings, Vec<GuideCurve>),
+}
+
+impl Task {
+    fn apply(&self, mesh: &ChunkedMesh) -> Result<ChunkedMesh, OperationError> {
+        match self {
+            Self::Plain(operation) => operation.apply(mesh),
+            Self::Flow(settings, guides) => sculpting::flow(mesh, settings, guides),
+        }
+    }
+
+    /// Whether the result has no usable texture coordinates.
+    fn replaces(&self) -> bool {
+        matches!(
+            self,
+            Self::Flow(..) | Self::Plain(Operation::Remesh { .. } | Operation::Symmetrize { .. })
+        )
+    }
+}
+
 /// Perform an operation. With `texture`, a size and a number for a new layout, the
 /// result can be painted wherever the surface was.
-fn perform(
-    operation: Operation,
-    mesh: &ChunkedMesh,
-    texture: Option<((u32, u32), u32)>,
-) -> Outcome {
-    let made = operation.apply(mesh)?;
+fn perform(task: &Task, mesh: &ChunkedMesh, texture: Option<((u32, u32), u32)>) -> Outcome {
+    let made = task.apply(mesh)?;
     #[cfg(feature = "mesh_painting")]
     if let Some((size, layout)) = texture
         && let Some((mesh, carried)) =
@@ -124,10 +148,60 @@ fn new_texture(world: &mut World) -> Option<((u32, u32), u32)> {
 /// Begin an operation asked for by a user interface.
 pub(super) fn start(world: &mut World, request: Request) {
     let (title, operation) = describe(request);
+    begin(world, title, Task::Plain(operation));
+}
+
+/// Apply a command about four-sided faces or the guides for them.
+pub(super) fn apply_flow_command(world: &mut World, command: SculptFlowCommand) {
+    let active = world
+        .get_resource::<SculptState>()
+        .is_some_and(|s| s.active);
+    let Some(data) = world.get_resource_mut::<SculptingData>() else {
+        return;
+    };
+    let data = data.into_inner();
+    if !active {
+        return refuse(world, "Enter sculpt mode to draw guides or remesh.".into());
+    }
+    let guides = &mut data.guides;
+    let stroking = data.pipeline.as_ref().is_some_and(|p| p.is_stroke_active());
+    if stroking || guides.is_stroke_active() {
+        let message = "Finish the stroke before changing the guides or the object.";
+        return refuse(world, message.into());
+    }
+    match command {
+        SculptFlowCommand::SetDrawing { enabled } => guides.set_drawing(enabled),
+        SculptFlowCommand::RemoveLast => guides.remove_last(),
+        SculptFlowCommand::ClearGuides => guides.clear(),
+        SculptFlowCommand::Remesh { settings } => {
+            let numbers = [settings.curvature, settings.adapt, settings.reach];
+            if !numbers.iter().all(|n| n.is_finite()) {
+                return refuse(world, "The settings for remeshing are invalid.".into());
+            }
+            let curves = guides.curves(settings.reach.clamp(0.0, 50.0));
+            begin(world, "Remeshing to quads", flow_task(settings, curves));
+        }
+    }
+}
+
+fn flow_task(settings: SculptFlowSettings, guides: Vec<GuideCurve>) -> Task {
+    let faces = settings.faces as usize;
+    let settings = FlowSettings {
+        faces: faces.clamp(*FLOW_FACES.start(), *FLOW_FACES.end()),
+        curvature: settings.curvature.clamp(0.0, 1.0),
+        adapt: settings.adapt.clamp(0.0, 1.0),
+        finer_in_mask: settings.finer_in_mask,
+        sharp_edges: settings.sharp_edges,
+    };
+    Task::Flow(settings, guides)
+}
+
+fn begin(world: &mut World, title: &'static str, task: Task) {
     let Some(data) = world.get_resource::<SculptingData>() else {
         return;
     };
-    let stroking = data.pipeline.as_ref().is_some_and(|p| p.is_stroke_active());
+    let stroking = data.pipeline.as_ref().is_some_and(|p| p.is_stroke_active())
+        || data.guides.is_stroke_active();
     let Some(mesh) = data.chunked_mesh.clone() else {
         return refuse(world, "Enter sculpt mode to use this operation.".into());
     };
@@ -142,21 +216,17 @@ pub(super) fn start(world: &mut World, request: Request) {
         return refuse(world, message);
     }
     let started = Instant::now();
-    // These leave no usable texture coordinates.
-    let replaces = matches!(
-        operation,
-        Operation::Remesh { .. } | Operation::Symmetrize { .. }
-    );
+    let replaces = task.replaces();
     let texture = if replaces { new_texture(world) } else { None };
     if mesh.total_face_count() <= QUICK_FACES && !replaces {
-        return complete(world, title, started, perform(operation, &mesh, texture));
+        return complete(world, title, started, perform(&task, &mesh, texture));
     }
     let (sender, result) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("sculpt operation".into())
         .spawn(move || {
             // Nobody listens any more if sculpt mode ended meanwhile.
-            let _ = sender.send(perform(operation, &mesh, texture));
+            let _ = sender.send(perform(&task, &mesh, texture));
         });
     match spawned {
         Ok(_) => {
@@ -166,6 +236,8 @@ pub(super) fn start(world: &mut World, request: Request) {
                 started,
                 result: Mutex::new(result),
             });
+            // Undo is for the operation now.
+            data.guides.set_drawing(false);
         }
         Err(error) => refuse(world, format!("Cannot start the operation: {error}")),
     }
@@ -230,6 +302,8 @@ fn describe_mesh(
         vertices: mesh.total_vertex_count(),
         masked: mesh.is_masked(),
         busy: data.running.as_ref().map(|running| running.title.into()),
+        quads: mesh.quad_count(),
+        guides: data.guides.info(),
     })
 }
 
@@ -241,8 +315,9 @@ pub(crate) fn mesh_message(world: &World) -> Option<BevyToUi> {
     Some(BevyToUi::SculptMeshChanged { mesh })
 }
 
-/// What the last description was made from: object, revision, operation running.
-type Described = (Option<Entity>, u64, bool);
+/// What the last description was made from: object, revision, operation running,
+/// revision of the guides.
+type Described = (Option<Entity>, u64, bool, u64);
 
 /// Tell the user interfaces when the described object changed.
 pub(super) fn report_mesh(
@@ -254,7 +329,12 @@ pub(super) fn report_mesh(
 ) {
     // Counting visits every chunk, so look only when something could be different.
     let target = state.target_entity.filter(|_| state.active);
-    let key = (target, data.geometry_revision, data.running.is_some());
+    let key = (
+        target,
+        data.geometry_revision,
+        data.running.is_some(),
+        data.guides.revision(),
+    );
     if last.0 == Some(key) || state.current_stroke_id.is_some() {
         return;
     }

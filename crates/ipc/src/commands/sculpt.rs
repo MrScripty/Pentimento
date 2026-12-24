@@ -2,6 +2,7 @@
 //!
 //! The tool catalog lives here, so every frontend shows the same tools, names and
 //! explanations and none of them invents a tool the engine does not have.
+use super::{SculptFlowCommand, SculptGuideInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -389,6 +390,10 @@ pub enum SculptCommand {
     Operation {
         operation: SculptOperation,
     },
+    /// Four-sided faces that follow the shape, and the guides for them.
+    Flow {
+        command: SculptFlowCommand,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -442,4 +447,9 @@ pub struct SculptMeshInfo {
     pub masked: bool,
     /// Long operation in progress; strokes wait for it.
     pub busy: Option<String>,
+    /// Four-sided faces, each made of two of `faces`.
+    #[serde(default)]
+    pub quads: usize,
+    #[serde(default)]
+    pub guides: SculptGuideInfo,
 }

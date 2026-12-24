@@ -1,7 +1,8 @@
 //! Entering and leaving sculpt mode, strokes and history.
 
 use super::brush::{configure_brush, configure_detail, configured_sculpt_preset};
-use super::input::stroke_modifiers;
+use super::guides::{GuideSession, SculptGuides};
+use super::input::{sampled_radius, stroke_modifiers};
 use super::{BrushAdjustMode, SculptEvent, SculptState, SculptingData};
 use crate::OutboundUiMessages;
 use crate::camera::MainCamera;
@@ -68,6 +69,9 @@ pub(super) fn drop_outdated_surfaces(
         }
     }
 }
+
+/// How close the pointer has to come to a guide to remove it.
+const ERASER_PIXELS: f32 = 12.0;
 
 /// Prepare sculpting of an object without changing anything.
 fn open_session(
@@ -162,6 +166,7 @@ fn finish_stroke(
     let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
         return;
     };
+    data.guides.finish(mesh, state.symmetry);
     if !pipeline.is_stroke_active() {
         return;
     }
@@ -215,6 +220,14 @@ fn local_input(data: &SculptingData, world_pos: Vec3, normal: Vec3, pressure: f3
     }
 }
 
+/// The pointer returned to the surface: do not work or draw the gap before.
+fn lift_stroke(data: &mut SculptingData, position: Vec3) {
+    data.guides.lift();
+    if let Some(pipeline) = &mut data.pipeline {
+        pipeline.lift_stroke_to(position);
+    }
+}
+
 /// Run one sample of the active stroke through the pipeline. A rejected stroke is
 /// rolled back, reported and closed.
 fn apply_stroke_input(
@@ -223,6 +236,9 @@ fn apply_stroke_input(
     data: &mut SculptingData,
     outbound: &mut OutboundUiMessages,
 ) {
+    if data.guides.extend(input, state.guide_reach) {
+        return;
+    }
     let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
         return;
     };
@@ -266,7 +282,12 @@ pub(super) fn apply_sculpt_event(
     mut paint_events: MessageWriter<crate::PaintEvent>,
     mut active_canvas: ResMut<crate::ActiveCanvasPlane>,
     mut outbound: ResMut<OutboundUiMessages>,
-    mesh_query: Query<(&Mesh3d, &GlobalTransform, Option<&SculptSurface>)>,
+    mesh_query: Query<(
+        &Mesh3d,
+        &GlobalTransform,
+        Option<&SculptSurface>,
+        Option<&SculptGuides>,
+    )>,
     mut meshes: ResMut<Assets<Mesh>>,
     material_query: Query<&MeshMaterial3d<StandardMaterial>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -286,7 +307,7 @@ pub(super) fn apply_sculpt_event(
                 && let Ok((camera, camera_transform)) = native_camera.single()
                 && let Some(mesh) = &sculpting_data.chunked_mesh
                 && let Some(target) = sculpt_state.target_entity
-                && let Ok((_, transform, _)) = mesh_query.get(target)
+                && let Ok((_, transform, ..)) = mesh_query.get(target)
             {
                 let view = PointerView {
                     camera,
@@ -341,7 +362,7 @@ pub(super) fn apply_sculpt_event(
                 ) else {
                     continue;
                 };
-                let Some((_, transform, _)) = sculpt_state
+                let Some((_, transform, ..)) = sculpt_state
                     .target_entity
                     .and_then(|e| mesh_query.get(e).ok())
                 else {
@@ -359,7 +380,8 @@ pub(super) fn apply_sculpt_event(
                 sculpt_state.approach = None;
                 native_stroke.1 = Some(*stroke_id);
                 let grab = sculpt_state.deformation_type.moves_freely()
-                    && !stroke_modifiers(keys.as_deref()).smooth;
+                    && !stroke_modifiers(keys.as_deref()).smooth
+                    && !sculpting_data.guides.is_drawing();
                 sculpt_state.trace = Some(StrokeTrace::new(
                     *stroke_id,
                     *cursor,
@@ -397,7 +419,7 @@ pub(super) fn apply_sculpt_event(
                 else {
                     continue;
                 };
-                let (Ok((camera, camera_transform)), Some((_, transform, _))) = (
+                let (Ok((camera, camera_transform)), Some((_, transform, ..))) = (
                     native_camera.single(),
                     sculpt_state
                         .target_entity
@@ -411,7 +433,8 @@ pub(super) fn apply_sculpt_event(
                     transform,
                 };
                 // Every sample sees the surface as the previous one left it.
-                for cursor in trace.path(*position, &view, sculpt_state.brush_radius) {
+                let radius = sampled_radius(&sculpt_state, &sculpting_data);
+                for cursor in trace.path(*position, &view, radius) {
                     let Some(mesh) = &sculpting_data.chunked_mesh else {
                         break;
                     };
@@ -420,10 +443,8 @@ pub(super) fn apply_sculpt_event(
                     };
                     let input =
                         local_input(&sculpting_data, sample.world_pos, sample.normal, *pressure);
-                    if sample.landed
-                        && let Some(pipeline) = &mut sculpting_data.pipeline
-                    {
-                        pipeline.lift_stroke_to(input.position);
+                    if sample.landed {
+                        lift_stroke(&mut sculpting_data, input.position);
                     }
                     apply_stroke_input(
                         input,
@@ -534,8 +555,19 @@ pub(super) fn apply_sculpt_event(
                     mesh_query
                         .get(*entity)
                         .map_err(|_| "The sculpt target has no available mesh transform.".into())
-                        .and_then(|(handle, transform, saved)| {
-                            open_session(*entity, handle, transform, saved, &meshes, &sculpt_state)
+                        .and_then(|(handle, transform, saved, guides)| {
+                            let session = open_session(
+                                *entity,
+                                handle,
+                                transform,
+                                saved,
+                                &meshes,
+                                &sculpt_state,
+                            );
+                            session.map(|session| SculptingData {
+                                guides: GuideSession::starting_with(guides),
+                                ..session
+                            })
                         })
                 };
                 let session = match session {
@@ -586,6 +618,10 @@ pub(super) fn apply_sculpt_event(
                 session
                     .display
                     .close(sculpt_state.target_entity, &mut commands);
+                session.guides.close(&mut commands);
+                if let Some(target) = sculpt_state.target_entity {
+                    session.guides.store(target, &mut commands);
+                }
                 publish_session(
                     session,
                     sculpt_state.target_entity,
@@ -627,6 +663,24 @@ pub(super) fn apply_sculpt_event(
                 );
 
                 let input = local_input(&sculpting_data, *world_pos, *normal, *pressure);
+                if sculpting_data.guides.is_drawing() {
+                    let transform = sculpt_state.target_entity.map(|e| mesh_query.get(e));
+                    let reach = match (native_camera.single(), transform) {
+                        (Ok((camera, camera_transform)), Some(Ok((_, transform, ..)))) => {
+                            let view = PointerView {
+                                camera,
+                                camera_transform,
+                                transform,
+                            };
+                            view.length_of(ERASER_PIXELS, *world_pos)
+                        }
+                        _ => 0.0,
+                    };
+                    sculpt_state.guide_reach = reach;
+                    let erase = stroke_modifiers(keys.as_deref()).invert;
+                    sculpting_data.guides.begin(input, erase, reach);
+                    continue;
+                }
                 let mesh_id = sculpting_data.mesh_id;
                 if let Some(pipeline) = &mut sculpting_data.pipeline {
                     configure_brush(&sculpt_state, pipeline);
@@ -639,9 +693,7 @@ pub(super) fn apply_sculpt_event(
             }
             SculptEvent::StrokeLand { world_pos } => {
                 let input = local_input(&sculpting_data, *world_pos, Vec3::Y, 1.);
-                if let Some(pipeline) = &mut sculpting_data.pipeline {
-                    pipeline.lift_stroke_to(input.position);
-                }
+                lift_stroke(&mut sculpting_data, input.position);
             }
             SculptEvent::StrokeMove {
                 world_pos,
@@ -658,6 +710,7 @@ pub(super) fn apply_sculpt_event(
                 sculpt_state.last_world_pos = None;
             }
             SculptEvent::StrokeCancel => {
+                sculpting_data.guides.cancel();
                 if let Some(stroke_id) = sculpt_state.current_stroke_id.take() {
                     info!("Sculpt stroke cancelled: id={}", stroke_id);
 
@@ -696,6 +749,13 @@ pub(super) fn apply_sculpt_event(
             }
             SculptEvent::Undo | SculptEvent::Redo => {
                 if !sculpt_state.active || sculpting_data.running.is_some() {
+                    continue;
+                }
+                if sculpting_data.guides.is_drawing() {
+                    if !sculpting_data.guides.is_stroke_active() {
+                        let redo = matches!(event, SculptEvent::Redo);
+                        sculpting_data.guides.restore(redo);
+                    }
                     continue;
                 }
                 let SculptingData {

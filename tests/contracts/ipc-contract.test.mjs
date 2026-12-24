@@ -133,6 +133,7 @@ function assertBevyToUiMessage(message) {
     case 'SculptMeshChanged':
       assert.equal(message.data.mesh.faces, 5_000_000);
       assert.equal(message.data.mesh.busy, 'Remeshing');
+      assert.deepEqual(message.data.mesh.guides, { count: 2, drawing: true });
       return;
     case 'ToolCatalog':
       for (const tool of [...message.data.paint_tools, ...message.data.sculpt_tools]) {
@@ -204,7 +205,7 @@ function assertUiToBevyMessage(message) {
     case 'SculptCommand':
       if (typeof message.data === 'string') { assert.ok(['Undo', 'Redo', 'ResetTool'].includes(message.data)); return; }
       assert.equal(typeof message.data, 'object');
-      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation'].includes(Object.keys(message.data)[0]));
+      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation', 'Flow'].includes(Object.keys(message.data)[0]));
       return;
     case 'RequestBrushState':
       assert.equal(message.data, undefined);
