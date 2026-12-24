@@ -16,9 +16,6 @@
 {#snippet button(label: string, on: boolean, work: () => void)}
     <button type="button" class="action" disabled={!on} onclick={work}>{label}</button>
 {/snippet}
-{#if modeling.last}
-    <Section title={labels[Object.keys(modeling.last)[0]] ?? 'Last operation'} note="last operation"><LastOperation operation={modeling.last} /></Section>
-{/if}
 <Section title="Selection">
     <dl>{#each names as name, i}<dt>{name}</dt><dd>{count.format(studio.picked[i])} of {count.format(modeling.totals[i])}</dd>{/each}</dl>
     <div class="grid">
@@ -60,6 +57,10 @@
         {@render button('Face outside', faces, () => act('FaceOutside'))}
     </div>
 </Section>
+<!-- At the end, so that the buttons above keep their places. -->
+{#if modeling.last}
+    <Section title={labels[Object.keys(modeling.last)[0]] ?? 'Last operation'} note="last operation"><LastOperation operation={modeling.last} /></Section>
+{/if}
 <style>
     .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
     .pair { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px; }
