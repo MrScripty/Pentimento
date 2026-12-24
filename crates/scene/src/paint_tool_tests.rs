@@ -114,6 +114,22 @@ fn eraser_smudge_and_clone_work_on_the_surface() {
 }
 
 #[test]
+fn a_tool_that_finds_no_paint_on_the_layer_says_so() {
+    let mut f = Fixture::painting();
+    f.click(400.0);
+    let told = |f: &Fixture| f.errors().iter().any(|e| e.contains("has no paint here"));
+    for tool in [PaintTool::Burn, PaintTool::Blur, PaintTool::Smudge] {
+        f.tool(tool);
+        f.click(400.0);
+        assert!(!told(&f), "{tool:?} on paint");
+    }
+    f.tool(PaintTool::Burn);
+    f.click(600.0);
+    assert!(told(&f), "{:?}", f.errors());
+    assert_eq!(f.at(600.0), [0.0; 4]);
+}
+
+#[test]
 fn mirrored_and_straight_strokes_reach_where_they_should() {
     let mut f = Fixture::painting();
     f.command(PaintCommand::SetSymmetry {

@@ -122,7 +122,7 @@ impl Default for SculptState {
             active: false,
             target_entity: None,
             deformation_type: DeformationType::Push,
-            brush_radius: 0.5,
+            brush_radius: 0.2,
             brush_strength: preset.strength,
             brush_hardness: preset.hardness,
             brush_autosmooth: None,

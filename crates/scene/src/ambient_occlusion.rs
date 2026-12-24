@@ -76,7 +76,9 @@ fn update_ambient_occlusion(
                     quality_level: quality,
                     constant_object_thickness: settings.constant_object_thickness,
                     ..default()
-                });
+                })
+                // It cannot run with multisampling, which smooths edges otherwise.
+                .insert((Msaa::Off, bevy::anti_alias::fxaa::Fxaa::default()));
 
             info!(
                 "SSAO enabled: quality={:?}, thickness={}",
@@ -87,7 +89,8 @@ fn update_ambient_occlusion(
             if ssao_query.contains(camera_entity) {
                 commands
                     .entity(camera_entity)
-                    .remove::<ScreenSpaceAmbientOcclusion>();
+                    .remove::<(ScreenSpaceAmbientOcclusion, bevy::anti_alias::fxaa::Fxaa)>()
+                    .insert(Msaa::default());
                 info!("SSAO disabled");
             }
         }

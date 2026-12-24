@@ -3936,6 +3936,7 @@ fn egui_sculpt_settings_during_active_stroke_preserve_cancel_and_history_ownersh
     let (mut f, entity) = egui_sculpt_fixture();
     let before = sculpt_mesh(&f, entity);
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
+        pressure: 1.0,
         world_pos: Vec3::Z,
         normal: Vec3::Z,
         stroke_id: 811,
@@ -4433,6 +4434,7 @@ fn egui_sculpt_fixture() -> (Fixture, Entity) {
         ],
     );
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
+        pressure: 1.0,
         world_pos: Vec3::Z,
         normal: Vec3::Z,
         stroke_id: 810,
@@ -4993,6 +4995,7 @@ fn egui_sculpt_cancel_history_and_mode_exit_apply_in_native_order() {
         .resource_mut::<ButtonInput<MouseButton>>()
         .press(MouseButton::Left);
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
+        pressure: 1.0,
         world_pos: Vec3::Z,
         normal: Vec3::Z,
         stroke_id: 811,
@@ -5180,6 +5183,7 @@ fn egui_sculpt_rejected_enter_drops_native_pointer_suffix() {
 fn egui_sculpt_idle_native_frames_do_not_close_public_event_strokes() {
     let (mut f, _) = egui_sculpt_fixture();
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
+        pressure: 1.0,
         world_pos: Vec3::Z,
         normal: Vec3::Z,
         stroke_id: 812,

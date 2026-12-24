@@ -197,7 +197,7 @@ fn leave(world: &mut World, mode: EditMode) {
 }
 
 /// Sculpting and mesh editing work on one object: the selected one, the one last
-/// painted, or the only one there is.
+/// painted, or the one nearest to the middle of the view.
 #[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
 fn mesh_to_edit(world: &mut World) -> Result<Entity, String> {
     let selected: Vec<_> = world
@@ -231,8 +231,26 @@ fn mesh_to_edit(world: &mut World) -> Result<Entity, String> {
     match objects[..] {
         [entity] => Ok(entity),
         [] => Err("Add an object to the scene first.".into()),
-        _ => Err("Click an object to select it, then choose this mode again.".into()),
+        _ => nearest_to_view_center(world, &objects)
+            .ok_or_else(|| "Click an object to select it, then choose this mode again.".into()),
     }
+}
+
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
+fn nearest_to_view_center(world: &mut World, objects: &[Entity]) -> Option<Entity> {
+    let view = *world
+        .query_filtered::<&GlobalTransform, With<crate::MainCamera>>()
+        .single(world)
+        .ok()?;
+    objects
+        .iter()
+        .filter_map(|&entity| {
+            let offset = world.get::<GlobalTransform>(entity)?.translation() - view.translation();
+            let ahead = offset.normalize_or_zero().dot(*view.forward());
+            (ahead > 0.0).then_some((entity, ahead))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(entity, _)| entity)
 }
 
 fn enter_mesh_mode(world: &mut World, mode: EditMode) -> Result<(), String> {
@@ -329,6 +347,29 @@ mod tests {
         request(&mut world, EditMode::Sculpt);
         world.run_system_once(apply_mode_request).unwrap();
         assert_eq!(entered(&mut world), [second]);
+    }
+
+    #[test]
+    fn without_a_selection_sculpting_takes_the_object_in_the_middle_of_the_view() {
+        let mut world = world();
+        world.spawn((
+            crate::MainCamera,
+            GlobalTransform::from(
+                Transform::from_xyz(0., 0., 5.).looking_at(Vec3::new(1., 0., 0.), Vec3::Y),
+            ),
+        ));
+        let mut wanted = None;
+        for (id, x, z) in [("left", -1., 0.), ("middle", 1., 0.), ("behind", -1., 10.)] {
+            let entity = object(&mut world, id);
+            let place = GlobalTransform::from(Transform::from_xyz(x, 0., z));
+            world.entity_mut(entity).insert(place);
+            if id == "middle" {
+                wanted = Some(entity);
+            }
+        }
+        request(&mut world, EditMode::Sculpt);
+        world.run_system_once(apply_mode_request).unwrap();
+        assert_eq!(entered(&mut world), [wanted.unwrap()]);
     }
 
     #[test]

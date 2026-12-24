@@ -35,6 +35,10 @@ impl BrushEffect {
             Self::Smudge | Self::Blur | Self::Sharpen | Self::Clone
         )
     }
+    /// Changes paint, but adds none.
+    pub fn needs_paint(self) -> bool {
+        !matches!(self, Self::Paint | Self::Clone)
+    }
     /// Dabs that rework paint must overlap closely to look continuous.
     pub fn widest_spacing(self) -> f32 {
         match self {
@@ -153,6 +157,8 @@ pub struct StrokePaint {
     blocks: Vec<Block>,
     /// One brush memory for each mirrored copy of the brush.
     copies: Vec<Carried>,
+    /// Some dab lay on paint that was there already.
+    met_paint: bool,
     source: BrushGrid,
     blurred: BrushGrid,
 }
@@ -242,6 +248,10 @@ impl StrokePaint {
             || (target.surface().width, target.surface().height) != (self.width, self.height)
         {
             return;
+        }
+        if !self.met_paint {
+            let pixels = target.surface().pixels();
+            self.met_paint = texels.iter().any(|t| pixels[t.index as usize][3] > 0.0);
         }
         while self.copies.len() <= copy {
             self.copies.push(Carried::default());
@@ -449,6 +459,10 @@ impl StrokePaint {
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
     }
+    /// The brush can only change paint that is there, and found none.
+    pub fn found_nothing(&self) -> bool {
+        self.style.effect.needs_paint() && !self.met_paint
+    }
     /// Memory held for undoing and capping this stroke.
     pub fn bytes(&self) -> usize {
         self.blocks
@@ -462,6 +476,7 @@ impl StrokePaint {
         let across = self.width.div_ceil(BLOCK).max(1);
         self.slots.clear();
         self.copies.clear();
+        self.met_paint = false;
         let mut blocks = std::mem::take(&mut self.blocks);
         blocks.sort_unstable_by_key(|b| b.index);
         blocks

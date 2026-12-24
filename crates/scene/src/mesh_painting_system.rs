@@ -731,6 +731,18 @@ impl MeshPaintingResource {
         });
         true
     }
+    /// Why the stroke changed nothing, if the layer has no paint where it went.
+    fn nothing_there(&self) -> Option<String> {
+        let active = self.active_stroke.as_ref()?;
+        if active.dimensions == (0, 0) || !active.paint.found_nothing() {
+            return None;
+        }
+        let layer = self.uv_layers.get(&active.mesh_id)?.active();
+        Some(format!(
+            "\u{201c}{}\u{201d} has no paint here for this tool to change. Choose the layer that holds the paint.",
+            layer.meta.name
+        ))
+    }
     fn finish(&mut self, cancel: bool) {
         if !cancel {
             self.settle_stroke();
@@ -1380,6 +1392,10 @@ fn apply_mesh_paint_events(
                     )
                 {
                     refuse(error);
+                }
+                painting_res.settle_stroke();
+                if let Some(message) = painting_res.nothing_there() {
+                    refuse(message);
                 }
                 painting_res.finish(false);
                 debug!("Mesh stroke end");

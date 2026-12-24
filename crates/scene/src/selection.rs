@@ -4,6 +4,8 @@
 //! The object under the pointer comes from the `picking` module.
 //! Outline rendering is handled by the separate outline module.
 
+#[cfg(feature = "sculpting")]
+use bevy::ecs::message::Messages;
 use bevy::picking::prelude::*;
 use bevy::prelude::*;
 
@@ -50,9 +52,34 @@ fn handle_click_selection(
     paint_mode: Res<PaintMode>,
     edit_mode: Res<crate::EditModeState>,
     input_blocks: Res<FrontendInputBlockState>,
+    #[cfg(feature = "sculpting")] mut sculpt_events: Option<ResMut<Messages<crate::SculptEvent>>>,
 ) {
     if input_blocks.blocks_pointer() {
         click_events.clear();
+        return;
+    }
+
+    // Clicking another object goes on sculpting there.
+    #[cfg(feature = "sculpting")]
+    if edit_mode.mode == pentimento_ipc::EditMode::Sculpt
+        && !paint_mode.active
+        && let Some(sculpted) = edit_mode.target_entity
+    {
+        let clicked = click_events
+            .read()
+            .filter(|event| event.button == PointerButton::Primary)
+            .last()
+            .and_then(|event| all_selectable.get(event.entity).ok())
+            .filter(|(entity, _)| *entity != sculpted);
+        if let (Some((entity, selectable)), Some(events)) = (clicked, sculpt_events.as_mut()) {
+            for (selected, _) in &selected_query {
+                commands.entity(selected).remove::<Selected>();
+            }
+            commands.entity(entity).insert(Selected);
+            selection.selected_ids = vec![selectable.id.clone()];
+            events.write(crate::SculptEvent::Exit);
+            events.write(crate::SculptEvent::Enter { entity });
+        }
         return;
     }
 
