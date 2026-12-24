@@ -14,6 +14,7 @@ mesh and mask controls.
 | `PaintOperations.svelte`, `Card.svelte` | Whole-layer fills, adjustments, texture size and export. |
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
+| `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, the graph below the object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
 | `graph/` | Node graphs of live materials and stacks of live masks. |
 | `HueField.svelte`, `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
@@ -27,4 +28,5 @@ mesh and mask controls.
 
 ## Invariants
 - Components show `studio`, the renderer's last report, and only send commands.
+  `$lib/live-layer.svelte.ts` alone shows edits before they are reported.
 - Tools, tips, blend modes and their names come from the catalog.

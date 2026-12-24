@@ -3,6 +3,7 @@
  * renderer. Components read it and send commands; they never change it themselves.
  */
 import { bridge } from './bridge';
+import { live } from './live-layer.svelte';
 import type {
     BrushPreviews, LayerInfo, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintDynamics, PaintFillSettings, PaintMaterial, PaintTargetState, SavedBrushPresetsState,
@@ -52,6 +53,7 @@ class Studio {
 
     connect(): () => void {
         const stop = bridge.subscribe(message => {
+            if (live.receive(message)) return;
             switch (message.type) {
                 case 'ToolCatalog': this.catalog = message.data; break;
                 case 'BrushPreviews': this.previews = message.data; break;

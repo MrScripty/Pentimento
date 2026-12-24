@@ -1,11 +1,13 @@
 /** One stack of layers to show, whether it belongs to a canvas or to an object. */
-import type { LayerBlendMode, LayerInfo, PaintCommand, PaintTargetState, UvLayerCommand, UvLayerPaintTarget } from './types';
+import type { LayerBlendMode, LayerInfo, LiveLayerCommand, LiveLayerInfo, PaintCommand, PaintTargetState, UvLayerCommand, UvLayerPaintTarget } from './types';
 
 export interface LayerRow {
     id: number; name: string; visible: boolean; opacity: number; active: boolean; blend: LayerBlendMode;
     locked: boolean; alphaLocked: boolean;
     /** Only layers of an object have one. */
     mask: { enabled: boolean; painting: boolean } | null;
+    /** Present when something fills the layer or its mask by itself. */
+    live: LiveLayerInfo | null;
 }
 export type LayerEdit = 'duplicate' | 'delete' | 'mergeDown' | 'select' | 'addMask' | 'removeMask'
     | { rename: string } | { visible: boolean } | { opacity: number } | { locked: boolean }
@@ -19,17 +21,21 @@ export function layerRows(target: PaintTargetState, canvas: LayerInfo[]): LayerR
             id: l.id, name: l.name, visible: l.visible, opacity: l.opacity, active: l.is_active,
             blend: l.blend_mode, locked: l.locked, alphaLocked: l.alpha_locked,
             mask: l.has_mask ? { enabled: l.mask_enabled, painting: l.paint_target === 'Mask' } : null,
+            live: l.live ?? null,
         }));
     }
     return canvas.map(l => ({
         id: l.id, name: l.name, visible: l.visible, opacity: l.opacity, active: l.is_active,
-        blend: l.blend_mode, locked: l.locked, alphaLocked: l.alpha_locked, mask: null,
+        blend: l.blend_mode, locked: l.locked, alphaLocked: l.alpha_locked, mask: null, live: null,
     })).reverse();
 }
 
 export function addLayer(onObject: boolean): PaintCommand {
     return onObject ? { UvLayers: { command: { Create: { name: '' } } } } : { AddLayer: { name: '' } };
 }
+
+/** Commands for layers that fill themselves; only objects have them. */
+export const liveCommand = (command: LiveLayerCommand): PaintCommand => ({ UvLayers: { command: { Live: { command } } } });
 
 /** The command for an edit, or null when a canvas layer has no such thing. */
 export function layerCommand(onObject: boolean, layer_id: number, edit: LayerEdit): PaintCommand | null {

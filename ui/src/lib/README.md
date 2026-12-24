@@ -9,6 +9,7 @@ This directory contains the browser-side interop layer and reusable primitives t
 | `bridge.ts` | Runtime transport for native IPC injection and Electron/Tauri custom-event delivery. |
 | `types.ts` | TypeScript mirror of the active Rust IPC contract. |
 | `studio.svelte.ts` | The renderer's last report on brushes, tools and layers, and the commands that change them. |
+| `live-layer.svelte.ts` | The active layer's material and masks, with edits that show before they are reported. |
 | `layers.ts` | One layer model for canvases and objects. |
 | `material-graph.ts` | Node graphs and mask stacks as documents, and every edit of them. |
 | `color.ts`, `brush-values.ts` | Color and value conversions. |

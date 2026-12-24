@@ -3,13 +3,17 @@
     // top, and what they work on at the right.
     import { onMount } from 'svelte';
     import { bridge } from '$lib/bridge';
+    import { layerRows } from '$lib/layers';
+    import { live } from '$lib/live-layer.svelte';
     import { paintWith, sculptWith, studio } from '$lib/studio.svelte';
     import type { ColorSampleSource, EditMode } from '$lib/types';
     import BrushSettings from './BrushSettings.svelte';
     import BrushShelf from './BrushShelf.svelte';
     import CanvasPanel from './CanvasPanel.svelte';
     import ColorPicker from './ColorPicker.svelte';
+    import GraphPane from './GraphPane.svelte';
     import LayerPanel from './LayerPanel.svelte';
+    import LiveLayer from './LiveLayer.svelte';
     import MaskShade from './MaskShade.svelte';
     import MaterialPanel from './MaterialPanel.svelte';
     import PaintOptions from './PaintOptions.svelte';
@@ -26,6 +30,11 @@
     });
     const masking = $derived(studio.onObject && studio.target.uv_layers?.layers.find(l => l.is_active)?.paint_target === 'Mask');
     const painting = $derived(mode === 'Paint');
+    const object = $derived(studio.onObject ? studio.target.uv_layers : null);
+    const row = $derived(object ? layerRows(studio.target, []).find(row => row.active) : undefined);
+    const held = $derived(studio.painting || !!(object?.active || object?.conflicted || object?.projection_preview));
+    // A graph belongs to the layer that is being worked on, and to painting.
+    $effect(() => { if (live.editing && (!painting || live.editing.layer !== row?.id || live.editing.mesh !== object?.receiver)) live.close(); });
     const ready = $derived(painting ? studio.paint !== null : studio.sculpt !== null);
 </script>
 {#if mode === 'Paint' || mode === 'Sculpt'}
@@ -51,8 +60,13 @@
                     {#if studio.onObject}<Section title="Material" open={false}><MaterialPanel /></Section>
                     {:else}<Section title="Projection"><CanvasPanel /></Section>{/if}
                     <Section title="Layers" note={studio.onObject ? studio.target.target_name ?? undefined : undefined} grow><LayerPanel /></Section>
+                    {#if row && object?.receiver != null}
+                        <!-- A layer that fills itself unfolds when it is chosen. -->
+                        {#key `${object.receiver}:${row.id}`}<Section title={row.live?.filled ? 'Layer material' : 'Automatic masks'} open={!!row.live}><LiveLayer mesh={object.receiver} {row} {held} /></Section>{/key}
+                    {/if}
                 {:else}<SculptPanel />{/if}
             </aside>
+            {#if painting}<GraphPane {row} />{/if}
         {/if}
     </div>
 {/if}
