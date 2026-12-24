@@ -55,6 +55,8 @@ try {
     await button('Browse…').click();
     await page.keyboard.press('Escape');
     await file('Import model...');
+    // The click above may still be on its way.
+    await page.waitForTimeout(150);
     const before = await commands('ModelCommand');
     await receive('FileChosen', { purpose: 'ImportModel', path: '/tmp/late.glb', replace: false, available: true });
     assert.equal(await commands('ModelCommand'), before);
