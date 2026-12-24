@@ -114,6 +114,10 @@ pub(crate) fn dispatch_ui_commands(
 }
 
 fn handle_camera_command(world: &mut World, command: CameraCommand) {
+    if matches!(command, CameraCommand::Frame) {
+        pentimento_scene::frame_object(world);
+        return;
+    }
     let mut query = world.query_filtered::<(&mut OrbitCamera, &Transform), With<MainCamera>>();
     let Some((mut orbit, transform)) = query.iter_mut(world).next() else {
         return;
@@ -149,6 +153,7 @@ fn handle_camera_command(world: &mut World, command: CameraCommand) {
         CameraCommand::SetTarget { target } => {
             orbit.target = Vec3::from(target);
         }
+        CameraCommand::Frame => unreachable!("handled above"),
         CameraCommand::Reset => orbit.reset(),
     }
 }

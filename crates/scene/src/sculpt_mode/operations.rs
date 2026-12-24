@@ -182,8 +182,8 @@ pub(crate) fn mesh_message(world: &World) -> Option<BevyToUi> {
     Some(BevyToUi::SculptMeshChanged { mesh })
 }
 
-/// What the last description was made from: activity, revision, operation running.
-type Described = (bool, u64, bool);
+/// What the last description was made from: object, revision, operation running.
+type Described = (Option<Entity>, u64, bool);
 
 /// Tell the user interfaces when the described object changed.
 pub(super) fn report_mesh(
@@ -194,7 +194,8 @@ pub(super) fn report_mesh(
     mut last: Local<(Option<Described>, Option<SculptMeshInfo>)>,
 ) {
     // Counting visits every chunk, so look only when something could be different.
-    let key = (state.active, data.geometry_revision, data.running.is_some());
+    let target = state.target_entity.filter(|_| state.active);
+    let key = (target, data.geometry_revision, data.running.is_some());
     if last.0 == Some(key) || state.current_stroke_id.is_some() {
         return;
     }

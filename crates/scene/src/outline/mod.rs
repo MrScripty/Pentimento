@@ -67,7 +67,7 @@ impl Plugin for OutlinePlugin {
                 Update,
                 (
                     sync_id_camera_transform,
-                    sync_id_mirror_transforms,
+                    sync_id_mirrors,
                     add_selected_to_id_buffer,
                     remove_deselected_from_id_buffer,
                     handle_window_resize,
@@ -225,13 +225,35 @@ pub struct IdBufferMirror {
     pub source: Entity,
 }
 
-/// Update ID buffer mirror transforms to match their source entities
-fn sync_id_mirror_transforms(
-    source_query: Query<&GlobalTransform, With<Selected>>,
-    mut mirror_query: Query<(&IdBufferMirror, &mut Transform)>,
+/// Keep ID buffer mirrors like their source entities. There is no outline under
+/// a brush: it would cover the silhouette, and show the shape before sculpting.
+fn sync_id_mirrors(
+    source_query: Query<(&GlobalTransform, &Mesh3d), With<Selected>>,
+    mut mirror_query: Query<
+        (
+            &IdBufferMirror,
+            &mut Transform,
+            &mut Mesh3d,
+            &mut Visibility,
+        ),
+        Without<Selected>,
+    >,
+    edit_mode: Option<Res<crate::EditModeState>>,
+    paint_mode: Option<Res<crate::PaintMode>>,
 ) {
-    for (mirror, mut transform) in mirror_query.iter_mut() {
-        if let Ok(source_transform) = source_query.get(mirror.source) {
+    let brush = edit_mode.is_some_and(|m| m.mode == pentimento_ipc::EditMode::Sculpt)
+        || paint_mode.is_some_and(|p| p.active);
+    let shown = if brush {
+        Visibility::Hidden
+    } else {
+        Visibility::Inherited
+    };
+    for (mirror, mut transform, mut mesh, mut visibility) in mirror_query.iter_mut() {
+        visibility.set_if_neq(shown);
+        if let Ok((source_transform, source_mesh)) = source_query.get(mirror.source) {
+            if mesh.0 != source_mesh.0 {
+                mesh.0 = source_mesh.0.clone();
+            }
             // Copy the global transform as local (since mirror has no parent)
             let (scale, rotation, translation) = source_transform.to_scale_rotation_translation();
             transform.translation = translation;

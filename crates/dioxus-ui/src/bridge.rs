@@ -122,6 +122,10 @@ impl DioxusBridge {
         self.send(UiToBevy::CameraCommand(CameraCommand::Reset));
     }
 
+    pub fn camera_frame(&self) {
+        self.send(UiToBevy::CameraCommand(CameraCommand::Frame));
+    }
+
     pub fn camera_orbit(&self, delta_x: f32, delta_y: f32) {
         self.send(UiToBevy::CameraCommand(CameraCommand::Orbit {
             delta_x,

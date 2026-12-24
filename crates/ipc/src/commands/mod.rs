@@ -19,11 +19,25 @@ use serde::{Deserialize, Serialize};
 /// Camera control commands.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CameraCommand {
-    Orbit { delta_x: f32, delta_y: f32 },
-    Pan { delta_x: f32, delta_y: f32 },
-    Zoom { delta: f32 },
-    SetPosition { position: [f32; 3] },
-    SetTarget { target: [f32; 3] },
+    Orbit {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    Pan {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    Zoom {
+        delta: f32,
+    },
+    SetPosition {
+        position: [f32; 3],
+    },
+    SetTarget {
+        target: [f32; 3],
+    },
+    /// Show the whole object being worked on, or every object if there is none.
+    Frame,
     Reset,
 }
 

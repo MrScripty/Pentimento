@@ -232,6 +232,11 @@ class BevyBridge {
         });
     }
 
+    /** Show the whole object being worked on. */
+    cameraFrame(): void {
+        this.send({ type: 'CameraCommand', data: { Frame: null } });
+    }
+
     cameraReset(): void {
         this.send({
             type: 'CameraCommand',

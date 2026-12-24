@@ -372,9 +372,9 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
                             div {
                                 class: "dropdown",
                                 onclick: move |e| e.stop_propagation(),
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Zoom In" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Zoom Out" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Fit to Window" }
+                                button { class: "dropdown-item", onclick: { let bridge = bridge.clone(); move |_| { bridge.camera_zoom(2.0); open_menu.set(None); } }, "Zoom In" }
+                                button { class: "dropdown-item", onclick: { let bridge = bridge.clone(); move |_| { bridge.camera_zoom(-2.0); open_menu.set(None); } }, "Zoom Out" }
+                                button { class: "dropdown-item", onclick: { let bridge = bridge.clone(); move |_| { bridge.camera_frame(); open_menu.set(None); } }, "Frame Object" }
                             }
                         }
                     }

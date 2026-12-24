@@ -103,6 +103,9 @@
             else if (mode === 'Sculpt') bridge.sculptCommand(command);
         }
         if (action === 'export') studio.exporting = true;
+        if (action === 'zoom-in') bridge.cameraZoom(2);
+        if (action === 'zoom-out') bridge.cameraZoom(-2);
+        if (action === 'frame') bridge.cameraFrame();
         closeMenu();
     }
 </script>
@@ -174,7 +177,7 @@
                     <div class="dropdown" role="menu" aria-label="View">
                         <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('zoom-in')}>Zoom In</button>
                         <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('zoom-out')}>Zoom Out</button>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('fit')}>Fit to Window</button>
+                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('frame')} title="Shortcut: . (period)">Frame Object</button>
                     </div>
                 {/if}
             </div>

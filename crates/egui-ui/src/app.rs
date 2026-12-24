@@ -88,6 +88,13 @@ fn draw_top_panel(
                 if ui.button("Add").clicked() {
                     runtime.add_object_menu_open = true;
                 }
+                if ui
+                    .button("Frame Object")
+                    .on_hover_text("Show the whole object. Shortcut: . (period)")
+                    .clicked()
+                {
+                    commands.push(UiToBevy::CameraCommand(CameraCommand::Frame));
+                }
                 if ui.button("Reset Camera").clicked() {
                     commands.push(UiToBevy::CameraCommand(CameraCommand::Reset));
                 }

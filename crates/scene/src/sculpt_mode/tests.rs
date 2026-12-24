@@ -1730,6 +1730,32 @@ fn an_operation_is_one_undo_step_and_is_described_to_the_interface() {
 }
 
 #[test]
+fn going_to_another_object_in_one_step_describes_that_object() {
+    let mut app = operation_app();
+    let faces = reported(&mut app).unwrap().faces;
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::from_length(1.0));
+    let cube = app
+        .world_mut()
+        .spawn((
+            Mesh3d(mesh),
+            Transform::default(),
+            GlobalTransform::default(),
+        ))
+        .id();
+    app.world_mut().write_message(SculptEvent::Exit);
+    app.world_mut()
+        .write_message(SculptEvent::Enter { entity: cube });
+    app.update();
+    let state = app.world().resource::<SculptState>();
+    assert_eq!((state.active, state.target_entity), (true, Some(cube)));
+    assert_eq!(reported(&mut app).unwrap().faces, 12);
+    assert_ne!(faces, 12);
+}
+
+#[test]
 fn strokes_and_history_wait_for_a_running_operation() {
     let mut app = operation_app();
     let faces = shown_faces(&app);

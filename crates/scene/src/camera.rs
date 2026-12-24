@@ -91,10 +91,12 @@ impl Plugin for CameraControllerPlugin {
                 camera_orbit_system,
                 camera_pan_system.after(camera_orbit_system),
                 camera_zoom_system,
+                camera_frame_shortcut,
                 update_camera_transform
                     .after(camera_orbit_system)
                     .after(camera_pan_system)
-                    .after(camera_zoom_system),
+                    .after(camera_zoom_system)
+                    .after(camera_frame_shortcut),
             ),
         );
     }
@@ -167,7 +169,12 @@ fn camera_pan_system(
     mouse_button: Res<ButtonInput<MouseButton>>,
     key_input: Res<ButtonInput<KeyCode>>,
     mut motion_events: MessageReader<MouseMotion>,
-    mut camera_query: Query<(&mut OrbitCamera, &Transform)>,
+    mut camera_query: Query<(
+        &mut OrbitCamera,
+        &Transform,
+        Option<&Camera>,
+        Option<&Projection>,
+    )>,
     gizmo_state: Res<GizmoState>,
     input_blocks: Res<FrontendInputBlockState>,
 ) {
@@ -206,13 +213,20 @@ fn camera_pan_system(
         return;
     }
 
-    for (mut orbit, transform) in camera_query.iter_mut() {
+    for (mut orbit, transform, camera, projection) in camera_query.iter_mut() {
         // Pan in camera's local XY plane
         let right = transform.rotation * Vec3::X;
         let up = transform.rotation * Vec3::Y;
 
-        // Scale pan by distance so it feels consistent at different zoom levels
-        let pan_scale = orbit.pan_sensitivity * orbit.distance;
+        // What the camera turns about stays under the pointer.
+        let height = camera
+            .and_then(|c| c.physical_viewport_size())
+            .map_or(0.0, |size| size.y as f32);
+        let pan_scale = if height > 0.0 {
+            2.0 * (field_of_view(projection).0 * 0.5).tan() * orbit.distance / height
+        } else {
+            orbit.pan_sensitivity * orbit.distance
+        };
 
         // Move target (negative to feel like dragging the scene)
         let pan_offset = (-right * delta.x + up * delta.y) * pan_scale;
@@ -258,6 +272,105 @@ fn camera_zoom_system(
     }
 }
 
+/// Vertical field of view, and width over height.
+fn field_of_view(projection: Option<&Projection>) -> (f32, f32) {
+    match projection {
+        Some(Projection::Perspective(p)) => (p.fov, p.aspect_ratio),
+        _ => (std::f32::consts::FRAC_PI_4, 1.0),
+    }
+}
+
+/// Period, as on the number pad in Blender, frames the object.
+fn camera_frame_shortcut(world: &mut World) {
+    let pressed = world
+        .get_resource::<ButtonInput<KeyCode>>()
+        .is_some_and(|keys| keys.any_just_pressed([KeyCode::Period, KeyCode::NumpadDecimal]));
+    let blocked = world
+        .get_resource::<FrontendInputBlockState>()
+        .is_some_and(|blocks| blocks.blocks_keyboard());
+    if pressed && !blocked {
+        frame_object(world);
+    }
+}
+
+/// Bring what is being worked on into full view, seen from the same side: the
+/// object sculpted, edited or painted, else the selection, else every object.
+pub fn frame_object(world: &mut World) {
+    if world
+        .get_resource::<ActiveCanvasPlane>()
+        .is_some_and(|canvas| canvas.camera_locked)
+    {
+        // A canvas is painted from its own view.
+        return;
+    }
+    let Some((center, radius)) = objects_to_frame(world)
+        .into_iter()
+        .find_map(|objects| bounding_sphere(world, &objects))
+    else {
+        return;
+    };
+    let mut cameras =
+        world.query_filtered::<(&mut OrbitCamera, Option<&Projection>), With<MainCamera>>();
+    for (mut orbit, projection) in cameras.iter_mut(world) {
+        let (vertical, aspect) = field_of_view(projection);
+        let half = (vertical * 0.5).tan() * aspect.clamp(0.1, 1.0);
+        // Leave room for the panels along the edges.
+        let distance = 1.35 * radius.max(1.0e-3) / half.atan().sin();
+        orbit.target = center;
+        orbit.distance = distance.clamp(orbit.min_distance, orbit.max_distance);
+    }
+}
+
+/// What to frame, most specific first.
+fn objects_to_frame(world: &mut World) -> Vec<Vec<Entity>> {
+    let edited = world
+        .get_resource::<crate::EditModeState>()
+        .and_then(|mode| mode.target_entity);
+    let painted = world
+        .get_resource::<crate::PaintMode>()
+        .filter(|paint| paint.active)
+        .and_then(|paint| paint.direct_target);
+    let mut choices: Vec<Vec<Entity>> = edited.or(painted).map(|e| vec![e]).into_iter().collect();
+    #[cfg(feature = "selection")]
+    {
+        let mut selected = world.query_filtered::<Entity, With<crate::Selected>>();
+        choices.push(selected.iter(world).collect());
+        let mut all = world
+            .query_filtered::<Entity, (With<crate::Selectable>, Without<crate::CanvasPlane>)>();
+        choices.push(all.iter(world).collect());
+    }
+    choices
+}
+
+/// Bounds of objects and of the parts that show them while they are sculpted.
+fn bounding_sphere(world: &World, objects: &[Entity]) -> Option<(Vec3, f32)> {
+    let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let mut open = objects.to_vec();
+    while let Some(entity) = open.pop() {
+        if let Some(children) = world.get::<Children>(entity) {
+            open.extend(children.iter());
+        }
+        let (Some(bounds), Some(transform)) = (
+            world.get::<bevy::camera::primitives::Aabb>(entity),
+            world.get::<GlobalTransform>(entity),
+        ) else {
+            continue;
+        };
+        for corner in 0..8 {
+            let sign = Vec3::new(
+                if corner & 1 == 0 { -1.0 } else { 1.0 },
+                if corner & 2 == 0 { -1.0 } else { 1.0 },
+                if corner & 4 == 0 { -1.0 } else { 1.0 },
+            );
+            let local = Vec3::from(bounds.center) + Vec3::from(bounds.half_extents) * sign;
+            let corner = transform.transform_point(local);
+            low = low.min(corner);
+            high = high.max(corner);
+        }
+    }
+    (low.is_finite() && high.is_finite()).then(|| ((low + high) * 0.5, (high - low).length() * 0.5))
+}
+
 /// Update camera transform from orbit state
 fn update_camera_transform(
     mut camera_query: Query<(&OrbitCamera, &mut Transform), With<MainCamera>>,
@@ -265,5 +378,53 @@ fn update_camera_transform(
     for (orbit, mut transform) in camera_query.iter_mut() {
         let position = orbit.calculate_position();
         *transform = Transform::from_translation(position).looking_at(orbit.target, Vec3::Y);
+    }
+}
+
+#[cfg(all(test, feature = "selection"))]
+mod frame_tests {
+    use super::*;
+    use bevy::camera::primitives::Aabb;
+
+    #[test]
+    fn framing_shows_the_object_being_worked_on() {
+        let mut world = World::new();
+        world.init_resource::<ActiveCanvasPlane>();
+        world.init_resource::<crate::EditModeState>();
+        world.spawn((MainCamera, OrbitCamera::default()));
+        let mut object = |x: f32, size: f32| {
+            world
+                .spawn((
+                    crate::Selectable { id: x.to_string() },
+                    Aabb {
+                        center: Vec3::ZERO.into(),
+                        half_extents: Vec3::splat(size).into(),
+                    },
+                    GlobalTransform::from_translation(Vec3::X * x),
+                ))
+                .id()
+        };
+        let (small, large) = (object(-4.0, 0.5), object(6.0, 2.0));
+        let view = |world: &mut World| {
+            frame_object(world);
+            let orbit = world.query::<&OrbitCamera>().single(world).unwrap();
+            (orbit.target, orbit.distance, orbit.yaw)
+        };
+        let yaw = OrbitCamera::default().yaw;
+        // Everything, from the left side of one to the right side of the other.
+        let (center, all, _) = view(&mut world);
+        assert!(center.distance(Vec3::X * 1.75) < 1e-3, "{center}");
+        world.entity_mut(large).insert(crate::Selected);
+        let (center, one, _) = view(&mut world);
+        assert!(center.distance(Vec3::X * 6.0) < 1e-3 && one < all);
+        world.resource_mut::<crate::EditModeState>().target_entity = Some(small);
+        let (center, near, turned) = view(&mut world);
+        assert!(center.distance(Vec3::X * -4.0) < 1e-3 && near < one);
+        assert_eq!(turned, yaw, "seen from the same side");
+        // The corners stay inside a view of 45 degrees.
+        assert!(near * (std::f32::consts::FRAC_PI_8).sin() > 0.5 * 3.0_f32.sqrt());
+        world.resource_mut::<ActiveCanvasPlane>().camera_locked = true;
+        world.resource_mut::<crate::EditModeState>().target_entity = None;
+        assert_eq!(view(&mut world).0, center, "the canvas keeps its view");
     }
 }

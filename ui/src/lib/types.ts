@@ -184,6 +184,7 @@ export type CameraCommand =
     | { Zoom: { delta: number } }
     | { SetPosition: { position: [number, number, number] } }
     | { SetTarget: { target: [number, number, number] } }
+    | { Frame: null }
     | { Reset: null };
 
 export type ObjectCommand =

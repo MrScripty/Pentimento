@@ -87,7 +87,7 @@ mod wireframe;
 pub use add_object::{AddObjectEvent, AddObjectPlugin};
 pub use ambient_occlusion::{AmbientOcclusionPlugin, SceneAmbientOcclusion};
 pub use brush_ui::dispatch_brush_ui_command;
-pub use camera::{CameraControllerPlugin, MainCamera, OrbitCamera};
+pub use camera::{CameraControllerPlugin, MainCamera, OrbitCamera, frame_object};
 pub use canvas_plane::{
     ActiveCanvasPlane, CanvasMaterialUpdated, CanvasPlane, CanvasPlaneEvent,
     CanvasPlaneIdGenerator, CanvasPlanePlugin,
