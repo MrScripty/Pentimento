@@ -585,10 +585,12 @@ mod tests {
     #[test]
     fn a_finer_surface_is_baked_where_it_lies() {
         // One square in the texture, as two triangles and as a fine grid.
-        let positions = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let corners = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        let positions = corners.map(|c| c.extend(0.0).to_array());
         let place = |p: Vec2| p * 0.75 + 0.125;
-        let uvs = positions.map(|p| place(p.truncate()));
-        let mesh = SurfaceMesh::new(&positions, &uvs, [0, 1, 2, 0, 2, 3].into_iter()).unwrap();
+        let uvs = corners.map(|c| place(c).to_array());
+        let indices = [0, 1, 2, 0, 2, 3].into_iter();
+        let mesh = SurfaceMesh::new(&positions, &uvs, indices).unwrap();
         let atlas = SurfaceAtlas::new(Arc::new(mesh), 32, 32).unwrap();
         let shape = |p: Vec2| p.x * 0.5 - p.y * 0.25;
         for cells in [3u32, 200] {

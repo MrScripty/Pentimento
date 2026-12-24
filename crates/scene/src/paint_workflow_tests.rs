@@ -801,13 +801,6 @@ mod with_sculpting {
         }
 
         // Detail of the highest level becomes height on a lower one.
-        enter(&mut s, EditMode::Sculpt);
-        operate(&mut s, SculptOperation::ClearMask);
-        change(&mut s, Show { level: 3 });
-        let (filter, amount) = (pentimento_ipc::SculptFilter::Noise, 1.0);
-        operate(&mut s, SculptOperation::Filter { filter, amount });
-        change(&mut s, Show { level: 1 });
-        enter(&mut s, EditMode::Paint);
         let heights = |s: &Studio| {
             let id = s.app.world().get::<PaintableMesh>(s.cube).unwrap().mesh_id;
             let painting = s.app.world().resource::<MeshPaintingResource>();
@@ -815,13 +808,25 @@ mod with_sculpting {
             let all = (0, 0, document.width, document.height);
             document.height_region(None, None, all).values
         };
-        assert!(crate::uv_layer_scene::state(s.app.world_mut()).finer_levels);
-        s.paint(PaintCommand::Operation {
+        let bake = PaintCommand::Operation {
             operation: pentimento_ipc::PaintOperation::Height {
                 edit: pentimento_ipc::PaintHeightEdit::FromSculpt,
             },
-        });
-        let most = heights(&s).iter().fold(0f32, |most, h| most.max(h.abs()));
+        };
+        assert!(crate::uv_layer_scene::state(s.app.world_mut()).finer_levels);
+        s.paint(bake.clone());
+        let before = heights(&s);
+        s.paint(PaintCommand::Undo);
+        enter(&mut s, EditMode::Sculpt);
+        operate(&mut s, SculptOperation::ClearMask);
+        change(&mut s, Show { level: 3 });
+        let (filter, amount) = (pentimento_ipc::SculptFilter::Noise, 1.0);
+        operate(&mut s, SculptOperation::Filter { filter, amount });
+        change(&mut s, Show { level: 2 });
+        enter(&mut s, EditMode::Paint);
+        s.paint(bake);
+        let pairs = before.iter().zip(heights(&s));
+        let most = pairs.fold(0f32, |most, (old, new)| most.max((old - new).abs()));
         assert!(most > 1e-3 && most < 0.1, "{most}");
         s.paint(PaintCommand::Undo);
         assert!(heights(&s).iter().all(|h| *h == 0.0));
