@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use pentimento_ipc::{BevyToUi, KeyboardEvent, MouseEvent, UiToBevy};
 
-pub use layers::{add_layer, layer_command, layer_rows, LayerEdit, LayerMask, LayerRow};
+pub use layers::{
+    add_layer, add_material, layer_command, layer_rows, LayerEdit, LayerMask, LayerRow,
+};
 pub use native_state::{
     apply_native_ui_message, NativeBrushPreviews, NativeColorSampling, NativePaintState,
     NativeProjectReceipt, NativeProjectState, NativeSavedBrushState, NativeSculptHistory,

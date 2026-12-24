@@ -26,7 +26,8 @@ pub use types::{
 pub use commands::{
     AddPaintCanvasRequest, BlendMode, BlendModeInfo, BrushPreview, CameraCommand,
     ColorSampleSource, CoordinateSpace, EditMode, GizmoAxis, GizmoCommand, GizmoMode, LayerInfo,
-    MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ObjectCommand,
+    LiveLayerCommand, LiveLayerInfo, LiveLayerState, MaterialCommand, MaterialInfo,
+    MaterialPicture, MeshEditCommand, MeshEditTool, MeshSelectionMode, NodePicture, ObjectCommand,
     PAINT_HEIGHT_LIMIT, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings,
     PaintCommand, PaintDynamics, PaintFillArea, PaintFillAreaInfo, PaintFillSettings, PaintFilter,
     PaintHeightEdit, PaintMaterial, PaintOperation, PaintTarget, PaintTargetState, PaintTip,

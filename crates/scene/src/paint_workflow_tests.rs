@@ -666,6 +666,342 @@ fn a_press_on_the_floor_paints_the_object_the_drag_reaches() {
     assert!(notice(&s).unwrap().contains("scene setup"));
 }
 
+mod with_live_layers {
+    use super::*;
+    use pentimento_ipc::{LiveLayerCommand, LiveLayerState, UvLayerCommand};
+    use serde_json::json;
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const MIDDLE: Vec3 = Vec3::new(0., 0., 0.75);
+    const TOP: Vec3 = Vec3::new(0., 0.75, 0.);
+    const BOTTOM: Vec3 = Vec3::new(0., -0.75, 0.);
+
+    /// A cube with a red stroke across the middle of its front.
+    fn painted() -> Studio {
+        let mut s = Studio::new();
+        #[cfg(feature = "sculpting")]
+        crate::sculpt_mode::headless(&mut s.app);
+        s.send(UiToBevy::SetEditMode {
+            mode: EditMode::Paint,
+        });
+        s.settle();
+        s.paint(PaintCommand::SetBrushSize { size: 20. });
+        s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+        color(&mut s, [1., 0., 0., 1.]);
+        s.drag(500.);
+        s
+    }
+    fn color(s: &mut Studio, color: [f32; 4]) {
+        s.paint(PaintCommand::SetBrushColor { color });
+    }
+    fn layers(s: &mut Studio, command: UvLayerCommand) {
+        s.paint(PaintCommand::UvLayers { command });
+    }
+    fn live(s: &mut Studio, command: LiveLayerCommand) {
+        layers(s, UvLayerCommand::Live { command });
+    }
+    fn object(s: &Studio) -> u32 {
+        s.app.world().get::<PaintableMesh>(s.cube).unwrap().mesh_id
+    }
+    fn document(s: &Studio) -> painting::uv_layers::UvLayersDocument {
+        let paint = s.app.world().resource::<MeshPaintingResource>();
+        paint.uv_layers(object(s)).unwrap().document().clone()
+    }
+    /// Run until every live layer shows what is set, with a bound on the time.
+    fn finish(s: &mut Studio) {
+        let started = std::time::Instant::now();
+        while {
+            s.app.update();
+            crate::live_layers::settled(s.app.world(), object(s), |_, _| true).is_err()
+        } {
+            assert!(started.elapsed().as_secs() < 60, "a live layer hangs");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        s.settle();
+    }
+    /// What interfaces were told last.
+    fn told(s: &Studio) -> Option<LiveLayerState> {
+        let messages = &s.app.world().resource::<OutboundUiMessages>().messages;
+        let mut told = messages.iter().rev().filter_map(|m| match m {
+            BevyToUi::LiveLayerChanged { layer } => Some(layer.clone()),
+            _ => None,
+        });
+        told.next().flatten()
+    }
+    /// Add a material layer and make it plain blue. Returns its number.
+    fn blue(s: &mut Studio) -> u32 {
+        let material = "wood".into();
+        live(s, LiveLayerCommand::CreateMaterial { material });
+        let layer_id = document(s).active_layer;
+        set_blue(s, layer_id);
+        layer_id
+    }
+    fn set_blue(s: &mut Studio, layer_id: u32) {
+        let graph = json!({ "nodes": [
+            { "id": 1, "kind": "Material", "values": { "color": [0.0, 0.0, 1.0] }, "at": [0.0, 0.0] },
+        ], "links": [] });
+        let (edit, run) = (7, 0);
+        let command = LiveLayerCommand::SetGraph {
+            layer_id,
+            graph,
+            edit,
+            run,
+        };
+        live(s, command);
+    }
+    fn masks(s: &mut Studio, layer_id: u32, masks: serde_json::Value) {
+        let (edit, run) = (8, 0);
+        let command = LiveLayerCommand::SetMasks {
+            layer_id,
+            masks,
+            edit,
+            run,
+        };
+        live(s, command);
+    }
+    fn step(s: &mut Studio, command: UvLayerCommand) {
+        layers(s, command);
+        finish(s);
+    }
+
+    #[test]
+    fn a_material_covers_the_object_follows_its_settings_and_undoes() {
+        let mut s = painted();
+        let material = "wood".into();
+        live(&mut s, LiveLayerCommand::CreateMaterial { material });
+        s.app.update();
+        assert!(told(&s).unwrap().working);
+        finish(&mut s);
+        let wood = s.color_at(MIDDLE);
+        assert!(wood != RED && wood != WHITE, "{wood:?}");
+        for side in SIDES {
+            assert_ne!(s.color_at(side * 0.75), WHITE, "{side}");
+        }
+
+        let layer_id = document(&s).active_layer;
+        set_blue(&mut s, layer_id);
+        finish(&mut s);
+        assert_eq!([MIDDLE, TOP].map(|p| s.color_at(p)), [BLUE; 2]);
+        let state = told(&s).unwrap();
+        assert_eq!(
+            (state.layer_id, state.edit, state.working),
+            (layer_id, 7, false)
+        );
+        assert_eq!(state.graph.unwrap()["nodes"][0]["kind"], "Material");
+        step(&mut s, UvLayerCommand::Undo);
+        assert_eq!(s.color_at(MIDDLE), wood);
+        step(&mut s, UvLayerCommand::Redo);
+        assert_eq!(s.color_at(MIDDLE), BLUE);
+
+        // Paint stays what it was, below the material.
+        layers(&mut s, UvLayerCommand::Delete { layer_id });
+        s.settle();
+        assert_eq!([MIDDLE, TOP].map(|p| s.color_at(p)), [RED, WHITE]);
+        assert_eq!(told(&s), None);
+    }
+
+    #[test]
+    fn a_material_shows_its_height_and_gloss_until_it_is_deleted() {
+        let mut s = painted();
+        let material = "bricks".into();
+        live(&mut s, LiveLayerCommand::CreateMaterial { material });
+        finish(&mut s);
+        let shown = |s: &Studio| {
+            let world = s.app.world();
+            let relief = world.get::<crate::painted_relief::PaintedRelief>(s.cube);
+            let gloss = world.get::<crate::material_paint::PaintedMaterial>(s.cube);
+            [
+                relief.is_some_and(|r| r.bound),
+                gloss.is_some_and(|g| g.bound),
+            ]
+        };
+        assert_eq!(shown(&s), [true; 2]);
+        let document = document(&s);
+        let layer = document.layers.last().unwrap();
+        // The joints are a centimetre deep at most.
+        let height = layer.height.as_ref().unwrap();
+        let deepest = height.iter().fold(0.0f32, |most, h| most.max(h.abs()));
+        assert!(deepest > 0.001 && deepest <= 0.0101, "{deepest}");
+        let layer_id = layer.meta.id;
+        layers(&mut s, UvLayerCommand::Delete { layer_id });
+        s.settle();
+        assert_eq!(shown(&s), [false; 2]);
+    }
+
+    #[test]
+    fn a_refused_graph_changes_nothing_and_its_number_comes_back() {
+        let mut s = painted();
+        let layer_id = blue(&mut s);
+        finish(&mut s);
+        let before = document(&s);
+        let circle = json!({ "nodes": [
+            { "id": 1, "kind": "Material", "at": [0.0, 0.0] },
+            { "id": 2, "kind": "Mix", "at": [0.0, 0.0] },
+        ], "links": [
+            { "from": 2, "output": "color", "to": 2, "input": "below" },
+        ] });
+        s.app
+            .world_mut()
+            .resource_mut::<OutboundUiMessages>()
+            .drain();
+        for graph in [circle, json!({ "nodes": 3 }), json!(null)] {
+            let command = LiveLayerCommand::SetGraph {
+                layer_id,
+                graph,
+                edit: 99,
+                run: 0,
+            };
+            let command = UvLayerCommand::Live { command };
+            s.send(UiToBevy::PaintCommand(PaintCommand::UvLayers { command }));
+        }
+        s.settle();
+        let messages = &s.app.world().resource::<OutboundUiMessages>().messages;
+        let errors = messages
+            .iter()
+            .filter(|m| matches!(m, BevyToUi::Error { .. }));
+        assert_eq!(errors.count(), 3);
+        assert_eq!(told(&s).unwrap().edit, 99);
+        assert!(document(&s) == before);
+    }
+
+    #[test]
+    fn a_live_mask_follows_the_object_when_it_turns() {
+        let mut s = painted();
+        let layer_id = blue(&mut s);
+        masks(&mut s, layer_id, json!([{ "id": 1, "kind": "Facing" }]));
+        finish(&mut s);
+        assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [BLUE, WHITE]);
+        let turned = Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::PI));
+        s.app.world_mut().entity_mut(s.cube).insert(turned);
+        s.app.update();
+        finish(&mut s);
+        assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [WHITE, BLUE]);
+    }
+
+    #[test]
+    fn painting_a_mask_shows_during_the_stroke_and_stays() {
+        let mut s = painted();
+        let layer_id = blue(&mut s);
+        // The painted mask itself decides, turned around: black shows the material.
+        let values = json!({ "invert": true });
+        let painted = json!([{ "id": 1, "kind": "Painted", "values": values }]);
+        masks(&mut s, layer_id, painted);
+        layers(&mut s, UvLayerCommand::AddMask { layer_id });
+        finish(&mut s);
+        assert_eq!([MIDDLE, TOP].map(|p| s.color_at(p)), [RED, WHITE]);
+
+        color(&mut s, [0., 0., 0., 1.]);
+        let window = s.window;
+        let at = |x: f32| {
+            WindowEvent::CursorMoved(CursorMoved {
+                window,
+                position: Vec2::new(x, 500.),
+                delta: None,
+            })
+        };
+        let button = |state| {
+            WindowEvent::MouseButtonInput(MouseButtonInput {
+                button: MouseButton::Left,
+                state,
+                window,
+            })
+        };
+        s.events(vec![at(450.), button(ButtonState::Pressed)]);
+        s.events(vec![at(550.)]);
+        s.app.update();
+        let painting = s.app.world().resource::<MeshPaintingResource>();
+        assert!(painting.has_active_stroke());
+        assert_eq!(s.color_at(MIDDLE), BLUE, "before the stroke ends");
+        s.events(vec![button(ButtonState::Released)]);
+        finish(&mut s);
+        assert_eq!([MIDDLE, TOP].map(|p| s.color_at(p)), [BLUE, WHITE]);
+        step(&mut s, UvLayerCommand::Undo);
+        assert_eq!(s.color_at(MIDDLE), RED);
+        step(&mut s, UvLayerCommand::Redo);
+        assert_eq!(s.color_at(MIDDLE), BLUE);
+    }
+
+    #[test]
+    fn a_file_keeps_layers_live_and_baking_keeps_their_look() {
+        let mut s = painted();
+        let layer_id = blue(&mut s);
+        masks(&mut s, layer_id, json!([{ "id": 1, "kind": "Facing" }]));
+        finish(&mut s);
+        let folder = std::env::temp_dir().join(format!("pentimento-live-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("live.pentimento.json");
+        let path = path.to_string_lossy().into_owned();
+        s.succeeded(ProjectCommand::Save { path: path.clone() })
+            .unwrap();
+
+        live(&mut s, LiveLayerCommand::Bake { layer_id });
+        s.settle();
+        let baked = document(&s);
+        assert!(baked.layers.iter().all(|l| l.live.is_none()));
+        let state = told(&s).unwrap();
+        assert!(state.graph.is_none() && state.masks == json!([]) && !state.working);
+        assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [BLUE, WHITE]);
+
+        s.succeeded(ProjectCommand::Open { path }).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let world = s.app.world_mut();
+        let mut names = world.query::<(Entity, &Name)>();
+        let cube = names.iter(world).find(|(_, n)| n.as_str() == "Cube");
+        s.cube = cube.unwrap().0;
+        s.app.update();
+        finish(&mut s);
+        let opened = document(&s);
+        let layer = opened.layers.iter().find(|l| l.meta.id == layer_id);
+        assert_eq!(layer.unwrap().live.as_ref().unwrap().masks.masks.len(), 1);
+        assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [BLUE, WHITE]);
+    }
+
+    #[cfg(feature = "sculpting")]
+    #[test]
+    fn a_material_moves_to_a_new_texture_size_and_a_rebuilt_surface() {
+        use pentimento_ipc::{SculptCommand, SculptOperation};
+        let mut s = painted();
+        let layer_id = blue(&mut s);
+        masks(&mut s, layer_id, json!([{ "id": 1, "kind": "Facing" }]));
+        finish(&mut s);
+        crate::uv_layer_scene::resize(s.app.world_mut(), s.cube, 512).unwrap();
+        s.app.update();
+        finish(&mut s);
+        assert_eq!(document(&s).width, 512);
+        assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [BLUE, WHITE]);
+
+        s.send(UiToBevy::SetEditMode {
+            mode: EditMode::Sculpt,
+        });
+        s.settle();
+        let operation = SculptOperation::Remesh { faces: 5_000 };
+        let command = SculptCommand::Operation { operation };
+        crate::sculpt_mode::apply_sculpt_command(s.app.world_mut(), &command);
+        let running = |s: &Studio| {
+            let data = s
+                .app
+                .world()
+                .resource::<crate::sculpt_mode::SculptingData>();
+            data.running.is_some()
+        };
+        let started = std::time::Instant::now();
+        while {
+            s.app.update();
+            running(&s)
+        } {
+            assert!(started.elapsed().as_secs() < 60, "the operation hangs");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        s.send(UiToBevy::SetEditMode {
+            mode: EditMode::Paint,
+        });
+        s.settle();
+        finish(&mut s);
+        assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [BLUE, WHITE]);
+    }
+}
+
 #[cfg(feature = "sculpting")]
 mod with_sculpting {
     use super::*;

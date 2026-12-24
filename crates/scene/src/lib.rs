@@ -33,6 +33,10 @@ mod gizmo;
 mod gizmo_raycast;
 mod lighting;
 #[cfg(feature = "mesh_painting")]
+mod live_layers;
+#[cfg(feature = "mesh_painting")]
+mod live_pictures;
+#[cfg(feature = "mesh_painting")]
 mod material_paint;
 #[cfg(feature = "mesh_editing")]
 mod mesh_edit_highlight;

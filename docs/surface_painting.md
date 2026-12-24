@@ -84,6 +84,28 @@ geometry and its outline do not change. A mesh without tangents gets them with i
 first relief. Export writes a 16-bit height image, whose middle gray is the surface,
 and a 16-bit normal map with green pointing up the texture.
 
+## Layers that fill themselves
+
+A material layer is filled by a graph of patterns that are worked out from the shape
+of the object: noise, wood, bricks, worn edges, dirt in corners. **New material
+layer** in the layer bar offers materials to start from; **Edit material** opens the
+graph below the object. A material gives color, roughness, metalness and height.
+
+Every layer, painted or not, can have automatic masks: edges, creases, a direction,
+hidden corners, thin places, light and shadow, height in the scene, patches, cracks,
+scratches, the mask painted by hand, or a graph. They are joined from the bottom up.
+A painted mask holds the result back, unless **Painted by hand** is one of the
+automatic masks and so has a place of its own.
+
+These layers follow what they are made from. They are worked out again when a setting,
+the shape, a paint they use or, for masks that look at the scene, the place of the
+object or the sun changes. That happens beside the work: the layer keeps showing its
+last state until the new one is ready. Settings are what is saved and undone.
+**Bake to paint** makes the present state ordinary paint and an ordinary mask.
+
+Lengths are centimetres in the scene, so an object that is scaled gets more of a
+pattern and not a larger one.
+
 ## Layers and size
 
 An object starts with one layer at the texture size its material suggests, 1024 by
@@ -99,10 +121,13 @@ resamples along the surface, so charts do not bleed into each other.
 - crates/painting/src/stroke_paint.rs: what each tool does to covered texels
 - crates/painting/src/surface_fill.rs: fills by area and by shape, resampling
 - crates/painting/src/uv_layers.rs, material.rs: layers, material and their history
+- crates/painting/src/procedural/, live_layer.rs: materials and automatic masks
 - crates/painting/src/unwrap.rs: UV charts for meshes that need them
 - crates/scene/src/surface_cache.rs: per-mesh surfaces shared by the tools
 - crates/scene/src/paint_receivers.rs: which objects can be painted, and storage
 - crates/scene/src/mesh_painting_system.rs: strokes, history, texture updates
+- crates/scene/src/live_layers.rs, live_pictures.rs: keeping live layers up to date,
+  and pictures of nodes
 - crates/scene/src/material_paint.rs: showing painted roughness and metalness
 
 History keeps only the atlas tiles or spans a stroke changed. Texture updates copy

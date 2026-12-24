@@ -116,6 +116,9 @@ fn object_images(world: &mut World) -> Result<Vec<Picture>, String> {
         .get_resource::<crate::PaintMode>()
         .and_then(|p| p.direct_target)
         .ok_or("Choose an object first by painting on it.")?;
+    if let Some(p) = world.get::<crate::PaintableMesh>(entity) {
+        crate::live_layers::settled(world, p.mesh_id, |_, _| true)?;
+    }
     let name = world
         .get::<Name>(entity)
         .map_or_else(|| "object".into(), |n| file_name(n.as_str()));

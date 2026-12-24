@@ -1,7 +1,7 @@
 //! Layers panel component - the stack of the canvas or of the painted object
 
 use dioxus::prelude::*;
-use pentimento_frontend_core::{LayerEdit, add_layer, layer_command, layer_rows};
+use pentimento_frontend_core::{LayerEdit, add_layer, add_material, layer_command, layer_rows};
 use pentimento_ipc::{PaintCommand, UvLayerBlendMode, UvLayerCommand};
 
 use crate::bridge::DioxusBridge;
@@ -106,6 +106,11 @@ pub fn LayersPanel(props: LayersPanelProps) -> Element {
     };
     let object = paint.target.uv_layers.as_ref().filter(|_| on_object);
     let receivers = object.map(|o| o.receivers.clone()).unwrap_or_default();
+    let materials = if on_object {
+        state.materials.clone()
+    } else {
+        Vec::new()
+    };
     let rows = layer_rows(&state);
     let count = rows.len();
     let active = rows.iter().position(|row| row.active);
@@ -146,6 +151,14 @@ pub fn LayersPanel(props: LayersPanelProps) -> Element {
             }
         }
         ChoiceButton { selected: false, label: "New layer", on_choose: move |_| send(add_layer(on_object)) }
+        if !materials.is_empty() {
+            Choices {
+                label: "New material layer",
+                options: materials.iter().map(|m| m.label.clone()).collect::<Vec<_>>(),
+                current: None,
+                on_choose: move |index: usize| send(add_material(&materials[index].key)),
+            }
+        }
         if let Some((index, layer)) = active {
             for (label, change) in [("Duplicate", LayerEdit::Duplicate), ("Merge down", LayerEdit::MergeDown), ("Delete", LayerEdit::Delete)] {
                 ChoiceButton { selected: false, label, on_choose: move |_| edit(layer.id, change.clone()) }
@@ -166,6 +179,9 @@ pub fn LayersPanel(props: LayersPanelProps) -> Element {
             }
             Toggle { label: "Lock layer", on: layer.locked, on_change: move |on| edit(layer.id, LayerEdit::Lock(on)) }
             Toggle { label: "Lock transparency", on: layer.alpha_locked, on_change: move |on| edit(layer.id, LayerEdit::AlphaLock(on)) }
+            if layer.live.is_some() {
+                ChoiceButton { selected: false, label: "Bake to paint", on_choose: move |_| edit(layer.id, LayerEdit::Bake) }
+            }
             if let Some(mask) = layer.mask {
                 Toggle { label: "Use mask", on: mask.enabled, on_change: move |on| edit(layer.id, LayerEdit::MaskEnabled(on)) }
                 Toggle { label: "Paint mask", on: mask.painting, on_change: move |on| edit(layer.id, LayerEdit::PaintMask(on)) }

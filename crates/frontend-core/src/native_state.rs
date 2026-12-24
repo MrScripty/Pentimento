@@ -1,5 +1,5 @@
 use pentimento_ipc::{
-    BevyToUi, BrushPreview, ColorSampleSource, EditMode, LayerInfo, MeshEditTool,
+    BevyToUi, BrushPreview, ColorSampleSource, EditMode, LayerInfo, MaterialInfo, MeshEditTool,
     MeshSelectionMode, PaintBrushPresetInfo, PaintBrushSettings, PaintTarget, PaintTargetState,
     SculptBrushSettings, SculptMeshInfo, UvLayerPaintTarget,
 };
@@ -130,6 +130,8 @@ pub struct NativeUiState {
     pub sculpt_history: NativeSculptHistory,
     pub sculpt_mesh: Option<SculptMeshInfo>,
     pub brush_previews: NativeBrushPreviews,
+    /// What a new layer can be filled with.
+    pub materials: Vec<MaterialInfo>,
     pub saved_brushes: NativeSavedBrushState,
     pub color_sampling: NativeColorSampling,
     pub live_projection: bool,
@@ -162,6 +164,7 @@ impl Default for NativeUiState {
             sculpt_history: NativeSculptHistory::default(),
             sculpt_mesh: None,
             brush_previews: NativeBrushPreviews::default(),
+            materials: Vec::new(),
             saved_brushes: NativeSavedBrushState::default(),
             color_sampling: NativeColorSampling::default(),
             live_projection: false,
@@ -275,6 +278,7 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
                 saved: NativeBrushPreviews::decode(size, saved),
             };
         }
+        BevyToUi::MaterialCatalog { materials, .. } => state.materials = materials.clone(),
         BevyToUi::SculptHistoryChanged {
             undo_strokes,
             redo_strokes,

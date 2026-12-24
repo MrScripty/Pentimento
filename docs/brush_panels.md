@@ -44,6 +44,10 @@ hue and saturation, levels, blur, sharpen, noise, posterize), and on objects a
 fill or mask by surface shape: edges, cavities, upward sides, height or noise.
 Texture size can be changed at any time; every layer is carried over.
 
+**Layers that fill themselves** (objects only). A material layer is filled by a node
+graph, and any layer can have automatic masks from the shape of the object. See
+[3D surface painting](surface_painting.md).
+
 **Material** (objects only). A stroke or fill can lay roughness and metalness with
 the color or without it. See [3D surface painting](surface_painting.md).
 

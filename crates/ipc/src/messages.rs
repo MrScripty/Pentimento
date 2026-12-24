@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{
     AddPaintCanvasRequest, BlendModeInfo, BrushPreview, CameraCommand, ColorSampleSource, EditMode,
-    GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip,
-    PaintTipInfo, PaintTool, PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings,
-    SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
-    UvLayerBlendMode,
+    GizmoCommand, GizmoMode, LayerInfo, LiveLayerState, MaterialCommand, MaterialInfo,
+    MaterialPicture, MeshEditCommand, MeshEditTool, MeshSelectionMode, NodePicture, ObjectCommand,
+    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintFillArea,
+    PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool, PaintToolInfo,
+    SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool,
+    SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -196,6 +196,23 @@ pub enum BevyToUi {
 
     /// Layer state changed (full layer stack info for UI sync)
     LayerStateChanged { layers: Vec<LayerInfo> },
+
+    /// Everything a live layer can be made of, and the materials to start from.
+    /// Sent when an interface asks for its state or for the materials.
+    MaterialCatalog {
+        catalog: serde_json::Value,
+        materials: Vec<MaterialInfo>,
+    },
+    /// Pictures of the materials to start from, once they are drawn.
+    MaterialPictures { pictures: Vec<MaterialPicture> },
+    /// The live part of the active layer of the painted object, if it has one.
+    LiveLayerChanged { layer: Option<LiveLayerState> },
+    /// New pictures for nodes of the graph an editor shows; other nodes keep theirs.
+    NodePictures {
+        layer_id: u32,
+        mask: Option<u32>,
+        pictures: Vec<NodePicture>,
+    },
 }
 
 impl BevyToUi {
