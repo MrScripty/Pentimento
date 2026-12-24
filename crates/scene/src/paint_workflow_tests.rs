@@ -665,3 +665,101 @@ fn a_press_on_the_floor_paints_the_object_the_drag_reaches() {
     s.settle();
     assert!(notice(&s).unwrap().contains("scene setup"));
 }
+
+#[cfg(feature = "sculpting")]
+mod with_sculpting {
+    use super::*;
+    use crate::sculpt_mode::SculptingData;
+    use pentimento_ipc::{SculptAxis, SculptCommand, SculptOperation};
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    /// A cube with a red stroke of the given extent on the middle of its front.
+    fn painted(positions: &[f32]) -> Studio {
+        let mut s = Studio::new();
+        crate::sculpt_mode::headless(&mut s.app);
+        enter(&mut s, EditMode::Paint);
+        s.paint(PaintCommand::SetBrushSize { size: 20. });
+        s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+        s.paint(PaintCommand::SetBrushColor {
+            color: [1., 0., 0., 1.],
+        });
+        s.drag_through(500., positions);
+        s
+    }
+    fn enter(s: &mut Studio, mode: EditMode) {
+        s.send(UiToBevy::SetEditMode { mode });
+        s.settle();
+    }
+    fn operate(s: &mut Studio, operation: SculptOperation) {
+        let command = SculptCommand::Operation { operation };
+        crate::sculpt_mode::apply_sculpt_command(s.app.world_mut(), &command);
+        let started = std::time::Instant::now();
+        while {
+            s.app.update();
+            s.app.world().resource::<SculptingData>().running.is_some()
+        } {
+            assert!(started.elapsed().as_secs() < 60, "the operation hangs");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        s.settle();
+    }
+    fn layers(s: &Studio) -> painting::uv_layers::UvLayersDocument {
+        let world = s.app.world();
+        let id = world.get::<PaintableMesh>(s.cube).unwrap().mesh_id;
+        let paint = world.resource::<MeshPaintingResource>();
+        paint.uv_layers(id).unwrap().document().clone()
+    }
+
+    #[test]
+    fn paint_stays_in_place_when_the_surface_is_rebuilt() {
+        let mut s = painted(&[450., 500., 550.]);
+        let (middle, above) = (Vec3::new(0., 0., 0.75), Vec3::new(0., 0.4, 0.75));
+        assert_eq!((s.color_at(middle), s.color_at(above)), (RED, WHITE));
+        let before = layers(&s);
+
+        enter(&mut s, EditMode::Sculpt);
+        operate(&mut s, SculptOperation::Remesh { faces: 20_000 });
+        let after = layers(&s);
+        assert_ne!(before.layers[0].pixels, after.layers[0].pixels);
+        s.app.world_mut().write_message(SculptEvent::Undo);
+        s.settle();
+        assert_eq!(before.layers[0].pixels, layers(&s).layers[0].pixels);
+        s.app.world_mut().write_message(SculptEvent::Redo);
+        s.settle();
+        assert_eq!(after.layers[0].pixels, layers(&s).layers[0].pixels);
+
+        enter(&mut s, EditMode::Paint);
+        assert_eq!((s.color_at(middle), s.color_at(above)), (RED, WHITE));
+        for side in SIDES {
+            assert_eq!(s.color_at(side * 0.75), WHITE, "{side}");
+        }
+        // The new surface takes paint like any other.
+        s.paint(PaintCommand::SetBrushColor {
+            color: [0., 1., 0., 1.],
+        });
+        s.drag(500. - 0.4 * 371.);
+        assert_eq!((s.color_at(middle), s.color_at(above)), (RED, GREEN));
+    }
+
+    #[test]
+    fn mirrored_sides_are_painted_separately() {
+        let mut s = painted(&[570., 590., 610.]);
+        let (right, left) = (Vec3::new(0.25, 0., 0.75), Vec3::new(-0.25, 0., 0.75));
+        assert_eq!((s.color_at(right), s.color_at(left)), (RED, WHITE));
+        enter(&mut s, EditMode::Sculpt);
+        let mirror = SculptOperation::Symmetrize {
+            axis: SculptAxis::X,
+            positive: true,
+        };
+        operate(&mut s, mirror);
+        enter(&mut s, EditMode::Paint);
+        assert_eq!((s.color_at(right), s.color_at(left)), (RED, RED));
+        s.paint(PaintCommand::SetBrushColor {
+            color: [0., 1., 0., 1.],
+        });
+        s.drag_through(500., &[390., 410., 430.]);
+        assert_eq!((s.color_at(right), s.color_at(left)), (RED, GREEN));
+    }
+}

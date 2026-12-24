@@ -13,6 +13,7 @@
 
     let errorMessage = $state('');
     let projectNotice=$state('');
+    let noticeTimer: ReturnType<typeof setTimeout> | undefined;
     let paintNotice: string | null = null;
 
     // Edit mode state
@@ -53,6 +54,8 @@
                     break;
                 case 'ProjectOperationFinished':
                     projectNotice=msg.data.success?msg.data.message:'';
+                    clearTimeout(noticeTimer);
+                    noticeTimer = setTimeout(() => (projectNotice = ''), 5000);
                     if(msg.data.success)errorMessage='';
                     break;
                 case 'PaintBrushStateChanged': {

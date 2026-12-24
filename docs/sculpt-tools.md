@@ -64,10 +64,17 @@ Leaving sculpt mode abandons it.
 - **Subdivide** splits every triangle in four (Loop's scheme, hard edges stay). The limit
   is 24 million faces.
 - **Remesh** rebuilds the surface on a grid from about the given number of faces. Overlapping
-  parts become one, openings are closed. Texture coordinates are lost.
+  parts become one, openings are closed.
 - **Reduce** collapses edges by quadric error. Borders and texture seams stay.
 - **Symmetrize** cuts the object at the plane and replaces one side by the mirrored other.
 - **Filters** smooth, sharpen, inflate, relax or roughen everything outside the mask.
+
+Remesh and Symmetrize give an object with paint or a base color texture a new texture layout
+in which every triangle has its own texels (`sculpt_mode/layout.rs`). All layers, masks and
+the texture are resampled once into it, from the nearest point of the surface before. Undoing
+the operation brings the earlier pixels back unchanged. Paint history starts fresh. An
+operation is refused if the new surface is too fragmented for one texture. Other maps of an
+imported material, such as normal maps, are not moved.
 
 ## Display
 

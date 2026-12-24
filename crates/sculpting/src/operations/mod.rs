@@ -100,7 +100,9 @@ impl Operation {
         if surface.triangles.is_empty() {
             return Err(OperationError::Empty);
         }
-        rebuild(surface, &mesh.config)
+        let mut result = rebuild(surface, &mesh.config)?;
+        result.uv_layout = mesh.uv_layout;
+        Ok(result)
     }
 }
 

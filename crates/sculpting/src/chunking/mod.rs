@@ -150,6 +150,9 @@ pub struct ChunkedMesh {
     pub(crate) next_chunk_id: u32,
     pub bounds: Aabb,
     pub config: ChunkConfig,
+    /// Names the layout of the texture coordinates. Editing keeps it; whoever gives
+    /// the surface other coordinates chooses a new number.
+    pub uv_layout: u32,
 }
 
 impl Default for Aabb {

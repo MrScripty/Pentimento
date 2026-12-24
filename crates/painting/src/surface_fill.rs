@@ -3,13 +3,14 @@
 //! Everything is decided on the object itself. The UV layout only says where the
 //! answer is stored, so fills cross seams and masks show none.
 
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::pixel_filter::likeness;
 use crate::surface_brush::{SurfaceAtlas, is_chart_border};
 use crate::surface_mesh::{NO_FACE, SurfaceMesh, SurfacePoint};
+use crate::threads;
 use crate::tip::noise3;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +144,65 @@ pub fn refresh_gutters(atlas: &SurfaceAtlas, pixels: &mut [[f32; 4]]) {
     }
 }
 
+/// Color of a texture between its texels.
+fn between<const N: usize>(old: &[[f32; N]], (width, height): (u32, u32), uv: Vec2) -> [f32; N] {
+    let at = uv * Vec2::new(width as f32, height as f32) - 0.5;
+    let (base, part) = (at.floor(), at - at.floor());
+    let mut sum = [0.0; N];
+    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let x = (base.x as i32 + dx).clamp(0, width as i32 - 1) as usize;
+        let y = (base.y as i32 + dy).clamp(0, height as i32 - 1) as usize;
+        let k = (if dx == 1 { part.x } else { 1.0 - part.x })
+            * (if dy == 1 { part.y } else { 1.0 - part.y });
+        for (s, v) in sum.iter_mut().zip(old[y * width as usize + x]) {
+            *s += v * k;
+        }
+    }
+    sum
+}
+
+/// For every texel of `atlas`, the place in the layout of `source` that holds the
+/// paint of the nearest point there. Texels off the surface get no finite place.
+pub fn carry_map(source: &SurfaceMesh, atlas: &SurfaceAtlas) -> Vec<Vec2> {
+    let mesh = atlas.mesh();
+    let place = |face: u32| {
+        let corners = mesh.face_positions(face);
+        let mut found = Vec::new();
+        atlas.visit_face(face, |texel, w| {
+            let point = corners[0] * w.x + corners[1] * w.y + corners[2] * w.z;
+            let nearest = source.closest_point(point, Mat3::IDENTITY, f32::INFINITY);
+            if let Some(uv) = nearest.and_then(|p| source.uv(&p)) {
+                found.push((texel, uv));
+            }
+        });
+        found
+    };
+    let (width, height) = atlas.dimensions();
+    let mut places = vec![Vec2::NAN; width as usize * height as usize];
+    // Every part finds the nearest points of this many triangles.
+    const PART: usize = 512;
+    let faces = mesh.face_count();
+    let threads = threads::for_work(places.len(), 1 << 14);
+    let found = threads::in_order(threads, faces.div_ceil(PART), |part| {
+        let part = part * PART..faces.min((part + 1) * PART);
+        part.flat_map(|face| place(face as u32)).collect::<Vec<_>>()
+    });
+    for (texel, uv) in found.into_iter().flatten() {
+        places[texel as usize] = uv;
+    }
+    places
+}
+
+/// Move a texture to the layout that `places` was made for.
+pub fn carry<const N: usize>(places: &[Vec2], old: &[[f32; N]], width: u32) -> Vec<[f32; N]> {
+    let height = (old.len() / width.max(1) as usize) as u32;
+    let moved = places.iter().map(|uv| match uv.is_finite() {
+        true => between(old, (width, height), *uv),
+        false => [0.0; N],
+    });
+    moved.collect()
+}
+
 /// Transfer a texture of the same object to an atlas of another size. `width` is
 /// that of `old`.
 pub fn resample<const N: usize>(
@@ -156,21 +216,7 @@ pub fn resample<const N: usize>(
     if height == 0 {
         return out;
     }
-    let sample = |uv: glam::Vec2| {
-        let at = uv * glam::Vec2::new(width as f32, height as f32) - 0.5;
-        let (base, part) = (at.floor(), at - at.floor());
-        let mut sum = [0.0; N];
-        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            let x = (base.x as i32 + dx).clamp(0, width as i32 - 1) as usize;
-            let y = (base.y as i32 + dy).clamp(0, height as i32 - 1) as usize;
-            let k = (if dx == 1 { part.x } else { 1.0 - part.x })
-                * (if dy == 1 { part.y } else { 1.0 - part.y });
-            for (s, v) in sum.iter_mut().zip(old[y * width as usize + x]) {
-                *s += v * k;
-            }
-        }
-        sum
-    };
+    let sample = |uv: Vec2| between(old, (width, height), uv);
     // Shrinking averages every old texel under the new one.
     let taps = (width.div_ceil(to_width))
         .max(height.div_ceil(to_height))

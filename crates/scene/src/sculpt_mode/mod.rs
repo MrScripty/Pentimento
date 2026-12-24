@@ -12,6 +12,8 @@
 mod brush;
 mod display;
 mod input;
+#[cfg(feature = "mesh_painting")]
+mod layout;
 mod native;
 mod operations;
 mod session;
@@ -173,6 +175,9 @@ pub struct SculptingData {
     pub(crate) display: display::ChunkDisplay,
     /// Operation on the whole object that runs in the background.
     pub(crate) running: Option<operations::Running>,
+    /// Texture layouts of this session's surfaces.
+    #[cfg(feature = "mesh_painting")]
+    pub(crate) layouts: layout::Layouts,
     /// The surface the target's mesh asset shows, if it is known.
     pub(crate) published: Option<ChunkedMesh>,
     /// Counts published geometry changes, so derived values know when to refresh.
@@ -290,6 +295,8 @@ impl Plugin for SculptModePlugin {
                     input::handle_brush_adjustment,
                     input::handle_sculpt_input,
                     dispatch,
+                    #[cfg(feature = "mesh_painting")]
+                    layout::follow,
                     display::show_sculpted_surface,
                     operations::report_mesh,
                     view::render_sculpt_brush_gizmo,
@@ -297,4 +304,24 @@ impl Plugin for SculptModePlugin {
                     .chain(),
             );
     }
+}
+
+/// Sculpt mode without its shaders and pointer input, for tests of other modes.
+#[cfg(all(test, feature = "mesh_painting"))]
+pub(crate) fn headless(app: &mut App) {
+    app.init_resource::<native::NativeSculptFrame>()
+        .init_resource::<crate::NativeSceneHistoryOwner>()
+        .init_resource::<SculptState>()
+        .init_resource::<SculptingData>()
+        .add_message::<SculptEvent>()
+        .add_systems(
+            Update,
+            (
+                operations::finish,
+                native::handle_sculpt_events,
+                layout::follow,
+                display::show_sculpted_surface,
+            )
+                .chain(),
+        );
 }

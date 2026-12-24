@@ -15,7 +15,38 @@ use std::time::Instant;
 /// Surfaces up to this many faces are changed while the editor waits.
 const QUICK_FACES: usize = 20_000;
 
-type Outcome = Result<ChunkedMesh, OperationError>;
+/// The new surface, and where its texture comes from if it has a layout of its own.
+struct Made {
+    mesh: ChunkedMesh,
+    #[cfg(feature = "mesh_painting")]
+    carried: Option<super::layout::Carried>,
+}
+
+type Outcome = Result<Made, OperationError>;
+
+/// Perform an operation. With `texture`, a size and a number for a new layout, the
+/// result can be painted wherever the surface was.
+fn perform(
+    operation: Operation,
+    mesh: &ChunkedMesh,
+    texture: Option<((u32, u32), u32)>,
+) -> Outcome {
+    let made = operation.apply(mesh)?;
+    #[cfg(feature = "mesh_painting")]
+    if let Some((size, layout)) = texture
+        && let Some((mesh, carried)) =
+            super::layout::lay_out(mesh, &made, size, layout).map_err(OperationError::Invalid)?
+    {
+        let carried = Some(carried);
+        return Ok(Made { mesh, carried });
+    }
+    let _ = texture;
+    Ok(Made {
+        mesh: made,
+        #[cfg(feature = "mesh_painting")]
+        carried: None,
+    })
+}
 
 /// An operation in progress.
 pub(crate) struct Running {
@@ -64,7 +95,7 @@ fn describe(request: Request) -> (&'static str, Operation) {
     }
 }
 
-fn refuse(world: &mut World, message: String) {
+pub(super) fn refuse(world: &mut World, message: String) {
     warn!("{message}");
     if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
         outbound.send(BevyToUi::Error {
@@ -74,10 +105,26 @@ fn refuse(world: &mut World, message: String) {
     }
 }
 
+/// Size of the texture on the sculpted object and a number for a new layout.
+fn new_texture(world: &mut World) -> Option<((u32, u32), u32)> {
+    #[cfg(feature = "mesh_painting")]
+    {
+        let entity = world.resource::<SculptState>().target_entity?;
+        let size = super::layout::texture_size(world, entity)?;
+        let mut data = world.resource_mut::<SculptingData>();
+        Some((size, data.layouts.next()))
+    }
+    #[cfg(not(feature = "mesh_painting"))]
+    {
+        let _ = world;
+        None
+    }
+}
+
 /// Begin an operation asked for by a user interface.
 pub(super) fn start(world: &mut World, request: Request) {
     let (title, operation) = describe(request);
-    let Some(mut data) = world.get_resource_mut::<SculptingData>() else {
+    let Some(data) = world.get_resource::<SculptingData>() else {
         return;
     };
     let stroking = data.pipeline.as_ref().is_some_and(|p| p.is_stroke_active());
@@ -95,18 +142,25 @@ pub(super) fn start(world: &mut World, request: Request) {
         return refuse(world, message);
     }
     let started = Instant::now();
-    if mesh.total_face_count() <= QUICK_FACES && !matches!(operation, Operation::Remesh { .. }) {
-        return complete(world, title, started, operation.apply(&mesh));
+    // These leave no usable texture coordinates.
+    let replaces = matches!(
+        operation,
+        Operation::Remesh { .. } | Operation::Symmetrize { .. }
+    );
+    let texture = if replaces { new_texture(world) } else { None };
+    if mesh.total_face_count() <= QUICK_FACES && !replaces {
+        return complete(world, title, started, perform(operation, &mesh, texture));
     }
     let (sender, result) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("sculpt operation".into())
         .spawn(move || {
             // Nobody listens any more if sculpt mode ended meanwhile.
-            let _ = sender.send(operation.apply(&mesh));
+            let _ = sender.send(perform(operation, &mesh, texture));
         });
     match spawned {
         Ok(_) => {
+            let mut data = world.resource_mut::<SculptingData>();
             data.running = Some(Running {
                 title,
                 started,
@@ -144,9 +198,14 @@ fn complete(world: &mut World, title: &'static str, started: Instant, outcome: O
     let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
         return;
     };
-    let installed = outcome.map_err(|e| e.to_string()).and_then(|result| {
-        let installed = pipeline.install(mesh, result);
-        installed.map_err(|e| e.to_string())
+    let installed = outcome.map_err(|e| e.to_string()).and_then(|made| {
+        let installed = pipeline.install(mesh, made.mesh);
+        installed.map_err(|e| e.to_string())?;
+        #[cfg(feature = "mesh_painting")]
+        if let Some(carried) = made.carried {
+            data.layouts.arrive(carried);
+        }
+        Ok(())
     });
     match installed {
         Ok(()) => info!(

@@ -1030,7 +1030,6 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
                 .collect();
         }
     }
-    crate::material_paint::release(world, entity);
     // The object's own texture lies below the paint texel for texel.
     let original_texture = match &texture.original_texture {
         None => None,
@@ -1042,10 +1041,34 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
             Some(images.add(resized))
         }
     };
+    replace(world, entity, document, original_texture)
+}
+
+/// Exchange all paint of a layered object. `original_texture` lies below it.
+fn replace(
+    world: &mut World,
+    entity: Entity,
+    document: UvLayersDocument,
+    original_texture: Option<Handle<Image>>,
+) -> Result<(), String> {
+    let paintable = *world
+        .get::<PaintableMesh>(entity)
+        .ok_or("Choose an object first")?;
+    let id = paintable.mesh_id;
+    let handle = world
+        .get::<MeshMaterial3d<StandardMaterial>>(entity)
+        .ok_or("Missing material")?
+        .0
+        .clone();
+    let color = world
+        .get::<MeshPaintTexture>(entity)
+        .ok_or("Missing paint texture")?
+        .original_color_source;
+    crate::material_paint::release(world, entity);
     {
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
         let mut material = materials.get_mut(&handle).ok_or("Missing material")?;
-        material.base_color = texture.original_color_source;
+        material.base_color = color;
         material.base_color_texture = original_texture;
     }
     let resolution = (document.width, document.height);
@@ -1068,6 +1091,113 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
     install(world, entity, id, document, handle);
     crate::mesh_painting_system::sync_mesh_paint_owners(world);
     Ok(())
+}
+
+/// Everything painted on an object, for one layout of its texture.
+#[cfg(feature = "sculpting")]
+pub(crate) struct PlacedPaint {
+    layers: Option<UvLayersDocument>,
+    /// The object's own texture, below the paint.
+    texture: Option<Handle<Image>>,
+}
+
+#[cfg(feature = "sculpting")]
+impl PlacedPaint {
+    pub fn take(world: &mut World, entity: Entity) -> Result<Self, String> {
+        let handle = &world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .ok_or("Missing material")?
+            .0;
+        let current = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(handle)
+            .ok_or("Missing material")?
+            .clone();
+        if world.get::<MeshPaintTexture>(entity).is_none() {
+            return Ok(Self {
+                layers: None,
+                texture: current.base_color_texture,
+            });
+        }
+        enable(world, entity)?;
+        let id = world
+            .get::<PaintableMesh>(entity)
+            .ok_or("Missing paint owner")?
+            .mesh_id;
+        let layers = world.resource::<MeshPaintingResource>().uv_layers(id);
+        let layers = layers.map(|layers| layers.document().clone());
+        let texture = world.get::<MeshPaintTexture>(entity);
+        Ok(Self {
+            layers,
+            texture: texture.and_then(|t| t.original_texture.clone()),
+        })
+    }
+
+    /// The same paint in another layout of the same size.
+    pub fn carried(
+        &self,
+        world: &mut World,
+        (width, height): (u32, u32),
+        places: &[Vec2],
+    ) -> Result<Self, String> {
+        use painting::surface_fill::carry;
+        let mut layers = self.layers.clone();
+        for layer in layers.iter_mut().flat_map(|l| &mut l.layers) {
+            layer.pixels = carry(places, &layer.pixels, width);
+            painting::pixel_filter::keep_valid(&mut layer.pixels, None);
+            if let Some(material) = &mut layer.material {
+                *material = carry(places, material, width)
+                    .into_iter()
+                    .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
+                    .collect();
+            }
+            if let Some(mask) = &mut layer.mask {
+                let old: Vec<[f32; 1]> = mask.iter().map(|v| [*v]).collect();
+                let moved = carry(places, &old, width).into_iter();
+                *mask = moved.map(|[v]| v.clamp(0.0, 1.0)).collect();
+            }
+        }
+        let texture = match &self.texture {
+            None => None,
+            Some(handle) => {
+                let mut images = world.resource_mut::<Assets<Image>>();
+                let mut image = images
+                    .get(handle)
+                    .ok_or("Missing original texture")?
+                    .clone();
+                let data = image.data.as_ref();
+                let data = data.filter(|d| d.len() == places.len() * 4);
+                let data = data.filter(|_| (image.width(), image.height()) == (width, height));
+                let data = data.ok_or("This object's own texture cannot be moved.")?;
+                let texels: Vec<[f32; 4]> = data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| p.map(f32::from))
+                    .collect();
+                let moved = carry(places, &texels, width).into_iter();
+                image.data = Some(moved.flat_map(|p| p.map(|v| v.round() as u8)).collect());
+                Some(images.add(image))
+            }
+        };
+        Ok(Self { layers, texture })
+    }
+
+    /// Make this the paint of the object.
+    pub fn put(&self, world: &mut World, entity: Entity) -> Result<(), String> {
+        if let Some(layers) = &self.layers {
+            return replace(world, entity, layers.clone(), self.texture.clone());
+        }
+        let handle = world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .ok_or("Missing material")?
+            .0
+            .clone();
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut material = materials.get_mut(&handle).ok_or("Missing material")?;
+        material.base_color_texture = self.texture.clone();
+        Ok(())
+    }
 }
 
 /// A copy of an sRGB image at another size.

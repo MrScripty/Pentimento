@@ -7,6 +7,7 @@
 
 use glam::{Mat3, Vec2, Vec3};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// Marks an edge without a neighbouring triangle.
 pub const NO_FACE: u32 = u32::MAX;
@@ -131,6 +132,42 @@ impl SurfaceMesh {
                 .map(|c| c.map(|i| Vec2::from(uvs[i as usize])))
                 .collect()
         };
+        Ok(Self::connect(positions, triangles, corners, uvs))
+    }
+
+    /// Build from a surface whose vertices are joined already, with texture
+    /// coordinates by triangle corner.
+    pub fn from_joined(
+        positions: Vec<Vec3>,
+        triangles: Vec<[u32; 3]>,
+        uvs: Vec<[Vec2; 3]>,
+    ) -> Result<Self, SurfaceMeshError> {
+        if triangles.is_empty() || positions.is_empty() {
+            return Err(SurfaceMeshError::Empty);
+        }
+        if triangles.len() >= NO_FACE as usize || positions.len() >= NO_FACE as usize {
+            return Err(SurfaceMeshError::TooLarge);
+        }
+        if !uvs.is_empty() && uvs.len() != triangles.len() {
+            return Err(SurfaceMeshError::Uvs);
+        }
+        let count = positions.len() as u32;
+        if triangles.as_flattened().iter().any(|v| *v >= count) {
+            return Err(SurfaceMeshError::Indices);
+        }
+        if positions.iter().any(|p| !p.is_finite()) {
+            return Err(SurfaceMeshError::Position);
+        }
+        let corners = triangles.clone();
+        Ok(Self::connect(positions, triangles, corners, uvs))
+    }
+
+    fn connect(
+        positions: Vec<Vec3>,
+        triangles: Vec<[u32; 3]>,
+        corners: Vec<[u32; 3]>,
+        uvs: Vec<[Vec2; 3]>,
+    ) -> Self {
         let neighbors = adjacency(&triangles);
 
         let mut vertex_start = vec![0u32; positions.len() + 1];
@@ -158,7 +195,7 @@ impl SurfaceMesh {
         }
 
         let (nodes, order) = build_bvh(&positions, &triangles);
-        Ok(Self {
+        Self {
             positions,
             triangles,
             corners,
@@ -169,7 +206,7 @@ impl SurfaceMesh {
             boundary_vertex,
             nodes,
             order,
-        })
+        }
     }
 
     pub fn face_count(&self) -> usize {
@@ -405,6 +442,25 @@ fn smallest_scale(m: Mat3) -> f32 {
     }
 }
 
+/// Hashing for grid cells. Their coordinates come from the mesh, not from outside
+/// the program, and the standard hasher would take most of the time.
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_i64(i64::from(*byte));
+        }
+    }
+    fn write_i64(&mut self, value: i64) {
+        self.0 = (self.0.rotate_left(23) ^ value as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
 fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -415,7 +471,10 @@ fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
     let tolerance = ((max - min).max_element() * WELD_FRACTION).max(f32::MIN_POSITIVE);
     let cell = tolerance * 4.0;
     let key = |p: Vec3| ((p - min) / cell).floor().as_i64vec3();
-    let mut cells: HashMap<glam::I64Vec3, Vec<u32>> = HashMap::with_capacity(input.len());
+    // The first point of every cell, and for every point the next one in its cell.
+    let mut cells: HashMap<glam::I64Vec3, u32, BuildHasherDefault<CellHasher>> =
+        HashMap::with_capacity_and_hasher(input.len() / 2, BuildHasherDefault::default());
+    let mut next: Vec<u32> = Vec::with_capacity(input.len() / 2);
     let mut positions: Vec<Vec3> = Vec::with_capacity(input.len());
     let mut remap = Vec::with_capacity(input.len());
     for p in input {
@@ -428,12 +487,14 @@ fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
         'search: for x in low.x..=high.x {
             for y in low.y..=high.y {
                 for z in low.z..=high.z {
-                    let Some(ids) = cells.get(&glam::I64Vec3::new(x, y, z)) else {
-                        continue;
-                    };
-                    found = ids.iter().copied().find(|&i| {
-                        positions[i as usize].distance_squared(p) <= tolerance * tolerance
-                    });
+                    let mut id = cells.get(&glam::I64Vec3::new(x, y, z)).copied();
+                    while let Some(i) = id {
+                        if positions[i as usize].distance_squared(p) <= tolerance * tolerance {
+                            found = id;
+                            break;
+                        }
+                        id = Some(next[i as usize]).filter(|&i| i != NO_FACE);
+                    }
                     if found.is_some() {
                         break 'search;
                     }
@@ -443,7 +504,14 @@ fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
         remap.push(found.unwrap_or_else(|| {
             let id = positions.len() as u32;
             positions.push(p);
-            cells.entry(key(p)).or_default().push(id);
+            next.push(NO_FACE);
+            let mut last = *cells.entry(key(p)).or_insert(id);
+            while last != id {
+                match next[last as usize] {
+                    NO_FACE => next[last as usize] = id,
+                    other => last = other,
+                }
+            }
             id
         }));
     }
@@ -451,44 +519,60 @@ fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
 }
 
 fn adjacency(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
-    let mut edges = Vec::with_capacity(triangles.len() * 3);
-    for (f, t) in triangles.iter().enumerate() {
-        for e in 0..3 {
-            let (a, b) = (t[e], t[(e + 1) % 3]);
-            if a != b {
-                edges.push((a.min(b), a.max(b), f as u32, e as u8, a < b));
+    // All edges by their lower vertex.
+    let edges = || {
+        let faces = triangles.iter().enumerate();
+        faces.flat_map(|(f, t)| {
+            (0..3).filter_map(move |e| {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                (a != b).then_some((a.min(b), (a.max(b), f as u32, e as u8, a < b)))
+            })
+        })
+    };
+    let vertices = triangles.as_flattened().iter().max().map_or(0, |v| v + 1);
+    let mut starts = vec![0u32; vertices as usize + 1];
+    for (low, _) in edges() {
+        starts[low as usize + 1] += 1;
+    }
+    for i in 1..starts.len() {
+        starts[i] += starts[i - 1];
+    }
+    let mut sorted = vec![(0u32, 0u32, 0u8, false); starts[starts.len() - 1] as usize];
+    let mut fill = starts.clone();
+    for (low, edge) in edges() {
+        let slot = &mut fill[low as usize];
+        sorted[*slot as usize] = edge;
+        *slot += 1;
+    }
+    let mut neighbors = vec![[NO_FACE; 3]; triangles.len()];
+    for bounds in starts.windows(2) {
+        let edges = &mut sorted[bounds[0] as usize..bounds[1] as usize];
+        edges.sort_unstable();
+        for group in edges.chunk_by(|a, b| a.0 == b.0) {
+            // Pair opposite windings. An edge shared by more than two triangles has
+            // no unique continuation, so each consistent pair is linked once.
+            let mut forward = group.iter().filter(|e| e.3);
+            let mut backward = group.iter().filter(|e| !e.3);
+            let mut linked = false;
+            let mut link = |a: &(u32, u32, u8, bool), b: &(u32, u32, u8, bool)| {
+                neighbors[a.1 as usize][a.2 as usize] = b.1;
+                neighbors[b.1 as usize][b.2 as usize] = a.1;
+            };
+            while let (Some(a), Some(b)) = (forward.next(), backward.next()) {
+                link(a, b);
+                linked = true;
+            }
+            // Inconsistently wound imports still form one surface across the edge.
+            if !linked && group.len() == 2 {
+                link(&group[0], &group[1]);
             }
         }
     }
-    edges.sort_unstable();
-    let mut neighbors = vec![[NO_FACE; 3]; triangles.len()];
-    let mut i = 0;
-    while i < edges.len() {
-        let mut end = i + 1;
-        while end < edges.len() && edges[end].0 == edges[i].0 && edges[end].1 == edges[i].1 {
-            end += 1;
-        }
-        let group = &edges[i..end];
-        // Pair opposite windings. An edge shared by more than two triangles has
-        // no unique continuation, so each consistent pair is linked once.
-        let mut forward = group.iter().filter(|e| e.4);
-        let mut backward = group.iter().filter(|e| !e.4);
-        let mut linked = false;
-        while let (Some(a), Some(b)) = (forward.next(), backward.next()) {
-            neighbors[a.2 as usize][a.3 as usize] = b.2;
-            neighbors[b.2 as usize][b.3 as usize] = a.2;
-            linked = true;
-        }
-        // Inconsistently wound imports still form one surface across the edge.
-        if !linked && group.len() == 2 {
-            let (a, b) = (group[0], group[1]);
-            neighbors[a.2 as usize][a.3 as usize] = b.2;
-            neighbors[b.2 as usize][b.3 as usize] = a.2;
-        }
-        i = end;
-    }
     neighbors
 }
+
+/// Smallest part of the tree worth a thread of its own.
+const PARALLEL_TRIANGLES: usize = 1 << 15;
 
 fn build_bvh(positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Node>, Vec<u32>) {
     let centers: Vec<Vec3> = triangles
@@ -500,18 +584,17 @@ fn build_bvh(positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Node>, Vec<u32>
         .collect();
     let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
     let mut nodes = Vec::with_capacity(triangles.len());
-    build_node(positions, triangles, &centers, &mut order, 0, &mut nodes);
+    // Up to eight threads.
+    let shape = (positions, triangles, &centers[..]);
+    build_node(shape, &mut order, 0, &mut nodes, 3);
     (nodes, order)
 }
 
-fn build_node(
-    positions: &[Vec3],
-    triangles: &[[u32; 3]],
-    centers: &[Vec3],
-    order: &mut [u32],
-    offset: usize,
-    nodes: &mut Vec<Node>,
-) {
+/// Corners, triangles and the centers of their boxes.
+type Shape<'a> = (&'a [Vec3], &'a [[u32; 3]], &'a [Vec3]);
+
+fn build_node(shape: Shape, order: &mut [u32], offset: usize, nodes: &mut Vec<Node>, splits: u32) {
+    let (positions, triangles, centers) = shape;
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let mut center_min = min;
@@ -547,11 +630,36 @@ fn build_node(
     order.select_nth_unstable_by(middle, |&a, &b| {
         centers[a as usize][axis].total_cmp(&centers[b as usize][axis])
     });
+    let order_len = order.len();
     let (left, right) = order.split_at_mut(middle);
-    build_node(positions, triangles, centers, left, offset, nodes);
-    nodes[index].start = nodes.len() as u32;
     nodes[index].count = 0;
-    build_node(positions, triangles, centers, right, offset + middle, nodes);
+    if splits == 0 || order_len < PARALLEL_TRIANGLES {
+        build_node(shape, left, offset, nodes, 0);
+        nodes[index].start = nodes.len() as u32;
+        build_node(shape, right, offset + middle, nodes, 0);
+        return;
+    }
+    let half = |order, offset| {
+        let mut nodes = Vec::new();
+        build_node(shape, order, offset, &mut nodes, splits - 1);
+        nodes
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| half(left, offset));
+        let right = half(right, offset + middle);
+        (left.join().expect("tree worker panicked"), right)
+    });
+    for (part, side) in [left, right].into_iter().enumerate() {
+        let base = nodes.len() as u32;
+        if part == 1 {
+            nodes[index].start = base;
+        }
+        // Inner nodes name their second child by its place in the list.
+        nodes.extend(side.into_iter().map(|mut node| {
+            node.start += if node.count == 0 { base } else { 0 };
+            node
+        }));
+    }
 }
 
 fn ray_box(node: &Node, origin: Vec3, inverse: Vec3, max_t: f32) -> Option<f32> {
@@ -845,5 +953,142 @@ mod tests {
             ),
             Some(SurfaceMeshError::Position)
         );
+    }
+
+    /// The plain versions that the fast ones must agree with.
+    fn weld_reference(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for p in input {
+            min = min.min(Vec3::from(*p));
+            max = max.max(Vec3::from(*p));
+        }
+        let tolerance = ((max - min).max_element() * WELD_FRACTION).max(f32::MIN_POSITIVE);
+        let cell = tolerance * 4.0;
+        let key = |p: Vec3| ((p - min) / cell).floor().as_i64vec3();
+        let mut cells: HashMap<glam::I64Vec3, Vec<u32>> = HashMap::with_capacity(input.len());
+        let mut positions: Vec<Vec3> = Vec::with_capacity(input.len());
+        let mut remap = Vec::with_capacity(input.len());
+        for p in input {
+            let p = Vec3::from(*p);
+            let (low, high) = (
+                key(p - Vec3::splat(tolerance)),
+                key(p + Vec3::splat(tolerance)),
+            );
+            let mut found = None;
+            'search: for x in low.x..=high.x {
+                for y in low.y..=high.y {
+                    for z in low.z..=high.z {
+                        let Some(ids) = cells.get(&glam::I64Vec3::new(x, y, z)) else {
+                            continue;
+                        };
+                        found = ids.iter().copied().find(|&i| {
+                            positions[i as usize].distance_squared(p) <= tolerance * tolerance
+                        });
+                        if found.is_some() {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            remap.push(found.unwrap_or_else(|| {
+                let id = positions.len() as u32;
+                positions.push(p);
+                cells.entry(key(p)).or_default().push(id);
+                id
+            }));
+        }
+        (positions, remap)
+    }
+
+    fn adjacency_reference(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
+        let mut edges = Vec::with_capacity(triangles.len() * 3);
+        for (f, t) in triangles.iter().enumerate() {
+            for e in 0..3 {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                if a != b {
+                    edges.push((a.min(b), a.max(b), f as u32, e as u8, a < b));
+                }
+            }
+        }
+        edges.sort_unstable();
+        let mut neighbors = vec![[NO_FACE; 3]; triangles.len()];
+        let mut i = 0;
+        while i < edges.len() {
+            let mut end = i + 1;
+            while end < edges.len() && edges[end].0 == edges[i].0 && edges[end].1 == edges[i].1 {
+                end += 1;
+            }
+            let group = &edges[i..end];
+            // Pair opposite windings. An edge shared by more than two triangles has
+            // no unique continuation, so each consistent pair is linked once.
+            let mut forward = group.iter().filter(|e| e.4);
+            let mut backward = group.iter().filter(|e| !e.4);
+            let mut linked = false;
+            while let (Some(a), Some(b)) = (forward.next(), backward.next()) {
+                neighbors[a.2 as usize][a.3 as usize] = b.2;
+                neighbors[b.2 as usize][b.3 as usize] = a.2;
+                linked = true;
+            }
+            // Inconsistently wound imports still form one surface across the edge.
+            if !linked && group.len() == 2 {
+                let (a, b) = (group[0], group[1]);
+                neighbors[a.2 as usize][a.3 as usize] = b.2;
+                neighbors[b.2 as usize][b.3 as usize] = a.2;
+            }
+            i = end;
+        }
+        neighbors
+    }
+
+    #[test]
+    fn preparing_a_mesh_fast_gives_the_same_result() {
+        let source = crate::surface_mesh::fixtures::sphere(1.0, 220, 150);
+        // Separate corners, some within the welding distance, one face doubled and
+        // one turned over.
+        let mut input = Vec::new();
+        for face in 0..source.face_count() as u32 {
+            let mut corners = source.face_positions(face);
+            if face % 97 == 0 {
+                corners.swap(0, 1);
+            }
+            let shift = Vec3::splat((face % 5) as f32 * 1.0e-8);
+            input.extend(corners.map(|p| (p + shift).to_array()));
+            if face % 101 == 0 {
+                input.extend(corners.map(|p| p.to_array()));
+            }
+        }
+        let (positions, remap) = weld(&input);
+        assert!((positions.clone(), remap.clone()) == weld_reference(&input));
+        assert!(positions.len() < input.len() / 4);
+        let triangles: Vec<[u32; 3]> = remap.as_chunks::<3>().0.to_vec();
+        assert_eq!(adjacency(&triangles), adjacency_reference(&triangles));
+
+        assert!(triangles.len() > PARALLEL_TRIANGLES);
+        let (nodes, order) = build_bvh(&positions, &triangles);
+        let centers: Vec<Vec3> = triangles
+            .iter()
+            .map(|t| {
+                let p = t.map(|v| positions[v as usize]);
+                (p[0].min(p[1]).min(p[2]) + p[0].max(p[1]).max(p[2])) * 0.5
+            })
+            .collect();
+        let (mut single, mut single_order) =
+            (Vec::new(), (0..triangles.len() as u32).collect::<Vec<_>>());
+        build_node(
+            (&positions, &triangles, &centers),
+            &mut single_order,
+            0,
+            &mut single,
+            0,
+        );
+        assert_eq!(order, single_order);
+        let plain = |nodes: &[Node]| -> Vec<_> {
+            nodes
+                .iter()
+                .map(|n| (n.min, n.max, n.start, n.count))
+                .collect()
+        };
+        assert_eq!(plain(&nodes), plain(&single));
     }
 }

@@ -107,6 +107,8 @@ fn open_session(
         started.elapsed().as_millis()
     );
     Ok(SculptingData {
+        #[cfg(feature = "mesh_painting")]
+        layouts: super::layout::Layouts::starting_with(mesh.uv_layout),
         chunked_mesh: Some(mesh),
         pipeline: Some(pipeline),
         original_mesh_handle: Some(handle.0.clone()),
