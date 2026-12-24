@@ -57,11 +57,8 @@ try {
     assert.equal(await pane.locator('img').count(), 0);
     await receive('NodePictures', { layer_id: 2, mask: null, pictures: graph.nodes.map(n => ({ node: n.id, image: dot })) });
     await pane.locator('img').first().waitFor();
-    const covered = await page.evaluate(() => {
-        const [pane, dock] = ['.pane', '.studio .dock'].map(shown => document.querySelector(shown).getBoundingClientRect());
-        return pane.right > dock.left + 1;
-    });
-    assert.equal(covered, false, 'the dock stays usable');
+    const [shown, dock] = [await pane.boundingBox(), await page.getByRole('complementary', { name: 'Paint controls' }).boundingBox()];
+    assert.ok(shown.x + shown.width <= dock.x + 1, 'the dock stays usable');
     const before = (await pane.boundingBox()).height;
     await page.getByRole('separator', { name: 'Height of the graph' }).focus();
     await page.keyboard.press('ArrowUp');
