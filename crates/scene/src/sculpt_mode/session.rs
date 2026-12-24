@@ -279,7 +279,34 @@ pub(super) fn apply_sculpt_event(
     ),
 ) {
     let (native_camera, mut native_stroke, keys) = native_params;
-    for event in std::iter::once(&event) {
+    let mut entry = None;
+    match &event {
+        SculptEvent::NativePointerMove { position, pressure } => {
+            if let Some((stroke_id, from)) = sculpt_state.approach
+                && let Ok((camera, camera_transform)) = native_camera.single()
+                && let Some(mesh) = &sculpting_data.chunked_mesh
+                && let Some(target) = sculpt_state.target_entity
+                && let Ok((_, transform, _)) = mesh_query.get(target)
+            {
+                let view = PointerView {
+                    camera,
+                    camera_transform,
+                    transform,
+                };
+                let reached = view.reach(from, *position, mesh);
+                sculpt_state.approach = Some((stroke_id, *position));
+                entry = reached.map(|cursor| SculptEvent::NativePointerPress {
+                    position: Some(cursor),
+                    pressure: *pressure,
+                    stroke_id,
+                });
+            }
+        }
+        SculptEvent::NativeFrameBegin { .. } | SculptEvent::NativeFrameEnd { left_down: true } => {}
+        // Whatever else happens ends the wait.
+        _ => sculpt_state.approach = None,
+    }
+    for event in entry.iter().chain([&event]) {
         let resolved;
         let event = match event {
             SculptEvent::NativeFrameBegin { generation } => {
@@ -326,8 +353,10 @@ pub(super) fn apply_sculpt_event(
                     transform,
                 };
                 let Some((world_pos, normal)) = view.hit(*cursor, mesh) else {
+                    sculpt_state.approach = Some((*stroke_id, *cursor));
                     continue;
                 };
+                sculpt_state.approach = None;
                 native_stroke.1 = Some(*stroke_id);
                 let grab = sculpt_state.deformation_type.moves_freely()
                     && !stroke_modifiers(keys.as_deref()).smooth;

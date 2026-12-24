@@ -50,6 +50,14 @@ impl PointerView<'_> {
         pick(&ray, mesh, self.transform)
     }
 
+    /// Where a drag that began beside the object first crosses onto it.
+    pub fn reach(&self, from: Vec2, to: Vec2, mesh: &ChunkedMesh) -> Option<Vec2> {
+        let steps = (from.distance(to) / 2.0).ceil().clamp(1.0, 1024.0) as u32;
+        (1..=steps)
+            .map(|i| from.lerp(to, i as f32 / steps as f32))
+            .find(|cursor| self.hit(*cursor, mesh).is_some())
+    }
+
     /// The point under the cursor at the depth of `grabbed`, on or off the surface,
     /// and the direction back toward the camera.
     fn drag(&self, cursor: Vec2, grabbed: Vec3) -> Option<(Vec3, Vec3)> {

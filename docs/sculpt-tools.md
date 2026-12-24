@@ -10,6 +10,7 @@ returns them to the defaults of `BrushPreset::of`. The radius is shared. The int
 give spacing as a share of the brush diameter, the engine as a share of its radius.
 
 Ctrl, or the subtract switch, reverses a tool for a stroke; both together cancel out.
+A drag that begins beside the object sculpts from where it first reaches it.
 Shift smooths, and with the Mask tool smooths the mask. Settings changed during a stroke
 apply to the next one.
 

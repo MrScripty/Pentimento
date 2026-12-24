@@ -196,6 +196,8 @@ pub(super) struct PointerMemory {
     cursor: Option<Vec2>,
     /// Pen or finger that draws. Others are ignored until it lifts.
     contact: Option<u64>,
+    /// Cursor of a press beside the object, see `SculptState::approach`.
+    approach: Option<Vec2>,
 }
 
 /// A mouse, pen or finger event that matters to a stroke.
@@ -352,6 +354,8 @@ pub(super) fn handle_sculpt_input(
         });
         return;
     }
+    // Kept only while this function gets to its end.
+    let mut approach = memory.approach.take();
     // If no movement occurred this frame, Window's position is a valid fallback
     // for a press. With later moves, its final position cannot identify origin.
     let moved = batch
@@ -406,9 +410,34 @@ pub(super) fn handle_sculpt_input(
     // batch is tracked locally until its queued Start/Move/End events execute.
     let mut open_stroke = sculpt_state.current_stroke_id;
     let mut focus_lost = false;
+    let mut begin = |state: &mut SculptState, cursor, (world_pos, normal), pressure| {
+        let stroke_id = stroke_id_gen.next();
+        let grab =
+            state.deformation_type.moves_freely() && !stroke_modifiers(keys.as_deref()).smooth;
+        let steady = state.stabilizer;
+        state.trace = Some(StrokeTrace::new(stroke_id, cursor, world_pos, grab, steady));
+        let start = SculptEvent::StrokeStart {
+            world_pos,
+            normal,
+            pressure,
+            stroke_id,
+        };
+        (stroke_id, start)
+    };
     for event in events {
         match event {
             Pointer::Move(cursor, pressure) => {
+                if let Some(from) = approach {
+                    approach = Some(cursor);
+                    if let Some(entry) = view.reach(from, cursor, mesh)
+                        && let Some(hit) = view.hit(entry, mesh)
+                    {
+                        let (id, start) = begin(&mut sculpt_state, entry, hit, pressure);
+                        sculpt_events.write(start);
+                        open_stroke = Some(id);
+                        approach = None;
+                    }
+                }
                 let radius = sculpt_state.brush_radius;
                 let trace = sculpt_state.trace.as_mut();
                 let Some(trace) = trace.filter(|t| Some(t.stroke_id) == open_stroke) else {
@@ -435,28 +464,18 @@ pub(super) fn handle_sculpt_input(
                     && !focus_lost
                     && sculpting_data.running.is_none()
                     && let Some(cursor) = cursor
-                    && let Some((world_pos, normal)) = view.hit(cursor, mesh)
                 {
-                    let stroke_id = stroke_id_gen.next();
-                    let grab = sculpt_state.deformation_type.moves_freely()
-                        && !stroke_modifiers(keys.as_deref()).smooth;
-                    sculpt_state.trace = Some(StrokeTrace::new(
-                        stroke_id,
-                        cursor,
-                        world_pos,
-                        grab,
-                        sculpt_state.stabilizer,
-                    ));
-                    sculpt_events.write(SculptEvent::StrokeStart {
-                        world_pos,
-                        normal,
-                        pressure,
-                        stroke_id,
-                    });
-                    open_stroke = Some(stroke_id);
+                    if let Some(hit) = view.hit(cursor, mesh) {
+                        let (id, start) = begin(&mut sculpt_state, cursor, hit, pressure);
+                        sculpt_events.write(start);
+                        open_stroke = Some(id);
+                    } else {
+                        approach = Some(cursor);
+                    }
                 }
             }
             Pointer::Release | Pointer::Cancel | Pointer::FocusLost => {
+                approach = None;
                 focus_lost |= matches!(event, Pointer::FocusLost);
                 if open_stroke.take().is_some() {
                     sculpt_events.write(match event {
@@ -467,6 +486,7 @@ pub(super) fn handle_sculpt_input(
             }
         }
     }
+    memory.approach = approach.filter(|_| held);
     // A stationary cursor adds nothing: its dab is already on the surface.
     if open_stroke.is_some() && !held {
         // Account for a host reset (e.g. focus loss) without a release message.

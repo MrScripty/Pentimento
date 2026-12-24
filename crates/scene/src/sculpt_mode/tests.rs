@@ -612,6 +612,58 @@ fn observed_press_moves_then_moves_release_batches_sculpt_real_geometry() {
 }
 
 #[test]
+fn a_drag_from_beside_the_object_sculpts_from_its_edge() {
+    let changed = |app: &App, before: &sculpting::ChunkedMesh| {
+        let data = app.world().resource::<SculptingData>();
+        let strokes = data.pipeline.as_ref().unwrap().history_status();
+        let mesh = data.chunked_mesh.as_ref().unwrap();
+        (!before.same_authoritative_state(mesh), strokes.undo_strokes)
+    };
+    for native in [false, true] {
+        let (mut app, window) = batched_input_app();
+        let data = app.world().resource::<SculptingData>();
+        let before = data.chunked_mesh.clone().unwrap();
+        let at = |x: f32| Vec2::new(x, 500.);
+        let drag = |app: &mut App, xs: &[f32]| {
+            if !native {
+                let mut events = vec![pointer_move(window, xs[0], 500.)];
+                events.push(pointer_button(window, true));
+                events.extend(xs[1..].iter().map(|x| pointer_move(window, *x, 500.)));
+                // The wait outlasts the frame of the press.
+                let rest = events.split_off(3);
+                run_pointer_batch(app, events);
+                run_pointer_batch(app, rest);
+                run_pointer_batch(app, vec![pointer_button(window, false)]);
+                return;
+            }
+            let press = SculptEvent::NativePointerPress {
+                position: Some(at(xs[0])),
+                pressure: 1.,
+                stroke_id: 7,
+            };
+            app.world_mut().write_message(press);
+            for x in &xs[1..] {
+                app.world_mut()
+                    .write_message(SculptEvent::NativePointerMove {
+                        position: at(*x),
+                        pressure: 1.,
+                    });
+            }
+            app.world_mut()
+                .write_message(SculptEvent::NativePointerRelease);
+            app.update();
+        };
+        drag(&mut app, &[5., 10., 15.]);
+        assert_eq!(changed(&app, &before), (false, 0), "never on the object");
+        // Hovering afterwards does nothing.
+        run_pointer_batch(&mut app, vec![pointer_move(window, 500., 500.)]);
+        assert_eq!(changed(&app, &before), (false, 0));
+        drag(&mut app, &[5., 10., 500., 510.]);
+        assert_eq!(changed(&app, &before), (true, 1), "native: {native}");
+    }
+}
+
+#[test]
 fn native_dense_sphere_batch_publishes_moved_asset_and_history() {
     use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
     let mut app = sculpt_event_app();
@@ -843,7 +895,7 @@ fn same_frame_press_motion_release_is_one_complete_sculpt_stroke() {
 }
 
 #[test]
-fn blocked_batch_and_off_target_press_cannot_claim_sculpt_ownership() {
+fn blocked_batch_and_a_drag_that_misses_cannot_claim_sculpt_ownership() {
     let (mut app, window) = batched_input_app();
     let baseline = app
         .world()
@@ -876,7 +928,7 @@ fn blocked_batch_and_off_target_press_cannot_claim_sculpt_ownership() {
             vec![
                 pointer_move(window, 20., 970.),
                 pointer_button(window, true),
-                pointer_move(window, 500., 500.),
+                pointer_move(window, 60., 970.),
                 pointer_button(window, false)
             ]
         )

@@ -105,6 +105,9 @@ pub struct SculptState {
     pub last_world_pos: Option<Vec3>,
     /// Pointer gesture behind the active stroke
     pub(crate) trace: Option<StrokeTrace>,
+    /// Stroke and cursor of a press beside the object. The stroke begins where the
+    /// drag reaches it.
+    pub(crate) approach: Option<(u64, Vec2)>,
     /// Last frame time for timing
     pub last_time: f64,
     /// Current brush adjustment mode (F key interaction)
@@ -145,6 +148,7 @@ impl Default for SculptState {
             current_stroke_id: None,
             last_world_pos: None,
             trace: None,
+            approach: None,
             last_time: 0.0,
             adjust_mode: BrushAdjustMode::None,
             adjust_start_cursor: None,
