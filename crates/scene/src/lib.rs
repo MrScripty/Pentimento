@@ -130,7 +130,10 @@ pub use paint_mode::{PaintEvent, PaintMode, PaintModePlugin, StrokeIdGenerator, 
 pub use paint_tools::PaintTools;
 pub use painting_system::{CanvasTexture, PaintingResource, PaintingSystemPlugin};
 pub use pixel_coverage::{PixelCoveragePlugin, PixelCoverageState, estimate_pixel_coverage_cpu};
-pub use project::{ProjectState as ProjectOwner, project_file_as_json, project_generation};
+pub use project::{
+    ProjectState as ProjectOwner, finish_project_operation, project_file_as_json,
+    project_generation,
+};
 pub use projection_mode::{
     ProjectionEvent, ProjectionMode, ProjectionModePlugin, ProjectionTarget,
 };

@@ -62,11 +62,15 @@ nothing unless the object was edited in between.
 ## Adaptive detail
 
 Before a tool moves anything, `refine_region` splits every edge that is too long at the
-brush, up to 16 passes, 2,048 splits per pass and 4,096 per dab, then removes the
-short sides of slivers that a stroke squeezed together. Evenly fine triangles stay: a stroke
-never coarsens detail that is already there. An edge on a chunk seam is split in both chunks at once. Edges are never
-made shorter than 1/48 of the brush radius, whatever the zoom. Chunks that grow past
-their limit are split at once; small ones are merged when the stroke ends.
+brush, up to 16 passes, 2,048 splits per pass and 4,096 per dab, then removes the short
+sides of slivers that a stroke squeezed together. Evenly fine triangles stay: a stroke
+never coarsens detail that is already there. Where most triangles under the brush are finer
+than strokes would make them, slivers stay too. They are the sides of small shapes there;
+merging their vertices roughens the surface, and roughness grows with every stroke.
+
+An edge on a chunk seam is split in both chunks at once. Edges are never made shorter than
+1/48 of the brush radius, whatever the zoom. Chunks that grow past their limit are split at
+once; small ones are merged when the stroke ends.
 
 Up to one radius outside the brush, edges may be longer in proportion to their distance
 from it. Without this gradual change, a large flat side would meet the brush in long

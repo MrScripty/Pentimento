@@ -101,9 +101,11 @@
     }
 
     function handleMenuAction(action: string) {
-        if((action==='new'||action==='save'||action==='open'||action==='save-as') && project.available && !project.active){
-            if(action==='save' && project.path && !project.blocked)bridge.projectCommand({Save:{path:project.path}});
-            else projectOperation=action==='new'?'New':action==='open'?'Open':'Save';
+        if (action === 'save' && project.available && project.path && !project.blocked) {
+            // Right after a stroke the editor may still be busy; it saves as soon as it can.
+            bridge.projectCommand({ Save: { path: project.path } });
+        } else if((action==='new'||action==='save'||action==='open'||action==='save-as') && project.available && !project.active){
+            projectOperation=action==='new'?'New':action==='open'?'Open':'Save';
         }
         if ((action === 'undo' && canUndo) || (action === 'redo' && canRedo)) {
             const command = action === 'undo' ? 'Undo' : 'Redo';

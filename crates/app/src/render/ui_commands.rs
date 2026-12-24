@@ -408,7 +408,7 @@ mod project_command_tests {
     use super::*;
     use pentimento_ipc::ProjectCommand;
     #[test]
-    fn save_refuses_earlier_unapplied_object_and_canvas_commands_in_native_batch() {
+    fn save_waits_for_earlier_unapplied_object_and_canvas_commands_in_native_batch() {
         let mut world = World::new();
         world.init_resource::<Assets<Mesh>>();
         world.init_resource::<Assets<Image>>();
@@ -445,7 +445,14 @@ mod project_command_tests {
         assert!(!world.resource::<Messages<CanvasPlaneEvent>>().is_empty());
         assert!(!world.resource::<Messages<AddObjectEvent>>().is_empty());
         assert_eq!(pentimento_scene::project_generation(&world), 0);
-        assert!(world.resource::<pentimento_scene::OutboundUiMessages>().messages.iter().any(|m|matches!(m,pentimento_ipc::BevyToUi::ProjectOperationFinished{operation,success:false,..} if operation=="Save")));
+        let messages = &world
+            .resource::<pentimento_scene::OutboundUiMessages>()
+            .messages;
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, pentimento_ipc::BevyToUi::ProjectOperationFinished { .. }))
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

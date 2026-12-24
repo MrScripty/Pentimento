@@ -48,11 +48,19 @@ pub struct ProjectState {
     /// Contents of the file at `path` that belong to this document.
     owned: Option<FileIdentity>,
     running: Option<Running>,
+    waiting: Option<WaitingSave>,
     next_object_id: u64,
     notice: Option<String>,
     blocked: bool,
     pub(crate) generation: u64,
 }
+/// A save that waits until commands already sent, such as the end of a stroke, are done.
+struct WaitingSave {
+    path: String,
+    since: std::time::Instant,
+}
+const LONGEST_SAVE_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// A save or open that continues on its own thread.
 struct Running {
     task: std::sync::Mutex<std::sync::mpsc::Receiver<Finished>>,
@@ -342,7 +350,7 @@ fn capture_mesh_brush(world: &mut World) -> Option<MeshBrushDocument> {
 fn idle(world: &World) -> Result<(), String> {
     if world
         .get_resource::<ProjectState>()
-        .is_some_and(|s| s.running.is_some())
+        .is_some_and(|s| s.running.is_some() || s.waiting.is_some())
     {
         return Err("Wait until the project file is finished.".into());
     }
@@ -1525,8 +1533,15 @@ fn run_in_background(
     Ok(())
 }
 /// Complete a save or open that ran in the background.
-pub(crate) fn finish_project_operation(world: &mut World) {
+pub fn finish_project_operation(world: &mut World) {
     use std::sync::mpsc::TryRecvError;
+    let waiting = world
+        .get_resource_mut::<ProjectState>()
+        .and_then(|mut s| s.waiting.take());
+    if let Some(WaitingSave { path, since }) = waiting {
+        save_when_ready(world, path, since);
+        return;
+    }
     let Some(running) = world
         .get_resource_mut::<ProjectState>()
         .and_then(|mut s| s.running.take())
@@ -1563,7 +1578,8 @@ pub(crate) fn finish_project_operation(world: &mut World) {
 /// Run a save or open that went to the background to its end.
 #[cfg(test)]
 pub(crate) fn wait_for_project_operation(world: &mut World) {
-    while world.resource::<ProjectState>().running.is_some() {
+    let unfinished = |s: &ProjectState| s.running.is_some() || s.waiting.is_some();
+    while unfinished(world.resource::<ProjectState>()) {
         finish_project_operation(world);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -1629,10 +1645,25 @@ pub(crate) fn send_state(world: &mut World) {
 }
 pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
     world.init_resource::<ProjectState>();
-    if matches!(command, ProjectCommand::GetState) {
-        send_state(world);
-        return;
+    let state = world.resource::<ProjectState>();
+    let free = state.running.is_none() && state.waiting.is_none();
+    match command {
+        ProjectCommand::GetState => send_state(world),
+        ProjectCommand::Save { path } if free => {
+            save_when_ready(world, path.clone(), std::time::Instant::now());
+        }
+        _ => perform(world, command),
     }
+}
+/// Save now, or in a later frame if commands sent before are still to be carried out.
+fn save_when_ready(world: &mut World, path: String, since: std::time::Instant) {
+    if pending_document_commands(world) && since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(WaitingSave { path, since });
+    } else {
+        perform(world, &ProjectCommand::Save { path });
+    }
+}
+fn perform(world: &mut World, command: &ProjectCommand) {
     // Whether the operation is finished.
     let result = (|| -> Result<bool, String> {
         if cfg!(target_arch = "wasm32") {

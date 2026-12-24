@@ -14,7 +14,9 @@ Shift smooths, and with the Mask tool smooths the mask. Settings changed during 
 apply to the next one.
 
 - Clay, Clay strips, Flatten, Fill and Scrape work against the average plane under the
-  brush. Clay builds up a flat top. Clay strips has a square tip that turns with the stroke.
+  brush. Clay builds up a flat top. Clay strips has a square tip that turns with the stroke;
+  its direction is averaged over half a radius, so the wobble of a hand does not turn it.
+- Crease cuts a groove, or raises a ridge when reversed.
 - Layer remembers the height of the surface before the stroke, so crossing the stroke
   adds nothing. It forgets it when the stroke ends.
 - Grab, Elastic grab, Thumb and Twist take hold where the stroke starts. They measure

@@ -211,6 +211,7 @@ impl Fixture {
     }
     fn file(&mut self, c: ProjectCommand) -> bool {
         dispatch_brush_ui_command(self.app.world_mut(), &UiToBevy::ProjectCommand(c));
+        crate::project::wait_for_project_operation(self.app.world_mut());
         self.app
             .world()
             .resource::<OutboundUiMessages>()

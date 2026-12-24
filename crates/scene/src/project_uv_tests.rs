@@ -169,6 +169,7 @@ fn file_command(app: &mut App, c: ProjectCommand) -> bool {
         app.world_mut(),
         &pentimento_ipc::UiToBevy::ProjectCommand(c),
     );
+    crate::project::wait_for_project_operation(app.world_mut());
     app.world()
         .resource::<OutboundUiMessages>()
         .messages

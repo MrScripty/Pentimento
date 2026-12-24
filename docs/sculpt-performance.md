@@ -26,17 +26,17 @@ the brush.
 | Push, refining | 9,947 | 24 (24) | 10 (31) | 0.5 (1.4) | 10 (27) | 10 (13) |
 
 The tools added later, at load 18. Elastic grab reaches three radii, so its small brush
-already moves many vertices. Clay strips was measured again, at load 10 and for one stroke,
-after its dabs moved closer together: a step of the cursor is now two or three dabs.
+already moves many vertices. Clay strips was measured again, at load 13 over two strokes,
+after its dabs moved closer together: a step of the cursor is now about three dabs.
 
 | Stroke | Vertices per dab | Press | Dab | Render meshes | Finish | Undo |
 | --- | --- | --- | --- | --- | --- | --- |
 | Inflate, small | 5,000 | 4.9 (7.0) | 3.9 (9.3) | 0.4 (0.7) | 2.5 (2.5) | 3.1 (3.2) |
-| Clay strips, small | 19,217 | 1.5 (1.5) | 6.7 (24) | 0.5 (0.7) | 2.5 (2.5) | 3.1 (3.1) |
+| Clay strips, small | 25,608 | 1.6 (1.6) | 4.1 (8.9) | 0.3 (0.4) | 2.4 (2.4) | 3.2 (3.2) |
 | Mask, small | 15,022 | 0.9 (0.9) | 1.7 (2.6) | 0.5 (0.8) | 3.4 (3.6) | 3.9 (5.2) |
 | Elastic grab, small | 45,392 | 0.1 (0.2) | 4.7 (6.5) | 0.6 (1.5) | 4.0 (4.0) | 5.0 (5.9) |
 | Inflate, large | 130,079 | 22 (23) | 22 (27) | 1.0 (3.8) | 11 (13) | 12 (13) |
-| Clay strips, large | 533,506 | 16 (16) | 50 (57) | 2.2 (2.6) | 12 (12) | 17 (17) |
+| Clay strips, large | 729,997 | 16 (16) | 44 (59) | 1.6 (4.4) | 17 (17) | 15 (15) |
 | Mask, large | 391,052 | 7.5 (7.5) | 14 (21) | 1.3 (3.5) | 11 (12) | 13 (14) |
 
 The engine before chunks were rewritten, on 5,013,120 faces with a brush that moved 16,000

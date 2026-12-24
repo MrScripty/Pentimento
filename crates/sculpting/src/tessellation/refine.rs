@@ -173,9 +173,17 @@ pub fn refine_region(
         .collect();
     let mut splits = Vec::new();
     let mut collapses = Vec::new();
+    let (mut faces, mut fine) = (0, 0);
     for found in found {
         splits.extend(found.splits);
         collapses.extend(found.collapses);
+        faces += found.faces;
+        fine += found.fine;
+    }
+    // Slivers in a surface that is finer than strokes make it are the sides of small
+    // shapes. Merging their vertices would roughen it, and roughness grows.
+    if fine * 2 > faces {
+        collapses.clear();
     }
 
     let mut remaining = MAX_SPLITS_PER_DAB;
@@ -215,6 +223,9 @@ pub fn refine_region(
 struct Candidates {
     splits: Vec<Candidate>,
     collapses: Vec<Candidate>,
+    /// Triangles under the brush, and those of them finer than strokes make them.
+    faces: usize,
+    fine: usize,
 }
 
 struct Brush {
@@ -228,10 +239,14 @@ impl Brush {
     fn collect(&self, mesh: &ChunkedMesh, chunk: &MeshChunk, face: u32, found: &mut Candidates) {
         let positions = chunk.mesh.corners(face);
         let lengths = [0, 1, 2].map(|i| positions[i].distance_squared(positions[(i + 1) % 3]));
-        if let Detail::Length { split, collapse } = self.detail
-            && lengths.iter().all(|&l| l >= collapse && l <= split)
-        {
-            return;
+        if let Detail::Length { split, collapse } = self.detail {
+            if positions[0].distance_squared(self.center) <= self.radius * self.radius {
+                found.faces += 1;
+                found.fine += usize::from(lengths.iter().all(|&l| l < collapse));
+            }
+            if lengths.iter().all(|&l| l >= collapse && l <= split) {
+                return;
+            }
         }
         let edge = |i: usize| face * 3 + i as u32;
         let candidate = |i: usize, score| Candidate {
@@ -280,6 +295,10 @@ impl Brush {
 /// removed. Evenly small triangles are detail that someone made; they stay, however
 /// coarse the triangles are that strokes add.
 const SLIVER_RATIO: f32 = 4.0;
+
+/// How far a new vertex may leave its edge, as a share of the height of the triangles
+/// on both sides.
+const LARGEST_BULGE: f32 = 0.25;
 
 /// An edge between hard vertices is hard itself above this angle.
 const HARD_ANGLE: f32 = std::f32::consts::FRAC_PI_6;
@@ -365,7 +384,12 @@ fn split_edge(
     if midpoint == a.position || midpoint == b.position || !midpoint.is_finite() {
         return None; // The edge is at the limit of floating-point resolution.
     }
-    let curved = curved_midpoint(a, b);
+    // On a stretched triangle even a small bulge would be a spike beside the next edge.
+    let along = (b.position - a.position).normalize_or_zero();
+    let height = |c: Vec3| (c - a.position).reject_from_normalized(along).length();
+    let height = far.map_or(height(near), |far| height(near).min(height(far)));
+    let bulge = curved_midpoint(a, b) - midpoint;
+    let curved = midpoint + bulge.clamp_length_max(height * LARGEST_BULGE);
     let keeps_orientation = |c: Vec3| {
         let (a, b) = (a.position, b.position);
         let normal = (b - a).cross(c - a);
@@ -682,12 +706,22 @@ mod tests {
             let mut mesh = test_mesh(&source, max_faces);
             let before = mesh.total_face_count();
             for _ in 0..4 {
-                refine(&mut mesh, Vec3::Z, 0.8, 0.5);
+                refine(&mut mesh, Vec3::Z, 0.8, 0.15);
                 validate_sculpt_surface(&mesh).unwrap();
             }
             let after = mesh.total_face_count();
             assert!(after * 100 < before * 98, "{before} to {after}");
         }
+    }
+
+    #[test]
+    fn slivers_of_a_finer_surface_stay() {
+        let source = Sphere::new(1.0).mesh().uv(64, 32);
+        let source = source.scaled_by(Vec3::new(0.1, 1.0, 1.0));
+        let mut mesh = test_mesh(&source, 10_000);
+        let before = mesh.total_face_count();
+        refine(&mut mesh, Vec3::Z, 0.8, 0.5);
+        assert_eq!(mesh.total_face_count(), before);
     }
 
     #[test]

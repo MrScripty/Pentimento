@@ -395,6 +395,30 @@ fn active_pipeline_and_scene_ownership_refuse_save_open_without_abandoning_strok
     );
 }
 
+#[test]
+fn a_save_right_after_a_command_waits_until_it_is_carried_out() {
+    let dir = OwnedDirectory::new();
+    let path = dir.file("waits");
+    let (mut app, _) = editor();
+    app.add_message::<crate::PaintEvent>();
+    app.world_mut()
+        .write_message(crate::PaintEvent::StrokeCancel);
+    let command = ProjectCommand::Save {
+        path: path.to_string_lossy().into_owned(),
+    };
+    dispatch(app.world_mut(), &command);
+    finish_project_operation(app.world_mut());
+    assert!(!path.exists());
+    // Nothing else may touch project files meanwhile.
+    assert!(idle(app.world()).is_err());
+    app.world_mut()
+        .resource_mut::<Messages<crate::PaintEvent>>()
+        .clear();
+    finish_project_operation(app.world_mut());
+    wait_for_project_operation(app.world_mut());
+    assert!(path.exists() && idle(app.world()).is_ok());
+}
+
 fn write(
     path: &Path,
     bytes: &[u8],
