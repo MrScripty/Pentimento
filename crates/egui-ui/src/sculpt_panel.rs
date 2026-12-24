@@ -59,6 +59,7 @@ fn directions(tool: SculptTool) -> Option<[&'static str; 2]> {
     match tool {
         SculptTool::Mask => Some(["Protect", "Release"]),
         SculptTool::Pinch => Some(["Gather", "Spread"]),
+        SculptTool::Crease => Some(["Groove", "Ridge"]),
         SculptTool::Smooth | SculptTool::Flatten | SculptTool::Fill | SculptTool::Scrape => None,
         tool if tool.info().group == SculptToolGroup::Move => None,
         _ => Some(["Raise", "Carve"]),
@@ -361,6 +362,7 @@ mod tests {
     fn only_tools_with_an_opposite_offer_a_direction() {
         assert_eq!(directions(SculptTool::Push), Some(["Raise", "Carve"]));
         assert_eq!(directions(SculptTool::Mask), Some(["Protect", "Release"]));
+        assert_eq!(directions(SculptTool::Crease), Some(["Groove", "Ridge"]));
         for tool in [SculptTool::Grab, SculptTool::Smooth, SculptTool::Twist] {
             assert_eq!(directions(tool), None);
         }

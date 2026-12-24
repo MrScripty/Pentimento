@@ -498,16 +498,14 @@ pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
     let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
         return;
     };
-    let modified = keys.any_pressed([
-        KeyCode::ControlLeft,
-        KeyCode::ControlRight,
-        KeyCode::ShiftLeft,
-        KeyCode::ShiftRight,
-        KeyCode::AltLeft,
-        KeyCode::AltRight,
-        KeyCode::SuperLeft,
-        KeyCode::SuperRight,
-    ]);
+    let modified = [
+        [KeyCode::ControlLeft, KeyCode::ControlRight],
+        [KeyCode::ShiftLeft, KeyCode::ShiftRight],
+        [KeyCode::AltLeft, KeyCode::AltRight],
+        [KeyCode::SuperLeft, KeyCode::SuperRight],
+    ]
+    .into_iter()
+    .any(|either| super::input::held(keys, either));
     if blocked || modified || !free {
         return;
     }

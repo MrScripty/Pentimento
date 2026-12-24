@@ -1838,6 +1838,17 @@ fn letters_choose_tools_and_brackets_the_radius_only_while_sculpting() {
     assert_eq!(modified.0, SculptTool::Grab);
     assert!(press(&mut world, &[KeyCode::BracketRight]).1 > idle.1);
 
+    // Pressed and released again within one frame, it is still Ctrl+C.
+    let mut keys = ButtonInput::default();
+    keys.press(KeyCode::ControlLeft);
+    keys.press(KeyCode::KeyC);
+    keys.release(KeyCode::KeyC);
+    keys.release(KeyCode::ControlLeft);
+    world.insert_resource(keys);
+    brush::handle_sculpt_shortcuts(&mut world);
+    let state = world.resource::<SculptState>();
+    assert_eq!(state.deformation_type, DeformationType::Grab);
+
     // No letter belongs to two tools or to the history and radius keys.
     let mut letters: Vec<_> = SculptTool::SHELF
         .iter()

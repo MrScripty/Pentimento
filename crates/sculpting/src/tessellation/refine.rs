@@ -258,11 +258,16 @@ impl Brush {
             return;
         }
         let inside = positions.map(|p| p.distance_squared(center) <= radius * radius);
+        let longest = lengths.into_iter().fold(0.0, f32::max);
+        let by_length = matches!(self.detail, Detail::Length { .. });
+        let removable = |i: usize| !by_length || lengths[i] * SLIVER_RATIO * SLIVER_RATIO < longest;
         for i in 0..3 {
             // Both faces of an edge may queue it; the second attempt finds it gone.
             match self.detail.action(mesh, chunk, edge(i), lengths[i]) {
                 Some(Action::Split(score)) => found.splits.push(candidate(i, score)),
-                Some(Action::Collapse(score)) if inside[i] && inside[(i + 1) % 3] => {
+                Some(Action::Collapse(score))
+                    if inside[i] && inside[(i + 1) % 3] && removable(i) =>
+                {
                     found.collapses.push(candidate(i, score));
                 }
                 _ => {}
@@ -270,6 +275,11 @@ impl Brush {
         }
     }
 }
+
+/// By edge length, only the short side of a triangle squeezed to this ratio is
+/// removed. Evenly small triangles are detail that someone made; they stay, however
+/// coarse the triangles are that strokes add.
+const SLIVER_RATIO: f32 = 4.0;
 
 /// An edge between hard vertices is hard itself above this angle.
 const HARD_ANGLE: f32 = std::f32::consts::FRAC_PI_6;
@@ -664,18 +674,19 @@ mod tests {
     }
 
     #[test]
-    fn coarsening_keeps_a_valid_surface() {
+    fn removing_slivers_keeps_a_valid_surface() {
         for max_faces in [10_000, 200] {
-            let mut mesh = test_mesh(&Sphere::new(1.0).mesh().uv(64, 32), max_faces);
+            // A squeezed sphere: its triangles are ten times as long as wide.
+            let source = Sphere::new(1.0).mesh().uv(64, 32);
+            let source = source.scaled_by(Vec3::new(0.1, 1.0, 1.0));
+            let mut mesh = test_mesh(&source, max_faces);
             let before = mesh.total_face_count();
             for _ in 0..4 {
                 refine(&mut mesh, Vec3::Z, 0.8, 0.5);
                 validate_sculpt_surface(&mesh).unwrap();
             }
-            // Seam vertices stay, so small chunks keep more of their faces.
-            let limit = if max_faces > 1000 { 90 } else { 95 };
             let after = mesh.total_face_count();
-            assert!(after * 100 < before * limit, "{before} to {after}");
+            assert!(after * 100 < before * 98, "{before} to {after}");
         }
     }
 

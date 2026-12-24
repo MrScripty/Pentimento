@@ -14,6 +14,13 @@ fn sphere(rings: u32) -> ChunkedMesh {
     ChunkedMesh::from_bevy_mesh(&mesh).unwrap()
 }
 
+/// A sphere with even triangles around +Z. The poles, where they crowd, are at ±Y.
+fn even_sphere(rings: u32) -> ChunkedMesh {
+    let mesh = Sphere::new(1.0).mesh().uv(rings * 2, rings);
+    let turn = glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    ChunkedMesh::from_bevy_mesh(&mesh.rotated_by(turn)).unwrap()
+}
+
 /// A sphere whose triangles are mirrored across the X plane as well.
 fn mirrored_sphere(rings: u32) -> ChunkedMesh {
     let source = sphere(rings);
@@ -537,4 +544,84 @@ fn constant_detail_gives_the_requested_edge_length() {
     }
     let mean = lengths.iter().sum::<f32>() / lengths.len() as f32;
     assert!((0.025..0.055).contains(&mean), "{mean}");
+}
+
+/// Largest swing of the slope along a stroke, in degrees, away from its ends and
+/// at several distances from its middle. Shading shows it as bands across.
+fn ripple(preset: BrushPreset) -> f32 {
+    let radius = preset.radius;
+    let mut mesh = sphere(200);
+    let mut pipeline = pipeline(preset, false);
+    let path: Vec<_> = (0..=60)
+        .map(|step| {
+            let angle = 1.2 * step as f32 / 60.0;
+            let on = Vec3::new(angle.sin(), 0.0, angle.cos());
+            input(on, on)
+        })
+        .collect();
+    stroke(&mut pipeline, &mut mesh, &path, plain());
+    let swings = [0.0, 0.25, 0.5, 0.75].map(|aside| {
+        let step = 0.0125;
+        let heights: Vec<f32> = (0..=32)
+            .map(|i| {
+                let angle = 0.4 + step * i as f32;
+                let out = Vec3::new(angle.sin(), aside * radius, angle.cos()).normalize();
+                mesh.raycast(out * 4.0, -out).unwrap().position.length()
+            })
+            .collect();
+        let slopes = heights.windows(2).map(|h| ((h[1] - h[0]) / step).atan());
+        let (low, high) = slopes.fold((f32::MAX, f32::MIN), |(l, h), s| (l.min(s), h.max(s)));
+        (high - low).to_degrees()
+    });
+    swings.into_iter().fold(0.0, f32::max)
+}
+
+#[test]
+fn strokes_leave_no_bands_across() {
+    use DeformationType::*;
+    let tools = [
+        Push, DrawSharp, Clay, ClayStrips, Layer, Inflate, Blob, Crease, Flatten, Fill, Scrape,
+        Pinch,
+    ];
+    let bands = tools.map(|tool| (tool, ripple(preset(tool, 0.2))));
+    println!("{bands:?}");
+    // The triangles of the sphere account for about half a degree.
+    assert!(bands.iter().all(|(_, swing)| *swing < 4.0), "{bands:?}");
+}
+
+#[test]
+fn strokes_add_detail_but_never_coarsen_what_is_there() {
+    for tool in [
+        DeformationType::Push,
+        DeformationType::ClayStrips,
+        DeformationType::Smooth,
+    ] {
+        let mut mesh = even_sphere(100);
+        let faces = mesh.total_face_count();
+        let mut pipeline = pipeline(preset(tool, 0.3), true);
+        // Five times the edges of the sphere.
+        pipeline.config.tessellation_config.target_length = 0.15;
+        stroke(&mut pipeline, &mut mesh, &path(tool, 12), plain());
+        assert_eq!(mesh.total_face_count(), faces, "{tool:?}");
+    }
+}
+
+#[test]
+fn slivers_squeezed_by_a_stroke_are_removed() {
+    let mut mesh = even_sphere(100);
+    let mut surface = mesh.surface();
+    for p in &mut surface.positions {
+        // Flat rows: a tenth as high as they are wide.
+        p.y *= 0.1;
+    }
+    mesh = surface.into_chunks(mesh.config.clone()).unwrap();
+    let faces = mesh.total_face_count();
+    let mut pipeline = pipeline(preset(DeformationType::Push, 0.2), true);
+    pipeline.config.tessellation_config.target_length = 0.04;
+    pipeline.begin_stroke_with(1, input(Vec3::Z, Vec3::Z), plain());
+    let result = pipeline.process_input(input(Vec3::Z, Vec3::Z), &mut mesh);
+    assert!(result.tessellation.unwrap().edges_collapsed > 0);
+    pipeline.end_stroke(&mut mesh);
+    assert!(mesh.total_face_count() < faces);
+    validate_sculpt_surface(&mesh).unwrap();
 }

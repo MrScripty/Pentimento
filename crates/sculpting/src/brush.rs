@@ -169,12 +169,13 @@ impl BrushPreset {
             DeformationType::Clay => Self {
                 hardness: 0.3,
                 autosmooth: 0.2,
+                spacing: 0.1,
                 ..preset("Clay")
             },
             DeformationType::ClayStrips => Self {
                 hardness: 0.7,
                 autosmooth: 0.0,
-                spacing: 0.15,
+                spacing: 0.1,
                 ..preset("Clay strips")
             },
             DeformationType::Layer => Self {
@@ -185,6 +186,7 @@ impl BrushPreset {
             },
             DeformationType::Blob => Self {
                 autosmooth: 0.2,
+                spacing: 0.15,
                 ..preset("Blob")
             },
             DeformationType::Fill => Self {
@@ -294,8 +296,12 @@ impl BrushPreset {
         Self {
             name: "Crease".to_string(),
             deformation_type: DeformationType::Crease,
-            strength: 0.5,
+            strength: 0.8,
+            spacing: 0.1,
             falloff: FalloffCurve::Sharp,
+            // A flat middle or smoothing would leave a trough.
+            hardness: 0.0,
+            autosmooth: 0.0,
             ..Default::default()
         }
     }

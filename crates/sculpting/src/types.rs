@@ -201,7 +201,7 @@ pub struct SculptStrokePacket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TessellationMode {
     /// Edge length in screen pixels at the brush. Splits edges that would appear
-    /// too long, collapses edges that would appear too short.
+    /// too long. Detail that is finer already stays, except for slivers.
     #[default]
     ScreenSpace,
     /// Edge length in mesh units, whatever the distance of the camera.
@@ -226,7 +226,7 @@ pub struct TessellationConfig {
     pub target_length: f32,
     /// Split edges larger than target × split_ratio (default: 1.5)
     pub split_ratio: f32,
-    /// Collapse edges smaller than target × collapse_ratio (default: 0.4)
+    /// Collapse slivers with an edge smaller than target × collapse_ratio (default: 0.4)
     pub collapse_ratio: f32,
 
     // --- BudgetCurvature mode fields ---

@@ -131,6 +131,23 @@ fn a_remesh_is_closed_even_and_joins_overlapping_parts() {
 }
 
 #[test]
+fn a_remesh_of_a_smooth_surface_is_smooth() {
+    let result = apply(&sphere(200), Operation::Remesh { faces: 60_000 });
+    let surface = result.surface();
+    // How far the shading of a sphere is off, in degrees.
+    let mut off: Vec<f32> = surface
+        .positions
+        .iter()
+        .zip(&surface.normals)
+        .map(|(p, n)| p.angle_between(*n).to_degrees())
+        .collect();
+    off.sort_by(f32::total_cmp);
+    let at = |share: usize| off[off.len() * share / 1000];
+    // Without pulling points back onto the surface these are 2.1 and 3.8.
+    assert!(at(950) < 1.0 && at(999) < 2.5, "{} {}", at(950), at(999));
+}
+
+#[test]
 fn remeshing_closes_openings_and_survives_any_shape() {
     let mut open = Sphere::new(1.0).mesh().uv(32, 16);
     let Some(bevy::mesh::Indices::U32(indices)) = open.indices_mut() else {

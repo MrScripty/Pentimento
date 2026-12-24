@@ -447,7 +447,16 @@ impl Source {
                 quad.reverse();
             }
         }
-        relax(&mut positions, &quads);
+        let on_surface: Vec<Vec3> = borders
+            .iter()
+            .zip(&crossings)
+            .map(|(&(point, axis), (rest, _))| {
+                let mut at = Vec3::from_array(unpack(point).map(|x| x as f32));
+                at[axis as usize] += rest;
+                at
+            })
+            .collect();
+        relax(&mut positions, &quads, &on_surface);
         let triangles = quads
             .par_iter()
             .flat_map_iter(|&[a, b, c, d]| {
@@ -525,26 +534,33 @@ fn caps(mesh: &TriMesh) -> Vec<Vec<(u32, u32)>> {
     caps
 }
 
-/// Move vertices toward the middle of their neighbors along the surface.
-fn relax(positions: &mut [Vec3], quads: &[[u32; 4]]) {
+/// Move vertices toward the middle of their neighbors along the surface, and across
+/// it until the quads meet the points where the original surface was cut. The middle
+/// of a cell is a little off the surface by a different amount in every cell, which
+/// would show as a fine grain.
+fn relax(positions: &mut [Vec3], quads: &[[u32; 4]], on_surface: &[Vec3]) {
     for _ in 0..RELAX_PASSES {
-        let mut around = vec![(Vec3::ZERO, Vec3::ZERO, 0.0f32); positions.len()];
-        for quad in quads {
+        let mut around = vec![(Vec3::ZERO, Vec3::ZERO, 0.0f32, 0.0f32); positions.len()];
+        for (quad, cut) in quads.iter().zip(on_surface) {
             let at = quad.map(|v| positions[v as usize]);
             let normal = (at[2] - at[0]).cross(at[3] - at[1]);
+            let middle = (at[0] + at[1] + at[2] + at[3]) * 0.25;
+            let height = (*cut - middle).dot(normal.normalize_or_zero());
             for i in 0..4 {
-                let (sum, normals, count) = &mut around[quad[i] as usize];
+                let (sum, normals, heights, count) = &mut around[quad[i] as usize];
                 *sum += at[(i + 1) % 4];
                 *normals += normal;
+                *heights += height;
                 *count += 1.0;
             }
         }
-        for (position, (sum, normal, count)) in positions.iter_mut().zip(around) {
+        for (position, (sum, normal, heights, count)) in positions.iter_mut().zip(around) {
             let (Some(normal), true) = (normal.try_normalize(), count > 0.0) else {
                 continue;
             };
             let offset = sum / count - *position;
-            *position += (offset - normal * offset.dot(normal)) * 0.5;
+            *position += (offset - normal * offset.dot(normal)) * 0.5
+                + normal * (heights / count).clamp(-0.25, 0.25);
         }
     }
 }

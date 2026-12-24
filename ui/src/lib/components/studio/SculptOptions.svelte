@@ -10,7 +10,7 @@
     const locked = $derived(studio.sculpting);
     const moves = $derived(info?.group === 'Move');
     // Tools that raise by default have an opposite; Ctrl gives it for one stroke.
-    const opposite = $derived(({ Mask: ['Protect', 'Release'], Pinch: ['Gather', 'Spread'], Smooth: null, Flatten: null, Fill: null, Scrape: null } as Record<string, [string, string] | null>)[brush.tool] ?? (moves || ['Smooth', 'Flatten', 'Fill', 'Scrape'].includes(brush.tool) ? null : ['Raise', 'Carve']));
+    const opposite = $derived(({ Mask: ['Protect', 'Release'], Pinch: ['Gather', 'Spread'], Crease: ['Groove', 'Ridge'], Smooth: null, Flatten: null, Fill: null, Scrape: null } as Record<string, [string, string] | null>)[brush.tool] ?? (moves || ['Smooth', 'Flatten', 'Fill', 'Scrape'].includes(brush.tool) ? null : ['Raise', 'Carve']));
 </script>
 <div class="current">{#if info}<Icon path={info.icon} size={18} />{info.label}{/if}</div>
 <div class="wide"><Slider label="Radius" value={brush.radius} min={0.01} max={10} step={0.01} power={3} disabled={locked} hint="In the units of the mesh. F, then move, sets it on the surface." onchange={radius => sculptWith({ SetRadius: { radius } })} /></div>

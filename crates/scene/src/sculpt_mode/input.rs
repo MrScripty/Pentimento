@@ -19,6 +19,12 @@ use bevy::window::{PrimaryWindow, WindowEvent};
 use pentimento_ipc::EditMode;
 use sculpting::StrokeModifiers;
 
+/// Whether a modifier was down during this frame. A quick shortcut can be pressed
+/// and released again before the frame is handled.
+pub(super) fn held(keys: &ButtonInput<KeyCode>, either: [KeyCode; 2]) -> bool {
+    keys.any_pressed(either) || keys.any_just_released(either)
+}
+
 /// Handle Ctrl+Tab to toggle sculpt mode
 ///
 /// Ctrl+Tab enters sculpt mode when a mesh is selected.
@@ -46,15 +52,14 @@ pub(super) fn handle_sculpt_mode_hotkey(
     }
 
     // Check for Ctrl modifier
-    let ctrl = key_input.pressed(KeyCode::ControlLeft) || key_input.pressed(KeyCode::ControlRight);
+    let ctrl = held(&key_input, [KeyCode::ControlLeft, KeyCode::ControlRight]);
     let tab = key_input.just_pressed(KeyCode::Tab);
     if edit_mode.mode == EditMode::Sculpt {
         if key_input.just_pressed(KeyCode::Escape) {
             events.write(SculptEvent::StrokeCancel);
         }
         if ctrl && key_input.just_pressed(KeyCode::KeyZ) {
-            let shift =
-                key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
+            let shift = held(&key_input, [KeyCode::ShiftLeft, KeyCode::ShiftRight]);
             events.write(if shift {
                 SculptEvent::Redo
             } else {
@@ -127,7 +132,7 @@ pub(super) fn handle_brush_adjustment(
     };
 
     let cursor_pos = window.cursor_position();
-    let shift = key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
+    let shift = held(&key_input, [KeyCode::ShiftLeft, KeyCode::ShiftRight]);
 
     if sculpt_state.adjust_mode == BrushAdjustMode::None {
         if key_input.just_pressed(KeyCode::KeyF) {

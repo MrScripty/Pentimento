@@ -147,7 +147,7 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
                 Percent { label: "Smoothing", value: s.autosmooth, on_change: move |amount| send(SculptCommand::SetAutoSmooth { amount }) }
                 Percent { label: "Spacing", value: s.spacing, min: 0.01, on_change: move |spacing| send(SculptCommand::SetSpacing { spacing }) }
                 Percent { label: "Steady", value: s.stabilizer, on_change: move |amount| send(SculptCommand::SetStabilizer { amount }) }
-                Toggle { label: "Carve", on: s.subtract, on_change: move |subtract| send(SculptCommand::SetSubtract { subtract }) }
+                Toggle { label: if s.tool == SculptTool::Crease { "Ridge" } else { "Carve" }, on: s.subtract, on_change: move |subtract| send(SculptCommand::SetSubtract { subtract }) }
                 Mirror { axes: s.symmetry, on_change: move |axes| send(SculptCommand::SetSymmetry { axes }) }
                 Choices {
                     label: "Falloff",
