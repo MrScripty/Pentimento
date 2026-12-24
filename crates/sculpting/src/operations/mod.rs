@@ -12,6 +12,7 @@ mod subdivide;
 mod symmetrize;
 
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
+use crate::levels::LevelChange;
 use crate::normals::face_shares;
 use crate::safety::validate_sculpt_surface;
 use crate::trimesh::{NONE, TriMesh};
@@ -70,6 +71,8 @@ pub enum Operation {
         filter: Filter,
         amount: f32,
     },
+    /// Add, remove or choose detail levels. See [`crate::levels`].
+    Level(LevelChange),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -78,6 +81,8 @@ pub enum OperationError {
     TooLarge,
     #[error("Nothing of the surface would be left.")]
     Empty,
+    #[error("The object has no such level.")]
+    NoLevel,
     #[error("The surface could not be rebuilt: {0}.")]
     Invalid(String),
 }
@@ -88,6 +93,12 @@ impl Operation {
         matches!(self, Self::Mask(_) | Self::Filter { .. })
     }
 
+    /// Whether the operation works with the detail levels of a surface. The others
+    /// build a surface of their own, which has no levels.
+    pub fn keeps_levels(&self) -> bool {
+        self.keeps_topology() || matches!(self, Self::Level(_))
+    }
+
     /// Perform the operation on a copy of the surface.
     pub fn apply(&self, mesh: &ChunkedMesh) -> Result<ChunkedMesh, OperationError> {
         let surface = match *self {
@@ -96,30 +107,35 @@ impl Operation {
             Self::Subdivide => subdivide::subdivide(mesh)?,
             Self::Remesh { faces } => remesh::remesh(mesh, faces)?,
             Self::Decimate { ratio } => decimate::decimate(mesh, ratio)?,
+            Self::Level(change) => return crate::levels::change(mesh, change),
             Self::Symmetrize { axis, positive } => symmetrize::symmetrize(mesh, axis, positive)?,
         };
         if surface.triangles.is_empty() {
             return Err(OperationError::Empty);
         }
-        let mut result = rebuild(surface, &mesh.config)?;
+        let (mut result, _) = rebuild(surface, &mesh.config)?;
         result.uv_layout = mesh.uv_layout;
         Ok(result)
     }
 }
 
-/// Divide a new surface into chunks and check it.
-fn rebuild(surface: SurfaceMesh, previous: &ChunkConfig) -> Result<ChunkedMesh, OperationError> {
+/// Divide a new surface into chunks and check it. Also tells, by chunk in ID order,
+/// which vertex of the surface each vertex is.
+pub(crate) fn rebuild(
+    surface: SurfaceMesh,
+    previous: &ChunkConfig,
+) -> Result<(ChunkedMesh, Vec<Vec<u32>>), OperationError> {
     let invalid = |e: String| OperationError::Invalid(e);
     // Keep the chunk size unless the surface grew or shrank a lot.
     let mut config = ChunkConfig::for_faces(surface.triangles.len());
     if config.max_faces.abs_diff(previous.max_faces) * 4 < previous.max_faces {
         config = previous.clone();
     }
-    let mesh = surface
-        .into_chunks(config)
+    let (mesh, places) = surface
+        .into_placed_chunks(config)
         .map_err(|e| invalid(e.to_string()))?;
     validate_sculpt_surface(&mesh).map_err(|e| invalid(e.to_string()))?;
-    Ok(mesh)
+    Ok((mesh, places))
 }
 
 impl SurfaceMesh {

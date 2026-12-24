@@ -4,12 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{
     AddPaintCanvasRequest, BlendModeInfo, BrushPreview, CameraCommand, ColorSampleSource, EditMode,
-    GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip,
-    PaintTipInfo, PaintTool, PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings,
-    SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
-    UvLayerBlendMode,
+    FileChoice, FileUse, GizmoCommand, GizmoMode, LayerInfo, LookCommand, LookState,
+    MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelCommand, ObjectCommand,
+    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintFillArea,
+    PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool, PaintToolInfo,
+    SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool,
+    SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -196,6 +196,12 @@ pub enum BevyToUi {
 
     /// Layer state changed (full layer stack info for UI sync)
     LayerStateChanged { layers: Vec<LayerInfo> },
+
+    /// The file chooser that `ChooseFile` opened was closed.
+    FileChosen(FileChoice),
+
+    /// Lights and look of the scene, once the UI has asked for them.
+    LookStateChanged(Box<LookState>),
 }
 
 impl BevyToUi {
@@ -324,6 +330,19 @@ pub enum UiToBevy {
     SetDepthView {
         enabled: bool,
     },
+
+    /// Import and export of models.
+    ModelCommand(ModelCommand),
+
+    /// Open the file chooser of the desktop, answered with `FileChosen`.
+    ChooseFile {
+        purpose: FileUse,
+        /// The path typed so far, where the chooser starts.
+        current: String,
+    },
+
+    /// Lights, surroundings, camera, materials, and undo in object mode.
+    LookCommand(LookCommand),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +356,10 @@ pub enum ProjectCommand {
         path: String,
     },
     Open {
+        path: String,
+    },
+    /// Save to an existing file that the user agreed to replace.
+    SaveOver {
         path: String,
     },
 }

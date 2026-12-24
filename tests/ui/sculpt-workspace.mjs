@@ -9,7 +9,8 @@ try {
     const type = async (label, value) => { const input = page.getByRole('spinbutton', { name: `${label} value`, exact: true }); await input.fill(String(value)); await input.press('Enter'); };
     const choose = async (menu, option) => { await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).click(); await page.getByRole('option', { name: option, exact: true }).click(); };
     const history = (undo, redo, active = false) => receive('SculptHistoryChanged', { undo_strokes: undo, redo_strokes: redo, active, notice: null });
-    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, quads: 0, guides: { count: 0, drawing: false }, ...change } });
+    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, levels: levels(1, 1), quads: 0, guides: { count: 0, drawing: false }, ...change } });
+    const levels = (current, total, next_faces = 20049920) => ({ current, total, next_faces, max_faces: 24000000 });
 
     await receive('SculptBrushStateChanged', { settings: null }); await enter('Sculpt');
     await page.getByText('This build has no sculpting engine.').waitFor();
@@ -62,6 +63,30 @@ try {
     assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, curvature: 0.8, adapt: 0.3, sharp_edges: false, finer_in_mask: true, reach: 9 } } });
     await button('Remove last guide').click(); assert.equal(await flow(), 'RemoveLast');
     await button('Remove all guides').click(); assert.equal(await flow(), 'ClearGuides');
+
+    // Detail levels: only what applies is offered, and what cannot be done says why.
+    const section = page.getByRole('region', { name: 'Levels', exact: true });
+    assert.equal(await button('Lower level').count(), 0);
+    await button('Add a level with 20,049,920 faces').click(); assert.deepEqual(await sent(), { Level: { change: 'Add' } });
+    await mesh({ faces: 320000, levels: levels(3, 5) });
+    await section.getByText('3 of 5').waitFor(); await section.getByText('320,000 faces').waitFor();
+    await button('Lower level').click(); assert.deepEqual(await sent(), { Level: { change: { Show: { level: 2 } } } });
+    await button('Higher level').click(); assert.deepEqual(await sent(), { Level: { change: { Show: { level: 4 } } } });
+    await button('Add level 6 with 20,049,920 faces').click(); assert.deepEqual(await sent(), { Level: { change: 'Add' } });
+    await button('Delete lower').click(); assert.deepEqual(await sent(), { Level: { change: 'DeleteLower' } });
+    await button('Delete higher').click(); assert.deepEqual(await sent(), { Level: { change: 'DeleteHigher' } });
+    assert.equal(await button('By view').isDisabled(), true, 'strokes add no triangles to levels');
+    assert.equal(await page.getByRole('button', { name: /^Subdivide/ }).count(), 0);
+    await page.getByText('Undo brings them back.').waitFor();
+    await mesh({ levels: levels(5, 5, 80000000) });
+    assert.equal(await button('Higher level').isDisabled(), true); assert.equal(await button('Delete higher').count(), 0);
+    assert.equal(await button('Add level 6 with 80,000,000 faces').isDisabled(), true);
+    await section.getByText('at most').waitFor();
+    await mesh({ levels: levels(1, 5) });
+    assert.equal(await button('Lower level').isDisabled(), true); assert.equal(await button('Delete lower').count(), 0);
+    await receive('SculptHistoryChanged', { undo_strokes: 1, redo_strokes: 0, active: false, notice: 'The levels of this object were removed. Undo brings them back.' });
+    await page.getByRole('status').filter({ hasText: 'were removed' }).waitFor();
+    await history(1, 0); await mesh({ masked: true });
 
     // Tools that only move the surface have neither a direction nor smoothing.
     await reportSculpt({ ...sculptSettings, tool: 'Grab', autosmooth: 0 });

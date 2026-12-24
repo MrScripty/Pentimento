@@ -36,6 +36,7 @@ pub use raycast::SurfaceHit;
 pub use seams::Seam;
 
 use crate::ChunkConfig;
+use crate::levels::Levels;
 use crate::trimesh::TriMesh;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -155,6 +156,9 @@ pub struct ChunkedMesh {
     /// Names the layout of the texture coordinates. Editing keeps it; whoever gives
     /// the surface other coordinates chooses a new number.
     pub uv_layout: u32,
+    /// The other detail levels, if there are any. They stay valid only while no
+    /// triangle and no chunk is added, removed or renumbered.
+    pub(crate) levels: Option<Arc<Levels>>,
 }
 
 impl Default for Aabb {
@@ -192,12 +196,17 @@ impl ChunkedMesh {
         }
     }
 
-    /// Exact equality of geometry, topology and chunk identities, regardless of
-    /// display flags and derived bounds.
+    /// Exact equality of geometry, topology, chunk identities and detail levels,
+    /// regardless of display flags and derived bounds.
     pub fn same_authoritative_state(&self, other: &Self) -> bool {
         self.next_chunk_id == other.next_chunk_id
             && self.config == other.config
             && self.chunks.len() == other.chunks.len()
+            && match (&self.levels, &other.levels) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.same_state(b),
+                (None, None) => true,
+                _ => false,
+            }
             && self.chunks.iter().zip(&other.chunks).all(|(a, b)| {
                 a.0 == b.0
                     && (a.1.shares_data_with(b.1)
@@ -216,7 +225,8 @@ impl ChunkedMesh {
         chunks.into_par_iter().map(halves).sum::<usize>() / 2
     }
 
-    /// Memory of the chunks which `other` does not share, plus the chunk table.
+    /// Memory of the chunks and detail levels which `other` does not share, plus the
+    /// chunk table.
     pub fn unshared_bytes(&self, other: &Self) -> usize {
         self.chunks
             .iter()
@@ -229,11 +239,17 @@ impl ChunkedMesh {
             .map(|(_, chunk)| chunk.retained_bytes())
             .sum::<usize>()
             + self.table_bytes()
+            + self.level_bytes(other.levels.as_deref())
     }
 
     pub fn retained_bytes(&self) -> usize {
         let chunks = self.chunks.values().map(|chunk| chunk.retained_bytes());
-        chunks.sum::<usize>() + self.table_bytes()
+        chunks.sum::<usize>() + self.table_bytes() + self.level_bytes(None)
+    }
+
+    fn level_bytes(&self, shared: Option<&Levels>) -> usize {
+        let levels = self.levels.as_ref();
+        levels.map_or(0, |levels| levels.unshared_bytes(shared))
     }
 
     fn table_bytes(&self) -> usize {

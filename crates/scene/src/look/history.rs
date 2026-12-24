@@ -1,0 +1,278 @@
+//! Undo in object mode, for objects, lights and everything about the look.
+//!
+//! Painting and sculpting keep histories of their own. A step here holds what the
+//! scene had before; undoing exchanges the two, so the same step then redoes.
+
+use super::{LookSettings, SceneLight};
+use crate::object_material::OwnMaterial;
+use bevy::ecs::entity_disabling::Disabled;
+use bevy::light::RectLight;
+use bevy::prelude::*;
+use std::time::{Duration, Instant};
+
+const MOST_STEPS: usize = 100;
+/// Changes of one slider within this time belong together.
+const TOGETHER: Duration = Duration::from_millis(800);
+
+/// What the scene had before a step.
+pub(crate) enum Change {
+    /// Objects that appeared or went. One that went is kept, but takes no part in
+    /// the scene.
+    Presence(Vec<Entity>),
+    Moved(Vec<(Entity, Transform)>),
+    Light(Entity, SceneLight, Name),
+    Material(Entity, Box<OwnMaterial>),
+    Shown(Vec<(Entity, Visibility)>),
+    Settings(Box<LookSettings>),
+}
+
+/// What a step is about. Quick changes of the same thing are one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Light(u32),
+    Material(Entity),
+    Surroundings,
+    View,
+    Sky,
+    Shading,
+    Once,
+}
+
+struct Step {
+    change: Change,
+    subject: Subject,
+    at: Instant,
+}
+
+impl Step {
+    fn entities(&self) -> &[Entity] {
+        match &self.change {
+            Change::Presence(entities) => entities,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct SceneHistory {
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+}
+
+impl SceneHistory {
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}
+
+/// Remember what a change replaced. Whatever was undone cannot be redone any more.
+pub(crate) fn record(world: &mut World, subject: Subject, change: Change) {
+    world.init_resource::<SceneHistory>();
+    let mut history = world.resource_mut::<SceneHistory>();
+    let mut gone = std::mem::take(&mut history.redo);
+    let at = Instant::now();
+    match history.undo.last_mut() {
+        Some(last)
+            if subject != Subject::Once
+                && last.subject == subject
+                && gone.is_empty()
+                && at.duration_since(last.at) < TOGETHER =>
+        {
+            // The older step already holds what was there before all of it.
+            last.at = at;
+        }
+        _ => {
+            history.undo.push(Step {
+                change,
+                subject,
+                at,
+            });
+            if history.undo.len() > MOST_STEPS {
+                gone.push(history.undo.remove(0));
+            }
+        }
+    }
+    forget(world, gone);
+}
+
+/// Remember objects that were added to the scene.
+pub(crate) fn added(world: &mut World, entities: Vec<Entity>) {
+    record(world, Subject::Once, Change::Presence(entities));
+}
+
+/// Drop objects that no step can bring back any more.
+fn forget(world: &mut World, steps: Vec<Step>) {
+    for entity in steps.iter().flat_map(Step::entities) {
+        let history = world.resource::<SceneHistory>();
+        let mut kept = history.undo.iter().chain(&history.redo);
+        let needed = kept.any(|step| step.entities().contains(entity));
+        if !needed && world.get::<Disabled>(*entity).is_some() {
+            world.despawn(*entity);
+        }
+    }
+}
+
+/// Forget everything, for a new document.
+pub(crate) fn clear(world: &mut World) {
+    if let Some(mut history) = world.get_resource_mut::<SceneHistory>() {
+        let mut steps = std::mem::take(&mut history.undo);
+        steps.append(&mut history.redo);
+        forget(world, steps);
+    }
+}
+
+/// Take objects out of the scene. They can come back.
+pub(crate) fn remove(world: &mut World, entities: Vec<Entity>) {
+    let entities: Vec<Entity> = entities
+        .into_iter()
+        .filter(|e| world.get_entity(*e).is_ok() && world.get::<Disabled>(*e).is_none())
+        .collect();
+    if entities.is_empty() {
+        return;
+    }
+    for entity in &entities {
+        show(world, *entity, false);
+    }
+    record(world, Subject::Once, Change::Presence(entities));
+}
+
+/// What an object that is not in the scene was drawn with. Without these components
+/// the renderer and every tool treat it as gone.
+#[derive(Component)]
+struct Absent(Option<Mesh3d>);
+
+fn show(world: &mut World, entity: Entity, present: bool) {
+    if world.get_entity(entity).is_err() {
+        return;
+    }
+    if !present {
+        crate::selection::deselect(world, entity);
+        let mut entity = world.entity_mut(entity);
+        let mesh = entity.take::<Mesh3d>();
+        entity
+            .remove::<(PointLight, SpotLight, DirectionalLight, RectLight)>()
+            .insert(Absent(mesh))
+            .insert_recursive::<Children>(Disabled);
+        return;
+    }
+    let mut object = world.entity_mut(entity);
+    object.remove_recursive::<Children, Disabled>();
+    if let Some(Absent(Some(mesh))) = object.take::<Absent>() {
+        object.insert(mesh);
+    }
+    if let Some(mut light) = object.get_mut::<SceneLight>() {
+        // Its light source is made anew.
+        light.set_changed();
+    }
+    crate::selection::add(world, entity);
+}
+
+pub(crate) fn undo(world: &mut World) -> bool {
+    step(world, false)
+}
+
+pub(crate) fn redo(world: &mut World) -> bool {
+    step(world, true)
+}
+
+fn step(world: &mut World, forward: bool) -> bool {
+    let Some(mut history) = world.get_resource_mut::<SceneHistory>() else {
+        return false;
+    };
+    let taken = if forward {
+        history.redo.pop()
+    } else {
+        history.undo.pop()
+    };
+    let Some(mut step) = taken else {
+        return false;
+    };
+    exchange(world, &mut step.change);
+    // A change that follows is a step of its own.
+    step.subject = Subject::Once;
+    let mut history = world.resource_mut::<SceneHistory>();
+    if forward {
+        history.undo.push(step);
+    } else {
+        history.redo.push(step);
+    }
+    true
+}
+
+/// Swap what the step holds with what the scene has.
+fn exchange(world: &mut World, change: &mut Change) {
+    match change {
+        Change::Presence(entities) => {
+            let appearing = entities.iter().any(|e| world.get::<Disabled>(*e).is_some());
+            if appearing {
+                crate::selection::clear(world);
+            }
+            for entity in entities.iter() {
+                let present = world.get::<Disabled>(*entity).is_some();
+                show(world, *entity, present);
+            }
+        }
+        Change::Moved(places) => {
+            for (entity, place) in places {
+                if let Some(mut transform) = world.get_mut::<Transform>(*entity) {
+                    std::mem::swap(&mut *transform, place);
+                }
+            }
+        }
+        Change::Shown(objects) => {
+            for (entity, visible) in objects {
+                if let Some(mut now) = world.get_mut::<Visibility>(*entity) {
+                    std::mem::swap(&mut *now, visible);
+                }
+            }
+        }
+        Change::Light(entity, light, name) => {
+            if let Some(mut now) = world.get_mut::<SceneLight>(*entity) {
+                std::mem::swap(&mut *now, light);
+            }
+            if let Some(mut now) = world.get_mut::<Name>(*entity) {
+                std::mem::swap(&mut *now, name);
+            }
+        }
+        Change::Material(entity, material) => {
+            if let Some(now) = crate::object_material::read(world, *entity) {
+                match crate::object_material::write(world, *entity, material) {
+                    Ok(()) => **material = now,
+                    Err(reason) => super::tell(world, reason),
+                }
+            }
+        }
+        Change::Settings(settings) => {
+            let now = LookSettings::of(world);
+            std::mem::replace(&mut **settings, now).restore(world);
+        }
+    }
+}
+
+/// Remember where objects were once the handles are let go.
+pub(super) fn record_moves(
+    mut commands: Commands,
+    gizmo: Res<crate::GizmoState>,
+    places: Query<&Transform>,
+    mut before: Local<Vec<(Entity, Transform)>>,
+) {
+    if gizmo.is_active {
+        if before.is_empty() {
+            before.clone_from(&gizmo.original_transforms);
+        }
+        return;
+    }
+    if before.is_empty() {
+        return;
+    }
+    let mut moved = std::mem::take(&mut *before);
+    moved.retain(|(entity, old)| places.get(*entity).is_ok_and(|now| now != old));
+    if !moved.is_empty() {
+        commands.queue(|world: &mut World| {
+            record(world, Subject::Once, Change::Moved(moved));
+        });
+    }
+}

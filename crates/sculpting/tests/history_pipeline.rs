@@ -4,6 +4,7 @@
 //! is its exact snapshot provenance; it is NOT the production capture adapter.
 //! Production must use root's safety snapshot and geometry validator.
 #[path = "../src/history.rs"]
+#[allow(dead_code, reason = "these tests use only part of the history")]
 mod history;
 
 use bevy::mesh::VertexAttributeValues;

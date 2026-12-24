@@ -273,7 +273,7 @@ fn camera_zoom_system(
 }
 
 /// Vertical field of view, and width over height.
-fn field_of_view(projection: Option<&Projection>) -> (f32, f32) {
+pub(crate) fn field_of_view(projection: Option<&Projection>) -> (f32, f32) {
     match projection {
         Some(Projection::Perspective(p)) => (p.fov, p.aspect_ratio),
         _ => (std::f32::consts::FRAC_PI_4, 1.0),

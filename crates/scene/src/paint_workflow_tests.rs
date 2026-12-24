@@ -762,4 +762,68 @@ mod with_sculpting {
         s.drag_through(500., &[390., 410., 430.]);
         assert_eq!((s.color_at(right), s.color_at(left)), (RED, GREEN));
     }
+
+    #[test]
+    fn paint_and_levels_do_not_disturb_each_other() {
+        use pentimento_ipc::SculptLevelChange::{self, Add, Show};
+        let mut s = Studio::new();
+        crate::sculpt_mode::headless(&mut s.app);
+        let change = |s: &mut Studio, change: SculptLevelChange| {
+            let command = SculptCommand::Level { change };
+            crate::sculpt_mode::apply_sculpt_command(s.app.world_mut(), &command);
+            s.settle();
+        };
+        // The faces of the cube share their texels, so painting unwraps it.
+        enter(&mut s, EditMode::Sculpt);
+        // Everything masked stays a cube.
+        operate(&mut s, SculptOperation::FillMask);
+        change(&mut s, Add);
+        change(&mut s, Add);
+        enter(&mut s, EditMode::Paint);
+        s.paint(PaintCommand::SetBrushSize { size: 20. });
+        s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+        s.paint(PaintCommand::SetBrushColor {
+            color: [1., 0., 0., 1.],
+        });
+        s.drag_through(500., &[450., 500., 550.]);
+        let (middle, above) = (Vec3::new(0., 0., 0.75), Vec3::new(0., 0.4, 0.75));
+        assert_eq!((s.color_at(middle), s.color_at(above)), (RED, WHITE));
+        for level in [1, 3, 2] {
+            enter(&mut s, EditMode::Sculpt);
+            let data = s.app.world().resource::<SculptingData>();
+            assert_eq!(data.chunked_mesh.as_ref().unwrap().level_count(), 3);
+            change(&mut s, Show { level });
+            enter(&mut s, EditMode::Paint);
+            assert_eq!((s.color_at(middle), s.color_at(above)), (RED, WHITE));
+            for side in SIDES {
+                assert_eq!(s.color_at(side * 0.75), WHITE, "{level} {side}");
+            }
+        }
+
+        // Detail of the highest level becomes height on a lower one.
+        enter(&mut s, EditMode::Sculpt);
+        operate(&mut s, SculptOperation::ClearMask);
+        change(&mut s, Show { level: 3 });
+        let (filter, amount) = (pentimento_ipc::SculptFilter::Noise, 1.0);
+        operate(&mut s, SculptOperation::Filter { filter, amount });
+        change(&mut s, Show { level: 1 });
+        enter(&mut s, EditMode::Paint);
+        let heights = |s: &Studio| {
+            let id = s.app.world().get::<PaintableMesh>(s.cube).unwrap().mesh_id;
+            let painting = s.app.world().resource::<MeshPaintingResource>();
+            let document = painting.uv_layers(id).unwrap().document();
+            let all = (0, 0, document.width, document.height);
+            document.height_region(None, None, all).values
+        };
+        assert!(crate::uv_layer_scene::state(s.app.world_mut()).finer_levels);
+        s.paint(PaintCommand::Operation {
+            operation: pentimento_ipc::PaintOperation::Height {
+                edit: pentimento_ipc::PaintHeightEdit::FromSculpt,
+            },
+        });
+        let most = heights(&s).iter().fold(0f32, |most, h| most.max(h.abs()));
+        assert!(most > 1e-3 && most < 0.1, "{most}");
+        s.paint(PaintCommand::Undo);
+        assert!(heights(&s).iter().all(|h| *h == 0.0));
+    }
 }

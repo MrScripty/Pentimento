@@ -23,6 +23,16 @@ pub(crate) fn restore_project_counter(world: &mut World, counter: u32) {
     world.insert_resource(ObjectCounter(counter));
 }
 
+/// The light gray of objects that bring no material.
+pub(crate) fn plain_material() -> StandardMaterial {
+    StandardMaterial {
+        base_color: Color::srgb(0.7, 0.7, 0.7),
+        metallic: 0.0,
+        perceptual_roughness: 0.5,
+        ..default()
+    }
+}
+
 /// Plugin for adding objects to the scene
 pub struct AddObjectPlugin;
 
@@ -97,13 +107,7 @@ fn handle_add_object_event(
             PrimitiveType::Capsule => meshes.add(Capsule3d::new(0.25, 0.5)),
         };
 
-        // Default gray material
-        let material = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.7, 0.7, 0.7),
-            metallic: 0.0,
-            perceptual_roughness: 0.5,
-            ..default()
-        });
+        let material = materials.add(plain_material());
 
         // Spawn the entity
         #[allow(unused_variables)]
@@ -130,6 +134,9 @@ fn handle_add_object_event(
                 selection.selected_ids = vec![id.clone()];
             }
         }
+
+        #[cfg(feature = "atmosphere")]
+        commands.queue(move |world: &mut World| crate::look::history::added(world, vec![entity]));
 
         info!("Added object '{}' (id: {}) at {:?}", name, id, position);
     }

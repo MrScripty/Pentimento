@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use crate::blend::{LayerBlend, blend_inside, blend_over};
 use crate::material::MaterialPaint;
+use crate::relief::{HeightPaint, valid_height};
 use crate::threads;
 use crate::tiles::TiledSurface;
 
@@ -71,6 +72,8 @@ pub struct StrokeStyle {
     pub color: bool,
     /// Roughness and metalness laid by painting, or removed by erasing.
     pub material: MaterialPaint,
+    /// Height laid by painting. Tools that rework paint rework height if it is set.
+    pub height: Option<HeightPaint>,
 }
 impl Default for StrokeStyle {
     fn default() -> Self {
@@ -81,6 +84,7 @@ impl Default for StrokeStyle {
             alpha_lock: false,
             color: true,
             material: MaterialPaint::default(),
+            height: None,
         }
     }
 }
@@ -104,6 +108,30 @@ impl StrokeStyle {
             _ => before,
         }
     }
+    /// Whether the stroke changes the height of a layer that has some or none.
+    pub fn changes_height(&self, has_height: bool) -> bool {
+        match self.effect {
+            BrushEffect::Paint | BrushEffect::Clone => self.height.is_some(),
+            BrushEffect::Erase => has_height && !self.alpha_lock,
+            BrushEffect::Dodge | BrushEffect::Burn => false,
+            _ => has_height && self.height.is_some(),
+        }
+    }
+    /// Whether height follows the stroke's coverage, or is worked out dab by dab.
+    pub fn lays_height(&self) -> bool {
+        matches!(self.effect, BrushEffect::Paint | BrushEffect::Erase)
+    }
+    /// A texel's height after a stroke that lays or erases covered it.
+    pub fn height_after(&self, before: f32, coverage: f32, paint: f32) -> f32 {
+        match (self.effect, self.height) {
+            (BrushEffect::Paint, Some(height)) => {
+                let k = if self.alpha_lock { paint } else { 1.0 };
+                height.over(before, coverage * k)
+            }
+            (BrushEffect::Erase, _) if !self.alpha_lock => before * (1.0 - coverage).max(0.0),
+            _ => before,
+        }
+    }
 }
 
 const BLOCK: u32 = 32;
@@ -118,6 +146,8 @@ struct Block {
     before: Vec<[f32; 4]>,
     /// Associated colour; empty for effects that rework pixels in place.
     laid: Vec<[f32; 4]>,
+    /// Height as the stroke has reworked it; empty if it has not.
+    relief: Vec<f32>,
 }
 
 impl Block {
@@ -172,6 +202,8 @@ pub struct ChangedBlock {
     pub before: Vec<[f32; 4]>,
     /// How far the stroke covered each texel; empty if it reworked them in place.
     pub coverage: Vec<f32>,
+    /// The height the stroke left; empty if it follows the coverage or is unchanged.
+    pub relief: Vec<f32>,
 }
 
 impl StrokePaint {
@@ -217,6 +249,7 @@ impl StrokePaint {
                 } else {
                     Vec::new()
                 },
+                relief: Vec::new(),
             });
         }
         (*slot as usize, offset)
@@ -253,9 +286,6 @@ impl StrokePaint {
             let pixels = target.surface().pixels();
             self.met_paint = texels.iter().any(|t| pixels[t.index as usize][3] > 0.0);
         }
-        while self.copies.len() <= copy {
-            self.copies.push(Carried::default());
-        }
         match self.style.effect {
             BrushEffect::Paint => self.lay(target, texels, flow * color[3], |_| {
                 Some([color[0], color[1], color[2], 1.0])
@@ -270,18 +300,110 @@ impl StrokePaint {
                 self.lay(target, texels, flow, |p| grid.sample(p));
                 self.source = grid;
             }
-            BrushEffect::Smudge => self.smudge(target, texels, flow, copy),
-            BrushEffect::Blur | BrushEffect::Sharpen => self.focus(target, texels, flow),
+            // Without colour these tools rework height alone; see `dab_height`.
+            _ if !self.style.color && self.style.height.is_some() => {}
+            BrushEffect::Smudge => self.smudge(target, None, texels, flow, copy),
+            BrushEffect::Blur | BrushEffect::Sharpen => self.focus(target, None, texels, flow),
             BrushEffect::Dodge | BrushEffect::Burn => {
                 let burn = self.style.effect == BrushEffect::Burn;
                 let strength = self.style.opacity * flow * 0.35;
-                self.rework(target, texels, |p, t| {
+                self.rework(target, None, texels, |p, t| {
                     let k = strength * t.coverage;
                     let scale = if burn { 1.0 - k } else { 1.0 + k };
                     [p[0] * scale, p[1] * scale, p[2] * scale, p[3]]
                 });
             }
         }
+    }
+
+    /// The part of a dab that concerns height. `plane` is the layer's height before
+    /// the stroke, empty if it has none. Height that is laid or erased follows the
+    /// coverage and needs nothing here.
+    pub fn dab_height(
+        &mut self,
+        target: &mut TiledSurface,
+        plane: &[f32],
+        texels: &[BrushTexel],
+        flow: f32,
+        copy: usize,
+        source: &[BrushTexel],
+    ) {
+        if texels.is_empty() || !self.style.changes_height(!plane.is_empty()) {
+            return;
+        }
+        if !self.met_paint && !plane.is_empty() {
+            self.met_paint = texels.iter().any(|t| plane[t.index as usize] != 0.0);
+        }
+        match self.style.effect {
+            BrushEffect::Smudge => self.smudge(target, Some(plane), texels, flow, copy),
+            BrushEffect::Blur | BrushEffect::Sharpen => {
+                self.focus(target, Some(plane), texels, flow);
+            }
+            BrushEffect::Clone => {
+                let mut grid = std::mem::take(&mut self.source);
+                grid.gather(source, |i| {
+                    [plane.get(i as usize).copied().unwrap_or(0.0), 0.0, 0.0, 0.0]
+                });
+                let strength = self.style.opacity * flow;
+                self.rework(target, Some(plane), texels, |p, t| {
+                    let Some(from) = grid.sample(t.position) else {
+                        return p;
+                    };
+                    let k = (strength * t.coverage).clamp(0.0, 1.0);
+                    [p[0] + (from[0] - p[0]) * k, 0.0, 0.0, 0.0]
+                });
+                self.source = grid;
+            }
+            _ => {}
+        }
+    }
+
+    /// A texel as it now is: its colour, or its height in the first value when
+    /// `on` names the layer's height before the stroke.
+    fn now(&self, target: &TiledSurface, on: Option<&[f32]>, texel: u32) -> [f32; 4] {
+        match on {
+            None => target.surface().pixels()[texel as usize],
+            Some(plane) => {
+                let height = self
+                    .reworked_height(texel)
+                    .or_else(|| plane.get(texel as usize).copied());
+                [height.unwrap_or(0.0), 0.0, 0.0, 0.0]
+            }
+        }
+    }
+
+    /// Height of a texel in a part of the surface where the stroke reworked it.
+    pub fn reworked_height(&self, texel: u32) -> Option<f32> {
+        let (x, y) = (texel % self.width, texel / self.width);
+        let index = y / BLOCK * self.width.div_ceil(BLOCK) + x / BLOCK;
+        let slot = *self.slots.get(index as usize)?;
+        let block = self.blocks.get(slot as usize)?;
+        block
+            .relief
+            .get(((y % BLOCK) * BLOCK + x % BLOCK) as usize)
+            .copied()
+    }
+
+    /// Record a reworked height, taking up its block from the layer first.
+    fn set_height(&mut self, target: &TiledSurface, plane: &[f32], texel: u32, height: f32) {
+        let width = self.width;
+        let inside = self.height;
+        let (slot, offset) = self.block(texel, target.surface().pixels());
+        let block = &mut self.blocks[slot];
+        if block.relief.is_empty() {
+            block.relief = vec![0.0; BLOCK_TEXELS];
+            if !plane.is_empty() {
+                let across = width.div_ceil(BLOCK);
+                let (x0, y0) = (block.index % across * BLOCK, block.index / across * BLOCK);
+                let columns = BLOCK.min(width - x0) as usize;
+                for row in 0..BLOCK.min(inside - y0) {
+                    let from = ((y0 + row) * width + x0) as usize;
+                    let to = (row * BLOCK) as usize;
+                    block.relief[to..to + columns].copy_from_slice(&plane[from..from + columns]);
+                }
+            }
+        }
+        block.relief[offset] = valid_height(height);
     }
 
     /// Add paint to the stroke and show it over the original texels.
@@ -362,13 +484,25 @@ impl StrokePaint {
     fn rework(
         &mut self,
         target: &mut TiledSurface,
+        on: Option<&[f32]>,
         texels: &[BrushTexel],
         change: impl Fn([f32; 4], &BrushTexel) -> [f32; 4],
     ) {
         let mut marked = NONE;
         for t in texels {
-            let now = target.surface().pixels()[t.index as usize];
+            let now = self.now(target, on, t.index);
             let mut out = change(now, t);
+            if let Some(plane) = on {
+                if self.style.alpha_lock {
+                    let paint = target.surface().pixels()[t.index as usize][3];
+                    out[0] = now[0] + (out[0] - now[0]) * paint;
+                }
+                if out[0] != now[0] {
+                    self.set_height(target, plane, t.index, out[0]);
+                    mark(target, t.index, &mut marked);
+                }
+                continue;
+            }
             if self.style.alpha_lock {
                 let scale = if out[3] > 0.0 { now[3] / out[3] } else { 0.0 };
                 out = [out[0] * scale, out[1] * scale, out[2] * scale, now[3]];
@@ -383,7 +517,18 @@ impl StrokePaint {
     /// Most places along the way between two dabs that a smudge looks at.
     const SMUDGE_STEPS: usize = 16;
 
-    fn smudge(&mut self, target: &mut TiledSurface, texels: &[BrushTexel], flow: f32, copy: usize) {
+    fn smudge(
+        &mut self,
+        target: &mut TiledSurface,
+        on: Option<&[f32]>,
+        texels: &[BrushTexel],
+        flow: f32,
+        copy: usize,
+    ) {
+        let copy = copy * 2 + usize::from(on.is_some());
+        if self.copies.len() <= copy {
+            self.copies.resize_with(copy + 1, Carried::default);
+        }
         let mut carried = std::mem::take(&mut self.copies[copy]);
         if !carried.paint.is_empty() {
             let strength = self.style.opacity * flow;
@@ -392,7 +537,7 @@ impl StrokePaint {
             // the dabs alone would leave a row of copies of any thin detail.
             let cells = moved.length() * carried.paint.size as f32 * 0.5;
             let steps = (cells.ceil() as usize).clamp(1, Self::SMUDGE_STEPS);
-            self.rework(target, texels, |p, t| {
+            self.rework(target, on, texels, |p, t| {
                 let (mut sum, mut count) = ([0.0; 4], 0.0);
                 for step in 0..steps {
                     let part = (step as f32 + 0.5) / steps as f32 - 0.5;
@@ -410,24 +555,28 @@ impl StrokePaint {
                 std::array::from_fn(|i| p[i] + (sum[i] / count - p[i]) * k)
             });
         }
-        let pixels = target.surface().pixels();
-        carried.paint.gather(texels, |i| pixels[i as usize]);
+        carried.paint.gather(texels, |i| self.now(target, on, i));
         carried.remember(texels);
         self.copies[copy] = carried;
     }
 
     /// Blur and sharpen by the difference from a smoothed copy, which keeps
     /// detail finer than the brush grid.
-    fn focus(&mut self, target: &mut TiledSurface, texels: &[BrushTexel], flow: f32) {
+    fn focus(
+        &mut self,
+        target: &mut TiledSurface,
+        on: Option<&[f32]>,
+        texels: &[BrushTexel],
+        flow: f32,
+    ) {
         let mut sharp = std::mem::take(&mut self.source);
         let mut soft = std::mem::take(&mut self.blurred);
-        let pixels = target.surface().pixels();
-        sharp.gather(texels, |i| pixels[i as usize]);
+        sharp.gather(texels, |i| self.now(target, on, i));
         soft.clone_from(&sharp);
         soft.blur();
         let strength = self.style.opacity * flow;
         let sharpen = self.style.effect == BrushEffect::Sharpen;
-        self.rework(target, texels, |p, t| {
+        self.rework(target, on, texels, |p, t| {
             let (Some(a), Some(b)) = (sharp.sample(t.position), soft.sample(t.position)) else {
                 return p;
             };
@@ -467,7 +616,7 @@ impl StrokePaint {
     pub fn bytes(&self) -> usize {
         self.blocks
             .iter()
-            .map(|b| (b.before.len() + b.laid.len()) * 16)
+            .map(|b| (b.before.len() + b.laid.len()) * 16 + b.relief.len() * 4)
             .sum()
     }
 
@@ -484,12 +633,13 @@ impl StrokePaint {
             .map(|b| {
                 let (x, y) = (b.index % across * BLOCK, b.index / across * BLOCK);
                 let (width, height) = (BLOCK.min(self.width - x), BLOCK.min(self.height - y));
-                let before = cropped(b.before, width, height, |p| p);
+                let before = cropped(&b.before, width, height, |p| p);
+                let relief = cropped(&b.relief, width, height, |h| h);
                 let opacity = self.style.opacity;
                 let coverage = if b.laid.is_empty() {
                     Vec::new()
                 } else {
-                    cropped(b.laid, width, height, |p| p[3] * opacity)
+                    cropped(&b.laid, width, height, |p| p[3] * opacity)
                 };
                 ChangedBlock {
                     x,
@@ -498,6 +648,7 @@ impl StrokePaint {
                     height,
                     before,
                     coverage,
+                    relief,
                 }
             })
             .collect()
@@ -512,12 +663,7 @@ impl StrokePaint {
 }
 
 /// The part of a block that lies inside the image.
-fn cropped<T>(
-    block: Vec<[f32; 4]>,
-    width: u32,
-    height: u32,
-    value: impl Fn([f32; 4]) -> T,
-) -> Vec<T> {
+fn cropped<S: Copy, T>(block: &[S], width: u32, height: u32, value: impl Fn(S) -> T) -> Vec<T> {
     let rows = block.chunks_exact(BLOCK as usize).take(height as usize);
     rows.flat_map(|row| row[..width as usize].iter().map(|p| value(*p)))
         .collect()
@@ -544,6 +690,7 @@ impl ChangedBlock {
                         height: h,
                         before: rows().flat_map(|r| before[r].iter().copied()).collect(),
                         coverage: Vec::new(),
+                        relief: Vec::new(),
                     });
                 }
             }

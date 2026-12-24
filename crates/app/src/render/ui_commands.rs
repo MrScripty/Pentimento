@@ -21,6 +21,7 @@ pub(crate) fn dispatch_ui_commands(
             &command,
             UiToBevy::ProjectCommand(
                 pentimento_ipc::ProjectCommand::Save { .. }
+                    | pentimento_ipc::ProjectCommand::SaveOver { .. }
                     | pentimento_ipc::ProjectCommand::New { .. }
             )
         ) {
@@ -98,6 +99,9 @@ pub(crate) fn dispatch_ui_commands(
             | UiToBevy::StartDiffusion(_)
             | UiToBevy::CancelDiffusion { .. }
             | UiToBevy::UpdateSettings(_)
+            | UiToBevy::ModelCommand(_)
+            | UiToBevy::ChooseFile { .. }
+            | UiToBevy::LookCommand(_)
             | UiToBevy::NodeGraphUpdate(_) => {
                 debug!("Unhandled shared UI command: {:?}", command);
             }
@@ -261,12 +265,18 @@ fn handle_object_command(world: &mut World, command: ObjectCommand) {
                 update_selection_state(world, remaining_ids);
             }
             ObjectCommand::Delete { ids } => {
-                for (entity, selectable) in selectable_entities {
-                    if ids.contains(&selectable.id) {
+                let chosen = chosen(selectable_entities, &ids);
+                #[cfg(feature = "atmosphere")]
+                report(world, |world| {
+                    pentimento_scene::remove_objects(world, chosen)
+                });
+                #[cfg(not(feature = "atmosphere"))]
+                {
+                    for entity in chosen {
                         world.entity_mut(entity).despawn();
                     }
+                    update_selection_state(world, Vec::new());
                 }
-                update_selection_state(world, Vec::new());
             }
             ObjectCommand::Transform { id, transform } => {
                 if let Some((entity, _)) = selectable_entities
@@ -316,12 +326,35 @@ fn handle_object_command(world: &mut World, command: ObjectCommand) {
                 }
             }
             ObjectCommand::Duplicate { ids } => {
-                debug!(
-                    "Object duplication is not implemented yet for ids: {:?}",
-                    ids
-                );
+                let chosen = chosen(selectable_entities, &ids);
+                #[cfg(feature = "atmosphere")]
+                report(world, |world| {
+                    pentimento_scene::duplicate_objects(world, &chosen)
+                });
+                #[cfg(not(feature = "atmosphere"))]
+                debug!("This build cannot duplicate objects: {chosen:?}");
             }
         }
+    }
+}
+
+/// The objects with these names.
+#[cfg(feature = "selection")]
+fn chosen(objects: Vec<(Entity, Selectable)>, ids: &[String]) -> Vec<Entity> {
+    let chosen = objects.into_iter().filter(|(_, s)| ids.contains(&s.id));
+    chosen.map(|(entity, _)| entity).collect()
+}
+
+/// Change objects, or tell the user why that is not possible.
+#[cfg(all(feature = "selection", feature = "atmosphere"))]
+fn report(world: &mut World, change: impl FnOnce(&mut World) -> Result<(), String>) {
+    if let Err(message) = change(world)
+        && let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>()
+    {
+        outbound.send(pentimento_ipc::BevyToUi::Error {
+            code: "object_rejected".into(),
+            message,
+        });
     }
 }
 

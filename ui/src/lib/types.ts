@@ -30,7 +30,7 @@ export type MeshEditTool = 'Select' | 'Extrude' | 'LoopCut' | 'Knife' | 'Merge' 
 // Messages from Bevy to UI
 export type BevyToUi =
     | { type:'ProjectStateChanged';data:ProjectState }
-    | { type:'ProjectOperationFinished';data:{operation:'Save'|'Open'|'New';success:boolean;message:string} }
+    | { type:'ProjectOperationFinished';data:{operation:'Save'|'Open'|'New'|'Import'|'Export';success:boolean;message:string} }
     | { type: 'Initialize'; data: { scene_info: SceneInfo; settings: AppSettings } }
     | { type: 'SceneUpdated'; data: SceneInfo }
     | { type: 'SelectionChanged'; data: { selected_ids: string[] } }
@@ -60,7 +60,9 @@ export type BevyToUi =
     | { type: 'SculptMeshChanged'; data: { mesh: SculptMeshInfo | null } }
     | { type: 'ToolCatalog'; data: ToolCatalog }
     | { type: 'BrushPreviews'; data: BrushPreviews }
-    | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState };
+    | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
+    | { type: 'FileChosen'; data: FileChoice }
+    | { type: 'LookStateChanged'; data: LookState };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];
@@ -92,7 +94,10 @@ export type UiToBevy =
     | { type: 'MeshEditCommand'; data: MeshEditCommand }
     | { type: 'SetDepthView'; data: { enabled: boolean } }
     | { type: 'SetEditMode'; data: { mode: EditMode } }
-    | { type: 'GetDepthViewState' };
+    | { type: 'GetDepthViewState' }
+    | { type: 'ModelCommand'; data: ModelCommand }
+    | { type: 'ChooseFile'; data: { purpose: FileUse; current: string } }
+    | { type: 'LookCommand'; data: LookCommand };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -101,8 +106,109 @@ export interface DepthViewState {
     reason: string | null;
 }
 
-export type ProjectCommand='GetState'|{New:{expected_generation:string;confirm_discard:boolean}}|{Save:{path:string}}|{Open:{path:string}};
+export type ProjectCommand='GetState'|{New:{expected_generation:string;confirm_discard:boolean}}|{Save:{path:string}}|{SaveOver:{path:string}}|{Open:{path:string}};
 export interface ProjectState {generation:string;path:string|null;available:boolean;active:boolean;blocked:boolean;notice:string|null}
+
+// Models of other programs, and the file chooser of the desktop
+export type ModelCommand =
+    | { Import: { path: string } }
+    | { Export: { path: string; selected_only: boolean; replace: boolean } };
+export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel' | 'OpenPanorama' | 'SavePicture';
+export interface FileChoice {
+    purpose: FileUse;
+    /** Null if the user closed the chooser. */
+    path: string | null;
+    /** The user agreed to replace the existing file. */
+    replace: boolean;
+    available: boolean;
+}
+
+// Lights, surroundings, camera and materials
+export type Rgb = [number, number, number];
+export type LightKind = 'Point' | 'Spot' | 'Directional' | 'Area';
+export interface LightSettings {
+    kind: LightKind;
+    enabled: boolean;
+    color: Rgb;
+    /** Kelvin of a glowing body whose color the light takes, beside its own. */
+    temperature: number | null;
+    /** Lumens, or lux for a directional light. */
+    intensity: number;
+    radius: number;
+    /** Degrees across. */
+    cone: number;
+    blend: number;
+    size: [number, number];
+    shadows: boolean;
+}
+export type SurroundingsKind = 'Sky' | 'Image' | 'ThreePoint' | 'SoftBox' | 'Rim';
+export interface Surroundings {
+    kind: SurroundingsKind;
+    rotation: number;
+    brightness: number;
+    blur: number;
+    background: boolean;
+    background_color: Rgb;
+}
+export type ToneMapping = 'Aces' | 'AgX' | 'Neutral' | 'Filmic' | 'Reinhard' | 'None';
+export interface ViewSettings {
+    exposure: number;
+    tone: ToneMapping;
+    field_of_view: number;
+    bloom: number;
+    depth_of_field: boolean;
+    /** Null keeps what the camera turns around in focus. */
+    focus: number | null;
+    aperture: number;
+}
+export interface ObjectMaterial {
+    color: Rgb;
+    opacity: number;
+    metallic: number;
+    roughness: number;
+    reflectance: number;
+    emissive: Rgb;
+    emissive_strength: number;
+    clearcoat: number;
+    clearcoat_roughness: number;
+    double_sided: boolean;
+}
+export interface Turntable { lights: boolean; seconds: number }
+export interface PictureRequest { path: string; width: number; height: number; transparent: boolean; replace: boolean }
+export type SceneObjectCommand = 'Delete' | 'Duplicate' | 'Undo' | 'Redo';
+export type LookCommand =
+    | 'GetState'
+    | { AddLight: { kind: LightKind } }
+    | { SetLight: { id: number; light: LightSettings } }
+    | { RenameLight: { id: number; name: string } }
+    | { SelectLight: { id: number } }
+    | { SetSurroundings: Surroundings }
+    | { LoadSurroundings: { path: string } }
+    | { ShowGround: { visible: boolean } }
+    | { SetView: ViewSettings }
+    | { PickFocus: { active: boolean } }
+    | { SetMaterial: ObjectMaterial }
+    | { SetTurntable: Turntable | null }
+    | { SavePicture: PictureRequest }
+    | { Object: SceneObjectCommand };
+export interface LookState {
+    lights: { id: number; name: string; selected: boolean; light: LightSettings }[];
+    surroundings: Surroundings;
+    /** File name of the panorama in the project. */
+    panorama: string | null;
+    ground: boolean;
+    view: ViewSettings;
+    sky: LightingSettings;
+    ambient_occlusion: AmbientOcclusionSettings;
+    /** Of the selected object, if there is exactly one. */
+    material: { name: string; material: ObjectMaterial } | null;
+    selected: number;
+    can_undo: boolean;
+    can_redo: boolean;
+    picking_focus: boolean;
+    turntable: Turntable | null;
+    busy: boolean;
+}
 
 // Scene types
 export interface SceneInfo {
@@ -303,7 +409,7 @@ export type LayerBlendMode = 'Normal' | 'Multiply' | 'Screen' | 'Overlay' | 'Dar
     | 'Subtract' | 'Hue' | 'Saturation' | 'Color' | 'Luminosity';
 export type UvLayerPaintTarget = 'Color' | 'Mask';
 export interface UvLayerInfo { id:number; name:string; visible:boolean; opacity:number; locked:boolean; alpha_locked:boolean; is_active:boolean; blend_mode:LayerBlendMode; has_mask:boolean; mask_enabled:boolean; paint_target:UvLayerPaintTarget }
-export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; size:[number,number]; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
+export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; size:[number,number]; finer_levels?:boolean; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
 export type UvLayerCommand = 'Enable' | 'Undo' | 'Redo'
     | {SelectReceiver:{mesh_id:number}} | {Create:{name:string}} | {Duplicate:{layer_id:number}}
     | {Delete:{layer_id:number}} | {Select:{layer_id:number}} | {Rename:{layer_id:number;name:string}}
@@ -370,7 +476,9 @@ export interface PaintDynamics {
     size_jitter: number; flow_jitter: number; angle_jitter: number; color_jitter: number;
     scatter: number; pressure_size: boolean; pressure_flow: boolean; grain: number; grain_scale: number;
 }
-export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null }
+/** `height` is in centimetres; `level` brings the surface to it instead of adding it. */
+export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null; height: number | null; level: boolean }
+export type PaintHeightEdit = 'Clear' | 'FromSculpt' | { FromColor: { height: number } } | { Scale: { factor: number } } | { Smooth: { radius: number } };
 export type PaintFillArea = 'Similar' | 'Everything' | 'Face' | 'Part' | 'Island';
 export interface PaintFillSettings { area: PaintFillArea; tolerance: number; sample_all: boolean; radial: boolean; fade: boolean }
 export interface PaintToolSettings {
@@ -391,7 +499,8 @@ export type PaintOperation = 'Clear' | 'FillLayer'
     | { Filter: { filter: PaintFilter } }
     | { FillSurface: { mask: SurfaceMaskSettings } }
     | { MaskSurface: { mask: SurfaceMaskSettings } }
-    | { Resize: { size: number } };
+    | { Resize: { size: number } }
+    | { Height: { edit: PaintHeightEdit } };
 
 /** One tool of a strip. `icon` is SVG path data in a 24 by 24 box. */
 export interface ToolInfo<Tool extends string, Group extends string> {
@@ -448,7 +557,10 @@ export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMas
     | { Remesh: { faces: number } } | { Decimate: { ratio: number } }
     | { Symmetrize: { axis: SculptAxis; positive: boolean } }
     | { Filter: { filter: SculptFilter; amount: number } };
-export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; quads: number; guides: SculptGuideInfo }
+/** The shown detail level, counted from 1, and the faces that one more level would have. */
+export interface SculptLevels { current: number; total: number; next_faces: number; max_faces: number }
+export type SculptLevelChange = { Show: { level: number } } | 'Add' | 'DeleteHigher' | 'DeleteLower';
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; quads: number; guides: SculptGuideInfo; levels: SculptLevels }
 export interface SculptGuideInfo { count: number; drawing: boolean }
 export interface SculptFlowSettings { faces: number; curvature: number; adapt: number; sharp_edges: boolean; finer_in_mask: boolean; reach: number }
 export type SculptFlowCommand = 'RemoveLast' | 'ClearGuides' | { SetDrawing: { enabled: boolean } } | { Remesh: { settings: SculptFlowSettings } };
@@ -496,7 +608,8 @@ export type SculptCommand =
     | { SetWireframe: { visible: boolean } }
     | 'ResetTool'
     | { Operation: { operation: SculptOperation } }
-    | { Flow: { command: SculptFlowCommand } };
+    | { Flow: { command: SculptFlowCommand } }
+    | { Level: { change: SculptLevelChange } };
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }

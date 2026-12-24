@@ -7,6 +7,7 @@
 //! The actual dab generation is handled elsewhere (Phase 3) - this module
 //! just emits PaintEvents with world-space positions.
 
+#[cfg(not(feature = "atmosphere"))]
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::ecs::message::Message;
 use bevy::input::mouse::MouseButton;
@@ -121,14 +122,17 @@ impl Plugin for PaintModePlugin {
                 (
                     handle_paint_mode_toggle,
                     handle_paint_input.after(handle_paint_mode_toggle),
-                    show_true_colors.after(handle_paint_mode_toggle),
                 ),
             );
+        // The look of the scene decides this itself.
+        #[cfg(not(feature = "atmosphere"))]
+        app.add_systems(Update, show_true_colors.after(handle_paint_mode_toggle));
     }
 }
 
 /// Film-like tone mapping darkens and desaturates, so paint would not match its
 /// swatch. It is off while painting on a canvas, which shows colours unlit.
+#[cfg(not(feature = "atmosphere"))]
 fn show_true_colors(
     paint_mode: Res<PaintMode>,
     mut cameras: Query<&mut Tonemapping, With<MainCamera>>,

@@ -6,11 +6,13 @@
     import Choice from './Choice.svelte';
     import FlowSection from './FlowSection.svelte';
     import Menu from './Menu.svelte';
+    import SculptLevels from './SculptLevels.svelte';
     import Section from './Section.svelte';
     import Slider from './Slider.svelte';
     const brush = $derived(studio.sculpt!);
     const mesh = $derived(studio.mesh);
     const locked = $derived(studio.sculpting);
+    const layered = $derived((mesh?.levels.total ?? 1) > 1);
     const count = new Intl.NumberFormat('en-US');
     const operate = (operation: SculptOperation) => sculptWith({ Operation: { operation } });
     const falloffs: { value: SculptFalloff; label: string; path: string }[] = [
@@ -49,21 +51,29 @@
     <button type="button" class="action" disabled={locked} onclick={() => sculptWith('ResetTool')}>Reset this tool</button>
     <BrushShelf mode="Sculpt" />
 </Section>
+{#if mesh}<SculptLevels {mesh} />{/if}
 <Section title="Mesh" note={mesh ? `${count.format(mesh.faces)} faces${mesh.quads ? `, ${count.format(mesh.quads)} quads` : ''}` : undefined}>
     {#if mesh?.busy}<p class="notice" role="status">{mesh.busy}</p>{/if}
+    {#if studio.history.notice}<p class="notice" role="status">{studio.history.notice}</p>{/if}
     <h3>Detail added by strokes</h3>
-    <Choice label="Detail" value={kind} disabled={locked} options={[
+    <Choice label="Detail" value={layered ? 'Fixed' : kind} disabled={locked || layered} options={[
         { value: 'Fixed', label: 'None', hint: 'Strokes only move what is there.' },
         { value: 'Screen', label: 'By view', hint: 'Finer when you work closer.' },
         { value: 'Constant', label: 'By size', hint: 'The same everywhere.' },
     ]} onchange={next => sculptWith({ SetDetail: { detail: details[next] } })} />
-    {#if kind === 'Screen'}
+    {#if layered}
+        <p class="hint">Strokes only move what is there, so that all levels keep fitting together. Add a level for finer detail.</p>
+    {:else if kind === 'Screen'}
         <Slider label="Triangle size" value={screen} min={2} max={40} step={0.5} unit="px" disabled={locked} onchange={pixels => sculptWith({ SetDetail: { detail: { Screen: { pixels } } } })} />
     {:else if kind === 'Constant'}
         <Slider label="Triangle size" value={constant} min={0.001} max={1} step={0.001} power={3} disabled={locked} onchange={size => sculptWith({ SetDetail: { detail: { Constant: { size } } } })} />
     {/if}
     <h3>Rebuild</h3>
-    <button type="button" class="action" disabled={locked} onclick={() => operate('Subdivide')}>Subdivide{mesh ? ` to ${count.format(mesh.faces * 4)} faces` : ''}</button>
+    {#if layered}
+        <p class="hint">These remove all levels except the shown one. Undo brings them back.</p>
+    {:else}
+        <button type="button" class="action" disabled={locked} onclick={() => operate('Subdivide')}>Subdivide{mesh ? ` to ${count.format(mesh.faces * 4)} faces` : ''}</button>
+    {/if}
     <div class="line"><Slider label="Faces" value={faces} min={1000} max={5_000_000} step={1000} power={4} disabled={locked} hint="Rebuilds the mesh evenly and joins parts that overlap." onchange={v => faces = v} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Remesh: { faces } })}>Remesh</button></div>
     <div class="line"><Slider label="Keep" value={keep} min={1} max={99} unit="%" disabled={locked} hint="Removes faces where the shape needs them least." onchange={v => keep = v} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Decimate: { ratio: keep / 100 } })}>Reduce</button></div>
     <div class="line"><Menu label="Side to copy" value={side} disabled={locked} options={['X+', 'X-', 'Y+', 'Y-', 'Z+', 'Z-'].map(s => ({ value: s, label: `Copy ${s[0]}${s[1] === '+' ? '+' : '−'} side over` }))} onchange={s => side = s} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Symmetrize: { axis: side[0] as SculptAxis, positive: side[1] === '+' } })}>Mirror</button></div>

@@ -35,6 +35,8 @@ pub(crate) use brush::{
 };
 pub(crate) use display::SculptChunkDisplay;
 pub(crate) use guides::SculptGuides;
+#[cfg(feature = "mesh_painting")]
+pub(crate) use layout::{finer_height, has_finer_levels, lay_out_levels};
 pub(crate) use operations::mesh_message;
 pub(crate) use session::SculptSurface;
 

@@ -133,6 +133,22 @@ impl SurfaceAtlas {
     /// Every texel of one triangle with its corner weights, then the texels just
     /// outside its chart with those of the border point each one repeats.
     pub fn visit_face(&self, face: u32, mut visit: impl FnMut(u32, Vec3)) {
+        self.visit_inside(face, &mut visit);
+        for g in self.gutter(face) {
+            visit(g.texel, g.weights);
+        }
+    }
+
+    /// Corner weights of a triangle at the centre of a texel.
+    pub(crate) fn weights(&self, face: u32, x: u32, y: u32) -> Vec3 {
+        TexelMap::new(&self.mesh, face, self.width, self.height).map_or(Vec3::ZERO, |map| {
+            map.weights(DVec2::new(x as f64 + 0.5, y as f64 + 0.5))
+                .as_vec3()
+        })
+    }
+
+    /// Every texel whose centre lies in one triangle, with its corner weights.
+    pub fn visit_inside(&self, face: u32, mut visit: impl FnMut(u32, Vec3)) {
         let Some(map) = TexelMap::new(&self.mesh, face, self.width, self.height) else {
             return;
         };
@@ -143,9 +159,6 @@ impl SurfaceAtlas {
                 visit(y * self.width + x, weights.as_vec3());
             }
         });
-        for g in self.gutter(face) {
-            visit(g.texel, g.weights);
-        }
     }
 
     /// Texels just outside this triangle's chart, with the corner weights of the

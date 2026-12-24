@@ -53,6 +53,7 @@ pub(super) fn drop_outdated_surfaces(
     meshes: Res<Assets<Mesh>>,
     mut surfaces: Query<(Entity, &Mesh3d, &mut SculptSurface)>,
     mut commands: Commands,
+    mut outbound: ResMut<OutboundUiMessages>,
 ) {
     for event in events.read() {
         let AssetEvent::Modified { id } = event else {
@@ -65,6 +66,14 @@ pub(super) fn drop_outdated_surfaces(
             let asset = meshes.get(*id);
             if asset.is_none_or(|asset| surface.current(asset).is_none()) {
                 commands.entity(entity).remove::<SculptSurface>();
+                if surface.mesh.level_count() > 1 {
+                    outbound.send(BevyToUi::Error {
+                        code: "sculpt_levels_removed".into(),
+                        message: "Editing the mesh removed the sculpting levels of this object. \
+                                  It keeps its present shape."
+                            .into(),
+                    });
+                }
             }
         }
     }

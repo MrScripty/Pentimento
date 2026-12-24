@@ -5,12 +5,13 @@ use super::{SculptState, SculptingData};
 use crate::OutboundUiMessages;
 use bevy::prelude::*;
 use pentimento_ipc::{
-    BevyToUi, SculptAxis, SculptFilter, SculptFlowCommand, SculptFlowSettings, SculptMeshInfo,
-    SculptOperation as Request,
+    BevyToUi, SculptAxis, SculptCommand, SculptFilter, SculptFlowCommand, SculptFlowSettings,
+    SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation as Request,
 };
+use sculpting::operations::MAX_FACES;
 use sculpting::{
-    ChunkedMesh, FLOW_FACES, Filter, FlowSettings, GuideCurve, MaskOperation, Operation,
-    OperationError,
+    ChunkedMesh, FLOW_FACES, Filter, FlowSettings, GuideCurve, LevelChange, MaskOperation,
+    Operation, OperationError,
 };
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -151,6 +152,52 @@ pub(super) fn start(world: &mut World, request: Request) {
     begin(world, title, Task::Plain(operation));
 }
 
+/// Change the detail levels as asked for by a user interface.
+pub(super) fn change_level(world: &mut World, change: SculptLevelChange) {
+    let (title, change) = match change {
+        SculptLevelChange::Show { level } => {
+            // Level 0 does not exist for users; nor does the one it becomes here.
+            let level = (level as usize).wrapping_sub(1);
+            ("Changing the level", LevelChange::Go(level))
+        }
+        SculptLevelChange::Add => ("Adding a level", LevelChange::Add),
+        SculptLevelChange::DeleteHigher => ("Deleting higher levels", LevelChange::DeleteHigher),
+        SculptLevelChange::DeleteLower => ("Deleting lower levels", LevelChange::DeleteLower),
+    };
+    begin(world, title, Task::Plain(Operation::Level(change)));
+}
+
+/// The command to show the next higher or lower detail level, if there is one.
+pub(super) fn next_level(world: &World, up: bool) -> Option<SculptCommand> {
+    let mesh = world
+        .get_resource::<SculptingData>()?
+        .chunked_mesh
+        .as_ref()?;
+    let level = match up {
+        true => mesh.level() + 1,
+        false => mesh.level().checked_sub(1)?,
+    };
+    (level < mesh.level_count()).then_some(SculptCommand::Level {
+        change: SculptLevelChange::Show {
+            level: level as u32 + 1,
+        },
+    })
+}
+
+/// Faces that one more detail level would have.
+fn faces_of_a_new_level(mesh: &ChunkedMesh) -> usize {
+    mesh.total_face_count() << (2 * (mesh.level_count() - mesh.level()))
+}
+
+/// Go back to a level through the history if the last step only left it.
+fn step_to_level(data: &mut SculptingData, level: usize) -> bool {
+    let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
+        return false;
+    };
+    let redo = pipeline.step_to_level(mesh, level);
+    redo.is_some_and(|redo| matches!(pipeline.restore_history(mesh, redo), Ok(true)))
+}
+
 /// Apply a command about four-sided faces or the guides for them.
 pub(super) fn apply_flow_command(world: &mut World, command: SculptFlowCommand) {
     let active = world
@@ -215,10 +262,20 @@ fn begin(world: &mut World, title: &'static str, task: Task) {
         let message = format!("Wait for the running operation: {}.", running.title);
         return refuse(world, message);
     }
+    if let Task::Plain(Operation::Level(LevelChange::Go(level))) = task
+        && step_to_level(&mut world.resource_mut::<SculptingData>(), level)
+    {
+        return;
+    }
     let started = Instant::now();
     let replaces = task.replaces();
     let texture = if replaces { new_texture(world) } else { None };
-    if mesh.total_face_count() <= QUICK_FACES && !replaces {
+    // Every level may have to be worked out, whichever is shown.
+    let faces = match task {
+        Task::Plain(Operation::Level(_)) => faces_of_a_new_level(&mesh),
+        _ => mesh.total_face_count(),
+    };
+    if faces <= QUICK_FACES && !replaces {
         return complete(world, title, started, perform(&task, &mesh, texture));
     }
     let (sender, result) = std::sync::mpsc::channel();
@@ -304,6 +361,12 @@ fn describe_mesh(
         busy: data.running.as_ref().map(|running| running.title.into()),
         quads: mesh.quad_count(),
         guides: data.guides.info(),
+        levels: SculptLevels {
+            current: mesh.level() as u32 + 1,
+            total: mesh.level_count() as u32,
+            next_faces: faces_of_a_new_level(mesh),
+            max_faces: MAX_FACES,
+        },
     })
 }
 
@@ -315,9 +378,9 @@ pub(crate) fn mesh_message(world: &World) -> Option<BevyToUi> {
     Some(BevyToUi::SculptMeshChanged { mesh })
 }
 
-/// What the last description was made from: object, revision, operation running,
-/// revision of the guides.
-type Described = (Option<Entity>, u64, bool, u64);
+/// What the last description was made from: object, revision, detail level and number
+/// of levels, operation running, revision of the guides.
+type Described = (Option<Entity>, u64, [usize; 2], bool, u64);
 
 /// Tell the user interfaces when the described object changed.
 pub(super) fn report_mesh(
@@ -329,12 +392,11 @@ pub(super) fn report_mesh(
 ) {
     // Counting visits every chunk, so look only when something could be different.
     let target = state.target_entity.filter(|_| state.active);
-    let key = (
-        target,
-        data.geometry_revision,
-        data.running.is_some(),
-        data.guides.revision(),
-    );
+    // Deleting levels leaves the shown surface as it is.
+    let mesh = data.chunked_mesh.as_ref();
+    let levels = mesh.map_or([0; 2], |mesh| [mesh.level(), mesh.level_count()]);
+    let (revision, guides) = (data.geometry_revision, data.guides.revision());
+    let key = (target, revision, levels, data.running.is_some(), guides);
     if last.0 == Some(key) || state.current_stroke_id.is_some() {
         return;
     }

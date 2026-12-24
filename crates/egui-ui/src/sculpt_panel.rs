@@ -9,8 +9,8 @@ use crate::{
 };
 use pentimento_ipc::{
     SculptAlpha, SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
-    SculptFilter, SculptFlowCommand, SculptFlowSettings, SculptMeshInfo, SculptOperation,
-    SculptShading, SculptTool, SculptToolGroup, UiToBevy,
+    SculptFilter, SculptFlowCommand, SculptFlowSettings, SculptLevelChange, SculptMeshInfo,
+    SculptOperation, SculptShading, SculptTool, SculptToolGroup, UiToBevy,
 };
 
 /// Values of the whole-object operations until they are applied.
@@ -149,6 +149,9 @@ pub(crate) fn show(
                 ui.strong(busy);
             }
         }
+        if let Some(mesh) = mesh {
+            ui.add_enabled_ui(free, |ui| levels(ui, mesh, commands));
+        }
         ui.add_enabled_ui(free, |ui| rebuild(ui, settings, mesh, draft, commands));
     });
     section("Mask", true).show_unindented(ui, |ui| {
@@ -237,6 +240,45 @@ fn brush(ui: &mut egui::Ui, settings: &SculptBrushSettings, commands: &mut Vec<U
     }
 }
 
+/// Detail levels of the object, counted from 1.
+fn levels(ui: &mut egui::Ui, mesh: &SculptMeshInfo, commands: &mut Vec<UiToBevy>) {
+    let levels = mesh.levels;
+    let mut change = None;
+    if levels.exist() {
+        ui.label(format!("Level {} of {}", levels.current, levels.total));
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, levels.current > 1, "Lower level") {
+                let level = levels.current - 1;
+                change = Some(SculptLevelChange::Show { level });
+            }
+            if button(ui, levels.current < levels.total, "Higher level") {
+                let level = levels.current + 1;
+                change = Some(SculptLevelChange::Show { level });
+            }
+            if levels.current > 1 && button(ui, true, "Delete lower") {
+                change = Some(SculptLevelChange::DeleteLower);
+            }
+            if levels.current < levels.total && button(ui, true, "Delete higher") {
+                change = Some(SculptLevelChange::DeleteHigher);
+            }
+        });
+    }
+    let label = format!(
+        "Add a level with {} faces",
+        grouped(levels.next_faces as u64)
+    );
+    if button(ui, levels.can_add(), &label) {
+        change = Some(SculptLevelChange::Add);
+    }
+    if !levels.can_add() {
+        let most = grouped(levels.max_faces as u64);
+        ui.small(format!("An object can have {most} faces at most."));
+    }
+    if let Some(change) = change {
+        sculpt(commands, SculptCommand::Level { change });
+    }
+}
+
 fn rebuild(
     ui: &mut egui::Ui,
     settings: &SculptBrushSettings,
@@ -244,41 +286,19 @@ fn rebuild(
     draft: &mut Draft,
     commands: &mut Vec<UiToBevy>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Detail added by strokes");
-        let kind = |detail| match detail {
-            SculptDetail::Fixed => 0,
-            SculptDetail::Screen { .. } => 1,
-            SculptDetail::Constant { .. } => 2,
-        };
-        let kinds = [(0, "None"), (1, "By view"), (2, "By size")];
-        if let Some(chosen) = pick(ui, kind(settings.detail), kinds) {
-            let detail = match chosen {
-                0 => SculptDetail::Fixed,
-                1 => SculptDetail::default(),
-                _ => SculptDetail::Constant { size: 0.02 },
-            };
-            sculpt(commands, SculptCommand::SetDetail { detail });
+    if mesh.is_some_and(|mesh| mesh.levels.exist()) {
+        ui.small("Strokes add no triangles while there are levels.");
+        ui.small("Remeshing, reducing and mirroring remove the levels. Undo brings them back.");
+    } else {
+        stroke_detail(ui, settings, commands);
+        let subdivided =
+            mesh.map(|m| format!("Subdivide to {} faces", grouped(m.faces as u64 * 4)));
+        if ui
+            .button(subdivided.unwrap_or_else(|| "Subdivide".into()))
+            .clicked()
+        {
+            sculpt_object(commands, SculptOperation::Subdivide);
         }
-    });
-    let detail = match settings.detail {
-        SculptDetail::Fixed => None,
-        SculptDetail::Screen { pixels } => {
-            wide_slider(ui, pixels, 2.0..=40.0, "Triangle size (px)")
-                .map(|pixels| SculptDetail::Screen { pixels })
-        }
-        SculptDetail::Constant { size } => wide_slider(ui, size, 0.001..=1.0, "Triangle size")
-            .map(|size| SculptDetail::Constant { size }),
-    };
-    if let Some(detail) = detail {
-        sculpt(commands, SculptCommand::SetDetail { detail });
-    }
-    let subdivided = mesh.map(|m| format!("Subdivide to {} faces", grouped(m.faces as u64 * 4)));
-    if ui
-        .button(subdivided.unwrap_or_else(|| "Subdivide".into()))
-        .clicked()
-    {
-        sculpt_object(commands, SculptOperation::Subdivide);
     }
     ui.horizontal(|ui| {
         ui.add(
@@ -349,6 +369,38 @@ fn quads(
     }
     if button(ui, guides.count > 0, "Remove all guides") {
         flow(SculptFlowCommand::ClearGuides);
+    }
+}
+
+fn stroke_detail(ui: &mut egui::Ui, settings: &SculptBrushSettings, commands: &mut Vec<UiToBevy>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Detail added by strokes");
+        let kind = |detail| match detail {
+            SculptDetail::Fixed => 0,
+            SculptDetail::Screen { .. } => 1,
+            SculptDetail::Constant { .. } => 2,
+        };
+        let kinds = [(0, "None"), (1, "By view"), (2, "By size")];
+        if let Some(chosen) = pick(ui, kind(settings.detail), kinds) {
+            let detail = match chosen {
+                0 => SculptDetail::Fixed,
+                1 => SculptDetail::default(),
+                _ => SculptDetail::Constant { size: 0.02 },
+            };
+            sculpt(commands, SculptCommand::SetDetail { detail });
+        }
+    });
+    let detail = match settings.detail {
+        SculptDetail::Fixed => None,
+        SculptDetail::Screen { pixels } => {
+            wide_slider(ui, pixels, 2.0..=40.0, "Triangle size (px)")
+                .map(|pixels| SculptDetail::Screen { pixels })
+        }
+        SculptDetail::Constant { size } => wide_slider(ui, size, 0.001..=1.0, "Triangle size")
+            .map(|size| SculptDetail::Constant { size }),
+    };
+    if let Some(detail) = detail {
+        sculpt(commands, SculptCommand::SetDetail { detail });
     }
 }
 

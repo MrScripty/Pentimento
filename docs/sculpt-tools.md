@@ -56,6 +56,30 @@ it. Remeshing and subdividing carry it over. Reducing keeps vertices masked by h
 | Screen | are kept near a size on screen, so zooming in adds detail |
 | Constant | are kept near an edge length in object units |
 
+## Levels
+
+A level subdivides the object and remembers the coarser surface below it. Page Down and Page
+Up, or the arrows of the Levels section, change the shown level. Large forms changed on a low
+level carry the detail of the higher ones along, turned with the surface. Forms changed high
+arrive low as far as the coarser triangles can show them; the rest stays as detail.
+
+- **Add a level** subdivides the highest level, whichever is shown. Masked areas keep their
+  shape. The limit is 24 million faces.
+- **Delete lower** makes the shown level the lowest, **Delete higher** the highest. The shown
+  surface stays as it is.
+
+Strokes add no triangles while an object has more than one level, whatever the density mode.
+Remesh, Reduce and Mirror build a new surface without levels; a notice says so, and undo
+brings the levels back. Filters and masks work on the shown level. Changing the mesh in mesh
+edit mode removes the levels.
+
+Paint stays in place, because all levels divide the texture coordinates of the lowest. If
+the object has to be unwrapped for painting, the lowest level is unwrapped.
+
+Every change of level is one undo step. Going straight back to the level just left uses the
+history instead of adding to it, so looking at another level costs no memory. The engine is
+described in `crates/sculpting/src/levels/README.md`.
+
 ## Operations
 
 Each operation is one undo step. It works on a copy in the background. The view stays

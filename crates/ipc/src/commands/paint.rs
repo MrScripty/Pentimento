@@ -448,6 +448,9 @@ pub struct UvLayerState {
     /// Texture width and height in pixels.
     #[serde(default)]
     pub size: [u32; 2],
+    /// Whether the object has sculpted levels finer than the one shown.
+    #[serde(default)]
+    pub finer_levels: bool,
     pub layers: Vec<UvLayerInfo>,
     pub can_undo: bool,
     pub can_redo: bool,

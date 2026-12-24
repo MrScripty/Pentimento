@@ -1920,3 +1920,99 @@ fn letters_choose_tools_and_brackets_the_radius_only_while_sculpting() {
     letters.dedup();
     assert_eq!(letters.len(), count);
 }
+
+fn change_level(app: &mut App, change: pentimento_ipc::SculptLevelChange) {
+    apply_sculpt_command(app.world_mut(), &SculptCommand::Level { change });
+    finish_operation(app);
+    app.update();
+}
+
+fn undo_strokes(app: &App) -> usize {
+    let data = app.world().resource::<SculptingData>();
+    data.pipeline
+        .as_ref()
+        .unwrap()
+        .history_status()
+        .undo_strokes
+}
+
+#[test]
+fn levels_are_added_shown_and_deleted_by_command_and_by_key() {
+    use pentimento_ipc::SculptLevelChange::{Add, DeleteHigher, DeleteLower, Show};
+    let mut app = operation_app();
+    app.init_resource::<ButtonInput<KeyCode>>();
+    let faces = shown_faces(&app);
+    let levels = reported(&mut app).unwrap().levels;
+    assert_eq!((levels.current, levels.total), (1, 1));
+    assert_eq!(levels.next_faces, faces * 4);
+    let shown = |app: &mut App| {
+        let mesh = reported(app).unwrap();
+        (mesh.levels.current, mesh.levels.total, mesh.faces)
+    };
+    change_level(&mut app, Add);
+    change_level(&mut app, Add);
+    assert_eq!(shown(&mut app), (3, 3, faces * 16));
+    let press = |app: &mut App, key| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(key);
+        brush::handle_sculpt_shortcuts(app.world_mut());
+        finish_operation(app);
+        app.update();
+    };
+    // There is nothing above the highest level.
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(undo_strokes(&app), 2);
+    press(&mut app, KeyCode::PageDown);
+    assert_eq!(shown(&mut app), (2, 3, faces * 4));
+    assert_eq!(undo_strokes(&app), 3);
+    // Coming straight back needs no further step in the history.
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(shown(&mut app), (3, 3, faces * 16));
+    assert_eq!(undo_strokes(&app), 2);
+    change_level(&mut app, Show { level: 1 });
+    move_history_stroke(&mut app);
+    app.world_mut().write_message(SculptEvent::StrokeEnd);
+    app.update();
+    let low = front_height(&app);
+    assert_eq!(shown_faces(&app), faces);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(shown(&mut app), (2, 3, faces * 4));
+    assert!(low > 0.9);
+
+    // Deleting leaves the surface and reports the levels all the same.
+    change_level(&mut app, DeleteHigher);
+    assert_eq!(shown(&mut app), (2, 2, faces * 4));
+    change_level(&mut app, DeleteLower);
+    assert_eq!(shown(&mut app), (1, 1, faces * 4));
+    for expected in [(2, 2, faces * 4), (2, 3, faces * 4), (1, 3, faces)] {
+        app.world_mut().write_message(SculptEvent::Undo);
+        app.update();
+        assert_eq!(shown(&mut app), expected);
+    }
+}
+
+#[test]
+fn rebuilding_an_object_with_levels_says_so_and_can_be_undone() {
+    use pentimento_ipc::SculptLevelChange;
+    let mut app = operation_app();
+    change_level(&mut app, SculptLevelChange::Add);
+    operate(&mut app, SculptOperation::Decimate { ratio: 0.5 });
+    finish_operation(&mut app);
+    app.update();
+    assert_eq!(reported(&mut app).unwrap().levels.total, 1);
+    let data = app.world().resource::<SculptingData>();
+    let notice = data.pipeline.as_ref().unwrap().history_notice();
+    assert!(notice.unwrap().contains("Undo"), "{notice:?}");
+    app.world_mut().write_message(SculptEvent::Undo);
+    app.update();
+    assert_eq!(reported(&mut app).unwrap().levels.total, 2);
+
+    // A level that does not exist is refused with a sentence.
+    change_level(&mut app, SculptLevelChange::Show { level: 9 });
+    let messages = app.world_mut().resource_mut::<OutboundUiMessages>().drain();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        BevyToUi::Error { message, .. } if message.contains("no such level")
+    )));
+}
