@@ -12,6 +12,7 @@ This directory groups the command enums that carry frontend intent back into Bev
 | `modeling.rs` | Modeling operations with their numbers, actions, tool names and the state that interfaces show. |
 | `sculpt_levels.rs` | Detail levels of the sculpted object. |
 | `paint.rs` | Paint canvas, brush, and layer-stack commands. |
+| `sculpt_flow.rs` | Remeshing to four-sided faces and the guides for it. |
 | `model.rs` | Importing and exporting models, and choosing files. |
 
 ## Problem

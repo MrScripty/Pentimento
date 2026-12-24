@@ -590,3 +590,33 @@ fn normals_are_those_of_the_faces_weighted_by_angle() {
         }
     }
 }
+
+#[test]
+fn four_sided_faces_stay_four_sided_on_every_level() {
+    let settings = crate::FlowSettings {
+        faces: 200,
+        ..Default::default()
+    };
+    let model = import(Sphere::new(1.0).mesh().uv(48, 24));
+    let quads = crate::flow(&model, &settings, &[]).unwrap();
+    let count = quads.quad_count();
+    assert!(count > 100);
+    // `level` compares texture coordinates, which this surface does not have.
+    let change = |mesh: &ChunkedMesh, change| Operation::Level(change).apply(mesh).unwrap();
+    let mut high = change(&change(&quads, LevelChange::Add), LevelChange::Add);
+    assert_eq!(high.quad_count(), count * 16);
+    sculpt(&mut high, |at| at + jitter(at) * 0.001);
+    let middle = change(&high, LevelChange::Go(1));
+    assert_eq!(middle.quad_count(), count * 4);
+    let read = ChunkedMesh::from_data(middle.data()).unwrap();
+    assert!(read.same_authoritative_state(&middle));
+    assert_eq!(change(&read, LevelChange::Go(0)).quad_count(), count);
+    let shortened = change(&read, LevelChange::DeleteLower);
+    assert_eq!(
+        change(&shortened, LevelChange::Go(1)).quad_count(),
+        count * 16
+    );
+    let mut damaged = middle.levels.as_ref().unwrap().data();
+    damaged.diagonals[0] = 4;
+    assert!(Levels::from_data(damaged, &middle).is_err());
+}

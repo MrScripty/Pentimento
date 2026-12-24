@@ -412,8 +412,9 @@ pub(super) fn handle_sculpt_input(
     let mut focus_lost = false;
     let mut begin = |state: &mut SculptState, cursor, (world_pos, normal), pressure| {
         let stroke_id = stroke_id_gen.next();
-        let grab =
-            state.deformation_type.moves_freely() && !stroke_modifiers(keys.as_deref()).smooth;
+        let grab = state.deformation_type.moves_freely()
+            && !stroke_modifiers(keys.as_deref()).smooth
+            && !sculpting_data.guides.is_drawing();
         let steady = state.stabilizer;
         state.trace = Some(StrokeTrace::new(stroke_id, cursor, world_pos, grab, steady));
         let start = SculptEvent::StrokeStart {
@@ -438,7 +439,7 @@ pub(super) fn handle_sculpt_input(
                         approach = None;
                     }
                 }
-                let radius = sculpt_state.brush_radius;
+                let radius = sampled_radius(&sculpt_state, &sculpting_data);
                 let trace = sculpt_state.trace.as_mut();
                 let Some(trace) = trace.filter(|t| Some(t.stroke_id) == open_stroke) else {
                     continue;
@@ -491,6 +492,15 @@ pub(super) fn handle_sculpt_input(
     if open_stroke.is_some() && !held {
         // Account for a host reset (e.g. focus loss) without a release message.
         sculpt_events.write(SculptEvent::StrokeEnd);
+    }
+}
+
+/// Size of what follows the pointer, which decides how close its samples lie. A guide
+/// is as fine as the pointer.
+pub(super) fn sampled_radius(state: &SculptState, data: &SculptingData) -> f32 {
+    match data.guides.is_drawing() {
+        true => 0.0,
+        false => state.brush_radius,
     }
 }
 

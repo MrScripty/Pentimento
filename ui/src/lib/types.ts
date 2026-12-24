@@ -607,7 +607,10 @@ export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMas
 /** The shown detail level, counted from 1, and the faces that one more level would have. */
 export interface SculptLevels { current: number; total: number; next_faces: number; max_faces: number }
 export type SculptLevelChange = { Show: { level: number } } | 'Add' | 'DeleteHigher' | 'DeleteLower';
-export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; levels: SculptLevels }
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; quads: number; guides: SculptGuideInfo; levels: SculptLevels }
+export interface SculptGuideInfo { count: number; drawing: boolean }
+export interface SculptFlowSettings { faces: number; curvature: number; adapt: number; sharp_edges: boolean; finer_in_mask: boolean; reach: number }
+export type SculptFlowCommand = 'RemoveLast' | 'ClearGuides' | { SetDrawing: { enabled: boolean } } | { Remesh: { settings: SculptFlowSettings } };
 export type SculptFalloff = 'Linear' | 'Smooth' | 'Sharp' | 'Constant' | 'Sphere';
 export interface SculptBrushSettings {
     tool: SculptTool;
@@ -652,6 +655,7 @@ export type SculptCommand =
     | { SetWireframe: { visible: boolean } }
     | 'ResetTool'
     | { Operation: { operation: SculptOperation } }
+    | { Flow: { command: SculptFlowCommand } }
     | { Level: { change: SculptLevelChange } };
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';

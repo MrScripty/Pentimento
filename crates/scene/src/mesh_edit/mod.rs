@@ -16,7 +16,9 @@ mod session;
 mod tests;
 mod view;
 
-pub use object::{ModelPolygons, attach_polygons};
+pub use object::ModelPolygons;
+#[cfg(feature = "mesh_painting")]
+pub(crate) use object::lay_out;
 
 use crate::canvas_plane::ActiveCanvasPlane;
 use crate::edit_mode::EditModeState;

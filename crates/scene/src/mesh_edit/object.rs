@@ -147,6 +147,12 @@ pub(super) fn open(world: &World, entity: Entity) -> Result<PolyMesh, String> {
     {
         return Ok(mesh.clone());
     }
+    #[cfg(feature = "sculpting")]
+    if let Some(sculpt) = world.get::<crate::sculpt_mode::SculptSurface>(entity)
+        && let Some(mesh) = sculpt.current(asset).and_then(from_sculpt)
+    {
+        return Ok(mesh);
+    }
     let shown = from_asset(asset).ok_or("This object is not made of triangles.")?;
     polygons(Triangles {
         positions: &shown.positions,
@@ -155,6 +161,88 @@ pub(super) fn open(world: &World, entity: Entity) -> Result<PolyMesh, String> {
         indices: &shown.indices,
     })
     .map_err(|refusal| refusal.to_string())
+}
+
+/// The four-sided faces of a remeshed surface, which are not flat, so that they cannot
+/// be found from the triangles of its asset. `None` if it has none.
+#[cfg(feature = "sculpting")]
+fn from_sculpt(sculpt: &sculpting::ChunkedMesh) -> Option<PolyMesh> {
+    use painting::poly_mesh::{Corner, NewFace};
+    if sculpt.quad_count() == 0 {
+        return None;
+    }
+    let surface = sculpt.surface();
+    let polygons = surface.polygons();
+    let hard = |vertex: u32| surface.hard.get(vertex as usize).is_some_and(|hard| *hard);
+    let face = |corners: &[(u32, Vec2)]| {
+        let ends = corners.iter().cycle().skip(1);
+        let corner = |(&(vertex, uv), &(next, _)): (&(u32, Vec2), &(u32, Vec2))| Corner {
+            vertex,
+            uv,
+            hard: hard(vertex) && hard(next),
+        };
+        NewFace {
+            corners: corners.iter().zip(ends).map(corner).collect(),
+            smooth: true,
+        }
+    };
+    let mapped = !surface.uvs.is_empty();
+    let halves = |triangle: usize| {
+        let uvs = surface.uvs.get(triangle).copied().unwrap_or_default();
+        let corners = surface.triangles[triangle];
+        [0, 1, 2].map(|i| (corners[i], uvs[i]))
+    };
+    let mut of_polygon = vec![[usize::MAX; 2]; polygons.faces.len()];
+    for (triangle, &polygon) in polygons.of_triangle.iter().enumerate() {
+        let own = &mut of_polygon[polygon as usize];
+        own[usize::from(own[0] != usize::MAX)] = triangle;
+    }
+    let mut faces = Vec::with_capacity(polygons.faces.len());
+    for (corners, triangles) in polygons.faces.iter().zip(of_polygon) {
+        let first = halves(triangles[0]);
+        if triangles[1] == usize::MAX {
+            faces.push(face(&first));
+            continue;
+        }
+        let second = halves(triangles[1]);
+        let places = corners.map(|vertex| {
+            let mut own = first.iter().chain(&second).filter(|(v, _)| *v == vertex);
+            let place = *own.next()?;
+            own.all(|other| *other == place).then_some(place)
+        });
+        match places {
+            [Some(a), Some(b), Some(c), Some(d)] => faces.push(face(&[a, b, c, d])),
+            // The texture is cut between the halves, so they are faces of their own.
+            _ => faces.extend([face(&first), face(&second)]),
+        }
+    }
+    PolyMesh::from_faces(surface.positions, faces, mapped).ok()
+}
+
+/// Give a modeled object texture coordinates in which every face has its own texels.
+/// `None` if the object has no polygons of its own.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn lay_out(
+    world: &mut World,
+    entity: Entity,
+    (width, height): (u32, u32),
+) -> Option<Result<(), String>> {
+    let handle = &world.get::<Mesh3d>(entity)?.0;
+    let asset = world.resource::<Assets<Mesh>>().get(handle)?;
+    let mesh = world.get::<ModelPolygons>(entity)?.current(asset)?;
+    let links = Links::new(mesh);
+    let Some(uvs) = layout::fresh(Topology::new(mesh, &links), width, height) else {
+        let message = "This object's geometry is too fragmented to unwrap for painting.";
+        return Some(Err(message.into()));
+    };
+    let mesh = mesh.with_uvs(uvs.into_iter());
+    let mut asset = asset.clone();
+    // They describe the previous directions of the texture.
+    asset.remove_attribute(Mesh::ATTRIBUTE_TANGENT);
+    let polygons = ModelPolygons::show(mesh, &mut asset);
+    let handle = world.resource_mut::<Assets<Mesh>>().add(asset);
+    world.entity_mut(entity).insert((Mesh3d(handle), polygons));
+    Some(Ok(()))
 }
 
 /// What publishing did to the texture coordinates.
@@ -284,20 +372,4 @@ fn move_paint(
     } else {
         Published::Kept(laid_out)
     })
-}
-
-/// Give an object the polygons of an operation that knows them, such as a remesh to
-/// quads, together with a matching mesh asset.
-pub fn attach_polygons(world: &mut World, entity: Entity, mesh: PolyMesh) -> Result<(), String> {
-    let handle = world
-        .get::<Mesh3d>(entity)
-        .ok_or("Only objects with a surface have polygons.")?
-        .0
-        .clone();
-    let mut meshes = world.resource_mut::<Assets<Mesh>>();
-    let mut asset = meshes.get_mut(&handle).ok_or("Missing mesh asset")?;
-    let polygons = ModelPolygons::show(mesh, &mut asset);
-    drop(asset);
-    world.entity_mut(entity).insert(polygons);
-    Ok(())
 }

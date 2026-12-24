@@ -8,10 +8,10 @@ use pentimento_ipc::{
     PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
     PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo, SceneObject,
     SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
-    SculptFalloff, SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation, SculptShading,
-    SculptTool, SelectedMaterial, SurfaceMaskSettings, Surroundings, Transform3D, Turntable,
-    UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
-    ViewSettings,
+    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
+    SculptLevels, SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SelectedMaterial,
+    SurfaceMaskSettings, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
+    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -277,6 +277,11 @@ fn main() {
                     vertices: 2_500_002,
                     masked: true,
                     busy: Some("Remeshing".into()),
+                    quads: 0,
+                    guides: SculptGuideInfo {
+                        count: 2,
+                        drawing: true,
+                    },
                     levels: SculptLevels {
                         current: 2,
                         total: 3,
@@ -470,6 +475,14 @@ fn main() {
                 change: SculptLevelChange::Show { level: 1 },
             }),
             UiToBevy::SculptCommand(SculptCommand::ResetTool),
+            UiToBevy::SculptCommand(SculptCommand::Flow {
+                command: SculptFlowCommand::SetDrawing { enabled: true },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Flow {
+                command: SculptFlowCommand::Remesh {
+                    settings: SculptFlowSettings::default(),
+                },
+            }),
             UiToBevy::RequestBrushState,
             UiToBevy::SetUiInputCapture { keyboard: true },
             UiToBevy::GizmoCommand(GizmoCommand::SetMode(GizmoMode::Translate)),

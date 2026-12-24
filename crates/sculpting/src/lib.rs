@@ -61,6 +61,7 @@ pub use chunking::{
 };
 pub use deformation::DabInfo;
 pub use levels::LevelChange;
+pub use operations::flow::{FLOW_FACES, FlowSettings, GuideCurve, flow};
 pub use operations::{Filter, MaskOperation, Operation, OperationError};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};
 pub use safety::{SafetyError, validate_sculpt_surface};

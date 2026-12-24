@@ -6,7 +6,7 @@
 //! [`Topology::starts`] and on [`super::step::Step`], so none of them may change.
 
 use crate::normals::corner_share;
-use crate::trimesh::{NONE, NonManifold, TriMesh, next, prev};
+use crate::trimesh::{NO_DIAGONAL, NONE, NonManifold, TriMesh, next, prev};
 use glam::{DVec3, Vec2, Vec3};
 use rayon::prelude::*;
 
@@ -176,6 +176,18 @@ pub(crate) fn refine_uvs(uvs: &[[Vec2; 3]]) -> Vec<[Vec2; 3]> {
         children.copy_from_slice(&quarters([a, b, c], [ab, bc, ca]));
     });
     fine
+}
+
+/// The edges inside four-sided faces on the finer level, by triangle, or empty. The
+/// parts of a four-sided face are four such faces again.
+pub(crate) fn refine_diagonals(diagonals: &[u8]) -> Vec<u8> {
+    let parts = |edge: &u8| match edge {
+        0 => [0, 0, 0, 1],
+        1 => [1, 1, 1, 2],
+        2 => [2, 2, 2, 0],
+        _ => [NO_DIAGONAL; 4],
+    };
+    diagonals.par_iter().flat_map_iter(parts).collect()
 }
 
 /// The four triangles between the corners of one and the middles of its edges.

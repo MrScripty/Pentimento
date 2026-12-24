@@ -3,7 +3,8 @@
 use dioxus::prelude::*;
 use pentimento_ipc::{
     SculptAlpha, SculptAxis, SculptCommand, SculptDetail, SculptFalloff, SculptFilter,
-    SculptLevelChange, SculptLevels, SculptOperation, SculptShading, SculptTool,
+    SculptFlowCommand, SculptFlowSettings, SculptLevelChange, SculptLevels, SculptOperation,
+    SculptShading, SculptTool,
 };
 
 use crate::bridge::DioxusBridge;
@@ -53,6 +54,11 @@ static MESH: [(SculptOperation, &str); 6] = [
         },
         "Mirror X+ over",
     ),
+];
+const QUADS: [(u32, &str); 3] = [
+    (2_000, "2,000 quads"),
+    (10_000, "10,000 quads"),
+    (50_000, "50,000 quads"),
 ];
 const MASK: [(SculptOperation, &str); 7] = [
     (SculptOperation::ClearMask, "Clear"),
@@ -125,6 +131,8 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
     let bridge = props.bridge.clone();
     let send = use_callback(move |command: SculptCommand| bridge.sculpt(command));
     let operate = move |operation: SculptOperation| send(SculptCommand::Operation { operation });
+    let flow = move |command: SculptFlowCommand| send(SculptCommand::Flow { command });
+    let guides = mesh.as_ref().map(|m| m.guides).unwrap_or_default();
     let Some(s) = state.sculpt.clone() else {
         let message = if state.sculpt_received {
             "This build has no sculpting engine."
@@ -227,6 +235,19 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
                     }
                 }
                 Choices { label: "Rebuild", options: names(rebuilds), current: None, on_choose: move |index: usize| operate(rebuilds[index].0) }
+                Choices {
+                    label: "Remesh to quads",
+                    options: names(&QUADS),
+                    current: None,
+                    on_choose: move |index: usize| {
+                        let settings = SculptFlowSettings { faces: QUADS[index].0, ..Default::default() };
+                        flow(SculptFlowCommand::Remesh { settings })
+                    },
+                }
+                Toggle { label: "Draw guides for quads", on: guides.drawing, on_change: move |enabled| flow(SculptFlowCommand::SetDrawing { enabled }) }
+                if guides.count > 0 {
+                    ChoiceButton { selected: false, label: "Remove all guides", on_choose: move |_| flow(SculptFlowCommand::ClearGuides) }
+                }
                 Choices { label: "Whole object", options: names(&FILTERS), current: None, on_choose: move |index: usize| operate(FILTERS[index].0) }
             }
             Section { title: "Mask",
@@ -241,7 +262,7 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
                     current: SHADINGS.iter().position(|(v, _)| *v == s.shading),
                     on_choose: move |index: usize| send(SculptCommand::SetShading { shading: SHADINGS[index].0 }),
                 }
-                Toggle { label: "Show triangles", on: s.wireframe, on_change: move |visible| send(SculptCommand::SetWireframe { visible }) }
+                Toggle { label: "Show edges", on: s.wireframe, on_change: move |visible| send(SculptCommand::SetWireframe { visible }) }
             }
         }
     }

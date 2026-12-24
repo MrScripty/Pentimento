@@ -2,7 +2,7 @@
 
 use super::{MAX_FACES, OperationError};
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
-use crate::levels::{Step, Topology, refine_uvs};
+use crate::levels::{Step, Topology, refine_diagonals, refine_uvs};
 use glam::Vec3;
 
 /// Split every triangle in four and round the result. Masked vertices stay, and the
@@ -23,6 +23,7 @@ pub(super) fn subdivide(mesh: &ChunkedMesh) -> Result<SurfaceMesh, OperationErro
     let fine = step.refine();
     Ok(SurfaceMesh {
         normals: fine.normals(&positions, |vertex| normals[vertex]),
+        diagonals: refine_diagonals(&old.diagonals),
         // Rounding removes hard edges.
         hard: Vec::new(),
         mask: step.spread_mask(&old.mask),

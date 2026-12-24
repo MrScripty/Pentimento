@@ -257,6 +257,10 @@ struct ObjectDocument {
     /// The polygons whose triangles are in `mesh`, if it was modeled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     polygons: Option<painting::poly_mesh::document::PolygonDocument>,
+    /// Lines drawn on the object for remeshing.
+    #[cfg(feature = "sculpting")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guides: Option<crate::sculpt_mode::SculptGuides>,
 }
 /// A sculpted surface, which is saved as flat arrays.
 #[cfg(feature = "sculpting")]
@@ -671,6 +675,10 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             #[cfg(feature = "sculpting")]
             surface,
             polygons,
+            #[cfg(feature = "sculpting")]
+            guides: world
+                .get::<crate::sculpt_mode::SculptGuides>(entity)
+                .cloned(),
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -936,6 +944,10 @@ impl ProjectDocument {
             #[cfg(feature = "sculpting")]
             if (text && o.surface.is_some()) || (!text && o.sculpt.is_some()) {
                 return Err("Version-incompatible sculpt data".into());
+            }
+            #[cfg(feature = "sculpting")]
+            if let Some(guides) = &o.guides {
+                guides.validate()?;
             }
             #[cfg(feature = "sculpting")]
             let derived = o.surface.is_some();
@@ -1460,6 +1472,10 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         #[cfg(feature = "mesh_editing")]
         if let Some(polygons) = object.polygons {
             entity.insert(polygons);
+        }
+        #[cfg(feature = "sculpting")]
+        if let Some(guides) = o.guides {
+            entity.insert(guides);
         }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(

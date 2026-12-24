@@ -297,7 +297,12 @@ fn reduce(mesh: ChunkedMesh, faces: usize) -> ChunkedMesh {
 }
 
 /// Install a reduced chunk and tell its neighbors the new vertex numbers.
-fn renumber(mesh: &mut ChunkedMesh, id: crate::ChunkId, surface: TriMesh, places: &[u32]) {
+pub(super) fn renumber(
+    mesh: &mut ChunkedMesh,
+    id: crate::ChunkId,
+    surface: TriMesh,
+    places: &[u32],
+) {
     let chunk = mesh.chunks.get_mut(&id).expect("listed above");
     chunk.mesh = surface;
     for seam in &mut chunk.seams {

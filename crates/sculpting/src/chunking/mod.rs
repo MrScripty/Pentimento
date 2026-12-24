@@ -22,10 +22,11 @@ mod project;
 mod raycast;
 mod seams;
 
+pub use crate::trimesh::NO_DIAGONAL;
 pub(crate) use balance::rebalance_touched;
 pub use balance::{merge_two_chunks, rebalance_chunks, split_chunk};
 pub use bounds::Aabb;
-pub use build::{BuildError, SurfaceMesh};
+pub use build::{BuildError, Polygons, SurfaceMesh};
 pub use data::ChunkData;
 #[cfg(feature = "bevy")]
 pub use import::ImportError;
@@ -38,6 +39,7 @@ use crate::ChunkConfig;
 use crate::levels::Levels;
 use crate::trimesh::TriMesh;
 use glam::Vec3;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -210,6 +212,17 @@ impl ChunkedMesh {
                     && (a.1.shares_data_with(b.1)
                         || a.1.id == b.1.id && a.1.mesh == b.1.mesh && a.1.seams == b.1.seams)
             })
+    }
+
+    /// Four-sided faces, each made of two triangles.
+    pub fn quad_count(&self) -> usize {
+        let halves = |chunk: &SharedChunk| {
+            let mesh = &chunk.mesh;
+            let faces = 0..mesh.diagonals.len() as u32;
+            faces.filter(|f| mesh.other_half(*f).is_some()).count()
+        };
+        let chunks: Vec<_> = self.chunks.values().collect();
+        chunks.into_par_iter().map(halves).sum::<usize>() / 2
     }
 
     /// Memory of the chunks and detail levels which `other` does not share, plus the

@@ -2,7 +2,7 @@
 
 use super::{Aabb, ChunkId, ChunkedMesh, MeshChunk, Seam};
 use crate::ChunkConfig;
-use crate::trimesh::{NonManifold, TriMesh, VertexFlags};
+use crate::trimesh::{NO_DIAGONAL, NONE, NonManifold, TriMesh, VertexFlags};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -19,6 +19,18 @@ pub struct SurfaceMesh {
     pub triangles: Vec<[u32; 3]>,
     /// Texture coordinates by triangle corner. Empty if there are none.
     pub uvs: Vec<[Vec2; 3]>,
+    /// The edge of each triangle, 0 to 2, that is only the diagonal of a four-sided
+    /// face, or [`NO_DIAGONAL`]. Empty if there are none.
+    pub diagonals: Vec<u8>,
+}
+
+/// The faces of a surface as they are meant: triangles and four-sided faces.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Polygons {
+    /// Vertices counterclockwise. The last one of a triangle is [`NONE`].
+    pub faces: Vec<[u32; 4]>,
+    /// The face that each triangle of the surface is a part of.
+    pub of_triangle: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -51,17 +63,22 @@ impl SurfaceMesh {
         if self.triangles.is_empty() {
             return Err(BuildError::Empty);
         }
+        // Both halves of a four-sided face go to the same chunk.
+        let halves = self.other_halves();
+        let half = |face: u32| halves.get(face as usize).copied().unwrap_or(NONE);
         let mut faces: Vec<(Vec3, u32)> = self
             .triangles
             .par_iter()
             .enumerate()
+            .filter(|(face, _)| *face as u32 <= half(*face as u32))
             .map(|(face, corners)| {
                 let [a, b, c] = corners.map(|v| self.positions[v as usize]);
                 ((a + b + c) / 3.0, face as u32)
             })
             .collect();
         let mut sizes = Vec::new();
-        divide(&mut faces, config.max_faces.max(1), &mut sizes);
+        let most = if halves.is_empty() { 1 } else { 2 };
+        divide(&mut faces, (config.max_faces / most).max(1), &mut sizes);
         let mut rest = &faces[..];
         let parts: Vec<_> = sizes
             .into_iter()
@@ -74,7 +91,14 @@ impl SurfaceMesh {
         let built = parts
             .into_par_iter()
             .map(|part| {
-                let mut faces: Vec<_> = part.iter().map(|(_, face)| *face).collect();
+                let faces = part.iter().map(|(_, face)| *face);
+                let mut faces: Vec<_> = match halves.is_empty() {
+                    true => faces.collect(),
+                    false => faces
+                        .flat_map(|face| [face, half(face)])
+                        .filter(|face| *face != NONE)
+                        .collect(),
+                };
                 faces.sort_unstable();
                 self.extract(&faces)
             })
@@ -123,6 +147,71 @@ impl SurfaceMesh {
         Ok((result, places))
     }
 
+    /// The other half of the four-sided face of each triangle, or [`NONE`]. Empty if
+    /// there are only triangles.
+    fn other_halves(&self) -> Vec<u32> {
+        if self.diagonals.iter().all(|edge| *edge == NO_DIAGONAL) {
+            return Vec::new();
+        }
+        let mut marked: Vec<([u32; 2], u32)> = self
+            .triangles
+            .par_iter()
+            .zip(&self.diagonals)
+            .enumerate()
+            .filter(|(_, (_, edge))| **edge < NO_DIAGONAL)
+            .map(|(face, (corners, edge))| {
+                let ends = [*edge as usize, (*edge as usize + 1) % 3].map(|i| corners[i]);
+                ([ends[0].min(ends[1]), ends[0].max(ends[1])], face as u32)
+            })
+            .collect();
+        marked.par_sort_unstable();
+        let mut halves = vec![NONE; self.triangles.len()];
+        for same in marked.chunk_by(|a, b| a.0 == b.0) {
+            if let [(_, a), (_, b)] = *same {
+                (halves[a as usize], halves[b as usize]) = (b, a);
+            }
+        }
+        halves
+    }
+
+    /// Whether some triangles are marked as halves of four-sided faces.
+    pub fn has_quads(&self) -> bool {
+        self.diagonals.iter().any(|edge| *edge != NO_DIAGONAL)
+    }
+
+    /// The faces as they are meant, for tools that work with polygons.
+    pub fn polygons(&self) -> Polygons {
+        let halves = self.other_halves();
+        let mut polygons = Polygons {
+            faces: Vec::with_capacity(self.triangles.len()),
+            of_triangle: vec![NONE; self.triangles.len()],
+        };
+        for (face, &[a, b, c]) in self.triangles.iter().enumerate() {
+            let number = polygons.faces.len() as u32;
+            let half = halves.get(face).copied().unwrap_or(NONE);
+            if half < face as u32 {
+                polygons.of_triangle[face] = polygons.of_triangle[half as usize];
+                continue;
+            }
+            polygons.of_triangle[face] = number;
+            if half == NONE {
+                polygons.faces.push([a, b, c, NONE]);
+                continue;
+            }
+            // Insert the corner of the other half into the edge between them.
+            let edge = self.diagonals[face] as usize;
+            let ends = [[a, b, c][edge], [a, b, c][(edge + 1) % 3]];
+            let far = self.triangles[half as usize];
+            let far = far.into_iter().find(|v| !ends.contains(v)).unwrap_or(NONE);
+            polygons.faces.push(match edge {
+                0 => [a, far, b, c],
+                1 => [a, b, far, c],
+                _ => [a, b, c, far],
+            });
+        }
+        polygons
+    }
+
     /// The surface of some faces, with the source of each of its vertices.
     fn extract(&self, faces: &[u32]) -> Result<(TriMesh, Vec<u32>), NonManifold> {
         // Sorting corners by vertex numbers the vertices without a table for the
@@ -149,6 +238,10 @@ impl SurfaceMesh {
             false => faces.iter().map(|&face| self.uvs[face as usize]).collect(),
         };
         let mut mesh = TriMesh::new(take(&self.positions), take(&self.normals), triangles, uvs)?;
+        if !self.diagonals.is_empty() {
+            let diagonals = faces.iter().map(|&face| self.diagonals[face as usize]);
+            mesh.diagonals = diagonals.collect();
+        }
         for (vertex, &source) in sources.iter().enumerate() {
             if self.hard.get(source as usize) == Some(&true) {
                 mesh.flags[vertex].set(VertexFlags::HARD, true);
@@ -253,6 +346,16 @@ impl ChunkedMesh {
                     .collect()
             })),
             uvs: concat(chunks.par_iter().map(|chunk| chunk.mesh.uvs.clone())),
+            diagonals: match any(|mesh| !mesh.diagonals.is_empty()) {
+                true => concat(chunks.par_iter().map(|chunk| {
+                    let count = chunk.face_count();
+                    let own = chunk.mesh.diagonals.iter().copied();
+                    own.chain(std::iter::repeat(NO_DIAGONAL))
+                        .take(count)
+                        .collect()
+                })),
+                false => Vec::new(),
+            },
         }
     }
 }
@@ -346,6 +449,56 @@ pub(super) mod tests {
         let joined = mesh.surface();
         assert_eq!(joined.positions.len(), source.positions.len());
         assert_eq!(soup(&joined), soup(&source));
+    }
+
+    #[test]
+    fn four_sided_faces_stay_whole_in_chunks_and_can_be_listed() {
+        let mut source = grid(30);
+        // Every second pair of triangles is one face.
+        source.diagonals = (0..source.triangles.len())
+            .map(|face| match face % 4 {
+                0 => 1,
+                1 => 0,
+                _ => NO_DIAGONAL,
+            })
+            .collect();
+        for face in (1..source.triangles.len()).step_by(4) {
+            let [b, c, d] = source.triangles[face];
+            source.triangles[face] = [b, c, d];
+        }
+        let config = ChunkConfig {
+            min_faces: 20,
+            target_faces: 80,
+            max_faces: 101,
+        };
+        let count = |surface: &SurfaceMesh| {
+            let polygons = surface.polygons();
+            let quads = polygons.faces.iter().filter(|face| face[3] != NONE);
+            let used = polygons.of_triangle.iter().max().unwrap() + 1;
+            assert_eq!(used as usize, polygons.faces.len());
+            (quads.count(), polygons.faces.len())
+        };
+        assert_eq!(count(&source), (450, 1350));
+        let mut mesh = source.clone().into_chunks(config).unwrap();
+        assert!(mesh.chunks.values().all(|c| c.face_count() <= 101));
+        assert_eq!(count(&mesh.surface()), (450, 1350));
+        for max_faces in [50, 400] {
+            mesh.config.max_faces = max_faces;
+            mesh.config.min_faces = max_faces / 3;
+            crate::rebalance_chunks(&mut mesh);
+            assert_eq!(count(&mesh.surface()), (450, 1350));
+        }
+        // Changing one half leaves two triangles, the changed one and the other.
+        let chunk = mesh.chunks.values_mut().next().unwrap();
+        let faces = 0..chunk.face_count() as u32;
+        let face = faces.clone().find(|f| chunk.mesh.other_half(*f).is_some());
+        let edge = u32::from(chunk.mesh.diagonals[face.unwrap() as usize]);
+        let edge = face.unwrap() * 3 + (edge + 1) % 3;
+        let middle = Vec3::new(0.5, 0.5, 0.5);
+        chunk.mesh.split_edge(edge, middle, Vec3::Y).unwrap();
+        let quads = faces.filter(|f| chunk.mesh.other_half(*f).is_some());
+        assert_eq!(quads.count() % 2, 0);
+        assert!(count(&mesh.surface()).0 < 450);
     }
 
     #[test]

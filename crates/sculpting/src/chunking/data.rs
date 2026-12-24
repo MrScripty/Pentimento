@@ -5,7 +5,7 @@
 
 use super::{ChunkId, ChunkedMesh, MeshChunk, Seam, SharedChunk};
 use crate::levels::{LevelData, Levels};
-use crate::trimesh::{TriMesh, VertexFlags};
+use crate::trimesh::{NO_DIAGONAL, TriMesh, VertexFlags};
 use crate::types::ChunkConfig;
 use crate::validate_sculpt_surface;
 use glam::{Vec2, Vec3};
@@ -50,6 +50,10 @@ pub struct ChunkData {
     /// Vertex, other chunk and vertex there.
     #[serde(with = "pixel_codec")]
     seams: Vec<[u32; 3]>,
+    /// For each triangle the edge inside a four-sided face, or 3. Absent if there are
+    /// only triangles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "pixel_codec")]
+    diagonals: Vec<u8>,
     /// The other detail levels, if there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     levels: Option<LevelData>,
@@ -85,10 +89,17 @@ impl ChunkedMesh {
             uv_corners: Vec::new(),
             uv_values: Vec::new(),
             seams: Vec::new(),
+            diagonals: Vec::new(),
             levels: self.levels.as_ref().map(|levels| levels.data()),
         };
+        let quads = any(TriMesh::has_quads);
         for chunk in chunks {
             let mesh = &chunk.mesh;
+            if quads {
+                let own = mesh.diagonals.iter().copied();
+                let own = own.chain(std::iter::repeat(NO_DIAGONAL));
+                data.diagonals.extend(own.take(chunk.face_count()));
+            }
             let vertices = 0..chunk.vertex_count() as u32;
             data.chunks.push([
                 chunk.id.0,
@@ -144,6 +155,8 @@ impl ChunkedMesh {
             || !optional(data.hard.len())
             || !optional(data.mask.len())
             || !optional(data.uvs.len())
+            || ![0, data.triangles.len()].contains(&data.diagonals.len())
+            || data.diagonals.iter().any(|edge| *edge > NO_DIAGONAL)
             || data.uv_corners.len() != data.uv_values.len()
             || !data.uv_corners.is_sorted()
             || u32::try_from(data.triangles.len().saturating_mul(3)).is_err()
@@ -165,16 +178,19 @@ impl ChunkedMesh {
             triangles: &'a [[u32; 3]],
             uvs: &'a [[f32; 2]],
             seams: &'a [[u32; 3]],
+            diagonals: &'a [u8],
         }
         let (mut positions, mut normals) = (&data.positions[..], &data.normals[..]);
         let (mut hard, mut mask, mut uvs) = (&data.hard[..], &data.mask[..], &data.uvs[..]);
         let (mut triangles, mut seams) = (&data.triangles[..], &data.seams[..]);
+        let mut diagonals = &data.diagonals[..];
         let mut parts = Vec::with_capacity(data.chunks.len());
         for &[id, vertices, faces, links] in &data.chunks {
             let (vertices, faces) = (vertices as usize, faces as usize);
             let hard_count = if data.hard.is_empty() { 0 } else { vertices };
             let mask_count = if data.mask.is_empty() { 0 } else { vertices };
             let uv_count = if data.uvs.is_empty() { 0 } else { vertices };
+            let diagonal_count = if data.diagonals.is_empty() { 0 } else { faces };
             parts.push(Part {
                 id: ChunkId(id),
                 first_corner: (data.triangles.len() - triangles.len()) as u32 * 3,
@@ -185,6 +201,7 @@ impl ChunkedMesh {
                 triangles: take(&mut triangles, faces)?,
                 uvs: take(&mut uvs, uv_count)?,
                 seams: take(&mut seams, links as usize)?,
+                diagonals: take(&mut diagonals, diagonal_count)?,
             });
         }
         let ordered = parts.windows(2).all(|pair| pair[0].id < pair[1].id);
@@ -226,6 +243,9 @@ impl ChunkedMesh {
                 flags.set(VertexFlags::HARD, hard != 0);
             }
             mesh.mask = part.mask.to_vec();
+            if part.diagonals.iter().any(|edge| *edge != NO_DIAGONAL) {
+                mesh.diagonals = part.diagonals.to_vec();
+            }
             mesh.drop_empty_mask();
             let mut chunk = MeshChunk::new(mesh);
             chunk.id = part.id;
@@ -284,6 +304,30 @@ mod tests {
             }
             let read = ChunkedMesh::from_data(mesh.data()).unwrap();
             assert!(read.same_authoritative_state(&mesh));
+        }
+    }
+
+    #[test]
+    fn four_sided_faces_read_back() {
+        let mut mesh = test_mesh(&Mesh::from(Cuboid::new(1.0, 2.0, 3.0)), 100);
+        let chunk = mesh.chunks.values_mut().next().unwrap();
+        let twin = chunk.mesh.twin(0).unwrap();
+        chunk.mesh.diagonals = vec![NO_DIAGONAL; chunk.face_count()];
+        assert!(mesh.data().diagonals.is_empty());
+        let chunk = mesh.chunks.values_mut().next().unwrap();
+        chunk.mesh.diagonals[0] = 0;
+        chunk.mesh.diagonals[twin as usize / 3] = (twin % 3) as u8;
+        let data = mesh.data();
+        let read = ChunkedMesh::from_data(data.clone()).unwrap();
+        assert!(read.same_authoritative_state(&mesh));
+        assert_eq!(read.surface().polygons().faces.len(), 11);
+        for edit in [
+            |data: &mut ChunkData| data.diagonals[3] = 4,
+            |data: &mut ChunkData| data.diagonals.truncate(3),
+        ] {
+            let mut data = data.clone();
+            edit(&mut data);
+            assert!(ChunkedMesh::from_data(data).is_err());
         }
     }
 

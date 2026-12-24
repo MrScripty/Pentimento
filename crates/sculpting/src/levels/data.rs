@@ -7,6 +7,7 @@
 use super::{Base, Levels, Topology};
 use crate::chunking::ChunkedMesh;
 use crate::operations::MAX_FACES;
+use crate::trimesh::NO_DIAGONAL;
 use glam::{Vec2, Vec3};
 use painting::pixel_codec;
 use rayon::prelude::*;
@@ -32,6 +33,10 @@ pub struct LevelData {
     /// By triangle, or empty.
     #[serde(with = "pixel_codec")]
     pub(super) uvs: Vec<[f32; 6]>,
+    /// The edge inside a four-sided face by triangle, or 3. Absent if there are only
+    /// triangles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "pixel_codec")]
+    pub(super) diagonals: Vec<u8>,
     /// How many offsets and mask values each level has: all or none. The lowest has no
     /// offsets.
     pub(super) sizes: Vec<[usize; 2]>,
@@ -57,6 +62,7 @@ impl Levels {
             hard: base.hard.iter().map(|hard| u8::from(*hard)).collect(),
             triangles: base.mesh.triangles.clone(),
             uvs: bytemuck::cast_slice(&base.uvs).to_vec(),
+            diagonals: base.diagonals.clone(),
             sizes: sizes
                 .map(|(detail, mask)| [detail.len(), mask.len()])
                 .collect(),
@@ -92,6 +98,8 @@ impl Levels {
             && data.normals.len() == vertices
             && optional(data.hard.len(), vertices)
             && optional(data.uvs.len(), data.triangles.len())
+            && optional(data.diagonals.len(), data.triangles.len())
+            && data.diagonals.iter().all(|edge| *edge <= NO_DIAGONAL)
             && data
                 .triangles
                 .as_flattened()
@@ -145,6 +153,7 @@ impl Levels {
             base: Arc::new(Base {
                 mesh: topology,
                 uvs: bytemuck::cast_slice::<_, [Vec2; 3]>(&data.uvs).to_vec(),
+                diagonals: data.diagonals,
                 hard: data.hard.iter().map(|hard| *hard != 0).collect(),
                 normals: bytemuck::cast_slice(&data.normals).to_vec(),
             }),

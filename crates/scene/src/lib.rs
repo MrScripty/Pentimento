@@ -119,9 +119,7 @@ pub use lighting::{LightingPlugin, SceneLighting, SunLight};
 #[cfg(feature = "atmosphere")]
 pub use look::{duplicate_objects, remove_objects};
 #[cfg(feature = "mesh_editing")]
-pub use mesh_edit::{
-    MeshEditEvent, MeshEditModePlugin, MeshEditState, ModelPolygons, attach_polygons,
-};
+pub use mesh_edit::{MeshEditEvent, MeshEditModePlugin, MeshEditState, ModelPolygons};
 #[cfg(feature = "mesh_painting")]
 pub use mesh_paint_mode::{
     MeshIdGenerator, MeshPaintEvent, MeshPaintModePlugin, MeshPaintState, PaintableMesh,

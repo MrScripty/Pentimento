@@ -1,6 +1,6 @@
 //! Local changes of the triangulation: split, flip and collapse an edge.
 
-use super::{NONE, TriMesh, VertexFlags, area_normal, next, prev};
+use super::{NO_DIAGONAL, NONE, TriMesh, VertexFlags, area_normal, next, prev};
 use glam::{Vec2, Vec3};
 
 /// What to do with an edge that is too short.
@@ -69,6 +69,7 @@ impl TriMesh {
         let new = self.triangles.len() as u32 * 3;
         self.triangles.push([m, b, c]);
         self.twins.push([NONE; 3]);
+        self.divide_face(ab / 3);
         if let [_, Some(b), Some(c)] = uvs {
             self.uvs.push([mid.unwrap_or(b), b, c]);
         }
@@ -92,6 +93,7 @@ impl TriMesh {
         let new = self.triangles.len() as u32 * 3;
         self.triangles.push([b, m, d]);
         self.twins.push([NONE; 3]);
+        self.divide_face(ba / 3);
         if let [Some(b), _, Some(d)] = uvs {
             self.uvs.push([b, mid.unwrap_or(b), d]);
         }
@@ -104,6 +106,14 @@ impl TriMesh {
             self.outgoing[b as usize] = new;
         }
         new
+    }
+
+    /// Both parts of a divided triangle are plain triangles.
+    fn divide_face(&mut self, face: u32) {
+        self.dissolve(face);
+        if !self.diagonals.is_empty() {
+            self.diagonals.push(NO_DIAGONAL);
+        }
     }
 
     /// Replace the edge between two triangles by the other diagonal, if that keeps
@@ -142,6 +152,8 @@ impl TriMesh {
         }
         self.triangles[first as usize] = [a, d, c];
         self.triangles[second as usize] = [b, c, d];
+        self.dissolve(first);
+        self.dissolve(second);
         let (first, second) = (first * 3, second * 3);
         self.link(first, outer[0]);
         self.link(first + 2, outer[1]);
@@ -299,6 +311,9 @@ impl TriMesh {
             self.twins.swap_remove(hole);
             if !self.uvs.is_empty() {
                 self.uvs.swap_remove(hole);
+            }
+            if !self.diagonals.is_empty() {
+                self.diagonals.swap_remove(hole);
             }
         }
         let invert = |at: &[u32], count: usize| {

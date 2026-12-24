@@ -91,7 +91,12 @@ pub(crate) fn sculpt_event_app() -> App {
 }
 pub(crate) fn project_sculpt_app() -> App {
     let mut app = sculpt_event_app();
-    app.add_systems(Update, show_sculpted_surface.after(handle_sculpt_events));
+    app.add_systems(
+        Update,
+        (show_sculpted_surface, super::guides::show_guides)
+            .chain()
+            .after(handle_sculpt_events),
+    );
     app
 }
 
@@ -450,7 +455,7 @@ fn scene_cancel_rolls_back_and_active_history_is_blocked() {
     );
 }
 
-fn batched_input_app() -> (App, Entity) {
+pub(super) fn batched_input_app() -> (App, Entity) {
     use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
     let mut app = entered_history_app();
     app.init_resource::<ButtonInput<MouseButton>>()
@@ -488,7 +493,7 @@ fn batched_input_app() -> (App, Entity) {
     (app, window)
 }
 
-fn pointer_move(window: Entity, x: f32, y: f32) -> bevy::window::WindowEvent {
+pub(super) fn pointer_move(window: Entity, x: f32, y: f32) -> bevy::window::WindowEvent {
     bevy::window::WindowEvent::CursorMoved(CursorMoved {
         window,
         position: Vec2::new(x, y),
@@ -496,7 +501,7 @@ fn pointer_move(window: Entity, x: f32, y: f32) -> bevy::window::WindowEvent {
     })
 }
 
-fn pointer_button(window: Entity, pressed: bool) -> bevy::window::WindowEvent {
+pub(super) fn pointer_button(window: Entity, pressed: bool) -> bevy::window::WindowEvent {
     bevy::window::WindowEvent::MouseButtonInput(bevy::input::mouse::MouseButtonInput {
         window,
         button: MouseButton::Left,
@@ -508,7 +513,10 @@ fn pointer_button(window: Entity, pressed: bool) -> bevy::window::WindowEvent {
     })
 }
 
-fn run_pointer_batch(app: &mut App, events: Vec<bevy::window::WindowEvent>) -> Vec<SculptEvent> {
+pub(super) fn run_pointer_batch(
+    app: &mut App,
+    events: Vec<bevy::window::WindowEvent>,
+) -> Vec<SculptEvent> {
     app.world_mut()
         .resource_mut::<Messages<SculptEvent>>()
         .clear();
@@ -1710,13 +1718,13 @@ fn grab_keeps_dragging_after_the_cursor_leaves_the_mesh() {
     assert!(farthest > 1.2, "{farthest}");
 }
 
-fn shown_faces(app: &App) -> usize {
+pub(super) fn shown_faces(app: &App) -> usize {
     let data = app.world().resource::<SculptingData>();
     data.chunked_mesh.as_ref().unwrap().total_face_count()
 }
 
 /// Run frames until the background operation has ended.
-fn finish_operation(app: &mut App) {
+pub(super) fn finish_operation(app: &mut App) {
     let started = std::time::Instant::now();
     while app.world().resource::<SculptingData>().running.is_some() {
         assert!(started.elapsed().as_secs() < 60, "the operation hangs");
@@ -1745,7 +1753,7 @@ fn operate(app: &mut App, operation: SculptOperation) {
 }
 
 /// The latest description of the object sent to the user interfaces.
-fn reported(app: &mut App) -> Option<pentimento_ipc::SculptMeshInfo> {
+pub(super) fn reported(app: &mut App) -> Option<pentimento_ipc::SculptMeshInfo> {
     let messages = app.world_mut().resource_mut::<OutboundUiMessages>().drain();
     let mut reports = messages.into_iter().filter_map(|message| match message {
         BevyToUi::SculptMeshChanged { mesh } => Some(mesh),

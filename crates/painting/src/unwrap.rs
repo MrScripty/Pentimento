@@ -66,12 +66,37 @@ pub fn uvs_are_paintable(mesh: &SurfaceMesh, width: u32, height: u32) -> bool {
 
 /// Lay out the mesh in an atlas of this size. `None` if it cannot fit.
 pub fn unwrap(mesh: &SurfaceMesh, width: u32, height: u32) -> Option<Unwrap> {
-    let normals: Vec<Vec3> = (0..mesh.face_count() as u32)
+    unwrap_polygons(mesh, &[], width, height)
+}
+
+/// Like [`unwrap`], but triangles of the same polygon stay in one chart.
+/// `polygon_of` has the number of the polygon of each triangle, counted from 0, or is
+/// empty.
+pub fn unwrap_polygons(
+    mesh: &SurfaceMesh,
+    polygon_of: &[u32],
+    width: u32,
+    height: u32,
+) -> Option<Unwrap> {
+    let mut normals: Vec<Vec3> = (0..mesh.face_count() as u32)
         .map(|f| {
             let p = mesh.face_positions(f);
-            (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero()
+            (p[1] - p[0]).cross(p[2] - p[0])
         })
         .collect();
+    if let Some(last) = polygon_of.iter().max() {
+        // Growing a chart compares directions, so equal ones join the same chart.
+        let mut sums = vec![Vec3::ZERO; *last as usize + 1];
+        for (normal, &polygon) in normals.iter().zip(polygon_of) {
+            sums[polygon as usize] += *normal;
+        }
+        for (normal, &polygon) in normals.iter_mut().zip(polygon_of) {
+            *normal = sums[polygon as usize];
+        }
+    }
+    for normal in &mut normals {
+        *normal = normal.normalize_or_zero();
+    }
     let mut chart_of = vec![NO_FACE; mesh.face_count()];
     let mut charts: Vec<Chart> = Vec::new();
     let mut queue: Vec<(Vec<u32>, usize)> = vec![((0..mesh.face_count() as u32).collect(), 0)];

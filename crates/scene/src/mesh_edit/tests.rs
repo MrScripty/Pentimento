@@ -823,3 +823,56 @@ fn wires_points_and_selected_faces_are_drawn_over_the_surface() {
     let [tinted, ..] = at(&chosen, 0.2, 0.1);
     assert!(tinted > red + 40, "selected faces are tinted: {tinted}");
 }
+
+#[test]
+fn remeshed_quads_are_edited_and_laid_out_whole() {
+    let mut editor = Editor::new(Sphere::new(1.0).mesh().uv(48, 24));
+    let object = editor.object;
+    let settings = sculpting::FlowSettings {
+        faces: 300,
+        ..default()
+    };
+    let world = editor.app.world_mut();
+    let handle = world.get::<Mesh3d>(object).unwrap().0.clone();
+    let mesh = world.resource::<Assets<Mesh>>().get(&handle).unwrap();
+    let mesh = sculpting::ChunkedMesh::from_bevy_mesh(mesh).unwrap();
+    let mesh = sculpting::flow(&mesh, &settings, &[]).unwrap();
+    let wanted = mesh.quad_count();
+    assert!(wanted > 200);
+    let asset = mesh.to_bevy_mesh();
+    let surface = crate::sculpt_mode::SculptSurface::new(mesh, &asset);
+    world
+        .resource_mut::<Assets<Mesh>>()
+        .insert(handle.id(), asset)
+        .unwrap();
+    world.entity_mut(object).insert(surface);
+    let quads = |mesh: &PolyMesh| {
+        let faces = 0..mesh.face_count() as u32;
+        faces.filter(|face| mesh.face(*face).len() == 4).count()
+    };
+    let paintable = |world: &World| {
+        let handle = &world.get::<Mesh3d>(object).unwrap().0;
+        let asset = world.resource::<Assets<Mesh>>().get(handle).unwrap();
+        let surface = crate::surface_cache::build(asset).unwrap();
+        painting::unwrap::uvs_are_paintable(&surface, 512, 512)
+    };
+    assert_eq!(quads(&object::open(world, object).unwrap()), wanted);
+    // Painting lays the sculpted surface out, and no four-sided face is cut.
+    let size = (512, 512);
+    crate::sculpt_mode::lay_out_levels(world, object, size)
+        .unwrap()
+        .unwrap();
+    let opened = object::open(world, object).unwrap();
+    assert!(paintable(world) && opened.has_uvs());
+    assert_eq!(quads(&opened), wanted);
+    // So does painting an object that was edited.
+    object::publish(world, object, &opened).unwrap();
+    assert!(
+        world
+            .get::<crate::sculpt_mode::SculptSurface>(object)
+            .is_none()
+    );
+    object::lay_out(world, object, size).unwrap().unwrap();
+    assert!(paintable(world));
+    assert_eq!(quads(&object::open(world, object).unwrap()), wanted);
+}

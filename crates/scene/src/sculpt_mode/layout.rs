@@ -11,7 +11,7 @@ pub(super) use crate::uv_layer_scene::texture_size;
 use bevy::prelude::*;
 use painting::surface_fill::carry_map;
 use painting::surface_mesh::SurfaceMesh;
-use painting::{surface_brush::SurfaceAtlas, unwrap::unwrap};
+use painting::{surface_brush::SurfaceAtlas, unwrap::unwrap_polygons};
 use sculpting::ChunkedMesh;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,6 +59,20 @@ fn painted(surface: sculpting::chunking::SurfaceMesh) -> Option<SurfaceMesh> {
     SurfaceMesh::from_joined(surface.positions, surface.triangles, surface.uvs).ok()
 }
 
+/// Texture coordinates that give every triangle texels of its own and keep four-sided
+/// faces whole.
+fn coordinates(
+    mut surface: sculpting::chunking::SurfaceMesh,
+    (width, height): (u32, u32),
+) -> Option<Vec<[Vec2; 3]>> {
+    surface.uvs.clear();
+    let polygons = match surface.has_quads() {
+        true => surface.polygons().of_triangle,
+        false => Vec::new(),
+    };
+    Some(unwrap_polygons(&painted(surface)?, &polygons, width, height)?.uvs)
+}
+
 /// Give the result of an operation on `before` a layout in which every triangle has
 /// its own texels. `None` if there was no layout to follow; an error if the new
 /// surface does not fit into the texture.
@@ -79,10 +93,7 @@ pub(super) fn lay_out(
     }
     let failed = || "its paint cannot be kept, the new surface is too fragmented".to_string();
     let source = painted(source).ok_or_else(failed)?;
-    surface.uvs.clear();
-    let bare = painted(surface.clone()).ok_or_else(failed)?;
-    surface.uvs = unwrap(&bare, size.0, size.1).ok_or_else(failed)?.uvs;
-    drop(bare);
+    surface.uvs = coordinates(surface.clone(), size).ok_or_else(failed)?;
     let atlas = painted(surface.clone())
         .and_then(|mesh| SurfaceAtlas::new(Arc::new(mesh), size.0, size.1))
         .ok_or_else(failed)?;
@@ -100,20 +111,32 @@ pub(super) fn lay_out(
     Ok(Some((mesh, carried)))
 }
 
-/// Give an object with detail levels texture coordinates that all of them share, so
-/// that paint stays in place whichever is shown. `None` if it has no levels.
+/// Give a sculpted object with detail levels or four-sided faces new texture
+/// coordinates without losing those. All levels share them, so that paint stays in
+/// place whichever is shown. `None` if the object has neither.
 pub(crate) fn lay_out_levels(
     world: &mut World,
     entity: Entity,
-    (width, height): (u32, u32),
+    size: (u32, u32),
 ) -> Option<Result<(), String>> {
     let handle = &world.get::<Mesh3d>(entity)?.0;
     let asset = world.resource::<Assets<Mesh>>().get(handle)?;
     let mesh = world.get::<SculptSurface>(entity)?.current(asset)?;
-    let lowest = mesh.lowest_level()?;
-    let laid_out = painted(lowest)
-        .and_then(|lowest| unwrap(&lowest, width, height))
-        .and_then(|layout| mesh.with_uvs_by_lowest_level(layout.uvs));
+    let laid_out = match mesh.lowest_level() {
+        Some(lowest) => {
+            coordinates(lowest, size).and_then(|uvs| mesh.with_uvs_by_lowest_level(uvs))
+        }
+        None if mesh.quad_count() > 0 => {
+            let mut surface = mesh.surface();
+            coordinates(surface.clone(), size).and_then(|uvs| {
+                surface.uvs = uvs;
+                let mut laid_out = surface.into_chunks(mesh.config.clone()).ok()?;
+                laid_out.uv_layout = mesh.uv_layout.wrapping_add(1);
+                Some(laid_out)
+            })
+        }
+        None => return None,
+    };
     let Some(mesh) = laid_out else {
         let message = "This object's geometry is too fragmented to unwrap for painting.";
         return Some(Err(message.into()));

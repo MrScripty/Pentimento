@@ -18,7 +18,7 @@ mod topology;
 pub use data::LevelData;
 pub use relief::{Relief, relief};
 pub(crate) use step::Step;
-pub(crate) use topology::{Topology, refine_uvs};
+pub(crate) use topology::{Topology, refine_diagonals, refine_uvs};
 
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
 use crate::operations::{MAX_FACES, OperationError, rebuild};
@@ -46,6 +46,8 @@ pub(crate) struct Base {
     mesh: Topology,
     /// Texture coordinates by corner, or empty.
     uvs: Vec<[Vec2; 3]>,
+    /// The edge inside a four-sided face by triangle, or empty.
+    diagonals: Vec<u8>,
     /// Vertices whose faces are shaded separately, or empty. Subdividing rounds them,
     /// so the levels above have none.
     hard: Vec<bool>,
@@ -148,6 +150,7 @@ impl Levels {
             base: Arc::new(Base {
                 mesh: topology,
                 uvs: surface.uvs,
+                diagonals: surface.diagonals,
                 hard: surface.hard,
                 normals: surface.normals,
             }),
@@ -323,6 +326,7 @@ impl Levels {
             },
             mask: (*self.masks[level]).clone(),
             uvs: self.uvs(level),
+            diagonals: self.diagonals(level),
             triangles: topology.triangles,
             positions: shape,
         };
@@ -338,6 +342,11 @@ impl Levels {
         (0..level).fold(self.base.uvs.clone(), |uvs, _| refine_uvs(&uvs))
     }
 
+    fn diagonals(&self, level: usize) -> Vec<u8> {
+        let base = self.base.diagonals.clone();
+        (0..level).fold(base, |diagonals, _| refine_diagonals(&diagonals))
+    }
+
     fn without_lower(&self, mesh: &ChunkedMesh) -> Result<Self, OperationError> {
         let cage = self.gather_shape(mesh)?;
         let mut steps = self.steps(self.current);
@@ -345,6 +354,7 @@ impl Levels {
             base: Arc::new(Base {
                 mesh: self.topology(&mut steps, self.current),
                 uvs: self.uvs(self.current),
+                diagonals: self.diagonals(self.current),
                 hard: match self.current {
                     0 => self.base.hard.clone(),
                     _ => Vec::new(),
@@ -382,6 +392,7 @@ impl Levels {
         let Base {
             mesh,
             uvs,
+            diagonals,
             hard,
             normals,
         } = &*self.base;
@@ -389,6 +400,7 @@ impl Levels {
         let base = triangles * size_of::<[u32; 3]>()
             + mesh.starts.capacity() * size_of::<u32>()
             + uvs.capacity() * size_of::<[Vec2; 3]>()
+            + diagonals.capacity()
             + hard.capacity()
             + normals.capacity() * size_of::<Vec3>();
         let places = self.places.iter().map(|places| places.capacity());
@@ -453,6 +465,7 @@ impl ChunkedMesh {
             positions: (*levels.cage).clone(),
             normals: levels.base.normals.clone(),
             triangles: levels.base.mesh.triangles.clone(),
+            diagonals: levels.base.diagonals.clone(),
             ..SurfaceMesh::default()
         })
     }

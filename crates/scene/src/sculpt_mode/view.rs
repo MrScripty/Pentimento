@@ -197,7 +197,11 @@ pub(super) fn render_sculpt_brush_gizmo(
     let Some(normal) = (affine.matrix3.transpose() * world_normal).try_normalize() else {
         return;
     };
-    let radius = sculpt_state.brush_radius;
+    let guides = sculpting_data.guides.is_drawing();
+    let radius = match guides {
+        true => view.length_of(5.0, world_pos),
+        false => sculpt_state.brush_radius,
+    };
     // Small offset along normal to prevent z-fighting with the mesh surface
     let center = inverse.transform_point3(world_pos) + normal * (radius * 0.005);
     // Orient the falloff profile so its "up" direction faces the camera.
@@ -223,6 +227,9 @@ pub(super) fn render_sculpt_brush_gizmo(
         );
     }
 
+    if guides {
+        return;
+    }
     gizmos.linestrip(
         (0..=segments).map(|i| {
             let x = i as f32 / segments as f32 * 2.0 - 1.0;

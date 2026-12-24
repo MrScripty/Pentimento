@@ -74,6 +74,8 @@ struct Object {
     paint: Paint,
     #[cfg(feature = "sculpting")]
     surface: Option<sculpting::ChunkedMesh>,
+    #[cfg(feature = "sculpting")]
+    guides: Option<crate::sculpt_mode::SculptGuides>,
     #[cfg(feature = "mesh_editing")]
     polygons: Option<crate::ModelPolygons>,
     projection: Option<((u32, u32), Vec<Layer>)>,
@@ -160,6 +162,8 @@ impl Object {
             paint,
             #[cfg(feature = "sculpting")]
             surface,
+            #[cfg(feature = "sculpting")]
+            guides: world.get(entity).cloned(),
             #[cfg(feature = "mesh_editing")]
             polygons: world.get(entity).cloned(),
             projection,
@@ -210,6 +214,10 @@ impl Object {
         #[cfg(feature = "sculpting")]
         if let Some(surface) = surface {
             world.entity_mut(entity).insert(surface);
+        }
+        #[cfg(feature = "sculpting")]
+        if let Some(guides) = self.guides {
+            world.entity_mut(entity).insert(guides);
         }
         #[cfg(feature = "mesh_editing")]
         if let Some(polygons) = self.polygons {

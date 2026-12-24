@@ -64,6 +64,27 @@ block the editor, which then also has to rebuild the changed render meshes.
 
 The process never held more than 2.3 GB, with the history included.
 
+## Remesh to quads
+
+    cargo run -p sculpting --features bevy --example flow_profile -- noisy 5000000 20000 faces.ppm
+
+Measured on 2026-12-24 at load 26, in the development profile, which optimizes this crate.
+"Regular" is the share of vertices with four faces around them. The noisy shape is a stretched
+sphere with relief of three sizes. The last argument writes a picture of the faces.
+
+| Object | Faces before | Wanted | Made | Four-sided | Regular | Time in s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Sphere | 998,000 | 20,000 | 20,040 | 99.0% | 98.3% | 2.3 |
+| Noisy | 998,000 | 20,000 | 19,059 | 98.0% | 94.6% | 2.9 |
+| Sphere | 4,995,224 | 20,000 | 20,041 | 99.0% | 98.1% | 4.4 |
+| Noisy | 4,995,224 | 20,000 | 19,050 | 97.8% | 93.8% | 4.9 |
+| Sphere | 4,995,224 | 100,000 | 99,984 | 99.5% | 99.2% | 9.9 |
+
+The remesh runs in the background like the other operations. It takes longest if the faces
+wanted are about as large as the roughness of the object: sharp edges too close to each other
+are then given up in several attempts. 50,000 faces from a noisy shape of 297,024 took 17 s
+at load 37.
+
 ## Levels
 
     cargo run -p sculpting --features bevy --example levels_profile -- 5000000 5

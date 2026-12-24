@@ -9,14 +9,15 @@ use crate::{
 };
 use pentimento_ipc::{
     SculptAlpha, SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
-    SculptFilter, SculptLevelChange, SculptMeshInfo, SculptOperation, SculptShading, SculptTool,
-    SculptToolGroup, UiToBevy,
+    SculptFilter, SculptFlowCommand, SculptFlowSettings, SculptLevelChange, SculptMeshInfo,
+    SculptOperation, SculptShading, SculptTool, SculptToolGroup, UiToBevy,
 };
 
 /// Values of the whole-object operations until they are applied.
 #[derive(Debug, Clone)]
 pub(crate) struct Draft {
     faces: u32,
+    flow: SculptFlowSettings,
     keep: f32,
     side: (SculptAxis, bool),
     filter: SculptFilter,
@@ -26,6 +27,7 @@ impl Default for Draft {
     fn default() -> Self {
         Self {
             faces: 100_000,
+            flow: SculptFlowSettings::default(),
             keep: 0.5,
             side: (SculptAxis::X, true),
             filter: SculptFilter::Smooth,
@@ -187,7 +189,7 @@ pub(crate) fn show(
         if let Some(shading) = choose(ui, "Shading", settings.shading, shadings) {
             sculpt(commands, SculptCommand::SetShading { shading });
         }
-        if let Some(visible) = check(ui, settings.wireframe, "Show triangles") {
+        if let Some(visible) = check(ui, settings.wireframe, "Show edges") {
             sculpt(commands, SculptCommand::SetWireframe { visible });
         }
     });
@@ -311,6 +313,7 @@ fn rebuild(
             sculpt_object(commands, SculptOperation::Remesh { faces });
         }
     });
+    quads(ui, mesh, &mut draft.flow, commands);
     if let Some(keep) = percent(ui, draft.keep, 1.0..=99.0, "Faces to keep") {
         draft.keep = keep;
     }
@@ -333,6 +336,39 @@ fn rebuild(
     if ui.button("Mirror the object").clicked() {
         let (axis, positive) = draft.side;
         sculpt_object(commands, SculptOperation::Symmetrize { axis, positive });
+    }
+}
+
+/// Four-sided faces, and the guides their edges follow.
+fn quads(
+    ui: &mut egui::Ui,
+    mesh: Option<&SculptMeshInfo>,
+    draft: &mut SculptFlowSettings,
+    commands: &mut Vec<UiToBevy>,
+) {
+    let mut flow = |command| sculpt(commands, SculptCommand::Flow { command });
+    ui.add(
+        egui::DragValue::new(&mut draft.faces)
+            .range(50..=500_000)
+            .speed(50.0)
+            .suffix(" quads"),
+    );
+    if let Some(curvature) = percent(ui, draft.curvature, 0.0..=100.0, "Follow bends") {
+        draft.curvature = curvature;
+    }
+    if let Some(sharp) = check(ui, draft.sharp_edges, "Keep sharp edges") {
+        draft.sharp_edges = sharp;
+    }
+    let hint = "Rebuilds the mesh from four-sided faces in rows that follow the shape.";
+    if ui.button("Remesh to quads").on_hover_text(hint).clicked() {
+        flow(SculptFlowCommand::Remesh { settings: *draft });
+    }
+    let guides = mesh.map(|m| m.guides).unwrap_or_default();
+    if let Some(enabled) = check(ui, guides.drawing, "Draw guides (Ctrl removes)") {
+        flow(SculptFlowCommand::SetDrawing { enabled });
+    }
+    if button(ui, guides.count > 0, "Remove all guides") {
+        flow(SculptFlowCommand::ClearGuides);
     }
 }
 

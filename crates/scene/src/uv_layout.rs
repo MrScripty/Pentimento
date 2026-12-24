@@ -38,14 +38,32 @@ pub(crate) fn separate(
     if uv_textures::has_textures(material) {
         return Err("This object's textures share overlapping UVs.".into());
     }
-    #[cfg(feature = "sculpting")]
-    if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, (width, height)) {
+    if let Some(done) = lay_out_source(world, entity, (width, height)) {
         return done;
     }
     let unwrapped = unwrapped(world, entity, &surface, (width, height))?;
     let handle = world.resource_mut::<Assets<Mesh>>().add(unwrapped);
     world.entity_mut(entity).insert(Mesh3d(handle));
     Ok(())
+}
+
+/// Lay out what an object's mesh asset was made from, so that detail levels and
+/// polygons stay. `None` if there is only the asset.
+fn lay_out_source(
+    world: &mut World,
+    entity: Entity,
+    size: (u32, u32),
+) -> Option<Result<(), String>> {
+    #[cfg(all(feature = "sculpting", feature = "mesh_painting"))]
+    if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, size) {
+        return Some(done);
+    }
+    #[cfg(all(feature = "mesh_editing", feature = "mesh_painting"))]
+    if let Some(done) = crate::mesh_edit::lay_out(world, entity, size) {
+        return Some(done);
+    }
+    let _ = (world, entity, size);
+    None
 }
 
 /// Like [`separate`], but textures that depend on an overlapping layout are drawn
@@ -66,26 +84,36 @@ pub(crate) fn separate_textured(
         return Err("This object's depth texture shares overlapping UVs.".into());
     }
     let size = uv_textures::size(material, world.resource::<Assets<Image>>());
+    let shown = world.get::<Mesh3d>(entity).cloned();
     #[cfg(feature = "sculpting")]
-    {
-        use crate::sculpt_mode::SculptSurface;
-        let mesh = world.get::<Mesh3d>(entity).cloned();
-        let before = mesh.zip(world.get::<SculptSurface>(entity).cloned());
-        if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, size) {
-            done?;
-            let laid_out = world
-                .get::<Mesh3d>(entity)
-                .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
-                .cloned()
-                .ok_or("Missing mesh asset")?;
-            let redrawn = redraw(world, entity, material, &old, laid_out, size);
-            if redrawn.is_err()
-                && let Some(before) = before
-            {
-                world.entity_mut(entity).insert(before);
+    let sculpt = world
+        .get::<crate::sculpt_mode::SculptSurface>(entity)
+        .cloned();
+    #[cfg(feature = "mesh_editing")]
+    let polygons = world.get::<crate::ModelPolygons>(entity).cloned();
+    if let Some(done) = lay_out_source(world, entity, size) {
+        done?;
+        let laid_out = world
+            .get::<Mesh3d>(entity)
+            .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
+            .cloned()
+            .ok_or("Missing mesh asset")?;
+        let redrawn = redraw(world, entity, material, &old, laid_out, size);
+        if redrawn.is_err() {
+            let mut object = world.entity_mut(entity);
+            if let Some(shown) = shown {
+                object.insert(shown);
             }
-            return redrawn;
+            #[cfg(feature = "sculpting")]
+            if let Some(sculpt) = sculpt {
+                object.insert(sculpt);
+            }
+            #[cfg(feature = "mesh_editing")]
+            if let Some(polygons) = polygons {
+                object.insert(polygons);
+            }
         }
+        return redrawn;
     }
     let mesh = unwrapped(world, entity, &old, size)?;
     redraw(world, entity, material, &old, mesh, size)

@@ -40,6 +40,8 @@ and the pores should follow.
 - **Topology.** Dynamic detail and rebalancing of chunks do nothing while levels exist.
   Operations that build a new surface return one without levels. The state before is in
   the history, so undo brings the levels back.
+- **Four-sided faces.** The lowest level remembers which edges lie inside four-sided faces.
+  A half of such a face divides into parts of four smaller ones, so every level has them.
 - **Masks.** Every level remembers its mask. A higher level is updated where the mask below
   it changed; other places keep what was painted there.
 
