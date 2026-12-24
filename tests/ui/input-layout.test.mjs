@@ -12,7 +12,7 @@ const source = ts.transpileModule(readFileSync(new URL('../../ui/src/lib/layout.
 function fixture() {
     const layouts = [], capture = [], frames = new Map(), timers = new Map(), microtasks = [];
     let id = 0, observer, rect = { x: 600, y: 40, width: 200, height: 560 };
-    const element = { dataset: { uiRegion: 'brush-panel' }, getBoundingClientRect: () => rect, matches: selector => selector === ':focus-visible' && element.typing, typing: true };
+    const element = { dataset: { uiRegion: 'brush-panel' }, getBoundingClientRect: () => rect, matches: selector => selector.startsWith(':focus-visible') && element.typing, typing: true };
     const root = { querySelectorAll: () => [element], contains: item => item === element };
     const window = new EventTarget();
     const document = Object.assign(new EventTarget(), { activeElement: element });

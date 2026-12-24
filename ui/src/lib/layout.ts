@@ -29,9 +29,10 @@ export function setupInputLayout(root: HTMLElement): () => void {
     const focus = () => queueMicrotask(() => {
         if (disposed) return;
         // A control that was only clicked leaves the keyboard to the viewport, so tool
-        // shortcuts keep working. Typing and keyboard navigation claim it.
+        // shortcuts keep working. Typing and keyboard navigation claim it, and so does
+        // an editor with shortcuts of its own.
         const element = document.activeElement;
-        bridge.setUiInputCapture(!!element && element !== root && root.contains(element) && element.matches(':focus-visible'));
+        bridge.setUiInputCapture(!!element && element !== root && root.contains(element) && element.matches(':focus-visible, [data-takes-keys] *'));
     });
     const blur = () => { bridge.setUiInputCapture(false); };
     const observer = new MutationObserver(schedule);

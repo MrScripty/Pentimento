@@ -10,6 +10,7 @@ This directory contains the browser-side interop layer and reusable primitives t
 | `types.ts` | TypeScript mirror of the active Rust IPC contract. |
 | `studio.svelte.ts` | The renderer's last report on brushes, tools and layers, and the commands that change them. |
 | `layers.ts` | One layer model for canvases and objects. |
+| `material-graph.ts` | Node graphs and mask stacks as documents, and every edit of them. |
 | `color.ts`, `brush-values.ts` | Color and value conversions. |
 | `layout.ts` | Reports the interface's rectangles and keyboard focus to the viewport. |
 | `tooltip.ts`, `menuPosition.ts` | Tooltips and menu placement drawn by the page itself. |
