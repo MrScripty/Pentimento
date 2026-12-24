@@ -11,8 +11,8 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::asset::embedded_asset;
 use bevy::camera::ClearColorConfig;
-use bevy::camera::RenderTarget;
 use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{CameraUpdateSystems, RenderTarget};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
@@ -66,13 +66,19 @@ impl Plugin for OutlinePlugin {
             .add_systems(
                 Update,
                 (
-                    sync_id_camera_transform,
                     sync_id_mirrors,
                     add_selected_to_id_buffer,
                     remove_deselected_from_id_buffer,
                     handle_window_resize,
                 )
                     .chain(),
+            )
+            // After everything that moves the camera, so that outlines do not lag behind.
+            .add_systems(
+                PostUpdate,
+                sync_id_camera_transform
+                    .before(TransformSystems::Propagate)
+                    .before(CameraUpdateSystems),
             );
     }
 }
