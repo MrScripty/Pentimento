@@ -126,7 +126,6 @@ fn entered_history_app() -> App {
     let pipeline = data.pipeline.as_mut().unwrap();
     pipeline.config.tessellation_enabled = false;
     pipeline.config.rebalance_after_stroke = false;
-    drop(data);
     app
 }
 
@@ -1204,8 +1203,8 @@ fn corners<'a>(meshes: impl IntoIterator<Item = &'a Mesh>) -> Vec<[[u32; 5]; 3]>
             panic!("no UVs")
         };
         let indices: Vec<_> = mesh.indices().unwrap().iter().collect();
-        for triangle in indices.chunks_exact(3) {
-            let mut triangle = [triangle[0], triangle[1], triangle[2]].map(|index| {
+        for triangle in indices.as_chunks::<3>().0 {
+            let mut triangle = triangle.map(|index| {
                 let ([x, y, z], [u, v]) = (positions[index], uvs[index]);
                 [x, y, z, u, v].map(f32::to_bits)
             });
@@ -1488,7 +1487,7 @@ fn a_click_leaves_a_mark_and_modifiers_change_only_that_stroke() {
 /// Artists may leave a surface crossing itself, so every later owner of the
 /// object has to accept it: undo, exit, save, open, re-entry and mesh edit.
 #[test]
-fn a_self_intersecting_sculpt_survives_undo_exit_save_open_and_mesh_edit() {
+fn a_self_intersecting_masked_sculpt_survives_undo_exit_save_open_and_mesh_edit() {
     let mut app = project_sculpt_app();
     app.init_resource::<Assets<Image>>()
         .init_resource::<crate::PaintingResource>()
@@ -1550,6 +1549,26 @@ fn a_self_intersecting_sculpt_survives_undo_exit_save_open_and_mesh_edit() {
     let crossed = drag(&mut app, Vec3::Z, Vec3::NEG_Z * 1.5);
     let behind = crossed.raycast(Vec3::NEG_Z * 5., Vec3::Z).unwrap();
     assert!(behind.position.z < -1.2, "{}", behind.position);
+
+    // A mask takes the same way through the asset and the file.
+    let crossed = {
+        let mut data = app.world_mut().resource_mut::<SculptingData>();
+        let data = &mut *data;
+        let pipeline = data.pipeline.as_mut().unwrap();
+        let mesh = data.chunked_mesh.as_mut().unwrap();
+        pipeline.set_brush_preset(BrushPreset::of(sculpting::DeformationType::Mask));
+        let input = BrushInput {
+            position: Vec3::Y,
+            normal: Vec3::Y,
+            pressure: 1.,
+            timestamp_ms: 0,
+        };
+        pipeline.begin_stroke(1, input);
+        assert!(pipeline.process_input(input, mesh).rejected.is_none());
+        assert!(pipeline.end_stroke(mesh).rejected.is_none());
+        assert!(mesh.is_masked());
+        mesh.clone()
+    };
 
     app.world_mut().write_message(SculptEvent::Exit);
     app.update();

@@ -86,9 +86,9 @@ fn an_open_sheet_keeps_its_border_when_subdivided() {
 #[test]
 fn a_remesh_is_closed_even_and_joins_overlapping_parts() {
     // Two overlapping balls and one that lies completely inside.
-    let mut mesh = Mesh::from(Sphere::new(1.0).mesh().uv(64, 32));
+    let mut mesh = Sphere::new(1.0).mesh().uv(64, 32);
     for (at, size) in [(Vec3::X * 1.2, 0.8), (Vec3::ZERO, 0.4)] {
-        let other = Mesh::from(Sphere::new(size).mesh().uv(48, 24)).translated_by(at);
+        let other = Sphere::new(size).mesh().uv(48, 24).translated_by(at);
         mesh.merge(&other).unwrap();
     }
     let mesh = import(mesh);
@@ -132,7 +132,7 @@ fn a_remesh_is_closed_even_and_joins_overlapping_parts() {
 
 #[test]
 fn remeshing_closes_openings_and_survives_any_shape() {
-    let mut open = Mesh::from(Sphere::new(1.0).mesh().uv(32, 16));
+    let mut open = Sphere::new(1.0).mesh().uv(32, 16);
     let Some(bevy::mesh::Indices::U32(indices)) = open.indices_mut() else {
         panic!()
     };
