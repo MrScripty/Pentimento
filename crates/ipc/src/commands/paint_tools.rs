@@ -261,6 +261,8 @@ pub enum PaintHeightEdit {
     Scale { factor: f32 },
     /// Radius in pixels.
     Smooth { radius: f32 },
+    /// The detail that the sculpted levels above the shown one add to it.
+    FromSculpt,
     /// Make the layer flat again.
     Clear,
 }

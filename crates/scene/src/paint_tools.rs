@@ -547,6 +547,21 @@ fn operate(world: &mut World, operation: &PaintOperation) -> Result<(), String> 
     Ok(())
 }
 
+/// Height of the sculpted levels above the shown one, for each texel.
+#[cfg(feature = "mesh_painting")]
+fn sculpted_height(
+    world: &World,
+    entity: Entity,
+    atlas: &painting::surface_brush::SurfaceAtlas,
+) -> Result<Vec<f32>, String> {
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::has_finer_levels(world, entity) {
+        return crate::sculpt_mode::finer_height(world, entity, atlas);
+    }
+    let _ = (world, entity, atlas);
+    Err("Add levels in Sculpt, work on the fine ones, then show a lower one.".into())
+}
+
 #[cfg(feature = "mesh_painting")]
 fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<(), String> {
     use painting::uv_layers::{UvLayerOp, UvPaintTarget};
@@ -565,6 +580,12 @@ fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<()
     if let PaintOperation::Resize { size } = operation {
         return crate::uv_layer_scene::resize(world, entity, *size);
     }
+    let sculpted = match operation {
+        PaintOperation::Height {
+            edit: PaintHeightEdit::FromSculpt,
+        } => sculpted_height(world, entity, &atlas)?,
+        _ => Vec::new(),
+    };
     let tools = &world.resource::<crate::PaintMode>().tools;
     let (blend, channels) = (tools.blend(), tools.channels().on_object(linear));
     let mut r = world.resource_mut::<crate::MeshPaintingResource>();
@@ -635,6 +656,7 @@ fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<()
                 PaintHeightEdit::Smooth { radius } if radius.is_finite() => {
                     painting::relief::smooth(&atlas, height, radius.clamp(0.0, 256.0));
                 }
+                PaintHeightEdit::FromSculpt => height.copy_from_slice(&sculpted),
                 PaintHeightEdit::Clear => height.fill(0.0),
                 _ => {}
             })?;

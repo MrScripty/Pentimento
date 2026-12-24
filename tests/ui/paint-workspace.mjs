@@ -152,6 +152,9 @@ try {
     await type('Height of white', 20); await button('Apply').click();
     assert.deepEqual(await operation(), { Height: { edit: { FromColor: { height: 2 } } } });
     await button('Close').click();
+    await page.keyboard.press('Escape');
+    await onObject(stack, { uv_layers: objectLayers(stack, { finer_levels: true }) });
+    await act('Adjust', 'Height from sculpted detail'); assert.deepEqual(await operation(), { Height: { edit: 'FromSculpt' } });
     await act('Adjust', 'Flatten height'); assert.deepEqual(await operation(), { Height: { edit: 'Clear' } });
 
     // Painting a mask offers shades instead of colors.
