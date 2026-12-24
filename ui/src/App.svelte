@@ -12,6 +12,7 @@
     });
 
     let errorMessage = $state('');
+    let modelingErrorSince = 0;
     let projectNotice=$state('');
     let noticeTimer: ReturnType<typeof setTimeout> | undefined;
     let paintNotice: string | null = null;
@@ -30,7 +31,10 @@
         }
     }
 
-    function handleAddMenuKeydown(e: KeyboardEvent) {
+    function handleKeydown(e: KeyboardEvent) {
+        // The renderer enters and leaves mesh edit mode with Tab. Unless a control has the
+        // keyboard already, it must not go to one, which would then take the next keys.
+        if (e.key === 'Tab' && !e.shiftKey && document.activeElement === document.body) e.preventDefault();
         // Shift+A opens the add object menu at last known cursor position
         // Note: key is lowercase 'a' because the Bevy keyboard forwarding uses lowercase letters
         if (e.shiftKey && e.key.toLowerCase() === 'a') {
@@ -51,6 +55,14 @@
                     break;
                 case 'Error':
                     errorMessage = msg.data.message;
+                    modelingErrorSince = msg.data.code === 'mesh_edit' ? performance.now() : 0;
+                    break;
+                case 'ModelingStateChanged':
+                    // The next step makes a refusal outdated, but not the report that comes with it.
+                    if (modelingErrorSince && performance.now() - modelingErrorSince > 500) {
+                        errorMessage = '';
+                        modelingErrorSince = 0;
+                    }
                     break;
                 case 'ProjectOperationFinished':
                     projectNotice=msg.data.success?msg.data.message:'';
@@ -76,7 +88,7 @@
     });
 </script>
 
-<svelte:window onkeydown={handleAddMenuKeydown} onmousemove={handleMousemove} />
+<svelte:window onkeydown={handleKeydown} onmousemove={handleMousemove} />
 
 <div class="app">
     <Toolbar {renderStats} mode={editMode} />
