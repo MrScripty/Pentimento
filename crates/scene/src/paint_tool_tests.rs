@@ -237,6 +237,36 @@ fn painted_material_is_shown_undone_and_saved() {
 }
 
 #[test]
+fn later_strokes_reach_every_texture_an_object_shows() {
+    use crate::painting_system::DirtyTileUploadBuffer;
+    let mut f = Fixture::painting();
+    f.command(PaintCommand::SetMaterial {
+        material: PaintMaterial {
+            color: true,
+            roughness: Some(0.2),
+            height: Some(3.0),
+            ..default()
+        },
+    });
+    // The first stroke makes the textures; the second one only patches them, and
+    // those patches must stay until the renderer has taken them.
+    f.click(400.0);
+    f.settle();
+    f.click(600.0);
+    f.settle();
+    let material = f.material();
+    for (kind, image) in [
+        ("color", material.base_color_texture),
+        ("roughness", material.metallic_roughness_texture),
+        ("height", material.normal_map_texture),
+    ] {
+        let image = image.unwrap().id();
+        let pending = &f.app.world().resource::<DirtyTileUploadBuffer>().canvases;
+        assert!(pending.iter().any(|p| p.image_id == image), "{kind}");
+    }
+}
+
+#[test]
 fn painted_height_shows_as_relief_and_is_undone_saved_and_reworked() {
     let mut f = Fixture::painting();
     let height = |f: &Fixture| {

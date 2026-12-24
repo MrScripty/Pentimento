@@ -691,16 +691,27 @@ pub(crate) fn extract_dirty_tiles(
     canvas_query: Query<(&CanvasPlane, &CanvasTexture)>,
     mut buffer: ResMut<DirtyTileUploadBuffer>,
     mut images: Option<ResMut<Assets<Image>>>,
-    #[cfg(feature = "mesh_painting")] painted_meshes: Query<&crate::MeshPaintTexture>,
+    #[cfg(feature = "mesh_painting")] painted_meshes: Query<(
+        &crate::MeshPaintTexture,
+        Option<&crate::material_paint::PaintedMaterial>,
+        Option<&crate::painted_relief::PaintedRelief>,
+    )>,
 ) {
     let canvas_images: HashSet<_> = canvas_query
         .iter()
         .map(|(_, texture)| texture.image_handle.id())
         .collect();
     let live_images = canvas_images.iter().copied();
-    // Objects painted directly share this uploader.
+    // Objects painted directly share this uploader, for each texture they show.
     #[cfg(feature = "mesh_painting")]
-    let live_images = live_images.chain(painted_meshes.iter().map(|t| t.image_handle.id()));
+    let live_images =
+        live_images.chain(painted_meshes.iter().flat_map(|(color, material, relief)| {
+            let others = [material.map(|m| m.image.id()), relief.map(|r| r.image.id())];
+            others
+                .into_iter()
+                .flatten()
+                .chain([color.image_handle.id()])
+        }));
     let live_images = live_images.collect();
     buffer.settle(&live_images);
 
