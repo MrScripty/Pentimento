@@ -94,7 +94,8 @@ fn index_large_objects(
             continue;
         }
         let mesh = meshes.get(id);
-        let triangles = |mesh: &&Mesh| mesh.indices().map_or(0, |i| i.len() / 3);
+        // Pieces of a sculpt live on the graphics card only and are not picked here.
+        let triangles = |mesh: &&Mesh| mesh.try_indices().map_or(0, |i| i.len() / 3);
         let Some(mesh) = mesh.filter(|mesh| triangles(mesh) > TESTED_DIRECTLY) else {
             if known.is_some() {
                 commands.entity(entity).remove::<SearchTree>();
@@ -283,6 +284,20 @@ mod tests {
         assert_eq!(hit[0].0, object);
         assert!((hit[0].1.depth - 4.0).abs() < 0.05);
         assert!(picks(0.5).is_empty());
+    }
+
+    #[test]
+    fn meshes_that_left_for_the_graphics_card_need_no_search_tree() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>()
+            .add_message::<AssetEvent<Mesh>>()
+            .add_systems(Update, index_large_objects);
+        let mut mesh = Sphere::new(1.0).mesh().uv(400, 200);
+        mesh.take_gpu_data().unwrap();
+        let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+        let piece = app.world_mut().spawn(Mesh3d(handle)).id();
+        app.update();
+        assert!(app.world().get::<SearchTree>(piece).is_none());
     }
 
     #[test]
