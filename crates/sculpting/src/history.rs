@@ -139,6 +139,17 @@ impl<S: HistorySnapshot> SculptHistory<S> {
         }
     }
 
+    /// The state that undoing would restore.
+    pub fn previous(&self) -> Option<&S> {
+        let last = self.cursor.checked_sub(1)?;
+        Some(&self.entries[last].before)
+    }
+
+    /// The state that redoing would restore.
+    pub fn following(&self) -> Option<&S> {
+        self.entries.get(self.cursor).map(|entry| &entry.after)
+    }
+
     /// Check the guard-owned stroke baseline before beginning input. This does
     /// not capture a snapshot or create a second stroke transaction. An empty
     /// history accepts any baseline; the native guard still validates admission.

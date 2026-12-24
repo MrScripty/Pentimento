@@ -32,9 +32,10 @@ pub use commands::{
     PaintHeightEdit, PaintMaterial, PaintOperation, PaintTarget, PaintTargetState, PaintTip,
     PaintTipInfo, PaintTool, PaintToolGroup, PaintToolInfo, PaintToolSettings, SculptAlpha,
     SculptAlphaInfo, SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
-    SculptFilter, SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SculptToolGroup,
-    SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, SurfaceMaskSettings, UvLayerBlendMode,
-    UvLayerCommand, UvLayerInfo, UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
+    SculptFilter, SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation, SculptShading,
+    SculptTool, SculptToolGroup, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
+    SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerPaintTarget,
+    UvLayerState, UvReceiverInfo,
 };
 
 // Input types

@@ -451,7 +451,10 @@ export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMas
     | { Remesh: { faces: number } } | { Decimate: { ratio: number } }
     | { Symmetrize: { axis: SculptAxis; positive: boolean } }
     | { Filter: { filter: SculptFilter; amount: number } };
-export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null }
+/** The shown detail level, counted from 1, and the faces that one more level would have. */
+export interface SculptLevels { current: number; total: number; next_faces: number; max_faces: number }
+export type SculptLevelChange = { Show: { level: number } } | 'Add' | 'DeleteHigher' | 'DeleteLower';
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; levels: SculptLevels }
 export type SculptFalloff = 'Linear' | 'Smooth' | 'Sharp' | 'Constant' | 'Sphere';
 export interface SculptBrushSettings {
     tool: SculptTool;
@@ -495,7 +498,8 @@ export type SculptCommand =
     | { SetShading: { shading: SculptShading } }
     | { SetWireframe: { visible: boolean } }
     | 'ResetTool'
-    | { Operation: { operation: SculptOperation } };
+    | { Operation: { operation: SculptOperation } }
+    | { Level: { change: SculptLevelChange } };
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }
