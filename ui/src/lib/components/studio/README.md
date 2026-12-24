@@ -14,6 +14,7 @@ mesh and mask controls.
 | `PaintOperations.svelte`, `Card.svelte` | Whole-layer fills, adjustments, texture size and export. |
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
+| `SculptLevels.svelte` | Detail levels of the sculpted object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
 | `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
 
