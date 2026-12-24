@@ -853,8 +853,17 @@ type NewProjectionMeshes<'w, 's> = Query<
         &'static MeshMaterial3d<StandardMaterial>,
         PaintStorage,
     ),
-    (Without<ProjectionTarget>, Without<CanvasPlane>),
+    (Without<ProjectionTarget>, Without<CanvasPlane>, Paintable),
 >;
+
+/// Scenery cannot be selected. It hides what lies behind it, but takes no paint
+/// from the canvas, just as strokes in 3D leave it alone.
+#[cfg(all(feature = "selection", feature = "mesh_painting"))]
+type Paintable = Or<(With<crate::Selectable>, With<crate::PaintableMesh>)>;
+#[cfg(all(feature = "selection", not(feature = "mesh_painting")))]
+type Paintable = With<crate::Selectable>;
+#[cfg(not(feature = "selection"))]
+type Paintable = ();
 
 fn register_projection_targets(
     mut commands: Commands,

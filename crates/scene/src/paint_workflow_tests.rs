@@ -412,6 +412,104 @@ fn projection_first_then_direct_paint_keeps_both() {
     assert_eq!(s.color_at(upper), [0, 0, 255, 255]);
 }
 
+/// Objects get layers at their first 3D stroke. A canvas in front of several must
+/// still paint them all, not only the one painted last.
+#[test]
+fn a_canvas_paints_every_object_it_covers() {
+    let mut s = Studio::new();
+    let cube = s.cube;
+    let mut beside = |x: f32| {
+        let world = s.app.world_mut();
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::from_length(0.4));
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        world
+            .spawn((
+                Selectable {
+                    id: format!("beside {x}"),
+                },
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::from_xyz(x, 0., 0.),
+                Visibility::Visible,
+            ))
+            .id()
+    };
+    let (painted, untouched) = (beside(1.2), beside(-1.2));
+    let wall = {
+        let world = s.app.world_mut();
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(10., 10., 0.1));
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        world
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::from_xyz(0., 0., -2.),
+                Visibility::Visible,
+            ))
+            .id()
+    };
+    s.settle();
+    s.send(UiToBevy::SetEditMode {
+        mode: EditMode::Paint,
+    });
+    s.settle();
+    s.paint(PaintCommand::SetBrushSize { size: 10. });
+    s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
+    s.paint(PaintCommand::SetBrushOpacity { opacity: 1. });
+    s.paint(PaintCommand::SetBrushColor {
+        color: [1., 0., 0., 1.],
+    });
+    s.drag(500.);
+    s.drag_through(500., &[875., 881., 887.]);
+    assert_eq!(s.color_at(Vec3::Z * 0.75), [255, 0, 0, 255]);
+    s.cube = painted;
+    assert_eq!(s.color_at(Vec3::Z * 0.2), [255, 0, 0, 255]);
+
+    s.paint(PaintCommand::SetTarget {
+        target: PaintTarget::Canvas,
+    });
+    s.settle();
+    let canvas = s
+        .app
+        .world()
+        .resource::<ActiveCanvasPlane>()
+        .entity
+        .unwrap();
+    s.app
+        .world_mut()
+        .entity_mut(canvas)
+        .insert(Transform::from_xyz(0., 0., 1.5));
+    let id = s.app.world().get::<CanvasPlane>(canvas).unwrap().plane_id;
+    {
+        let mut painting = s.app.world_mut().resource_mut::<PaintingResource>();
+        let layers = &mut painting.get_pipeline_mut(id).unwrap().layers;
+        let layer = layers.active_layer_mut().unwrap();
+        layer.surface.surface_mut().clear([0., 0., 1., 1.]);
+    }
+    s.settle();
+    s.paint(PaintCommand::ProjectToScene);
+    s.settle();
+    for (name, object, front) in [
+        ("first", cube, 0.75),
+        ("last painted", painted, 0.2),
+        ("not painted yet", untouched, 0.2),
+    ] {
+        s.cube = object;
+        assert_eq!(s.color_at(Vec3::Z * front), [0, 0, 255, 255], "{name}");
+        assert_eq!(s.color_at(Vec3::NEG_Z * front), WHITE, "{name}");
+    }
+    s.cube = wall;
+    assert_eq!(s.color_at(Vec3::new(0., 1.5, 0.05)), WHITE, "scenery");
+}
+
 #[test]
 fn paint_mode_opens_ready_to_use_every_time() {
     let mut s = Studio::new();

@@ -9,7 +9,7 @@
 data; [shared UV layers](shared-uv-layers-v3.md) added the shared layer representation and
 appearance owner. PTex rendered painting and persistence remain unsupported.
 
-File → Save, Save As, and Open use absolute local `.pentimento.json` paths in the native editor. The Svelte dialog sends real shared IPC commands and waits for the engine's success or failure receipt. Browser-only previews disable file operations until the native capability handshake. New creates a fresh empty document after explicit confirmation; Export remains disabled.
+File → Save, Save As, and Open use absolute local `.pentimento` paths (older `.pentimento.json` files still open) in the native editor. The Svelte dialog sends real shared IPC commands and waits for the engine's success or failure receipt. Browser-only previews disable file operations until the native capability handshake. New creates a fresh empty document after explicit confirmation; Export remains disabled.
 
 The first canonical format is self-contained UTF-8 JSON with `format: "pentimento-project"` and `version: 1`. It uses the existing scene, mesh, layer, and brush models rather than an asset database. Serialization and parsing preserve finite f32 values exactly, including editable pixel values. Runtime Entity IDs, asset handles, caches, active strokes, replay packets, and undo history are omitted.
 
