@@ -571,6 +571,9 @@ fn sculpt_presets_restart_keep_modes_separate_and_preserve_grab_override() {
     let fixture = Fixture::new();
     let mut world = fixture.world();
     for command in [
+        SculptCommand::SetTool {
+            tool: pentimento_ipc::SculptTool::Crease,
+        },
         SculptCommand::SetRadius { radius: 1.2 },
         SculptCommand::SetStrength { strength: 0.21 },
         SculptCommand::SetHardness { hardness: 0.4 },
@@ -578,9 +581,6 @@ fn sculpt_presets_restart_keep_modes_separate_and_preserve_grab_override() {
             falloff: pentimento_ipc::SculptFalloff::Sharp,
         },
         SculptCommand::SetAutoSmooth { amount: 0.17 },
-        SculptCommand::SetTool {
-            tool: pentimento_ipc::SculptTool::Crease,
-        },
     ] {
         sculpt(&mut world, command);
     }
@@ -654,13 +654,13 @@ fn sculpt_presets_restart_keep_modes_separate_and_preserve_grab_override() {
     assert_eq!((preset.spacing, preset.autosmooth), (0., 0.));
     assert_eq!(
         restarted.resource::<crate::SculptState>().brush_autosmooth,
-        Some(0.17)
+        None
     );
-    // A stored Grab override becomes effective again on a stamped brush.
+    // The first brush gave its settings to its tool.
     sculpt(
         &mut restarted,
         SculptCommand::SetTool {
-            tool: pentimento_ipc::SculptTool::Push,
+            tool: pentimento_ipc::SculptTool::Crease,
         },
     );
     assert_eq!(

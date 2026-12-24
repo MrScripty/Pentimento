@@ -13,6 +13,8 @@ const SAMPLE_STEP: f32 = 0.25;
 const MIN_SAMPLE_PIXELS: f32 = 4.0;
 /// Bounds the work of one pointer event.
 const MAX_SAMPLES: f32 = 32.0;
+/// Longest distance in pixels at which a steadied brush trails behind the cursor.
+const LONGEST_ROPE: f32 = 80.0;
 
 /// World position and unit normal where a ray meets the surface.
 pub(crate) fn pick(
@@ -89,6 +91,9 @@ pub(crate) struct StrokeTrace {
     cursor: Vec2,
     last: Vec3,
     lifted: bool,
+    /// Distance at which the cursor pulls the brush like a rope. It takes the
+    /// tremble out of a line, whatever the rate of the pointer events.
+    rope: f32,
 }
 
 /// One surface sample of a stroke.
@@ -101,17 +106,20 @@ pub(crate) struct StrokeSample {
 }
 
 impl StrokeTrace {
-    pub fn new(stroke_id: u64, cursor: Vec2, hit: Vec3, grab: bool) -> Self {
+    /// `steady` from 0 to 1 is the length of the rope between cursor and brush.
+    pub fn new(stroke_id: u64, cursor: Vec2, hit: Vec3, grab: bool, steady: f32) -> Self {
         Self {
             stroke_id,
             grabbed: grab.then_some(hit),
             cursor,
             last: hit,
             lifted: false,
+            rope: if grab { 0.0 } else { steady * LONGEST_ROPE },
         }
     }
 
-    /// Cursor positions to sample on the way to `cursor`, ending there.
+    /// Positions to sample on the way to `cursor`, ending there or at the end of
+    /// the rope.
     pub fn path(
         &self,
         cursor: Vec2,
@@ -124,9 +132,17 @@ impl StrokeTrace {
             None => view.sample_pixels(self.last, radius),
         };
         let from = self.cursor;
-        let count = (from.distance(cursor) / step)
-            .ceil()
-            .clamp(1.0, MAX_SAMPLES) as u32;
+        let pulled = from.distance(cursor) - self.rope;
+        let cursor = match self.rope > 0.0 {
+            true => from.move_towards(cursor, pulled.max(0.0)),
+            false => cursor,
+        };
+        let count = match self.rope > 0.0 && pulled <= 0.0 {
+            true => 0,
+            false => (from.distance(cursor) / step)
+                .ceil()
+                .clamp(1.0, MAX_SAMPLES) as u32,
+        };
         (1..=count).map(move |i| from.lerp(cursor, i as f32 / count as f32))
     }
 

@@ -6,6 +6,7 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::alpha::Alpha;
 use crate::types::{DeformationType, SculptDab, SculptStrokeHeader, SculptStrokePacket};
 
 /// Falloff curve for brush influence.
@@ -98,6 +99,12 @@ pub struct BrushPreset {
     /// fraction of the radius. The falloff curve only applies beyond this zone.
     #[serde(default = "default_hardness")]
     pub hardness: f32,
+    /// Leave surfaces alone that face away from the brush.
+    #[serde(default)]
+    pub front_faces_only: bool,
+    /// Relief stamped by the brush.
+    #[serde(default)]
+    pub alpha: Alpha,
 }
 
 fn default_autosmooth() -> f32 {
@@ -121,11 +128,94 @@ impl Default for BrushPreset {
             spacing: 0.25,
             autosmooth: 0.5,
             hardness: 0.5,
+            front_faces_only: false,
+            alpha: Alpha::None,
         }
     }
 }
 
 impl BrushPreset {
+    /// Built-in settings of a tool.
+    pub fn of(tool: DeformationType) -> Self {
+        let preset = |name: &str| Self {
+            name: name.into(),
+            deformation_type: tool,
+            ..Default::default()
+        };
+        // Tools that move the surface instead of adding to it keep its detail.
+        let moving = |name: &str| Self {
+            spacing: 0.0,
+            autosmooth: 0.0,
+            hardness: 0.0,
+            strength: 1.0,
+            ..preset(name)
+        };
+        match tool {
+            DeformationType::Push => Self::push(),
+            DeformationType::Pull => Self::pull(),
+            DeformationType::Grab => Self::grab(),
+            DeformationType::Smooth => Self::smooth(),
+            DeformationType::Flatten => Self::flatten(),
+            DeformationType::Inflate => Self::inflate(),
+            DeformationType::Pinch => Self::pinch(),
+            DeformationType::Crease => Self::crease(),
+            DeformationType::DrawSharp => Self {
+                falloff: FalloffCurve::Sharp,
+                spacing: 0.1,
+                autosmooth: 0.0,
+                hardness: 0.0,
+                ..preset("Draw sharp")
+            },
+            DeformationType::Clay => Self {
+                hardness: 0.3,
+                autosmooth: 0.2,
+                ..preset("Clay")
+            },
+            DeformationType::ClayStrips => Self {
+                hardness: 0.7,
+                autosmooth: 0.0,
+                spacing: 0.15,
+                ..preset("Clay strips")
+            },
+            DeformationType::Layer => Self {
+                hardness: 0.6,
+                autosmooth: 0.0,
+                spacing: 0.1,
+                ..preset("Layer")
+            },
+            DeformationType::Blob => Self {
+                autosmooth: 0.2,
+                ..preset("Blob")
+            },
+            DeformationType::Fill => Self {
+                autosmooth: 0.2,
+                ..preset("Fill")
+            },
+            DeformationType::Scrape => Self {
+                autosmooth: 0.2,
+                ..preset("Scrape")
+            },
+            DeformationType::ElasticGrab => moving("Elastic grab"),
+            DeformationType::Thumb => moving("Thumb"),
+            DeformationType::Twist => moving("Twist"),
+            DeformationType::SnakeHook => Self {
+                spacing: 0.1,
+                ..moving("Snake hook")
+            },
+            DeformationType::Nudge => Self {
+                spacing: 0.1,
+                strength: 0.5,
+                ..moving("Nudge")
+            },
+            DeformationType::Mask => Self {
+                spacing: 0.1,
+                autosmooth: 0.0,
+                strength: 1.0,
+                ..preset("Mask")
+            },
+        }
+    }
+
     /// Create a push brush preset.
     pub fn push() -> Self {
         Self {
@@ -297,18 +387,25 @@ impl StrokeState {
 pub struct StrokeModifiers {
     /// Reverse the tool: carve instead of raise, spread instead of gather.
     pub invert: bool,
-    /// Smooth with the current radius and strength instead of using the tool.
+    /// Smooth with the current radius and strength instead of using the tool. The
+    /// Mask tool smooths the mask.
     pub smooth: bool,
 }
 
 /// Packet header flag of a stroke made with a reversed tool.
 pub const STROKE_FLAG_INVERTED: u8 = 1;
+/// Packet header flag of a stroke that smoothed the mask.
+pub const STROKE_FLAG_SMOOTH_MASK: u8 = 2;
+/// Packet header flag of a stroke mirrored across the X axis. Y and Z follow.
+pub const STROKE_FLAG_MIRROR_X: u8 = 4;
 
 /// Sculpt brush engine for generating dabs from input.
 #[derive(Debug)]
 pub struct SculptBrushEngine {
     /// Current brush preset
     pub preset: BrushPreset,
+    /// Object axes across which strokes are mirrored.
+    pub symmetry: [bool; 3],
     /// Active stroke state (None if not stroking)
     active_stroke: Option<StrokeState>,
     /// Replaces `preset` for the active stroke while a modifier overrides it.
@@ -325,6 +422,7 @@ impl Default for SculptBrushEngine {
     fn default() -> Self {
         Self {
             preset: BrushPreset::default(),
+            symmetry: [false; 3],
             active_stroke: None,
             stroke_preset: None,
             stroke_flags: 0,
@@ -341,6 +439,11 @@ impl SculptBrushEngine {
             preset,
             ..Default::default()
         }
+    }
+
+    /// Mirror axes of the active stroke, which keeps those it began with.
+    pub(crate) fn stroke_symmetry(&self) -> [bool; 3] {
+        std::array::from_fn(|axis| self.stroke_flags & (STROKE_FLAG_MIRROR_X << axis) != 0)
     }
 
     /// Check if a stroke is currently active.
@@ -364,16 +467,23 @@ impl SculptBrushEngine {
     ) -> u64 {
         let stroke_id = self.next_stroke_id;
         self.next_stroke_id += 1;
-        self.stroke_flags = if modifiers.invert {
-            STROKE_FLAG_INVERTED
-        } else {
-            0
-        };
         let preset = &self.preset;
-        self.stroke_preset = if modifiers.smooth {
+        let masking = preset.deformation_type == DeformationType::Mask;
+        self.stroke_flags = 0;
+        for (set, flag) in [
+            (modifiers.invert, STROKE_FLAG_INVERTED),
+            (modifiers.smooth && masking, STROKE_FLAG_SMOOTH_MASK),
+            (self.symmetry[0], STROKE_FLAG_MIRROR_X),
+            (self.symmetry[1], STROKE_FLAG_MIRROR_X << 1),
+            (self.symmetry[2], STROKE_FLAG_MIRROR_X << 2),
+        ] {
+            self.stroke_flags |= if set { flag } else { 0 };
+        }
+        self.stroke_preset = if modifiers.smooth && !masking {
             Some(BrushPreset {
                 deformation_type: DeformationType::Smooth,
                 autosmooth: 0.0,
+                alpha: Alpha::None,
                 // Grab has no spacing of its own.
                 spacing: if preset.spacing > 0.0 {
                     preset.spacing
@@ -384,11 +494,9 @@ impl SculptBrushEngine {
             })
         } else {
             // Grabbed geometry follows the cursor itself, not dabs behind it.
-            (preset.deformation_type == DeformationType::Grab && preset.spacing > 0.0).then(|| {
-                BrushPreset {
-                    spacing: 0.0,
-                    ..preset.clone()
-                }
+            (preset.deformation_type.is_anchored() && preset.spacing > 0.0).then(|| BrushPreset {
+                spacing: 0.0,
+                ..preset.clone()
             })
         };
 
@@ -725,9 +833,11 @@ mod tests {
 
     #[test]
     fn test_effective_radius_with_pressure() {
-        let mut preset = BrushPreset::default();
-        preset.radius = 1.0;
-        preset.pressure_affects_radius = true;
+        let preset = BrushPreset {
+            radius: 1.0,
+            pressure_affects_radius: true,
+            ..BrushPreset::default()
+        };
 
         // At pressure 0.0, radius should be 0.5
         assert!((preset.effective_radius(0.0) - 0.5).abs() < 0.001);

@@ -12,14 +12,18 @@
 use crate::brush::{BrushInput, BrushPreset, DabResult, SculptBrushEngine, StrokeModifiers};
 use crate::budget::VertexBudget;
 use crate::chunking::{Aabb, ChunkId, ChunkedMesh, rebalance_touched};
-use crate::deformation::{DabInfo, autosmooth_step, displace, smooth_steps};
+use crate::deformation::{
+    DabInfo, autosmooth_step, displace, drag, paint_mask, perpendicular, raise_layer, smooth_steps,
+};
 use crate::history::{HistoryError, HistorySnapshot, HistoryStatus, RecordOutcome, SculptHistory};
+use crate::influence::{influence, reach};
 use crate::normals::{Moved, refresh_normals};
-use crate::region::{Neighbors, Region};
+use crate::region::{Neighbors, Region, Sample};
 use crate::safety::{SafetyError, validate_sculpt_surface, validate_since};
 use crate::tessellation::{ScreenSpaceConfig, TessellationStats, refine_region};
 use crate::types::{DeformationType, SculptStrokePacket, TessellationConfig};
-use glam::Vec3;
+use glam::{BVec3, Vec3};
+use rayon::prelude::*;
 use std::collections::BTreeSet;
 
 /// Result of processing one input through the pipeline.
@@ -102,8 +106,19 @@ impl SculptSnapshot {
     }
 }
 
-/// Rings over which Inflate averages normals.
-const INFLATE_NORMAL_RINGS: usize = 2;
+/// Step along the surface toward the neighbor mean after each Inflate dab. It
+/// spreads the vertices over the growing surface, which would fold otherwise.
+const INFLATE_RELAX: f32 = 0.5;
+/// Cosine of the largest angle between a face and the surface around its corners
+/// after swelling. Every edge folded by more than 120 degrees has a face beyond it;
+/// the corners of a box do not.
+const CRUMPLED: f32 = 0.5;
+/// Most smoothing passes over crumpled places after one dab.
+const UNFOLD_PASSES: usize = 8;
+/// Distance from a mirror plane, in brush radii, up to which a vertex lies on it.
+const ON_PLANE: f32 = 1e-4;
+/// Angle of the Twist tool for a drag of one brush radius across the screen.
+const TWIST_PER_RADIUS: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Everything needed to undo an unfinished stroke.
 #[derive(Debug)]
@@ -118,6 +133,8 @@ struct ActiveStroke {
     mesh_id: u32,
     start: BrushInput,
     invert: bool,
+    /// Smooth the mask instead of painting it.
+    smooth_mask: bool,
     /// The press has not produced its dab yet.
     pressed: bool,
     /// Taken by the first input, which is also the first to see the mesh.
@@ -127,15 +144,30 @@ struct ActiveStroke {
     touched: BTreeSet<ChunkId>,
     chunks_split: usize,
     last_dab: Option<Vec3>,
-    /// The vertices picked up by Grab with their original positions.
-    grab: Option<Grab>,
+    /// Length of the stroke up to the last dab.
+    travelled: f32,
+    /// The vertices picked up by an anchored tool.
+    drag: Option<Drag>,
 }
 
+/// The area an anchored tool holds since the press.
 #[derive(Debug)]
-struct Grab {
+struct Drag {
     region: Region,
+    on_planes: Vec<(u32, BVec3)>,
     origins: Vec<Vec3>,
-    dab: DabInfo,
+    /// The press and its mirror images, with their influence on each sample.
+    dabs: Vec<(DabInfo, Vec<f32>)>,
+}
+
+impl Drag {
+    /// Where the held areas are now.
+    fn spheres(&self) -> Vec<(Vec3, f32)> {
+        let areas = self.dabs.iter();
+        areas
+            .filter_map(|(_, weights)| self.region.bounding_sphere(weights))
+            .collect()
+    }
 }
 
 /// The sculpting pipeline orchestrates brush → tessellate → deform → history.
@@ -233,13 +265,16 @@ impl SculptingPipeline {
             mesh_id,
             start: input,
             invert: modifiers.invert,
+            smooth_mask: modifiers.smooth
+                && self.brush_engine.preset.deformation_type == DeformationType::Mask,
             pressed: false,
             checkpoint: None,
             rejected: None,
             touched: BTreeSet::new(),
             chunks_split: 0,
             last_dab: None,
-            grab: None,
+            travelled: 0.0,
+            drag: None,
         });
         self.brush_engine
             .begin_stroke_with(mesh_id, input, modifiers)
@@ -296,8 +331,8 @@ impl SculptingPipeline {
         let mut result = DabProcessResult::default();
         let mut affected = BTreeSet::new();
         for dab in dabs {
-            if self.stroke_tool() == DeformationType::Grab {
-                self.apply_grab(&dab, mesh, &mut result, &mut affected);
+            if self.stroke_tool().is_anchored() {
+                self.apply_drag(&dab, mesh, &mut result, &mut affected);
             } else {
                 self.apply_dab(&dab, mesh, &mut result, &mut affected);
             }
@@ -361,39 +396,78 @@ impl SculptingPipeline {
         }
     }
 
+    /// Describe a dab. A stroke that did not move yet has no direction.
     fn dab_info(&self, dab: &DabResult) -> DabInfo {
         let state = self.active.as_ref();
+        let step = state
+            .and_then(|state| state.last_dab)
+            .map_or(Vec3::ZERO, |last| dab.position - last);
         DabInfo {
             position: dab.position,
             normal: dab.normal,
             radius: dab.radius,
             strength: dab.strength,
             spacing: self.brush_engine.stroke_preset().spacing,
-            direction: state
-                .and_then(|state| state.last_dab)
-                .and_then(|last| (dab.position - last).try_normalize()),
+            direction: step.try_normalize(),
+            step,
+            travelled: state.map_or(0.0, |state| state.travelled),
+            frame: [Vec3::ZERO; 2],
             invert: state.is_some_and(|state| state.invert),
         }
+        .orient()
     }
 
-    fn gather(&self, mesh: &ChunkedMesh, dab: &DabInfo) -> Region {
-        let preset = self.brush_engine.stroke_preset();
-        let (falloff, hardness) = (preset.falloff, preset.hardness);
-        let limit = dab.radius * dab.radius;
-        let mut region = Region::gather(mesh, &[(dab.position, dab.radius)], |position| {
-            let distance_squared = position.distance_squared(dab.position);
-            if distance_squared > limit {
-                return 0.0;
-            }
-            falloff.evaluate_with_hardness(distance_squared.sqrt() / dab.radius, hardness)
-        });
-        for sample in &mut region.samples {
-            sample.weight *= 1.0 - sample.mask;
+    /// A dab and its mirror images across the symmetry axes.
+    fn images(&self, dab: DabInfo) -> Vec<DabInfo> {
+        let mirror = self.brush_engine.stroke_symmetry();
+        (0..8)
+            .filter(|image| (0..3).all(|axis| image >> axis & 1 == 0 || mirror[axis]))
+            .map(|image| {
+                let sign = |axis: usize| if image >> axis & 1 == 1 { -1.0 } else { 1.0 };
+                dab.mirrored(Vec3::new(sign(0), sign(1), sign(2)))
+            })
+            .collect()
+    }
+
+    /// Samples on a mirror plane with the axes across which they must not move, so
+    /// the middle of a symmetric model stays where it is.
+    fn on_mirror_planes(&self, region: &Region, radius: f32) -> Vec<(u32, BVec3)> {
+        let mirror = BVec3::from_array(self.brush_engine.stroke_symmetry());
+        if !mirror.any() {
+            return Vec::new();
         }
-        region
+        let near = Vec3::splat(radius * ON_PLANE);
+        let samples = region.samples.iter().enumerate();
+        let on = samples.map(|(i, s)| (i as u32, s.position.abs().cmple(near) & mirror));
+        on.filter(|(_, axes)| axes.any()).collect()
     }
 
-    /// Apply one dab of any tool except Grab.
+    /// The vertices under the dabs, weighted by their strongest dab.
+    fn gather(&self, mesh: &ChunkedMesh, dabs: &[DabInfo]) -> Region {
+        let preset = self.brush_engine.stroke_preset();
+        let masking = preset.deformation_type == DeformationType::Mask;
+        let reach = reach(preset.deformation_type);
+        let spheres: Vec<_> = dabs
+            .iter()
+            .map(|dab| (dab.position, dab.radius * reach))
+            .collect();
+        Region::gather(mesh, &spheres, |position, normal, mask| {
+            let weights = dabs
+                .iter()
+                .map(|dab| influence(preset, dab, position, normal));
+            weights.fold(0.0, f32::max) * if masking { 1.0 } else { 1.0 - mask }
+        })
+    }
+
+    /// Influence of one of several dabs on every sample of their region.
+    fn weigh(&self, dab: &DabInfo, samples: &[Sample]) -> Vec<f32> {
+        let preset = self.brush_engine.stroke_preset();
+        let samples = samples.par_iter().with_min_len(4096);
+        let weigh = |s: &Sample| influence(preset, dab, s.position, s.normal) * (1.0 - s.mask);
+        samples.map(weigh).collect()
+    }
+
+    /// Apply one dab of any tool that is not anchored.
     fn apply_dab(
         &mut self,
         dab: &DabResult,
@@ -401,35 +475,75 @@ impl SculptingPipeline {
         result: &mut DabProcessResult,
         affected: &mut BTreeSet<ChunkId>,
     ) {
-        let info = self.dab_info(dab);
+        let mut info = self.dab_info(dab);
+        let tool = self.stroke_tool();
         if let Some(state) = &mut self.active {
             state.last_dab = Some(dab.position);
+            state.travelled += info.step.length();
+            info.travelled = state.travelled;
+        }
+        let follows = matches!(tool, DeformationType::SnakeHook | DeformationType::Nudge);
+        if follows {
+            // Take the surface from where the brush was.
+            info.position -= info.step;
         }
         // A dab without effect must not change the topology either.
-        if !(info.radius > 0.0 && info.radius.is_finite() && info.strength > 0.0) {
+        if !(info.radius > 0.0 && info.radius.is_finite() && info.strength > 0.0)
+            || (follows && info.step == Vec3::ZERO)
+        {
             return;
         }
-        self.refine(mesh, info.position, info.radius, result, affected);
-        let mut region = self.gather(mesh, &info);
+        let dabs = self.images(info);
+        if tool != DeformationType::Mask {
+            for dab in &dabs {
+                self.refine(mesh, dab.position, dab.radius, result, affected);
+            }
+        }
+        let mut region = self.gather(mesh, &dabs);
         if region.is_empty() {
             return;
         }
-        let tool = self.stroke_tool();
-        let autosmooth = autosmooth_step(&info, self.brush_engine.stroke_preset().autosmooth);
-        let by_ring = matches!(tool, DeformationType::Inflate | DeformationType::Smooth);
-        let neighbors = (by_ring || autosmooth > 0.0).then(|| region.neighbors(mesh));
-        if let (DeformationType::Inflate, Some(neighbors)) = (tool, &neighbors) {
-            // Moving along each vertex's own normal amplifies any unevenness from
-            // dab to dab until the surface crumples.
-            region.average_normals(neighbors, INFLATE_NORMAL_RINGS);
+        let on_planes = self.on_mirror_planes(&region, info.radius);
+        if tool == DeformationType::Mask {
+            self.apply_mask(&info, &mut region, mesh, result, affected);
+            return;
         }
-        if let Some(targets) = displace(tool, &info, &region.samples) {
+        let autosmooth = autosmooth_step(&info, self.brush_engine.stroke_preset().autosmooth);
+        let by_ring = matches!(
+            tool,
+            DeformationType::Inflate | DeformationType::Blob | DeformationType::Smooth
+        );
+        let neighbors = (by_ring || autosmooth > 0.0).then(|| region.neighbors(mesh));
+        let layer = tool == DeformationType::Layer;
+        if layer {
+            let raised = self.combine(&region, &dabs, |dab, samples| {
+                Some(
+                    raise_layer(dab, samples)
+                        .into_iter()
+                        .map(|(p, _)| p)
+                        .collect(),
+                )
+            });
+            let full = raise_layer(&info, &region.samples);
+            region.place(&raised.unwrap_or_default());
+            for (sample, (_, height)) in region.samples.iter_mut().zip(full) {
+                sample.layer = height;
+            }
+        } else if let Some(targets) =
+            self.combine(&region, &dabs, |dab, samples| displace(tool, dab, samples))
+        {
             region.place(&targets);
         }
         if let Some(neighbors) = &neighbors {
-            if tool == DeformationType::Smooth {
-                let (passes, step) = smooth_steps(&info);
-                smooth(&mut region, neighbors, passes, step);
+            match tool {
+                DeformationType::Smooth => {
+                    let (passes, step) = smooth_steps(&info);
+                    smooth(&mut region, neighbors, passes, step);
+                }
+                DeformationType::Inflate => {
+                    relax(&mut region, neighbors, INFLATE_RELAX);
+                }
+                _ => {}
             }
             smooth(
                 &mut region,
@@ -438,16 +552,91 @@ impl SculptingPipeline {
                 autosmooth,
             );
         }
+        if let (DeformationType::Inflate | DeformationType::Blob, Some(neighbors)) =
+            (tool, &neighbors)
+        {
+            unfold(&mut region, neighbors, mesh);
+        }
+        pin(&mut region, &on_planes);
         let (moved, chunks) = region.write(mesh);
+        if layer {
+            region.write_layers(mesh);
+        }
         result.vertices_modified += moved;
         affected.extend(chunks);
     }
 
-    /// Move the vertices picked up at the press by the drag since the press.
+    /// Targets of all mirror images together.
+    ///
+    /// Every image sees the same surface. Where images overlap, the displacements
+    /// are averaged by influence, so nothing moves twice, and a vertex on the
+    /// mirror plane, which its images pull equally to both sides, stays on it.
+    fn combine(
+        &self,
+        region: &Region,
+        dabs: &[DabInfo],
+        displace: impl Fn(&DabInfo, &[Sample]) -> Option<Vec<Vec3>>,
+    ) -> Option<Vec<Vec3>> {
+        let [first, rest @ ..] = dabs else {
+            return None;
+        };
+        if rest.is_empty() {
+            return displace(first, &region.samples);
+        }
+        let mut samples = region.samples.clone();
+        let mut sums = vec![(Vec3::ZERO, 0.0f32); samples.len()];
+        for dab in dabs {
+            let weights = self.weigh(dab, &region.samples);
+            for (sample, weight) in samples.iter_mut().zip(&weights) {
+                sample.weight = *weight;
+            }
+            let targets = displace(dab, &samples)?;
+            for (((sum, total), target), sample) in sums.iter_mut().zip(targets).zip(&samples) {
+                *sum += (target - sample.position) * sample.weight;
+                *total += sample.weight;
+            }
+        }
+        let averages = region
+            .samples
+            .iter()
+            .zip(sums)
+            .map(|(sample, (sum, total))| {
+                sample.position + if total > 0.0 { sum / total } else { Vec3::ZERO }
+            });
+        Some(averages.collect())
+    }
+
+    fn apply_mask(
+        &self,
+        dab: &DabInfo,
+        region: &mut Region,
+        mesh: &mut ChunkedMesh,
+        result: &mut DabProcessResult,
+        affected: &mut BTreeSet<ChunkId>,
+    ) {
+        if self.active.as_ref().is_some_and(|state| state.smooth_mask) {
+            let neighbors = region.neighbors(mesh);
+            let (passes, step) = smooth_steps(dab);
+            for _ in 0..passes {
+                let means = region.neighbor_masks(&neighbors);
+                for (sample, mean) in region.samples.iter_mut().zip(means) {
+                    sample.mask += (mean - sample.mask) * (step * sample.weight);
+                }
+            }
+        } else {
+            let samples = region.samples.par_iter_mut().with_min_len(4096);
+            samples.for_each(|sample| sample.mask = paint_mask(dab, sample));
+        }
+        let (changed, chunks) = region.write_masks(mesh);
+        result.vertices_modified += changed;
+        affected.extend(chunks);
+    }
+
+    /// Move the area picked up at the press by the drag since the press.
     ///
     /// Every input sets positions from the originals, so the result depends only
     /// on where the cursor is, never on how many inputs led there.
-    fn apply_grab(
+    fn apply_drag(
         &mut self,
         dab: &DabResult,
         mesh: &mut ChunkedMesh,
@@ -458,47 +647,104 @@ impl SculptingPipeline {
             return;
         };
         let start = state.start;
-        let drag = dab.position - start.position;
-        let mut grab = match state.grab.take() {
-            Some(grab) => grab,
+        let step = dab.position - start.position;
+        let mut held = match state.drag.take() {
+            Some(held) => held,
             // Refining at a press which never moves would record an invisible edit.
-            None if drag == Vec3::ZERO => return,
+            None if step == Vec3::ZERO => return,
             None => {
                 let info = DabInfo {
                     position: start.position,
-                    normal: start.normal,
+                    normal: start.normal.normalize_or(Vec3::Y),
                     ..self.dab_info(dab)
                 };
                 if !(info.radius > 0.0 && info.radius.is_finite() && info.strength > 0.0) {
                     return;
                 }
-                self.refine(mesh, info.position, info.radius, result, affected);
-                let region = self.gather(mesh, &info);
-                Grab {
+                let dabs = self.images(info);
+                for dab in &dabs {
+                    self.refine(mesh, dab.position, dab.radius, result, affected);
+                }
+                let region = self.gather(mesh, &dabs);
+                Drag {
+                    on_planes: self.on_mirror_planes(&region, info.radius),
                     origins: region.samples.iter().map(|s| s.position).collect(),
+                    dabs: dabs
+                        .into_iter()
+                        .map(|dab| (dab, self.weigh(&dab, &region.samples)))
+                        .collect(),
                     region,
-                    dab: info,
                 }
             }
         };
-        let strength = grab.dab.strength.clamp(0.0, 1.0);
-        let targets: Vec<_> = grab
-            .origins
-            .iter()
-            .zip(&grab.region.samples)
-            .map(|(origin, sample)| *origin + drag * (sample.weight * strength))
-            .collect();
-        grab.region.place(&targets);
-        let autosmooth = autosmooth_step(&grab.dab, self.brush_engine.stroke_preset().autosmooth);
-        if autosmooth > 0.0 {
-            let neighbors = grab.region.neighbors(mesh);
-            smooth(&mut grab.region, &neighbors, 1, autosmooth);
+        let tool = self.stroke_tool();
+        let invert = self.active.as_ref().is_some_and(|state| state.invert);
+        let turn = self.twist_angle(start.position, dab.position, held.dabs[0].0.radius);
+        let dabs = self.images(DabInfo {
+            step: if invert { -step } else { step },
+            ..held.dabs[0].0
+        });
+        for ((held, _), dab) in held.dabs.iter_mut().zip(dabs) {
+            held.step = dab.step;
         }
-        let (moved, chunks) = grab.region.write(mesh);
+        let dabs = &held.dabs;
+        let targets: Vec<_> = held
+            .origins
+            .par_iter()
+            .enumerate()
+            .with_min_len(4096)
+            .map(|(i, &origin)| {
+                let (mut sum, mut total) = (Vec3::ZERO, 0.0);
+                for (image, (dab, weights)) in dabs.iter().enumerate() {
+                    // A mirror image turns the other way.
+                    let mirrored = self.image_is_mirrored(image) != invert;
+                    let turn = if mirrored { -turn } else { turn };
+                    let weight = weights[i];
+                    sum += (drag(tool, dab, origin, weight, turn) - origin) * weight;
+                    total += weight;
+                }
+                origin + if total > 0.0 { sum / total } else { Vec3::ZERO }
+            })
+            .collect();
+        held.region.place(&targets);
+        let autosmooth = autosmooth_step(
+            &held.dabs[0].0,
+            self.brush_engine.stroke_preset().autosmooth,
+        );
+        if autosmooth > 0.0 {
+            let neighbors = held.region.neighbors(mesh);
+            smooth(&mut held.region, &neighbors, 1, autosmooth);
+        }
+        pin(&mut held.region, &held.on_planes);
+        let (moved, chunks) = held.region.write(mesh);
         result.vertices_modified += moved;
         affected.extend(chunks);
         if let Some(state) = &mut self.active {
-            state.grab = Some(grab);
+            state.drag = Some(held);
+        }
+    }
+
+    /// Whether one of [`Self::images`] is mirrored an odd number of times.
+    fn image_is_mirrored(&self, index: usize) -> bool {
+        let axes = self
+            .brush_engine
+            .stroke_symmetry()
+            .iter()
+            .filter(|on| **on)
+            .count();
+        debug_assert!(index < 1 << axes);
+        index.count_ones() % 2 == 1
+    }
+
+    /// Turn for a drag across the screen: to the right is clockwise.
+    fn twist_angle(&self, from: Vec3, to: Vec3, radius: f32) -> f32 {
+        let across = |position| self.screen_config.project_to_screen(position).map(|p| p.0);
+        let scale = self.screen_config.pixels_per_unit(from);
+        match (across(from), across(to), scale) {
+            (Some(from), Some(to), Some(scale)) if scale > 0.0 => {
+                -(to - from) / (scale * radius) * TWIST_PER_RADIUS
+            }
+            _ => 0.0,
         }
     }
 
@@ -534,8 +780,8 @@ impl SculptingPipeline {
 
     fn finish_stroke(&mut self, mesh: &mut ChunkedMesh) -> Result<(usize, usize), SafetyError> {
         // Dragging stretched the grabbed surface; give it back its detail.
-        let grab = self.active.as_mut().and_then(|state| state.grab.take());
-        if let Some((center, radius)) = grab.and_then(|grab| grab.region.bounding_sphere()) {
+        let held = self.active.as_mut().and_then(|state| state.drag.take());
+        for (center, radius) in held.as_ref().map(Drag::spheres).unwrap_or_default() {
             let mut affected = BTreeSet::new();
             self.refine(
                 mesh,
@@ -553,6 +799,14 @@ impl SculptingPipeline {
         };
         let mut merges = 0;
         let touched = std::mem::take(&mut state.touched);
+        // The heights of the Layer tool belong to one stroke.
+        for id in &touched {
+            if let Some(chunk) = mesh.chunks.get_mut(id)
+                && !chunk.mesh.layer.is_empty()
+            {
+                chunk.mesh.layer = Vec::new();
+            }
+        }
         if self.config.rebalance_after_stroke {
             let min_faces = mesh.config.min_faces;
             let rebalanced = rebalance_touched(mesh, min_faces, touched.iter().copied());
@@ -603,7 +857,7 @@ impl SculptingPipeline {
         let mut checkpoint = None;
         if let Some(state) = &mut self.active {
             checkpoint = state.checkpoint.take();
-            state.grab = None;
+            state.drag = None;
             state.rejected = Some(error.clone());
         }
         self.roll_back(mesh, checkpoint);
@@ -649,7 +903,7 @@ impl SculptingPipeline {
         mesh: &mut ChunkedMesh,
         notice: Option<String>,
     ) -> Result<(), SafetyError> {
-        if self.stroke_active() {
+        if self.is_stroke_active() {
             return Err(SafetyError::Topology(
                 "finish or cancel the active stroke before resetting history".into(),
             ));
@@ -680,8 +934,44 @@ impl SculptingPipeline {
         self.budget.update_current(mesh.total_vertex_count());
     }
 
-    pub fn stroke_active(&self) -> bool {
-        self.active.is_some()
+    /// Install the result of an [`crate::Operation`] on the current surface as one
+    /// undo step. The result shares every chunk that did not change.
+    pub fn install(
+        &mut self,
+        mesh: &mut ChunkedMesh,
+        result: ChunkedMesh,
+    ) -> Result<(), SafetyError> {
+        let refuse = |reason: &str| Err(SafetyError::Topology(reason.into()));
+        if self.is_stroke_active() {
+            return refuse("finish or cancel the active stroke first");
+        }
+        let Some(owner) = self.history_owner else {
+            return refuse("no sculpt session");
+        };
+        let before = SculptSnapshot::capture(owner, mesh);
+        if self.history.check_current::<SafetyError>(&before).is_err() {
+            return refuse("history baseline changed outside the sculpt transaction");
+        }
+        validate_since(&result, self.validated.as_ref())?;
+        let after = SculptSnapshot::capture(owner, &result);
+        self.history_notice = None;
+        match self
+            .history
+            .record_accepted(before, after, |_| Ok::<_, SafetyError>(()))
+        {
+            Ok(RecordOutcome::NoChange) => return Ok(()),
+            Ok(RecordOutcome::AcceptedWithoutUndo { .. }) => {
+                self.history_notice = Some(
+                    "This operation exceeds the local history limit and cannot be undone.".into(),
+                );
+            }
+            Ok(RecordOutcome::Recorded { .. }) => {}
+            Err(error) => return refuse(&format!("history acceptance failed: {error:?}")),
+        }
+        replace_mesh(mesh, &result);
+        self.validated = Some(result);
+        self.budget.update_current(mesh.total_vertex_count());
+        Ok(())
     }
 
     /// Active transactions are blocked: callers may explicitly cancel first.
@@ -690,7 +980,7 @@ impl SculptingPipeline {
         mesh: &mut ChunkedMesh,
         redo: bool,
     ) -> Result<bool, HistoryError<SafetyError>> {
-        if self.stroke_active() {
+        if self.is_stroke_active() {
             return Err(HistoryError::Validation(SafetyError::Topology(
                 "finish or cancel the active stroke before history".into(),
             )));
@@ -726,6 +1016,14 @@ impl SculptingPipeline {
     }
 }
 
+/// Put samples back onto the mirror planes they started on.
+fn pin(region: &mut Region, on_planes: &[(u32, BVec3)]) {
+    for &(sample, axes) in on_planes {
+        let position = &mut region.samples[sample as usize].position;
+        *position = Vec3::select(axes, Vec3::ZERO, *position);
+    }
+}
+
 /// Move every sample toward its neighbors' mean, `passes` times.
 fn smooth(region: &mut Region, neighbors: &Neighbors, passes: usize, step: f32) {
     for _ in 0..passes {
@@ -736,6 +1034,36 @@ fn smooth(region: &mut Region, neighbors: &Neighbors, passes: usize, step: f32) 
             .map(|(mean, s)| s.position + (mean - s.position) * (step * s.weight))
             .collect();
         region.place(&targets);
+    }
+}
+
+/// Move every sample toward its neighbors' mean along the surface only.
+fn relax(region: &mut Region, neighbors: &Neighbors, step: f32) {
+    let targets: Vec<_> = region
+        .neighbor_means(neighbors)
+        .into_iter()
+        .zip(&region.samples)
+        .map(|(mean, s)| {
+            s.position + perpendicular(mean - s.position, s.normal) * (step * s.weight)
+        })
+        .collect();
+    region.place(&targets);
+}
+
+/// Smooth the places where a swelling surface turns back on itself. Thin triangles
+/// from refinement start such folds, and every further dab would make them deeper.
+fn unfold(region: &mut Region, neighbors: &Neighbors, mesh: &ChunkedMesh) {
+    let faces = region.faces(mesh);
+    for _ in 0..UNFOLD_PASSES {
+        let crumpled = region.crumpled(&faces, CRUMPLED);
+        if !crumpled.contains(&true) {
+            break;
+        }
+        let means = region.neighbor_means(neighbors);
+        let samples = region.samples.iter_mut().zip(means).zip(crumpled);
+        for ((sample, mean), _) in samples.filter(|(_, crumpled)| *crumpled) {
+            sample.position += (mean - sample.position) * (1.0 - sample.mask);
+        }
     }
 }
 
@@ -981,7 +1309,7 @@ mod native_history_tests {
         pipeline.begin_stroke(7, input(0.));
         pipeline.history_notice = Some("existing notice".into());
         assert!(pipeline.reset_history(7, &mut mesh, None).is_err());
-        assert!(pipeline.stroke_active());
+        assert!(pipeline.is_stroke_active());
         assert_eq!(pipeline.history_status(), status);
         assert_eq!(pipeline.history_notice(), Some("existing notice"));
         assert!(mesh.same_authoritative_state(&before));

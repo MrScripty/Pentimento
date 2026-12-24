@@ -25,6 +25,19 @@ the brush.
 | Grab, large | 130,148 | 0.2 (0.2) | 12 (27) | 1.7 (8.0) | 11 (15) | 11 (28) |
 | Push, refining | 9,947 | 24 (24) | 10 (31) | 0.5 (1.4) | 10 (27) | 10 (13) |
 
+The tools added later, at load 16. Elastic grab reaches three radii, so its small brush
+already moves many vertices.
+
+| Stroke | Vertices per dab | Press | Dab | Render meshes | Finish | Undo |
+| --- | --- | --- | --- | --- | --- | --- |
+| Inflate, small | 5,000 | 4.6 (24) | 4.0 (23) | 0.4 (0.8) | 3.0 (8.0) | 3.4 (11) |
+| Clay strips, small | 12,828 | 1.7 (1.7) | 3.4 (4.5) | 0.4 (0.5) | 2.4 (2.5) | 3.1 (3.2) |
+| Mask, small | 15,022 | 0.7 (0.8) | 1.4 (2.1) | 0.4 (0.7) | 2.7 (3.0) | 3.2 (3.4) |
+| Elastic grab, small | 45,392 | 0.2 (0.2) | 4.6 (15) | 0.7 (2.8) | 3.9 (4.4) | 4.7 (5.3) |
+| Inflate, large | 130,079 | 29 (42) | 36 (54) | 1.6 (6.3) | 18 (24) | 14 (16) |
+| Clay strips, large | 377,743 | 34 (47) | 41 (74) | 2.5 (7.0) | 17 (19) | 26 (48) |
+| Mask, large | 391,052 | 10 (11) | 17 (27) | 1.8 (5.7) | 14 (17) | 15 (18) |
+
 The engine before chunks were rewritten, on 5,013,120 faces with a brush that moved 16,000
 vertices, at load 30: the first dab took 2,433, later dabs 62, the finish 28 to 172, and
 undo 268.

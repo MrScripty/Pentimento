@@ -26,6 +26,12 @@ impl Moved {
     }
 }
 
+/// Share of a triangle in the normal of each of its corners.
+pub(crate) fn face_shares(at: [Vec3; 3]) -> [Vec3; 3] {
+    let normal = area_normal(at).normalize_or_zero();
+    [0, 1, 2].map(|i| corner_weighted(normal, at[i], at[(i + 1) % 3], at[(i + 2) % 3]))
+}
+
 /// Sum of the corner-weighted face normals around every marked vertex, counting
 /// the faces of this surface only. The f64 sums of f32 terms do not depend on the
 /// order of the faces.
@@ -36,11 +42,9 @@ fn corner_sums(mesh: &TriMesh, marked: &[bool]) -> Vec<DVec3> {
             continue;
         }
         let at = corners.map(|v| mesh.positions()[v as usize]);
-        let normal = area_normal(at).normalize_or_zero();
-        for i in 0..3 {
-            if marked[corners[i] as usize] {
-                let share = corner_weighted(normal, at[i], at[(i + 1) % 3], at[(i + 2) % 3]);
-                sums[corners[i] as usize] += share.as_dvec3();
+        for (&corner, share) in corners.iter().zip(face_shares(at)) {
+            if marked[corner as usize] {
+                sums[corner as usize] += share.as_dvec3();
             }
         }
     }

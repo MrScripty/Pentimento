@@ -9,7 +9,7 @@
 
 use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk};
 use crate::normals::{Moved, refresh_normals};
-use crate::trimesh::prev;
+use crate::trimesh::{area_normal, prev};
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -48,8 +48,11 @@ pub(crate) struct Region {
 /// Marks a neighbor outside the region.
 const OUTSIDE: u32 = 1 << 31;
 
-/// A sample of the region, or position and normal of a vertex outside.
-type Neighbor = Result<u32, (Vec3, Vec3)>;
+/// Position, normal and mask of a vertex.
+type Point = (Vec3, Vec3, f32);
+
+/// A sample of the region, or a vertex outside.
+type Neighbor = Result<u32, Point>;
 
 /// One-ring neighbors of the samples of one part.
 #[derive(Debug, Default)]
@@ -58,11 +61,23 @@ struct PartNeighbors {
     ends: Vec<u32>,
     /// A sample of the region, or `OUTSIDE` plus an index into `outside`.
     items: Vec<u32>,
-    outside: Vec<(Vec3, Vec3)>,
+    outside: Vec<Point>,
 }
 
 /// One-ring neighbors of every sample.
 pub(crate) struct Neighbors(Vec<PartNeighbors>);
+
+/// The faces of one part that touch a sample.
+#[derive(Debug, Default)]
+struct PartFaces {
+    /// Corners: a sample of the region, or `OUTSIDE` plus an index into `outside`.
+    corners: Vec<[u32; 3]>,
+    /// Position and normal.
+    outside: Vec<(Vec3, Vec3)>,
+}
+
+/// Every face that touches a sample, once.
+pub(crate) struct Faces(Vec<PartFaces>);
 
 /// An edge at a vertex between chunks, as seen from one of them.
 struct SeamEdge {
@@ -75,12 +90,12 @@ struct SeamEdge {
 }
 
 impl Region {
-    /// Collect the vertices for which `weight` is positive among the chunks that
-    /// reach into any of the spheres `(center, radius)`.
+    /// Collect the vertices for which `weight` of position, normal and mask is
+    /// positive among the chunks that reach into any of the spheres `(center, radius)`.
     pub fn gather(
         mesh: &ChunkedMesh,
         spheres: &[(Vec3, f32)],
-        weight: impl Fn(Vec3) -> f32 + Sync,
+        weight: impl Fn(Vec3, Vec3, f32) -> f32 + Sync,
     ) -> Self {
         let chunks: Vec<_> = mesh
             .chunks
@@ -97,7 +112,8 @@ impl Region {
                 let mesh = &chunk.mesh;
                 let (mut vertices, mut samples, mut copies) = <Found>::default();
                 for (vertex, &position) in mesh.positions.iter().enumerate() {
-                    let weight = weight(position);
+                    let (normal, mask) = (mesh.normals[vertex], mesh.mask(vertex as u32));
+                    let weight = weight(position, normal, mask);
                     if weight <= 0.0 || !chunk.owns(vertex as u32) {
                         continue;
                     }
@@ -105,9 +121,9 @@ impl Region {
                     vertices.push(vertex as u32);
                     samples.push(Sample {
                         position,
-                        normal: mesh.normals[vertex],
+                        normal,
                         weight,
-                        mask: mesh.mask(vertex as u32),
+                        mask,
                         layer: mesh.layer.get(vertex).copied().unwrap_or(0.0),
                     });
                     let peers = chunk.peers(vertex as u32).iter();
@@ -248,29 +264,119 @@ impl Region {
             .sum()
     }
 
+    /// The sample shown by each vertex of the chunks, or `OUTSIDE`, by part.
+    fn shown(&self, mesh: &ChunkedMesh) -> Vec<Vec<u32>> {
+        let parts = self.parts.par_iter().map(|part| {
+            let mut shown = vec![OUTSIDE; mesh.chunks[&part.id].vertex_count()];
+            for (&vertex, sample) in part.vertices.iter().zip(part.samples.clone()) {
+                shown[vertex as usize] = sample as u32;
+            }
+            for &(sample, vertex) in &part.foreign {
+                shown[vertex as usize] = sample;
+            }
+            shown
+        });
+        parts.collect()
+    }
+
+    /// Find the faces around the samples.
+    pub fn faces(&self, mesh: &ChunkedMesh) -> Faces {
+        let parts = self.parts.par_iter().zip(self.shown(mesh));
+        let parts = parts.map(|(part, shown)| {
+            let mesh = &mesh.chunks[&part.id].mesh;
+            let mut faces = PartFaces::default();
+            for corners in &mesh.triangles {
+                let samples = corners.map(|vertex| shown[vertex as usize]);
+                if samples == [OUTSIDE; 3] {
+                    continue;
+                }
+                let mut corner = |i: usize| {
+                    if samples[i] != OUTSIDE {
+                        return samples[i];
+                    }
+                    let vertex = corners[i] as usize;
+                    let outside = (mesh.positions[vertex], mesh.normals[vertex]);
+                    faces.outside.push(outside);
+                    OUTSIDE | (faces.outside.len() as u32 - 1)
+                };
+                let corners = [corner(0), corner(1), corner(2)];
+                faces.corners.push(corners);
+            }
+            faces
+        });
+        Faces(parts.collect())
+    }
+
+    /// Whether each sample has a face that leans away by more than the angle with
+    /// this cosine from the surface around one of its corners.
+    pub fn crumpled(&self, faces: &Faces, cosine: f32) -> Vec<bool> {
+        let normals = faces.0.par_iter().map(|part| {
+            let at = |corner: u32| match corner & OUTSIDE {
+                0 => self.samples[corner as usize].position,
+                _ => part.outside[(corner ^ OUTSIDE) as usize].0,
+            };
+            let normal = |corners: &[u32; 3]| area_normal(corners.map(at)).normalize_or_zero();
+            let normals = part.corners.par_iter().with_min_len(2048).map(normal);
+            normals.collect()
+        });
+        let normals: Vec<Vec<Vec3>> = normals.collect();
+        let inside = |corners: [u32; 3]| {
+            let samples = corners.into_iter().filter(|corner| corner & OUTSIDE == 0);
+            samples.map(|sample| sample as usize)
+        };
+        let mut means = vec![Vec3::ZERO; self.samples.len()];
+        for (part, normals) in faces.0.iter().zip(&normals) {
+            for (corners, normal) in part.corners.iter().zip(normals) {
+                for sample in inside(*corners) {
+                    means[sample] += normal;
+                }
+            }
+        }
+        for mean in &mut means {
+            *mean = mean.normalize_or_zero();
+        }
+        let means = &means;
+        let found = faces
+            .0
+            .par_iter()
+            .zip(&normals)
+            .flat_map_iter(|(part, normals)| {
+                let around = move |corner: u32| match corner & OUTSIDE {
+                    0 => means[corner as usize],
+                    _ => part.outside[(corner ^ OUTSIDE) as usize].1,
+                };
+                let leans = move |(corners, normal): &(&[u32; 3], &Vec3)| {
+                    // Faces without area have no direction.
+                    **normal != Vec3::ZERO
+                        && corners
+                            .iter()
+                            .any(|corner| normal.dot(around(*corner)) < cosine)
+                };
+                let leaning = part.corners.iter().zip(normals).filter(leans);
+                leaning.map(|(corners, _)| *corners)
+            });
+        let found: Vec<[u32; 3]> = found.collect();
+        let mut crumpled = vec![false; self.samples.len()];
+        for sample in found.into_iter().flat_map(inside) {
+            crumpled[sample] = true;
+        }
+        crumpled
+    }
+
     /// Find the one-ring of every sample. Interior vertices have every neighbor.
     /// Vertices on an open border have only their two border neighbors, so
     /// smoothing slides along the border instead of shrinking the sheet.
     pub fn neighbors(&self, mesh: &ChunkedMesh) -> Neighbors {
-        // The sample shown by each vertex of the chunks, or OUTSIDE.
-        let shown: Vec<Vec<u32>> = self
-            .parts
-            .par_iter()
-            .map(|part| {
-                let mut shown = vec![OUTSIDE; mesh.chunks[&part.id].vertex_count()];
-                for (&vertex, sample) in part.vertices.iter().zip(part.samples.clone()) {
-                    shown[vertex as usize] = sample as u32;
-                }
-                for &(sample, vertex) in &part.foreign {
-                    shown[vertex as usize] = sample;
-                }
-                shown
-            })
-            .collect();
+        let shown = self.shown(mesh);
         let item = |chunk: &MeshChunk, shown: &[u32], vertex: u32| -> Neighbor {
+            let mask = chunk.mesh.mask(vertex);
             let vertex = vertex as usize;
             match shown[vertex] {
-                OUTSIDE => Err((chunk.mesh.positions[vertex], chunk.mesh.normals[vertex])),
+                OUTSIDE => Err((
+                    chunk.mesh.positions[vertex],
+                    chunk.mesh.normals[vertex],
+                    mask,
+                )),
                 sample => Ok(sample),
             }
         };
@@ -328,11 +434,11 @@ impl Region {
         Neighbors(parts.collect())
     }
 
-    /// Combine each sample with the positions and normals of its neighbors.
+    /// Combine each sample with positions, normals and masks of its neighbors.
     pub fn map_neighbors<T: Send>(
         &self,
         neighbors: &Neighbors,
-        value: impl Fn(&Sample, &mut dyn Iterator<Item = (Vec3, Vec3)>) -> T + Sync,
+        value: impl Fn(&Sample, &mut dyn Iterator<Item = Point>) -> T + Sync,
     ) -> Vec<T> {
         let parts = self.parts.par_iter().zip(&neighbors.0);
         let parts = parts.map(|(part, neighbors)| {
@@ -344,7 +450,7 @@ impl Region {
                 let mut around = items.map(|&item| {
                     if item & OUTSIDE == 0 {
                         let neighbor = &self.samples[item as usize];
-                        (neighbor.position, neighbor.normal)
+                        (neighbor.position, neighbor.normal, neighbor.mask)
                     } else {
                         neighbors.outside[(item ^ OUTSIDE) as usize]
                     }
@@ -360,7 +466,7 @@ impl Region {
     pub fn neighbor_means(&self, neighbors: &Neighbors) -> Vec<Vec3> {
         self.map_neighbors(neighbors, |sample, around| {
             let (mut sum, mut count) = (DVec3::ZERO, 0u32);
-            for (position, _) in around {
+            for (position, ..) in around {
                 sum += position.as_dvec3();
                 count += 1;
             }
@@ -371,30 +477,30 @@ impl Region {
         })
     }
 
-    /// Replace each sample's normal by the average over about `passes` rings of its
-    /// neighborhood, so that it describes the shape rather than single triangles.
-    /// Following edges keeps the two sides of a thin part apart.
-    pub fn average_normals(&mut self, neighbors: &Neighbors, passes: usize) {
-        for _ in 0..passes {
-            let normals = self.map_neighbors(neighbors, |sample, around| {
-                around
-                    .fold(sample.normal, |sum, (_, normal)| sum + normal)
-                    .try_normalize()
-                    .unwrap_or(sample.normal)
-            });
-            for (sample, normal) in self.samples.iter_mut().zip(normals) {
-                sample.normal = normal;
+    /// Mean mask of each sample's neighbors.
+    pub fn neighbor_masks(&self, neighbors: &Neighbors) -> Vec<f32> {
+        self.map_neighbors(neighbors, |sample, around| {
+            let (mut sum, mut count) = (0.0, 0.0);
+            for (.., mask) in around {
+                sum += mask;
+                count += 1.0;
             }
-        }
+            if count > 0.0 {
+                sum / count
+            } else {
+                sample.mask
+            }
+        })
     }
 
-    /// Bounding sphere of the samples.
-    pub fn bounding_sphere(&self) -> Option<(Vec3, f32)> {
+    /// Bounding sphere of the samples with a positive weight in `weights`.
+    pub fn bounding_sphere(&self, weights: &[f32]) -> Option<(Vec3, f32)> {
         let mut bounds = crate::chunking::Aabb::empty();
-        for sample in &self.samples {
+        for (sample, _) in self.samples.iter().zip(weights).filter(|(_, w)| **w > 0.0) {
             bounds.include_point(sample.position);
         }
-        (!self.samples.is_empty()).then(|| (bounds.center(), bounds.size().length() * 0.5))
+        let any = weights.iter().any(|weight| *weight > 0.0);
+        any.then(|| (bounds.center(), bounds.size().length() * 0.5))
     }
 
     pub fn is_empty(&self) -> bool {

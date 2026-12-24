@@ -8,9 +8,11 @@
 //! - A dab moves in proportion to the travel it covers (its spacing), so a stroke
 //!   has the same effect however densely its dabs are placed.
 
+use crate::broad_normals::broad_normals;
+use crate::influence::{elastic, elastic_strength};
 use crate::region::Sample;
 use crate::types::DeformationType;
-use glam::{DVec3, Vec3};
+use glam::{DVec3, Quat, Vec3};
 use rayon::prelude::*;
 
 /// Spacing at which the tool rates below are expressed.
@@ -21,6 +23,17 @@ const DISPLACEMENT_RATE: f32 = 0.1;
 const PULL_RATE: f32 = 0.3;
 const PINCH_RATE: f32 = 0.25;
 const FLATTEN_RATE: f32 = 0.6;
+/// Clay also levels while it builds up.
+const CLAY_RATE: f32 = 0.8;
+/// Clay has its full height where the influence is above the inverse of this, which
+/// gives it a flat top.
+const CLAY_PLATEAU: f32 = 3.0;
+/// Clay raises hollows up to this many times as fast as level surface.
+const CLAY_FILL: f32 = 3.0;
+/// Height of a full-strength layer, as a fraction of the radius.
+const LAYER_HEIGHT: f32 = 0.25;
+/// Mask added by one full-strength dab.
+const MASK_RATE: f32 = 0.9;
 /// Smoothing passes of one full-strength dab.
 const SMOOTH_PASSES: f32 = 4.0;
 /// One pass moves at most this far toward the neighbor mean. A full step can
@@ -39,12 +52,45 @@ pub struct DabInfo {
     pub spacing: f32,
     /// Direction of stroke travel, unknown for the first dab.
     pub direction: Option<Vec3>,
+    /// Movement since the previous dab, or since the press for anchored tools.
+    pub step: Vec3,
+    /// Length of the stroke up to this dab.
+    pub travelled: f32,
+    /// Unit vectors on the surface along and across the stroke.
+    pub frame: [Vec3; 2],
     /// Reverse the tool (carve instead of raise, spread instead of gather).
     pub invert: bool,
 }
 
 impl DabInfo {
-    fn strength(&self) -> f32 {
+    /// Fill in the frame from normal and direction.
+    pub(crate) fn orient(mut self) -> Self {
+        let normal = self.normal.normalize_or(Vec3::Y);
+        let along = self
+            .direction
+            .and_then(|direction| perpendicular(direction, normal).try_normalize())
+            .unwrap_or_else(|| normal.any_orthonormal_vector());
+        self.frame = [along, normal.cross(along)];
+        self
+    }
+
+    /// The same dab across the planes through the origin whose axes are -1.
+    pub(crate) fn mirrored(mut self, signs: Vec3) -> Self {
+        let [along, across] = &mut self.frame;
+        for vector in [
+            &mut self.position,
+            &mut self.normal,
+            &mut self.step,
+            along,
+            across,
+        ] {
+            *vector *= signs;
+        }
+        self.direction = self.direction.map(|direction| direction * signs);
+        self
+    }
+
+    pub(crate) fn strength(&self) -> f32 {
         self.strength.clamp(0.0, 1.0)
     }
 
@@ -105,7 +151,8 @@ pub(crate) fn area_plane(samples: &[Sample], dab: &DabInfo) -> (Vec3, Vec3) {
 }
 
 /// Target position of every sample, or `None` for tools which are not a function
-/// of single samples: Smooth needs neighbors and Grab the stroke's drag.
+/// of single samples: Smooth needs neighbors, Layer and Mask change more than the
+/// position, and the anchored tools start from the shape at the press.
 pub(crate) fn displace(
     tool: DeformationType,
     dab: &DabInfo,
@@ -126,14 +173,17 @@ pub(crate) fn displace(
         }
     };
     match tool {
-        DeformationType::Push => {
+        DeformationType::Push | DeformationType::DrawSharp => {
             let (_, normal) = area_plane(samples, dab);
             let step = normal * dab.displacement();
             each(&|s| s.position + step * s.weight)
         }
         DeformationType::Inflate => {
             let step = dab.displacement();
-            each(&|s| s.position + s.normal.normalize_or_zero() * (step * s.weight))
+            let normals = broad_normals(samples, dab.position, dab.radius);
+            let samples = samples.par_iter().zip(normals).with_min_len(4096);
+            let target = |(s, normal): (&Sample, Vec3)| s.position + normal * (step * s.weight);
+            Some(samples.map(target).collect())
         }
         DeformationType::Pull => each(&|s| {
             let offset = dab.position - s.position;
@@ -170,7 +220,114 @@ pub(crate) fn displace(
                 s.position + depth * s.weight + offset * dab.fraction(PINCH_RATE, s.weight)
             })
         }
-        DeformationType::Smooth | DeformationType::Grab => None,
+        DeformationType::Clay | DeformationType::ClayStrips => {
+            let (center, normal) = area_plane(samples, dab);
+            let rise = dab.displacement();
+            // Strips are flat already.
+            let plateau = match tool {
+                DeformationType::Clay => CLAY_PLATEAU,
+                _ => 1.0,
+            };
+            each(&|s| {
+                let weight = (s.weight * plateau).min(1.0);
+                let level = (center - s.position).dot(normal) * dab.fraction(CLAY_RATE, weight);
+                // Hollows rise faster. What sticks out waits for the rest.
+                let height = (rise * weight + level) * rise.signum();
+                let height = height.clamp(0.0, rise.abs() * CLAY_FILL) * rise.signum();
+                s.position + normal * height
+            })
+        }
+        DeformationType::Blob => {
+            let (_, normal) = area_plane(samples, dab);
+            let step = dab.displacement();
+            each(&|s| {
+                let aside = perpendicular(s.position - dab.position, normal) / dab.radius;
+                s.position + (normal + aside) * (step * s.weight)
+            })
+        }
+        DeformationType::Fill | DeformationType::Scrape => {
+            let (center, normal) = area_plane(samples, dab);
+            let fill = (tool == DeformationType::Fill) != dab.invert;
+            each(&|s| {
+                let height = (center - s.position).dot(normal);
+                match (height > 0.0) == fill {
+                    true => s.position + normal * (height * dab.fraction(FLATTEN_RATE, s.weight)),
+                    false => s.position,
+                }
+            })
+        }
+        DeformationType::SnakeHook | DeformationType::Nudge => {
+            let mut step = dab.step * dab.strength();
+            if tool == DeformationType::Nudge {
+                let (_, normal) = area_plane(samples, dab);
+                step = perpendicular(step, normal);
+            }
+            if dab.invert {
+                step = -step;
+            }
+            each(&|s| s.position + step * s.weight)
+        }
+        DeformationType::Smooth
+        | DeformationType::Layer
+        | DeformationType::Mask
+        | DeformationType::Grab
+        | DeformationType::ElasticGrab
+        | DeformationType::Thumb
+        | DeformationType::Twist => None,
+    }
+}
+
+/// Target position and new layer height of every sample for the Layer tool. The
+/// height is stored, so crossing the stroke again adds nothing.
+pub(crate) fn raise_layer(dab: &DabInfo, samples: &[Sample]) -> Vec<(Vec3, f32)> {
+    let (_, normal) = area_plane(samples, dab);
+    let full = LAYER_HEIGHT * dab.radius * dab.strength();
+    let side = if dab.invert { -1.0 } else { 1.0 };
+    let samples = samples.par_iter().with_min_len(4096);
+    let raise = |s: &Sample| {
+        let height = s.layer.max(full * s.weight);
+        let step = normal * (side * (height - s.layer));
+        (s.position + step, height)
+    };
+    samples.map(raise).collect()
+}
+
+/// New protection of a sample for the Mask tool.
+pub(crate) fn paint_mask(dab: &DabInfo, sample: &Sample) -> f32 {
+    let share = dab.fraction(MASK_RATE, sample.weight);
+    let goal = if dab.invert { 0.0 } else { 1.0 };
+    let mask = sample.mask + (goal - sample.mask) * share;
+    // Reach the ends instead of approaching them for ever.
+    match (mask - goal).abs() < 0.004 {
+        true => goal,
+        false => mask,
+    }
+}
+
+/// Position of a point picked up at the press after dragging it by `dab.step`.
+/// `turn` is the angle of the Twist tool.
+pub(crate) fn drag(
+    tool: DeformationType,
+    dab: &DabInfo,
+    origin: Vec3,
+    weight: f32,
+    turn: f32,
+) -> Vec3 {
+    let amount = weight * dab.strength();
+    match tool {
+        DeformationType::ElasticGrab => {
+            let offset = (origin - dab.position) / dab.radius;
+            let distance = offset.length();
+            let (follow, toward) = elastic(distance);
+            let pull = dab.step * follow + offset * (toward * offset.dot(dab.step));
+            origin + pull * (amount / elastic_strength(distance))
+        }
+        DeformationType::Thumb => origin + perpendicular(dab.step, dab.normal) * amount,
+        DeformationType::Twist => {
+            let turn = Quat::from_axis_angle(dab.normal, turn * amount);
+            dab.position + turn * (origin - dab.position)
+        }
+        _ => origin + dab.step * amount,
     }
 }
 
@@ -191,7 +348,7 @@ pub(crate) fn autosmooth_step(dab: &DabInfo, autosmooth: f32) -> f32 {
 }
 
 /// The part of `v` perpendicular to a unit axis; a zero axis removes nothing.
-fn perpendicular(v: Vec3, axis: Vec3) -> Vec3 {
+pub(crate) fn perpendicular(v: Vec3, axis: Vec3) -> Vec3 {
     v - axis * v.dot(axis)
 }
 
@@ -228,11 +385,19 @@ mod tests {
             strength: 1.0,
             spacing: 0.25,
             direction: Some(Vec3::X),
+            step: Vec3::X * 0.25 * radius,
+            travelled: 0.0,
+            frame: [Vec3::X, Vec3::Y],
             invert: false,
         }
     }
 
-    const TOOLS: [DeformationType; 6] = [
+    const TOOLS: [DeformationType; 11] = [
+        DeformationType::DrawSharp,
+        DeformationType::Clay,
+        DeformationType::Blob,
+        DeformationType::Fill,
+        DeformationType::Scrape,
         DeformationType::Push,
         DeformationType::Pull,
         DeformationType::Flatten,
@@ -291,8 +456,10 @@ mod tests {
                 results.push(samples);
             }
             for (a, b) in results[0].iter().zip(&results[1]) {
+                // Tools that level toward a plane which moves with them depend on
+                // the spacing a little.
                 assert!(
-                    a.position.distance(b.position) < 0.02,
+                    a.position.distance(b.position) < 0.025,
                     "{tool:?}: {} vs {}",
                     a.position,
                     b.position
@@ -328,6 +495,21 @@ mod tests {
             assert!((run(DeformationType::Pinch, false)[i].z - p.z).abs() < 1e-6);
             // A crease gathers across the stroke, never along it.
             assert!((run(DeformationType::Crease, false)[i].x - p.x).abs() < 1e-6);
+            assert!(run(DeformationType::Clay, false)[i].z > p.z);
+            assert!(run(DeformationType::Clay, true)[i].z < p.z);
+            assert!(run(DeformationType::Blob, false)[i].truncate().length() >= p.length() - 0.01);
+            // Fill and Scrape are each other's reverse and move one side only.
+            assert!(run(DeformationType::Fill, false)[i].z >= p.z);
+            assert!(run(DeformationType::Scrape, false)[i].z <= p.z);
+            let both = [
+                (DeformationType::Fill, true),
+                (DeformationType::Scrape, false),
+            ];
+            let both = both.map(|(tool, invert)| run(tool, invert)[i]);
+            assert_eq!(both[0], both[1]);
+            // Nudge follows the stroke along the surface.
+            let nudged = run(DeformationType::Nudge, false)[i] - p;
+            assert!(nudged.x > 0.0 && nudged.z.abs() < 1e-6);
         }
         assert!(radial(&run(DeformationType::Pinch, false)) < radial(&before));
         assert!(radial(&run(DeformationType::Pinch, true)) > radial(&before));
@@ -349,6 +531,50 @@ mod tests {
         }
         assert_eq!(smooth_steps(&dab).0, 0);
         assert_eq!(autosmooth_step(&dab, 1.0), 0.0);
+    }
+
+    #[test]
+    fn a_layer_has_one_height_and_a_mask_fills_up() {
+        let mut samples = samples(1.0);
+        for sample in &mut samples {
+            sample.position.z = 0.0;
+        }
+        for _ in 0..5 {
+            let raised = raise_layer(&dab(1.0), &samples);
+            for (sample, (position, layer)) in samples.iter_mut().zip(raised) {
+                (sample.position, sample.layer) = (position, layer);
+            }
+        }
+        for sample in &samples {
+            let height = LAYER_HEIGHT * sample.weight;
+            assert!((sample.position.z - height).abs() < 1e-5);
+        }
+        let mut sample = samples[samples.len() / 2];
+        for _ in 0..12 {
+            sample.mask = paint_mask(&dab(1.0), &sample);
+        }
+        assert_eq!(sample.mask, 1.0);
+        let erase = DabInfo {
+            invert: true,
+            ..dab(1.0)
+        };
+        assert!(paint_mask(&erase, &sample) < 0.5);
+    }
+
+    #[test]
+    fn dragging_moves_the_center_with_the_cursor() {
+        let dab = DabInfo {
+            step: Vec3::new(0.3, 0.0, 0.4),
+            ..dab(1.0)
+        };
+        let place = |tool, at| drag(tool, &dab, at, 1.0, 0.5);
+        assert_eq!(place(DeformationType::Grab, Vec3::ZERO), dab.step);
+        let elastic = place(DeformationType::ElasticGrab, Vec3::ZERO);
+        assert!(elastic.distance(dab.step) < 1e-5);
+        // Thumb stays on the surface; Twist turns around the center.
+        assert_eq!(place(DeformationType::Thumb, Vec3::ZERO), Vec3::X * 0.3);
+        let turned = place(DeformationType::Twist, Vec3::X);
+        assert!(turned.distance(Vec3::new(0.5f32.cos(), 0.5f32.sin(), 0.0)) < 1e-5);
     }
 
     #[test]

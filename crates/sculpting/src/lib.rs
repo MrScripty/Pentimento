@@ -1,7 +1,7 @@
 //! 3D Sculpting system for Pentimento.
 //!
 //! This crate provides dynamic tessellation sculpting with:
-//! - Brush-based deformation (Push, Pull, Smooth, etc.)
+//! - Brush-based tools (Draw, Clay, Smooth, Grab, Mask and more)
 //! - Screen-space adaptive tessellation (like Blender DynTopo)
 //! - Mesh chunking for optimized GPU updates
 //! - Dab-based stroke recording for P2P sync and undo/redo
@@ -16,18 +16,24 @@
 //!
 //! - **Types**: Core data structures for dabs, strokes, and configuration
 //! - **Brush**: Dab generation from input events
+//! - **Influence**: How strongly a dab acts on each point
+//! - **Alpha**: Relief patterns stamped by a brush
 //! - **Deformation**: Vertex displacement algorithms
 //! - **Tessellation**: Edge split/collapse for constant mesh density
 //! - **Chunking**: Spatial partitioning into copy-on-write chunks
 //! - **Region**: The vertices under one dab, across chunk seams
 //! - **Pipeline**: Orchestrates stroke → tessellate → deform → history
+//! - **Operations**: Subdivide, remesh, decimate, symmetrize, filters and masks
 //! - **Render**: Meshes to show each chunk, or all of them as one
 
+pub mod alpha;
+mod broad_normals;
 pub mod brush;
 pub mod budget;
 pub mod chunking;
 pub mod deformation;
 pub mod history;
+mod influence;
 mod normals;
 pub mod pipeline;
 mod region;
@@ -38,9 +44,10 @@ pub mod tessellation;
 pub mod trimesh;
 pub mod types;
 
+pub use alpha::Alpha;
 pub use brush::{
-    BrushInput, BrushPreset, DabResult, FalloffCurve, STROKE_FLAG_INVERTED, SculptBrushEngine,
-    StrokeModifiers, StrokeState,
+    BrushInput, BrushPreset, DabResult, FalloffCurve, STROKE_FLAG_INVERTED, STROKE_FLAG_MIRROR_X,
+    STROKE_FLAG_SMOOTH_MASK, SculptBrushEngine, StrokeModifiers, StrokeState,
 };
 pub use budget::VertexBudget;
 #[cfg(feature = "bevy")]

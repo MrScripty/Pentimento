@@ -215,7 +215,7 @@ rebalance test aligns its configs without changing this shared implementation.
 
 ## Bounded retention behavior
 
-Default retention is 64 accepted strokes and 512 MiB of accounted snapshot
+Default retention is 64 accepted strokes and 2 GiB of accounted snapshot
 storage across undo **and** redo together. An entry is charged for the chunks
 that differ between its endpoints; chunks the stroke did not touch are shared.
 Storage shared between entries is conservatively counted once per entry.

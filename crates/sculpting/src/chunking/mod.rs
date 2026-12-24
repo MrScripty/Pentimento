@@ -159,6 +159,17 @@ impl Default for Aabb {
 }
 
 impl ChunkedMesh {
+    /// Whether any vertex is masked.
+    pub fn is_masked(&self) -> bool {
+        let mut chunks = self.chunks.values();
+        chunks.any(|chunk| {
+            chunk
+                .mesh
+                .masks()
+                .is_some_and(|m| m.iter().any(|m| *m > 0.0))
+        })
+    }
+
     pub fn new(config: ChunkConfig) -> Self {
         Self {
             config,

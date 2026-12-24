@@ -13,7 +13,7 @@ use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
 use painting::half_edge::HalfEdgeMesh;
 use pentimento_ipc::{BevyToUi, EditMode, SculptCommand, SculptTool};
-use sculpting::{BrushInput, BrushPreset};
+use sculpting::BrushInput;
 
 #[test]
 fn adjustment_confirmation_consumes_pointer_until_release() {
@@ -134,6 +134,7 @@ fn move_history_stroke(app: &mut App) {
     app.world_mut().write_message(SculptEvent::StrokeStart {
         world_pos: Vec3::Z,
         normal: Vec3::Z,
+        pressure: 1.,
         stroke_id: 8,
     });
     app.update();
@@ -151,6 +152,7 @@ fn autosmooth_changes_committed_geometry_and_history_restores_exact_snapshots() 
         app.world_mut().write_message(SculptEvent::StrokeStart {
             world_pos: Vec3::Z,
             normal: Vec3::Z,
+            pressure: 1.,
             stroke_id: 9,
         });
         app.update();

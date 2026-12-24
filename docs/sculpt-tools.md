@@ -1,0 +1,54 @@
+# Sculpting tools
+
+The shelf, names, shortcuts and hints come from `SculptTool::info` in `crates/ipc`. This
+page describes what the engine does with them.
+
+## Brush
+
+Every tool keeps its own strength, hardness, falloff, spacing and auto smoothing; Reset
+returns them to the defaults of `BrushPreset::of`. The radius is shared. The interfaces
+give spacing as a share of the brush diameter, the engine as a share of its radius.
+
+Ctrl, or the subtract switch, reverses a tool for a stroke; both together cancel out.
+Shift smooths, and with the Mask tool smooths the mask. Settings changed during a stroke
+apply to the next one.
+
+- Clay, Clay strips, Flatten, Fill and Scrape work against the average plane under the
+  brush. Clay builds up a flat top. Clay strips has a square tip that turns with the stroke.
+- Layer remembers the height of the surface before the stroke, so crossing the stroke
+  adds nothing. It forgets it when the stroke ends.
+- Grab, Elastic grab, Thumb and Twist take hold where the stroke starts. They measure
+  from the original surface, not from the last dab, so moving back undoes the change.
+- Elastic grab moves the surface like a rubber body (regularized Kelvinlets, de Goes and
+  James 2017), which reaches three radii from the center.
+- Snake hook takes the surface along and refines it as it stretches.
+
+Symmetry mirrors each dab across any of the object's axes. A vertex reached by several
+images gets the average of their displacements, weighted by their influence, so the
+middle is neither doubled nor torn, and a vertex on the plane stays on it. Symmetry does
+not make an uneven mesh even.
+
+The stabilizer pulls the brush behind the cursor on a rope of up to 80 pixels. A pen or
+finger gives pressure for the size, the strength or both; a mouse counts as full pressure.
+
+Reliefs are computed, not images. They follow a frame that rolls along the surface with
+the stroke, so they do not stretch on steep sides.
+
+Inflate moves along directions averaged over a good part of the brush. Own normals would
+turn every unevenness into a crumple. After each dab of Inflate and Blob, places where a
+face leans more than 60 degrees away from the surface around it are smoothed, which
+removes a fold before later dabs deepen it. A sharp point under the brush gets blunter.
+
+## Mask
+
+Each vertex has a protection from 0 to 1, shown as darkening. It scales the influence of
+every other tool. Undo, leaving sculpt mode, saving and refinement keep
+it.
+
+## Density
+
+| Mode | Triangles under the brush |
+|------|---------------------------|
+| Fixed | stay as they are |
+| Screen | are kept near a size on screen, so zooming in adds detail |
+| Constant | are kept near an edge length in object units |

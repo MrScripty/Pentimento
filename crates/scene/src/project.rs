@@ -1241,7 +1241,7 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     {
         world.insert_resource(crate::SculptState::default());
         if let Some((settings, autosmooth)) = &prepared.document.brush.sculpt {
-            crate::sculpt_mode::restore_saved_brush(world, settings, *autosmooth)
+            crate::sculpt_mode::restore_saved_brush(world, settings, *autosmooth, true)
                 .expect("validated detached project brush");
         }
         clear_messages::<crate::SculptEvent>(world);

@@ -100,8 +100,17 @@ mod bench {
                 DeformationType::Push,
                 DeformationType::Smooth,
                 DeformationType::Inflate,
+                DeformationType::ClayStrips,
+                DeformationType::Mask,
                 DeformationType::Grab,
+                DeformationType::ElasticGrab,
             ] {
+                if detail && !matches!(tool, DeformationType::Push | DeformationType::Grab)
+                    // Reaches three radii, which is most of the sphere here.
+                    || size == "large" && tool == DeformationType::ElasticGrab
+                {
+                    continue;
+                }
                 stroke(
                     &mut mesh,
                     &mut pipeline,
@@ -140,12 +149,7 @@ mod bench {
         pipeline.set_brush_preset(BrushPreset {
             radius,
             strength: 0.2,
-            deformation_type: tool,
-            ..if tool == DeformationType::Grab {
-                BrushPreset::grab()
-            } else {
-                BrushPreset::push()
-            }
+            ..BrushPreset::of(tool)
         });
         pipeline.config = PipelineConfig {
             tessellation_enabled: detail,

@@ -150,7 +150,7 @@ pub(super) fn update_sculpt_budget(
 }
 
 /// Render the sculpt brush gizmo: a wire circle at the brush radius aligned to the
-/// surface normal, plus a falloff profile curve showing hardness and falloff shape.
+/// surface normal and to its mirror images, plus a falloff profile curve showing hardness and falloff shape.
 pub(super) fn render_sculpt_brush_gizmo(
     sculpt_state: Res<SculptState>,
     mut gizmos: Gizmos,
@@ -200,10 +200,7 @@ pub(super) fn render_sculpt_brush_gizmo(
     let radius = sculpt_state.brush_radius;
     // Small offset along normal to prevent z-fighting with the mesh surface
     let center = inverse.transform_point3(world_pos) + normal * (radius * 0.005);
-    let world = |local: Vec3| transform.transform_point(center + local);
-
-    // --- Falloff profile curve ---
-    // Orient the profile so its "up" direction faces the camera for readability.
+    // Orient the falloff profile so its "up" direction faces the camera.
     let to_camera = inverse.transform_point3(camera_transform.translation()) - center;
     let up = (to_camera - normal * to_camera.dot(normal))
         .try_normalize()
@@ -211,25 +208,30 @@ pub(super) fn render_sculpt_brush_gizmo(
     let across = normal.cross(up);
 
     let segments = 48;
-    let circle_color = Color::srgba(0.3, 0.7, 1.0, 0.8);
-    gizmos.linestrip(
-        (0..=segments).map(|i| {
-            let angle = i as f32 / segments as f32 * std::f32::consts::TAU;
-            world((across * angle.cos() + up * angle.sin()) * radius)
-        }),
-        circle_color,
-    );
+    let ring = |segment: i32| {
+        let angle = segment as f32 / segments as f32 * std::f32::consts::TAU;
+        center + (across * angle.cos() + up * angle.sin()) * radius
+    };
+    let mirrored =
+        (1..8).filter(|image| (0..3).all(|a| image >> a & 1 == 0 || sculpt_state.symmetry[a]));
+    for image in std::iter::once(0).chain(mirrored) {
+        let sign = |axis: i32| if image >> axis & 1 == 1 { -1.0 } else { 1.0 };
+        let signs = Vec3::new(sign(0), sign(1), sign(2));
+        gizmos.linestrip(
+            (0..=segments).map(|i| transform.transform_point(ring(i) * signs)),
+            Color::srgba(0.3, 0.7, 1.0, if image == 0 { 0.8 } else { 0.35 }),
+        );
+    }
 
-    let max_height = radius * 0.4;
-    let profile_color = Color::srgba(0.3, 0.7, 1.0, 0.4);
     gizmos.linestrip(
         (0..=segments).map(|i| {
             let x = i as f32 / segments as f32 * 2.0 - 1.0;
             let weight = sculpt_state
                 .brush_falloff
                 .evaluate_with_hardness(x.abs(), sculpt_state.brush_hardness);
-            world(across * (x * radius) + up * (weight * max_height))
+            let height = weight * radius * 0.4;
+            transform.transform_point(center + across * (x * radius) + up * height)
         }),
-        profile_color,
+        Color::srgba(0.3, 0.7, 1.0, 0.4),
     );
 }

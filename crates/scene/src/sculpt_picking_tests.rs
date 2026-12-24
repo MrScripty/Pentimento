@@ -92,7 +92,7 @@ fn a_fast_move_is_sampled_along_the_surface() {
     };
     let (from, to) = (Vec2::new(250., 500.), Vec2::new(750., 500.));
     let start = view.hit(from, &mesh).unwrap().0;
-    let mut trace = StrokeTrace::new(1, from, start, false);
+    let mut trace = StrokeTrace::new(1, from, start, false, 0.0);
     let path: Vec<_> = trace.path(to, &view, 0.2).collect();
     assert!((8..=32).contains(&path.len()), "{}", path.len());
     assert_eq!(*path.last().unwrap(), to);
@@ -106,6 +106,33 @@ fn a_fast_move_is_sampled_along_the_surface() {
 }
 
 #[test]
+fn a_steadied_brush_trails_the_cursor_and_ignores_tremble() {
+    let (camera, camera_transform) = camera();
+    let mesh = sphere();
+    let view = PointerView {
+        camera: &camera,
+        camera_transform: &camera_transform,
+        transform: &GlobalTransform::IDENTITY,
+    };
+    let from = Vec2::new(400., 500.);
+    let start = view.hit(from, &mesh).unwrap().0;
+    let mut trace = StrokeTrace::new(1, from, start, false, 0.5);
+    assert_eq!(trace.path(from + Vec2::Y * 20., &view, 0.2).count(), 0);
+    let mut last = from;
+    // A shaky line to the right becomes a straight one.
+    for step in 1..=40 {
+        let shake = if step % 2 == 0 { 6. } else { -6. };
+        let cursor = from + Vec2::new(step as f32 * 5., shake);
+        for at in trace.path(cursor, &view, 0.2) {
+            trace.sample(at, &view, &mesh);
+            last = at;
+        }
+    }
+    assert!((last.x - (600. - 40.)).abs() < 3., "{last}");
+    assert!((last.y - 500.).abs() < 2., "{last}");
+}
+
+#[test]
 fn leaving_the_surface_lifts_the_brush_but_not_a_grab() {
     let (camera, camera_transform) = camera();
     let mesh = sphere();
@@ -116,12 +143,12 @@ fn leaving_the_surface_lifts_the_brush_but_not_a_grab() {
     };
     let center = Vec2::splat(500.);
     let hit = view.hit(center, &mesh).unwrap().0;
-    let mut brush = StrokeTrace::new(1, center, hit, false);
+    let mut brush = StrokeTrace::new(1, center, hit, false, 0.0);
     assert!(brush.sample(Vec2::splat(2.), &view, &mesh).is_none());
     assert!(brush.sample(center, &view, &mesh).unwrap().landed);
     assert!(!brush.sample(center, &view, &mesh).unwrap().landed);
 
-    let mut grab = StrokeTrace::new(2, center, hit, true);
+    let mut grab = StrokeTrace::new(2, center, hit, true, 0.0);
     let off = grab.sample(Vec2::new(990., 500.), &view, &mesh).unwrap();
     // Off the sphere, still at the depth of the grabbed point.
     assert!(off.world_pos.x > 1.1);

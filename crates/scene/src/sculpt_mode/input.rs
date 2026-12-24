@@ -1,5 +1,6 @@
 //! Shortcuts and pointer input of sculpt mode.
 
+use super::brush::configure_brush;
 use super::native::{NativeSceneEvent, NativeSculptFrame};
 use super::{BrushAdjustMode, SculptEvent, SculptState, SculptingData};
 use crate::camera::MainCamera;
@@ -12,10 +13,11 @@ use crate::sculpt_picking::{PointerView, StrokeTrace};
 #[cfg(feature = "selection")]
 use crate::selection::Selected;
 use bevy::input::mouse::MouseButton;
+use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowEvent};
 use pentimento_ipc::EditMode;
-use sculpting::{DeformationType, StrokeModifiers};
+use sculpting::StrokeModifiers;
 
 /// Handle Ctrl+Tab to toggle sculpt mode
 ///
@@ -103,14 +105,14 @@ pub(super) fn handle_brush_adjustment(
     project: Option<Res<crate::project::ProjectState>>,
 ) {
     let generation = project.as_ref().map_or(0, |p| p.generation());
-    let native = native_keys
+    if native_keys
         .as_ref()
         .and_then(|input| input.events(generation))
-        .is_some();
-    if native {
+        .is_some()
+    {
         return;
     }
-    if (!native && input_blocks.blocks_keyboard()) || input_blocks.blocks_pointer() {
+    if input_blocks.blocks_keyboard() || input_blocks.blocks_pointer() {
         return;
     }
 
@@ -126,131 +128,30 @@ pub(super) fn handle_brush_adjustment(
     let cursor_pos = window.cursor_position();
     let shift = key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
 
-    // Check for starting adjustment mode
-    if !native
-        && key_input.just_pressed(KeyCode::KeyF)
-        && sculpt_state.adjust_mode == BrushAdjustMode::None
-    {
-        if shift {
-            // Shift+F: Strength adjustment
-            sculpt_state.adjust_mode = BrushAdjustMode::Strength;
-            sculpt_state.adjust_start_cursor = cursor_pos;
-            sculpt_state.adjust_start_value = sculpt_state.brush_strength;
-            info!(
-                "Brush strength adjustment: drag horizontally (current: {:.2})",
-                sculpt_state.brush_strength
-            );
-        } else {
-            // F: Radius adjustment
-            sculpt_state.adjust_mode = BrushAdjustMode::Radius;
-            sculpt_state.adjust_start_cursor = cursor_pos;
-            sculpt_state.adjust_start_value = sculpt_state.brush_radius;
-            info!(
-                "Brush radius adjustment: drag horizontally (current: {:.2})",
-                sculpt_state.brush_radius
-            );
+    if sculpt_state.adjust_mode == BrushAdjustMode::None {
+        if key_input.just_pressed(KeyCode::KeyF) {
+            let mode = if shift {
+                BrushAdjustMode::Strength
+            } else {
+                BrushAdjustMode::Radius
+            };
+            sculpt_state.begin_adjust(mode, cursor_pos);
         }
         return;
     }
-
-    // Handle active adjustment
-    if sculpt_state.adjust_mode != BrushAdjustMode::None {
-        // Cancel with Escape
-        if !native && key_input.just_pressed(KeyCode::Escape) {
-            match sculpt_state.adjust_mode {
-                BrushAdjustMode::Radius => {
-                    sculpt_state.brush_radius = sculpt_state.adjust_start_value;
-                    // Update pipeline
-                    if let Some(pipeline) = &mut sculpting_data.pipeline {
-                        let mut preset = pipeline.brush_preset().clone();
-                        preset.radius = sculpt_state.brush_radius;
-                        pipeline.set_brush_preset(preset);
-                    }
-                    info!(
-                        "Radius adjustment cancelled, restored to {:.2}",
-                        sculpt_state.brush_radius
-                    );
-                }
-                BrushAdjustMode::Strength => {
-                    sculpt_state.brush_strength = sculpt_state.adjust_start_value;
-                    // Update pipeline
-                    if let Some(pipeline) = &mut sculpting_data.pipeline {
-                        let mut preset = pipeline.brush_preset().clone();
-                        preset.strength = sculpt_state.brush_strength;
-                        pipeline.set_brush_preset(preset);
-                    }
-                    info!(
-                        "Strength adjustment cancelled, restored to {:.2}",
-                        sculpt_state.brush_strength
-                    );
-                }
-                BrushAdjustMode::None => {}
-            }
-            sculpt_state.adjust_mode = BrushAdjustMode::None;
-            sculpt_state.adjust_start_cursor = None;
-            return;
-        }
-
-        // Confirm with Enter or Left Click
-        if (!native && key_input.just_pressed(KeyCode::Enter))
-            || mouse_button.just_pressed(MouseButton::Left)
-        {
-            // The next chained system sees this same ButtonInput. Keep the
-            // confirmation press consumed until release, even after this mode ends.
-            sculpt_state.suppress_left_until_release = mouse_button.just_pressed(MouseButton::Left);
-            match sculpt_state.adjust_mode {
-                BrushAdjustMode::Radius => {
-                    info!("Brush radius set to {:.2}", sculpt_state.brush_radius);
-                }
-                BrushAdjustMode::Strength => {
-                    info!("Brush strength set to {:.2}", sculpt_state.brush_strength);
-                }
-                BrushAdjustMode::None => {}
-            }
-            sculpt_state.adjust_mode = BrushAdjustMode::None;
-            sculpt_state.adjust_start_cursor = None;
-            return;
-        }
-
-        // Update value based on mouse movement
-        if let (Some(start_pos), Some(current_pos)) = (sculpt_state.adjust_start_cursor, cursor_pos)
-        {
-            let delta_x = current_pos.x - start_pos.x;
-            // Scale: 200 pixels = double/halve for radius, 200 pixels = ±0.5 for strength
-            let sensitivity = 200.0;
-
-            match sculpt_state.adjust_mode {
-                BrushAdjustMode::Radius => {
-                    // Exponential scaling for radius (more intuitive)
-                    let factor = (delta_x / sensitivity).exp2();
-                    let new_radius = (sculpt_state.adjust_start_value * factor)
-                        .max(0.01)
-                        .min(10.0);
-                    sculpt_state.brush_radius = new_radius;
-
-                    // Update pipeline
-                    if let Some(pipeline) = &mut sculpting_data.pipeline {
-                        let mut preset = pipeline.brush_preset().clone();
-                        preset.radius = new_radius;
-                        pipeline.set_brush_preset(preset);
-                    }
-                }
-                BrushAdjustMode::Strength => {
-                    // Linear scaling for strength
-                    let delta = delta_x / sensitivity;
-                    let new_strength = (sculpt_state.adjust_start_value + delta).clamp(0.0, 1.0);
-                    sculpt_state.brush_strength = new_strength;
-
-                    // Update pipeline
-                    if let Some(pipeline) = &mut sculpting_data.pipeline {
-                        let mut preset = pipeline.brush_preset().clone();
-                        preset.strength = new_strength;
-                        pipeline.set_brush_preset(preset);
-                    }
-                }
-                BrushAdjustMode::None => {}
-            }
-        }
+    if key_input.just_pressed(KeyCode::Escape) {
+        sculpt_state.cancel_adjust();
+    } else if key_input.just_pressed(KeyCode::Enter) || mouse_button.just_pressed(MouseButton::Left)
+    {
+        // The next chained system sees this same ButtonInput. Keep the
+        // confirmation press consumed until release, even after this mode ends.
+        sculpt_state.suppress_left_until_release = mouse_button.just_pressed(MouseButton::Left);
+        sculpt_state.end_adjust();
+    } else if let Some(cursor) = cursor_pos {
+        sculpt_state.adjust_to(cursor);
+    }
+    if let Some(pipeline) = &mut sculpting_data.pipeline {
+        configure_brush(&sculpt_state, pipeline);
     }
 }
 
@@ -282,12 +183,84 @@ fn native_sculpt_shortcut(
     }
 }
 
+/// What the pointer readers of one input route remember between frames.
+#[derive(Default)]
+pub(super) struct PointerMemory {
+    generation: u64,
+    cursor: Option<Vec2>,
+    /// Pen or finger that draws. Others are ignored until it lifts.
+    contact: Option<u64>,
+}
+
+/// A mouse, pen or finger event that matters to a stroke.
+enum Pointer {
+    Move(Vec2, f32),
+    Press(Option<Vec2>, f32),
+    Release,
+    Cancel,
+    FocusLost,
+}
+
+impl PointerMemory {
+    fn read(&mut self, event: &WindowEvent, window: Entity) -> Option<Pointer> {
+        match event {
+            WindowEvent::CursorMoved(event) if event.window == window && self.contact.is_none() => {
+                self.cursor = Some(event.position);
+                Some(Pointer::Move(event.position, 1.0))
+            }
+            WindowEvent::MouseButtonInput(event)
+                if event.window == window
+                    && event.button == MouseButton::Left
+                    && self.contact.is_none() =>
+            {
+                Some(match event.state.is_pressed() {
+                    true => Pointer::Press(self.cursor, 1.0),
+                    false => Pointer::Release,
+                })
+            }
+            WindowEvent::TouchInput(event) if event.window == window => {
+                let started = event.phase == TouchPhase::Started && self.contact.is_none();
+                if !started && self.contact != Some(event.id) {
+                    return None;
+                }
+                let pressure = crate::touch_pressure(event.force);
+                let valid = event.position.is_finite();
+                match event.phase {
+                    TouchPhase::Started | TouchPhase::Moved => {
+                        self.contact = Some(event.id);
+                        let pressure = pressure.filter(|_| valid)?;
+                        self.cursor = Some(event.position);
+                        Some(match started {
+                            true => Pointer::Press(self.cursor, pressure),
+                            false => Pointer::Move(event.position, pressure),
+                        })
+                    }
+                    ended => {
+                        self.contact = None;
+                        self.cursor = None;
+                        Some(match ended {
+                            TouchPhase::Ended => Pointer::Release,
+                            _ => Pointer::Cancel,
+                        })
+                    }
+                }
+            }
+            WindowEvent::WindowFocused(event) if event.window == window && !event.focused => {
+                self.cursor = None;
+                self.contact = None;
+                Some(Pointer::FocusLost)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Handle ordered pointer samples without dropping press/release-frame motion.
 pub(super) fn handle_sculpt_input(
     mouse_button: Res<ButtonInput<MouseButton>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut window_events: MessageReader<WindowEvent>,
-    mut last_cursor: Local<(Option<Vec2>, u64)>,
+    mut memory: Local<PointerMemory>,
     project: Option<Res<crate::project::ProjectState>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     transforms: Query<&GlobalTransform>,
@@ -309,8 +282,11 @@ pub(super) fn handle_sculpt_input(
         frame.events.clear();
         frame.generation = generation;
     }
-    if last_cursor.1 != generation {
-        *last_cursor = (None, generation);
+    if memory.generation != generation {
+        *memory = PointerMemory {
+            generation,
+            ..default()
+        };
     }
     let Ok((window_entity, window)) = windows.single() else {
         window_events.clear();
@@ -343,27 +319,18 @@ pub(super) fn handle_sculpt_input(
                         native_sculpt_shortcut(key, *cursor, selected_meshes.single().ok())
                     })
                 }
-                WindowEvent::CursorMoved(event) => {
-                    last_cursor.0 = Some(event.position);
-                    Some(SculptEvent::NativePointerMove {
-                        position: event.position,
-                    })
-                }
-                WindowEvent::MouseButtonInput(event) if event.button == MouseButton::Left => {
-                    Some(if event.state.is_pressed() {
-                        SculptEvent::NativePointerPress {
-                            position: last_cursor.0.or(frame.origin.2),
-                            stroke_id: stroke_id_gen.next(),
-                        }
-                    } else {
-                        SculptEvent::NativePointerRelease
-                    })
-                }
-                WindowEvent::WindowFocused(event) if !event.focused => {
-                    last_cursor.0 = None;
-                    Some(SculptEvent::NativePointerRelease)
-                }
-                _ => None,
+                event => memory.read(event, window_entity).map(|event| match event {
+                    Pointer::Move(position, pressure) => {
+                        SculptEvent::NativePointerMove { position, pressure }
+                    }
+                    Pointer::Press(position, pressure) => SculptEvent::NativePointerPress {
+                        position: position.or(frame.origin.2),
+                        pressure,
+                        stroke_id: stroke_id_gen.next(),
+                    },
+                    Pointer::Cancel => SculptEvent::StrokeCancel,
+                    Pointer::Release | Pointer::FocusLost => SculptEvent::NativePointerRelease,
+                }),
             };
             frame.events.push(NativeSceneEvent {
                 raw: Some(event.clone()),
@@ -373,33 +340,30 @@ pub(super) fn handle_sculpt_input(
         frame.events.push(NativeSceneEvent {
             raw: None,
             sculpt: Some(SculptEvent::NativeFrameEnd {
-                left_down: mouse_button.pressed(MouseButton::Left),
+                left_down: mouse_button.pressed(MouseButton::Left) || memory.contact.is_some(),
             }),
         });
         return;
     }
-    let prior_cursor = last_cursor.0;
-    let mut cursor = prior_cursor;
-    let mut has_cursor_event = false;
-    for event in &batch {
-        if let WindowEvent::CursorMoved(event) = event {
-            if event.window == window_entity {
-                last_cursor.0 = Some(event.position);
-                has_cursor_event = true;
-            }
-        }
-    }
     // If no movement occurred this frame, Window's position is a valid fallback
     // for a press. With later moves, its final position cannot identify origin.
-    if cursor.is_none() && !has_cursor_event {
-        cursor = window.cursor_position();
+    let moved = batch
+        .iter()
+        .any(|event| matches!(event, WindowEvent::CursorMoved(e) if e.window == window_entity));
+    if memory.cursor.is_none() && !moved {
+        memory.cursor = window.cursor_position();
     }
+    let events: Vec<_> = batch
+        .iter()
+        .filter_map(|event| memory.read(event, window_entity))
+        .collect();
+    let held = mouse_button.pressed(MouseButton::Left) || memory.contact.is_some();
 
     if sculpt_state.suppress_left_until_release {
         if sculpt_state.current_stroke_id.is_some() {
             sculpt_events.write(SculptEvent::StrokeEnd);
         }
-        if !mouse_button.pressed(MouseButton::Left) {
+        if !held {
             sculpt_state.suppress_left_until_release = false;
         }
         return;
@@ -435,70 +399,68 @@ pub(super) fn handle_sculpt_input(
     // batch is tracked locally until its queued Start/Move/End events execute.
     let mut open_stroke = sculpt_state.current_stroke_id;
     let mut focus_lost = false;
-    for event in batch {
+    for event in events {
         match event {
-            WindowEvent::CursorMoved(event) if event.window == window_entity => {
-                cursor = Some(event.position);
+            Pointer::Move(cursor, pressure) => {
                 let radius = sculpt_state.brush_radius;
                 let trace = sculpt_state.trace.as_mut();
-                if let Some(trace) = trace.filter(|t| Some(t.stroke_id) == open_stroke) {
-                    for cursor in trace.path(event.position, &view, radius) {
-                        let Some(sample) = trace.sample(cursor, &view, mesh) else {
-                            continue;
-                        };
-                        if sample.landed {
-                            sculpt_events.write(SculptEvent::StrokeLand {
-                                world_pos: sample.world_pos,
-                            });
-                        }
-                        sculpt_events.write(SculptEvent::StrokeMove {
+                let Some(trace) = trace.filter(|t| Some(t.stroke_id) == open_stroke) else {
+                    continue;
+                };
+                for cursor in trace.path(cursor, &view, radius) {
+                    let Some(sample) = trace.sample(cursor, &view, mesh) else {
+                        continue;
+                    };
+                    if sample.landed {
+                        sculpt_events.write(SculptEvent::StrokeLand {
                             world_pos: sample.world_pos,
-                            normal: sample.normal,
-                            pressure: 1.,
                         });
                     }
+                    sculpt_events.write(SculptEvent::StrokeMove {
+                        world_pos: sample.world_pos,
+                        normal: sample.normal,
+                        pressure,
+                    });
                 }
             }
-            WindowEvent::MouseButtonInput(event)
-                if event.window == window_entity && event.button == MouseButton::Left =>
-            {
-                if event.state == bevy::input::ButtonState::Pressed {
-                    if open_stroke.is_none()
-                        && !focus_lost
-                        && let Some(cursor) = cursor
-                        && let Some((world_pos, normal)) = view.hit(cursor, mesh)
-                    {
-                        let stroke_id = stroke_id_gen.next();
-                        let grab = sculpt_state.deformation_type == DeformationType::Grab
-                            && !stroke_modifiers(keys.as_deref()).smooth;
-                        sculpt_state.trace =
-                            Some(StrokeTrace::new(stroke_id, cursor, world_pos, grab));
-                        sculpt_events.write(SculptEvent::StrokeStart {
-                            world_pos,
-                            normal,
-                            stroke_id,
-                        });
-                        open_stroke = Some(stroke_id);
-                    }
-                } else if open_stroke.take().is_some() {
-                    sculpt_events.write(SculptEvent::StrokeEnd);
+            Pointer::Press(cursor, pressure) => {
+                if open_stroke.is_none()
+                    && !focus_lost
+                    && let Some(cursor) = cursor
+                    && let Some((world_pos, normal)) = view.hit(cursor, mesh)
+                {
+                    let stroke_id = stroke_id_gen.next();
+                    let grab = sculpt_state.deformation_type.moves_freely()
+                        && !stroke_modifiers(keys.as_deref()).smooth;
+                    sculpt_state.trace = Some(StrokeTrace::new(
+                        stroke_id,
+                        cursor,
+                        world_pos,
+                        grab,
+                        sculpt_state.stabilizer,
+                    ));
+                    sculpt_events.write(SculptEvent::StrokeStart {
+                        world_pos,
+                        normal,
+                        pressure,
+                        stroke_id,
+                    });
+                    open_stroke = Some(stroke_id);
                 }
             }
-            WindowEvent::WindowFocused(event) if event.window == window_entity => {
-                focus_lost = !event.focused;
-                if focus_lost {
-                    if open_stroke.take().is_some() {
-                        sculpt_events.write(SculptEvent::StrokeEnd);
-                    }
-                    cursor = None;
-                    last_cursor.0 = None;
+            Pointer::Release | Pointer::Cancel | Pointer::FocusLost => {
+                focus_lost |= matches!(event, Pointer::FocusLost);
+                if open_stroke.take().is_some() {
+                    sculpt_events.write(match event {
+                        Pointer::Cancel => SculptEvent::StrokeCancel,
+                        _ => SculptEvent::StrokeEnd,
+                    });
                 }
             }
-            _ => {}
         }
     }
     // A stationary cursor adds nothing: its dab is already on the surface.
-    if open_stroke.is_some() && !mouse_button.pressed(MouseButton::Left) {
+    if open_stroke.is_some() && !held {
         // Account for a host reset (e.g. focus loss) without a release message.
         sculpt_events.write(SculptEvent::StrokeEnd);
     }

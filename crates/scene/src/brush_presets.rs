@@ -98,10 +98,6 @@ fn valid_sculpt(p: &SculptEntry) -> bool {
         && unit(p.settings.hardness)
         && unit(p.settings.autosmooth)
         && p.autosmooth_override.is_none_or(unit)
-        && (p.settings.tool != pentimento_ipc::SculptTool::Grab || p.settings.autosmooth == 0.0)
-        && (p.settings.tool == pentimento_ipc::SculptTool::Grab
-            || p.autosmooth_override
-                .is_none_or(|n| n == p.settings.autosmooth))
 }
 pub(crate) fn valid_project_brushes(
     brush: &painting::BrushPreset,
@@ -355,7 +351,10 @@ pub(crate) fn message(world: &World) -> Option<BevyToUi> {
             .iter()
             .find(|p| {
                 Some(p.id) == catalog.selected_sculpt
-                    && p.settings == crate::sculpt_mode::sculpt_snapshot(s)
+                    && crate::sculpt_mode::same_brush(
+                        &p.settings,
+                        &crate::sculpt_mode::sculpt_snapshot(s),
+                    )
                     && p.autosmooth_override == s.brush_autosmooth
             })
             .map(|p| p.id)
@@ -543,7 +542,12 @@ fn select(world: &mut World, id: u32, sculpt: bool) -> Result<(), String> {
             .cloned()
             .ok_or("That saved sculpt brush is unavailable.")?;
         #[cfg(feature = "sculpting")]
-        crate::sculpt_mode::restore_saved_brush(world, &entry.settings, entry.autosmooth_override)?;
+        crate::sculpt_mode::restore_saved_brush(
+            world,
+            &entry.settings,
+            entry.autosmooth_override,
+            false,
+        )?;
         #[cfg(not(feature = "sculpting"))]
         {
             let _ = entry;

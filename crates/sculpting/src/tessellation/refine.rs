@@ -66,6 +66,15 @@ enum Detail {
 }
 
 impl Detail {
+    fn length(target: f32, finest: f32, config: &TessellationConfig) -> Self {
+        let split = target.max(finest) * config.split_ratio;
+        let collapse = target * config.collapse_ratio;
+        Self::Length {
+            split: split * split,
+            collapse: collapse * collapse,
+        }
+    }
+
     fn new(
         center: Vec3,
         radius: f32,
@@ -77,13 +86,9 @@ impl Detail {
         match config.mode {
             TessellationMode::ScreenSpace => {
                 let target = config.target_pixels / screen.pixels_per_unit(center)?;
-                let split = target.max(finest) * config.split_ratio;
-                let collapse = target * config.collapse_ratio;
-                Some(Self::Length {
-                    split: split * split,
-                    collapse: collapse * collapse,
-                })
+                Some(Self::length(target, finest, config))
             }
+            TessellationMode::Constant => Some(Self::length(config.target_length, finest, config)),
             TessellationMode::BudgetCurvature => Some(Self::Curvature {
                 split: config.curvature_split_threshold,
                 collapse: config.curvature_collapse_threshold,

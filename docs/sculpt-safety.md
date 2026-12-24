@@ -49,7 +49,7 @@ Work per dab follows the brush footprint, not the size of the mesh.
 - Chunks are worked on in parallel. Queries (brush, ray, seams) test the chunk boxes and
   then only the chunks they meet. The boxes are updated by each edit, so there is no
   separate index to rebuild.
-- History charges a stroke for the chunks it replaced: 64 strokes and 512 MiB by default.
+- History charges a stroke for the chunks it replaced: 64 strokes and 2 GiB by default.
 
 What remains proportional to the mesh: one test per chunk box and copying the table of
 chunks for a checkpoint.

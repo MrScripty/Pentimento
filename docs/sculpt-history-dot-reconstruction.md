@@ -22,7 +22,7 @@ endpoints include full half-edge state, per-corner UVs, hidden edge lookup maps,
 identity maps, boundary relationships, both allocation counters, and chunk config.
 Comparison is structural, not hash-only or approximate. Retained byte accounting
 includes capacities of all owned allocations with conservative hash table overhead. A
-stroke is charged only for the chunks it changed. The 64-stroke/512 MiB defaults bound
+stroke is charged only for the chunks it changed. The 64-stroke/2 GiB defaults bound
 retained snapshots, not process RSS or capture scratch. An over-limit accepted stroke
 clears history and reports its unavailability.
 

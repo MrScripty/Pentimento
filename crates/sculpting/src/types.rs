@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum DeformationType {
-    /// Push vertices along surface normal
+    /// Raise along the average normal of the area
     #[default]
     Push = 0,
     /// Pull vertices toward brush center
@@ -27,6 +27,74 @@ pub enum DeformationType {
     Pinch = 6,
     /// Crease along stroke path
     Crease = 7,
+    /// Raise with a sharp profile that stays narrow however deep it gets
+    DrawSharp = 8,
+    /// Raise the area to a plane above it, hollows first
+    Clay = 9,
+    /// Clay with a square tip that turns with the stroke
+    ClayStrips = 10,
+    /// Raise to one height above the surface before the stroke
+    Layer = 11,
+    /// Raise and spread into a ball
+    Blob = 12,
+    /// Raise what is below the average plane
+    Fill = 13,
+    /// Lower what is above the average plane
+    Scrape = 14,
+    /// Drag the area like an elastic solid
+    ElasticGrab = 15,
+    /// Pull the surface along with the brush
+    SnakeHook = 16,
+    /// Drag the pressed area along the surface
+    Thumb = 17,
+    /// Push the surface along the stroke
+    Nudge = 18,
+    /// Turn the pressed area around its normal
+    Twist = 19,
+    /// Paint protection
+    Mask = 20,
+}
+
+impl DeformationType {
+    /// Every tool.
+    pub const ALL: [Self; 21] = [
+        Self::Push,
+        Self::Pull,
+        Self::Grab,
+        Self::Smooth,
+        Self::Flatten,
+        Self::Inflate,
+        Self::Pinch,
+        Self::Crease,
+        Self::DrawSharp,
+        Self::Clay,
+        Self::ClayStrips,
+        Self::Layer,
+        Self::Blob,
+        Self::Fill,
+        Self::Scrape,
+        Self::ElasticGrab,
+        Self::SnakeHook,
+        Self::Thumb,
+        Self::Nudge,
+        Self::Twist,
+        Self::Mask,
+    ];
+
+    /// Whether the tool moves the area picked up at the press for the complete
+    /// stroke, instead of stamping dabs along the way.
+    pub fn is_anchored(self) -> bool {
+        matches!(
+            self,
+            Self::Grab | Self::ElasticGrab | Self::Thumb | Self::Twist
+        )
+    }
+
+    /// Whether the cursor leaves the surface and moves freely in space, at the
+    /// depth of the press.
+    pub fn moves_freely(self) -> bool {
+        self.is_anchored() || self == Self::SnakeHook
+    }
 }
 
 /// Header for a sculpt stroke packet.
@@ -48,7 +116,9 @@ pub struct SculptStrokeHeader {
     pub base_radius: u32,
     /// Brush strength 0-255
     pub strength: u8,
-    /// Bit 0: the tool was reversed. Other bits are reserved.
+    /// Bit 0: the tool was reversed. Bit 1: the mask was smoothed instead of
+    /// painted. Bits 2 to 4: the stroke was mirrored across the X, Y and Z axis.
+    /// Other bits are reserved.
     pub flags: u8,
     /// Base position for delta compression (fixed-point ×1000)
     pub base_x: i32,
@@ -134,6 +204,8 @@ pub enum TessellationMode {
     /// too long, collapses edges that would appear too short.
     #[default]
     ScreenSpace,
+    /// Edge length in mesh units, whatever the distance of the camera.
+    Constant,
     /// Budget + curvature: global vertex budget from render camera pixel coverage,
     /// with curvature-prioritized split/collapse within that budget.
     BudgetCurvature,
@@ -142,16 +214,6 @@ pub enum TessellationMode {
 /// Configuration for tessellation behavior.
 ///
 /// Values are configurable and should not be treated as magic numbers.
-///
-/// ## Edge Collapse Safety
-///
-/// Edge collapse is now enabled by default after implementing safety checks
-/// adapted from SculptGL:
-/// - Ring boundary detection (ring_vertices != ring_faces)
-/// - Edge flip fallback for 3+ shared neighbors
-/// - Face normal flip prevention
-///
-/// See `crates/sculpting/src/tessellation/edge_collapse.rs` for details.
 #[derive(Debug, Clone)]
 pub struct TessellationConfig {
     /// Which tessellation algorithm to use (default: ScreenSpace)
@@ -160,6 +222,8 @@ pub struct TessellationConfig {
     // --- ScreenSpace mode fields ---
     /// Target edge length in screen pixels (default: 6.0)
     pub target_pixels: f32,
+    /// Target edge length in mesh units in Constant mode (default: 0.02)
+    pub target_length: f32,
     /// Split edges larger than target × split_ratio (default: 1.5)
     pub split_ratio: f32,
     /// Collapse edges smaller than target × collapse_ratio (default: 0.4)
@@ -206,6 +270,7 @@ impl Default for TessellationConfig {
             mode: TessellationMode::default(),
             // ScreenSpace
             target_pixels: 6.0,
+            target_length: 0.02,
             split_ratio: 1.5,
             collapse_ratio: 0.4,
             // BudgetCurvature

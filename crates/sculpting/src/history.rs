@@ -47,7 +47,9 @@ impl Default for HistoryLimits {
     fn default() -> Self {
         Self {
             max_strokes: 64,
-            max_snapshot_bytes: 512 * 1024 * 1024,
+            // An operation on five million faces replaces all of them, which takes
+            // about half a gigabyte. Strokes take far less.
+            max_snapshot_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 }

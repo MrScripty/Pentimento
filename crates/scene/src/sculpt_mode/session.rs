@@ -1,6 +1,6 @@
 //! Entering and leaving sculpt mode, strokes and history.
 
-use super::brush::configured_sculpt_preset;
+use super::brush::{configure_brush, configure_detail, configured_sculpt_preset};
 use super::input::stroke_modifiers;
 use super::{BrushAdjustMode, SculptEvent, SculptState, SculptingData};
 use crate::OutboundUiMessages;
@@ -10,7 +10,7 @@ use crate::sculpt_picking::{PointerView, StrokeTrace};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use pentimento_ipc::{BevyToUi, EditMode};
-use sculpting::{BrushInput, ChunkedMesh, DeformationType, PipelineConfig, SculptingPipeline};
+use sculpting::{BrushInput, ChunkedMesh, SculptingPipeline};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The sculpted surface behind an object's mesh asset. It keeps what the asset
@@ -93,14 +93,10 @@ fn open_session(
             .map_err(|error| format!("Cannot sculpt this mesh: {error}"))?,
     };
     let mesh_id = entity.index().index();
-    let mut pipeline = SculptingPipeline::with_config(
-        // The selected tool and its settings survive leaving sculpt mode.
-        configured_sculpt_preset(state),
-        PipelineConfig {
-            tessellation_config: state.tessellation_config.clone(),
-            ..Default::default()
-        },
-    );
+    // The selected tool and its settings survive leaving sculpt mode.
+    let mut pipeline = SculptingPipeline::new(configured_sculpt_preset(state));
+    configure_brush(state, &mut pipeline);
+    configure_detail(state, &mut pipeline);
     // Both sources above validated the surface.
     pipeline.start_history(mesh_id, &mut mesh, None);
     info!(
@@ -291,14 +287,14 @@ pub(super) fn apply_sculpt_event(
             }
             SculptEvent::NativePointerPress {
                 position,
+                pressure,
                 stroke_id,
             } => {
                 if !sculpt_state.active {
                     continue;
                 }
                 if sculpt_state.adjust_mode != BrushAdjustMode::None {
-                    sculpt_state.adjust_mode = BrushAdjustMode::None;
-                    sculpt_state.adjust_start_cursor = None;
+                    sculpt_state.end_adjust();
                     sculpt_state.suppress_left_until_release = true;
                     continue;
                 }
@@ -329,42 +325,31 @@ pub(super) fn apply_sculpt_event(
                     continue;
                 };
                 native_stroke.1 = Some(*stroke_id);
-                let grab = sculpt_state.deformation_type == DeformationType::Grab
+                let grab = sculpt_state.deformation_type.moves_freely()
                     && !stroke_modifiers(keys.as_deref()).smooth;
-                sculpt_state.trace = Some(StrokeTrace::new(*stroke_id, *cursor, world_pos, grab));
+                sculpt_state.trace = Some(StrokeTrace::new(
+                    *stroke_id,
+                    *cursor,
+                    world_pos,
+                    grab,
+                    sculpt_state.stabilizer,
+                ));
                 resolved = SculptEvent::StrokeStart {
                     world_pos,
                     normal,
+                    pressure: *pressure,
                     stroke_id: *stroke_id,
                 };
                 &resolved
             }
-            SculptEvent::NativePointerMove { position } => {
+            SculptEvent::NativePointerMove { position, pressure } => {
                 if !sculpt_state.active || sculpt_state.suppress_left_until_release {
                     continue;
                 }
                 if sculpt_state.adjust_mode != BrushAdjustMode::None {
-                    if let Some(start) = sculpt_state.adjust_start_cursor {
-                        let delta_x = position.x - start.x;
-                        if sculpt_state.adjust_mode == BrushAdjustMode::Radius {
-                            sculpt_state.brush_radius = (sculpt_state.adjust_start_value
-                                * (delta_x / 200.).exp2())
-                            .max(0.01)
-                            .min(10.);
-                            if let Some(pipeline) = &mut sculpting_data.pipeline {
-                                let mut preset = pipeline.brush_preset().clone();
-                                preset.radius = sculpt_state.brush_radius;
-                                pipeline.set_brush_preset(preset);
-                            }
-                        } else {
-                            sculpt_state.brush_strength =
-                                (sculpt_state.adjust_start_value + delta_x / 200.).clamp(0., 1.);
-                            if let Some(pipeline) = &mut sculpting_data.pipeline {
-                                let mut preset = pipeline.brush_preset().clone();
-                                preset.strength = sculpt_state.brush_strength;
-                                pipeline.set_brush_preset(preset);
-                            }
-                        }
+                    sculpt_state.adjust_to(*position);
+                    if let Some(pipeline) = &mut sculpting_data.pipeline {
+                        configure_brush(&sculpt_state, pipeline);
                     }
                     continue;
                 }
@@ -400,7 +385,8 @@ pub(super) fn apply_sculpt_event(
                     let Some(sample) = trace.sample(cursor, &view, mesh) else {
                         continue;
                     };
-                    let input = local_input(&sculpting_data, sample.world_pos, sample.normal, 1.);
+                    let input =
+                        local_input(&sculpting_data, sample.world_pos, sample.normal, *pressure);
                     if sample.landed
                         && let Some(pipeline) = &mut sculpting_data.pipeline
                     {
@@ -453,17 +439,12 @@ pub(super) fn apply_sculpt_event(
 
             SculptEvent::KeyboardAdjustStart { strength, cursor } => {
                 if sculpt_state.active && sculpt_state.adjust_mode == BrushAdjustMode::None {
-                    sculpt_state.adjust_mode = if *strength {
+                    let mode = if *strength {
                         BrushAdjustMode::Strength
                     } else {
                         BrushAdjustMode::Radius
                     };
-                    sculpt_state.adjust_start_cursor = *cursor;
-                    sculpt_state.adjust_start_value = if *strength {
-                        sculpt_state.brush_strength
-                    } else {
-                        sculpt_state.brush_radius
-                    };
+                    sculpt_state.begin_adjust(mode, *cursor);
                     if sculpt_state.current_stroke_id.is_some() {
                         resolved = SculptEvent::StrokeEnd;
                         &resolved
@@ -475,9 +456,8 @@ pub(super) fn apply_sculpt_event(
                 }
             }
             SculptEvent::KeyboardAdjustConfirm => {
-                if sculpt_state.active && sculpt_state.adjust_mode != BrushAdjustMode::None {
-                    sculpt_state.adjust_mode = BrushAdjustMode::None;
-                    sculpt_state.adjust_start_cursor = None;
+                if sculpt_state.active {
+                    sculpt_state.end_adjust();
                 }
                 continue;
             }
@@ -497,27 +477,10 @@ pub(super) fn apply_sculpt_event(
                 }
                 resolved = match event {
                     SculptEvent::KeyboardCancel => {
-                        match sculpt_state.adjust_mode {
-                            BrushAdjustMode::Radius => {
-                                sculpt_state.brush_radius = sculpt_state.adjust_start_value;
-                                if let Some(pipeline) = &mut sculpting_data.pipeline {
-                                    let mut preset = pipeline.brush_preset().clone();
-                                    preset.radius = sculpt_state.brush_radius;
-                                    pipeline.set_brush_preset(preset);
-                                }
-                            }
-                            BrushAdjustMode::Strength => {
-                                sculpt_state.brush_strength = sculpt_state.adjust_start_value;
-                                if let Some(pipeline) = &mut sculpting_data.pipeline {
-                                    let mut preset = pipeline.brush_preset().clone();
-                                    preset.strength = sculpt_state.brush_strength;
-                                    pipeline.set_brush_preset(preset);
-                                }
-                            }
-                            BrushAdjustMode::None => {}
+                        sculpt_state.cancel_adjust();
+                        if let Some(pipeline) = &mut sculpting_data.pipeline {
+                            configure_brush(&sculpt_state, pipeline);
                         }
-                        sculpt_state.adjust_mode = BrushAdjustMode::None;
-                        sculpt_state.adjust_start_cursor = None;
                         SculptEvent::StrokeCancel
                     }
                     SculptEvent::KeyboardUndo => SculptEvent::Undo,
@@ -611,45 +574,10 @@ pub(super) fn apply_sculpt_event(
                     mode: EditMode::None,
                 });
             }
-            SculptEvent::SetDeformationType(deformation_type) => {
-                sculpt_state.deformation_type = *deformation_type;
-
-                // Update pipeline preset
-                if let Some(pipeline) = &mut sculpting_data.pipeline {
-                    let mut preset = pipeline.brush_preset().clone();
-                    preset.deformation_type = *deformation_type;
-                    pipeline.set_brush_preset(preset);
-                }
-
-                info!("Set deformation type to {:?}", deformation_type);
-            }
-            SculptEvent::SetBrushRadius(radius) => {
-                sculpt_state.brush_radius = radius.max(0.01);
-
-                // Update pipeline preset
-                if let Some(pipeline) = &mut sculpting_data.pipeline {
-                    let mut preset = pipeline.brush_preset().clone();
-                    preset.radius = sculpt_state.brush_radius;
-                    pipeline.set_brush_preset(preset);
-                }
-
-                info!("Set brush radius to {}", sculpt_state.brush_radius);
-            }
-            SculptEvent::SetBrushStrength(strength) => {
-                sculpt_state.brush_strength = strength.clamp(0.0, 1.0);
-
-                // Update pipeline preset
-                if let Some(pipeline) = &mut sculpting_data.pipeline {
-                    let mut preset = pipeline.brush_preset().clone();
-                    preset.strength = sculpt_state.brush_strength;
-                    pipeline.set_brush_preset(preset);
-                }
-
-                info!("Set brush strength to {}", sculpt_state.brush_strength);
-            }
             SculptEvent::StrokeStart {
                 world_pos,
                 normal,
+                pressure,
                 stroke_id,
             } => {
                 sculpt_state.current_stroke_id = Some(*stroke_id);
@@ -661,10 +589,13 @@ pub(super) fn apply_sculpt_event(
                     stroke_id, world_pos, normal
                 );
 
-                let input = local_input(&sculpting_data, *world_pos, *normal, 1.);
+                let input = local_input(&sculpting_data, *world_pos, *normal, *pressure);
                 let mesh_id = sculpting_data.mesh_id;
                 if let Some(pipeline) = &mut sculpting_data.pipeline {
-                    pipeline.begin_stroke_with(mesh_id, input, stroke_modifiers(keys.as_deref()));
+                    configure_brush(&sculpt_state, pipeline);
+                    let mut modifiers = stroke_modifiers(keys.as_deref());
+                    modifiers.invert ^= sculpt_state.subtract && !modifiers.smooth;
+                    pipeline.begin_stroke_with(mesh_id, input, modifiers);
                 }
                 // The press itself is a dab: a click must leave a mark.
                 apply_stroke_input(input, &mut sculpt_state, &mut sculpting_data, &mut outbound);
