@@ -99,7 +99,7 @@ function assertBevyToUiMessage(message) {
       assert.match(message.data.settings.blend_mode, /^(Normal|Erase)$/);
       assert.equal(message.data.settings.dynamics.tip, 'Round');
       assert.equal(message.data.settings.tools.tool, 'Brush');
-      assert.deepEqual(message.data.settings.tools.material, { color: true, roughness: null, metallic: null });
+      assert.deepEqual(message.data.settings.tools.material, { color: true, roughness: null, metallic: null, height: null, level: false });
       assert.equal(typeof message.data.settings.customized, 'boolean');
       assert.ok(Array.isArray(message.data.presets));
       assert.equal(typeof message.data.can_undo, 'boolean');
