@@ -35,6 +35,10 @@
         // The renderer enters and leaves mesh edit mode with Tab. Unless a control has the
         // keyboard already, it must not go to one, which would then take the next keys.
         if (e.key === 'Tab' && !e.shiftKey && document.activeElement === document.body) e.preventDefault();
+        // The renderer undoes. The browser would also take back what was last typed into a
+        // field, and give that field the keyboard.
+        const typing = document.activeElement instanceof HTMLElement && document.activeElement.matches('input:not([type=range], [type=checkbox], [type=radio]), textarea');
+        if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase()) && !typing) e.preventDefault();
         // Shift+A opens the add object menu at last known cursor position
         // Note: key is lowercase 'a' because the Bevy keyboard forwarding uses lowercase letters
         if (e.shiftKey && e.key.toLowerCase() === 'a') {

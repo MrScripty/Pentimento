@@ -33,6 +33,9 @@ try {
     const lit = await last('UpdateLighting');
     assert.equal(lit.azimuth_angle, 90);
     assert.equal(lit.time_of_day, 9.5, 'the rest stays as reported');
+    // Undo belongs to the renderer once a field is left; the browser must not join in.
+    await page.keyboard.press('Control+z');
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
 
     await button('Add light').click();
     await page.getByRole('menuitem', { name: 'Spot: a cone' }).click();
