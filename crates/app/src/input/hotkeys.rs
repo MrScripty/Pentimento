@@ -43,8 +43,8 @@ pub fn handle_devtools_hotkey(
     }
 
     // Check for Ctrl+Shift+I
-    let ctrl = key_input.pressed(KeyCode::ControlLeft) || key_input.pressed(KeyCode::ControlRight);
-    let shift = key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
+    let ctrl = held(&key_input, [KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shift = held(&key_input, [KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let i_pressed = key_input.just_pressed(KeyCode::KeyI);
 
     if ctrl && shift && i_pressed {
@@ -53,6 +53,11 @@ pub fn handle_devtools_hotkey(
             frontend.backend.show_dev_tools();
         }
     }
+}
+
+/// Whether one of two keys is down. A quick press may end in the frame that it began in.
+fn held(keys: &ButtonInput<KeyCode>, either: [KeyCode; 2]) -> bool {
+    keys.any_pressed(either) || keys.any_just_released(either)
 }
 
 /// Handle Ctrl+Z / Ctrl+Shift+Z for the active canvas history

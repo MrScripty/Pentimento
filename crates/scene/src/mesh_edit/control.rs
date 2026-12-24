@@ -227,6 +227,7 @@ impl Controls {
     /// Finish the running tool.
     pub fn apply(&mut self, session: &mut Session) {
         match self.running.take() {
+            Some(Running::Drag(drag)) if drag.does_nothing() => session.cancel(),
             Some(Running::Drag(_)) => session.apply(),
             Some(Running::Knife { knife, .. }) => {
                 match knife.finish() {

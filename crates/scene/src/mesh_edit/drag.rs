@@ -30,6 +30,8 @@ pub(super) struct Drag {
 /// Steps in which numbers change while Ctrl is held.
 const LENGTH_STEP: f32 = 0.1;
 const ANGLE_STEP: f32 = 5.0;
+/// Pixels from the middle within which any movement makes an inset wider.
+const NEAR_CENTER: f32 = 40.0;
 
 fn snapped(value: f32, step: f32, snap: bool) -> f32 {
     if snap {
@@ -122,6 +124,15 @@ impl Drag {
             GizmoAxis::XZ => (1, true),
             GizmoAxis::XY => (2, true),
         })
+    }
+
+    /// Whether applying it would only add faces without any width.
+    pub fn does_nothing(&self) -> bool {
+        match self.order.operation {
+            ModelOperation::Inset { width, depth, .. } => width == 0.0 && depth == 0.0,
+            ModelOperation::Bevel { width, .. } => width == 0.0,
+            _ => false,
+        }
     }
 
     pub fn typed_number(&self) -> Option<f32> {
@@ -220,7 +231,11 @@ impl Drag {
             }
             ModelOperation::Inset { width, .. } => {
                 *width = typed.unwrap_or_else(|| {
-                    let inwards = distances.map_or(0.0, |(from, to)| (from - to) * pixel);
+                    let inwards = match distances {
+                        Some((from, to)) if from > NEAR_CENTER => (from - to) * pixel,
+                        // From the middle every way leads outwards.
+                        _ => far,
+                    };
                     snapped(inwards.max(0.0), LENGTH_STEP / 2.0, snap)
                 });
             }
@@ -447,6 +462,26 @@ mod tests {
         };
         assert!((angle - 90.0).abs() < 0.5, "{angle}");
         assert_eq!(axis, [0., 1., 0.]);
+    }
+
+    #[test]
+    fn insets_widen_towards_the_middle_and_from_it() {
+        let inset = ModelOperation::Inset {
+            width: 0.,
+            depth: 0.,
+            each: false,
+        };
+        let width = |from: Vec3, to: Vec3| {
+            let (mut drag, view) = drag(inset, from);
+            drag.update(view.project(to).unwrap(), &view, false);
+            match drag.order.operation {
+                ModelOperation::Inset { width, .. } => width,
+                _ => panic!(),
+            }
+        };
+        assert!(width(Vec3::X, Vec3::X * 0.8) > 0.15);
+        assert_eq!(width(Vec3::X, Vec3::X * 1.2), 0.0);
+        assert!(width(Vec3::ZERO, Vec3::X * 0.2) > 0.15);
     }
 
     #[test]

@@ -20,8 +20,10 @@ fn object_keys(world: &mut World) {
     if keys.get_just_pressed().next().is_none() {
         return;
     }
-    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    // A quick press may end in the frame that it began in.
+    let held = |pair: [KeyCode; 2]| keys.any_pressed(pair) || keys.any_just_released(pair);
+    let ctrl = held([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let command = if ctrl && keys.just_pressed(KeyCode::KeyZ) {
         match shift {
             true => SceneObjectCommand::Redo,

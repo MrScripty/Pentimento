@@ -463,7 +463,10 @@ fn read_input(world: &mut World, wheel: &mut MessageCursor<MouseWheel>) -> Input
     });
     let mut input = Input::default();
     if let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() {
-        let held = |keys: &ButtonInput<KeyCode>, pair| keys.any_pressed(pair);
+        // A quick press may end in the frame that it began in.
+        let held = |keys: &ButtonInput<KeyCode>, pair: [KeyCode; 2]| {
+            keys.any_pressed(pair) || keys.any_just_released(pair)
+        };
         input.shift = held(keys, [KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         input.ctrl = held(keys, [KeyCode::ControlLeft, KeyCode::ControlRight]);
         input.alt = held(keys, [KeyCode::AltLeft, KeyCode::AltRight]);
