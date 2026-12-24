@@ -62,17 +62,33 @@ A layer can hold roughness and metalness beside its color, each with its own
 coverage. Painting only one leaves the other, and the object's own values, showing
 through. Layer opacity and masks apply to both; blend modes apply to color only.
 The eraser and Clear remove them, unless the layer's transparency is locked.
-Smudge, Blur and the other retouching tools change color only.
+Smudge, Blur and the other retouching tools leave them alone.
 
 They are shown through one texture, roughness in green and metalness in blue, that
 an object gets with its first painted material. Undoing back to before that returns
 the object to its own material. Saving stores the layers and the object's own values.
 
+## Height
+
+A layer can also hold height: one length for each texel along the surface normal, in
+the object's own units. The panels show it in millimeters. A stroke either adds its
+height, no more than once wherever it crosses itself, or brings the surface to a
+level. Holding Ctrl digs instead of raising. The heights of all visible layers add up,
+weakened by their opacity and masks. While height is being painted, Smudge, Blur,
+Sharpen and Clone rework it as they rework color, and so across UV seams.
+
+Height shows as a normal map, worked out from its slope on the object
+(crates/painting/src/relief.rs), and is added to the normal map the object came with.
+Because it is a length, a bump looks equally steep however large its chart is, and the
+geometry and its outline do not change. A mesh without tangents gets them with its
+first relief. Export writes a 16-bit height image, whose middle gray is the surface,
+and a 16-bit normal map with green pointing up the texture.
+
 ## Layers and size
 
 An object starts with one layer at the texture size its material suggests, 1024 by
 1024 without a texture. The layers of an object hold 67 million texels together,
-masks and material included: 64 layers at 1K, 16 at 2K or 4 at 4K. Changing the size
+masks, material and height included: 64 layers at 1K, 16 at 2K or 4 at 4K. Changing the size
 resamples along the surface, so charts do not bleed into each other.
 
 ## Data path

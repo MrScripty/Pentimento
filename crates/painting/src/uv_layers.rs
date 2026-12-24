@@ -4,6 +4,7 @@
 //! only in the overlap term, then return associated source-over output.
 pub use crate::blend::{LayerBlend as UvBlendMode, blend_over as uv_blend_over, over as uv_over};
 use crate::material;
+use crate::relief::{self, HeightPaint, Heights};
 use crate::stroke_paint::{ChangedBlock, StrokePaint, StrokeStyle};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
@@ -70,6 +71,13 @@ pub struct UvLayerDocument {
         with = "crate::pixel_codec::optional"
     )]
     pub material: Option<Vec<[f32; 4]>>,
+    /// Painted height, a length in the object's units; see [`crate::relief`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::pixel_codec::optional"
+    )]
+    pub height: Option<Vec<f32>>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +95,7 @@ pub const UV_COMPOSITOR: &str = "linear-premultiplied-normal-v1";
 /// Older Normal-only readers reject this policy rather than reinterpret a stack.
 pub const UV_BLEND_COMPOSITOR: &str = "linear-premultiplied-separable-v1";
 pub const UV_MASK_COMPOSITOR: &str = "linear-premultiplied-masked-separable-v1";
-/// Every layer feature, including painted material and the blend modes added after
+/// Every layer feature, including painted material, height and the blend modes added after
 /// the first four.
 pub const UV_FULL_COMPOSITOR: &str = "linear-premultiplied-layers-v2";
 
@@ -95,9 +103,9 @@ pub const UV_FULL_COMPOSITOR: &str = "linear-premultiplied-layers-v2";
 fn compositor_for(
     modes: impl Iterator<Item = UvBlendMode> + Clone,
     has_mask: bool,
-    has_material: bool,
+    has_surface: bool,
 ) -> &'static str {
-    if has_material || modes.clone().any(|m| !m.is_original()) {
+    if has_surface || modes.clone().any(|m| !m.is_original()) {
         UV_FULL_COMPOSITOR
     } else if has_mask {
         UV_MASK_COMPOSITOR
@@ -130,17 +138,23 @@ pub fn same_mask_pixels(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 impl UvLayerDocument {
+    /// Whether the layer changes more of the surface than its colour.
+    fn has_surface(&self) -> bool {
+        self.material.is_some() || self.height.is_some()
+    }
     /// Texels over every plane this layer has.
     fn samples(&self) -> usize {
         self.pixels.len()
             + self.mask.as_ref().map_or(0, Vec::len)
             + self.material.as_ref().map_or(0, Vec::len)
+            + self.height.as_ref().map_or(0, Vec::len)
     }
     /// Memory an undo step needs to keep the whole layer.
     fn bytes(&self) -> usize {
         self.pixels.len() * 16
             + self.mask.as_ref().map_or(0, |m| m.len() * 4)
             + self.material.as_ref().map_or(0, |m| m.len() * 16)
+            + self.height.as_ref().map_or(0, |h| h.len() * 4)
     }
     pub fn working_pixels(&self) -> Vec<[f32; 4]> {
         match self.meta.paint_target {
@@ -233,7 +247,7 @@ impl UvLayersDocument {
                 && self
                     .layers
                     .iter()
-                    .any(|l| l.material.is_some() || !l.meta.blend_mode.is_original()))
+                    .any(|l| l.has_surface() || !l.meta.blend_mode.is_original()))
             || (self.compositor == UV_COMPOSITOR
                 && self
                     .layers
@@ -258,6 +272,9 @@ impl UvLayersDocument {
                 || l.material
                     .as_ref()
                     .is_some_and(|m| m.len() != count || !material::is_valid(m))
+                || l.height
+                    .as_ref()
+                    .is_some_and(|h| h.len() != count || !relief::is_valid(h))
                 || (l.meta.mask_enabled && l.mask.is_none())
                 || (l.meta.paint_target == UvPaintTarget::Mask
                     && (!l.meta.mask_enabled || l.mask.is_none()))
@@ -277,6 +294,72 @@ impl UvLayersDocument {
     pub fn has_material(&self) -> bool {
         self.layers.iter().any(|l| l.material.is_some())
     }
+    /// Whether any layer has painted height.
+    pub fn has_height(&self) -> bool {
+        self.layers.iter().any(|l| l.height.is_some())
+    }
+    /// How far layer `l` lets its material and height through at a texel.
+    #[inline]
+    fn strength(&self, l: &UvLayerDocument, active: Option<&[[f32; 4]]>, i: usize) -> f32 {
+        let mask = match &l.mask {
+            Some(mask) if l.meta.mask_enabled => match active {
+                Some(work)
+                    if l.meta.id == self.active_layer
+                        && l.meta.paint_target == UvPaintTarget::Mask =>
+                {
+                    uv_mask_coverage(work[i])
+                }
+                _ => mask[i],
+            },
+            _ => 1.,
+        };
+        mask * l.meta.opacity
+    }
+    /// Texel numbers of a rectangle inside the atlas, row by row.
+    fn texels(
+        &self,
+        (x, y, width, height): (u32, u32, u32, u32),
+    ) -> impl Iterator<Item = usize> + '_ {
+        (y..y + height).flat_map(move |y| {
+            let start = y as usize * self.width as usize;
+            start + x as usize..start + (x + width) as usize
+        })
+    }
+    /// Height of a rectangle inside the atlas: the sum of all visible layers.
+    /// `active` and `stroke` are as in `material_region`.
+    pub fn height_region(
+        &self,
+        active: Option<&[[f32; 4]]>,
+        stroke: Option<&StrokePaint>,
+        region: (u32, u32, u32, u32),
+    ) -> Heights {
+        let mut values = vec![0.; region.2 as usize * region.3 as usize];
+        for l in &self.layers {
+            let stroke = stroke.filter(|s| {
+                l.meta.id == self.active_layer
+                    && l.meta.paint_target == UvPaintTarget::Color
+                    && s.style().changes_height(l.height.is_some())
+            });
+            if !l.meta.visible || (l.height.is_none() && stroke.is_none()) {
+                continue;
+            }
+            for (dst, i) in values.iter_mut().zip(self.texels(region)) {
+                let mut own = l.height.as_ref().map_or(0., |h| h[i]);
+                if let Some(stroke) = stroke {
+                    own = if stroke.style().lays_height() {
+                        let coverage = stroke.coverage(i as u32);
+                        stroke.style().height_after(own, coverage, l.pixels[i][3])
+                    } else {
+                        stroke.reworked_height(i as u32).unwrap_or(own)
+                    };
+                }
+                if own != 0. {
+                    *dst += own * self.strength(l, active, i);
+                }
+            }
+        }
+        Heights { region, values }
+    }
     /// Roughness and metalness of a rectangle inside the atlas, over all layers.
     /// `active` is the working surface as in `composite_active`; `stroke` adds the
     /// material of a stroke in progress on the active layer.
@@ -284,9 +367,9 @@ impl UvLayersDocument {
         &self,
         active: Option<&[[f32; 4]]>,
         stroke: Option<&StrokePaint>,
-        (x, y, width, height): (u32, u32, u32, u32),
+        region: (u32, u32, u32, u32),
     ) -> Vec<[f32; 4]> {
-        let mut output = vec![[0.; 4]; width as usize * height as usize];
+        let mut output = vec![[0.; 4]; region.2 as usize * region.3 as usize];
         for l in &self.layers {
             let on = l.meta.id == self.active_layer;
             let stroke = stroke.filter(|s| {
@@ -296,11 +379,7 @@ impl UvLayersDocument {
             if !l.meta.visible || (l.material.is_none() && stroke.is_none()) {
                 continue;
             }
-            let texels = (y..y + height).flat_map(|y| {
-                let start = y as usize * self.width as usize;
-                start + x as usize..start + (x + width) as usize
-            });
-            for (dst, i) in output.iter_mut().zip(texels) {
+            for (dst, i) in output.iter_mut().zip(self.texels(region)) {
                 let mut own = l.material.as_ref().map_or([0.; 4], |m| m[i]);
                 if let Some(stroke) = stroke {
                     let coverage = stroke.coverage(i as u32);
@@ -308,16 +387,7 @@ impl UvLayersDocument {
                         own = stroke.style().material_after(own, coverage, l.pixels[i][3]);
                     }
                 }
-                let mask = match &l.mask {
-                    Some(mask) if l.meta.mask_enabled => match active {
-                        Some(work) if on && l.meta.paint_target == UvPaintTarget::Mask => {
-                            uv_mask_coverage(work[i])
-                        }
-                        _ => mask[i],
-                    },
-                    _ => 1.,
-                };
-                *dst = material::over(own, mask * l.meta.opacity, *dst);
+                *dst = material::over(own, self.strength(l, active, i), *dst);
             }
         }
         output
@@ -473,9 +543,10 @@ struct PixelChange {
     /// No pixels at all stands for a clear layer, which needs no storage.
     before: Option<Vec<[f32; 4]>>,
     after: Option<Vec<[f32; 4]>>,
-    /// Absent if the layer keeps the mask or material it has.
+    /// Absent if the layer keeps the mask, material or height it has.
     mask: Option<Swap<f32>>,
     material: Option<Swap<[f32; 4]>>,
+    height: Option<Swap<f32>>,
 }
 /// A plane of a layer that comes, goes or is replaced as a whole.
 struct Swap<T> {
@@ -508,6 +579,10 @@ impl PixelChange {
             }),
             material: Some(Swap {
                 before: layer.material.clone(),
+                after: None,
+            }),
+            height: Some(Swap {
+                before: layer.height.clone(),
                 after: None,
             }),
         }
@@ -547,35 +622,48 @@ impl<T: bytemuck::Pod> Delta<T> {
             spans,
         }
     }
-    /// As `between`, looking only inside the given blocks. `value` turns a texel
-    /// and how far the stroke covered it into the stored sample, given the sample
-    /// now stored there. A missing plane counts as clear.
-    fn within<S: Copy>(
+    /// Every sample of a plane worked out anew. A missing plane counts as clear.
+    fn remade(stored: Option<&[T]>, count: usize, value: impl Fn(usize, T) -> T) -> Self {
+        let clear;
+        let before = match stored {
+            Some(plane) => plane,
+            None => {
+                clear = vec![T::zeroed(); count];
+                &clear
+            }
+        };
+        let after: Vec<T> = before
+            .iter()
+            .enumerate()
+            .map(|(i, v)| value(i, *v))
+            .collect();
+        Self::between(before, &after)
+    }
+    /// As `between`, looking only inside the given blocks. `value` gives the new
+    /// sample from the one now stored, the texel's number, and its block and place
+    /// there. A missing plane counts as clear.
+    fn within(
         stored: Option<&[T]>,
-        work: &[S],
         width: u32,
         blocks: &[ChangedBlock],
-        value: impl Fn(T, S, f32) -> T,
+        value: impl Fn(T, usize, &ChangedBlock, usize) -> T,
     ) -> Self {
-        let mut rows: Vec<(usize, usize, &[f32])> = blocks
+        let mut rows: Vec<(usize, usize, &ChangedBlock, usize)> = blocks
             .iter()
             .flat_map(|b| {
                 (0..b.height).map(move |row| {
                     let start = ((b.y + row) * width + b.x) as usize;
-                    let from = (row * b.width) as usize;
-                    let coverage = b.coverage.get(from..from + b.width as usize);
-                    (start, start + b.width as usize, coverage.unwrap_or(&[]))
+                    (start, start + b.width as usize, b, (row * b.width) as usize)
                 })
             })
             .collect();
         rows.sort_unstable_by_key(|row| row.0);
         let (mut spans, mut before, mut after) = (Vec::new(), Vec::new(), Vec::new());
-        for (start, end, coverage) in rows {
+        for (start, end, block, place) in rows {
             let mut span: Option<usize> = None;
             for i in start..end {
                 let old = stored.map_or_else(T::zeroed, |s| s[i]);
-                let covered = coverage.get(i - start).copied().unwrap_or(0.);
-                let new = value(old, work[i], covered);
+                let new = value(old, i, block, place + i - start);
                 if bytemuck::bytes_of(&old) == bytemuck::bytes_of(&new) {
                     if let Some(from) = span.take() {
                         spans.push((from, i));
@@ -621,8 +709,11 @@ struct Stroke {
     color: Option<Delta<[f32; 4]>>,
     mask: Option<Delta<f32>>,
     material: Option<Delta<[f32; 4]>>,
+    height: Option<Delta<f32>>,
     /// The layer had no material before.
     first_material: bool,
+    /// The layer had no height before.
+    first_height: bool,
 }
 impl Stroke {
     fn color(layer: u32, delta: Delta<[f32; 4]>) -> Self {
@@ -643,12 +734,14 @@ impl Stroke {
         let color = self.color.iter().flat_map(|d| &d.spans);
         let mask = self.mask.iter().flat_map(|d| &d.spans);
         let material = self.material.iter().flat_map(|d| &d.spans);
-        color.chain(mask).chain(material).copied()
+        let height = self.height.iter().flat_map(|d| &d.spans);
+        color.chain(mask).chain(material).chain(height).copied()
     }
     fn bytes(&self) -> usize {
         self.color.as_ref().map_or(0, Delta::bytes)
             + self.mask.as_ref().map_or(0, Delta::bytes)
             + self.material.as_ref().map_or(0, Delta::bytes)
+            + self.height.as_ref().map_or(0, Delta::bytes)
     }
     fn apply(&self, layer: &mut UvLayerDocument, redo: bool) {
         if let Some(delta) = &self.color {
@@ -663,6 +756,15 @@ impl Stroke {
             } else {
                 let count = layer.pixels.len();
                 let plane = layer.material.get_or_insert_with(|| vec![[0.; 4]; count]);
+                delta.apply(plane, redo);
+            }
+        }
+        if let Some(delta) = &self.height {
+            if self.first_height && !redo {
+                layer.height = None;
+            } else {
+                let count = layer.pixels.len();
+                let plane = layer.height.get_or_insert_with(|| vec![0.; count]);
                 delta.apply(plane, redo);
             }
         }
@@ -686,6 +788,7 @@ impl Change {
                         + p.after.as_ref().map_or(0, |v| v.len() * 16)
                         + p.mask.as_ref().map_or(0, Swap::bytes)
                         + p.material.as_ref().map_or(0, Swap::bytes)
+                        + p.height.as_ref().map_or(0, Swap::bytes)
                 })
                 .sum::<usize>()
             + self.stroke.as_ref().map_or(0, Stroke::bytes)
@@ -726,6 +829,7 @@ impl UvLayers {
                 pixels: vec![[0.; 4]; width as usize * height as usize],
                 mask: None,
                 material: None,
+                height: None,
             }],
         })
     }
@@ -858,6 +962,14 @@ impl UvLayers {
                 } else {
                     old_layer.as_mut().and_then(|l| l.material.take())
                 };
+                let height = match pixels
+                    .iter()
+                    .find(|p| p.id == m.id)
+                    .and_then(|p| p.height.as_ref())
+                {
+                    Some(change) => change.side(redo),
+                    None => old_layer.as_mut().and_then(|l| l.height.take()),
+                };
                 let data = if let Some(p) = replacement {
                     if p.is_empty() {
                         vec![[0.; 4]; self.document.width as usize * self.document.height as usize]
@@ -872,6 +984,7 @@ impl UvLayers {
                     pixels: data,
                     mask,
                     material,
+                    height,
                 }
             })
             .collect();
@@ -998,6 +1111,10 @@ impl UvLayers {
                         before: None,
                         after: self.document.layers[index].material.clone(),
                     }),
+                    height: Some(Swap {
+                        before: None,
+                        after: self.document.layers[index].height.clone(),
+                    }),
                 });
             }
             UvLayerOp::Delete(id) => {
@@ -1096,6 +1213,21 @@ impl UvLayers {
                     }
                     output
                 });
+                let has_height = lower.height.is_some() || upper.height.is_some();
+                let height = has_height.then(|| {
+                    let mut output = vec![0.; lower.pixels.len()];
+                    for layer in [lower, upper].into_iter().filter(|l| l.meta.visible) {
+                        let Some(plane) = &layer.height else {
+                            continue;
+                        };
+                        let mask = layer.mask.as_ref().filter(|_| layer.meta.mask_enabled);
+                        for (i, (dst, src)) in output.iter_mut().zip(plane).enumerate() {
+                            let sum = *dst + src * mask.map_or(1., |m| m[i]) * layer.meta.opacity;
+                            *dst = relief::valid_height(sum);
+                        }
+                    }
+                    output
+                });
                 for removed in [lower, upper] {
                     pixels.push(PixelChange::removed(removed));
                 }
@@ -1103,6 +1235,10 @@ impl UvLayers {
                     id: merged,
                     after: Some(output),
                     material: material.map(|after| Swap {
+                        before: None,
+                        after: Some(after),
+                    }),
+                    height: height.map(|after| Swap {
                         before: None,
                         after: Some(after),
                     }),
@@ -1212,20 +1348,19 @@ impl UvLayers {
         }) || pixels
             .iter()
             .any(|p| p.mask.as_ref().is_some_and(|m| m.after.is_some()));
-        let has_material = pixels
+        // Work on whole layers never takes a layer's material or height alone.
+        let has_surface = pixels.iter().any(|p| {
+            p.material.as_ref().is_some_and(|m| m.after.is_some())
+                || p.height.as_ref().is_some_and(|h| h.after.is_some())
+        }) || self
+            .document
+            .layers
             .iter()
-            .any(|p| p.material.as_ref().is_some_and(|m| m.after.is_some()))
-            || self.document.layers.iter().any(|l| {
-                l.material.is_some()
-                    && after.metas.iter().any(|m| m.id == l.meta.id)
-                    && !pixels
-                        .iter()
-                        .any(|p| p.id == l.meta.id && p.material.is_some())
-            });
+            .any(|l| l.has_surface() && after.metas.iter().any(|m| m.id == l.meta.id));
         after.compositor = compositor_for(
             after.metas.iter().map(|m| m.blend_mode),
             has_mask,
-            has_material,
+            has_surface,
         )
         .into();
         let change = Change {
@@ -1278,13 +1413,14 @@ impl UvLayers {
     /// room for its first material.
     pub fn admits(&self, style: &StrokeStyle) -> Result<(), String> {
         let layer = self.active();
+        let planes = usize::from(layer.material.is_none() && style.changes_material(false))
+            + usize::from(layer.height.is_none() && style.changes_height(false));
         if layer.meta.paint_target == UvPaintTarget::Color
-            && layer.material.is_none()
-            && style.changes_material(false)
-            && self.document.sample_count() + layer.pixels.len() > UV_MAX_PIXELS
+            && planes > 0
+            && self.document.sample_count() + planes * layer.pixels.len() > UV_MAX_PIXELS
         {
             return Err(
-                "This object's layers leave no room for roughness and metalness. Merge some first."
+                "This object's layers leave no room for roughness, metal or height. Merge some first."
                     .into(),
             );
         }
@@ -1324,30 +1460,44 @@ impl UvLayers {
             UvPaintTarget::Color => {
                 let mut stroke = Stroke::color(
                     id,
-                    Delta::within(Some(&active.pixels), work, width, blocks, |_, p, _| p),
+                    Delta::within(Some(&active.pixels), width, blocks, |_, i, _, _| work[i]),
                 );
                 let plane = active.material.as_deref();
                 if style.changes_material(plane.is_some()) {
                     stroke.first_material = plane.is_none();
                     stroke.material = Some(Delta::within(
                         plane,
-                        &active.pixels,
                         width,
                         blocks,
-                        |m, p, coverage| {
-                            if coverage > 0. {
-                                style.material_after(m, coverage, p[3])
-                            } else {
-                                m
+                        |m, i, block, at| match block.coverage.get(at) {
+                            Some(&coverage) if coverage > 0. => {
+                                style.material_after(m, coverage, active.pixels[i][3])
                             }
+                            _ => m,
                         },
                     ));
+                }
+                let plane = active.height.as_deref();
+                if style.changes_height(plane.is_some()) {
+                    stroke.first_height = plane.is_none();
+                    stroke.height = Some(Delta::within(plane, width, blocks, |h, i, block, at| {
+                        if !style.lays_height() {
+                            return block.relief.get(at).copied().unwrap_or(h);
+                        }
+                        match block.coverage.get(at) {
+                            Some(&coverage) if coverage > 0. => {
+                                style.height_after(h, coverage, active.pixels[i][3])
+                            }
+                            _ => h,
+                        }
+                    }));
                 }
                 stroke
             }
             UvPaintTarget::Mask => {
                 let mask = active.mask.as_ref().ok_or("Missing active mask")?;
-                let delta = Delta::within(Some(mask), work, width, blocks, |m, p, _| {
+                let delta = Delta::within(Some(mask), width, blocks, |m, i, _, _| {
+                    let p = work[i];
                     if same_uv_pixels(&[[m, m, m, 1.]], &[p]) {
                         m
                     } else {
@@ -1394,33 +1544,38 @@ impl UvLayers {
         self.paintable()?;
         self.admits(style)?;
         let layer = self.active();
-        let plane = layer.material.as_deref();
-        if layer.meta.paint_target == UvPaintTarget::Mask
-            || !style.changes_material(plane.is_some())
-        {
+        let changes_material = style.changes_material(layer.material.is_some());
+        let changes_height = style.changes_height(layer.height.is_some());
+        if layer.meta.paint_target == UvPaintTarget::Mask || !(changes_material || changes_height) {
             return self.edit_pixels(change);
         }
-        let first_material = plane.is_none();
-        let clear;
-        let before = match plane {
-            Some(plane) => plane,
-            None => {
-                clear = vec![[0.; 4]; layer.pixels.len()];
-                &clear
-            }
-        };
-        let after: Vec<[f32; 4]> = before
-            .iter()
-            .zip(&layer.pixels)
-            .enumerate()
-            .map(|(i, (m, p))| style.material_after(*m, coverage(i).clamp(0., 1.), p[3]))
-            .collect();
-        let material = Delta::between(before, &after);
+        let covered = |i: usize| (coverage(i).clamp(0., 1.), layer.pixels[i][3]);
         let mut stroke = Stroke {
             layer: layer.meta.id,
-            first_material,
+            first_material: changes_material && layer.material.is_none(),
+            first_height: changes_height && layer.height.is_none(),
             ..Default::default()
         };
+        if changes_material {
+            stroke.material = Some(Delta::remade(
+                layer.material.as_deref(),
+                layer.pixels.len(),
+                |i, m| {
+                    let (coverage, paint) = covered(i);
+                    style.material_after(m, coverage, paint)
+                },
+            ));
+        }
+        if changes_height {
+            stroke.height = Some(Delta::remade(
+                layer.height.as_deref(),
+                layer.pixels.len(),
+                |i, h| {
+                    let (coverage, paint) = covered(i);
+                    style.height_after(h, coverage, paint)
+                },
+            ));
+        }
         if style.color {
             let mut work = layer.pixels.clone();
             change(&mut work, self.document.width, self.document.height);
@@ -1428,7 +1583,40 @@ impl UvLayers {
             crate::pixel_filter::keep_valid(&mut work, locked);
             stroke.color = Some(Delta::between(&layer.pixels, &work));
         }
-        stroke.material = Some(material);
+        if stroke.spans().next().is_none() {
+            return Ok(false);
+        }
+        self.commit_stroke(stroke)
+    }
+    /// Replace the height of the active layer with a reworked copy, as one
+    /// undoable step. The copy starts flat if the layer has no height yet.
+    pub fn edit_height(
+        &mut self,
+        change: impl FnOnce(&mut [f32], &UvLayerDocument),
+    ) -> Result<bool, String> {
+        self.paintable()?;
+        let any = HeightPaint {
+            height: 0.,
+            level: false,
+        };
+        self.admits(&StrokeStyle {
+            height: Some(any),
+            ..Default::default()
+        })?;
+        let layer = self.active();
+        let flat = || vec![0.; layer.pixels.len()];
+        let before = layer.height.clone().unwrap_or_else(flat);
+        let mut after = before.clone();
+        change(&mut after, layer);
+        for h in &mut after {
+            *h = relief::valid_height(*h);
+        }
+        let stroke = Stroke {
+            layer: layer.meta.id,
+            height: Some(Delta::between(&before, &after)),
+            first_height: layer.height.is_none(),
+            ..Default::default()
+        };
         if stroke.spans().next().is_none() {
             return Ok(false);
         }
@@ -1437,7 +1625,7 @@ impl UvLayers {
     fn commit_stroke(&mut self, stroke: Stroke) -> Result<bool, String> {
         let before = self.layout();
         let mut after = before.clone();
-        if stroke.first_material {
+        if stroke.first_material || stroke.first_height {
             after.compositor = UV_FULL_COMPOSITOR.into();
         }
         let change = Change {
@@ -2115,6 +2303,7 @@ mod mask_tests {
             height: 32,
             before: Vec::new(),
             coverage: Vec::new(),
+            relief: Vec::new(),
         };
         for mask in [false, true] {
             let mut whole = UvLayers::new(96, 64).unwrap();
@@ -2148,6 +2337,96 @@ mod mask_tests {
             );
             assert!(blocks.exchange(false) && whole.exchange(false));
             assert_eq!(whole.document(), blocks.document());
+        }
+    }
+    #[test]
+    fn height_adds_up_over_strokes_and_layers_and_undoes_with_them() {
+        use crate::stroke_paint::{BrushEffect, BrushTexel};
+        use crate::tiles::TiledSurface;
+        const ALL: (u32, u32, u32, u32) = (0, 0, 40, 40);
+        const SPOT: usize = 20 * 40 + 20;
+        // One dab over the left half, as a brush with these settings lays it.
+        fn run(layers: &mut UvLayers, style: StrokeStyle, flow: f32) -> bool {
+            let mut target = TiledSurface::new(40, 40, 32);
+            let work = layers.active().working_pixels();
+            target.surface_mut().pixels_mut().copy_from_slice(&work);
+            let texels: Vec<_> = (0..1600u32)
+                .filter(|i| i % 40 <= 20)
+                .map(|index| BrushTexel {
+                    index,
+                    coverage: 1.,
+                    position: glam::Vec2::new((index % 40) as f32, (index / 40) as f32) / 20. - 1.,
+                })
+                .collect();
+            let mut stroke = StrokePaint::default();
+            stroke.begin(style, 40, 40);
+            let plane = layers.active().height.clone().unwrap_or_default();
+            stroke.dab(&mut target, &texels, [1.; 4], flow, 0, &[]);
+            stroke.dab_height(&mut target, &plane, &texels, flow, 0, &[]);
+            let shown = layers.document().height_region(None, Some(&stroke), ALL);
+            let id = layers.document().active_layer;
+            let work = target.surface().pixels().to_vec();
+            let blocks = stroke.finish();
+            let changed = layers
+                .paint_blocks(id, UvPaintTarget::Color, &work, &blocks, &style)
+                .unwrap();
+            let kept = layers.document().height_region(None, None, ALL);
+            assert_eq!(shown.values, kept.values, "{:?}", style.effect);
+            changed
+        }
+        let sum = |l: &UvLayers| l.document().height_region(None, None, ALL).values[SPOT];
+        let style = |effect, height, level| StrokeStyle {
+            effect,
+            color: false,
+            height: Some(HeightPaint { height, level }),
+            ..Default::default()
+        };
+        let mut layers = UvLayers::new(40, 40).unwrap();
+        let empty = layers.document().clone();
+        assert!(run(&mut layers, style(BrushEffect::Paint, 0.2, false), 1.));
+        assert!(run(&mut layers, style(BrushEffect::Paint, 0.2, false), 0.5));
+        assert!((sum(&layers) - 0.3).abs() < 1e-6);
+        assert!(layers.active().pixels.iter().all(|p| *p == [0.; 4]));
+        assert!(run(&mut layers, style(BrushEffect::Paint, -0.1, true), 1.));
+        assert_eq!(sum(&layers), -0.1);
+        // Blurring softens the step beside the spot; sharpening acts there too.
+        let before = layers.active().height.clone().unwrap();
+        assert!(run(&mut layers, style(BrushEffect::Blur, 0., false), 1.));
+        assert_ne!(layers.active().height.as_ref().unwrap(), &before);
+        // Another layer adds, weakened by its opacity; hidden it adds nothing.
+        let below = sum(&layers);
+        layers.edit(UvLayerOp::Create("Bumps".into())).unwrap();
+        let top = layers.document().active_layer;
+        assert!(run(&mut layers, style(BrushEffect::Paint, 0.4, false), 1.));
+        layers.edit(UvLayerOp::Opacity(top, 0.5)).unwrap();
+        assert!((sum(&layers) - below - 0.2).abs() < 1e-6);
+        let both = sum(&layers);
+        layers.edit(UvLayerOp::MergeDown(top)).unwrap();
+        assert!((sum(&layers) - both).abs() < 1e-6);
+        assert!(run(
+            &mut layers,
+            StrokeStyle {
+                effect: BrushEffect::Erase,
+                ..Default::default()
+            },
+            1.
+        ));
+        assert_eq!(sum(&layers), 0.);
+        // Saved and opened again, and undone to nothing.
+        let json = serde_json::to_string(layers.document()).unwrap();
+        let opened: UvLayersDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(&opened, layers.document());
+        UvLayers::restore(opened).unwrap();
+        while layers.exchange(false) {}
+        assert_eq!(layers.document().layers, empty.layers);
+        assert_eq!(layers.document().compositor, empty.compositor);
+        while layers.exchange(true) {}
+        assert_eq!(sum(&layers), 0.);
+        assert!(layers.document().has_height());
+        for bad in [f32::NAN, f32::INFINITY, 1.0e9] {
+            let mut document = layers.document().clone();
+            document.layers[0].height.as_mut().unwrap()[3] = bad;
+            assert!(UvLayers::restore(document).is_err());
         }
     }
     #[test]

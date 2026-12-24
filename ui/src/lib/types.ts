@@ -370,7 +370,9 @@ export interface PaintDynamics {
     size_jitter: number; flow_jitter: number; angle_jitter: number; color_jitter: number;
     scatter: number; pressure_size: boolean; pressure_flow: boolean; grain: number; grain_scale: number;
 }
-export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null }
+/** `height` is in centimetres; `level` brings the surface to it instead of adding it. */
+export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null; height: number | null; level: boolean }
+export type PaintHeightEdit = 'Clear' | { FromColor: { height: number } } | { Scale: { factor: number } } | { Smooth: { radius: number } };
 export type PaintFillArea = 'Similar' | 'Everything' | 'Face' | 'Part' | 'Island';
 export interface PaintFillSettings { area: PaintFillArea; tolerance: number; sample_all: boolean; radial: boolean; fade: boolean }
 export interface PaintToolSettings {
@@ -391,7 +393,8 @@ export type PaintOperation = 'Clear' | 'FillLayer'
     | { Filter: { filter: PaintFilter } }
     | { FillSurface: { mask: SurfaceMaskSettings } }
     | { MaskSurface: { mask: SurfaceMaskSettings } }
-    | { Resize: { size: number } };
+    | { Resize: { size: number } }
+    | { Height: { edit: PaintHeightEdit } };
 
 /** One tool of a strip. `icon` is SVG path data in a 24 by 24 box. */
 export interface ToolInfo<Tool extends string, Group extends string> {

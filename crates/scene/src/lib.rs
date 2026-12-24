@@ -59,6 +59,8 @@ mod paint_receivers;
 mod paint_tools;
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 mod paint_workflow_tests;
+#[cfg(feature = "mesh_painting")]
+mod painted_relief;
 mod painting_system;
 #[cfg(feature = "selection")]
 mod picking;

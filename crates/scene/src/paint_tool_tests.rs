@@ -5,7 +5,8 @@
 use super::*;
 use crate::material_paint::PaintedMaterial;
 use pentimento_ipc::{
-    PaintFillArea, PaintFillSettings, PaintMaterial, PaintOperation, PaintTool, UvLayerCommand,
+    PaintFillArea, PaintFillSettings, PaintHeightEdit, PaintMaterial, PaintOperation, PaintTool,
+    UvLayerCommand,
 };
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
@@ -190,6 +191,7 @@ fn painted_material_is_shown_undone_and_saved() {
             color: false,
             roughness: Some(0.2),
             metallic: Some(1.0),
+            ..default()
         },
     });
     f.click(500.0);
@@ -235,13 +237,107 @@ fn painted_material_is_shown_undone_and_saved() {
 }
 
 #[test]
+fn painted_height_shows_as_relief_and_is_undone_saved_and_reworked() {
+    let mut f = Fixture::painting();
+    let height = |f: &Fixture| {
+        let document = f.layers().document();
+        let all = (0, 0, document.width, document.height);
+        document.height_region(None, None, all).values
+    };
+    let raise = |height: f32| PaintCommand::SetMaterial {
+        material: PaintMaterial {
+            color: false,
+            height: Some(height),
+            ..default()
+        },
+    };
+    f.command(raise(3.0));
+    f.click(500.0);
+    f.settle();
+    let middle = 32 * 64 + 32;
+    assert_eq!(f.at(500.0), [0.0; 4], "color stays");
+    assert!((height(&f)[middle] - 0.03).abs() < 1e-6);
+    let relief = |f: &Fixture| {
+        let map = f.material().normal_map_texture?;
+        let images = f.app.world().resource::<Assets<Image>>();
+        images.get(&map)?.data.clone()
+    };
+    let level = relief(&f).unwrap()[..4].to_vec();
+    let tilted = |f: &Fixture| {
+        relief(f)
+            .unwrap()
+            .chunks(4)
+            .filter(|p| **p != level)
+            .count()
+    };
+    assert!(tilted(&f) > 20, "{}", tilted(&f));
+    let mesh = f.app.world().get::<Mesh3d>(f.a).unwrap().0.clone();
+    let meshes = f.app.world().resource::<Assets<Mesh>>();
+    assert!(
+        meshes
+            .get(&mesh)
+            .unwrap()
+            .contains_attribute(Mesh::ATTRIBUTE_TANGENT)
+    );
+
+    // Digging with Ctrl held takes the same amount away again.
+    f.hold(KeyCode::ControlLeft, true);
+    f.click(500.0);
+    f.hold(KeyCode::ControlLeft, false);
+    f.settle();
+    assert!(height(&f).iter().all(|h| h.abs() < 1e-6));
+    assert_eq!(tilted(&f), 0);
+    f.command(PaintCommand::Undo);
+    f.settle();
+    let shown = relief(&f).unwrap();
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert!(f.material().normal_map_texture.is_none());
+    f.command(PaintCommand::Redo);
+    f.settle();
+    assert_eq!(relief(&f).unwrap(), shown);
+
+    let path = f.path.join("height.pentimento.json");
+    assert!(f.save(&path), "{:?}", f.errors());
+    f.command(raise(-1.0));
+    f.click(400.0);
+    f.settle();
+    assert_ne!(relief(&f).unwrap(), shown);
+    assert!(f.open(&path), "{:?}", f.errors());
+    f.settle();
+    assert_eq!(relief(&f).unwrap(), shown);
+
+    f.app.world_mut().resource_mut::<PaintMode>().active = true;
+    f.direct();
+    f.command(PaintCommand::UvLayers {
+        command: UvLayerCommand::SelectReceiver { mesh_id: 12 },
+    });
+    let edit = |f: &mut Fixture, edit| {
+        f.command(PaintCommand::Operation {
+            operation: PaintOperation::Height { edit },
+        });
+        f.settle();
+    };
+    edit(&mut f, PaintHeightEdit::Scale { factor: -2.0 });
+    assert!((height(&f)[middle] + 0.06).abs() < 1e-6, "{:?}", f.errors());
+    let sharp = height(&f);
+    edit(&mut f, PaintHeightEdit::Smooth { radius: 3.0 });
+    assert!(height(&f)[middle] > sharp[middle] && height(&f)[middle] < 0.0);
+    f.command(PaintCommand::Operation {
+        operation: PaintOperation::Clear,
+    });
+    f.settle();
+    assert!(height(&f).iter().all(|h| *h == 0.0));
+}
+
+#[test]
 fn resizing_and_exporting_keep_color_and_material() {
     let mut f = Fixture::painting();
     f.command(PaintCommand::SetMaterial {
         material: PaintMaterial {
-            color: true,
+            height: Some(2.0),
             roughness: Some(0.0),
-            metallic: None,
+            ..default()
         },
     });
     f.click(500.0);
@@ -262,6 +358,8 @@ fn resizing_and_exporting_keep_color_and_material() {
         folder: folder.to_string_lossy().into_owned(),
     };
     f.command(export.clone());
+    let told = f.app.world().resource::<PaintMode>().target_notice.clone();
+    assert!(told.unwrap().contains("2.000 cm"));
     f.command(export);
     let mut names: Vec<_> = std::fs::read_dir(&folder)
         .unwrap()
@@ -273,8 +371,12 @@ fn resizing_and_exporting_keep_color_and_material() {
         [
             "uv12-color-2.png",
             "uv12-color.png",
+            "uv12-height-2.png",
+            "uv12-height.png",
             "uv12-metalness-2.png",
             "uv12-metalness.png",
+            "uv12-normal-2.png",
+            "uv12-normal.png",
             "uv12-roughness-2.png",
             "uv12-roughness.png",
         ]
