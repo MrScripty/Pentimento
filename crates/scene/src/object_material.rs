@@ -60,9 +60,7 @@ pub(crate) fn unpainted(world: &World, entity: Entity) -> Option<StandardMateria
             material.base_color = texture.original_color_source;
             material.base_color_texture = texture.original_texture.clone();
         }
-        if let Some(painted) = world.get::<crate::material_paint::PaintedMaterial>(entity) {
-            painted.unpainted(&mut material);
-        }
+        crate::material_paint::unpainted(world, entity, &mut material);
     }
     Some(material)
 }

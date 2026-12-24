@@ -27,14 +27,15 @@ pub use commands::{
     AddPaintCanvasRequest, BlendMode, BlendModeInfo, BrushPreview, CameraCommand,
     ColorSampleSource, CoordinateSpace, EditMode, GizmoAxis, GizmoCommand, GizmoMode, LayerInfo,
     MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ObjectCommand,
-    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintDynamics,
-    PaintFillArea, PaintFillAreaInfo, PaintFillSettings, PaintFilter, PaintMaterial,
-    PaintOperation, PaintTarget, PaintTargetState, PaintTip, PaintTipInfo, PaintTool,
-    PaintToolGroup, PaintToolInfo, PaintToolSettings, SculptAlpha, SculptAlphaInfo, SculptAxis,
-    SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFilter, SculptMeshInfo,
-    SculptOperation, SculptShading, SculptTool, SculptToolGroup, SculptToolInfo, SurfaceMaskInfo,
-    SurfaceMaskKind, SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
-    UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
+    PAINT_HEIGHT_LIMIT, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings,
+    PaintCommand, PaintDynamics, PaintFillArea, PaintFillAreaInfo, PaintFillSettings, PaintFilter,
+    PaintHeightEdit, PaintMaterial, PaintOperation, PaintTarget, PaintTargetState, PaintTip,
+    PaintTipInfo, PaintTool, PaintToolGroup, PaintToolInfo, PaintToolSettings, SculptAlpha,
+    SculptAlphaInfo, SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
+    SculptFilter, SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation, SculptShading,
+    SculptTool, SculptToolGroup, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
+    SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerPaintTarget,
+    UvLayerState, UvReceiverInfo,
 };
 pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{

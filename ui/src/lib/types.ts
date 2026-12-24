@@ -476,7 +476,9 @@ export interface PaintDynamics {
     size_jitter: number; flow_jitter: number; angle_jitter: number; color_jitter: number;
     scatter: number; pressure_size: boolean; pressure_flow: boolean; grain: number; grain_scale: number;
 }
-export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null }
+/** `height` is in centimetres; `level` brings the surface to it instead of adding it. */
+export interface PaintMaterial { color: boolean; roughness: number | null; metallic: number | null; height: number | null; level: boolean }
+export type PaintHeightEdit = 'Clear' | { FromColor: { height: number } } | { Scale: { factor: number } } | { Smooth: { radius: number } };
 export type PaintFillArea = 'Similar' | 'Everything' | 'Face' | 'Part' | 'Island';
 export interface PaintFillSettings { area: PaintFillArea; tolerance: number; sample_all: boolean; radial: boolean; fade: boolean }
 export interface PaintToolSettings {
@@ -497,7 +499,8 @@ export type PaintOperation = 'Clear' | 'FillLayer'
     | { Filter: { filter: PaintFilter } }
     | { FillSurface: { mask: SurfaceMaskSettings } }
     | { MaskSurface: { mask: SurfaceMaskSettings } }
-    | { Resize: { size: number } };
+    | { Resize: { size: number } }
+    | { Height: { edit: PaintHeightEdit } };
 
 /** One tool of a strip. `icon` is SVG path data in a 24 by 24 box. */
 export interface ToolInfo<Tool extends string, Group extends string> {
@@ -554,7 +557,10 @@ export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMas
     | { Remesh: { faces: number } } | { Decimate: { ratio: number } }
     | { Symmetrize: { axis: SculptAxis; positive: boolean } }
     | { Filter: { filter: SculptFilter; amount: number } };
-export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null }
+/** The shown detail level, counted from 1, and the faces that one more level would have. */
+export interface SculptLevels { current: number; total: number; next_faces: number; max_faces: number }
+export type SculptLevelChange = { Show: { level: number } } | 'Add' | 'DeleteHigher' | 'DeleteLower';
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; levels: SculptLevels }
 export type SculptFalloff = 'Linear' | 'Smooth' | 'Sharp' | 'Constant' | 'Sphere';
 export interface SculptBrushSettings {
     tool: SculptTool;
@@ -598,7 +604,8 @@ export type SculptCommand =
     | { SetShading: { shading: SculptShading } }
     | { SetWireframe: { visible: boolean } }
     | 'ResetTool'
-    | { Operation: { operation: SculptOperation } };
+    | { Operation: { operation: SculptOperation } }
+    | { Level: { change: SculptLevelChange } };
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }

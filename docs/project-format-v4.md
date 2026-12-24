@@ -55,6 +55,11 @@ Two things differ from v3:
   hard flags, mask, triangles, texture coordinates and the links between chunks. Texture
   coordinates are one per vertex plus a list of the corners which differ. The adjacency of
   the triangles is rebuilt and the surface validated on opening.
+- A sculpted surface with detail levels has `surface.levels`: the lowest level, the offsets of
+  each higher one from its smooth subdivision, their masks, and the number of each vertex of
+  the chunks in the shown level. The numbering follows from the triangles of the lowest level
+  and is part of the format, see `crates/sculpting/src/levels/README.md`. The field is absent
+  without levels, so such files are as before.
 
 Imported models use more of a material than its base color texture:
 

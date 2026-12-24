@@ -39,6 +39,15 @@ impl SurfaceMesh {
     /// Only edges within a chunk are checked here. Use
     /// [`crate::validate_sculpt_surface`] for the complete surface.
     pub fn into_chunks(self, config: ChunkConfig) -> Result<ChunkedMesh, BuildError> {
+        self.into_placed_chunks(config).map(|(mesh, _)| mesh)
+    }
+
+    /// The chunks, and by chunk in ID order the vertex of this surface that each of
+    /// their vertices is.
+    pub(crate) fn into_placed_chunks(
+        self,
+        config: ChunkConfig,
+    ) -> Result<(ChunkedMesh, Vec<Vec<u32>>), BuildError> {
         if self.triangles.is_empty() {
             return Err(BuildError::Empty);
         }
@@ -100,7 +109,8 @@ impl SurfaceMesh {
             }
         }
         let mut result = ChunkedMesh::new(config);
-        for ((mesh, _), mut seams) in built.into_iter().zip(seams) {
+        let mut places = Vec::with_capacity(built.len());
+        for ((mesh, sources), mut seams) in built.into_iter().zip(seams) {
             seams.sort_unstable();
             let mut chunk = MeshChunk::new(mesh);
             for seam in &seams {
@@ -108,8 +118,9 @@ impl SurfaceMesh {
             }
             chunk.seams = seams;
             result.add_chunk(chunk);
+            places.push(sources);
         }
-        Ok(result)
+        Ok((result, places))
     }
 
     /// The surface of some faces, with the source of each of its vertices.

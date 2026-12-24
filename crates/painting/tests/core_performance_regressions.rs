@@ -135,6 +135,7 @@ fn document(mode: UvBlendMode, target: UvPaintTarget) -> UvLayersDocument {
                         .collect(),
                 ),
                 material: None,
+                height: None,
             })
             .collect(),
     }

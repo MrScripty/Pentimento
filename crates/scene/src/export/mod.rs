@@ -232,6 +232,15 @@ fn look(
 }
 
 fn picture(image: &Image) -> Option<Picture> {
+    if image.texture_descriptor.format == TextureFormat::Rgb10a2Unorm {
+        return Some(Picture {
+            width: image.width(),
+            height: image.height(),
+            rgba: eight_bits(image.data.as_ref()?),
+            srgb: false,
+            repeats: false,
+        });
+    }
     let (swapped, srgb) = match image.texture_descriptor.format {
         TextureFormat::Rgba8UnormSrgb => (false, true),
         TextureFormat::Rgba8Unorm => (false, false),
@@ -251,6 +260,18 @@ fn picture(image: &Image) -> Option<Picture> {
         repeats: matches!(&image.sampler, ImageSampler::Descriptor(d)
             if d.address_mode_u == ImageAddressMode::Repeat),
     })
+}
+
+/// Painted relief has ten bits for each direction.
+fn eight_bits(texels: &[u8]) -> Vec<u8> {
+    let texels = texels.as_chunks::<4>().0.par_iter();
+    texels
+        .flat_map_iter(|texel| {
+            let bits = u32::from_le_bytes(*texel);
+            let part = |at: u32| (((bits >> at & 1023) * 255 + 511) / 1023) as u8;
+            [part(0), part(10), part(20), 255]
+        })
+        .collect()
 }
 
 impl Picture {

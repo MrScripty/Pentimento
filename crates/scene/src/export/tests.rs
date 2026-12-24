@@ -272,3 +272,13 @@ fn a_model_is_exported_as_it_is_sculpted() {
     let message = import(&mut editor().0, &path).unwrap();
     assert!(message.contains(&format!("{faces} triangles")), "{message}");
 }
+
+#[test]
+fn painted_relief_is_written_with_eight_bits() {
+    let texel = |x: u32, y: u32, z: u32| (x | y << 10 | z << 20 | 3 << 30).to_le_bytes();
+    let texels = [texel(0, 512, 1023), texel(1023, 256, 0)].concat();
+    assert_eq!(
+        super::eight_bits(&texels),
+        [0, 128, 255, 255, 255, 64, 0, 255]
+    );
+}

@@ -34,6 +34,7 @@ fn main() {
                     .collect(),
                 mask: None,
                 material: None,
+                height: None,
             })
             .collect(),
     };

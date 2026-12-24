@@ -38,6 +38,10 @@ pub(crate) fn separate(
     if uv_textures::has_textures(material) {
         return Err("This object's textures share overlapping UVs.".into());
     }
+    #[cfg(feature = "sculpting")]
+    if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, (width, height)) {
+        return done;
+    }
     let unwrapped = unwrapped(world, entity, &surface, (width, height))?;
     let handle = world.resource_mut::<Assets<Mesh>>().add(unwrapped);
     world.entity_mut(entity).insert(Mesh3d(handle));
@@ -62,14 +66,49 @@ pub(crate) fn separate_textured(
         return Err("This object's depth texture shares overlapping UVs.".into());
     }
     let size = uv_textures::size(material, world.resource::<Assets<Image>>());
-    let bumpy = material.normal_map_texture.is_some();
-    let mut mesh = unwrapped(world, entity, &old, size)?;
+    #[cfg(feature = "sculpting")]
+    {
+        use crate::sculpt_mode::SculptSurface;
+        let mesh = world.get::<Mesh3d>(entity).cloned();
+        let before = mesh.zip(world.get::<SculptSurface>(entity).cloned());
+        if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, size) {
+            done?;
+            let laid_out = world
+                .get::<Mesh3d>(entity)
+                .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
+                .cloned()
+                .ok_or("Missing mesh asset")?;
+            let redrawn = redraw(world, entity, material, &old, laid_out, size);
+            if redrawn.is_err()
+                && let Some(before) = before
+            {
+                world.entity_mut(entity).insert(before);
+            }
+            return redrawn;
+        }
+    }
+    let mesh = unwrapped(world, entity, &old, size)?;
+    redraw(world, entity, material, &old, mesh, size)
+}
+
+/// Give an object a mesh with a new layout and textures drawn again to match.
+#[cfg(feature = "mesh_painting")]
+fn redraw(
+    world: &mut World,
+    entity: Entity,
+    material: &StandardMaterial,
+    old: &SurfaceMesh,
+    mut mesh: Mesh,
+    size: (u32, u32),
+) -> Result<((u32, u32), Option<StandardMaterial>), String> {
     let new = crate::surface_cache::build(&mesh)
         .and_then(|surface| SurfaceAtlas::new(surface, size.0, size.1))
         .ok_or("This object's geometry cannot store paint.")?;
     let mut images = world.resource_mut::<Assets<Image>>();
-    let material = uv_textures::redraw_all(material, &mut images, &old, &new)?;
-    if bumpy && let Err(problem) = mesh.generate_tangents() {
+    let material = uv_textures::redraw_all(material, &mut images, old, &new)?;
+    if material.normal_map_texture.is_some()
+        && let Err(problem) = mesh.generate_tangents()
+    {
         warn!("The normal map of {entity:?} is not shown: {problem}");
     }
     let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);

@@ -94,6 +94,20 @@ fn restores_every_authoritative_field_in_one_step() {
 }
 
 #[test]
+fn tells_which_states_undo_and_redo_would_restore() {
+    let mut history = SculptHistory::default();
+    assert_eq!((history.previous(), history.following()), (None, None));
+    record(&mut history, 0, 1);
+    record(&mut history, 1, 2);
+    let mut live = state(2);
+    assert_eq!(history.previous(), Some(&state(1)));
+    assert_eq!(history.following(), None);
+    history.undo(&mut live, valid).unwrap();
+    assert_eq!(history.previous(), Some(&state(0)));
+    assert_eq!(history.following(), Some(&state(2)));
+}
+
+#[test]
 fn no_op_preserves_redo_and_retained_bytes() {
     let mut history = SculptHistory::default();
     record(&mut history, 0, 1);

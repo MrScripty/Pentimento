@@ -9,6 +9,7 @@ This directory groups the command enums that carry frontend intent back into Bev
 | `mod.rs` | Shared command re-exports plus camera/object/material commands. |
 | `gizmo.rs` | Transform-gizmo mode and axis commands. |
 | `mesh_edit.rs` | Mesh-edit mode, selection, and tool commands. |
+| `sculpt_levels.rs` | Detail levels of the sculpted object. |
 | `paint.rs` | Paint canvas, brush, and layer-stack commands. |
 | `model.rs` | Importing and exporting models, and choosing files. |
 

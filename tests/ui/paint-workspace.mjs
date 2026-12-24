@@ -145,7 +145,14 @@ try {
     assert.deepEqual(await operation(), { MaskSurface: { mask: { kind: 'Cavities', size: 3, amount: 0.5, contrast: 0.5, breakup: 0.4, invert: false } } });
     await button('Close').click();
     await button('Material').click(); await page.getByRole('checkbox', { name: 'Paint metal' }).click();
-    assert.deepEqual(await sent(), { SetMaterial: { material: { color: true, roughness: null, metallic: 1 } } });
+    assert.deepEqual(await sent(), { SetMaterial: { material: { color: true, roughness: null, metallic: 1, height: null, level: false } } });
+    await page.getByRole('checkbox', { name: 'Paint height' }).click();
+    assert.equal((await sent()).SetMaterial.material.height, .5);
+    await onObject(stack, { active: false }); await act('Adjust', 'Height from color...');
+    await type('Height of white', 20); await button('Apply').click();
+    assert.deepEqual(await operation(), { Height: { edit: { FromColor: { height: 2 } } } });
+    await button('Close').click();
+    await act('Adjust', 'Flatten height'); assert.deepEqual(await operation(), { Height: { edit: 'Clear' } });
 
     // Painting a mask offers shades instead of colors.
     await onObject([layer(3, 'Wear', { is_active: true, has_mask: true, mask_enabled: true, paint_target: 'Mask' })]);
