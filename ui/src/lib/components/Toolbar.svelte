@@ -5,7 +5,7 @@
     import { connectDepthView, initialDepthViewState } from '$lib/depth-view';
     import type { DepthViewController } from '$lib/depth-view';
     import type { EditMode, SculptHistoryState } from '$lib/types';
-    import type { ProjectState } from '$lib/types';
+    import { files } from '$lib/files.svelte';
     import ProjectDialog from './ProjectDialog.svelte';
 
     interface Props {
@@ -17,8 +17,8 @@
     }
 
     let { renderStats, mode }: Props = $props();
-    let project=$state<ProjectState>({generation:"0",path:null,available:false,active:false,blocked:false,notice:null});
-    let projectOperation=$state<'Save'|'Open'|'New'|null>(null);
+    let project = $derived(files.project);
+    let projectOperation = $derived(files.operation);
     let paintUndo = $state(false);
     let paintRedo = $state(false);
     let sculptHistory = $state<SculptHistoryState>({ undo_strokes: 0, redo_strokes: 0, active: false, notice: null });
@@ -32,7 +32,7 @@
         } else if (message.type === 'SculptHistoryChanged') {
             sculptHistory = message.data;
         } else if(message.type==='ProjectStateChanged'){
-            project=message.data;
+            files.project = message.data;
         }
     }));
 
@@ -105,8 +105,10 @@
             // Right after a stroke the editor may still be busy; it saves as soon as it can.
             bridge.projectCommand({ Save: { path: project.path } });
         } else if((action==='new'||action==='save'||action==='open'||action==='save-as') && project.available && !project.active){
-            projectOperation=action==='new'?'New':action==='open'?'Open':'Save';
+            files.ask(action === 'new' ? 'New' : action === 'open' ? 'Open' : 'Save');
         }
+        if (action === 'import') files.ask('Import');
+        if (action === 'export-model') files.ask('Export');
         if ((action === 'undo' && canUndo) || (action === 'redo' && canRedo)) {
             const command = action === 'undo' ? 'Undo' : 'Redo';
             if (mode === 'Paint') bridge.paintCommand(command);
@@ -121,7 +123,7 @@
 </script>
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
-{#if projectOperation}<ProjectDialog operation={projectOperation} {project} onclose={()=>projectOperation=null}/>{/if}
+{#if projectOperation}<ProjectDialog operation={projectOperation} {project} onclose={() => (files.operation = null)}/>{/if}
 
 <header bind:this={toolbarElement} class="toolbar panel">
     <div class="toolbar-left">
@@ -145,6 +147,8 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save')}>Save<kbd aria-hidden="true">Ctrl S</kbd></button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save-as')}>Save As...<kbd aria-hidden="true">Ctrl Shift S</kbd></button>
                         <div class="dropdown-divider"></div>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('import')}>Import model...</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('export-model')}>Export model...</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={mode !== 'Paint'} onclick={() => handleMenuAction('export')}>Export images...</button>
                         {#if project.notice}<p class="project-notice" role="status">{project.notice}</p>{/if}
                     </div>

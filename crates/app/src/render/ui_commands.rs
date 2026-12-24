@@ -21,6 +21,7 @@ pub(crate) fn dispatch_ui_commands(
             &command,
             UiToBevy::ProjectCommand(
                 pentimento_ipc::ProjectCommand::Save { .. }
+                    | pentimento_ipc::ProjectCommand::SaveOver { .. }
                     | pentimento_ipc::ProjectCommand::New { .. }
             )
         ) {
@@ -98,6 +99,8 @@ pub(crate) fn dispatch_ui_commands(
             | UiToBevy::StartDiffusion(_)
             | UiToBevy::CancelDiffusion { .. }
             | UiToBevy::UpdateSettings(_)
+            | UiToBevy::ModelCommand(_)
+            | UiToBevy::ChooseFile { .. }
             | UiToBevy::NodeGraphUpdate(_) => {
                 debug!("Unhandled shared UI command: {:?}", command);
             }

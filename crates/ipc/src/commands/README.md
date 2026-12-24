@@ -10,6 +10,7 @@ This directory groups the command enums that carry frontend intent back into Bev
 | `gizmo.rs` | Transform-gizmo mode and axis commands. |
 | `mesh_edit.rs` | Mesh-edit mode, selection, and tool commands. |
 | `paint.rs` | Paint canvas, brush, and layer-stack commands. |
+| `model.rs` | Importing and exporting models, and choosing files. |
 
 ## Problem
 Frontend input needs distinct command families without overloading one giant enum file.

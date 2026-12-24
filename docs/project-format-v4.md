@@ -56,6 +56,18 @@ Two things differ from v3:
   coordinates are one per vertex plus a list of the corners which differ. The adjacency of
   the triangles is rebuilt and the surface validated on opening.
 
+Imported models use more of a material than its base color texture:
+
+- `textures`, beside `objects`, lists every image that materials share. Each is stored once,
+  with its size, format and pixels. `repeats` marks an image that continues beyond its edge.
+- `more` in a material holds the numbers of its textures in that list (`color_texture`,
+  `surface_texture`, `normal_texture`, `occlusion_texture`, `emissive_texture`), its
+  `emissive` color and its `clearcoat` with the roughness of the coat.
+
+Both are left out where they are not needed, so files without them are unchanged. At most
+2,048 textures are read; they count toward the image bytes below. The project never refers to
+the files that a model came from.
+
 ## Limits
 
 | | v1 to v3 | v4 |

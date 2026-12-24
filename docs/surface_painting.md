@@ -21,8 +21,8 @@ The canvas and the 3D brush share one color. Each keeps its own size and tip, si
 one is measured in pixels and the other in centimetres.
 
 Any triangle mesh with a StandardMaterial can be painted. Storage is created by the
-first stroke. Objects without UVs, or whose untextured parts share texture space,
-get their own copy of the mesh with separate UV charts first.
+first stroke. Objects without UVs, or whose parts share texture space, get their own
+copy of the mesh with separate UV charts first, and their textures are redrawn to fit.
 
 ## How a dab is mapped
 

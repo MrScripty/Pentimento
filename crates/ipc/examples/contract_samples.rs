@@ -1,13 +1,13 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
-    BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, GizmoCommand,
-    GizmoMode, KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
-    PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
-    PrimitiveType, SceneInfo, SceneObject, SculptAlpha, SculptBrushSettings, SculptCommand,
-    SculptDetail, SculptFalloff, SculptMeshInfo, SculptOperation, SculptShading, SculptTool,
-    SurfaceMaskSettings, Transform3D, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
-    UvLayerState, UvReceiverInfo,
+    BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, FileChoice, FileUse,
+    GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand,
+    MeshEditTool, MeshSelectionMode, ModelCommand, Modifiers, PaintBrushPresetInfo,
+    PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
+    PaintTargetState, PaintTool, PrimitiveType, ProjectCommand, SceneInfo, SceneObject,
+    SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptMeshInfo,
+    SculptOperation, SculptShading, SculptTool, SurfaceMaskSettings, Transform3D, UiToBevy,
+    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
 };
 use serde::Serialize;
 
@@ -66,6 +66,12 @@ fn main() {
                 success: true,
                 message: "Saved".into(),
             },
+            BevyToUi::FileChosen(FileChoice {
+                purpose: FileUse::SaveProject,
+                path: Some("/tmp/example.pentimento".into()),
+                replace: true,
+                available: true,
+            }),
             BevyToUi::Initialize {
                 scene_info: SceneInfo {
                     objects: vec![SceneObject {
@@ -397,6 +403,21 @@ fn main() {
             UiToBevy::SetUiInputCapture { keyboard: true },
             UiToBevy::GizmoCommand(GizmoCommand::SetMode(GizmoMode::Translate)),
             UiToBevy::MeshEditCommand(MeshEditCommand::SetTool(MeshEditTool::Inset)),
+            UiToBevy::ModelCommand(ModelCommand::Import {
+                path: "/tmp/chair.glb".into(),
+            }),
+            UiToBevy::ModelCommand(ModelCommand::Export {
+                path: "/tmp/scene.obj".into(),
+                selected_only: true,
+                replace: false,
+            }),
+            UiToBevy::ChooseFile {
+                purpose: FileUse::ImportModel,
+                current: String::new(),
+            },
+            UiToBevy::ProjectCommand(ProjectCommand::SaveOver {
+                path: "/tmp/example.pentimento".into(),
+            }),
             UiToBevy::StartDiffusion(DiffusionRequest {
                 task_id: "task-1".into(),
                 prompt: "weathered brass".into(),

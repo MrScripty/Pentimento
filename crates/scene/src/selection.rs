@@ -41,6 +41,31 @@ impl Plugin for SelectionPlugin {
     }
 }
 
+/// Select nothing.
+pub(crate) fn clear(world: &mut World) {
+    let selected: Vec<Entity> = world
+        .query_filtered::<Entity, With<Selected>>()
+        .iter(world)
+        .collect();
+    for entity in selected {
+        world.entity_mut(entity).remove::<Selected>();
+    }
+    if let Some(mut state) = world.get_resource_mut::<SelectionState>() {
+        state.selected_ids.clear();
+    }
+}
+
+/// Let the user select an object, or add it to the selection at once.
+pub(crate) fn register(world: &mut World, entity: Entity, id: String, select: bool) {
+    if select {
+        world.entity_mut(entity).insert(Selected);
+        if let Some(mut state) = world.get_resource_mut::<SelectionState>() {
+            state.selected_ids.push(id.clone());
+        }
+    }
+    world.entity_mut(entity).insert(Selectable { id });
+}
+
 /// Handle click events for selection using Pointer events
 fn handle_click_selection(
     mut commands: Commands,

@@ -1,6 +1,6 @@
 //! The editable project document: capturing it from the scene, checking it, and
 //! replacing the scene with it. Every load is prepared off-world.
-use crate::project_assets::{MaterialDocument, MeshDocument};
+use crate::project_assets::{ImageDocument, MaterialDocument, MeshDocument, TextureTable};
 use crate::project_file::{self, FileIdentity};
 use crate::{
     CanvasPlane, CanvasPlaneIdGenerator, OutboundUiMessages, PaintingResource, ProjectionTarget,
@@ -21,6 +21,7 @@ use std::{
 
 /// Version written by this editor.
 const VERSION: u32 = 4;
+const MOST_OBJECTS: usize = 256;
 
 /// What a project may hold in total.
 struct Limits {
@@ -57,12 +58,15 @@ pub struct ProjectState {
 /// A save that waits until commands already sent, such as the end of a stroke, are done.
 struct WaitingSave {
     path: String,
+    /// Whether the user agreed to replace the file at `path`.
+    replace: bool,
     since: std::time::Instant,
 }
 const LONGEST_SAVE_WAIT: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// A save or open that continues on its own thread.
 struct Running {
+    operation: &'static str,
     task: std::sync::Mutex<std::sync::mpsc::Receiver<Finished>>,
 }
 enum Finished {
@@ -76,12 +80,20 @@ enum Finished {
         path: PathBuf,
         project: Result<(Box<PreparedProject>, FileIdentity), String>,
     },
+    /// Other file work, which brings along how to use its result.
+    Other {
+        operation: &'static str,
+        result: Result<Apply, String>,
+    },
 }
+/// Changes the scene after file work, and returns what to tell the user.
+pub(crate) type Apply = Box<dyn FnOnce(&mut World) -> Result<String, String> + Send>;
 impl Finished {
     fn operation(&self) -> &'static str {
         match self {
             Self::Saved { .. } => "Save",
             Self::Opened { .. } => "Open",
+            Self::Other { operation, .. } => operation,
         }
     }
 }
@@ -108,6 +120,9 @@ struct ProjectDocument {
     next_stroke_id: u64,
     object_counter: u32,
     objects: Vec<ObjectDocument>,
+    /// Images that the materials of objects refer to by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    textures: Vec<ImageDocument>,
     brush: BrushDocument,
     active_canvas: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,7 +442,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
     if cameras.len() > 1 {
         return Err("Project v1 supports one main orbit camera".into());
     }
-    if entities.len() > 256 {
+    if entities.len() > MOST_OBJECTS {
         return Err("Project object limit exceeded (256)".into());
     }
     let painting = world
@@ -452,6 +467,11 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
     let images = world
         .get_resource::<Assets<Image>>()
         .ok_or("Image assets unavailable")?;
+    let shown = entities.iter().filter_map(|e| {
+        let handle = world.get::<MeshMaterial3d<StandardMaterial>>(*e)?;
+        materials.get(&handle.0)
+    });
+    let mut textures = TextureTable::new(shown);
     for entity in entities {
         if world.get::<ChildOf>(entity).is_some() {
             return Err(
@@ -611,7 +631,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
                 .get::<Visibility>(entity)
                 .is_some_and(|v| *v == Visibility::Hidden),
             mesh,
-            material: MaterialDocument::capture(&material, images)?,
+            material: MaterialDocument::capture(&material, images, &mut textures)?,
             canvas,
             projection,
             paintable,
@@ -695,6 +715,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
                 })
             }),
         objects,
+        textures: textures.documents,
         brush: BrushDocument {
             paint: painting.brush_preset.clone(),
             color: painting.brush_color,
@@ -776,7 +797,7 @@ impl ProjectDocument {
         }) {
             return Err("Invalid project ambient occlusion".into());
         }
-        if self.objects.len() > 256
+        if self.objects.len() > MOST_OBJECTS
             || self.object_counter == u32::MAX
             || self.next_stroke_id == u64::MAX
             || self.next_object_id == u64::MAX
@@ -825,6 +846,13 @@ impl ProjectDocument {
         let mut pixels = 0usize;
         let mut records = 0usize;
         let mut image_bytes = 0usize;
+        if self.textures.len() > MOST_OBJECTS * 8 || text && !self.textures.is_empty() {
+            return Err("Invalid project textures".into());
+        }
+        for texture in &self.textures {
+            texture.validate()?;
+            image_bytes = image_bytes.saturating_add(texture.byte_count());
+        }
         for o in &self.objects {
             if o.id == 0
                 || o.id >= self.next_object_id
@@ -879,6 +907,9 @@ impl ProjectDocument {
                 _ => return Err("Missing or duplicate project mesh".into()),
             }
             o.material.validate()?;
+            if !o.material.has_textures(&self.textures) || text && !o.material.is_plain() {
+                return Err("Invalid project material textures".into());
+            }
             records = records.saturating_add(o.vertex_count());
             image_bytes = image_bytes
                 .saturating_add(o.material.texture.as_ref().map_or(0, |i| i.byte_count()));
@@ -1033,11 +1064,13 @@ impl ProjectDocument {
                 {
                     return Err("DirectUV baseline color disagrees with original material".into());
                 }
-                if let Some(image) = &o.material.texture {
+                if let Some(image) = o.material.color_image(&self.textures) {
                     image.validate_direct_uv(uv.width, uv.height)?;
                 }
             }
-            if let (Some(layers), Some(image)) = (&o.uv_layers, &o.material.texture) {
+            if let Some(layers) = &o.uv_layers
+                && let Some(image) = o.material.color_image(&self.textures)
+            {
                 image.validate_direct_uv(layers.width, layers.height)?;
             }
         }
@@ -1146,6 +1179,7 @@ fn new_document(world: &mut World) -> ProjectDocument {
         next_stroke_id: 0,
         object_counter: 0,
         objects: Vec::new(),
+        textures: Vec::new(),
         active_canvas: None,
         uv_receiver: None,
         live_projection: false,
@@ -1300,11 +1334,18 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         buffer.canvases.clear();
     }
     let mut active = None;
+    let mut images = world.resource_mut::<Assets<Image>>();
+    let textures: Vec<Handle<Image>> = prepared
+        .document
+        .textures
+        .into_iter()
+        .map(|texture| images.add(texture.restore()))
+        .collect();
     for object in prepared.objects {
         let o = object.document;
         let material = o
             .material
-            .restore(&mut world.resource_mut::<Assets<Image>>());
+            .restore(&mut world.resource_mut::<Assets<Image>>(), &textures);
         let mh = world.resource_mut::<Assets<Mesh>>().add(object.mesh);
         let mat = world
             .resource_mut::<Assets<StandardMaterial>>()
@@ -1508,12 +1549,14 @@ impl ProjectDocument {
                 + o.mesh_uv.as_ref().map_or(0, |uv| uv.pixels.len())
                 + o.uv_layers.as_ref().map_or(0, |uv| uv.sample_count())
         });
-        elements.sum::<usize>() <= QUICK_ELEMENTS
+        let textures = self.textures.iter().map(|t| t.byte_count() / 4);
+        elements.chain(textures).sum::<usize>() <= QUICK_ELEMENTS
     }
 }
 /// Run slow file work on its own thread. `finish_project_operation` completes it.
 fn run_in_background(
     world: &mut World,
+    operation: &'static str,
     notice: &str,
     work: impl FnOnce() -> Finished + Send + 'static,
 ) -> Result<(), String> {
@@ -1527,10 +1570,33 @@ fn run_in_background(
         .map_err(|e| format!("Cannot start the file operation: {e}"))?;
     let mut state = world.resource_mut::<ProjectState>();
     state.running = Some(Running {
+        operation,
         task: std::sync::Mutex::new(receiver),
     });
     state.notice = Some(notice.into());
     Ok(())
+}
+/// Do file work other than saving and opening on its own thread. Until it is
+/// finished, no other file operation begins.
+pub(crate) fn run_file_work(
+    world: &mut World,
+    operation: &'static str,
+    notice: &str,
+    work: impl FnOnce() -> Result<Apply, String> + Send + 'static,
+) {
+    world.init_resource::<ProjectState>();
+    let work = move || Finished::Other {
+        operation,
+        result: work(),
+    };
+    match idle(world).and_then(|()| run_in_background(world, operation, notice, work)) {
+        Ok(()) => send_state(world),
+        Err(message) => report(world, operation, Err(message)),
+    }
+}
+/// How many objects can still be added before the project is full.
+pub(crate) fn object_room(world: &mut World) -> usize {
+    MOST_OBJECTS.saturating_sub(document_entities(world).len())
 }
 /// Complete a save or open that ran in the background.
 pub fn finish_project_operation(world: &mut World) {
@@ -1538,8 +1604,8 @@ pub fn finish_project_operation(world: &mut World) {
     let waiting = world
         .get_resource_mut::<ProjectState>()
         .and_then(|mut s| s.waiting.take());
-    if let Some(WaitingSave { path, since }) = waiting {
-        save_when_ready(world, path, since);
+    if let Some(waiting) = waiting {
+        save_when_ready(world, waiting);
         return;
     }
     let Some(running) = world
@@ -1553,10 +1619,15 @@ pub fn finish_project_operation(world: &mut World) {
         Ok(finished) => {
             // A stroke that began meanwhile ends first. Its document is replaced as a
             // whole, exactly as if the project had opened at once.
-            if matches!(finished, Finished::Opened { project: Ok(_), .. }) && idle(world).is_err() {
+            let changes_scene = matches!(
+                finished,
+                Finished::Opened { project: Ok(_), .. } | Finished::Other { result: Ok(_), .. }
+            );
+            if changes_scene && idle(world).is_err() {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let _ = sender.send(finished);
                 world.resource_mut::<ProjectState>().running = Some(Running {
+                    operation: running.operation,
                     task: std::sync::Mutex::new(receiver),
                 });
                 return;
@@ -1570,7 +1641,7 @@ pub fn finish_project_operation(world: &mut World) {
         }
         Err(TryRecvError::Disconnected) => report(
             world,
-            "File operation",
+            running.operation,
             Err("The file operation stopped unexpectedly.".into()),
         ),
     }
@@ -1624,6 +1695,10 @@ fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
             s.blocked = false;
             s.notice=Some(if was_live{"Project opened. Live projection is paused; resume it to project again. Undo history starts fresh."}else{"Project opened. Undo history starts fresh."}.into());
         }
+        Finished::Other { result, .. } => {
+            let notice = result?(world)?;
+            world.resource_mut::<ProjectState>().notice = Some(notice);
+        }
     }
     Ok(())
 }
@@ -1649,19 +1724,29 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
     let free = state.running.is_none() && state.waiting.is_none();
     match command {
         ProjectCommand::GetState => send_state(world),
-        ProjectCommand::Save { path } if free => {
-            save_when_ready(world, path.clone(), std::time::Instant::now());
+        ProjectCommand::Save { path } | ProjectCommand::SaveOver { path } if free => {
+            let save = WaitingSave {
+                path: path.clone(),
+                replace: matches!(command, ProjectCommand::SaveOver { .. }),
+                since: std::time::Instant::now(),
+            };
+            save_when_ready(world, save);
         }
         _ => perform(world, command),
     }
 }
 /// Save now, or in a later frame if commands sent before are still to be carried out.
-fn save_when_ready(world: &mut World, path: String, since: std::time::Instant) {
-    if pending_document_commands(world) && since.elapsed() < LONGEST_SAVE_WAIT {
-        world.resource_mut::<ProjectState>().waiting = Some(WaitingSave { path, since });
-    } else {
-        perform(world, &ProjectCommand::Save { path });
+fn save_when_ready(world: &mut World, save: WaitingSave) {
+    if pending_document_commands(world) && save.since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(save);
+        return;
     }
+    let WaitingSave { path, replace, .. } = save;
+    let command = match replace {
+        true => ProjectCommand::SaveOver { path },
+        false => ProjectCommand::Save { path },
+    };
+    perform(world, &command);
 }
 fn perform(world: &mut World, command: &ProjectCommand) {
     // Whether the operation is finished.
@@ -1699,28 +1784,42 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                         .into(),
                 );
             }
-            ProjectCommand::Save { path } => {
+            ProjectCommand::Save { path } | ProjectCommand::SaveOver { path } => {
                 save_ready(world)?;
                 #[cfg(feature = "mesh_painting")]
                 crate::uv_layer_scene::merge_mixed_paint(world)?;
                 let path = PathBuf::from(path);
                 let state = world.resource::<ProjectState>();
                 let expected = state.owned.filter(|_| state.path.as_ref() == Some(&path));
-                if state.blocked && expected.is_some() {
+                let replace = matches!(command, ProjectCommand::SaveOver { .. });
+                if state.blocked && expected.is_some() && !replace {
                     return Err(
                         "Reopen the externally changed project or save to a new path.".into(),
                     );
                 }
                 let (document, assigned) = capture(world)?;
                 let quick = document.is_quick();
+                let next_object_id = document.next_object_id;
+                let write = move |path: &Path| {
+                    // What the user agreed to replace is what is there now.
+                    let expected = match (replace, path.exists()) {
+                        (false, _) => expected,
+                        (true, false) => None,
+                        (true, true) => {
+                            let mut file = project_file::open_regular(path)?;
+                            Some(FileIdentity::of(&mut file).map_err(|e| e.to_string())?)
+                        }
+                    };
+                    write_project(&document, path, expected.as_ref())
+                };
                 let work = move || Finished::Saved {
-                    file: write_project(&document, &path, expected.as_ref()),
-                    next_object_id: document.next_object_id,
+                    file: write(&path),
+                    next_object_id,
                     path,
                     assigned,
                 };
                 if !quick {
-                    run_in_background(world, "Saving the project.", work)?;
+                    run_in_background(world, "Save", "Saving the project.", work)?;
                     return Ok(false);
                 }
                 complete(world, work())?;
@@ -1736,7 +1835,7 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                     path,
                 };
                 if !quick {
-                    run_in_background(world, "Opening the project.", work)?;
+                    run_in_background(world, "Open", "Opening the project.", work)?;
                     return Ok(false);
                 }
                 complete(world, work())?;
@@ -1788,7 +1887,7 @@ fn report(world: &mut World, operation: &str, result: Result<(), String>) {
 }
 #[cfg(test)]
 #[path = "project_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "mesh_painting"))]
 #[path = "project_uv_tests.rs"]

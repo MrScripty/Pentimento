@@ -2,12 +2,14 @@
 //! silently dropped.
 use bevy::{
     asset::RenderAssetUsages,
+    image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
     mesh::UvChannel,
     mesh::{Indices, VertexAttributeValues},
     prelude::*,
     render::render_resource::{Extent3d, Face, PrimitiveTopology, TextureDimension, TextureFormat},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,6 +212,17 @@ pub(crate) struct ImageDocument {
     format: ImageFormat,
     #[serde(with = "painting::pixel_codec")]
     data: Vec<u8>,
+    /// Whether the texture goes on beyond its border.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repeats: bool,
+}
+/// The sampler of textures that repeat.
+pub(crate) fn repeating() -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        ..ImageSamplerDescriptor::linear()
+    })
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum ImageFormat {
@@ -229,11 +242,12 @@ impl ImageDocument {
         self.validate()
     }
     pub fn capture(image: &Image) -> Result<Self, String> {
+        let repeats = image.sampler == repeating();
         if image.texture_descriptor.dimension != TextureDimension::D2
             || image.texture_descriptor.size.depth_or_array_layers != 1
             || image.texture_descriptor.mip_level_count != 1
             || image.texture_view_descriptor.is_some()
-            || !matches!(image.sampler, bevy::image::ImageSampler::Default)
+            || !(repeats || matches!(image.sampler, ImageSampler::Default))
         {
             return Err("Project v1 requires single-level 2D images with default sampler".into());
         }
@@ -252,6 +266,7 @@ impl ImageDocument {
                 .data
                 .clone()
                 .ok_or("Missing CPU-readable project image asset")?,
+            repeats,
         };
         out.validate()?;
         Ok(out)
@@ -274,7 +289,7 @@ impl ImageDocument {
         Ok(())
     }
     pub fn restore(self) -> Image {
-        Image::new(
+        let mut image = Image::new(
             Extent3d {
                 width: self.width,
                 height: self.height,
@@ -289,7 +304,48 @@ impl ImageDocument {
                 ImageFormat::Bgra8 => TextureFormat::Bgra8Unorm,
             },
             RenderAssetUsages::default(),
-        )
+        );
+        if self.repeats {
+            image.sampler = repeating();
+        }
+        image
+    }
+}
+/// Images that materials refer to by number, so one used by many objects is saved
+/// once.
+#[derive(Default)]
+pub(crate) struct TextureTable {
+    /// Colour textures of several objects. All others stay with their object.
+    shared: HashSet<AssetId<Image>>,
+    places: HashMap<AssetId<Image>, u32>,
+    pub documents: Vec<ImageDocument>,
+}
+impl TextureTable {
+    pub fn new<'a>(materials: impl Iterator<Item = &'a StandardMaterial>) -> Self {
+        let mut seen = HashSet::new();
+        let ids = materials.filter_map(|m| Some(m.base_color_texture.as_ref()?.id()));
+        Self {
+            shared: ids.filter(|id| !seen.insert(*id)).collect(),
+            ..Default::default()
+        }
+    }
+    fn add(
+        &mut self,
+        texture: &Option<Handle<Image>>,
+        images: &Assets<Image>,
+    ) -> Result<Option<u32>, String> {
+        let Some(texture) = texture else {
+            return Ok(None);
+        };
+        if let Some(place) = self.places.get(&texture.id()) {
+            return Ok(Some(*place));
+        }
+        let image = images.get(texture);
+        let image = image.ok_or("Missing project material image asset")?;
+        let place = self.documents.len() as u32;
+        self.documents.push(ImageDocument::capture(image)?);
+        self.places.insert(texture.id(), place);
+        Ok(Some(place))
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -341,22 +397,74 @@ pub(crate) struct MaterialDocument {
     fog: bool,
     alpha: AlphaDocument,
     depth_bias: f32,
+    #[serde(default, skip_serializing_if = "MoreDocument::is_empty")]
+    more: MoreDocument,
+}
+/// What only some materials have. Textures are numbers of the project's list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct MoreDocument {
+    /// The colour texture, if several objects use it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_texture: Option<u32>,
+    /// Roughness in green and metalness in blue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surface_texture: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    normal_texture: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    occlusion_texture: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emissive_texture: Option<u32>,
+    /// Linear light given off, which may be brighter than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emissive: Option<[f32; 3]>,
+    /// Strength and roughness of the coat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clearcoat: Option<[f32; 2]>,
+}
+impl MoreDocument {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+    fn textures(&self) -> impl Iterator<Item = u32> {
+        [
+            self.color_texture,
+            self.surface_texture,
+            self.normal_texture,
+            self.occlusion_texture,
+            self.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 impl MaterialDocument {
+    pub fn is_plain(&self) -> bool {
+        self.more.is_empty()
+    }
+    /// The colour texture, which is here or in the project's list.
+    pub fn color_image<'a>(&'a self, textures: &'a [ImageDocument]) -> Option<&'a ImageDocument> {
+        let shared = self.more.color_texture;
+        self.texture
+            .as_ref()
+            .or_else(|| textures.get(shared? as usize))
+    }
     pub fn linear_color(&self) -> [f32; 4] {
         self.color.restore().to_linear().to_f32_array()
     }
-    pub fn capture(m: &StandardMaterial, images: &Assets<Image>) -> Result<Self, String> {
+    pub fn capture(
+        m: &StandardMaterial,
+        images: &Assets<Image>,
+        textures: &mut TextureTable,
+    ) -> Result<Self, String> {
         let d = StandardMaterial::default();
         macro_rules! require_default {($($field:ident),*)=>{if false $(|| m.$field!=d.$field)* {return Err("Unsupported project v1 material feature".into());}}}
         require_default!(
             base_color_channel,
-            emissive,
             emissive_exposure_weight,
             emissive_channel,
-            emissive_texture,
             metallic_roughness_channel,
-            metallic_roughness_texture,
             specular_tint,
             diffuse_transmission,
             specular_transmission,
@@ -365,12 +473,8 @@ impl MaterialDocument {
             attenuation_distance,
             attenuation_color,
             normal_map_channel,
-            normal_map_texture,
             flip_normal_map_y,
             occlusion_channel,
-            occlusion_texture,
-            clearcoat,
-            clearcoat_perceptual_roughness,
             anisotropy_strength,
             anisotropy_rotation,
             depth_map,
@@ -382,11 +486,36 @@ impl MaterialDocument {
             deferred_lighting_pass_id,
             uv_transform
         );
+        let shared = m
+            .base_color_texture
+            .as_ref()
+            .is_some_and(|h| textures.shared.contains(&h.id()));
+        let mut add = |texture| textures.add(texture, images);
+        let more = MoreDocument {
+            color_texture: match shared {
+                true => add(&m.base_color_texture)?,
+                false => None,
+            },
+            surface_texture: add(&m.metallic_roughness_texture)?,
+            normal_texture: add(&m.normal_map_texture)?,
+            occlusion_texture: add(&m.occlusion_texture)?,
+            emissive_texture: add(&m.emissive_texture)?,
+            emissive: (m.emissive != d.emissive).then_some([
+                m.emissive.red,
+                m.emissive.green,
+                m.emissive.blue,
+            ]),
+            clearcoat: (m.clearcoat != d.clearcoat
+                || m.clearcoat_perceptual_roughness != d.clearcoat_perceptual_roughness)
+                .then_some([m.clearcoat, m.clearcoat_perceptual_roughness]),
+        };
         let out = Self {
+            more,
             color: ColorDocument::capture(m.base_color)?,
             texture: m
                 .base_color_texture
                 .as_ref()
+                .filter(|_| !shared)
                 .map(|h| {
                     ImageDocument::capture(
                         images
@@ -433,13 +562,47 @@ impl MaterialDocument {
         if let Some(t) = &self.texture {
             t.validate()?;
         }
+        let light = self.more.emissive.unwrap_or_default();
+        let coat = self.more.clearcoat.unwrap_or_default();
+        if !light.iter().all(|v| (0.0..=f32::MAX).contains(v))
+            || !coat.iter().all(|v| (0.0..=1.0).contains(v))
+            || self.texture.is_some() && self.more.color_texture.is_some()
+        {
+            return Err("Invalid project material numbers".into());
+        }
         Ok(())
     }
-    pub fn restore(self, images: &mut Assets<Image>) -> StandardMaterial {
+    /// Whether the project's list has every texture of the material.
+    pub fn has_textures(&self, textures: &[ImageDocument]) -> bool {
+        self.more.textures().all(|t| (t as usize) < textures.len())
+    }
+    /// `textures` are those of the project's list.
+    pub fn restore(
+        self,
+        images: &mut Assets<Image>,
+        textures: &[Handle<Image>],
+    ) -> StandardMaterial {
+        let shared = |place: Option<u32>| place.map(|p| textures[p as usize].clone());
+        let usual = StandardMaterial::default();
+        let coat = self.more.clearcoat;
         StandardMaterial {
             base_color: self.color.restore(),
             base_color_channel: UvChannel::Uv0,
-            base_color_texture: self.texture.map(|i| images.add(i.restore())),
+            base_color_texture: self
+                .texture
+                .map(|i| images.add(i.restore()))
+                .or(shared(self.more.color_texture)),
+            metallic_roughness_texture: shared(self.more.surface_texture),
+            normal_map_texture: shared(self.more.normal_texture),
+            occlusion_texture: shared(self.more.occlusion_texture),
+            emissive_texture: shared(self.more.emissive_texture),
+            emissive: self
+                .more
+                .emissive
+                .map_or(usual.emissive, |[r, g, b]| LinearRgba::rgb(r, g, b)),
+            clearcoat: coat.map_or(usual.clearcoat, |c| c[0]),
+            clearcoat_perceptual_roughness: coat
+                .map_or(usual.clearcoat_perceptual_roughness, |c| c[1]),
             perceptual_roughness: self.roughness,
             metallic: self.metallic,
             reflectance: self.reflectance,

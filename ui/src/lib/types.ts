@@ -30,7 +30,7 @@ export type MeshEditTool = 'Select' | 'Extrude' | 'LoopCut' | 'Knife' | 'Merge' 
 // Messages from Bevy to UI
 export type BevyToUi =
     | { type:'ProjectStateChanged';data:ProjectState }
-    | { type:'ProjectOperationFinished';data:{operation:'Save'|'Open'|'New';success:boolean;message:string} }
+    | { type:'ProjectOperationFinished';data:{operation:'Save'|'Open'|'New'|'Import'|'Export';success:boolean;message:string} }
     | { type: 'Initialize'; data: { scene_info: SceneInfo; settings: AppSettings } }
     | { type: 'SceneUpdated'; data: SceneInfo }
     | { type: 'SelectionChanged'; data: { selected_ids: string[] } }
@@ -60,7 +60,8 @@ export type BevyToUi =
     | { type: 'SculptMeshChanged'; data: { mesh: SculptMeshInfo | null } }
     | { type: 'ToolCatalog'; data: ToolCatalog }
     | { type: 'BrushPreviews'; data: BrushPreviews }
-    | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState };
+    | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
+    | { type: 'FileChosen'; data: FileChoice };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];
@@ -92,7 +93,9 @@ export type UiToBevy =
     | { type: 'MeshEditCommand'; data: MeshEditCommand }
     | { type: 'SetDepthView'; data: { enabled: boolean } }
     | { type: 'SetEditMode'; data: { mode: EditMode } }
-    | { type: 'GetDepthViewState' };
+    | { type: 'GetDepthViewState' }
+    | { type: 'ModelCommand'; data: ModelCommand }
+    | { type: 'ChooseFile'; data: { purpose: FileUse; current: string } };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -101,8 +104,22 @@ export interface DepthViewState {
     reason: string | null;
 }
 
-export type ProjectCommand='GetState'|{New:{expected_generation:string;confirm_discard:boolean}}|{Save:{path:string}}|{Open:{path:string}};
+export type ProjectCommand='GetState'|{New:{expected_generation:string;confirm_discard:boolean}}|{Save:{path:string}}|{SaveOver:{path:string}}|{Open:{path:string}};
 export interface ProjectState {generation:string;path:string|null;available:boolean;active:boolean;blocked:boolean;notice:string|null}
+
+// Models of other programs, and the file chooser of the desktop
+export type ModelCommand =
+    | { Import: { path: string } }
+    | { Export: { path: string; selected_only: boolean; replace: boolean } };
+export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel';
+export interface FileChoice {
+    purpose: FileUse;
+    /** Null if the user closed the chooser. */
+    path: string | null;
+    /** The user agreed to replace the existing file. */
+    replace: boolean;
+    available: boolean;
+}
 
 // Scene types
 export interface SceneInfo {

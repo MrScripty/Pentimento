@@ -44,7 +44,7 @@ fn displayed(app: &App, target: Entity) -> Vec<u8> {
         None => material.base_color.to_srgba().to_u8_array().to_vec(),
     }
 }
-fn editor() -> (App, Entity) {
+pub(crate) fn editor() -> (App, Entity) {
     let (mut app, target, _) = test_app();
     app.init_resource::<ProjectState>()
         .init_resource::<OutboundUiMessages>()
@@ -105,7 +105,7 @@ fn command(app: &mut App, c: ProjectCommand) -> bool {
         })
         .unwrap()
 }
-fn save(app: &mut App, path: &Path) -> bool {
+pub(crate) fn save(app: &mut App, path: &Path) -> bool {
     command(
         app,
         ProjectCommand::Save {
@@ -113,7 +113,7 @@ fn save(app: &mut App, path: &Path) -> bool {
         },
     )
 }
-fn open(app: &mut App, path: &Path) -> bool {
+pub(crate) fn open(app: &mut App, path: &Path) -> bool {
     command(
         app,
         ProjectCommand::Open {
@@ -1043,7 +1043,7 @@ fn missing_material_component_and_unsupported_feature_refuse_save() {
         .resource_mut::<Assets<StandardMaterial>>()
         .get_mut(&handle)
         .unwrap()
-        .emissive = LinearRgba::RED;
+        .ior = 2.0;
     assert!(!save(&mut app, &path));
     assert!(!path.exists());
     assert!(

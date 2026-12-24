@@ -27,10 +27,15 @@ mod direct_uv_tool;
 #[cfg(all(test, feature = "mesh_painting"))]
 mod direct_uv_tool_tests;
 mod edit_mode;
+#[cfg(not(target_arch = "wasm32"))]
+mod export;
+mod file_chooser;
 mod frontend_input;
 mod gizmo;
 #[cfg(feature = "selection")]
 mod gizmo_raycast;
+#[cfg(not(target_arch = "wasm32"))]
+mod import;
 mod lighting;
 #[cfg(feature = "mesh_painting")]
 mod material_paint;
@@ -46,6 +51,7 @@ mod mesh_paint_mode;
 mod mesh_painting_system;
 #[cfg(feature = "mesh_painting")]
 mod mesh_uv_history;
+mod model_files;
 #[cfg(feature = "mesh_painting")]
 mod normal_indicator;
 #[cfg(feature = "selection")]
@@ -81,6 +87,7 @@ mod surface_cache;
 #[cfg(feature = "mesh_painting")]
 mod uv_layer_scene;
 mod uv_layout;
+mod uv_textures;
 #[cfg(feature = "wireframe")]
 mod wireframe;
 
@@ -176,6 +183,7 @@ impl Plugin for ScenePlugin {
         app.init_resource::<FrontendUiLayout>();
         app.add_systems(PostUpdate, brush_ui::sync_brush_ui_state);
         app.add_systems(First, project::finish_project_operation);
+        app.add_plugins(file_chooser::FileChooserPlugin);
 
         app.add_plugins(CameraControllerPlugin);
         app.add_plugins(LightingPlugin);

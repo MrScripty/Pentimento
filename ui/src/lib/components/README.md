@@ -9,7 +9,7 @@ This directory holds the active Svelte components that make up Pentimento's brow
 | `Toolbar.svelte` | Top-level scene controls, menus, and view toggles. |
 | `SidePanel.svelte` | Material, lighting, and ambient-occlusion controls. |
 | `AddObjectMenu.svelte` | Keyboard-accessible add-object dialog used by the active viewport workflows. |
-| `ProjectDialog.svelte` | Save, open and new project. |
+| `ProjectDialog.svelte` | Save, open and new project, import and export of models. |
 | `studio/` | The painting and sculpting workspace. |
 
 ## Problem

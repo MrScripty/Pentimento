@@ -36,6 +36,7 @@ pub use commands::{
     SurfaceMaskKind, SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
     UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
 };
+pub use commands::{FileChoice, FileUse, ModelCommand};
 
 // Input types
 pub use input::{KeyboardEvent, Modifiers, MouseButton, MouseEvent};

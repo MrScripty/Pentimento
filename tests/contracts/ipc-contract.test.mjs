@@ -51,6 +51,11 @@ function assertBevyToUiMessage(message) {
       assert.equal(typeof message.data.enabled, 'boolean');
       assert.ok(message.data.reason === null || typeof message.data.reason === 'string');
       return;
+    case 'FileChosen':
+      assert.equal(typeof message.data.purpose, 'string');
+      assert.ok(message.data.path === null || typeof message.data.path === 'string');
+      for (const flag of ['replace', 'available']) assert.equal(typeof message.data[flag], 'boolean');
+      return;
     case 'DepthViewRejected':
       assert.equal(typeof message.data.reason, 'string');
       return;
@@ -167,7 +172,14 @@ function assertUiToBevyMessage(message) {
     case 'ProjectCommand':
       if(message.data==='GetState')return;
       if(message.data.New){assert.equal(typeof message.data.New.confirm_discard,'boolean');assert.match(message.data.New.expected_generation,/^(0|[1-9][0-9]*)$/);return;}
-      assert.equal(typeof (message.data.Save??message.data.Open)?.path,'string');return;
+      assert.equal(typeof (message.data.Save??message.data.Open??message.data.SaveOver)?.path,'string');return;
+    case 'ModelCommand':
+      assert.equal(typeof (message.data.Import ?? message.data.Export).path, 'string');
+      if (message.data.Export) for (const flag of ['selected_only', 'replace']) assert.equal(typeof message.data.Export[flag], 'boolean');
+      return;
+    case 'ChooseFile':
+      for (const field of ['purpose', 'current']) assert.equal(typeof message.data[field], 'string');
+      return;
     case 'AddObject':
       assert.equal(typeof message.data.primitive_type, 'string');
       if (message.data.position !== null) {

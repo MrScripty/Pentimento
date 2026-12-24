@@ -44,3 +44,16 @@ bevy = { workspace = true, default-features = false, features = [
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zstd = "0.13"
+# Model files and their textures.
+gltf = { version = "1.4.1", default-features = false, features = [
+    "names",
+    "extensions",
+    "KHR_materials_unlit",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_specular",
+    "KHR_materials_pbrSpecularGlossiness",
+    "KHR_texture_transform",
+] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tga", "bmp"] }
+# The file chooser of the desktop.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

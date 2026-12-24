@@ -1,11 +1,26 @@
 <script lang="ts">
     import { onMount,tick } from 'svelte';
     import { bridge } from '$lib/bridge';
+    import { files, fileUses } from '$lib/files.svelte';
+    import type { FileOperation } from '$lib/files.svelte';
     import type { ProjectState } from '$lib/types';
-    let { operation, project, onclose }: { operation:'Save'|'Open'|'New';project:ProjectState;onclose:()=>void } = $props();
+    let { operation, project, onclose }: { operation:FileOperation;project:ProjectState;onclose:()=>void } = $props();
+    const texts: Record<FileOperation, { title: string; about: string; action: string; example: string }> = {
+        New: { title: 'New project', action: 'Discard and create new', example: '', about: 'Create an empty project? Any unsaved changes and all local Undo/Redo history will be discarded. Existing project files will remain on disk.' },
+        Save: { title: 'Save project', action: 'Save', example: '/home/me/artwork.pentimento', about: 'Save editable geometry and paint layers to a local .pentimento file.' },
+        Open: { title: 'Open project', action: 'Open', example: '/home/me/artwork.pentimento', about: 'Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.' },
+        Import: { title: 'Import model', action: 'Import', example: '/home/me/chair.glb', about: 'Add the objects of a glTF, OBJ, STL or PLY file to the scene, with their materials and textures.' },
+        Export: { title: 'Export model', action: 'Export', example: '/home/me/chair.glb', about: 'Write objects as they look now. A .glb file holds everything; .obj is written with a material file and images beside it.' },
+    };
+    let text = $derived(texts[operation]);
     // Freeze the owner at confirmation creation; later state receipts cannot retarget it.
     let generation="";
     let path=$state('');
+    let selectedOnly=$state(false);
+    let replace=$state(false);
+    /** A path whose replacement the user agreed to in the chooser. */
+    let agreed:string|null=null;
+    let choosing=$state(false);
     let pending=$state(false);
     let error=$state<string|null>(null);
     let input=$state<HTMLInputElement>();
@@ -13,12 +28,24 @@
     onMount(()=>{
         const previous=document.activeElement;
         generation=project.generation;
-        path=project.path ?? '';
+        if(operation==='Save'||operation==='Open')path=project.path ?? '';
         if(operation==='New')dialog.querySelector<HTMLButtonElement>('button')?.focus();else input?.focus();
         const unsubscribe=bridge.subscribe(message=>{
             if(message.type==='ProjectOperationFinished' && message.data.operation===operation){
                 pending=false;
                 if(message.data.success) onclose(); else error=message.data.message;
+            }
+            if(choosing && message.type==='FileChosen' && operation!=='New' && message.data.purpose===fileUses[operation]){
+                choosing=false;
+                if(!message.data.available){
+                    files.chooser=false;
+                    error='This desktop offers no file chooser. Type the path instead.';
+                    void tick().then(()=>input?.focus());
+                }else if(message.data.path){
+                    path=message.data.path;
+                    agreed=message.data.replace?path:null;
+                    send();
+                }
             }
         });
         return ()=>{unsubscribe();if(previous instanceof HTMLElement && previous.isConnected && previous!==document.body && previous!==document.documentElement)previous.focus();else document.querySelector<HTMLButtonElement>('.toolbar .nav-button')?.focus();};
@@ -34,33 +61,52 @@
             else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus();}
         }
     }
-    function submit(event:SubmitEvent){
-        event.preventDefault();
-        if(pending || project.active || !project.available || (operation!=='New' && !path.trim()))return;
+    let ready=$derived(!pending && !choosing && !project.active && project.available);
+    function browse(){
+        if(!ready || operation==='New')return;
+        choosing=true;error=null;
+        bridge.chooseFile(fileUses[operation],path);
+    }
+    function send(){
+        const file=path.trim();
+        if(!ready || (operation!=='New' && !file))return;
         pending=true;error=null;
         void tick().then(()=>{if(pending)dialog.focus();});
-        bridge.projectCommand(operation==='New'?{New:{expected_generation:generation,confirm_discard:true}}:operation==='Save'?{Save:{path:path.trim()}}:{Open:{path:path.trim()}});
+        const over=agreed===path;
+        if(operation==='New')bridge.projectCommand({New:{expected_generation:generation,confirm_discard:true}});
+        else if(operation==='Open')bridge.projectCommand({Open:{path:file}});
+        else if(operation==='Save')bridge.projectCommand(over?{SaveOver:{path:file}}:{Save:{path:file}});
+        else if(operation==='Import')bridge.modelCommand({Import:{path:file}});
+        else bridge.modelCommand({Export:{path:file,selected_only:selectedOnly,replace:replace||over}});
     }
 </script>
 <div class="project-backdrop" data-ui-region="project-dialog">
     <div bind:this={dialog} class="project-dialog" role="dialog" aria-modal="true" aria-labelledby="project-title" tabindex="-1" onkeydown={keyboard}>
-        <h2 id="project-title">{operation === 'New' ? 'New project' : operation === 'Save' ? 'Save project' : 'Open project'}</h2>
-        <p>{operation === 'New' ? 'Create an empty project? Any unsaved changes and all local Undo/Redo history will be discarded. Existing project files will remain on disk.' : operation === 'Save' ? 'Save editable geometry and paint layers to a local .pentimento file.' : 'Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.'}</p>
-        <form onsubmit={submit}>
+        <h2 id="project-title">{text.title}</h2>
+        <p>{text.about}</p>
+        <form onsubmit={event=>{event.preventDefault();send();}}>
             {#if operation!=='New'}<label for="project-path">Absolute local file path</label>
-            <input id="project-path" bind:this={input} bind:value={path} placeholder="/home/me/artwork.pentimento" required disabled={pending} />{/if}
+            <div class="path"><input id="project-path" bind:this={input} bind:value={path} placeholder={text.example} required disabled={pending||choosing} />
+            {#if files.chooser}<button type="button" title="Choose the file in a window of the desktop" onclick={browse} disabled={!ready}>{choosing?'Choosing…':'Browse…'}</button>{/if}</div>{/if}
+            {#if operation==='Export'}
+                <label class="option"><input type="checkbox" bind:checked={selectedOnly} disabled={pending} />Only selected objects</label>
+                <label class="option"><input type="checkbox" bind:checked={replace} disabled={pending} />Replace existing files</label>
+            {/if}
+            {#if pending && project.notice}<p role="status" class="progress">{project.notice}</p>{/if}
             {#if error}<p role="alert" class="error">{error}</p>{/if}
             <div class="actions">
                 <button type="button" onclick={onclose} disabled={pending}>Cancel</button>
-                <button type="submit" disabled={pending || project.active || !project.available || (operation!=='New' && !path.trim())}>{pending ? 'Working…' : operation==='New'?'Discard and create new':operation}</button>
+                <button type="submit" disabled={!ready || (operation!=='New' && !path.trim())}>{pending ? 'Working…' : text.action}</button>
             </div>
         </form>
     </div>
 </div>
 <style>
     .project-backdrop{position:fixed;inset:0;z-index:200;background:#0009;display:flex;align-items:center;justify-content:center}
-    .project-dialog{width:min(540px,90vw);padding:24px;border:1px solid #555;border-radius:8px;background:#25262a;box-shadow:0 12px 40px #0008;color:#eee}
+    .project-dialog{width:min(560px,90vw);max-height:calc(100vh - 32px);overflow:auto;padding:24px;border:1px solid #555;border-radius:8px;background:#25262a;box-shadow:0 12px 40px #0008;color:#eee}
     h2{font-size:20px;margin:0 0 12px}p{font-size:13px;line-height:1.5;margin:0 0 16px;color:#ccc}
     label{display:block;font-size:13px;margin-bottom:6px}input{box-sizing:border-box;width:100%;padding:10px;border:1px solid #666;border-radius:4px;background:#16171a;color:#fff}
-    .actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}button{padding:8px 16px;border:1px solid #666;border-radius:4px;background:#383b43;color:#fff}button:disabled{opacity:.5}.error{color:#ffb0a8;margin-top:14px}
+    .actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}button{padding:8px 16px;border:1px solid #666;border-radius:4px;background:#383b43;color:#fff}button:disabled{opacity:.5}.error{color:#ffb0a8;margin-top:14px}.progress{margin:14px 0 0}
+    .path{display:flex;gap:8px}.path button{flex-shrink:0}.option{display:flex;align-items:center;gap:8px;margin:12px 0 0}.option input{width:auto}
+    input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>

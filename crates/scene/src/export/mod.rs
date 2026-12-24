@@ -1,0 +1,308 @@
+//! Writes objects with their current textures for other programs.
+//!
+//! The scene is copied first; everything slow happens on another thread. Files appear
+//! under their name only once they are complete.
+
+mod glb;
+mod wavefront;
+
+use bevy::image::{ImageAddressMode, ImageSampler};
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+
+/// One object with its place in the world.
+struct Piece {
+    name: String,
+    place: Transform,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    /// Empty if the object has none.
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    material: usize,
+}
+
+/// A material, with its textures as places in the list of the scene.
+struct Look {
+    from: StandardMaterial,
+    color: Option<usize>,
+    /// Roughness in green and metalness in blue.
+    surface: Option<usize>,
+    normal: Option<usize>,
+    occlusion: Option<usize>,
+    emissive: Option<usize>,
+}
+
+struct Picture {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    srgb: bool,
+    repeats: bool,
+}
+
+#[derive(Default)]
+struct Scene {
+    pieces: Vec<Piece>,
+    looks: Vec<Look>,
+    pictures: Vec<Picture>,
+}
+
+pub(crate) fn export(world: &mut World, path: &str, selected_only: bool, replace: bool) {
+    const OPERATION: &str = "Export";
+    let path = PathBuf::from(path.trim());
+    let scene = check(&path, replace).and_then(|()| copy(world, selected_only));
+    crate::project::run_file_work(world, OPERATION, "Exporting the model.", move || {
+        let scene = scene?;
+        let count = scene.pieces.len();
+        match is_binary(&path) {
+            true => glb::write(&scene, &path, replace)?,
+            false => wavefront::write(&scene, &path, replace)?,
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let objects = if count == 1 { "object" } else { "objects" };
+        let message = format!("Exported {count} {objects} to {name}.");
+        Ok(Box::new(move |_: &mut World| Ok(message)))
+    });
+}
+
+fn is_binary(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
+}
+
+fn check(path: &Path, replace: bool) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Enter the full path of the new file, starting with /.".into());
+    }
+    let obj = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    if !obj && !is_binary(path) {
+        return Err("Choose a name ending in .glb or .obj.".into());
+    }
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err("The folder for the new file does not exist.".into());
+    }
+    if path.exists() && !replace {
+        return Err(taken(path));
+    }
+    Ok(())
+}
+
+fn taken(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!("There is a file {name} already. Choose another name.")
+}
+
+/// Copy what is shown, which includes paint and the state of a sculpted object.
+fn copy(world: &mut World, selected_only: bool) -> Result<Scene, String> {
+    let entities = exported(world, selected_only);
+    if entities.is_empty() {
+        return Err(match selected_only {
+            true => "Select the objects to export first.".into(),
+            false => "There are no objects to export.".into(),
+        });
+    }
+    let meshes = world.resource::<Assets<Mesh>>();
+    let materials = world.resource::<Assets<StandardMaterial>>();
+    let images = world.resource::<Assets<Image>>();
+    let mut scene = Scene::default();
+    let mut known = HashMap::new();
+    let mut placed = HashMap::new();
+    for entity in entities {
+        let name = world.get::<Name>(entity).map_or("Object", |n| n.as_str());
+        let mesh = world.get::<Mesh3d>(entity).and_then(|m| meshes.get(&m.0));
+        #[cfg(feature = "sculpting")]
+        let sculpted = sculpted(world, entity);
+        #[cfg(feature = "sculpting")]
+        let mesh = sculpted.as_ref().or(mesh);
+        let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+        let handle = handle.ok_or("An object has no material.")?;
+        let material = match known.get(&handle.0.id()) {
+            Some(at) => *at,
+            None => {
+                let from = materials
+                    .get(&handle.0)
+                    .ok_or("A material is still loading.")?;
+                let look = look(from, images, &mut placed, &mut scene.pictures);
+                scene.looks.push(look);
+                known.insert(handle.0.id(), scene.looks.len() - 1);
+                scene.looks.len() - 1
+            }
+        };
+        scene.pieces.push(Piece {
+            name: name.to_owned(),
+            place: world.get::<Transform>(entity).copied().unwrap_or_default(),
+            material,
+            ..piece(mesh.ok_or("An object is still loading.")?)
+                .ok_or_else(|| format!("{name} has no triangles to export."))?
+        });
+    }
+    Ok(scene)
+}
+
+fn exported(world: &mut World, selected_only: bool) -> Vec<Entity> {
+    #[cfg(feature = "selection")]
+    type Exported = (
+        With<Mesh3d>,
+        With<crate::Selectable>,
+        Without<crate::CanvasPlane>,
+    );
+    #[cfg(not(feature = "selection"))]
+    type Exported = (With<Mesh3d>, Without<crate::CanvasPlane>);
+    let mut query = world.query_filtered::<(Entity, Option<&Visibility>), Exported>();
+    let mut entities: Vec<Entity> = query
+        .iter(world)
+        .filter(|(_, visible)| selected_only || visible != &Some(&Visibility::Hidden))
+        .map(|(entity, _)| entity)
+        .collect();
+    #[cfg(feature = "selection")]
+    entities.retain(|e| !selected_only || world.get::<crate::Selected>(*e).is_some());
+    entities.sort();
+    entities
+}
+
+/// The surface being sculpted, which its mesh follows only when sculpting ends.
+#[cfg(feature = "sculpting")]
+fn sculpted(world: &World, entity: Entity) -> Option<Mesh> {
+    let state = world.get_resource::<crate::SculptState>()?;
+    let active = state.active && state.target_entity == Some(entity);
+    let data = world.get_resource::<crate::sculpt_mode::SculptingData>()?;
+    let surface = data.chunked_mesh.as_ref().filter(|_| active)?;
+    Some(surface.to_bevy_mesh())
+}
+
+fn piece(mesh: &Mesh) -> Option<Piece> {
+    let floats = |attribute| match mesh.attribute(attribute) {
+        Some(VertexAttributeValues::Float32x3(values)) => Some(values.clone()),
+        _ => None,
+    };
+    let positions = floats(Mesh::ATTRIBUTE_POSITION)?;
+    let count = positions.len();
+    let indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U32(indices)) => indices.clone(),
+        Some(Indices::U16(indices)) => indices.iter().map(|i| u32::from(*i)).collect(),
+        None => (0..count as u32).collect(),
+    };
+    if indices.is_empty() || !indices.len().is_multiple_of(3) {
+        return None;
+    }
+    Some(Piece {
+        name: String::new(),
+        place: Transform::IDENTITY,
+        normals: floats(Mesh::ATTRIBUTE_NORMAL).filter(|n| n.len() == count)?,
+        uvs: match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+            Some(VertexAttributeValues::Float32x2(uvs)) if uvs.len() == count => uvs.clone(),
+            _ => Vec::new(),
+        },
+        positions,
+        indices,
+        material: 0,
+    })
+}
+
+fn look(
+    from: &StandardMaterial,
+    images: &Assets<Image>,
+    placed: &mut HashMap<AssetId<Image>, Option<usize>>,
+    pictures: &mut Vec<Picture>,
+) -> Look {
+    let mut place = |texture: &Option<Handle<Image>>| {
+        let id = texture.as_ref()?.id();
+        *placed.entry(id).or_insert_with(|| {
+            pictures.push(picture(images.get(id)?)?);
+            Some(pictures.len() - 1)
+        })
+    };
+    Look {
+        color: place(&from.base_color_texture),
+        surface: place(&from.metallic_roughness_texture),
+        normal: place(&from.normal_map_texture),
+        occlusion: place(&from.occlusion_texture),
+        emissive: place(&from.emissive_texture),
+        from: from.clone(),
+    }
+}
+
+fn picture(image: &Image) -> Option<Picture> {
+    let (swapped, srgb) = match image.texture_descriptor.format {
+        TextureFormat::Rgba8UnormSrgb => (false, true),
+        TextureFormat::Rgba8Unorm => (false, false),
+        TextureFormat::Bgra8UnormSrgb => (true, true),
+        TextureFormat::Bgra8Unorm => (true, false),
+        _ => return None,
+    };
+    let mut rgba = image.data.clone()?;
+    if swapped {
+        rgba.par_chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+    }
+    Some(Picture {
+        width: image.width(),
+        height: image.height(),
+        rgba,
+        srgb,
+        repeats: matches!(&image.sampler, ImageSampler::Descriptor(d)
+            if d.address_mode_u == ImageAddressMode::Repeat),
+    })
+}
+
+impl Picture {
+    fn png(&self, rgba: &[u8]) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, self.width, self.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        if self.srgb {
+            encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        }
+        encoder
+            .write_header()
+            .and_then(|mut writer| {
+                writer.write_image_data(rgba)?;
+                writer.finish()
+            })
+            .map_err(|e| format!("A texture could not be written: {e}"))?;
+        Ok(bytes)
+    }
+}
+
+/// Write a file beside its final place and move it there once it is complete.
+fn write_file(
+    path: &Path,
+    replace: bool,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let failed = |e: std::io::Error| format!("Cannot write {name}: {e}");
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(failed)?;
+        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        write(&mut writer).map_err(failed)?;
+        let file = writer.into_inner().map_err(|e| failed(e.into_error()))?;
+        file.sync_all().map_err(failed)?;
+        if path.exists() && !replace {
+            return Err(taken(path));
+        }
+        std::fs::rename(&temporary, path).map_err(failed)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

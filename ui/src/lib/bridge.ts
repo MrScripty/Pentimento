@@ -6,7 +6,7 @@
  * - WASM modes (Tauri/Electron): Uses CustomEvents for WASM <-> JS communication
  */
 
-import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, PaintCommand, SculptCommand, ProjectCommand } from './types';
+import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, PaintCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse } from './types';
 
 // Declare the IPC interface injected by Rust (native modes)
 declare global {
@@ -385,6 +385,15 @@ class BevyBridge {
     }
 
     projectCommand(data:ProjectCommand):void {this.send({type:"ProjectCommand",data});}
+
+    modelCommand(data: ModelCommand): void {
+        this.send({ type: 'ModelCommand', data });
+    }
+
+    /** Open the file chooser of the desktop; `FileChosen` answers. */
+    chooseFile(purpose: FileUse, current: string): void {
+        this.send({ type: 'ChooseFile', data: { purpose, current } });
+    }
 
     // Depth view
     getDepthViewState(): void {
