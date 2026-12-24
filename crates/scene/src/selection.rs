@@ -84,8 +84,13 @@ fn handle_click_selection(
     }
 
     // A brush owns its target until explicit exit. Discard these clicks rather
-    // than replaying them as selection changes once the brush mode ends.
-    if paint_mode.active || edit_mode.mode == pentimento_ipc::EditMode::Sculpt {
+    // than replaying them as selection changes once the brush mode ends. In mesh edit
+    // mode clicks select parts of the object.
+    let editing = matches!(
+        edit_mode.mode,
+        pentimento_ipc::EditMode::Sculpt | pentimento_ipc::EditMode::MeshEdit
+    );
+    if paint_mode.active || editing {
         click_events.clear();
         return;
     }

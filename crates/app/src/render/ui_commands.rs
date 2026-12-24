@@ -86,6 +86,11 @@ pub(crate) fn dispatch_ui_commands(
                 }
             }
             UiToBevy::MeshEditCommand(command) => handle_mesh_edit_command(world, command),
+            UiToBevy::Modeling(command) => {
+                if let Some(mut events) = world.get_resource_mut::<Messages<MeshEditEvent>>() {
+                    events.write(MeshEditEvent::Command(command));
+                }
+            }
             UiToBevy::GizmoCommand(command) => handle_gizmo_command(world, command),
             UiToBevy::PaintCommand(_)
             | UiToBevy::ProjectCommand(_)
@@ -377,7 +382,7 @@ fn handle_mesh_edit_command(world: &mut World, command: pentimento_ipc::MeshEdit
             events.write(MeshEditEvent::DeselectAll);
         }
         pentimento_ipc::MeshEditCommand::InvertSelection => {
-            debug!("Mesh edit invert-selection command is not implemented yet");
+            events.write(MeshEditEvent::InvertSelection);
         }
     }
 }

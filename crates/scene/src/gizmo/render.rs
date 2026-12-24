@@ -38,7 +38,18 @@ pub(crate) fn render_gizmo(
     else {
         return;
     };
+    draw_handles(&mut gizmos, &gizmo_state, &geometry, center, orientation);
+}
 
+/// Draw the handles of the current mode.
+#[cfg(feature = "selection")]
+pub(crate) fn draw_handles(
+    gizmos: &mut Gizmos,
+    gizmo_state: &GizmoState,
+    geometry: &GizmoGeometry,
+    center: Vec3,
+    orientation: Quat,
+) {
     // Calculate axis directions (rotated for local space)
     let x_axis = orientation * Vec3::X;
     let y_axis = orientation * Vec3::Y;
@@ -138,7 +149,7 @@ pub(crate) fn render_gizmo(
         if gizmo_state.mode == GizmoMode::Trackball {
             gizmos.sphere(
                 Isometry3d::from_translation(center),
-                0.15,
+                0.15 * geometry.ring_radius,
                 Color::srgba(1.0, 1.0, 1.0, 0.3),
             );
         }

@@ -1093,15 +1093,30 @@ fn replace(
     Ok(())
 }
 
+/// Size of the texture that lies on an object, if one does.
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
+pub(crate) fn texture_size(world: &World, entity: Entity) -> Option<(u32, u32)> {
+    if let Some(paintable) = world.get::<PaintableMesh>(entity)
+        && let painting::MeshStorageMode::UvAtlas { resolution } = paintable.storage_mode
+    {
+        return Some(resolution);
+    }
+    let material = &world.get::<MeshMaterial3d<StandardMaterial>>(entity)?.0;
+    let materials = world.get_resource::<Assets<StandardMaterial>>()?;
+    let texture = materials.get(material)?.base_color_texture.as_ref()?;
+    let image = world.get_resource::<Assets<Image>>()?.get(texture)?;
+    Some((image.width(), image.height()))
+}
+
 /// Everything painted on an object, for one layout of its texture.
-#[cfg(feature = "sculpting")]
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
 pub(crate) struct PlacedPaint {
     layers: Option<UvLayersDocument>,
     /// The object's own texture, below the paint.
     texture: Option<Handle<Image>>,
 }
 
-#[cfg(feature = "sculpting")]
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
 impl PlacedPaint {
     pub fn take(world: &mut World, entity: Entity) -> Result<Self, String> {
         let handle = &world

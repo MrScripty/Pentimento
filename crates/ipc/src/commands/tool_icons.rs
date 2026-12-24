@@ -3,7 +3,7 @@
 //! Each is SVG path data in a 24 by 24 box, drawn as a line without filling, and
 //! uses only absolute `M`, `L`, `C` and `Z`. Sculpt icons show the surface in
 //! cross-section, in the shape the tool leaves behind.
-use super::{PaintTool, SculptTool};
+use super::{MeshEditTool, PaintTool, SculptTool};
 
 impl SculptTool {
     pub fn icon(self) -> &'static str {
@@ -132,6 +132,34 @@ mod tests {
                 }
             }
             assert_eq!(numbers, wanted, "{icon}");
+        }
+    }
+}
+
+impl MeshEditTool {
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Select => "M6 3 L18 13 L12.5 13.5 L15.5 20 L13 21 L10 14.5 L6 18 Z",
+            Self::Move => {
+                "M12 3 L12 21 M3 12 L21 12 M9.5 5.5 L12 3 L14.5 5.5 M9.5 18.5 L12 21 L14.5 18.5 M5.5 9.5 L3 12 L5.5 14.5 M18.5 9.5 L21 12 L18.5 14.5"
+            }
+            Self::Rotate => {
+                "M19 8 C16 3 8 3 5 8 C2 14 6 20 12 20 C16 20 19 17.5 20 14 M19.5 3.5 L19 8.3 L14.3 7.5"
+            }
+            Self::Scale => "M4 13 L11 13 L11 20 L4 20 Z M14 4 L20 4 L20 10 M20 4 L13 11",
+            Self::Extrude => {
+                "M4 14 L12 18 L20 14 M4 14 L4 18 L12 22 L20 18 L20 14 M12 13 L12 3 M9 6 L12 3 L15 6"
+            }
+            Self::Inset => {
+                "M4 4 L20 4 L20 20 L4 20 Z M8.5 8.5 L15.5 8.5 L15.5 15.5 L8.5 15.5 Z M4 4 L8.5 8.5 M20 4 L15.5 8.5 M20 20 L15.5 15.5 M4 20 L8.5 15.5"
+            }
+            Self::Bevel => {
+                "M4 20 L4 11 L11 4 L20 4 L20 20 Z M4 11 L12 12 M11 4 L12 12 M12 12 L20 20"
+            }
+            Self::LoopCut => {
+                "M4 4 L20 4 L20 20 L4 20 Z M12 2 L12 6 M12 8.5 L12 11 M12 13 L12 15.5 M12 18 L12 22"
+            }
+            Self::Knife => "M4 20 L13 11 M13 11 L19 4 C21 7 20 11 16 14 Z",
         }
     }
 }

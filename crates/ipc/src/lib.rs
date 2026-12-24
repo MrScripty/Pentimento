@@ -25,10 +25,11 @@ pub use types::{
 // Commands
 pub use commands::{
     AddPaintCanvasRequest, BlendMode, BlendModeInfo, BrushPreview, CameraCommand,
-    ColorSampleSource, CoordinateSpace, EditMode, GizmoAxis, GizmoCommand, GizmoMode, LayerInfo,
-    MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ObjectCommand,
-    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintDynamics,
-    PaintFillArea, PaintFillAreaInfo, PaintFillSettings, PaintFilter, PaintMaterial,
+    ColorSampleSource, CoordinateSpace, EditMode, ExtrudeAlong, GizmoAxis, GizmoCommand, GizmoMode,
+    LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelAction,
+    ModelMenu, ModelOperation, ModelToolGroup, ModelToolInfo, ModelingCommand, ModelingState,
+    ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
+    PaintDynamics, PaintFillArea, PaintFillAreaInfo, PaintFillSettings, PaintFilter, PaintMaterial,
     PaintOperation, PaintTarget, PaintTargetState, PaintTip, PaintTipInfo, PaintTool,
     PaintToolGroup, PaintToolInfo, PaintToolSettings, SculptAlpha, SculptAlphaInfo, SculptAxis,
     SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFilter, SculptMeshInfo,

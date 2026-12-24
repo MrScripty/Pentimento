@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use crate::commands::{
     AddPaintCanvasRequest, BlendModeInfo, BrushPreview, CameraCommand, ColorSampleSource, EditMode,
     GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip,
-    PaintTipInfo, PaintTool, PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings,
-    SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
-    UvLayerBlendMode,
+    MeshSelectionMode, ModelToolInfo, ModelingCommand, ModelingState, ObjectCommand,
+    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintFillArea,
+    PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool, PaintToolInfo,
+    SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool,
+    SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -143,6 +143,7 @@ pub enum BevyToUi {
         fill_areas: Vec<PaintFillAreaInfo>,
         surface_masks: Vec<SurfaceMaskInfo>,
         texture_sizes: Vec<u32>,
+        model_tools: Vec<ModelToolInfo>,
     },
     /// Sample strokes of the paint brushes, drawn by the engine. Sent on request
     /// and when a brush is saved.
@@ -196,6 +197,9 @@ pub enum BevyToUi {
 
     /// Layer state changed (full layer stack info for UI sync)
     LayerStateChanged { layers: Vec<LayerInfo> },
+
+    /// Complete state of modeling in mesh edit mode
+    ModelingStateChanged(ModelingState),
 }
 
 impl BevyToUi {
@@ -241,6 +245,7 @@ impl BevyToUi {
                 })
                 .collect(),
             texture_sizes: PAINT_TEXTURE_SIZES.to_vec(),
+            model_tools: MeshEditTool::SHELF.iter().map(|t| t.info()).collect(),
         }
     }
 }
@@ -324,6 +329,9 @@ pub enum UiToBevy {
     SetDepthView {
         enabled: bool,
     },
+
+    /// Operations and options of mesh edit mode
+    Modeling(ModelingCommand),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

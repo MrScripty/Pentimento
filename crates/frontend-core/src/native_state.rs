@@ -1,7 +1,7 @@
 use pentimento_ipc::{
     BevyToUi, BrushPreview, ColorSampleSource, EditMode, LayerInfo, MeshEditTool,
-    MeshSelectionMode, PaintBrushPresetInfo, PaintBrushSettings, PaintTarget, PaintTargetState,
-    SculptBrushSettings, SculptMeshInfo, UvLayerPaintTarget,
+    MeshSelectionMode, ModelingState, PaintBrushPresetInfo, PaintBrushSettings, PaintTarget,
+    PaintTargetState, SculptBrushSettings, SculptMeshInfo, UvLayerPaintTarget,
 };
 use std::sync::Arc;
 
@@ -120,6 +120,7 @@ pub struct NativeUiState {
     pub selected_vertex_count: usize,
     pub selected_edge_count: usize,
     pub selected_face_count: usize,
+    pub modeling: ModelingState,
     pub depth_view_enabled: bool,
     pub depth_view_available: bool,
     pub depth_view_reason: Option<String>,
@@ -152,6 +153,7 @@ impl Default for NativeUiState {
             selected_vertex_count: 0,
             selected_edge_count: 0,
             selected_face_count: 0,
+            modeling: ModelingState::default(),
             depth_view_enabled: false,
             depth_view_available: false,
             depth_view_reason: Some("Checking depth view availability…".into()),
@@ -225,6 +227,9 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             state.selected_vertex_count = *vertex_count;
             state.selected_edge_count = *edge_count;
             state.selected_face_count = *face_count;
+        }
+        BevyToUi::ModelingStateChanged(modeling) => {
+            state.modeling = modeling.clone();
         }
         BevyToUi::CloseMenus => {
             state.show_add_menu = false;

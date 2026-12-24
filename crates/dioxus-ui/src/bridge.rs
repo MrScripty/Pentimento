@@ -5,8 +5,9 @@
 use pentimento_frontend_core::{NativeUiState, apply_native_ui_message};
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, BevyToUi, CameraCommand,
-    DiffusionRequest, EditMode, LightingSettings, MaterialCommand, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ObjectCommand, PaintCommand, PrimitiveType, SculptCommand, UiToBevy,
+    DiffusionRequest, EditMode, LightingSettings, MaterialCommand, MeshEditCommand,
+    MeshSelectionMode, ModelingCommand, ObjectCommand, PaintCommand, PrimitiveType, SculptCommand,
+    UiToBevy,
 };
 use std::sync::{
     Arc, Mutex,
@@ -273,6 +274,7 @@ impl DioxusBridge {
             (EditMode::Sculpt, true) => self.sculpt(SculptCommand::Redo),
             (EditMode::Paint, false) => self.paint(PaintCommand::Undo),
             (EditMode::Paint, true) => self.paint(PaintCommand::Redo),
+            // The scene reads the keys of mesh edit mode itself.
             _ => {}
         }
     }
@@ -288,19 +290,14 @@ impl DioxusBridge {
         ));
     }
 
-    /// Set mesh edit tool
-    pub fn set_mesh_edit_tool(&self, tool: MeshEditTool) {
-        self.send(UiToBevy::MeshEditCommand(MeshEditCommand::SetTool(tool)));
+    /// Choose a tool or change the selection
+    pub fn mesh_edit(&self, command: MeshEditCommand) {
+        self.send(UiToBevy::MeshEditCommand(command));
     }
 
-    /// Select all mesh elements
-    pub fn mesh_select_all(&self) {
-        self.send(UiToBevy::MeshEditCommand(MeshEditCommand::SelectAll));
-    }
-
-    /// Deselect all mesh elements
-    pub fn mesh_deselect_all(&self) {
-        self.send(UiToBevy::MeshEditCommand(MeshEditCommand::DeselectAll));
+    /// Send a modeling command
+    pub fn model(&self, command: ModelingCommand) {
+        self.send(UiToBevy::Modeling(command));
     }
 
     // ========================================================================

@@ -31,19 +31,25 @@ pub enum MeshSelectionMode {
 /// Active tool in mesh edit mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MeshEditTool {
-    /// Selection tool (default)
+    /// Select by clicking, or by dragging a box
     #[default]
     Select,
-    /// Extrude geometry
+    /// Drag the selection
+    Move,
+    /// Turn the selection
+    Rotate,
+    /// Scale the selection
+    Scale,
+    /// Pull new faces out of the selected ones
     Extrude,
-    /// Loop cut
-    LoopCut,
-    /// Knife tool
-    Knife,
-    /// Merge vertices
-    Merge,
-    /// Inset faces
+    /// Draw faces inwards
     Inset,
+    /// Round off or cut off edges
+    Bevel,
+    /// Cut a loop of faces lengthwise
+    LoopCut,
+    /// Cut along drawn lines
+    Knife,
 }
 
 /// Commands for controlling mesh edit mode.

@@ -7,10 +7,11 @@
 
 use super::SculptingData;
 use crate::uv_layer_scene::PlacedPaint;
+pub(super) use crate::uv_layer_scene::texture_size;
 use bevy::prelude::*;
 use painting::surface_fill::carry_map;
 use painting::surface_mesh::SurfaceMesh;
-use painting::{MeshStorageMode, surface_brush::SurfaceAtlas, unwrap::unwrap};
+use painting::{surface_brush::SurfaceAtlas, unwrap::unwrap};
 use sculpting::ChunkedMesh;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,20 +52,6 @@ impl Layouts {
     pub(super) fn arrive(&mut self, carried: Carried) {
         self.carried = Some(carried);
     }
-}
-
-/// Size of the texture that lies on an object, if one does.
-pub(super) fn texture_size(world: &World, entity: Entity) -> Option<(u32, u32)> {
-    if let Some(paintable) = world.get::<crate::PaintableMesh>(entity)
-        && let MeshStorageMode::UvAtlas { resolution } = paintable.storage_mode
-    {
-        return Some(resolution);
-    }
-    let material = &world.get::<MeshMaterial3d<StandardMaterial>>(entity)?.0;
-    let materials = world.get_resource::<Assets<StandardMaterial>>()?;
-    let texture = materials.get(material)?.base_color_texture.as_ref()?;
-    let image = world.get_resource::<Assets<Image>>()?.get(texture)?;
-    Some((image.width(), image.height()))
 }
 
 /// The surface as the painting tools see it. Faces keep their order.

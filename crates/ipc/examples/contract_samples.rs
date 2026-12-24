@@ -1,13 +1,13 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
-    BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, GizmoCommand,
-    GizmoMode, KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
-    PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
-    PrimitiveType, SceneInfo, SceneObject, SculptAlpha, SculptBrushSettings, SculptCommand,
-    SculptDetail, SculptFalloff, SculptMeshInfo, SculptOperation, SculptShading, SculptTool,
-    SurfaceMaskSettings, Transform3D, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
-    UvLayerState, UvReceiverInfo,
+    BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, ExtrudeAlong,
+    GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand,
+    MeshEditTool, MeshSelectionMode, ModelAction, ModelOperation, ModelingCommand, ModelingState,
+    Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter,
+    PaintOperation, PaintTarget, PaintTargetState, PaintTool, PrimitiveType, SceneInfo,
+    SceneObject, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
+    SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SurfaceMaskSettings, Transform3D,
+    UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
 };
 use serde::Serialize;
 
@@ -94,6 +94,17 @@ fn main() {
                 selection_mode: MeshSelectionMode::Face,
                 tool: MeshEditTool::Inset,
             },
+            BevyToUi::ModelingStateChanged(ModelingState {
+                totals: [8, 12, 6],
+                can_undo: true,
+                soft_radius: 0.5,
+                last: Some(ModelOperation::Inset {
+                    width: 0.1,
+                    depth: 0.0,
+                    each: false,
+                }),
+                ..ModelingState::default()
+            }),
             BevyToUi::LayerStateChanged {
                 layers: vec![
                     LayerInfo {
@@ -397,6 +408,12 @@ fn main() {
             UiToBevy::SetUiInputCapture { keyboard: true },
             UiToBevy::GizmoCommand(GizmoCommand::SetMode(GizmoMode::Translate)),
             UiToBevy::MeshEditCommand(MeshEditCommand::SetTool(MeshEditTool::Inset)),
+            UiToBevy::Modeling(ModelingCommand::Adjust(ModelOperation::Extrude {
+                distance: 0.5,
+                along: ExtrudeAlong::Together,
+            })),
+            UiToBevy::Modeling(ModelingCommand::Act(ModelAction::Fill)),
+            UiToBevy::Modeling(ModelingCommand::Undo),
             UiToBevy::StartDiffusion(DiffusionRequest {
                 task_id: "task-1".into(),
                 prompt: "weathered brass".into(),

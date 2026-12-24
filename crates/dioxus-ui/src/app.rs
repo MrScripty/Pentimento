@@ -5,7 +5,9 @@ use dioxus::prelude::*;
 use pentimento_ipc::{BevyToUi, EditMode};
 
 use crate::bridge::DioxusBridge;
-use crate::components::{AddObjectMenu, PaintSidePanel, SculptSidePanel, SidePanel, Toolbar};
+use crate::components::{
+    AddObjectMenu, ModelingSidePanel, PaintSidePanel, SculptSidePanel, SidePanel, Toolbar,
+};
 use crate::state::RenderStats;
 
 const APP_CSS: &str = r#"
@@ -261,6 +263,8 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
                     }
                 } else if edit_mode() == EditMode::Sculpt {
                     SculptSidePanel { bridge: props.bridge.clone() }
+                } else if edit_mode() == EditMode::MeshEdit {
+                    ModelingSidePanel { bridge: props.bridge.clone() }
                 } else {
                     SidePanel {
                         selected_objects: selected_objects(),

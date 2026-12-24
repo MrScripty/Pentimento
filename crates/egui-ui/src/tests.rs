@@ -473,6 +473,66 @@ fn whole_layer_work_sends_one_operation_with_the_prepared_values() {
     assert!(h.click("Export images").is_empty(), "no folder yet");
 }
 #[test]
+fn modeling_offers_every_tool_and_changes_the_last_operation() {
+    let mut h = Harness::new();
+    let mode = pentimento_ipc::EditMode::MeshEdit;
+    apply_bevy_message(&mut h.snapshot, BevyToUi::EditModeChanged { mode });
+    let mut state = pentimento_ipc::ModelingState {
+        totals: [8, 12, 6],
+        can_undo: true,
+        running: Some("Extrude 0.5.".into()),
+        ..Default::default()
+    };
+    let report = |h: &mut Harness, state: &pentimento_ipc::ModelingState| {
+        let message = BevyToUi::ModelingStateChanged(state.clone());
+        apply_bevy_message(&mut h.snapshot, message);
+    };
+    report(&mut h, &state);
+    for tool in pentimento_ipc::MeshEditTool::SHELF {
+        let commands = h.tool(&tool.info().label);
+        use pentimento_ipc::MeshEditCommand::SetTool;
+        assert!(matches!(commands[..], [UiToBevy::MeshEditCommand(SetTool(sent))] if sent == tool));
+    }
+    use pentimento_ipc::{ModelAction, ModelOperation, ModelingCommand};
+    assert!(matches!(
+        h.click("Undo")[..],
+        [UiToBevy::Modeling(ModelingCommand::Undo)]
+    ));
+    assert!(h.click("Redo").is_empty(), "nothing to redo");
+    assert!(h.click("0 of 12 edges").is_empty());
+    assert!(h.click("Subdivide").is_empty(), "nothing is selected");
+    let message = BevyToUi::MeshEditSelectionChanged {
+        vertex_count: 4,
+        edge_count: 4,
+        face_count: 1,
+    };
+    apply_bevy_message(&mut h.snapshot, message);
+    assert!(matches!(
+        h.click("Subdivide")[..],
+        [UiToBevy::Modeling(ModelingCommand::Run(
+            ModelOperation::Subdivide { cuts: 1 }
+        ))]
+    ));
+    assert!(matches!(
+        h.click("Delete faces")[..],
+        [UiToBevy::Modeling(ModelingCommand::Act(
+            ModelAction::DeleteFaces
+        ))]
+    ));
+    state.last = Some(ModelOperation::Inset {
+        width: 0.1,
+        depth: 0.0,
+        each: false,
+    });
+    report(&mut h, &state);
+    assert!(matches!(
+        h.click("Each face alone")[..],
+        [UiToBevy::Modeling(ModelingCommand::Adjust(
+            ModelOperation::Inset { each: true, .. }
+        ))]
+    ));
+}
+#[test]
 fn sculpt_tools_and_history_follow_the_renderer_and_wait_for_long_work() {
     let mut h = Harness::new();
     h.sculpt();

@@ -226,7 +226,8 @@ pub struct IdBufferMirror {
 }
 
 /// Keep ID buffer mirrors like their source entities. There is no outline under
-/// a brush: it would cover the silhouette, and show the shape before sculpting.
+/// a brush or while modeling: it would cover the silhouette, and show the shape from
+/// before the changes.
 fn sync_id_mirrors(
     source_query: Query<(&GlobalTransform, &Mesh3d), With<Selected>>,
     mut mirror_query: Query<
@@ -241,7 +242,8 @@ fn sync_id_mirrors(
     edit_mode: Option<Res<crate::EditModeState>>,
     paint_mode: Option<Res<crate::PaintMode>>,
 ) {
-    let brush = edit_mode.is_some_and(|m| m.mode == pentimento_ipc::EditMode::Sculpt)
+    use pentimento_ipc::EditMode::{MeshEdit, Sculpt};
+    let brush = edit_mode.is_some_and(|m| matches!(m.mode, Sculpt | MeshEdit))
         || paint_mode.is_some_and(|p| p.active);
     let shown = if brush {
         Visibility::Hidden

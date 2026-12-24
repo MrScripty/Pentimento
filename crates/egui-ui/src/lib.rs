@@ -8,6 +8,7 @@ mod brush_panel;
 mod controls;
 mod icons;
 mod layers_panel;
+mod modeling_panel;
 mod paint_color;
 mod paint_operations;
 mod paint_panel;

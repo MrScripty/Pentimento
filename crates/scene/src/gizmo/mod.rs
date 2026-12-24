@@ -40,6 +40,8 @@ use crate::gizmo_raycast::{GizmoGeometry, GizmoHandle};
 
 // Re-export main types
 pub use state::GizmoState;
+#[cfg(feature = "mesh_editing")]
+pub(crate) use {render::draw_handles, state::handle_axis_key};
 
 /// Plugin for transform gizmos
 pub struct GizmoPlugin;

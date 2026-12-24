@@ -17,6 +17,7 @@ experimental Bevy-integrated frontend path.
 | `paint_operations.rs` | Whole-layer fills, adjustments, texture size and export. |
 | `layers_panel.rs` | One layer list for canvases and objects, with masks and blend modes. |
 | `sculpt_panel.rs` | Sculpt options, mask, detail, remeshing, filters and shading. |
+| `modeling_panel.rs` | Mesh edit tools, actions and the numbers of the last operation. |
 | `project_dialog.rs` | Local Save/Open/New workflows, frozen owner confirmation and pending receipts. |
 | `controls.rs` | Shared typed command and widget helpers. |
 | `tests.rs` | Actual headless egui interaction, responsive layout, repeated dispatch and lifecycle regressions. |

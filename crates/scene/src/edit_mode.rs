@@ -160,6 +160,15 @@ fn apply_mode_request(world: &mut World) {
     }
 }
 
+/// End painting because another mode takes over the object.
+#[cfg(feature = "mesh_editing")]
+pub(crate) fn stop_painting(world: &mut World) {
+    let painting = world.get_resource::<crate::PaintMode>();
+    if painting.is_some_and(|paint| paint.active) {
+        set_paint_active(world, false);
+    }
+}
+
 fn set_paint_active(world: &mut World, active: bool) {
     let Some(mut paint) = world.get_resource_mut::<crate::PaintMode>() else {
         return;

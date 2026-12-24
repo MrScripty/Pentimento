@@ -35,11 +35,7 @@ mod lighting;
 #[cfg(feature = "mesh_painting")]
 mod material_paint;
 #[cfg(feature = "mesh_editing")]
-mod mesh_edit_highlight;
-#[cfg(feature = "mesh_editing")]
-mod mesh_edit_mode;
-#[cfg(feature = "mesh_editing")]
-mod mesh_edit_selection;
+mod mesh_edit;
 #[cfg(feature = "mesh_painting")]
 mod mesh_paint_mode;
 #[cfg(feature = "mesh_painting")]
@@ -108,11 +104,9 @@ pub use gizmo_raycast::{GizmoGeometry, GizmoHandle};
 pub use lighting::AtmosphereState;
 pub use lighting::{LightingPlugin, SceneLighting, SunLight};
 #[cfg(feature = "mesh_editing")]
-pub use mesh_edit_highlight::MeshEditHighlightPlugin;
-#[cfg(feature = "mesh_editing")]
-pub use mesh_edit_mode::{EditableMesh, MeshEditEvent, MeshEditModePlugin, MeshEditState};
-#[cfg(feature = "mesh_editing")]
-pub use mesh_edit_selection::MeshEditSelectionPlugin;
+pub use mesh_edit::{
+    MeshEditEvent, MeshEditModePlugin, MeshEditState, ModelPolygons, attach_polygons,
+};
 #[cfg(feature = "mesh_painting")]
 pub use mesh_paint_mode::{
     MeshIdGenerator, MeshPaintEvent, MeshPaintModePlugin, MeshPaintState, PaintableMesh,
@@ -198,11 +192,7 @@ impl Plugin for ScenePlugin {
         app.add_systems(Startup, setup_atmosphere.after(setup_scene));
 
         #[cfg(feature = "mesh_editing")]
-        {
-            app.add_plugins(MeshEditModePlugin);
-            app.add_plugins(MeshEditSelectionPlugin);
-            app.add_plugins(MeshEditHighlightPlugin);
-        }
+        app.add_plugins(MeshEditModePlugin);
 
         #[cfg(feature = "mesh_painting")]
         {

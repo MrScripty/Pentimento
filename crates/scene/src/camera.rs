@@ -16,6 +16,17 @@ use crate::gizmo::GizmoState;
 #[derive(Component)]
 pub struct MainCamera;
 
+/// Parts of the view that a running tool needs for itself.
+#[derive(Resource, Default, Clone, Copy)]
+pub(crate) struct ViewHold {
+    /// The camera stays where it is.
+    pub view: bool,
+    /// The wheel changes a number of the tool.
+    pub wheel: bool,
+    /// Keys belong to the tool.
+    pub keys: bool,
+}
+
 /// Camera orbit controller state
 #[derive(Component)]
 pub struct OrbitCamera {
@@ -111,6 +122,7 @@ fn camera_orbit_system(
     active_plane: Res<ActiveCanvasPlane>,
     gizmo_state: Res<GizmoState>,
     input_blocks: Res<FrontendInputBlockState>,
+    hold: Option<Res<ViewHold>>,
 ) {
     if input_blocks.blocks_pointer() {
         motion_events.clear();
@@ -124,7 +136,7 @@ fn camera_orbit_system(
     }
 
     // Don't allow camera movement when gizmo is being manipulated
-    if gizmo_state.is_active {
+    if gizmo_state.is_active || hold.is_some_and(|hold| hold.view) {
         motion_events.clear();
         return;
     }
@@ -177,6 +189,7 @@ fn camera_pan_system(
     )>,
     gizmo_state: Res<GizmoState>,
     input_blocks: Res<FrontendInputBlockState>,
+    hold: Option<Res<ViewHold>>,
 ) {
     if input_blocks.blocks_pointer() {
         motion_events.clear();
@@ -186,7 +199,7 @@ fn camera_pan_system(
     // Canvas view locks orbit only; panning remains available for detailed painting.
 
     // Don't allow camera movement when gizmo is being manipulated
-    if gizmo_state.is_active {
+    if gizmo_state.is_active || hold.is_some_and(|hold| hold.view) {
         motion_events.clear();
         return;
     }
@@ -240,6 +253,7 @@ fn camera_zoom_system(
     mut camera_query: Query<&mut OrbitCamera>,
     gizmo_state: Res<GizmoState>,
     input_blocks: Res<FrontendInputBlockState>,
+    hold: Option<Res<ViewHold>>,
 ) {
     if input_blocks.blocks_pointer() {
         scroll_events.clear();
@@ -249,7 +263,7 @@ fn camera_zoom_system(
     // Zooming preserves the canvas view orientation.
 
     // Don't allow camera movement when gizmo is being manipulated
-    if gizmo_state.is_active {
+    if gizmo_state.is_active || hold.is_some_and(|hold| hold.wheel) {
         scroll_events.clear();
         return;
     }
@@ -288,7 +302,10 @@ fn camera_frame_shortcut(world: &mut World) {
     let blocked = world
         .get_resource::<FrontendInputBlockState>()
         .is_some_and(|blocks| blocks.blocks_keyboard());
-    if pressed && !blocked {
+    let held = world
+        .get_resource::<ViewHold>()
+        .is_some_and(|hold| hold.keys);
+    if pressed && !blocked && !held {
         frame_object(world);
     }
 }

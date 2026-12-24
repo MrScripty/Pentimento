@@ -44,7 +44,7 @@ pub fn show_root_ui(
             .max_rect(ctx.viewport_rect()),
     );
     draw_top_panel(&mut viewport_ui, snapshot, runtime, &mut commands);
-    if matches!(snapshot.edit_mode, EditMode::Paint | EditMode::Sculpt) {
+    if snapshot.edit_mode != EditMode::None {
         draw_context_toolbar(&mut viewport_ui, snapshot, runtime, &mut commands);
         draw_tool_strip(&mut viewport_ui, snapshot, runtime, &mut commands);
     }
@@ -120,16 +120,6 @@ fn draw_top_panel(
                 } else if !snapshot.depth_view_available {
                     ui.label("Depth view is unavailable.");
                 }
-                if snapshot.mesh_edit_active {
-                    ui.label(format!(
-                        "{}:{}:{}  {:?}/{:?}",
-                        snapshot.selected_vertex_count,
-                        snapshot.selected_edge_count,
-                        snapshot.selected_face_count,
-                        snapshot.mesh_selection_mode,
-                        snapshot.mesh_edit_tool
-                    ));
-                }
             });
         });
     runtime.ui_regions.push(panel.response.rect);
@@ -146,6 +136,7 @@ fn draw_context_toolbar(
         .show(viewport_ui, |ui| match snapshot.edit_mode {
             EditMode::Paint => crate::paint_panel::toolbar(ui, snapshot, commands),
             EditMode::Sculpt => crate::sculpt_panel::toolbar(ui, snapshot, commands),
+            EditMode::MeshEdit => crate::modeling_panel::toolbar(ui, snapshot, commands),
             _ => {}
         });
     runtime.ui_regions.push(panel.response.rect);
@@ -166,6 +157,7 @@ fn draw_tool_strip(
                 .show(ui, |ui| match snapshot.edit_mode {
                     EditMode::Paint => crate::paint_panel::strip(ui, snapshot, commands),
                     EditMode::Sculpt => crate::sculpt_panel::strip(ui, snapshot, commands),
+                    EditMode::MeshEdit => crate::modeling_panel::strip(ui, snapshot, commands),
                     _ => {}
                 });
         });
@@ -193,6 +185,7 @@ fn draw_side_panel(
                         EditMode::Sculpt => {
                             crate::sculpt_panel::show(ui, snapshot, runtime, commands)
                         }
+                        EditMode::MeshEdit => crate::modeling_panel::show(ui, snapshot, commands),
                         _ => draw_scene_panel(ui, runtime, commands),
                     }
                     // Painting shows its own refusals beside the controls.
@@ -382,7 +375,7 @@ fn mode_switcher(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Ve
         (
             EditMode::MeshEdit,
             "Edit mesh",
-            "Move vertices, edges and faces of the selected object (Tab)",
+            "Model the selected object from vertices, edges and faces (Tab)",
         ),
     ] {
         let selected = snapshot.edit_mode == mode;

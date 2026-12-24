@@ -1,7 +1,8 @@
 //! Wireframe overlay rendering
 //!
-//! Provides a faint wireframe overlay on all 3D objects while a mesh is edited.
-//! Painting and sculpting need an unobstructed view of the surface.
+//! Provides a faint wireframe overlay on 3D objects outside the editing modes.
+//! Painting and sculpting need an unobstructed view of the surface, and mesh edit
+//! mode draws the edges of its polygons itself.
 //! This feature requires the `wireframe` feature flag and only works on native
 //! builds (not WASM/WebGL2 due to GPU feature requirements).
 
@@ -13,7 +14,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 /// Wireframe display settings
 #[derive(Resource)]
 pub struct WireframeSettings {
-    /// Show the wireframe in every mode, not only while editing a mesh
+    /// Show the triangles of every object
     pub enabled: bool,
     /// Wireframe color
     pub color: Color,
@@ -60,13 +61,9 @@ fn invalidate_changed_wireframe_views(
     wireframe.views.extend(mesh.views.iter().copied());
 }
 
-/// Sync WireframeConfig with the settings and the active mode
-fn sync_wireframe_config(
-    settings: Res<WireframeSettings>,
-    mode: Res<crate::EditModeState>,
-    mut config: ResMut<WireframeConfig>,
-) {
-    let global = settings.enabled || mode.mode == pentimento_ipc::EditMode::MeshEdit;
+/// Sync WireframeConfig with the settings
+fn sync_wireframe_config(settings: Res<WireframeSettings>, mut config: ResMut<WireframeConfig>) {
+    let global = settings.enabled;
     if config.global != global || config.default_color != settings.color {
         config.global = global;
         config.default_color = settings.color;

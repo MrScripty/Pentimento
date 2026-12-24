@@ -402,7 +402,7 @@ pub(crate) fn handle_canvas_plane_events(
 ///
 /// Tab behavior is context-aware:
 /// - In Paint mode or when no mesh is in edit mode: toggle camera lock for canvas
-/// - In MeshEdit mode: handled by mesh_edit_mode.rs
+/// - In MeshEdit mode: handled by mesh_edit/mod.rs
 fn handle_camera_lock_input(
     key_input: Res<ButtonInput<KeyCode>>,
     active_plane: Res<ActiveCanvasPlane>,
@@ -415,7 +415,7 @@ fn handle_camera_lock_input(
     }
 
     // Tab key toggles camera lock when a plane is selected AND we're not in mesh edit mode
-    // (mesh_edit_mode.rs handles Tab for entering/exiting mesh edit mode)
+    // (mesh_edit/mod.rs handles Tab for entering/exiting mesh edit mode)
     if key_input.just_pressed(KeyCode::Tab)
         && active_plane.entity.is_some()
         && !key_input.pressed(KeyCode::ControlLeft)

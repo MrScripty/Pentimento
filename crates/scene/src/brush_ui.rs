@@ -49,6 +49,8 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
                 outbound.messages.extend(mesh);
                 outbound.send(BevyToUi::EditModeChanged { mode });
             }
+            #[cfg(feature = "mesh_editing")]
+            crate::mesh_edit::send_state(world);
         }
         UiToBevy::PaintCommand(command) => {
             if crate::direct_uv_tool::command(world, command) {

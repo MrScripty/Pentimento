@@ -11,6 +11,7 @@ This directory contains the reusable Dioxus widgets that make up the native Rust
 | `paint_panel.rs` | Paint tools, color, brushes, projection and whole-layer work. |
 | `layers_panel.rs` | Layers of the canvas or of the painted object. |
 | `sculpt_side_panel.rs` | Sculpt tools, brush, mesh, mask and display. |
+| `modeling_side_panel.rs` | Mesh edit tools, selection, actions and the numbers of the last operation. |
 | `panel.rs` | Sections, labelled sliders, toggles and in-place lists shared by the panels. |
 | `slider.rs` | Shared slider primitive used by multiple controls. |
 

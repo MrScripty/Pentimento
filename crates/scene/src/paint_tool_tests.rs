@@ -280,3 +280,69 @@ fn resizing_and_exporting_keep_color_and_material() {
         ]
     );
 }
+
+/// The square fills its whole texture, so new faces need another layout.
+#[test]
+fn paint_follows_the_surface_when_the_object_is_modeled() {
+    use pentimento_ipc::{ExtrudeAlong, ModelOperation, ModelingCommand};
+    let mut f = Fixture::painting();
+    f.click(500.0);
+    f.settle();
+    f.app.add_plugins(crate::MeshEditModePlugin);
+    let entity = f.a;
+    let send = |f: &mut Fixture, event| {
+        f.app.world_mut().write_message(event);
+        f.app.update();
+        f.app.update();
+    };
+    send(&mut f, crate::MeshEditEvent::Enter { entity });
+    assert!(!f.app.world().resource::<PaintMode>().active);
+    send(&mut f, crate::MeshEditEvent::SelectAll);
+    let extrude = ModelOperation::Extrude {
+        distance: 0.5,
+        along: ExtrudeAlong::Together,
+    };
+    let command = ModelingCommand::Run(extrude);
+    send(&mut f, crate::MeshEditEvent::Command(command));
+    send(&mut f, crate::MeshEditEvent::Exit);
+    assert!(f.errors().is_empty(), "{:?}", f.errors());
+    f.settle();
+
+    let world = f.app.world();
+    let handle = &world.get::<Mesh3d>(entity).unwrap().0;
+    let mesh = world.resource::<Assets<Mesh>>().get(handle).unwrap();
+    let surface = crate::surface_cache::build(mesh).unwrap();
+    assert!(painting::unwrap::uvs_are_paintable(&surface, 64, 64));
+    let bevy::mesh::VertexAttributeValues::Float32x2(uvs) =
+        mesh.attribute(Mesh::ATTRIBUTE_UV_0).unwrap()
+    else {
+        panic!()
+    };
+    let positions = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+    let positions = positions.as_float3().unwrap();
+    let indices: Vec<usize> = mesh.indices().unwrap().iter().collect();
+    let pixels = f.raw();
+    let color = |x: f32, y: f32| {
+        let at = Vec2::new(x, y);
+        let uv = indices.as_chunks::<3>().0.iter().find_map(|triangle| {
+            let points = triangle.map(|i| Vec3::from(positions[i]));
+            if points.iter().any(|p| p.z != 0.5) {
+                return None;
+            }
+            let [a, b, c] = points.map(|p| p.truncate());
+            let area = (b - a).perp_dot(c - a);
+            let share = [
+                (c - b).perp_dot(at - b) / area,
+                (a - c).perp_dot(at - c) / area,
+                (b - a).perp_dot(at - a) / area,
+            ];
+            let inside = share.iter().all(|s| *s >= -1e-4);
+            let uv = |i: usize| Vec2::from(uvs[triangle[i]]) * share[i];
+            inside.then(|| uv(0) + uv(1) + uv(2))
+        });
+        let texel = (uv.unwrap() * 64.0).as_uvec2();
+        pixels[(texel.y * 64 + texel.x) as usize]
+    };
+    assert_eq!(color(0.0, 0.0), RED);
+    assert_eq!(color(0.7, 0.7)[3], 0.0);
+}

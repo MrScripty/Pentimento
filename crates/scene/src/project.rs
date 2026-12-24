@@ -229,6 +229,9 @@ struct ObjectDocument {
     #[cfg(feature = "sculpting")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     surface: Option<SurfaceDocument>,
+    /// The polygons whose triangles are in `mesh`, if it was modeled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    polygons: Option<painting::poly_mesh::document::PolygonDocument>,
 }
 /// A sculpted surface, which is saved as flat arrays.
 #[cfg(feature = "sculpting")]
@@ -313,6 +316,8 @@ struct PreparedObject {
     mesh: Mesh,
     #[cfg(feature = "sculpting")]
     sculpt: Option<crate::sculpt_mode::SculptSurface>,
+    #[cfg(feature = "mesh_editing")]
+    polygons: Option<crate::ModelPolygons>,
 }
 struct PreparedProject {
     document: ProjectDocument,
@@ -373,11 +378,8 @@ fn idle(world: &World) -> Result<(), String> {
         );
     }
     #[cfg(feature = "mesh_editing")]
-    if world
-        .get_resource::<crate::MeshEditState>()
-        .is_some_and(|s| s.target_entity.is_some())
-    {
-        return Err("Exit mesh edit mode before project operations.".into());
+    if crate::mesh_edit::is_busy(world) {
+        return Err("Apply or cancel the running tool first.".into());
     }
     #[cfg(feature = "mesh_painting")]
     if world
@@ -400,6 +402,10 @@ fn document_entities(world: &mut World) -> Vec<Entity> {
             {
                 return false;
             }
+            #[cfg(feature = "mesh_editing")]
+            if world.get::<crate::mesh_edit::ModelDisplay>(*e).is_some() {
+                return false;
+            }
             #[cfg(feature = "selection")]
             if world.get::<crate::outline::IdBufferMirror>(*e).is_some() {
                 return false;
@@ -417,6 +423,8 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         return Err("Apply or cancel the UV projection preview before saving".into());
     }
     idle(world)?;
+    #[cfg(feature = "mesh_editing")]
+    crate::mesh_edit::prepare_save(world)?;
     let entities = document_entities(world);
     let mesh_brush = capture_mesh_brush(world);
     let cameras: Vec<_> = world
@@ -493,6 +501,13 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         let derived = surface.is_some();
         #[cfg(not(feature = "sculpting"))]
         let derived = false;
+        #[cfg(feature = "mesh_editing")]
+        let polygons = world
+            .get::<crate::ModelPolygons>(entity)
+            .filter(|polygons| !derived && polygons.current(mesh).is_some())
+            .map(crate::ModelPolygons::document);
+        #[cfg(not(feature = "mesh_editing"))]
+        let polygons = None;
         let mesh = (!derived)
             .then(|| MeshDocument::capture(mesh))
             .transpose()?;
@@ -621,6 +636,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             sculpt: None,
             #[cfg(feature = "sculpting")]
             surface,
+            polygons,
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -878,6 +894,9 @@ impl ProjectDocument {
                 None if derived => {}
                 _ => return Err("Missing or duplicate project mesh".into()),
             }
+            if o.polygons.is_some() && (derived || o.canvas.is_some()) {
+                return Err("Project polygons belong to no mesh".into());
+            }
             o.material.validate()?;
             records = records.saturating_add(o.vertex_count());
             image_bytes = image_bytes
@@ -1065,7 +1084,16 @@ impl ProjectDocument {
             #[cfg(feature = "sculpting")]
             let raw = raw.or_else(|| sculpt.as_ref().map(|mesh| mesh.to_bevy_mesh()));
             let mesh = raw.ok_or("Missing project mesh")?;
+            #[cfg(feature = "mesh_editing")]
+            let polygons = document
+                .polygons
+                .take()
+                .map(|polygons| crate::ModelPolygons::restore(&polygons, &mesh))
+                .transpose()
+                .map_err(|error| format!("The project contains {error}"))?;
             objects.push(PreparedObject {
+                #[cfg(feature = "mesh_editing")]
+                polygons,
                 #[cfg(feature = "sculpting")]
                 sculpt: sculpt
                     .map(|surface| crate::sculpt_mode::SculptSurface::new(surface, &mesh)),
@@ -1258,6 +1286,7 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     {
         world.insert_resource(crate::MeshEditState::default());
         clear_messages::<crate::MeshEditEvent>(world);
+        world.insert_resource(crate::camera::ViewHold::default());
     }
     #[cfg(feature = "mesh_painting")]
     {
@@ -1355,6 +1384,10 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         #[cfg(feature = "sculpting")]
         if let Some(surface) = object.sculpt {
             entity.insert(surface);
+        }
+        #[cfg(feature = "mesh_editing")]
+        if let Some(polygons) = object.polygons {
+            entity.insert(polygons);
         }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(
