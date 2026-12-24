@@ -22,8 +22,8 @@
     let paintUndo = $state(false);
     let paintRedo = $state(false);
     let sculptHistory = $state<SculptHistoryState>({ undo_strokes: 0, redo_strokes: 0, active: false, notice: null });
-    let canUndo = $derived(mode === 'Paint' ? paintUndo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.undo_strokes > 0);
-    let canRedo = $derived(mode === 'Paint' ? paintRedo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.redo_strokes > 0);
+    let canUndo = $derived(mode === 'MeshEdit' ? !!studio.modeling?.can_undo : mode === 'Paint' ? paintUndo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.undo_strokes > 0);
+    let canRedo = $derived(mode === 'MeshEdit' ? !!studio.modeling?.can_redo : mode === 'Paint' ? paintRedo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.redo_strokes > 0);
 
     onMount(() => bridge.subscribe(message => {
         if (message.type === 'PaintBrushStateChanged') {
@@ -43,7 +43,7 @@
         { mode: 'None', label: 'Object', hint: 'Select, move and add objects' },
         { mode: 'Paint', label: 'Paint', hint: 'Paint on objects or a canvas (Shift+Tab)' },
         { mode: 'Sculpt', label: 'Sculpt', hint: 'Shape the selected object (Ctrl+Tab)' },
-        { mode: 'MeshEdit', label: 'Edit mesh', hint: 'Move vertices, edges and faces of the selected object (Tab)' },
+        { mode: 'MeshEdit', label: 'Edit mesh', hint: 'Model the selected object from vertices, edges and faces (Tab)' },
     ];
 
     // Only backend messages can change the displayed depth state.
@@ -111,6 +111,7 @@
             const command = action === 'undo' ? 'Undo' : 'Redo';
             if (mode === 'Paint') bridge.paintCommand(command);
             else if (mode === 'Sculpt') bridge.sculptCommand(command);
+            else if (mode === 'MeshEdit') bridge.modelingCommand(command);
         }
         if (action === 'export') studio.exporting = true;
         if (action === 'zoom-in') bridge.cameraZoom(2);

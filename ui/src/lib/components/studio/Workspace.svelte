@@ -1,9 +1,9 @@
 <script lang="ts">
-    // The painting or sculpting workspace: tools at the left, their options along the
+    // The painting, sculpting or modeling workspace: tools at the left, their options along the
     // top, and what they work on at the right.
     import { onMount } from 'svelte';
     import { bridge } from '$lib/bridge';
-    import { paintWith, sculptWith, studio } from '$lib/studio.svelte';
+    import { paintWith, pickWith, sculptWith, studio } from '$lib/studio.svelte';
     import type { ColorSampleSource, EditMode } from '$lib/types';
     import BrushSettings from './BrushSettings.svelte';
     import BrushShelf from './BrushShelf.svelte';
@@ -12,12 +12,15 @@
     import LayerPanel from './LayerPanel.svelte';
     import MaskShade from './MaskShade.svelte';
     import MaterialPanel from './MaterialPanel.svelte';
+    import ModelMenu from './ModelMenu.svelte';
+    import ModelOptions from './ModelOptions.svelte';
+    import ModelPanel from './ModelPanel.svelte';
     import PaintOptions from './PaintOptions.svelte';
     import SculptOptions from './SculptOptions.svelte';
     import SculptPanel from './SculptPanel.svelte';
     import Section from './Section.svelte';
     import ToolStrip from './ToolStrip.svelte';
-    let { mode }: { mode: EditMode } = $props();
+    let { mode, pointer }: { mode: EditMode; pointer: { x: number; y: number } } = $props();
     let sampleSource = $state<ColorSampleSource>('VisibleLayers');
     onMount(() => {
         const stop = bridge.subscribe(message => { if (message.type === 'PaintColorSamplingChanged') sampleSource = message.data.source; });
@@ -28,7 +31,18 @@
     const painting = $derived(mode === 'Paint');
     const ready = $derived(painting ? studio.paint !== null : studio.sculpt !== null);
 </script>
-{#if mode === 'Paint' || mode === 'Sculpt'}
+{#if mode === 'MeshEdit'}
+    <div class="studio">
+        <div class="options interactive" data-ui-region="tool-options" role="toolbar" aria-label="Tool options">
+            {#if studio.modeling}<ModelOptions modeling={studio.modeling} />{:else}<p class="hint">Waiting for the renderer.</p>{/if}
+        </div>
+        {#if studio.modeling}
+            <ToolStrip label="Modeling tools" tools={studio.catalog.model_tools} chosen={studio.modelTool} onselect={tool => pickWith({ SetTool: tool })} />
+            <aside class="dock interactive" data-ui-region="dock" aria-label="Modeling controls"><ModelPanel modeling={studio.modeling} /></aside>
+            {#if studio.modeling.menu}<ModelMenu menu={studio.modeling.menu} at={pointer} />{/if}
+        {/if}
+    </div>
+{:else if mode === 'Paint' || mode === 'Sculpt'}
     <div class="studio">
         <div class="options interactive" data-ui-region="tool-options" role="toolbar" aria-label="Tool options">
             {#if !ready}

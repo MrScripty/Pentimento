@@ -447,5 +447,79 @@
     1024,
     2048,
     4096
+  ],
+  "model_tools": [
+    {
+      "tool": "Select",
+      "label": "Select",
+      "hint": "Click an element or drag a box. Shift adds, Ctrl takes away, Alt picks a loop.",
+      "group": "Select",
+      "shortcut": null,
+      "icon": "M6 3 L18 13 L12.5 13.5 L15.5 20 L13 21 L10 14.5 L6 18 Z"
+    },
+    {
+      "tool": "Move",
+      "label": "Move",
+      "hint": "Drag an arrow to move the selection.",
+      "group": "Move",
+      "shortcut": "G",
+      "icon": "M12 3 L12 21 M3 12 L21 12 M9.5 5.5 L12 3 L14.5 5.5 M9.5 18.5 L12 21 L14.5 18.5 M5.5 9.5 L3 12 L5.5 14.5 M18.5 9.5 L21 12 L18.5 14.5"
+    },
+    {
+      "tool": "Rotate",
+      "label": "Rotate",
+      "hint": "Drag a ring to turn the selection.",
+      "group": "Move",
+      "shortcut": "R",
+      "icon": "M19 8 C16 3 8 3 5 8 C2 14 6 20 12 20 C16 20 19 17.5 20 14 M19.5 3.5 L19 8.3 L14.3 7.5"
+    },
+    {
+      "tool": "Scale",
+      "label": "Scale",
+      "hint": "Drag a handle to resize the selection.",
+      "group": "Move",
+      "shortcut": "S",
+      "icon": "M4 13 L11 13 L11 20 L4 20 Z M14 4 L20 4 L20 10 M20 4 L13 11"
+    },
+    {
+      "tool": "Extrude",
+      "label": "Extrude",
+      "hint": "Drag to pull new faces out of the selection.",
+      "group": "Build",
+      "shortcut": "E",
+      "icon": "M4 14 L12 18 L20 14 M4 14 L4 18 L12 22 L20 18 L20 14 M12 13 L12 3 M9 6 L12 3 L15 6"
+    },
+    {
+      "tool": "Inset",
+      "label": "Inset",
+      "hint": "Drag to draw a smaller copy inside the selected faces.",
+      "group": "Build",
+      "shortcut": "I",
+      "icon": "M4 4 L20 4 L20 20 L4 20 Z M8.5 8.5 L15.5 8.5 L15.5 15.5 L8.5 15.5 Z M4 4 L8.5 8.5 M20 4 L15.5 8.5 M20 20 L15.5 15.5 M4 20 L8.5 15.5"
+    },
+    {
+      "tool": "Bevel",
+      "label": "Bevel",
+      "hint": "Drag to cut off or round the selected edges.",
+      "group": "Build",
+      "shortcut": "Ctrl B",
+      "icon": "M4 20 L4 11 L11 4 L20 4 L20 20 Z M4 11 L12 12 M11 4 L12 12 M12 12 L20 20"
+    },
+    {
+      "tool": "LoopCut",
+      "label": "Loop cut",
+      "hint": "Point at an edge to cut the faces around it. Scroll for more cuts.",
+      "group": "Cut",
+      "shortcut": "Ctrl R",
+      "icon": "M4 4 L20 4 L20 20 L4 20 Z M12 2 L12 6 M12 8.5 L12 11 M12 13 L12 15.5 M12 18 L12 22"
+    },
+    {
+      "tool": "Knife",
+      "label": "Knife",
+      "hint": "Click points across faces, then press Enter to cut.",
+      "group": "Cut",
+      "shortcut": "K",
+      "icon": "M4 20 L13 11 M13 11 L19 4 C21 7 20 11 16 14 Z"
+    }
   ]
 }

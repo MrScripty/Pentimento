@@ -1,10 +1,10 @@
 /**
- * Everything the painting and sculpting workspace shows, as last reported by the
+ * Everything the painting, sculpting and modeling workspace shows, as last reported by the
  * renderer. Components read it and send commands; they never change it themselves.
  */
 import { bridge } from './bridge';
 import type {
-    BrushPreviews, LayerInfo, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
+    BrushPreviews, LayerInfo, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelingCommand, ModelingState, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintDynamics, PaintFillSettings, PaintMaterial, PaintTargetState, SavedBrushPresetsState,
     SculptBrushSettings, SculptCommand, SculptHistoryState, SculptMeshInfo, ToolCatalog,
 } from './types';
@@ -15,7 +15,7 @@ const target: PaintTargetState = {
 };
 const catalog: ToolCatalog = {
     sculpt_tools: [], sculpt_alphas: [], paint_tools: [], paint_tips: [], blend_modes: [],
-    fill_areas: [], surface_masks: [], texture_sizes: [],
+    fill_areas: [], surface_masks: [], texture_sizes: [], model_tools: [],
 };
 
 class Studio {
@@ -37,6 +37,11 @@ class Studio {
         paint: [], sculpt: [], selected_paint: null, selected_sculpt: null,
         active: false, available: false, notice: null,
     });
+    modeling = $state.raw<ModelingState | null>(null);
+    elements = $state<MeshSelectionMode>('Vertex');
+    modelTool = $state<MeshEditTool>('Select');
+    /** Selected vertices, edges and faces. */
+    picked = $state.raw<[number, number, number]>([0, 0, 0]);
     /** Colors used lately, newest first, as hex. */
     recent = $state<string[]>([]);
     /** The export card was asked for from the File menu. */
@@ -71,6 +76,13 @@ class Studio {
                     break;
                 case 'SculptHistoryChanged': this.history = message.data; break;
                 case 'SculptMeshChanged': this.mesh = message.data.mesh; break;
+                case 'ModelingStateChanged': this.modeling = message.data; break;
+                case 'MeshEditModeChanged':
+                    this.elements = message.data.selection_mode;
+                    this.modelTool = message.data.tool;
+                    if (!message.data.active) this.modeling = null;
+                    break;
+                case 'MeshEditSelectionChanged': this.picked = [message.data.vertex_count, message.data.edge_count, message.data.face_count]; break;
                 case 'SavedBrushPresetsChanged': this.saved = message.data; break;
                 default: return;
             }
@@ -89,6 +101,8 @@ export const studio = new Studio();
 
 export const paintWith = (command: PaintCommand): void => bridge.paintCommand(command);
 export const sculptWith = (command: SculptCommand): void => bridge.sculptCommand(command);
+export const modelWith = (command: ModelingCommand): void => bridge.modelingCommand(command);
+export const pickWith = (command: MeshEditCommand): void => bridge.meshEditCommand(command);
 
 /** Change one part of a group of settings that travels as a whole. */
 export function setDynamics(change: Partial<PaintDynamics>): void {

@@ -25,7 +25,7 @@ export type GizmoMode = 'None' | 'Translate' | 'Rotate' | 'Trackball' | 'Scale';
 export type GizmoAxis = 'None' | 'X' | 'Y' | 'Z' | 'XY' | 'XZ' | 'YZ';
 export type CoordinateSpace = 'Global' | 'Local';
 export type MeshSelectionMode = 'Vertex' | 'Edge' | 'Face';
-export type MeshEditTool = 'Select' | 'Extrude' | 'LoopCut' | 'Knife' | 'Merge' | 'Inset';
+export type MeshEditTool = 'Select' | 'Move' | 'Rotate' | 'Scale' | 'Extrude' | 'Inset' | 'Bevel' | 'LoopCut' | 'Knife';
 
 // Messages from Bevy to UI
 export type BevyToUi =
@@ -60,7 +60,8 @@ export type BevyToUi =
     | { type: 'SculptMeshChanged'; data: { mesh: SculptMeshInfo | null } }
     | { type: 'ToolCatalog'; data: ToolCatalog }
     | { type: 'BrushPreviews'; data: BrushPreviews }
-    | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState };
+    | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
+    | { type: 'ModelingStateChanged'; data: ModelingState };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];
@@ -92,7 +93,8 @@ export type UiToBevy =
     | { type: 'MeshEditCommand'; data: MeshEditCommand }
     | { type: 'SetDepthView'; data: { enabled: boolean } }
     | { type: 'SetEditMode'; data: { mode: EditMode } }
-    | { type: 'GetDepthViewState' };
+    | { type: 'GetDepthViewState' }
+    | { type: 'Modeling'; data: ModelingCommand };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -409,6 +411,7 @@ export interface ToolCatalog {
     fill_areas: { area: PaintFillArea; label: string; on_canvas: boolean }[];
     surface_masks: { kind: SurfaceMaskKind; label: string }[];
     texture_sizes: number[];
+    model_tools: ToolInfo<MeshEditTool, 'Select' | 'Move' | 'Build' | 'Cut'>[];
 }
 /** Sample strokes drawn by the engine; coverage is two hexadecimal digits a pixel. */
 export interface BrushPreview { id: number; coverage: string }
@@ -417,9 +420,53 @@ export interface BrushPreviews { width: number; height: number; built_in: BrushP
 export type MeshEditCommand =
     | { SetSelectionMode: MeshSelectionMode }
     | { SetTool: MeshEditTool }
-    | { SelectAll: null }
-    | { DeselectAll: null }
-    | { InvertSelection: null };
+    | 'SelectAll'
+    | 'DeselectAll'
+    | 'InvertSelection';
+
+// Modeling in mesh edit mode. Lengths are in units of the scene, angles in degrees.
+export type ExtrudeAlong = 'Together' | 'Normals' | 'Each';
+export type ModelOperation =
+    | { Move: { offset: [number, number, number]; soft: number } }
+    | { Rotate: { axis: [number, number, number]; angle: number; soft: number } }
+    | { Scale: { factors: [number, number, number]; local: boolean; soft: number } }
+    | { Extrude: { distance: number; along: ExtrudeAlong } }
+    | { ExtrudeEdges: { offset: [number, number, number] } }
+    | { Inset: { width: number; depth: number; each: boolean } }
+    | { Bevel: { width: number; segments: number } }
+    | { LoopCut: { cuts: number; slide: number } }
+    | { Subdivide: { cuts: number } }
+    | { MergeByDistance: { distance: number } }
+    | { Bridge: { segments: number; twist: number } };
+export type ModelAction =
+    | 'MergeAtCenter' | 'MergeAtFirst' | 'MergeAtLast' | 'Collapse'
+    | 'DeleteVertices' | 'DeleteEdges' | 'DeleteFaces'
+    | 'DissolveVertices' | 'DissolveEdges' | 'DissolveFaces'
+    | 'Connect' | 'Fill' | 'FlipNormals' | 'FaceOutside'
+    | 'ShadeSmooth' | 'ShadeFlat' | 'MarkHard' | 'ClearHard';
+export type ModelMenu = 'Delete' | 'Merge';
+export type ModelingCommand =
+    | { Run: ModelOperation }
+    | { Adjust: ModelOperation }
+    | { Act: ModelAction }
+    | 'SelectMore' | 'SelectLess' | 'SelectLinked' | 'SelectLoop'
+    | 'Undo' | 'Redo' | 'Apply' | 'Cancel'
+    | { SetSeeThrough: boolean }
+    | { SetSoftRadius: number }
+    | { SetMenu: ModelMenu | null };
+export interface ModelingState {
+    /** Vertices, edges and faces of the object. */
+    totals: [number, number, number];
+    can_undo: boolean;
+    can_redo: boolean;
+    see_through: boolean;
+    soft_radius: number;
+    /** What the running tool does and which keys it takes. */
+    running: string | null;
+    /** The last operation while its numbers can still be changed. */
+    last: ModelOperation | null;
+    menu: ModelMenu | null;
+}
 
 
 export interface PaintBrushSettings {

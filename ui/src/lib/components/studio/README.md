@@ -1,7 +1,7 @@
 # ui/src/lib/components/studio
 
 ## Purpose
-The painting and sculpting workspace: a tool strip at the left, the options of the
+The painting, sculpting and modeling workspace: a tool strip at the left, the options of the
 chosen tool along the top, and a dock at the right with colors, brushes, layers,
 mesh and mask controls.
 
@@ -15,6 +15,7 @@ mesh and mask controls.
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
+| `ModelOptions.svelte`, `ModelPanel.svelte`, `LastOperation.svelte`, `ModelMenu.svelte` | Mesh edit mode: kind of selection, actions, numbers of the last operation, and menus that keys open at the pointer. |
 | `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
 
 ## Constraints
@@ -26,4 +27,6 @@ mesh and mask controls.
 
 ## Invariants
 - Components show `studio`, the renderer's last report, and only send commands.
+- Keys of mesh edit mode belong to the renderer. Its menus show the letters and do
+  not take the keyboard.
 - Tools, tips, blend modes and their names come from the catalog.

@@ -82,7 +82,13 @@ function assertBevyToUiMessage(message) {
     case 'MeshEditModeChanged':
       assert.equal(typeof message.data.active, 'boolean');
       assert.match(message.data.selection_mode, /^(Vertex|Edge|Face)$/);
-      assert.match(message.data.tool, /^(Select|Extrude|LoopCut|Knife|Merge|Inset)$/);
+      assert.match(message.data.tool, /^(Select|Move|Rotate|Scale|Extrude|Inset|Bevel|LoopCut|Knife)$/);
+      return;
+    case 'ModelingStateChanged':
+      assertTuple(message.data.totals, 3, 'ModelingStateChanged.totals');
+      for (const field of ['can_undo', 'can_redo', 'see_through']) assert.equal(typeof message.data[field], 'boolean');
+      assert.equal(typeof message.data.soft_radius, 'number');
+      assert.deepEqual(Object.keys(message.data.last), ['Inset']);
       return;
     case 'LayerStateChanged':
       assert.ok(Array.isArray(message.data.layers));
@@ -218,6 +224,10 @@ function assertUiToBevyMessage(message) {
     case 'MeshEditCommand':
       assert.equal(typeof message.data, 'object');
       return;
+    case 'Modeling':
+      if (typeof message.data === 'string') assert.equal(message.data, 'Undo');
+      else assert.match(Object.keys(message.data)[0], /^(Adjust|Act)$/);
+      return;
     case 'StartDiffusion':
       assert.equal(typeof message.data.prompt, 'string');
       assert.equal(typeof message.data.guidance_scale, 'number');
@@ -242,6 +252,8 @@ test('rust ipc samples cover the active frontend contract surface', () => {
   assert.ok(inboundTypes.has('ShowAddObjectMenu'));
   assert.ok(inboundTypes.has('LayerStateChanged'));
   assert.ok(inboundTypes.has('MeshEditModeChanged'));
+  assert.ok(inboundTypes.has('ModelingStateChanged'));
+  assert.ok(outboundTypes.has('Modeling'));
   assert.ok(outboundTypes.has('UpdateLighting'));
   assert.ok(outboundTypes.has('SetDepthView'));
   assert.ok(outboundTypes.has('SetEditMode'));

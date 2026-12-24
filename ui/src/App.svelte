@@ -80,13 +80,13 @@
 
 <div class="app">
     <Toolbar {renderStats} mode={editMode} />
-    <div hidden={editMode === 'Paint' || editMode === 'Sculpt'}><SidePanel /></div>
+    <div hidden={editMode !== 'None'}><SidePanel /></div>
     <AddObjectMenu
         show={showAddMenu}
         position={addMenuPosition}
         onClose={() => (showAddMenu = false)}
     />
-    <Workspace mode={editMode} />
+    <Workspace mode={editMode} pointer={addMenuPosition} />
     {#if projectNotice}<div class="global-project-notice panel interactive" data-ui-region="project-notice" role="status"><span>{projectNotice}</span><button type="button" aria-label="Dismiss project notice" onclick={()=>projectNotice=''}>Dismiss</button></div>{/if}
     {#if errorMessage}
         <div class="global-error panel interactive" data-ui-region="global-error" role="alert">
