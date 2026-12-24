@@ -218,16 +218,11 @@ fn detach_public_paint_ownership(
         });
         // Finish reading even after any() finds a takeover, preserving provenance.
         cursor.canvas.read(messages).for_each(drop);
-        if detached {
-            if let Some((_, id)) = ownership.canvas.take() {
-                let mut paint = world.resource_mut::<crate::PaintMode>();
-                if paint
-                    .current_stroke
-                    .as_ref()
-                    .is_some_and(|stroke| stroke.stroke_id == id)
-                {
-                    paint.current_stroke = None;
-                }
+        if detached && let Some((_, id)) = ownership.canvas.take() {
+            let mut paint = world.resource_mut::<crate::PaintMode>();
+            let stroke = paint.current_stroke.as_ref();
+            if stroke.is_some_and(|stroke| stroke.stroke_id == id) {
+                paint.current_stroke = None;
             }
         }
     }
@@ -240,19 +235,15 @@ fn detach_public_paint_ownership(
             )
         });
         cursor.direct.read(messages).for_each(drop);
-        if detached {
-            if let Some((entity, id)) = ownership.direct.take() {
-                ownership.reset_direct_contact = true;
-                let mut paint = world.resource_mut::<crate::MeshPaintState>();
-                if paint.active_mesh == Some(entity)
-                    && paint
-                        .current_stroke
-                        .as_ref()
-                        .is_some_and(|stroke| stroke.stroke_id == id)
-                {
-                    paint.current_stroke = None;
-                    paint.active_mesh = None;
-                }
+        if detached && let Some((entity, id)) = ownership.direct.take() {
+            ownership.reset_direct_contact = true;
+            let mut paint = world.resource_mut::<crate::MeshPaintState>();
+            let stroke = paint.current_stroke.as_ref();
+            if paint.active_mesh == Some(entity)
+                && stroke.is_some_and(|stroke| stroke.stroke_id == id)
+            {
+                paint.current_stroke = None;
+                paint.active_mesh = None;
             }
         }
     }
@@ -411,15 +402,13 @@ pub(super) fn handle_sculpt_events(
                             .entity
                             .and_then(|entity| world.get::<crate::CanvasPlane>(entity))
                             .map(|canvas| canvas.plane_id)
-                        {
-                            if let Some(mut paint) =
+                            && let Some(mut paint) =
                                 world.get_resource_mut::<crate::PaintingResource>()
-                            {
-                                if redo {
-                                    paint.redo(id);
-                                } else {
-                                    paint.undo(id);
-                                }
+                        {
+                            if redo {
+                                paint.redo(id);
+                            } else {
+                                paint.undo(id);
                             }
                         }
                     }

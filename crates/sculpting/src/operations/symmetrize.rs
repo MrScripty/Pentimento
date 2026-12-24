@@ -130,12 +130,12 @@ pub(super) fn symmetrize(
     let mut places = vec![[0u32; 2]; surface.positions.len()];
     for vertex in (0..used.len()).filter(|&vertex| used[vertex]) {
         let images = if shared[vertex] { 1 } else { 2 };
-        for image in 0..images {
+        for (image, place) in places[vertex].iter_mut().enumerate().take(images) {
             let mut signs = Vec3::ONE;
             if image == 1 {
                 signs[axis] = -1.0;
             }
-            places[vertex][image] = result.positions.len() as u32;
+            *place = result.positions.len() as u32;
             result.positions.push(surface.positions[vertex] * signs);
             result.normals.push(surface.normals[vertex] * signs);
             if !surface.hard.is_empty() {

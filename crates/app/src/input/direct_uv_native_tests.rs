@@ -3938,6 +3938,7 @@ fn egui_sculpt_settings_during_active_stroke_preserve_cancel_and_history_ownersh
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
         world_pos: Vec3::Z,
         normal: Vec3::Z,
+        pressure: 1.,
         stroke_id: 811,
     });
     f.app.update();
@@ -4435,6 +4436,7 @@ fn egui_sculpt_fixture() -> (Fixture, Entity) {
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
         world_pos: Vec3::Z,
         normal: Vec3::Z,
+        pressure: 1.,
         stroke_id: 810,
     });
     f.app.update();
@@ -4995,6 +4997,7 @@ fn egui_sculpt_cancel_history_and_mode_exit_apply_in_native_order() {
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
         world_pos: Vec3::Z,
         normal: Vec3::Z,
+        pressure: 1.,
         stroke_id: 811,
     });
     f.app.update();
@@ -5182,6 +5185,7 @@ fn egui_sculpt_idle_native_frames_do_not_close_public_event_strokes() {
     f.app.world_mut().write_message(SculptEvent::StrokeStart {
         world_pos: Vec3::Z,
         normal: Vec3::Z,
+        pressure: 1.,
         stroke_id: 812,
     });
     f.app.update();

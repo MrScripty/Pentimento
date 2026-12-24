@@ -254,6 +254,7 @@ fn apply_stroke_input(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn apply_sculpt_event(
     In(event): In<SculptEvent>,
     mut edit_mode: ResMut<EditModeState>,
@@ -535,11 +536,11 @@ pub(super) fn apply_sculpt_event(
                 sculpt_state.suppress_left_until_release = false;
                 *sculpting_data = session;
 
-                if let Ok(material_handle) = material_query.get(*entity) {
-                    if let Some(mut material) = materials.get_mut(&material_handle.0) {
-                        material.double_sided = true;
-                        material.cull_mode = None;
-                    }
+                if let Ok(material_handle) = material_query.get(*entity)
+                    && let Some(mut material) = materials.get_mut(&material_handle.0)
+                {
+                    material.double_sided = true;
+                    material.cull_mode = None;
                 }
                 info!("Entered sculpt mode for entity {:?}", entity);
                 outbound.send(BevyToUi::EditModeChanged {

@@ -94,6 +94,7 @@ pub(super) fn handle_sculpt_mode_hotkey() {}
 /// - Press Shift+F: Begin strength adjustment, drag mouse horizontally to change
 /// - Click or press Enter: Confirm adjustment
 /// - Press Escape: Cancel adjustment and restore original value
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_brush_adjustment(
     key_input: Res<ButtonInput<KeyCode>>,
     mouse_button: Res<ButtonInput<MouseButton>>,
@@ -256,6 +257,7 @@ impl PointerMemory {
 }
 
 /// Handle ordered pointer samples without dropping press/release-frame motion.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_sculpt_input(
     mouse_button: Res<ButtonInput<MouseButton>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
