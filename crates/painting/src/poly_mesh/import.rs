@@ -1,0 +1,387 @@
+//! Polygons from the triangles of a render mesh.
+//!
+//! Vertices that lie at the same place become one. Triangles that together form a
+//! flat outline without anything inside become one face, and other flat triangles
+//! become quads in pairs, so a box has six faces and a grid its squares.
+
+use super::links::{Links, Topology};
+use super::{Corner, NewFace, PolyMesh, Refusal, area_normal};
+use crate::surface_mesh::weld;
+use glam::{DVec2, DVec3, Vec2, Vec3};
+use std::collections::HashMap;
+
+/// Attributes of a triangle list. `normals` and `uvs` may be empty.
+#[derive(Clone, Copy)]
+pub struct Triangles<'a> {
+    pub positions: &'a [[f32; 3]],
+    pub normals: &'a [[f32; 3]],
+    pub uvs: &'a [[f32; 2]],
+    pub indices: &'a [u32],
+}
+
+/// Normals that differ by more at the two sides of an edge show a crease.
+const SAME_NORMAL: f32 = 2.0e-3;
+
+/// Build polygons from triangles, or say why that is not possible.
+pub fn polygons(input: Triangles) -> Result<PolyMesh, Refusal> {
+    const MALFORMED: Refusal = Refusal::new("The triangles of this object are damaged.");
+    let count = input.positions.len();
+    let sizes = [input.normals.len(), input.uvs.len()];
+    if input.indices.is_empty()
+        || !input.indices.len().is_multiple_of(3)
+        || input.indices.iter().any(|i| *i as usize >= count)
+        || sizes.iter().any(|n| *n != 0 && *n != count)
+        || input.positions.iter().flatten().any(|v| !v.is_finite())
+        || input.uvs.iter().flatten().any(|v| !v.is_finite())
+    {
+        return Err(MALFORMED);
+    }
+    let (positions, place) = weld(input.positions);
+    let mapped = !input.uvs.is_empty();
+    // Render vertices of the triangles that did not collapse.
+    let corners: Vec<[u32; 3]> = input
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .copied()
+        .filter(|t| {
+            let [a, b, c] = t.map(|i| place[i as usize]);
+            a != b && b != c && c != a
+        })
+        .collect();
+    let faces = corners.iter().map(|triangle| NewFace {
+        corners: triangle
+            .iter()
+            .map(|&i| Corner {
+                vertex: place[i as usize],
+                uv: input
+                    .uvs
+                    .get(i as usize)
+                    .map_or(Vec2::ZERO, |uv| Vec2::from(*uv)),
+                hard: false,
+            })
+            .collect(),
+        smooth: true,
+    });
+    let mesh = PolyMesh::from_faces(positions, faces, mapped)?;
+    let links = Links::new(&mesh);
+    let soup = Soup::new(Topology::new(&mesh, &links), input.normals, &corners);
+    let faces = soup.join();
+    PolyMesh::from_faces(mesh.positions().to_vec(), faces, mapped)
+}
+
+/// Triangles with what is known about their edges.
+struct Soup<'a> {
+    topology: Topology<'a>,
+    /// Unit normals.
+    normals: Vec<DVec3>,
+    /// How far normals of flat triangles may differ because positions are rounded.
+    tolerance: Vec<f64>,
+    hard: Vec<bool>,
+    flat_shaded: Vec<bool>,
+}
+
+impl<'a> Soup<'a> {
+    fn new(topology: Topology<'a>, shown: &[[f32; 3]], corners: &[[u32; 3]]) -> Self {
+        let mesh = topology.mesh;
+        let (low, high) = mesh.bounds();
+        let extent = low.abs().max(high.abs()).max_element() as f64;
+        let faces = mesh.face_count() as u32;
+        let mut normals = Vec::with_capacity(faces as usize);
+        let mut tolerance = Vec::with_capacity(faces as usize);
+        for face in 0..faces {
+            let [a, b, c] = [0, 1, 2].map(|i| {
+                let corner = mesh.face_range(face).start + i;
+                topology.point(corner).as_dvec3()
+            });
+            let area = (b - a).cross(c - a);
+            let longest = (b - a).length().max((c - b).length()).max((a - c).length());
+            let height = area.length() / longest.max(1.0e-300);
+            normals.push(area.normalize_or_zero());
+            tolerance.push((extent * 6.0e-7 / height.max(1.0e-300)).clamp(1.0e-4, 2.0e-3));
+        }
+        let shown = |corner: u32| {
+            let normal = shown.get(corners[corner as usize / 3][corner as usize % 3] as usize)?;
+            Vec3::from(*normal).try_normalize()
+        };
+        let hard = (0..topology.edge_count() as u32)
+            .map(|edge| {
+                let &[a, b] = topology.edge_corners(edge) else {
+                    return false;
+                };
+                let differ = |a: u32, b: u32| match (shown(a), shown(b)) {
+                    (Some(a), Some(b)) => a.distance(b) > SAME_NORMAL,
+                    _ => false,
+                };
+                differ(a, topology.next(b)) || differ(topology.next(a), b)
+            })
+            .collect();
+        let flat_shaded = (0..faces)
+            .map(|face| {
+                let normal = normals[face as usize].as_vec3();
+                mesh.face_range(face)
+                    .all(|c| shown(c).is_some_and(|n| n.distance(normal) < SAME_NORMAL))
+            })
+            .collect();
+        Self {
+            topology,
+            normals,
+            tolerance,
+            hard,
+            flat_shaded,
+        }
+    }
+
+    fn is_flat_between(&self, a: u32, b: u32) -> bool {
+        let limit = self.tolerance[a as usize].max(self.tolerance[b as usize]);
+        self.normals[a as usize].distance(self.normals[b as usize]) <= limit
+            && self.normals[a as usize] != DVec3::ZERO
+    }
+
+    /// The corner across an edge that shows nothing: no bend, crease or seam.
+    fn beyond(&self, corner: u32) -> Option<u32> {
+        let topology = self.topology;
+        let twin = topology.twin(corner)?;
+        let same_uv = |a: u32, b: u32| {
+            topology
+                .corner(a)
+                .uv
+                .distance_squared(topology.corner(b).uv)
+                <= 1.0e-12
+        };
+        (!self.hard[topology.edge_of(corner) as usize]
+            && self.is_flat_between(topology.face_of(corner), topology.face_of(twin))
+            && same_uv(corner, topology.next(twin))
+            && same_uv(topology.next(corner), twin))
+        .then_some(twin)
+    }
+
+    fn join(&self) -> Vec<NewFace> {
+        let faces = self.topology.mesh.face_count();
+        let mut region = vec![u32::MAX; faces];
+        let mut out: Vec<(u32, NewFace)> = Vec::with_capacity(faces / 2);
+        let mut members = Vec::new();
+        for seed in 0..faces as u32 {
+            if region[seed as usize] != u32::MAX {
+                continue;
+            }
+            members.clear();
+            members.push(seed);
+            region[seed as usize] = seed;
+            let mut next = 0;
+            while let Some(&face) = members.get(next) {
+                next += 1;
+                for corner in self.topology.mesh.face_range(face) {
+                    let Some(twin) = self.beyond(corner) else {
+                        continue;
+                    };
+                    let other = self.topology.face_of(twin);
+                    // Compared with the first, so a gentle curve does not go on.
+                    if region[other as usize] == u32::MAX && self.is_flat_between(seed, other) {
+                        region[other as usize] = seed;
+                        members.push(other);
+                    }
+                }
+            }
+            match self.outline(&members, &region) {
+                Some(face) => out.push((seed, face)),
+                None => self.pair(&mut members, &region, &mut out),
+            }
+        }
+        // Faces stay near the triangles they came from, which keeps them together
+        // in memory.
+        out.sort_by_key(|(first, _)| *first);
+        out.into_iter().map(|(_, face)| face).collect()
+    }
+
+    fn smooth(&self, face: u32) -> bool {
+        !self.flat_shaded[face as usize]
+    }
+
+    fn corner_out(&self, corner: u32) -> Corner {
+        Corner {
+            hard: self.hard[self.topology.edge_of(corner) as usize],
+            ..*self.topology.corner(corner)
+        }
+    }
+
+    /// One face for a region, if its vertices are the corners of a single outline.
+    fn outline(&self, members: &[u32], region: &[u32]) -> Option<NewFace> {
+        let topology = self.topology;
+        if members.len() < 3 {
+            return None;
+        }
+        let own = region[members[0] as usize];
+        let mut next: HashMap<u32, u32> = HashMap::with_capacity(members.len() + 2);
+        for &face in members {
+            for corner in topology.mesh.face_range(face) {
+                let inner = self
+                    .beyond(corner)
+                    .is_some_and(|twin| region[topology.face_of(twin) as usize] == own);
+                if !inner && next.insert(topology.vertex(corner), corner).is_some() {
+                    return None;
+                }
+            }
+        }
+        // Without a vertex inside, n corners need n - 2 triangles.
+        if next.len() != members.len() + 2 {
+            return None;
+        }
+        let first = topology.mesh.face_range(members[0]);
+        let start = first
+            .clone()
+            .find(|c| next.get(&topology.vertex(*c)) == Some(c))?;
+        let mut corners = Vec::with_capacity(next.len());
+        let mut at = start;
+        loop {
+            corners.push(at);
+            at = *next.get(&topology.vertex(topology.next(at)))?;
+            if at == start {
+                break;
+            }
+            if corners.len() > next.len() {
+                return None;
+            }
+        }
+        if corners.len() != next.len() {
+            return None;
+        }
+        let points: Vec<Vec3> = corners.iter().map(|c| topology.point(*c)).collect();
+        let straight = (0..points.len()).any(|i| is_straight(&points, i));
+        if straight || !self.is_evenly_mapped(members, &corners, &points) {
+            return None;
+        }
+        Some(NewFace {
+            corners: corners.iter().map(|c| self.corner_out(*c)).collect(),
+            smooth: members.iter().any(|f| self.smooth(*f)),
+        })
+    }
+
+    /// Texture coordinates change evenly over the outline, so it does not matter
+    /// which triangles draw it.
+    fn is_evenly_mapped(&self, members: &[u32], corners: &[u32], points: &[Vec3]) -> bool {
+        if !self.topology.mesh.has_uvs() {
+            return true;
+        }
+        let flat = super::triangulate::flatten(points);
+        let place: HashMap<u32, DVec2> = corners
+            .iter()
+            .zip(&flat)
+            .map(|(c, p)| (self.topology.vertex(*c), *p))
+            .collect();
+        // The map of the largest triangle must hold for all corners.
+        let size = |face: u32| self.topology.mesh.area_normal(face).length_squared();
+        let largest = *members
+            .iter()
+            .max_by(|a, b| size(**a).total_cmp(&size(**b)))
+            .expect("a member");
+        let range = self.topology.mesh.face_range(largest);
+        let known = [0, 1, 2].map(|i| {
+            let corner = range.start + i;
+            let vertex = self.topology.vertex(corner);
+            (place[&vertex], self.topology.corner(corner).uv.as_dvec2())
+        });
+        let area = (known[1].0 - known[0].0).perp_dot(known[2].0 - known[0].0);
+        if area == 0.0 {
+            return false;
+        }
+        corners.iter().zip(&flat).all(|(corner, p)| {
+            let v = (*p - known[0].0).perp_dot(known[2].0 - known[0].0) / area;
+            let w = (known[1].0 - known[0].0).perp_dot(*p - known[0].0) / area;
+            let uv = known[0].1 * (1.0 - v - w) + known[1].1 * v + known[2].1 * w;
+            uv.distance(self.topology.corner(*corner).uv.as_dvec2()) < 1.0e-4
+        })
+    }
+
+    /// Join the triangles of a region in pairs, the most rectangular ones first.
+    fn pair(&self, members: &mut [u32], region: &[u32], out: &mut Vec<(u32, NewFace)>) {
+        let topology = self.topology;
+        let own = region[members[0] as usize];
+        let mut choices: Vec<(f64, u32, u32)> = Vec::new();
+        for &face in members.iter() {
+            for corner in topology.mesh.face_range(face) {
+                let Some(twin) = self.beyond(corner).filter(|t| *t > corner) else {
+                    continue;
+                };
+                if region[topology.face_of(twin) as usize] != own {
+                    continue;
+                }
+                let points = self.around(corner, twin).map(|c| topology.point(c));
+                if let Some(skew) = skew(&points) {
+                    choices.push((skew, corner, twin));
+                }
+            }
+        }
+        // Equally good choices keep the pairs that were written one after the other.
+        choices.sort_unstable_by(|a, b| {
+            let near = |(_, a, b): &(f64, u32, u32)| (b / 3 - a / 3, *a);
+            let rough = |skew: f64| (skew * 1.0e3).round();
+            rough(a.0)
+                .total_cmp(&rough(b.0))
+                .then_with(|| near(a).cmp(&near(b)))
+        });
+        let mut used = std::collections::HashSet::new();
+        for (_, corner, twin) in choices {
+            let (a, b) = (topology.face_of(corner), topology.face_of(twin));
+            if used.contains(&a) || used.contains(&b) {
+                continue;
+            }
+            used.extend([a, b]);
+            let corners = self.around(corner, twin);
+            let face = NewFace {
+                corners: corners.iter().map(|c| self.corner_out(*c)).collect(),
+                smooth: self.smooth(a) || self.smooth(b),
+            };
+            out.push((a.min(b), face));
+        }
+        for &face in members.iter().filter(|f| !used.contains(*f)) {
+            let range = topology.mesh.face_range(face);
+            let face_out = NewFace {
+                corners: range.map(|c| self.corner_out(c)).collect(),
+                smooth: self.smooth(face),
+            };
+            out.push((face, face_out));
+        }
+    }
+
+    /// Corners of the quad made of the two triangles at an edge.
+    fn around(&self, corner: u32, twin: u32) -> [u32; 4] {
+        let next = |c: u32| self.topology.next(c);
+        [
+            next(corner),
+            next(next(corner)),
+            next(twin),
+            next(next(twin)),
+        ]
+    }
+}
+
+/// Whether an outline goes straight on at a corner, or turns back.
+fn is_straight(points: &[Vec3], i: usize) -> bool {
+    let n = points.len();
+    let to = (points[(i + 1) % n] - points[i]).normalize_or_zero();
+    let from = (points[i] - points[(i + n - 1) % n]).normalize_or_zero();
+    to.cross(from).length() < 5.0e-3
+}
+
+/// How far the angles of a quad are from right ones, or `None` if it is not convex.
+fn skew(points: &[Vec3; 4]) -> Option<f64> {
+    let normal = area_normal(points.iter().copied())
+        .as_dvec3()
+        .try_normalize()?;
+    let mut worst = 0.0f64;
+    for i in 0..4 {
+        let to = (points[(i + 1) % 4] - points[i])
+            .as_dvec3()
+            .try_normalize()?;
+        let from = (points[(i + 3) % 4] - points[i])
+            .as_dvec3()
+            .try_normalize()?;
+        if to.cross(from).dot(normal) < 0.05 {
+            return None;
+        }
+        worst = worst.max(to.dot(from).abs());
+    }
+    Some(worst)
+}

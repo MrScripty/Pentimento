@@ -461,7 +461,7 @@ impl Hasher for CellHasher {
     }
 }
 
-fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
+pub(crate) fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for p in input {

@@ -10,9 +10,9 @@ use std::collections::BinaryHeap;
 use crate::surface_mesh::{NO_FACE, SurfaceMesh};
 
 /// Empty texels around each chart: a filtering gutter on both sides.
-const PADDING: f32 = 5.0;
+pub(crate) const PADDING: f32 = 5.0;
 /// Successively narrower limits on how far a chart may bend from its axis.
-const CHART_BENDS: [f32; 4] = [0.7, 0.87, 0.96, 2.0];
+pub(crate) const CHART_BENDS: [f32; 4] = [0.7, 0.87, 0.96, 2.0];
 
 /// UVs for every triangle corner, plus the chart each triangle belongs to.
 #[derive(Clone, Debug)]
@@ -122,11 +122,11 @@ pub fn unwrap(mesh: &SurfaceMesh, width: u32, height: u32) -> Option<Unwrap> {
     Some(result)
 }
 
-struct Chart {
+pub(crate) struct Chart {
     faces: Vec<u32>,
-    corners: Vec<[Vec2; 3]>,
-    size: Vec2,
-    offset: Vec2,
+    pub corners: Vec<[Vec2; 3]>,
+    pub size: Vec2,
+    pub offset: Vec2,
 }
 
 impl Chart {
@@ -141,13 +141,18 @@ impl Chart {
             .sum::<Vec3>()
             .normalize_or(fallback.normalize_or(Vec3::Y));
         let (x, y) = axis.any_orthonormal_pair();
-        let mut corners: Vec<[Vec2; 3]> = faces
+        let corners = faces
             .iter()
             .map(|&f| {
                 mesh.face_positions(f)
                     .map(|p| Vec2::new(p.dot(x), p.dot(y)))
             })
             .collect();
+        Self::lying(faces, corners)
+    }
+
+    /// Turn a flat chart to the tightest rectangle.
+    pub fn lying(faces: Vec<u32>, mut corners: Vec<[Vec2; 3]>) -> Self {
         let bounds = |turn: Vec2| {
             let (mut min, mut max) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
             for p in corners.iter().flatten() {
@@ -192,10 +197,10 @@ impl Chart {
         }
     }
 
-    fn folds_over_itself(&self) -> bool {
+    pub fn folds_over_itself(&self) -> bool {
         const GRID: u32 = 192;
         let extent = self.size.max_element();
-        if self.faces.len() < 2 || !(extent > 0.0) {
+        if self.corners.len() < 2 || !(extent > 0.0) {
             return false;
         }
         let scale = GRID as f32 / extent;
@@ -246,7 +251,7 @@ fn grow(
 }
 
 /// Shelf-pack at the largest scale that fits. Returns texels per mesh unit.
-fn pack(charts: &mut [Chart], width: f32, height: f32) -> Option<f32> {
+pub(crate) fn pack(charts: &mut [Chart], width: f32, height: f32) -> Option<f32> {
     let mut order: Vec<usize> = (0..charts.len()).collect();
     order.sort_by(|&a, &b| {
         charts[b]
@@ -302,7 +307,12 @@ fn pack(charts: &mut [Chart], width: f32, height: f32) -> Option<f32> {
 }
 
 /// Visit texels whose centre is clearly inside, ignoring shared borders.
-fn rasterize_interior(corners: [Vec2; 3], width: u32, height: u32, mut visit: impl FnMut(usize)) {
+pub(crate) fn rasterize_interior(
+    corners: [Vec2; 3],
+    width: u32,
+    height: u32,
+    mut visit: impl FnMut(usize),
+) {
     let [a, b, c] = corners.map(|p| p.as_dvec2());
     let area = (b - a).perp_dot(c - a);
     if area == 0.0 || !area.is_finite() {

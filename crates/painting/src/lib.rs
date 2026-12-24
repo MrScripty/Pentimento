@@ -27,6 +27,7 @@ pub mod mesh_surface;
 pub mod pipeline;
 pub mod pixel_codec;
 pub mod pixel_filter;
+pub mod poly_mesh;
 pub mod preview;
 pub mod projection;
 pub mod projection_target;
