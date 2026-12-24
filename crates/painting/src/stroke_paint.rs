@@ -152,7 +152,7 @@ pub struct StrokePaint {
     slots: Vec<u32>,
     blocks: Vec<Block>,
     /// One brush memory for each mirrored copy of the brush.
-    copies: Vec<BrushGrid>,
+    copies: Vec<Carried>,
     source: BrushGrid,
     blurred: BrushGrid,
 }
@@ -244,7 +244,7 @@ impl StrokePaint {
             return;
         }
         while self.copies.len() <= copy {
-            self.copies.push(BrushGrid::default());
+            self.copies.push(Carried::default());
         }
         match self.style.effect {
             BrushEffect::Paint => self.lay(target, texels, flow * color[3], |_| {
@@ -370,20 +370,39 @@ impl StrokePaint {
         }
     }
 
+    /// Most places along the way between two dabs that a smudge looks at.
+    const SMUDGE_STEPS: usize = 16;
+
     fn smudge(&mut self, target: &mut TiledSurface, texels: &[BrushTexel], flow: f32, copy: usize) {
         let mut carried = std::mem::take(&mut self.copies[copy]);
-        if !carried.is_empty() {
+        if !carried.paint.is_empty() {
             let strength = self.style.opacity * flow;
+            let moved = carried.moved(texels);
+            // The brush drags paint all the way between two dabs. Dropping it at
+            // the dabs alone would leave a row of copies of any thin detail.
+            let cells = moved.length() * carried.paint.size as f32 * 0.5;
+            let steps = (cells.ceil() as usize).clamp(1, Self::SMUDGE_STEPS);
             self.rework(target, texels, |p, t| {
-                let Some(c) = carried.sample(t.position) else {
+                let (mut sum, mut count) = ([0.0; 4], 0.0);
+                for step in 0..steps {
+                    let part = (step as f32 + 0.5) / steps as f32 - 0.5;
+                    if let Some(c) = carried.paint.sample(t.position + moved * part) {
+                        count += 1.0;
+                        for i in 0..4 {
+                            sum[i] += c[i];
+                        }
+                    }
+                }
+                if count == 0.0 {
                     return p;
-                };
+                }
                 let k = strength * t.coverage;
-                std::array::from_fn(|i| p[i] + (c[i] - p[i]) * k)
+                std::array::from_fn(|i| p[i] + (sum[i] / count - p[i]) * k)
             });
         }
         let pixels = target.surface().pixels();
-        carried.gather(texels, |i| pixels[i as usize]);
+        carried.paint.gather(texels, |i| pixels[i as usize]);
+        carried.remember(texels);
         self.copies[copy] = carried;
     }
 
@@ -556,6 +575,44 @@ fn mark(target: &mut TiledSurface, texel: u32, marked: &mut u32) {
     if *marked != tile {
         *marked = tile;
         target.mark_dirty(x, y);
+    }
+}
+
+/// Paint a smudging brush took up at its last dab.
+#[derive(Clone, Default)]
+struct Carried {
+    paint: BrushGrid,
+    /// Where some of the texels lay on the brush, in the order of their index.
+    places: Vec<(u32, Vec2)>,
+}
+
+impl Carried {
+    /// Texels remembered: a fixed choice of indices, so that two overlapping
+    /// dabs remember the same ones.
+    fn marks(texels: &[BrushTexel]) -> impl Iterator<Item = &BrushTexel> {
+        let one_in = (texels.len() / 256).max(1).next_power_of_two() as u32;
+        texels
+            .iter()
+            .filter(move |t| (t.index.wrapping_mul(0x9E37_79B1) >> 16).is_multiple_of(one_in))
+    }
+
+    fn remember(&mut self, texels: &[BrushTexel]) {
+        self.places.clear();
+        self.places
+            .extend(Self::marks(texels).map(|t| (t.index, t.position)));
+        self.places.sort_unstable_by_key(|(index, _)| *index);
+    }
+
+    /// How far the brush went since, in radii and along its own axes.
+    fn moved(&self, texels: &[BrushTexel]) -> Vec2 {
+        let (mut sum, mut count) = (Vec2::ZERO, 0.0);
+        for t in Self::marks(texels) {
+            if let Ok(at) = self.places.binary_search_by_key(&t.index, |(i, _)| *i) {
+                sum += self.places[at].1 - t.position;
+                count += 1.0;
+            }
+        }
+        if count > 0.0 { sum / count } else { Vec2::ZERO }
     }
 }
 
@@ -897,6 +954,26 @@ mod tests {
         assert!(at(&target, 45, 40)[0] > 0.3, "{:?}", at(&target, 45, 40));
         assert_eq!(at(&target, 45, 10), [0.0, 0.0, 1.0, 1.0]);
         assert!(valid(&target));
+    }
+
+    #[test]
+    fn smudge_leaves_no_row_of_copies_of_a_thin_line() {
+        let mut target = surface(|x, _| {
+            let v = if (30..33).contains(&x) { 1.0 } else { 0.0 };
+            [v, v, v, 1.0]
+        });
+        let mut paint = stroke(BrushEffect::Smudge, 1.0);
+        // Steps of twice the width of the line.
+        for i in 0..8 {
+            let texels = disc(24.0 + i as f32 * 6.0, 40.0, 24.0);
+            paint.dab(&mut target, &texels, [0.0; 4], 0.8, 0, &[]);
+        }
+        // The line spreads into one hump. Every further rise is another copy.
+        let trail: Vec<f32> = (34..SIZE).map(|x| at(&target, x, 40)[0]).collect();
+        let peak = trail.iter().copied().fold(0.0, f32::max);
+        assert!(peak > 0.05, "nothing was dragged: {trail:?}");
+        let rises: f32 = trail.windows(2).map(|w| (w[1] - w[0]).max(0.0)).sum();
+        assert!(rises - peak < 0.02, "copies of the line: {trail:?}");
     }
 
     #[test]

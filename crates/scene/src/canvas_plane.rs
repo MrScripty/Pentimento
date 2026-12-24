@@ -20,7 +20,7 @@ use crate::selection::{Selectable, Selected};
 /// Component marking an entity as a paintable canvas plane.
 ///
 /// A canvas is a drawing in front of the scene, not part of it: no shadows.
-#[derive(Component)]
+#[derive(Component, Clone)]
 #[require(bevy::light::NotShadowCaster)]
 pub struct CanvasPlane {
     /// Unique ID for this plane (used in StrokeHeader.space_id)
@@ -63,6 +63,26 @@ impl CanvasPlane {
             paint_camera_pos: None,
             paint_camera_target: None,
         }
+    }
+
+    /// Return the camera to where this canvas was laid out. The view keeps
+    /// turning about something as far away as before, not about the canvas.
+    pub(crate) fn show_in(&self, orbit: &mut OrbitCamera) {
+        let (Some(position), Some(center)) = (self.paint_camera_pos, self.paint_camera_target)
+        else {
+            return;
+        };
+        let to_canvas = (center - position).length();
+        let Some(forward) = (center - position).try_normalize() else {
+            return;
+        };
+        orbit.distance = (orbit.target - position)
+            .dot(forward)
+            .min(orbit.max_distance)
+            .max(to_canvas);
+        orbit.target = position + forward * orbit.distance;
+        orbit.yaw = (-forward.x).atan2(-forward.z);
+        orbit.pitch = (-forward.y).clamp(-1.0, 1.0).asin();
     }
 }
 
@@ -362,23 +382,8 @@ pub(crate) fn handle_canvas_plane_events(
                     } else if !was_locked && active_plane.camera_locked {
                         // When locking, restore camera to paint position and activate paint mode
                         if let Ok(canvas_plane) = canvas_query.get(plane_entity) {
-                            if let (Some(cam_pos), Some(cam_target)) = (
-                                canvas_plane.paint_camera_pos,
-                                canvas_plane.paint_camera_target,
-                            ) {
-                                // Update OrbitCamera to match stored position
-                                for mut orbit in orbit_camera_query.iter_mut() {
-                                    orbit.target = cam_target;
-                                    // Calculate distance, yaw, pitch from position
-                                    let offset = cam_pos - cam_target;
-                                    orbit.distance = offset.length();
-                                    orbit.yaw = offset.x.atan2(offset.z);
-                                    orbit.pitch = (offset.y / orbit.distance).asin();
-                                    info!(
-                                        "Restored camera: distance={}, yaw={}, pitch={}",
-                                        orbit.distance, orbit.yaw, orbit.pitch
-                                    );
-                                }
+                            for mut orbit in orbit_camera_query.iter_mut() {
+                                canvas_plane.show_in(&mut orbit);
                             }
                         }
                         paint_mode.active = true;

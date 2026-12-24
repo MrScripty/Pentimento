@@ -2054,7 +2054,7 @@ fn shared_layers_actual_color_order_erase_and_display_history() {
 }
 
 #[test]
-fn shared_layers_actual_two_receiver_global_history_limit_and_new_commit_redo() {
+fn shared_layers_actual_two_receiver_history_limit_and_redo_of_each_object() {
     let mut f = Fixture::new_with_projection(true);
     f.enable_layers();
     for i in 0..80 {
@@ -2093,8 +2093,8 @@ fn shared_layers_actual_two_receiver_global_history_limit_and_new_commit_redo() 
             .world()
             .resource::<MeshPaintingResource>()
             .redo_count(44),
-        0,
-        "new accepted edit clears global UV redo"
+        1,
+        "an edit of one object keeps the redo of another"
     );
 }
 
@@ -2328,14 +2328,12 @@ fn shared_layers_actual_migration_refuses_external_original_direct_and_projectio
 #[test]
 fn shared_layers_actual_migration_keeps_both_legacy_direct_and_projection_authoring() {
     let mut f = Fixture::new_with_projection(true);
-    f.direct();
-    f.gesture();
+    // Painting on the object by hand gives it layers at once, unlike old files.
+    shared_dispatch_public_start(&mut f, true);
+    shared_dispatch_public_end(&mut f, true);
     f.settle();
     let direct = f.raw();
-    f.command(PaintCommand::SetTarget {
-        target: PaintTarget::Canvas,
-    });
-    f.settle();
+    assert!(direct.iter().any(|p| p[3] > 0.));
     f.command(PaintCommand::SetBrushColor {
         color: [1., 0., 0., 1.],
     });
@@ -3077,7 +3075,8 @@ fn shared_masks_actual_direct_strokes_scalar_history_erase_cancel_noop_and_reope
             .world()
             .resource::<MeshPaintingResource>()
             .pending_history_bytes(),
-        64 * 64 * 16
+        // What was there before, and the paint laid since.
+        64 * 64 * 16 * 2
     );
     f.command(PaintCommand::CancelStroke);
     f.batch(vec![button(f.window, false)]);
@@ -3516,7 +3515,7 @@ fn shared_masks_actual_external_display_conflict_keeps_foreign_pixels_and_refuse
 }
 
 #[test]
-fn shared_masks_actual_mixed_receiver_history_cap_and_global_redo_invalidation() {
+fn shared_masks_actual_mixed_receiver_history_cap_and_redo_of_each_object() {
     let mut f = mask_fixture();
     for i in 0..80 {
         f.uv(UvLayerCommand::MaskEnabled {
@@ -3566,7 +3565,7 @@ fn shared_masks_actual_mixed_receiver_history_cap_and_global_redo_invalidation()
             .world()
             .resource::<MeshPaintingResource>()
             .redo_count(44),
-        0
+        1
     );
 }
 
@@ -3773,23 +3772,11 @@ fn egui_widgets_restore_real_directuv_pixels_and_redo_via_shared_backend() {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Undo surface stroke",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert!(same(&before, &f.raw()));
     assert_eq!(counts(&f), (0, 1));
     snapshot = egui_snapshot(&mut f);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Redo surface stroke",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert!(same(&accepted, &f.raw()));
     assert_eq!(counts(&f), (1, 0));
 }
@@ -3859,22 +3846,10 @@ fn egui_hex_color_reaches_real_directuv_stroke_and_history_restores_pixels() {
     let painted = f.image();
     assert_ne!(painted, before, "must paint real mesh image pixels");
     snapshot = egui_snapshot(&mut f);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Undo surface stroke",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert_eq!(f.image(), before);
     snapshot = egui_snapshot(&mut f);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Redo surface stroke",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert_eq!(f.image(), painted);
     assert_eq!(counts(&f), (1, 0));
 }
@@ -3896,27 +3871,15 @@ fn egui_uv_mask_controls_roundtrip_actual_document_and_composited_image() {
     assert!(masked.layers[0].mask.is_some());
     let pixels_masked = f.image();
     snapshot = egui_snapshot(&mut f);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Undo UV layer edit",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert_eq!(f.layers(), before);
     assert_eq!(f.image(), pixels_before);
     snapshot = egui_snapshot(&mut f);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Redo UV layer edit",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert_eq!(f.layers(), masked);
     assert_eq!(f.image(), pixels_masked);
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Paint mask");
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Mask");
     assert_eq!(
         f.layers().layers[0].meta.paint_target,
         painting::uv_layers::UvPaintTarget::Mask
@@ -3956,13 +3919,7 @@ fn egui_cancel_live_uv_preview_during_canvas_stroke_preserves_source_owner() {
             .unwrap()
             .projection_preview
     );
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Cancel UV preview",
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Discard preview");
     assert!(!f.app.world().resource::<ProjectionMode>().live_projection);
     assert_eq!(f.raw(), raw_before);
     assert_eq!(f.layers(), document_before);
@@ -3989,20 +3946,25 @@ fn egui_sculpt_settings_during_active_stroke_preserve_cancel_and_history_ownersh
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
     assert!(snapshot.sculpt_history.active);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Flatten");
+    // The panels lock during a stroke; commands from elsewhere still arrive.
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    let sculpt = |f: &mut Fixture, command| {
+        crate::render::dispatch_ui_commands(f.app.world_mut(), [UiToBevy::SculptCommand(command)]);
+        f.settle();
+    };
+    sculpt(
+        &mut f,
+        pentimento_ipc::SculptCommand::SetTool {
+            tool: pentimento_ipc::SculptTool::Flatten,
+        },
+    );
     snapshot = egui_snapshot(&mut f);
     assert_eq!(
         snapshot.sculpt.as_ref().unwrap().tool,
         pentimento_ipc::SculptTool::Flatten
     );
     assert!(snapshot.sculpt_history.active);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        "Undo sculpt stroke",
-    );
+    sculpt(&mut f, pentimento_ipc::SculptCommand::Undo);
     assert_eq!(sculpt_counts(&mut f), (1, 0));
     f.app.world_mut().write_message(SculptEvent::StrokeCancel);
     f.settle();
@@ -4057,13 +4019,14 @@ fn egui_actual_panel_regions_capture_stationary_press_and_drag_origin() {
 fn egui_widgets_select_and_remove_the_real_uv_mask() {
     let mut f = Fixture::new();
     f.enable_layers();
+    f.direct();
     let layer = f.layers().layers[0].meta.id;
     f.uv(UvLayerCommand::AddMask { layer_id: layer });
     let ctx = pentimento_egui_ui::egui::Context::default();
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Paint mask");
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Mask");
     assert_eq!(
         f.layers().layers[0].meta.paint_target,
         painting::uv_layers::UvPaintTarget::Mask
@@ -4157,7 +4120,6 @@ fn egui_rename_field(f: &mut Fixture, direct: bool) -> pentimento_egui_ui::egui:
             .name
             .clone()
     } else {
-        egui_click(f, &ctx, &mut snapshot, &mut runtime, "Canvas layers");
         snapshot.layers[0].name.clone()
     };
     egui_frame(&ctx, &mut snapshot, &mut runtime, vec![]);
@@ -4527,7 +4489,6 @@ fn egui_sculpt_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(f);
-    egui_click(f, &ctx, &mut snapshot, &mut runtime, "Saved brushes");
     fn text(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
         match shape {
             egui::epaint::Shape::Text(t) if t.galley.text() == label => {
@@ -4541,7 +4502,7 @@ fn egui_sculpt_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
     let point = output
         .shapes
         .iter()
-        .find_map(|s| text(&s.shape, "Sculpt preset name"))
+        .find_map(|s| text(&s.shape, "Brush name"))
         .expect("actual Sculpt saved-brush TextEdit");
     egui_frame(
         &ctx,

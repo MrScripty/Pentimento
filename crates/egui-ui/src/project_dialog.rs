@@ -133,8 +133,8 @@ pub(crate) fn show(
         ui.heading(format!("{} project",dialog.operation.label()));
         ui.label(match dialog.operation {
             Operation::New=>"Create an empty project? Unsaved changes and all local Undo/Redo history will be discarded. Existing files remain on disk.",
-            Operation::Save=>"Save editable geometry and paint layers to a local .pentimento.json file.",
-            Operation::Open=>"Open a local .pentimento.json file and replace this document. Undo history starts fresh; live projection opens paused.",
+            Operation::Save=>"Save editable geometry and paint layers to a local .pentimento file.",
+            Operation::Open=>"Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.",
         });
         if dialog.operation!=Operation::New {
             ui.label("Absolute local file path");

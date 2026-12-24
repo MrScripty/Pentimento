@@ -45,10 +45,10 @@
 <div class="project-backdrop" data-ui-region="project-dialog">
     <div bind:this={dialog} class="project-dialog" role="dialog" aria-modal="true" aria-labelledby="project-title" tabindex="-1" onkeydown={keyboard}>
         <h2 id="project-title">{operation === 'New' ? 'New project' : operation === 'Save' ? 'Save project' : 'Open project'}</h2>
-        <p>{operation === 'New' ? 'Create an empty project? Any unsaved changes and all local Undo/Redo history will be discarded. Existing project files will remain on disk.' : operation === 'Save' ? 'Save editable geometry and paint layers to a local .pentimento.json file.' : 'Open a local .pentimento.json file and replace this document. Undo history starts fresh; live projection opens paused.'}</p>
+        <p>{operation === 'New' ? 'Create an empty project? Any unsaved changes and all local Undo/Redo history will be discarded. Existing project files will remain on disk.' : operation === 'Save' ? 'Save editable geometry and paint layers to a local .pentimento file.' : 'Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.'}</p>
         <form onsubmit={submit}>
             {#if operation!=='New'}<label for="project-path">Absolute local file path</label>
-            <input id="project-path" bind:this={input} bind:value={path} placeholder="/home/me/artwork.pentimento.json" required disabled={pending} />{/if}
+            <input id="project-path" bind:this={input} bind:value={path} placeholder="/home/me/artwork.pentimento" required disabled={pending} />{/if}
             {#if error}<p role="alert" class="error">{error}</p>{/if}
             <div class="actions">
                 <button type="button" onclick={onclose} disabled={pending}>Cancel</button>

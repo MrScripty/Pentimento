@@ -770,11 +770,27 @@ impl MeshPaintingResource {
                 &style,
             );
             match result {
-                Ok(true) => {
-                    self.discard_uv_redo(id);
-                    self.trim_shared_history(id);
+                Ok(changed) => {
+                    // A mask keeps one value of each color laid on it, and the
+                    // working texels must show what the layer holds.
+                    if active.target == UvPaintTarget::Mask {
+                        let layer = self.uv_layers[&id].active();
+                        let width = active.dimensions.0;
+                        let pixels = surface.atlas.surface_mut().pixels_mut();
+                        for block in &blocks {
+                            for y in block.y..block.y + block.height {
+                                let start = (y * width + block.x) as usize;
+                                for i in start..start + block.width as usize {
+                                    pixels[i] = layer.working_pixel(i);
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        self.discard_uv_redo(id);
+                        self.trim_shared_history(id);
+                    }
                 }
-                Ok(false) => {}
                 Err(error) => {
                     warn!("3D stroke was not kept: {error}");
                     restore(surface);

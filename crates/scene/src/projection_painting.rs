@@ -497,6 +497,18 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         resolution: context_base.2,
     };
     world.init_resource::<SurfaceCache>();
+    // The canvas paints every object it covers. Ready them before their geometry
+    // is pinned, since that can rearrange their UVs.
+    if world
+        .get_resource::<PendingUvApplies>()
+        .is_none_or(|p| p.0.is_empty())
+        && !world
+            .get_resource::<LiveUvPreview>()
+            .is_some_and(|p| p.active())
+        && world.contains_resource::<ProjectionTargets>()
+    {
+        prepare_targets(world, true);
+    }
     let mut query = world.query_filtered::<(
         Entity,
         &Mesh3d,
@@ -841,8 +853,17 @@ type NewProjectionMeshes<'w, 's> = Query<
         &'static MeshMaterial3d<StandardMaterial>,
         PaintStorage,
     ),
-    (Without<ProjectionTarget>, Without<CanvasPlane>),
+    (Without<ProjectionTarget>, Without<CanvasPlane>, Paintable),
 >;
+
+/// Scenery cannot be selected. It hides what lies behind it, but takes no paint
+/// from the canvas, just as strokes in 3D leave it alone.
+#[cfg(all(feature = "selection", feature = "mesh_painting"))]
+type Paintable = Or<(With<crate::Selectable>, With<crate::PaintableMesh>)>;
+#[cfg(all(feature = "selection", not(feature = "mesh_painting")))]
+type Paintable = With<crate::Selectable>;
+#[cfg(not(feature = "selection"))]
+type Paintable = ();
 
 fn register_projection_targets(
     mut commands: Commands,
@@ -926,6 +947,12 @@ fn prepare_projection_targets(
     {
         wanted = false;
     }
+    prepare_targets(world, wanted);
+}
+
+/// Give every visible object that can take projected paint an atlas for it if
+/// `wanted`, and in any case those that hold some already.
+fn prepare_targets(world: &mut World, wanted: bool) {
     let mut query = world.query_filtered::<(
         Entity,
         Ref<ProjectionTarget>,
@@ -1352,9 +1379,11 @@ fn live_projection_system(
         targets.sessions.insert(plane.plane_id, session);
         return;
     }
-    // A layered receiver takes the projection alone, into its own document.
+    // A live preview shows on the selected object alone.
     #[cfg(feature = "mesh_painting")]
-    let only = shared_target.map(|(entity, _)| entity);
+    let only = shared_target
+        .map(|(entity, _)| entity)
+        .filter(|_| !explicitly_requested);
     #[cfg(not(feature = "mesh_painting"))]
     let only: Option<Entity> = None;
     // Drop the shared references held by layers so that updates happen in place.
@@ -1511,51 +1540,65 @@ fn live_projection_system(
                     });
                 }
             }
-            return;
         }
-        for _ in 0..explicit_count {
-            let result = layer
-                .get(&entity)
-                .ok_or_else(|| {
-                    "The selected UV receiver has no visible projection coverage".to_string()
-                })
-                .and_then(|pixels| shared.as_mut().unwrap().project_uv_layer(id, pixels));
-            if let Err(message) = result {
-                if let Some(p) = paint_mode.as_mut() {
-                    p.target_notice = Some(message.clone());
-                }
-                if let Some(out) = outbound.as_mut() {
-                    out.send(pentimento_ipc::BevyToUi::Error {
-                        code: "uv_projection_rejected".into(),
-                        message,
-                    });
+    }
+    // Every layered object the canvas covers takes it on its active layer.
+    #[cfg(feature = "mesh_painting")]
+    if explicitly_requested && let Some(shared) = shared.as_mut() {
+        let mut covered: Vec<_> = layer
+            .iter()
+            .filter(|(entity, pixels)| {
+                // A preview was committed above.
+                !(preview_active && shared_target.is_some_and(|(e, _)| e == **entity))
+                    && pixels.iter().any(|p| p[3] > 0.0)
+            })
+            .map(|(entity, pixels)| (*entity, shared.shared_id_for_entity(*entity), pixels))
+            .collect();
+        covered.sort_unstable_by_key(|(entity, ..)| entity.to_bits());
+        let mut refused = Vec::new();
+        for &(entity, id, pixels) in &covered {
+            let Some(id) = id else { continue };
+            for _ in 0..explicit_count {
+                if let Err(message) = shared.project_uv_layer(id, pixels) {
+                    refused.push((entity, message));
+                    break;
                 }
             }
         }
-        return;
-    }
-    #[cfg(feature = "mesh_painting")]
-    let layer: HashMap<_, _> = {
-        let reached = layer.len();
-        let layer: HashMap<_, _> = layer
-            .into_iter()
-            .filter(|(e, _)| {
-                shared
-                    .as_ref()
-                    .is_none_or(|r| r.shared_id_for_entity(*e).is_none())
-            })
-            .collect();
-        let skipped = reached - layer.len();
-        if explicitly_requested
-            && skipped > 0
-            && let Some(p) = paint_mode.as_mut()
-        {
-            p.target_notice = Some(format!(
-                "{skipped} object(s) with UV layers were not changed. Choose one as the paint receiver to project onto its active layer."
-            ));
+        let message = if covered.is_empty() && !preview_active {
+            Some("The canvas has no paint in front of an object.".to_string())
+        } else if let [(_, message)] = &refused[..] {
+            Some(message.clone())
+        } else if let [(_, message), ..] = &refused[..] {
+            Some(format!(
+                "{} objects were not painted: {message}",
+                refused.len()
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            if let Some(p) = paint_mode.as_mut() {
+                p.target_notice = Some(message.clone());
+            }
+            if let Some(out) = outbound.as_mut() {
+                out.send(pentimento_ipc::BevyToUi::Error {
+                    code: "uv_projection_rejected".into(),
+                    message,
+                });
+            }
         }
-        layer
-    };
+    }
+    // The rest keep it as paint of the canvas until they get layers.
+    #[cfg(feature = "mesh_painting")]
+    let layer: HashMap<_, _> = layer
+        .into_iter()
+        .filter(|(e, _)| {
+            shared
+                .as_ref()
+                .is_none_or(|r| r.shared_id_for_entity(*e).is_none())
+        })
+        .collect();
     targets.layers.insert(plane.plane_id, layer);
     for (entity, texels) in updates {
         match texels {

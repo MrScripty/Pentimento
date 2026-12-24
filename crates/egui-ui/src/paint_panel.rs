@@ -311,5 +311,5 @@ fn canvas(
             height: None,
         }));
     }
-    ui.small("Projected paint lands on the active layer of each object the canvas covers.");
+    ui.small("Projected paint lands on the active layer of each object the canvas covers. While painting, only the selected object shows it.");
 }
