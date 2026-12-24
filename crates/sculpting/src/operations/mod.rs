@@ -6,6 +6,7 @@
 
 mod decimate;
 mod filter;
+pub(crate) mod flow;
 mod remesh;
 mod subdivide;
 mod symmetrize;
