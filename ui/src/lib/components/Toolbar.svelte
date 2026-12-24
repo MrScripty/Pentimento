@@ -90,6 +90,14 @@
             event.preventDefault();
             closeMenu();
         }
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat && !projectOperation) {
+            const key = event.key.toLowerCase();
+            const action = key === 's' ? (event.shiftKey ? 'save-as' : 'save') : key === 'o' && !event.shiftKey ? 'open' : null;
+            if (action) {
+                event.preventDefault();
+                handleMenuAction(action);
+            }
+        }
     }
 
     function handleMenuAction(action: string) {
@@ -131,9 +139,9 @@
                 {#if openMenu === 'file'}
                     <div class="dropdown" role="menu" aria-label="File">
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('new')}>New Project</button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('open')}>Open...</button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save')}>Save</button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save-as')}>Save As...</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('open')}>Open...<kbd aria-hidden="true">Ctrl O</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save')}>Save<kbd aria-hidden="true">Ctrl S</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save-as')}>Save As...<kbd aria-hidden="true">Ctrl Shift S</kbd></button>
                         <div class="dropdown-divider"></div>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={mode !== 'Paint'} onclick={() => handleMenuAction('export')}>Export images...</button>
                         {#if project.notice}<p class="project-notice" role="status">{project.notice}</p>{/if}
@@ -153,8 +161,8 @@
                 </button>
                 {#if openMenu === 'edit'}
                     <div class="dropdown" role="menu" aria-label="Edit">
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!canUndo} onclick={() => handleMenuAction('undo')}>Undo</button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!canRedo} onclick={() => handleMenuAction('redo')}>Redo</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!canUndo} onclick={() => handleMenuAction('undo')}>Undo<kbd aria-hidden="true">Ctrl Z</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!canRedo} onclick={() => handleMenuAction('redo')}>Redo<kbd aria-hidden="true">Ctrl Shift Z</kbd></button>
                         <div class="dropdown-divider"></div>
                         <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('cut')}>Cut</button>
                         <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('copy')}>Copy</button>
@@ -177,7 +185,7 @@
                     <div class="dropdown" role="menu" aria-label="View">
                         <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('zoom-in')}>Zoom In</button>
                         <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('zoom-out')}>Zoom Out</button>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('frame')} title="Shortcut: . (period)">Frame Object</button>
+                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('frame')}>Frame Object<kbd aria-hidden="true">.</kbd></button>
                     </div>
                 {/if}
             </div>
@@ -327,7 +335,9 @@
     }
 
     .dropdown-item {
-        display: block;
+        display: flex;
+        align-items: baseline;
+        white-space: nowrap;
         width: 100%;
         padding: 8px 12px;
         background: transparent;
@@ -338,6 +348,13 @@
         cursor: pointer;
         border-radius: 4px;
         transition: background 0.1s;
+    }
+
+    .dropdown-item kbd {
+        margin-left: auto;
+        padding-left: 24px;
+        font: inherit;
+        opacity: 0.55;
     }
 
     .dropdown-item:hover {

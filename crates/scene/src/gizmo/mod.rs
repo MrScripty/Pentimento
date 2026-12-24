@@ -137,6 +137,15 @@ mod tests {
             app.world().resource::<GizmoState>().is_active
         };
         assert!(press(&mut app));
+        // Ctrl+S saves the project instead.
+        app.world_mut().resource_mut::<GizmoState>().confirm();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::KeyS);
+        app.update();
+        assert!(!app.world().resource::<GizmoState>().is_active);
+        assert!(press(&mut app));
         // Entering a brush mode settles a transform in progress.
         app.world_mut().resource_mut::<crate::PaintMode>().active = true;
         assert!(!press(&mut app));

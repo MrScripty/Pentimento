@@ -40,7 +40,7 @@
             {#if painting}
                 <ToolStrip label="Paint tools" tools={studio.catalog.paint_tools} chosen={studio.paint!.tools.tool} disabled={studio.painting} onselect={tool => paintWith({ SelectTool: { tool } })} />
             {:else}
-                <ToolStrip label="Sculpt tools" tools={studio.catalog.sculpt_tools} chosen={studio.sculpt!.tool} disabled={studio.sculpting} onselect={tool => sculptWith({ SetTool: { tool } })} />
+                <ToolStrip label="Sculpt tools" tools={studio.catalog.sculpt_tools} chosen={studio.sculpt!.tool} disabled={!!studio.mesh?.busy} onselect={tool => sculptWith({ SetTool: { tool } })} />
             {/if}
             <aside class="dock interactive" data-ui-region="dock" aria-label={painting ? 'Paint controls' : 'Sculpt controls'}>
                 {#if painting}

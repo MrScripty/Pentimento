@@ -25,9 +25,6 @@ const PINCH_RATE: f32 = 0.25;
 const FLATTEN_RATE: f32 = 0.6;
 /// Clay also levels while it builds up.
 const CLAY_RATE: f32 = 0.8;
-/// Clay has its full height where the influence is above the inverse of this, which
-/// gives it a flat top.
-const CLAY_PLATEAU: f32 = 3.0;
 /// Clay raises hollows up to this many times as fast as level surface.
 const CLAY_FILL: f32 = 3.0;
 /// Height of a full-strength layer, as a fraction of the radius.
@@ -223,17 +220,28 @@ pub(crate) fn displace(
         DeformationType::Clay | DeformationType::ClayStrips => {
             let (center, normal) = area_plane(samples, dab);
             let rise = dab.displacement();
-            // Strips are flat already.
-            let plateau = match tool {
-                DeformationType::Clay => CLAY_PLATEAU,
-                _ => 1.0,
+            // The plane rises during the dab as well, by this much.
+            let (sum, squares) = samples.iter().fold((0.0, 0.0), |(sum, squares), s| {
+                let weight = f64::from(s.weight);
+                (sum + weight, squares + weight * weight)
+            });
+            let plane_rise = match sum > 0.0 {
+                true => rise * (squares / sum) as f32,
+                false => 0.0,
             };
             each(&|s| {
-                let weight = (s.weight * plateau).min(1.0);
-                let level = (center - s.position).dot(normal) * dab.fraction(CLAY_RATE, weight);
+                let covered = dab.fraction(CLAY_RATE, s.weight);
+                // Rising and leveling act at the same time. This ratio solves both
+                // together, so many small dabs do the same as a few large ones.
+                let pace = -(1.0 - covered).ln();
+                let share = if pace > 1.0e-4 { covered / pace } else { 1.0 };
+                let level = (center - s.position).dot(normal) * covered;
+                let ahead = (rise * s.weight - plane_rise) * share;
                 // Hollows rise faster. What sticks out waits for the rest.
-                let height = (rise * weight + level) * rise.signum();
-                let height = height.clamp(0.0, rise.abs() * CLAY_FILL) * rise.signum();
+                let height = (plane_rise + ahead + level) * rise.signum();
+                // Fading with the brush, so that its rim leaves no step.
+                let limit = rise.abs() * CLAY_FILL * s.weight;
+                let height = height.clamp(0.0, limit) * rise.signum();
                 s.position + normal * height
             })
         }

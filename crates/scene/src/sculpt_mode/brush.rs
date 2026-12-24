@@ -489,9 +489,10 @@ pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
     let Some(state) = world.get_resource::<SculptState>().filter(|s| s.active) else {
         return;
     };
+    // A running stroke keeps its own settings; these are for the next one.
     let (radius, free) = (
         state.brush_radius,
-        state.current_stroke_id.is_none() && state.adjust_mode == BrushAdjustMode::None,
+        state.adjust_mode == BrushAdjustMode::None,
     );
     let blocked = world.get_resource::<crate::FrontendInputBlockState>();
     let blocked = blocked.is_some_and(|blocks| blocks.blocks_keyboard());

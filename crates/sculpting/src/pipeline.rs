@@ -109,6 +109,8 @@ impl SculptSnapshot {
 /// Step along the surface toward the neighbor mean after each Inflate dab. It
 /// spreads the vertices over the growing surface, which would fold otherwise.
 const INFLATE_RELAX: f32 = 0.5;
+/// Part of the radius over which the direction of a stroke is averaged.
+const HEADING_LENGTH: f32 = 0.5;
 /// Cosine of the largest angle between a face and the surface around its corners
 /// after swelling. Every edge folded by more than 120 degrees has a face beyond it;
 /// the corners of a box do not.
@@ -144,6 +146,8 @@ struct ActiveStroke {
     touched: BTreeSet<ChunkId>,
     chunks_split: usize,
     last_dab: Option<Vec3>,
+    /// Recent movement; older movement counts less.
+    heading: Vec3,
     /// Length of the stroke up to the last dab.
     travelled: f32,
     /// The vertices picked up by an anchored tool.
@@ -273,6 +277,7 @@ impl SculptingPipeline {
             touched: BTreeSet::new(),
             chunks_split: 0,
             last_dab: None,
+            heading: Vec3::ZERO,
             travelled: 0.0,
             drag: None,
         });
@@ -396,6 +401,17 @@ impl SculptingPipeline {
         }
     }
 
+    /// Movement over the last part of the radius. The hand and the pixels of the
+    /// screen make single steps wobble, and a square dab would turn with each.
+    fn heading(&self, step: Vec3, radius: f32) -> Vec3 {
+        let before = self.active.as_ref().map_or(Vec3::ZERO, |s| s.heading);
+        let kept = (-step.length() / (HEADING_LENGTH * radius)).exp();
+        match kept.is_finite() {
+            true => before * kept + step,
+            false => step,
+        }
+    }
+
     /// Describe a dab. A stroke that did not move yet has no direction.
     fn dab_info(&self, dab: &DabResult) -> DabInfo {
         let state = self.active.as_ref();
@@ -408,7 +424,7 @@ impl SculptingPipeline {
             radius: dab.radius,
             strength: dab.strength,
             spacing: self.brush_engine.stroke_preset().spacing,
-            direction: step.try_normalize(),
+            direction: self.heading(step, dab.radius).try_normalize(),
             step,
             travelled: state.map_or(0.0, |state| state.travelled),
             frame: [Vec3::ZERO; 2],
@@ -477,8 +493,10 @@ impl SculptingPipeline {
     ) {
         let mut info = self.dab_info(dab);
         let tool = self.stroke_tool();
+        let heading = self.heading(info.step, info.radius);
         if let Some(state) = &mut self.active {
             state.last_dab = Some(dab.position);
+            state.heading = heading;
             state.travelled += info.step.length();
             info.travelled = state.travelled;
         }

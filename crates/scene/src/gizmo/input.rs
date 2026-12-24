@@ -81,8 +81,11 @@ pub(crate) fn handle_gizmo_hotkeys(
         key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
 
     // If not in active operation, check for mode initiation keys
+    let ctrl_held = key_input.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     if !gizmo_state.is_active {
-        if key_input.just_pressed(KeyCode::KeyG) {
+        if ctrl_held {
+            // Ctrl+S saves.
+        } else if key_input.just_pressed(KeyCode::KeyG) {
             // Store original transforms for potential cancel
             gizmo_state.original_transforms = queries.p0().iter().map(|(e, t)| (e, *t)).collect();
             gizmo_state.start_operation(GizmoMode::Translate);

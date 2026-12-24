@@ -546,34 +546,40 @@ fn constant_detail_gives_the_requested_edge_length() {
     assert!((0.025..0.055).contains(&mean), "{mean}");
 }
 
-/// Largest swing of the slope along a stroke, in degrees, away from its ends and
-/// at several distances from its middle. Shading shows it as bands across.
-fn ripple(preset: BrushPreset) -> f32 {
+/// Largest swing of the slope along a stroke, in degrees, on the top and on the
+/// sides of the stroke. Shading shows it as bands across. The path wobbles by the
+/// size of a pixel, like that of any mouse.
+fn ripple(preset: BrushPreset) -> [f32; 2] {
     let radius = preset.radius;
-    let mut mesh = sphere(200);
+    let mut mesh = even_sphere(400);
     let mut pipeline = pipeline(preset, false);
-    let path: Vec<_> = (0..=60)
+    let side = |angle: f32| 0.02 * angle;
+    let path: Vec<_> = (0..=240)
         .map(|step| {
-            let angle = 1.2 * step as f32 / 60.0;
-            let on = Vec3::new(angle.sin(), 0.0, angle.cos());
+            let angle = 1.2 * step as f32 / 240.0;
+            let pixel = |x: f32| (x / 0.0023).round() * 0.0023;
+            let (x, y) = (pixel(angle.sin()), pixel(side(angle)));
+            let on = Vec3::new(x, y, (1.0 - x * x - y * y).sqrt());
             input(on, on)
         })
         .collect();
     stroke(&mut pipeline, &mut mesh, &path, plain());
-    let swings = [0.0, 0.25, 0.5, 0.75].map(|aside| {
-        let step = 0.0125;
-        let heights: Vec<f32> = (0..=32)
+    let swing = |aside: f32| {
+        let step = 0.008;
+        let heights: Vec<f32> = (0..=50)
             .map(|i| {
                 let angle = 0.4 + step * i as f32;
-                let out = Vec3::new(angle.sin(), aside * radius, angle.cos()).normalize();
+                let y = aside * radius + side(angle);
+                let out = Vec3::new(angle.sin(), y, angle.cos()).normalize();
                 mesh.raycast(out * 4.0, -out).unwrap().position.length()
             })
             .collect();
         let slopes = heights.windows(2).map(|h| ((h[1] - h[0]) / step).atan());
         let (low, high) = slopes.fold((f32::MAX, f32::MIN), |(l, h), s| (l.min(s), h.max(s)));
         (high - low).to_degrees()
-    });
-    swings.into_iter().fold(0.0, f32::max)
+    };
+    let worst = |places: [f32; 3]| places.map(swing).into_iter().fold(0.0, f32::max);
+    [worst([0.0, 0.25, 0.5]), worst([0.75, 0.85, 0.95])]
 }
 
 #[test]
@@ -585,8 +591,8 @@ fn strokes_leave_no_bands_across() {
     ];
     let bands = tools.map(|tool| (tool, ripple(preset(tool, 0.2))));
     println!("{bands:?}");
-    // The triangles of the sphere account for about half a degree.
-    assert!(bands.iter().all(|(_, swing)| *swing < 4.0), "{bands:?}");
+    let even = |[top, sides]: [f32; 2]| top < 4.0 && sides < 8.0;
+    assert!(bands.iter().all(|(_, swing)| even(*swing)), "{bands:?}");
 }
 
 #[test]

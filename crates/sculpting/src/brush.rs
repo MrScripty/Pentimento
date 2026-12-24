@@ -167,15 +167,15 @@ impl BrushPreset {
                 ..preset("Draw sharp")
             },
             DeformationType::Clay => Self {
-                hardness: 0.3,
+                hardness: 0.5,
                 autosmooth: 0.2,
                 spacing: 0.1,
                 ..preset("Clay")
             },
             DeformationType::ClayStrips => Self {
-                hardness: 0.7,
+                hardness: 0.6,
                 autosmooth: 0.0,
-                spacing: 0.1,
+                spacing: 0.08,
                 ..preset("Clay strips")
             },
             DeformationType::Layer => Self {

@@ -77,6 +77,11 @@ opt-level = 3
 [profile.dev.package.pentimento-scene]
 opt-level = 2
 
+# Without this, drawing a frame takes longer than sculpting millions of faces. The
+# dependencies are compiled once.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = true
 codegen-units = 1
