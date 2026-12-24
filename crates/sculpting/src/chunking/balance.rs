@@ -13,7 +13,8 @@ pub(crate) struct Rebalanced {
     pub created: Vec<ChunkId>,
 }
 
-/// Rebalance every chunk to the mesh's own sizing configuration.
+/// Rebalance every chunk to the mesh's own sizing configuration. The chunks of a
+/// surface with detail levels stay as they are.
 pub fn rebalance_chunks(mesh: &mut ChunkedMesh) {
     let all: Vec<_> = mesh.chunks.keys().copied().collect();
     let min_faces = mesh.config.min_faces;
@@ -35,6 +36,9 @@ pub(crate) fn rebalance_touched(
         ..mesh.config.clone()
     };
     let mut result = Rebalanced::default();
+    if mesh.levels.is_some() {
+        return result;
+    }
     // New chunk IDs follow processing order, which must be reproducible.
     let mut pending: BTreeSet<_> = touched.into_iter().collect();
     let mut kept = BTreeSet::new();

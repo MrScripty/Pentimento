@@ -14,9 +14,11 @@ mesh and mask controls.
 | `PaintOperations.svelte`, `Card.svelte` | Whole-layer fills, adjustments, texture size and export. |
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
+| `SculptLevels.svelte` | Detail levels of the sculpted object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
 | `ModelOptions.svelte`, `ModelPanel.svelte`, `LastOperation.svelte`, `ModelMenu.svelte` | Mesh edit mode: kind of selection, actions, numbers of the last operation, and menus that keys open at the pointer. |
-| `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
+| `MaterialSection.svelte`, `LightsSection.svelte`, `SurroundingsSection.svelte`, `CameraSection.svelte` | Object mode's dock, composed by `../SidePanel.svelte`. |
+| `Swatch.svelte`, `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
 
 ## Constraints
 - The native host renders this page offscreen and never shows the browser's own
@@ -26,7 +28,7 @@ mesh and mask controls.
 - Greys are neutral on purpose: a tinted interface changes how colors are judged.
 
 ## Invariants
-- Components show `studio`, the renderer's last report, and only send commands.
+- Components show `studio` and `look`, the renderer's last reports, and only send commands.
 - Keys of mesh edit mode belong to the renderer. Its menus show the letters and do
   not take the keyboard.
 - Tools, tips, blend modes and their names come from the catalog.

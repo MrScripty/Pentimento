@@ -51,6 +51,24 @@ function assertBevyToUiMessage(message) {
       assert.equal(typeof message.data.enabled, 'boolean');
       assert.ok(message.data.reason === null || typeof message.data.reason === 'string');
       return;
+    case 'FileChosen':
+      assert.equal(typeof message.data.purpose, 'string');
+      assert.ok(message.data.path === null || typeof message.data.path === 'string');
+      for (const flag of ['replace', 'available']) assert.equal(typeof message.data[flag], 'boolean');
+      return;
+    case 'LookStateChanged': {
+      const [light] = message.data.lights;
+      assert.equal(light.light.kind, 'Spot');
+      assert.equal(light.light.temperature, null);
+      assertTuple(light.light.color, 3, 'light color');
+      assert.equal(message.data.surroundings.kind, 'Sky');
+      assert.equal(message.data.view.tone, 'Aces');
+      assert.equal(message.data.view.focus, null);
+      assert.equal(typeof message.data.material.material.roughness, 'number');
+      assert.deepEqual(message.data.turntable, { lights: false, seconds: 20 });
+      for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy']) assert.equal(typeof message.data[flag], 'boolean');
+      return;
+    }
     case 'DepthViewRejected':
       assert.equal(typeof message.data.reason, 'string');
       return;
@@ -139,6 +157,7 @@ function assertBevyToUiMessage(message) {
     case 'SculptMeshChanged':
       assert.equal(message.data.mesh.faces, 5_000_000);
       assert.equal(message.data.mesh.busy, 'Remeshing');
+      assert.deepEqual(message.data.mesh.levels, { current: 2, total: 3, next_faces: 80_000_000, max_faces: 24_000_000 });
       return;
     case 'ToolCatalog':
       for (const tool of [...message.data.paint_tools, ...message.data.sculpt_tools]) {
@@ -173,7 +192,20 @@ function assertUiToBevyMessage(message) {
     case 'ProjectCommand':
       if(message.data==='GetState')return;
       if(message.data.New){assert.equal(typeof message.data.New.confirm_discard,'boolean');assert.match(message.data.New.expected_generation,/^(0|[1-9][0-9]*)$/);return;}
-      assert.equal(typeof (message.data.Save??message.data.Open)?.path,'string');return;
+      assert.equal(typeof (message.data.Save??message.data.Open??message.data.SaveOver)?.path,'string');return;
+    case 'ModelCommand':
+      assert.equal(typeof (message.data.Import ?? message.data.Export).path, 'string');
+      if (message.data.Export) for (const flag of ['selected_only', 'replace']) assert.equal(typeof message.data.Export[flag], 'boolean');
+      return;
+    case 'LookCommand':
+      if (message.data === 'GetState') return;
+      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object)$/);
+      if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
+      if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
+      return;
+    case 'ChooseFile':
+      for (const field of ['purpose', 'current']) assert.equal(typeof message.data[field], 'string');
+      return;
     case 'AddObject':
       assert.equal(typeof message.data.primitive_type, 'string');
       if (message.data.position !== null) {
@@ -210,7 +242,8 @@ function assertUiToBevyMessage(message) {
     case 'SculptCommand':
       if (typeof message.data === 'string') { assert.ok(['Undo', 'Redo', 'ResetTool'].includes(message.data)); return; }
       assert.equal(typeof message.data, 'object');
-      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation'].includes(Object.keys(message.data)[0]));
+      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation', 'Level'].includes(Object.keys(message.data)[0]));
+      if (message.data.Level) assert.deepEqual(message.data.Level.change, { Show: { level: 1 } });
       return;
     case 'RequestBrushState':
       assert.equal(message.data, undefined);

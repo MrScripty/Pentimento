@@ -101,12 +101,12 @@ fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
     let original = projection
         .as_ref()
         .map_or(&material_handle, |(original, _)| original);
-    let material = world
+    let mut material = world
         .resource::<Assets<StandardMaterial>>()
         .get(original)
         .ok_or("This object's material is still loading.")?
         .clone();
-    let resolution = match &material.base_color_texture {
+    let mut resolution = match &material.base_color_texture {
         _ if projected => projection
             .as_ref()
             .map(|(_, size)| *size)
@@ -136,8 +136,15 @@ fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
             resolution.0, resolution.1
         ));
     }
+    let mut redrawn = false;
     if !projected {
-        crate::uv_layout::separate(world, entity, &material, resolution)?;
+        let changed;
+        (resolution, changed) =
+            crate::uv_layout::separate_textured(world, entity, &material, resolution)?;
+        if let Some(changed) = changed {
+            material = changed;
+            redrawn = true;
+        }
     }
 
     // Paint is displayed through the material, so it must belong to one object.
@@ -145,7 +152,7 @@ fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
         .query::<(Entity, &MeshMaterial3d<StandardMaterial>)>()
         .iter(world)
         .any(|(other, m)| other != entity && m.0 == material_handle);
-    if shared && !projected {
+    if (shared || redrawn) && !projected {
         let own = world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(material);
@@ -288,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn textured_objects_with_stacked_uvs_are_refused_unchanged() {
+    fn textured_objects_with_stacked_uvs_get_a_layout_and_textures_of_their_own() {
         let mut world = world();
         let image = world.resource_mut::<Assets<Image>>().add(Image::new_fill(
             bevy::render::render_resource::Extent3d {
@@ -308,13 +315,23 @@ mod tests {
                 ..default()
             });
         let entity = object(&mut world, Cuboid::new(1.0, 1.0, 1.0), &material);
-        let mesh = world.get::<Mesh3d>(entity).unwrap().0.clone();
-        assert!(
-            prepare(&mut world, entity)
-                .unwrap_err()
-                .contains("overlapping UVs")
-        );
-        assert_eq!(world.get::<Mesh3d>(entity).unwrap().0, mesh);
-        assert!(world.get::<crate::MeshPaintTexture>(entity).is_none());
+        prepare(&mut world, entity).unwrap();
+        let handle = &world.get::<Mesh3d>(entity).unwrap().0;
+        let surface =
+            crate::surface_cache::build(world.resource::<Assets<Mesh>>().get(handle).unwrap());
+        assert!(uvs_are_paintable(&surface.unwrap(), 2048, 2048));
+        let own = &world
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0;
+        assert_ne!(own, &material, "other users of the material keep theirs");
+        let own = world.resource::<Assets<StandardMaterial>>().get(own);
+        let texture = own.unwrap().base_color_texture.clone().unwrap();
+        let texture = world.resource::<Assets<Image>>().get(&texture).unwrap();
+        assert_eq!(texture.width(), 2048);
+        let covered = texture.data.as_ref().unwrap().chunks(4);
+        assert!(covered.filter(|p| p[0] == 255).count() > 2048 * 1024);
+        assert!(crate::direct_uv_tool::admitted(&world, entity));
+        assert!(world.get::<crate::MeshPaintTexture>(entity).is_some());
     }
 }

@@ -3,7 +3,7 @@
 use dioxus::prelude::*;
 use pentimento_ipc::{
     SculptAlpha, SculptAxis, SculptCommand, SculptDetail, SculptFalloff, SculptFilter,
-    SculptOperation, SculptShading, SculptTool,
+    SculptLevelChange, SculptLevels, SculptOperation, SculptShading, SculptTool,
 };
 
 use crate::bridge::DioxusBridge;
@@ -31,7 +31,7 @@ const DETAILS: [(SculptDetail, &str); 5] = [
     (SculptDetail::Screen { pixels: 12.0 }, "Coarse, by view"),
     (SculptDetail::Constant { size: 0.02 }, "Even"),
 ];
-const MESH: [(SculptOperation, &str); 6] = [
+static MESH: [(SculptOperation, &str); 6] = [
     (SculptOperation::Subdivide, "Subdivide"),
     (
         SculptOperation::Remesh { faces: 100_000 },
@@ -77,6 +77,30 @@ const fn filter(filter: SculptFilter) -> SculptOperation {
     }
 }
 
+/// The level changes that apply, with their labels.
+fn level_changes(levels: SculptLevels) -> Vec<(SculptLevelChange, String)> {
+    use SculptLevelChange::*;
+    let SculptLevels { current, total, .. } = levels;
+    let mut changes = Vec::new();
+    if current > 1 {
+        changes.push((Show { level: current - 1 }, "Lower level".into()));
+    }
+    if current < total {
+        changes.push((Show { level: current + 1 }, "Higher level".into()));
+    }
+    if levels.can_add() {
+        let label = format!("Add a level with {} faces", levels.next_faces);
+        changes.push((Add, label));
+    }
+    if current > 1 {
+        changes.push((DeleteLower, "Delete lower levels".into()));
+    }
+    if current < total {
+        changes.push((DeleteHigher, "Delete higher levels".into()));
+    }
+    changes
+}
+
 fn names<T>(options: &[(T, &str)]) -> Vec<String> {
     options.iter().map(|(_, name)| name.to_string()).collect()
 }
@@ -91,6 +115,13 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
     let state = props.bridge.get_shared_state();
     let history = state.sculpt_history.clone();
     let mesh = state.sculpt_mesh.clone();
+    let levels = mesh.as_ref().map(|mesh| mesh.levels).unwrap_or_default();
+    // Subdividing adds a level instead while there are some.
+    let rebuilds = if levels.exist() {
+        &MESH[1..]
+    } else {
+        &MESH[..]
+    };
     let bridge = props.bridge.clone();
     let send = use_callback(move |command: SculptCommand| bridge.sculpt(command));
     let operate = move |operation: SculptOperation| send(SculptCommand::Operation { operation });
@@ -180,13 +211,22 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
                         p { class: "swatches-label", "{busy}" }
                     }
                 }
-                Choices {
-                    label: "Added detail",
-                    options: names(&DETAILS),
-                    current: DETAILS.iter().position(|(d, _)| *d == s.detail),
-                    on_choose: move |index: usize| send(SculptCommand::SetDetail { detail: DETAILS[index].0 }),
+                if state.sculpt_mesh.is_some() {
+                    for (change, label) in level_changes(levels) {
+                        ChoiceButton { selected: false, label, on_choose: move |_| send(SculptCommand::Level { change }) }
+                    }
                 }
-                Choices { label: "Rebuild", options: names(&MESH), current: None, on_choose: move |index: usize| operate(MESH[index].0) }
+                if levels.exist() {
+                    p { class: "swatches-label", "Level {levels.current} of {levels.total}. Strokes add no triangles while there are levels. Rebuilding removes them; Undo brings them back." }
+                } else {
+                    Choices {
+                        label: "Added detail",
+                        options: names(&DETAILS),
+                        current: DETAILS.iter().position(|(d, _)| *d == s.detail),
+                        on_choose: move |index: usize| send(SculptCommand::SetDetail { detail: DETAILS[index].0 }),
+                    }
+                }
+                Choices { label: "Rebuild", options: names(rebuilds), current: None, on_choose: move |index: usize| operate(rebuilds[index].0) }
                 Choices { label: "Whole object", options: names(&FILTERS), current: None, on_choose: move |index: usize| operate(FILTERS[index].0) }
             }
             Section { title: "Mask",

@@ -205,9 +205,17 @@ pub(super) fn publish(
     let mut object = world.entity_mut(entity);
     object.insert(polygons);
     #[cfg(feature = "sculpting")]
-    object.remove::<crate::sculpt_mode::SculptSurface>();
+    let sculpt = object.take::<crate::sculpt_mode::SculptSurface>();
     // Bounds follow the asset again.
     object.remove::<bevy::camera::primitives::Aabb>();
+    #[cfg(feature = "sculpting")]
+    if sculpt.is_some_and(|surface| surface.mesh().level_count() > 1) {
+        super::fail(
+            world,
+            "sculpt_levels_removed",
+            "Editing the mesh removed the sculpting levels of this object. It keeps its present shape.",
+        );
+    }
     Ok(result)
 }
 

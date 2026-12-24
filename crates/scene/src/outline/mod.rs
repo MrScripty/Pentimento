@@ -162,19 +162,29 @@ fn create_render_texture(
     images.add(image)
 }
 
-/// Sync ID camera transform with main camera
+type OnlyMain = (With<MainCamera>, Without<IdBufferCamera>);
+
+/// Let the ID camera see what the main camera sees.
 fn sync_id_camera_transform(
-    main_camera: Query<&Transform, (With<MainCamera>, Without<IdBufferCamera>)>,
-    mut id_camera: Query<&mut Transform, With<IdBufferCamera>>,
+    main_camera: Query<(&Transform, &Projection), OnlyMain>,
+    mut id_camera: Query<(&mut Transform, &mut Projection), With<IdBufferCamera>>,
 ) {
-    let Ok(main_transform) = main_camera.single() else {
+    let Ok((main_transform, main_projection)) = main_camera.single() else {
         return;
     };
-    let Ok(mut id_transform) = id_camera.single_mut() else {
+    let Ok((mut id_transform, mut id_projection)) = id_camera.single_mut() else {
         return;
     };
 
     *id_transform = *main_transform;
+    // Both draw to images of the same shape, so only the angle can differ.
+    if let (Projection::Perspective(main), Projection::Perspective(own)) =
+        (main_projection, id_projection.bypass_change_detection())
+        && own.fov != main.fov
+    {
+        own.fov = main.fov;
+        id_projection.set_changed();
+    }
 }
 
 /// When an entity is selected, set up ID buffer rendering

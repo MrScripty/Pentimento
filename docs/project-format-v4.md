@@ -55,6 +55,35 @@ Two things differ from v3:
   hard flags, mask, triangles, texture coordinates and the links between chunks. Texture
   coordinates are one per vertex plus a list of the corners which differ. The adjacency of
   the triangles is rebuilt and the surface validated on opening.
+- A sculpted surface with detail levels has `surface.levels`: the lowest level, the offsets of
+  each higher one from its smooth subdivision, their masks, and the number of each vertex of
+  the chunks in the shown level. The numbering follows from the triangles of the lowest level
+  and is part of the format, see `crates/sculpting/src/levels/README.md`. The field is absent
+  without levels, so such files are as before.
+
+Imported models use more of a material than its base color texture:
+
+- `textures`, beside `objects`, lists every image that materials share. Each is stored once,
+  with its size, format and pixels. `repeats` marks an image that continues beyond its edge.
+- `more` in a material holds the numbers of its textures in that list (`color_texture`,
+  `surface_texture`, `normal_texture`, `occlusion_texture`, `emissive_texture`), its
+  `emissive` color and its `clearcoat` with the roughness of the coat.
+
+Both are left out where they are not needed, so files without them are unchanged. At most
+2,048 textures are read; they count toward the image bytes below. The project never refers to
+the files that a model came from.
+
+`look` holds the lights and the look of the scene, and is left out while both are those of a
+new scene:
+
+- `lights`, at most 64, each with an `id`, a name, its place and its settings.
+- `surroundings`, if they are not the plain sky, and `panorama`, the file they came from. It
+  is stored as an image of up to 4,096 by 2,048 pixels with a shared exponent, so the project
+  opens on another computer. It counts toward the image bytes.
+- `view`: exposure, tone mapping, lens, bloom and depth of field.
+
+The sun, the air and the shading of corners stay in `lighting` and `ambient_occlusion`, as in
+older versions. An editor without this field refuses a project that has it.
 
 ## Limits
 

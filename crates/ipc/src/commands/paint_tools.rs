@@ -228,7 +228,17 @@ pub struct PaintMaterial {
     pub color: bool,
     pub roughness: Option<f32>,
     pub metallic: Option<f32>,
+    /// Centimetres added to the surface; negative digs in. While it is set, tools
+    /// that soften, smear or copy paint do the same to height.
+    #[serde(default)]
+    pub height: Option<f32>,
+    /// Bring the surface to `height` instead of adding it.
+    #[serde(default)]
+    pub level: bool,
 }
+
+/// Greatest height a stroke can lay, in centimetres.
+pub const PAINT_HEIGHT_LIMIT: f32 = 100.0;
 
 impl Default for PaintMaterial {
     fn default() -> Self {
@@ -236,8 +246,25 @@ impl Default for PaintMaterial {
             color: true,
             roughness: None,
             metallic: None,
+            height: None,
+            level: false,
         }
     }
+}
+
+/// Changes to the height painted on the active layer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub enum PaintHeightEdit {
+    /// Raise bright paint by up to this many centimetres; dark paint stays low.
+    FromColor { height: f32 },
+    /// Multiply by a factor; -1 turns bumps into dents.
+    Scale { factor: f32 },
+    /// Radius in pixels.
+    Smooth { radius: f32 },
+    /// The detail that the sculpted levels above the shown one add to it.
+    FromSculpt,
+    /// Make the layer flat again.
+    Clear,
 }
 
 /// What a click with the Fill tool covers.
@@ -459,6 +486,10 @@ pub enum PaintOperation {
     /// Change the texture size of the object, resampling its paint. Not undoable.
     Resize {
         size: u32,
+    },
+    /// Rework the height of the active layer.
+    Height {
+        edit: PaintHeightEdit,
     },
 }
 

@@ -27,11 +27,18 @@ mod direct_uv_tool;
 #[cfg(all(test, feature = "mesh_painting"))]
 mod direct_uv_tool_tests;
 mod edit_mode;
+#[cfg(not(target_arch = "wasm32"))]
+mod export;
+mod file_chooser;
 mod frontend_input;
 mod gizmo;
 #[cfg(feature = "selection")]
 mod gizmo_raycast;
+#[cfg(not(target_arch = "wasm32"))]
+mod import;
 mod lighting;
+#[cfg(feature = "atmosphere")]
+mod look;
 #[cfg(feature = "mesh_painting")]
 mod material_paint;
 #[cfg(feature = "mesh_editing")]
@@ -42,8 +49,11 @@ mod mesh_paint_mode;
 mod mesh_painting_system;
 #[cfg(feature = "mesh_painting")]
 mod mesh_uv_history;
+mod model_files;
 #[cfg(feature = "mesh_painting")]
 mod normal_indicator;
+#[cfg(feature = "atmosphere")]
+mod object_material;
 #[cfg(feature = "selection")]
 mod outline;
 #[cfg(feature = "mesh_painting")]
@@ -55,6 +65,8 @@ mod paint_receivers;
 mod paint_tools;
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 mod paint_workflow_tests;
+#[cfg(feature = "mesh_painting")]
+mod painted_relief;
 mod painting_system;
 #[cfg(feature = "selection")]
 mod picking;
@@ -77,6 +89,7 @@ mod surface_cache;
 #[cfg(feature = "mesh_painting")]
 mod uv_layer_scene;
 mod uv_layout;
+mod uv_textures;
 #[cfg(feature = "wireframe")]
 mod wireframe;
 
@@ -103,6 +116,8 @@ pub use gizmo_raycast::{GizmoGeometry, GizmoHandle};
 #[cfg(feature = "atmosphere")]
 pub use lighting::AtmosphereState;
 pub use lighting::{LightingPlugin, SceneLighting, SunLight};
+#[cfg(feature = "atmosphere")]
+pub use look::{duplicate_objects, remove_objects};
 #[cfg(feature = "mesh_editing")]
 pub use mesh_edit::{
     MeshEditEvent, MeshEditModePlugin, MeshEditState, ModelPolygons, attach_polygons,
@@ -170,6 +185,7 @@ impl Plugin for ScenePlugin {
         app.init_resource::<FrontendUiLayout>();
         app.add_systems(PostUpdate, brush_ui::sync_brush_ui_state);
         app.add_systems(First, project::finish_project_operation);
+        app.add_plugins(file_chooser::FileChooserPlugin);
 
         app.add_plugins(CameraControllerPlugin);
         app.add_plugins(LightingPlugin);
@@ -213,9 +229,33 @@ impl Plugin for ScenePlugin {
             app.add_plugins(OutlinePlugin);
         }
 
+        #[cfg(feature = "atmosphere")]
+        app.add_plugins(look::LookPlugin);
+
         #[cfg(feature = "wireframe")]
         app.add_plugins(WireframeOverlayPlugin);
     }
+}
+
+/// The plane below the objects. It is not selected and belongs to no tool.
+#[derive(Component)]
+pub(crate) struct Ground;
+
+fn ground(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> impl Bundle + use<> {
+    let material = StandardMaterial {
+        base_color: Color::srgb(0.3, 0.3, 0.3),
+        perceptual_roughness: 0.8,
+        ..default()
+    };
+    (
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(10.0, 10.0))),
+        MeshMaterial3d(materials.add(material)),
+        Visibility::Visible,
+        Ground,
+    )
 }
 
 /// Set up a basic PBR test scene
@@ -241,15 +281,7 @@ fn setup_scene(
 
     // Sun lighting is handled by LightingPlugin
 
-    // Ground plane
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(10.0, 10.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.3, 0.3, 0.3),
-            perceptual_roughness: 0.8,
-            ..default()
-        })),
-    ));
+    commands.spawn(ground(&mut meshes, &mut materials));
 
     // Test cube
     #[allow(unused_variables)]

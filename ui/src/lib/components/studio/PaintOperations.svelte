@@ -1,7 +1,7 @@
 <script lang="ts">
     // Work on the whole layer: adjustments, fills that follow the shape, texture size, export.
     import { paintWith, studio } from '$lib/studio.svelte';
-    import type { PaintFilter, PaintOperation, SurfaceMaskKind, SurfaceMaskSettings } from '$lib/types';
+    import type { PaintFilter, PaintHeightEdit, PaintOperation, SurfaceMaskKind, SurfaceMaskSettings } from '$lib/types';
     import Card from './Card.svelte';
     import Check from './Check.svelte';
     import Choice from './Choice.svelte';
@@ -32,12 +32,20 @@
         { key: 'posterize', label: 'Posterize', make: v => ({ Posterize: { steps: v.steps } }), controls: [
             { key: 'steps', label: 'Steps', min: 2, max: 64, start: 6 }] },
     ];
+    const heights: { key: string; label: string; controls: Control[]; make: (v: Record<string, number>) => PaintHeightEdit }[] = [
+        { key: 'from-color', label: 'Height from color', make: v => ({ FromColor: { height: v.height } }), controls: [
+            { key: 'height', label: 'Height of white', min: -100, max: 100, start: 5, step: .1, unit: 'mm', scale: .1 }] },
+        { key: 'smooth-height', label: 'Smooth height', make: v => ({ Smooth: { radius: v.radius } }), controls: [
+            { key: 'radius', label: 'Radius', min: .5, max: 256, start: 4, step: .5, unit: 'px', power: 2.5 }] },
+        { key: 'scale-height', label: 'Height strength', make: v => ({ Scale: { factor: v.factor } }), controls: [
+            { key: 'factor', label: 'Strength', min: -400, max: 400, start: 150, unit: '%', scale: .01 }] },
+    ];
     let open = $state<string | null>(null);
     let values = $state<Record<string, number>>({});
     let shape = $state<SurfaceMaskSettings>({ kind: 'Edges', size: 3, amount: .5, contrast: .5, breakup: .4, invert: false });
     let use = $state<'fill' | 'mask'>('fill');
     let folder = $state('');
-    const filter = $derived(filters.find(f => f.key === open));
+    const filter = $derived([...filters, ...heights].find(f => f.key === open));
     const locked = $derived(studio.painting);
     const operate = (operation: PaintOperation) => paintWith({ Operation: { operation } });
     const object = $derived(studio.target.uv_layers);
@@ -49,7 +57,8 @@
     $effect(() => { if (studio.exporting) { open = 'export'; studio.exporting = false; } });
     function adjust(key: string) {
         if (key === 'invert') { operate({ Filter: { filter: 'Invert' } }); return; }
-        values = Object.fromEntries(filters.find(f => f.key === key)!.controls.map(c => [c.key, c.start]));
+        if (key === 'flatten' || key === 'sculpt') { operate({ Height: { edit: key === 'sculpt' ? 'FromSculpt' : 'Clear' } }); return; }
+        values = Object.fromEntries([...filters, ...heights].find(f => f.key === key)!.controls.map(c => [c.key, c.start]));
         open = key;
     }
     function layer(key: string) {
@@ -60,7 +69,10 @@
     function apply(event: SubmitEvent) {
         event.preventDefault();
         if (locked) return;
-        if (filter) operate({ Filter: { filter: filter.make(Object.fromEntries(filter.controls.map(c => [c.key, values[c.key] * (c.scale ?? 1)]))) } });
+        const set = Object.fromEntries((filter?.controls ?? []).map(c => [c.key, values[c.key] * (c.scale ?? 1)]));
+        const height = heights.find(h => h.key === open);
+        if (height) operate({ Height: { edit: height.make(set) } });
+        else if (filter) operate({ Filter: { filter: filters.find(f => f.key === open)!.make(set) } });
         else if (open === 'shape') operate(use === 'fill' ? { FillSurface: { mask: shape } } : { MaskSurface: { mask: shape } });
         else if (open === 'export' && folder.trim()) { paintWith({ ExportImages: { folder: folder.trim() } }); open = null; }
     }
@@ -69,7 +81,8 @@
     { value: 'fill' as string | null, label: "With the color" }, { value: 'clear', label: "Clear it" },
     ...(studio.onObject ? studio.catalog.surface_masks.map((m, i) => ({ value: m.kind as string | null, label: `${m.label}...`, line: i === 0 })) : []),
 ]} />
-<Menu actions label="Adjust" value={null} disabled={locked} onchange={key => adjust(key!)} options={[...filters.map(f => ({ value: f.key as string | null, label: `${f.label}...` })), { value: 'invert', label: 'Invert', line: true }]} />
+<Menu actions label="Adjust" value={null} disabled={locked} onchange={key => adjust(key!)} options={[...filters.map(f => ({ value: f.key as string | null, label: `${f.label}...` })), { value: 'invert', label: 'Invert', line: true },
+    ...(studio.onObject ? [...heights.map((h, i) => ({ value: h.key as string | null, label: `${h.label}...`, line: i === 0 })), ...(object?.finer_levels ? [{ value: 'sculpt', label: 'Height from sculpted detail' }] : []), { value: 'flatten', label: 'Flatten height' }] : [])]} />
 <Menu actions label="Texture" value={null} disabled={locked} onchange={key => { if (key === 'export') open = 'export'; else operate({ Resize: { size: Number(key) } }); }} options={[
     { value: 'export' as string | null, label: 'Export images...' },
     ...(studio.onObject ? studio.catalog.texture_sizes.map((size, i) => ({ value: String(size) as string | null, label: `${object?.size?.[0] === size ? '✓ ' : ''}${size} × ${size} pixels`, line: i === 0, disabled: !object?.enabled || object.size[0] === size })) : []),

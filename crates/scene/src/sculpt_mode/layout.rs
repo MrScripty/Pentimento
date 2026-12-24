@@ -5,7 +5,7 @@
 //! follows the layout of the current surface: it is carried over once, and undoing
 //! the operation brings the earlier paint back unchanged.
 
-use super::SculptingData;
+use super::{SculptSurface, SculptingData};
 use crate::uv_layer_scene::PlacedPaint;
 pub(super) use crate::uv_layer_scene::texture_size;
 use bevy::prelude::*;
@@ -98,6 +98,62 @@ pub(super) fn lay_out(
         places,
     };
     Ok(Some((mesh, carried)))
+}
+
+/// Give an object with detail levels texture coordinates that all of them share, so
+/// that paint stays in place whichever is shown. `None` if it has no levels.
+pub(crate) fn lay_out_levels(
+    world: &mut World,
+    entity: Entity,
+    (width, height): (u32, u32),
+) -> Option<Result<(), String>> {
+    let handle = &world.get::<Mesh3d>(entity)?.0;
+    let asset = world.resource::<Assets<Mesh>>().get(handle)?;
+    let mesh = world.get::<SculptSurface>(entity)?.current(asset)?;
+    let lowest = mesh.lowest_level()?;
+    let laid_out = painted(lowest)
+        .and_then(|lowest| unwrap(&lowest, width, height))
+        .and_then(|layout| mesh.with_uvs_by_lowest_level(layout.uvs));
+    let Some(mesh) = laid_out else {
+        let message = "This object's geometry is too fragmented to unwrap for painting.";
+        return Some(Err(message.into()));
+    };
+    let asset = mesh.to_bevy_mesh();
+    let surface = SculptSurface::new(mesh, &asset);
+    let handle = world.resource_mut::<Assets<Mesh>>().add(asset);
+    world.entity_mut(entity).insert((Mesh3d(handle), surface));
+    Some(Ok(()))
+}
+
+/// Whether an object has sculpted levels above the shown one.
+pub(crate) fn has_finer_levels(world: &World, entity: Entity) -> bool {
+    let surface = world.get::<SculptSurface>(entity);
+    surface.is_some_and(|s| s.mesh().level() + 1 < s.mesh().level_count())
+}
+
+/// What the levels above the shown one add to it, as height for each texel.
+pub(crate) fn finer_height(
+    world: &World,
+    entity: Entity,
+    atlas: &SurfaceAtlas,
+) -> Result<Vec<f32>, String> {
+    let mesh = world
+        .get::<Mesh3d>(entity)
+        .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
+        .and_then(|asset| world.get::<SculptSurface>(entity)?.current(asset))
+        .ok_or("The shape of this object changed since it was sculpted.")?;
+    let fine = sculpting::levels::relief(mesh, mesh.level_count() - 1, mesh.level())
+        .map_err(|e| e.to_string())?;
+    let lower = &fine.lower;
+    if lower.uvs.is_empty() {
+        return Err("This object has no texture layout yet. Paint on it first.".into());
+    }
+    Ok(painting::relief::bake(
+        atlas,
+        &lower.triangles,
+        &lower.uvs,
+        &fine.heights,
+    ))
 }
 
 /// Make the object's paint match the layout of its current surface.

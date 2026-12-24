@@ -254,6 +254,14 @@ impl ProjectionTargets {
         })
     }
 
+    /// Whether paint from this canvas is on any object.
+    #[cfg(feature = "atmosphere")]
+    pub(crate) fn shows_plane(&self, plane_id: u32) -> bool {
+        self.layers
+            .get(&plane_id)
+            .is_some_and(|layers| !layers.is_empty())
+    }
+
     /// Whether canvas paint is what this object currently shows.
     #[cfg(feature = "mesh_painting")]
     pub(crate) fn displays(&self, entity: Entity) -> bool {

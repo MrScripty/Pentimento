@@ -5,7 +5,8 @@
     import { connectDepthView, initialDepthViewState } from '$lib/depth-view';
     import type { DepthViewController } from '$lib/depth-view';
     import type { EditMode, SculptHistoryState } from '$lib/types';
-    import type { ProjectState } from '$lib/types';
+    import { files } from '$lib/files.svelte';
+    import { look, objectsWith } from '$lib/look.svelte';
     import ProjectDialog from './ProjectDialog.svelte';
 
     interface Props {
@@ -17,13 +18,14 @@
     }
 
     let { renderStats, mode }: Props = $props();
-    let project=$state<ProjectState>({generation:"0",path:null,available:false,active:false,blocked:false,notice:null});
-    let projectOperation=$state<'Save'|'Open'|'New'|null>(null);
+    let project = $derived(files.project);
+    let projectOperation = $derived(files.operation);
     let paintUndo = $state(false);
     let paintRedo = $state(false);
     let sculptHistory = $state<SculptHistoryState>({ undo_strokes: 0, redo_strokes: 0, active: false, notice: null });
-    let canUndo = $derived(mode === 'MeshEdit' ? !!studio.modeling?.can_undo : mode === 'Paint' ? paintUndo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.undo_strokes > 0);
-    let canRedo = $derived(mode === 'MeshEdit' ? !!studio.modeling?.can_redo : mode === 'Paint' ? paintRedo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.redo_strokes > 0);
+    let canUndo = $derived(mode === 'None' ? !!look.state?.can_undo : mode === 'MeshEdit' ? !!studio.modeling?.can_undo : mode === 'Paint' ? paintUndo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.undo_strokes > 0);
+    let chosen = $derived(mode === 'None' && (look.state?.selected ?? 0) > 0);
+    let canRedo = $derived(mode === 'None' ? !!look.state?.can_redo : mode === 'MeshEdit' ? !!studio.modeling?.can_redo : mode === 'Paint' ? paintRedo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.redo_strokes > 0);
 
     onMount(() => bridge.subscribe(message => {
         if (message.type === 'PaintBrushStateChanged') {
@@ -32,7 +34,7 @@
         } else if (message.type === 'SculptHistoryChanged') {
             sculptHistory = message.data;
         } else if(message.type==='ProjectStateChanged'){
-            project=message.data;
+            files.project = message.data;
         }
     }));
 
@@ -105,14 +107,20 @@
             // Right after a stroke the editor may still be busy; it saves as soon as it can.
             bridge.projectCommand({ Save: { path: project.path } });
         } else if((action==='new'||action==='save'||action==='open'||action==='save-as') && project.available && !project.active){
-            projectOperation=action==='new'?'New':action==='open'?'Open':'Save';
+            files.ask(action === 'new' ? 'New' : action === 'open' ? 'Open' : 'Save');
         }
+        if (action === 'import') files.ask('Import');
+        if (action === 'export-model') files.ask('Export');
         if ((action === 'undo' && canUndo) || (action === 'redo' && canRedo)) {
             const command = action === 'undo' ? 'Undo' : 'Redo';
             if (mode === 'Paint') bridge.paintCommand(command);
             else if (mode === 'Sculpt') bridge.sculptCommand(command);
             else if (mode === 'MeshEdit') bridge.modelingCommand(command);
+            else objectsWith(command);
         }
+        if (action === 'duplicate' && chosen) objectsWith('Duplicate');
+        if (action === 'delete' && chosen) objectsWith('Delete');
+        if (action === 'picture') files.ask('Render');
         if (action === 'export') studio.exporting = true;
         if (action === 'zoom-in') bridge.cameraZoom(2);
         if (action === 'zoom-out') bridge.cameraZoom(-2);
@@ -122,7 +130,7 @@
 </script>
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
-{#if projectOperation}<ProjectDialog operation={projectOperation} {project} onclose={()=>projectOperation=null}/>{/if}
+{#if projectOperation}<ProjectDialog operation={projectOperation} {project} onclose={() => (files.operation = null)}/>{/if}
 
 <header bind:this={toolbarElement} class="toolbar panel">
     <div class="toolbar-left">
@@ -146,7 +154,10 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save')}>Save<kbd aria-hidden="true">Ctrl S</kbd></button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save-as')}>Save As...<kbd aria-hidden="true">Ctrl Shift S</kbd></button>
                         <div class="dropdown-divider"></div>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('import')}>Import model...</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('export-model')}>Export model...</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={mode !== 'Paint'} onclick={() => handleMenuAction('export')}>Export images...</button>
+                        {#if look.state}<button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready || look.state.busy} onclick={() => handleMenuAction('picture')}>Save picture...</button>{/if}
                         {#if project.notice}<p class="project-notice" role="status">{project.notice}</p>{/if}
                     </div>
                 {/if}
@@ -167,9 +178,8 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!canUndo} onclick={() => handleMenuAction('undo')}>Undo<kbd aria-hidden="true">Ctrl Z</kbd></button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!canRedo} onclick={() => handleMenuAction('redo')}>Redo<kbd aria-hidden="true">Ctrl Shift Z</kbd></button>
                         <div class="dropdown-divider"></div>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('cut')}>Cut</button>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('copy')}>Copy</button>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('paste')}>Paste</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('duplicate')}>Duplicate<kbd aria-hidden="true">Shift D</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('delete')}>Delete<kbd aria-hidden="true">Del</kbd></button>
                     </div>
                 {/if}
             </div>

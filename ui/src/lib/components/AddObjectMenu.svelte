@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onDestroy, tick } from 'svelte';
     import { bridge } from '$lib/bridge';
+    import { files } from '$lib/files.svelte';
     import { clampMenuPosition } from '$lib/menuPosition';
 
     interface Props {
@@ -33,6 +34,13 @@
 
     function addPaintCanvas() {
         bridge.addPaintCanvas();
+        onClose();
+    }
+
+    function importModel() {
+        // The dialog that opens takes the focus.
+        restoreFocusTo = null;
+        files.ask('Import');
         onClose();
     }
 
@@ -153,6 +161,11 @@
                 <button type="button" class="menu-item" onclick={addPaintCanvas}>
                     Paint
                 </button>
+                {#if files.project.available}
+                    <button type="button" class="menu-item" disabled={!files.ready} onclick={importModel}>
+                        Import model…
+                    </button>
+                {/if}
             </div>
         </div>
     </div>
@@ -218,6 +231,12 @@
 
     .menu-item:hover {
         background: rgba(255, 255, 255, 0.1);
+    }
+
+    .menu-item:disabled {
+        opacity: 0.45;
+        cursor: default;
+        background: transparent;
     }
 
     .menu-item:focus-visible,

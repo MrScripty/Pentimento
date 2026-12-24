@@ -44,7 +44,7 @@ fn displayed(app: &App, target: Entity) -> Vec<u8> {
         None => material.base_color.to_srgba().to_u8_array().to_vec(),
     }
 }
-fn editor() -> (App, Entity) {
+pub(crate) fn editor() -> (App, Entity) {
     let (mut app, target, _) = test_app();
     app.init_resource::<ProjectState>()
         .init_resource::<OutboundUiMessages>()
@@ -105,7 +105,7 @@ fn command(app: &mut App, c: ProjectCommand) -> bool {
         })
         .unwrap()
 }
-fn save(app: &mut App, path: &Path) -> bool {
+pub(crate) fn save(app: &mut App, path: &Path) -> bool {
     command(
         app,
         ProjectCommand::Save {
@@ -113,7 +113,7 @@ fn save(app: &mut App, path: &Path) -> bool {
         },
     )
 }
-fn open(app: &mut App, path: &Path) -> bool {
+pub(crate) fn open(app: &mut App, path: &Path) -> bool {
     command(
         app,
         ProjectCommand::Open {
@@ -1043,7 +1043,7 @@ fn missing_material_component_and_unsupported_feature_refuse_save() {
         .resource_mut::<Assets<StandardMaterial>>()
         .get_mut(&handle)
         .unwrap()
-        .emissive = LinearRgba::RED;
+        .ior = 2.0;
     assert!(!save(&mut app, &path));
     assert!(!path.exists());
     assert!(
@@ -1228,6 +1228,42 @@ fn sculpt_topology_uv_chunks_and_first_real_history_roundtrip() {
                 .unwrap()
         )
     );
+}
+
+#[cfg(feature = "sculpting")]
+#[test]
+fn sculpting_levels_roundtrip_and_objects_without_them_are_saved_as_before() {
+    use sculpting::{Filter, LevelChange, Operation};
+    let dir = OwnedDirectory::new();
+    let (mut app, target) = editor();
+    let plain = sculpt_fixture();
+    let written = serde_json::to_string(&plain.data()).unwrap();
+    assert!(!written.contains("levels"));
+
+    let mut layered = plain;
+    for operation in [
+        Operation::Level(LevelChange::Add),
+        Operation::Level(LevelChange::Add),
+        Operation::Filter {
+            filter: Filter::Noise,
+            amount: 0.5,
+        },
+        Operation::Level(LevelChange::Go(1)),
+    ] {
+        layered = operation.apply(&layered).unwrap();
+    }
+    insert_sculpt(&mut app, target, &layered);
+    let path = dir.file("levels");
+    assert!(save(&mut app, &path));
+    let (mut reopened, _) = editor();
+    assert!(open(&mut reopened, &path));
+    let target = receiver(&mut reopened);
+    let read = surface(&reopened, target);
+    assert!(read.same_authoritative_state(&layered));
+    assert_eq!((read.level(), read.level_count()), (1, 3));
+    let top = Operation::Level(LevelChange::Go(2));
+    let [read, kept] = [&read, &layered].map(|mesh| top.apply(mesh).unwrap());
+    assert!(read.same_authoritative_state(&kept));
 }
 
 #[cfg(feature = "sculpting")]

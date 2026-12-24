@@ -578,6 +578,31 @@ fn sculpt_tools_and_history_follow_the_renderer_and_wait_for_long_work() {
         })]
     ));
     assert!(h.click("Clear mask").is_empty(), "nothing is masked");
+    let layered = SculptMeshInfo {
+        faces: 80_000,
+        levels: SculptLevels {
+            current: 2,
+            total: 2,
+            next_faces: 320_000,
+            max_faces: 24_000_000,
+        },
+        ..Default::default()
+    };
+    let plain = h.snapshot.sculpt_mesh.replace(layered);
+    assert!(h.click("Higher level").is_empty(), "this is the highest");
+    assert!(matches!(
+        h.click("Lower level")[..],
+        [UiToBevy::SculptCommand(SculptCommand::Level {
+            change: SculptLevelChange::Show { level: 1 }
+        })]
+    ));
+    assert!(matches!(
+        h.click("Add a level with 320,000 faces")[..],
+        [UiToBevy::SculptCommand(SculptCommand::Level {
+            change: SculptLevelChange::Add
+        })]
+    ));
+    h.snapshot.sculpt_mesh = plain;
     assert!(matches!(
         h.click("Mask all")[..],
         [UiToBevy::SculptCommand(SculptCommand::Operation {

@@ -122,9 +122,16 @@ impl PaintTools {
             roughness: m.roughness,
             metallic: m.metallic,
         };
+        // Holding Ctrl turns raising into digging.
+        let sign = if self.keys.control { -1.0 } else { 1.0 };
+        let height = m.height.map(|height| painting::HeightPaint {
+            height: height * sign * SURFACE_BRUSH_UNIT,
+            level: m.level,
+        });
         crate::mesh_painting_system::PaintChannels {
-            color: m.color || material.is_empty(),
+            color: m.color || material.is_empty() && height.is_none(),
             material,
+            height,
         }
     }
 
@@ -454,6 +461,11 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
                         color: material.color,
                         roughness: unit(material.roughness),
                         metallic: unit(material.metallic),
+                        height: material.height.filter(|v| v.is_finite()).map(|v| {
+                            let most = pentimento_ipc::PAINT_HEIGHT_LIMIT;
+                            v.clamp(-most, most)
+                        }),
+                        level: material.level,
                     };
                 }
                 _ => {}
@@ -525,6 +537,9 @@ fn operate(world: &mut World, operation: &PaintOperation) -> Result<(), String> 
                 "Edge wear and similar masks need an object. Switch to 3D painting.".into(),
             );
         }
+        PaintOperation::Height { .. } => {
+            return Err("A canvas is flat. Switch to 3D painting to paint height.".into());
+        }
         PaintOperation::Resize { .. } => {
             return Err("Add a new canvas to paint at another size.".into());
         }
@@ -532,9 +547,25 @@ fn operate(world: &mut World, operation: &PaintOperation) -> Result<(), String> 
     Ok(())
 }
 
+/// Height of the sculpted levels above the shown one, for each texel.
+#[cfg(feature = "mesh_painting")]
+fn sculpted_height(
+    world: &World,
+    entity: Entity,
+    atlas: &painting::surface_brush::SurfaceAtlas,
+) -> Result<Vec<f32>, String> {
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::has_finer_levels(world, entity) {
+        return crate::sculpt_mode::finer_height(world, entity, atlas);
+    }
+    let _ = (world, entity, atlas);
+    Err("Add levels in Sculpt, work on the fine ones, then show a lower one.".into())
+}
+
 #[cfg(feature = "mesh_painting")]
 fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<(), String> {
     use painting::uv_layers::{UvLayerOp, UvPaintTarget};
+    use pentimento_ipc::PaintHeightEdit;
     let entity = world
         .get_resource::<crate::PaintMode>()
         .and_then(|p| p.direct_target)
@@ -549,8 +580,14 @@ fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<()
     if let PaintOperation::Resize { size } = operation {
         return crate::uv_layer_scene::resize(world, entity, *size);
     }
+    let sculpted = match operation {
+        PaintOperation::Height {
+            edit: PaintHeightEdit::FromSculpt,
+        } => sculpted_height(world, entity, &atlas)?,
+        _ => Vec::new(),
+    };
     let tools = &world.resource::<crate::PaintMode>().tools;
-    let (blend, channels) = (tools.blend(), tools.channels());
+    let (blend, channels) = (tools.blend(), tools.channels().on_object(linear));
     let mut r = world.resource_mut::<crate::MeshPaintingResource>();
     let layer = r
         .uv_layers(id)
@@ -602,6 +639,27 @@ fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<()
         PaintOperation::MaskSurface { mask } => {
             let mask = painting::surface_fill::mask_coverage(&atlas, linear, &engine_mask(mask));
             r.edit_uv_layer(id, UvLayerOp::SetMask(layer_id, mask))?;
+        }
+        PaintOperation::Height { edit } => {
+            let scale = linear.determinant().abs().cbrt().max(f32::MIN_POSITIVE);
+            r.edit_layer_height(id, |height, layer| match *edit {
+                PaintHeightEdit::FromColor { height: most } if most.is_finite() => {
+                    let most = most * SURFACE_BRUSH_UNIT / scale;
+                    for (h, p) in height.iter_mut().zip(&layer.pixels) {
+                        *h = painting::pixel_filter::encode(painting::uv_layers::uv_luminance(*p))
+                            * most;
+                    }
+                }
+                PaintHeightEdit::Scale { factor } if factor.is_finite() => {
+                    height.iter_mut().for_each(|h| *h *= factor);
+                }
+                PaintHeightEdit::Smooth { radius } if radius.is_finite() => {
+                    painting::relief::smooth(&atlas, height, radius.clamp(0.0, 256.0));
+                }
+                PaintHeightEdit::FromSculpt => height.copy_from_slice(&sculpted),
+                PaintHeightEdit::Clear => height.fill(0.0),
+                _ => {}
+            })?;
         }
         PaintOperation::Resize { .. } => unreachable!("handled above"),
     }

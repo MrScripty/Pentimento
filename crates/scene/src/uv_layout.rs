@@ -2,11 +2,25 @@
 
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
+#[cfg(feature = "mesh_painting")]
+use painting::SurfaceAtlas;
 use painting::SurfaceMesh;
 use painting::unwrap::{Unwrap, unwrap, uvs_are_paintable};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::surface_cache::SurfaceCache;
+use crate::uv_textures;
+
+fn surface(world: &mut World, entity: Entity) -> Result<Arc<SurfaceMesh>, String> {
+    let mesh_id = world.get::<Mesh3d>(entity).ok_or("Missing mesh")?.0.id();
+    world.init_resource::<SurfaceCache>();
+    let surface = world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+        cache.surface(&world.resource_ref::<Assets<Mesh>>(), mesh_id)
+    });
+    let message = "This object's geometry is not a triangle mesh that can be painted.";
+    surface.ok_or(message.into())
+}
 
 /// Ensure an object's UVs can hold independent paint at an atlas size. Its mesh
 /// is replaced by an unwrapped copy only when the current layout overlaps and no
@@ -17,37 +31,106 @@ pub(crate) fn separate(
     material: &StandardMaterial,
     (width, height): (u32, u32),
 ) -> Result<(), String> {
-    let mesh_id = world.get::<Mesh3d>(entity).ok_or("Missing mesh")?.0.id();
-    world.init_resource::<SurfaceCache>();
-    let surface = world
-        .resource_scope(|world, mut cache: Mut<SurfaceCache>| {
-            cache.surface(&world.resource_ref::<Assets<Mesh>>(), mesh_id)
-        })
-        .ok_or("This object's geometry is not a triangle mesh that can be painted.")?;
+    let surface = surface(world, entity)?;
     if uvs_are_paintable(&surface, width, height) {
         return Ok(());
     }
-    let mapped = [
-        &material.base_color_texture,
-        &material.normal_map_texture,
-        &material.metallic_roughness_texture,
-        &material.occlusion_texture,
-        &material.emissive_texture,
-        &material.depth_map,
-    ];
-    if mapped.into_iter().any(Option::is_some) {
-        return Err("This object's textures share overlapping UVs. Give it non-overlapping UVs to paint it.".into());
+    if uv_textures::has_textures(material) {
+        return Err("This object's textures share overlapping UVs.".into());
     }
-    let layout = unwrap(&surface, width, height)
+    #[cfg(feature = "sculpting")]
+    if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, (width, height)) {
+        return done;
+    }
+    let unwrapped = unwrapped(world, entity, &surface, (width, height))?;
+    let handle = world.resource_mut::<Assets<Mesh>>().add(unwrapped);
+    world.entity_mut(entity).insert(Mesh3d(handle));
+    Ok(())
+}
+
+/// Like [`separate`], but textures that depend on an overlapping layout are drawn
+/// again for the new one. Returns the atlas size to paint at, and the material if it
+/// changed.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn separate_textured(
+    world: &mut World,
+    entity: Entity,
+    material: &StandardMaterial,
+    size: (u32, u32),
+) -> Result<((u32, u32), Option<StandardMaterial>), String> {
+    let old = surface(world, entity)?;
+    if !uv_textures::has_textures(material) || uvs_are_paintable(&old, size.0, size.1) {
+        return separate(world, entity, material, size).map(|()| (size, None));
+    }
+    if material.depth_map.is_some() {
+        return Err("This object's depth texture shares overlapping UVs.".into());
+    }
+    let size = uv_textures::size(material, world.resource::<Assets<Image>>());
+    #[cfg(feature = "sculpting")]
+    {
+        use crate::sculpt_mode::SculptSurface;
+        let mesh = world.get::<Mesh3d>(entity).cloned();
+        let before = mesh.zip(world.get::<SculptSurface>(entity).cloned());
+        if let Some(done) = crate::sculpt_mode::lay_out_levels(world, entity, size) {
+            done?;
+            let laid_out = world
+                .get::<Mesh3d>(entity)
+                .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
+                .cloned()
+                .ok_or("Missing mesh asset")?;
+            let redrawn = redraw(world, entity, material, &old, laid_out, size);
+            if redrawn.is_err()
+                && let Some(before) = before
+            {
+                world.entity_mut(entity).insert(before);
+            }
+            return redrawn;
+        }
+    }
+    let mesh = unwrapped(world, entity, &old, size)?;
+    redraw(world, entity, material, &old, mesh, size)
+}
+
+/// Give an object a mesh with a new layout and textures drawn again to match.
+#[cfg(feature = "mesh_painting")]
+fn redraw(
+    world: &mut World,
+    entity: Entity,
+    material: &StandardMaterial,
+    old: &SurfaceMesh,
+    mut mesh: Mesh,
+    size: (u32, u32),
+) -> Result<((u32, u32), Option<StandardMaterial>), String> {
+    let new = crate::surface_cache::build(&mesh)
+        .and_then(|surface| SurfaceAtlas::new(surface, size.0, size.1))
+        .ok_or("This object's geometry cannot store paint.")?;
+    let mut images = world.resource_mut::<Assets<Image>>();
+    let material = uv_textures::redraw_all(material, &mut images, old, &new)?;
+    if material.normal_map_texture.is_some()
+        && let Err(problem) = mesh.generate_tangents()
+    {
+        warn!("The normal map of {entity:?} is not shown: {problem}");
+    }
+    let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    world.entity_mut(entity).insert(Mesh3d(handle));
+    Ok((size, Some(material)))
+}
+
+/// A copy of an object's mesh in which every triangle has its own texels.
+fn unwrapped(
+    world: &World,
+    entity: Entity,
+    surface: &SurfaceMesh,
+    (width, height): (u32, u32),
+) -> Result<Mesh, String> {
+    let mesh_id = world.get::<Mesh3d>(entity).ok_or("Missing mesh")?.0.id();
+    let layout = unwrap(surface, width, height)
         .ok_or("This object's geometry is too fragmented to unwrap for painting.")?;
     let source = world
         .resource::<Assets<Mesh>>()
         .get(mesh_id)
         .ok_or("Missing mesh asset")?;
-    let unwrapped = apply(source, &surface, &layout);
-    let handle = world.resource_mut::<Assets<Mesh>>().add(unwrapped);
-    world.entity_mut(entity).insert(Mesh3d(handle));
-    Ok(())
+    Ok(apply(source, surface, &layout))
 }
 
 /// Copy a mesh with new UVs, splitting vertices only along chart borders.
@@ -73,7 +156,7 @@ fn apply(source: &Mesh, surface: &SurfaceMesh, layout: &Unwrap) -> Mesh {
     mesh.duplicate_vertices();
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, VertexAttributeValues::Float32x2(uvs));
     mesh.insert_indices(Indices::U32(indices));
-    // Tangents describe the previous UV directions; nothing here samples them.
+    // Tangents describe the previous UV directions.
     mesh.remove_attribute(Mesh::ATTRIBUTE_TANGENT);
     mesh
 }

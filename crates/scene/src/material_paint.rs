@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource, Region, copy_region};
+use crate::painted_relief::PaintedRelief;
 use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
 
 /// The texture that carries an object's painted material, and what it had before.
@@ -52,6 +53,13 @@ impl PaintedMaterial {
             self.original.restore(material);
         }
     }
+    /// Change what the paint lies on. The object's texture is laid over it anew once
+    /// all of it is drawn again.
+    #[cfg(feature = "atmosphere")]
+    pub(crate) fn set_original(&mut self, roughness: f32, metallic: f32) {
+        self.original.roughness = roughness;
+        self.original.metallic = metallic;
+    }
     /// Whether the material still shows what this component says it does.
     pub(crate) fn owns(&self, material: &StandardMaterial) -> bool {
         !self.bound
@@ -61,11 +69,33 @@ impl PaintedMaterial {
     }
 }
 
+/// An object's own material, without what paint does to it beside its colour.
+pub(crate) fn unpainted(world: &World, entity: Entity, material: &mut StandardMaterial) {
+    if let Some(painted) = world.get::<PaintedMaterial>(entity) {
+        painted.unpainted(material);
+    }
+    if let Some(painted) = world.get::<PaintedRelief>(entity) {
+        painted.unpainted(material);
+    }
+}
+
+/// Whether nobody else changed what paint shows beside colour.
+pub(crate) fn owns(world: &World, entity: Entity, material: &StandardMaterial) -> bool {
+    world
+        .get::<PaintedMaterial>(entity)
+        .is_none_or(|m| m.owns(material))
+        && world
+            .get::<PaintedRelief>(entity)
+            .is_none_or(|m| m.owns(material))
+}
+
 /// Give an object its own material back, before its paint is replaced.
 pub(crate) fn release(world: &mut World, entity: Entity) {
-    let Some(painted) = world.entity_mut(entity).take::<PaintedMaterial>() else {
+    let painted = world.entity_mut(entity).take::<PaintedMaterial>();
+    let relief = world.entity_mut(entity).take::<PaintedRelief>();
+    if painted.is_none() && relief.is_none() {
         return;
-    };
+    }
     let handle = world
         .get::<MeshMaterial3d<StandardMaterial>>(entity)
         .map(|m| m.0.clone());
@@ -74,7 +104,12 @@ pub(crate) fn release(world: &mut World, entity: Entity) {
             .resource_mut::<Assets<StandardMaterial>>()
             .get_mut(&handle)
     {
-        painted.unpainted(&mut material);
+        if let Some(painted) = painted {
+            painted.unpainted(&mut material);
+        }
+        if let Some(relief) = relief {
+            relief.unpainted(&mut material);
+        }
     }
 }
 

@@ -260,11 +260,8 @@ pub(crate) fn validate_display(
     {
         return Err("Shared UV original binding changed outside its owner".into());
     }
-    if world
-        .get::<crate::material_paint::PaintedMaterial>(entity)
-        .is_some_and(|m| !m.owns(current))
-    {
-        return Err("Painted roughness and metalness changed outside their owner".into());
+    if !crate::material_paint::owns(world, entity, current) {
+        return Err("Painted roughness, metalness or height changed outside their owner".into());
     }
     let original = t
         .original_texture
@@ -322,9 +319,7 @@ pub(crate) fn capture(
     let mut original = current.clone();
     original.base_color = t.original_color_source;
     original.base_color_texture = t.original_texture.clone();
-    if let Some(painted) = world.get::<crate::material_paint::PaintedMaterial>(entity) {
-        painted.unpainted(&mut original);
-    }
+    crate::material_paint::unpainted(world, entity, &mut original);
     Ok(Some((layers.document().clone(), original)))
 }
 fn selected(world: &World) -> Option<(Entity, u32)> {
@@ -366,6 +361,10 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
         if let Some(l) = r.uv_layers(id) {
             result.enabled = true;
             result.size = [l.document().width, l.document().height];
+            #[cfg(feature = "sculpting")]
+            {
+                result.finer_levels = crate::sculpt_mode::has_finer_levels(world, entity);
+            }
             result.layers = l
                 .document()
                 .layers
@@ -593,6 +592,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         },
         mask: None,
         material: None,
+        height: None,
         pixels,
     };
     // A canvas projected over direct paint used that paint's texture as its base.
@@ -978,7 +978,11 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
         * document
             .layers
             .iter()
-            .map(|l| 1 + l.mask.is_some() as usize + l.material.is_some() as usize)
+            .map(|l| {
+                1 + l.mask.is_some() as usize
+                    + l.material.is_some() as usize
+                    + l.height.is_some() as usize
+            })
             .sum::<usize>();
     if samples > painting::uv_layers::UV_MAX_PIXELS {
         return Err("This many layers do not fit at that size. Merge some first.".into());
@@ -1021,6 +1025,11 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
                 .into_iter()
                 .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
                 .collect();
+        }
+        if let Some(height) = &mut layer.height {
+            let old: Vec<[f32; 1]> = height.iter().map(|v| [*v]).collect();
+            let moved = painting::surface_fill::resample(&surface, &old, width).into_iter();
+            *height = moved.map(|[v]| v).collect();
         }
         if let Some(mask) = &mut layer.mask {
             let old: Vec<[f32; 1]> = mask.iter().map(|v| [*v]).collect();
@@ -1165,6 +1174,11 @@ impl PlacedPaint {
                     .into_iter()
                     .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
                     .collect();
+            }
+            if let Some(height) = &mut layer.height {
+                let old: Vec<[f32; 1]> = height.iter().map(|v| [*v]).collect();
+                let moved = carry(places, &old, width).into_iter();
+                *height = moved.map(|[v]| v).collect();
             }
             if let Some(mask) = &mut layer.mask {
                 let old: Vec<[f32; 1]> = mask.iter().map(|v| [*v]).collect();

@@ -24,6 +24,7 @@
 //! - **Region**: The vertices under one dab, across chunk seams
 //! - **Pipeline**: Orchestrates stroke → tessellate → deform → history
 //! - **Operations**: Subdivide, remesh, decimate, symmetrize, filters and masks
+//! - **Levels**: Detail levels that keep their relief while lower ones change
 //! - **Render**: Meshes to show each chunk, or all of them as one
 
 pub mod alpha;
@@ -34,6 +35,7 @@ pub mod chunking;
 pub mod deformation;
 pub mod history;
 mod influence;
+pub mod levels;
 mod normals;
 pub mod operations;
 pub mod pipeline;
@@ -58,6 +60,7 @@ pub use chunking::{
     SurfaceMesh, merge_two_chunks, rebalance_chunks, split_chunk,
 };
 pub use deformation::DabInfo;
+pub use levels::LevelChange;
 pub use operations::{Filter, MaskOperation, Operation, OperationError};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};
 pub use safety::{SafetyError, validate_sculpt_surface};

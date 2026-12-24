@@ -4,6 +4,7 @@
 //! the saved one, including its chunks. Adjacency is rebuilt while reading.
 
 use super::{ChunkId, ChunkedMesh, MeshChunk, Seam, SharedChunk};
+use crate::levels::{LevelData, Levels};
 use crate::trimesh::{TriMesh, VertexFlags};
 use crate::types::ChunkConfig;
 use crate::validate_sculpt_surface;
@@ -11,6 +12,7 @@ use glam::{Vec2, Vec3};
 use painting::pixel_codec;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 const MALFORMED: &str = "malformed sculpt data";
 
@@ -48,6 +50,9 @@ pub struct ChunkData {
     /// Vertex, other chunk and vertex there.
     #[serde(with = "pixel_codec")]
     seams: Vec<[u32; 3]>,
+    /// The other detail levels, if there are any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    levels: Option<LevelData>,
 }
 
 /// The next `count` values of an array.
@@ -80,6 +85,7 @@ impl ChunkedMesh {
             uv_corners: Vec::new(),
             uv_values: Vec::new(),
             seams: Vec::new(),
+            levels: self.levels.as_ref().map(|levels| levels.data()),
         };
         for chunk in chunks {
             let mesh = &chunk.mesh;
@@ -251,6 +257,9 @@ impl ChunkedMesh {
         };
         mesh.recalculate_bounds();
         validate_sculpt_surface(&mesh).map_err(|error| error.to_string())?;
+        if let Some(levels) = data.levels {
+            mesh.levels = Some(Arc::new(Levels::from_data(levels, &mesh)?));
+        }
         Ok(mesh)
     }
 }

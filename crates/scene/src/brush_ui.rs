@@ -17,6 +17,18 @@ pub(crate) const MAX_PAINT_BRUSH_SIZE: f32 = 512.0;
 pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool {
     match command {
         UiToBevy::ProjectCommand(command) => crate::project::dispatch(world, command),
+        UiToBevy::ModelCommand(command) => crate::model_files::dispatch(world, command),
+        UiToBevy::ChooseFile { purpose, current } => {
+            crate::file_chooser::open(world, *purpose, current)
+        }
+        #[cfg(feature = "atmosphere")]
+        UiToBevy::LookCommand(command) => crate::look::dispatch(world, command),
+        #[cfg(feature = "atmosphere")]
+        UiToBevy::UpdateLighting(settings) => crate::look::set_sky(world, settings.clone()),
+        #[cfg(feature = "atmosphere")]
+        UiToBevy::UpdateAmbientOcclusion(settings) => {
+            crate::look::set_shading(world, settings.clone())
+        }
         UiToBevy::LayoutUpdate(layout) => {
             if let Some(mut state) = world.get_resource_mut::<crate::FrontendUiLayout>() {
                 state.regions = layout.regions.clone();
