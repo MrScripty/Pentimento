@@ -362,7 +362,8 @@ impl SculptingPipeline {
         result: &mut DabProcessResult,
         affected: &mut BTreeSet<ChunkId>,
     ) {
-        if !self.config.tessellation_enabled {
+        // New triangles would have no place in the detail levels.
+        if !self.config.tessellation_enabled || mesh.levels.is_some() {
             return;
         }
         let refinement = refine_region(
@@ -972,6 +973,7 @@ impl SculptingPipeline {
         }
         validate_since(&result, self.validated.as_ref())?;
         let after = SculptSnapshot::capture(owner, &result);
+        let collapsed = mesh.level_count() > 1 && result.level_count() == 1;
         self.history_notice = None;
         match self
             .history
@@ -983,13 +985,38 @@ impl SculptingPipeline {
                     "This operation exceeds the local history limit and cannot be undone.".into(),
                 );
             }
-            Ok(RecordOutcome::Recorded { .. }) => {}
+            Ok(RecordOutcome::Recorded { .. }) => {
+                if collapsed {
+                    let notice = "The levels of this object were removed. Undo brings them back.";
+                    self.history_notice = Some(notice.into());
+                }
+            }
             Err(error) => return refuse(&format!("history acceptance failed: {error:?}")),
         }
         replace_mesh(mesh, &result);
         self.validated = Some(result);
         self.budget.update_current(mesh.total_vertex_count());
         Ok(())
+    }
+
+    /// The history step which only shows this detail level, as a value for `redo` of
+    /// [`Self::restore_history`]. Going back and forth between levels without a change
+    /// can use it, so that it does not fill the history with copies of the surface.
+    pub fn step_to_level(&self, mesh: &ChunkedMesh, level: usize) -> Option<bool> {
+        let shows = |state: Option<&SculptSnapshot>| {
+            state.is_some_and(|state| {
+                state.mesh.level_count() == mesh.level_count() && state.mesh.level() == level
+            })
+        };
+        if level == mesh.level() {
+            return None;
+        }
+        // One step changes the number of levels, the shown one or the surface, never
+        // two of them.
+        if shows(self.history.previous()) {
+            return Some(false);
+        }
+        shows(self.history.following()).then_some(true)
     }
 
     /// Active transactions are blocked: callers may explicitly cancel first.

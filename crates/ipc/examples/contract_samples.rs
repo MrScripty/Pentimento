@@ -5,9 +5,9 @@ use pentimento_ipc::{
     MeshSelectionMode, Modifiers, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
     PrimitiveType, SceneInfo, SceneObject, SculptAlpha, SculptBrushSettings, SculptCommand,
-    SculptDetail, SculptFalloff, SculptMeshInfo, SculptOperation, SculptShading, SculptTool,
-    SurfaceMaskSettings, Transform3D, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
-    UvLayerState, UvReceiverInfo,
+    SculptDetail, SculptFalloff, SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation,
+    SculptShading, SculptTool, SurfaceMaskSettings, Transform3D, UiToBevy, UvLayerBlendMode,
+    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
 };
 use serde::Serialize;
 
@@ -214,6 +214,12 @@ fn main() {
                     vertices: 2_500_002,
                     masked: true,
                     busy: Some("Remeshing".into()),
+                    levels: SculptLevels {
+                        current: 2,
+                        total: 3,
+                        next_faces: 80_000_000,
+                        max_faces: 24_000_000,
+                    },
                 }),
             },
             BevyToUi::tool_catalog(true),
@@ -427,6 +433,9 @@ fn main() {
             }),
             UiToBevy::SculptCommand(SculptCommand::Operation {
                 operation: SculptOperation::Remesh { faces: 200_000 },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Level {
+                change: SculptLevelChange::Show { level: 1 },
             }),
             UiToBevy::SculptCommand(SculptCommand::ResetTool),
             UiToBevy::RequestBrushState,

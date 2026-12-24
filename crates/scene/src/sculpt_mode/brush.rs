@@ -410,6 +410,10 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
             super::operations::start(world, operation);
             return;
         }
+        SculptCommand::Level { change } => {
+            super::operations::change_level(world, change);
+            return;
+        }
         SculptCommand::SetAutoSmooth { .. } if stroking || state.deformation_type.is_anchored() => {
             let message = match stroking {
                 true => "Finish or cancel the active sculpt stroke before changing auto smoothing.",
@@ -484,7 +488,8 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
     update_pipeline(world, configure_brush);
 }
 
-/// Tool letters and [ ] for the radius while sculpting.
+/// Tool letters, [ ] for the radius, and Page Up and Page Down for the detail level
+/// while sculpting.
 pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
     let Some(state) = world.get_resource::<SculptState>().filter(|s| s.active) else {
         return;
@@ -517,6 +522,8 @@ pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
         KeyCode::BracketRight => Some(SculptCommand::SetRadius {
             radius: radius * 1.15,
         }),
+        KeyCode::PageUp => super::operations::next_level(world, true),
+        KeyCode::PageDown => super::operations::next_level(world, false),
         key => shortcut_tool(*key).map(|tool| SculptCommand::SetTool { tool }),
     });
     if let Some(command) = command {

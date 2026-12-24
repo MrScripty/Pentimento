@@ -15,6 +15,7 @@ mesh and mask controls.
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
 | `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, the graph below the object. |
+| `SculptLevels.svelte` | Detail levels of the sculpted object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
 | `graph/` | Node graphs of live materials and stacks of live masks. |
 | `HueField.svelte`, `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |

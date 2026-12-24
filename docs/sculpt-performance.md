@@ -64,6 +64,28 @@ block the editor, which then also has to rebuild the changed render meshes.
 
 The process never held more than 2.3 GB, with the history included.
 
+## Levels
+
+    cargo run -p sculpting --features bevy --example levels_profile -- 5000000 5
+
+One run in the development profile, which optimizes this crate, at load 16 to 24. A sphere of
+18,768 faces gets four more levels. Computing runs in the background, installing blocks the
+editor.
+
+| Change | Faces after | Compute | Install |
+| --- | --- | --- | --- |
+| Add the fifth level | 4,804,608 | 951 | 76 |
+| Down one level, taking in a change of the whole surface | 1,201,152 | 449 | 30 |
+| Down one level without a change | 1,201,152 | 334 | 62 |
+| Down to the lowest level | 18,768 | 35 | 4 |
+| Up from the fourth level to the fifth | 4,804,608 | 826 | 66 |
+| Up from the lowest to the fifth, after changing the lowest | 4,804,608 | 810 | 67 |
+| Delete the lower levels | 4,804,608 | 163 | 1 |
+
+The heights of the fifth level over the lowest take 454. The process never held more than
+2.2 GB, of which the history had up to 1.9 GB. A changed surface of this size takes up to
+590 MB there, so its limit of 2 GB keeps only a few such steps.
+
 ## Everything around a stroke
 
 | Step | Time |

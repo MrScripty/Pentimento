@@ -2,6 +2,7 @@
 //!
 //! The tool catalog lives here, so every frontend shows the same tools, names and
 //! explanations and none of them invents a tool the engine does not have.
+use super::{SculptLevelChange, SculptLevels};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -389,6 +390,10 @@ pub enum SculptCommand {
     Operation {
         operation: SculptOperation,
     },
+    /// Add, remove or choose detail levels. Each change is one undo step.
+    Level {
+        change: SculptLevelChange,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -442,4 +447,6 @@ pub struct SculptMeshInfo {
     pub masked: bool,
     /// Long operation in progress; strokes wait for it.
     pub busy: Option<String>,
+    #[serde(default)]
+    pub levels: SculptLevels,
 }

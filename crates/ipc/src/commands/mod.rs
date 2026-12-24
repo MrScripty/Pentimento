@@ -6,6 +6,7 @@ mod mesh_edit;
 mod paint;
 mod paint_tools;
 mod sculpt;
+mod sculpt_levels;
 mod tool_icons;
 
 pub use gizmo::*;
@@ -14,6 +15,7 @@ pub use mesh_edit::*;
 pub use paint::*;
 pub use paint_tools::*;
 pub use sculpt::*;
+pub use sculpt_levels::*;
 
 use crate::types::Transform3D;
 use serde::{Deserialize, Serialize};
