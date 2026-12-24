@@ -33,6 +33,7 @@ pub mod procedural;
 pub mod projection;
 pub mod projection_target;
 pub mod raycast;
+pub mod relief;
 pub mod stroke_paint;
 pub mod surface;
 mod surface_bends;
@@ -63,6 +64,7 @@ pub use preview::stroke_preview;
 pub use projection::*;
 pub use projection_target::*;
 pub use raycast::*;
+pub use relief::HeightPaint;
 pub use stroke_paint::{BrushEffect, BrushTexel, ChangedBlock, StrokePaint, StrokeStyle};
 pub use surface::*;
 pub use surface_brush::{

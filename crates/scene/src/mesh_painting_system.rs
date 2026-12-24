@@ -49,6 +49,22 @@ struct StrokeSetup {
 pub(crate) struct PaintChannels {
     pub color: bool,
     pub material: painting::MaterialPaint,
+    /// Height in world units.
+    pub height: Option<painting::HeightPaint>,
+}
+impl PaintChannels {
+    /// Height as a length in an object's own units.
+    pub(crate) fn on_object(mut self, linear: Mat3) -> Self {
+        let scale = linear.determinant().abs().cbrt();
+        if let Some(paint) = &mut self.height {
+            paint.height = if scale > 0.0 {
+                paint.height / scale
+            } else {
+                0.0
+            };
+        }
+        self
+    }
 }
 
 impl Default for PaintChannels {
@@ -56,6 +72,7 @@ impl Default for PaintChannels {
         Self {
             color: true,
             material: painting::MaterialPaint::default(),
+            height: None,
         }
     }
 }
@@ -352,6 +369,14 @@ impl MeshPaintingResource {
         change: impl FnOnce(&mut [[f32; 4]], u32, u32),
     ) -> Result<bool, String> {
         self.edit_layer(id, |layers| layers.edit_pixels(change))
+    }
+    /// Rework the height of the active layer as one undoable step.
+    pub(crate) fn edit_layer_height(
+        &mut self,
+        id: u32,
+        change: impl FnOnce(&mut [f32], &painting::uv_layers::UvLayerDocument),
+    ) -> Result<bool, String> {
+        self.edit_layer(id, |layers| layers.edit_height(change))
     }
     fn edit_layer(
         &mut self,
@@ -661,6 +686,7 @@ impl MeshPaintingResource {
             alpha_lock: layer.is_some_and(|l| l.active().meta.alpha_lock),
             color: channels.color,
             material: channels.material,
+            height: channels.height,
         }
     }
     fn begin(
@@ -881,6 +907,7 @@ impl Plugin for MeshPaintingSystemPlugin {
                     process_mesh_paint_events,
                     // Reads the same changed tiles, which the next one clears.
                     crate::material_paint::upload_painted_material,
+                    crate::painted_relief::upload_painted_relief,
                     upload_mesh_dirty_tiles,
                 )
                     .chain(),
@@ -1329,7 +1356,10 @@ fn apply_mesh_paint_events(
                     symmetry: tools.settings.symmetry,
                     axis: cameras.iter().next().map_or(Vec3::X, |c| *c.right()),
                     source,
-                    channels: tools.channels(),
+                    channels: match &surface {
+                        Some((_, linear)) => tools.channels().on_object(*linear),
+                        None => tools.channels(),
+                    },
                 };
                 if let Some(layers) = painting_res.uv_layers.get(mesh_id)
                     && let Err(error) = layers.admits(&painting_res.stroke_style(*mesh_id, &setup))
@@ -1528,7 +1558,7 @@ impl MeshPaintingResource {
         self.fill_layer(
             id,
             BrushEffect::Paint,
-            tools.channels(),
+            tools.channels().on_object(linear),
             |i| coverage[i] * color[3],
             |pixels, _, _| {
                 let blend = tools.blend();
@@ -1567,7 +1597,7 @@ impl MeshPaintingResource {
         self.fill_layer(
             id,
             BrushEffect::Paint,
-            tools.channels(),
+            tools.channels().on_object(Mat3::from(transform.matrix3)),
             |i| {
                 if coverage[i] > 0.0 {
                     color_at(i)[3]
@@ -1623,12 +1653,13 @@ impl MeshPaintingResource {
             color,
             ..
         } = active;
+        let height = height_plane(&self.uv_layers, id);
         path.extend(atlas.mesh(), linear, preset, point, pressure, |dab| {
             let from = source
                 .as_mut()
                 .map(|s| s.follow(atlas.mesh(), linear, &dab));
             stamp(
-                brush, paint, surface, &atlas, linear, &dab, from, *symmetry, *color,
+                brush, paint, surface, height, &atlas, linear, &dab, from, *symmetry, *color,
             );
         });
     }
@@ -1653,6 +1684,7 @@ impl MeshPaintingResource {
                 &mut self.surface_brush,
                 &mut active.paint,
                 surface,
+                height_plane(&self.uv_layers, active.mesh_id),
                 &atlas,
                 linear,
                 &dab,
@@ -1664,12 +1696,21 @@ impl MeshPaintingResource {
     }
 }
 
+/// Height of an object's active layer; empty while it has none.
+fn height_plane(layers: &HashMap<u32, painting::uv_layers::UvLayers>, id: u32) -> &[f32] {
+    layers
+        .get(&id)
+        .and_then(|l| l.active().height.as_deref())
+        .unwrap_or(&[])
+}
+
 /// Lay one dab and its mirrored copies.
 #[allow(clippy::too_many_arguments)]
 fn stamp(
     brush: &mut SurfaceBrush,
     paint: &mut StrokePaint,
     surface: &mut MeshUvSurface,
+    height: &[f32],
     atlas: &SurfaceAtlas,
     linear: Mat3,
     dab: &SurfaceDab,
@@ -1692,14 +1733,9 @@ fn stamp(
             None => Vec::new(),
         };
         let texels = brush.cover(atlas, linear, dab);
-        paint.dab(
-            &mut surface.atlas,
-            texels,
-            color,
-            dab.variation.flow,
-            copy,
-            &from,
-        );
+        let (target, flow) = (&mut surface.atlas, dab.variation.flow);
+        paint.dab(target, texels, color, flow, copy, &from);
+        paint.dab_height(target, height, texels, flow, copy, &from);
     }
 }
 

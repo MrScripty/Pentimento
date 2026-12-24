@@ -137,6 +137,7 @@ fn main() {
                         .collect(),
                     mask: masked.then(|| (0..count).map(|i| (i % 17) as f32 / 16.).collect()),
                     material: None,
+                    height: None,
                 })
                 .collect(),
         };
