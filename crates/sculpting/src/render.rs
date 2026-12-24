@@ -244,17 +244,19 @@ impl ChunkedMesh {
 
     fn chunk_mesh(&self, chunk: &MeshChunk, hard: &HardCorners) -> Mesh {
         let mut shown = Shown::new(self, chunk, hard);
-        if chunk.mesh.has_quads() {
+        let quads = chunk.mesh.has_quads();
+        if quads {
             shown.corners = in_quads(&chunk.mesh, &shown.corners);
         }
         let positions = chunk.mesh.positions();
         let count = shown.sources.len();
         let indices = match u16::try_from(count) {
-            Ok(_) => {
+            // The wireframe of four-sided faces reads indices of 32 bits only.
+            Ok(_) if !quads => {
                 let corners = shown.corners.as_flattened().iter();
                 Indices::U16(corners.map(|&index| index as u16).collect())
             }
-            Err(_) => Indices::U32(shown.corners.into_flattened()),
+            _ => Indices::U32(shown.corners.into_flattened()),
         };
         let mut mesh = triangle_mesh(
             RenderAssetUsages::RENDER_WORLD,
@@ -587,6 +589,22 @@ mod tests {
             if let Some(VertexAttributeValues::Float32x4(colors)) = colors {
                 assert!(colors[3][0] < 0.5 && colors[4][0] == 1.0);
             }
+        }
+    }
+
+    #[test]
+    fn four_sided_faces_are_shown_as_their_wireframe_reads_them() {
+        let sphere = ChunkedMesh::from_bevy_mesh(&Sphere::new(1.0).mesh().uv(32, 16)).unwrap();
+        let settings = crate::FlowSettings {
+            faces: 200,
+            ..Default::default()
+        };
+        let mut quads = crate::flow(&sphere, &settings, &[]).unwrap();
+        for (_, mesh) in quads.take_changed_meshes() {
+            let Some(Indices::U32(indices)) = mesh.indices() else {
+                panic!("the shader cannot read other indices")
+            };
+            assert_eq!(indices.len() % 6, 0);
         }
     }
 }

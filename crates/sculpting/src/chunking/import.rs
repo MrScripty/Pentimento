@@ -89,7 +89,7 @@ impl SurfaceMesh {
         {
             return Err(BuildError::Attributes.into());
         }
-        let uvs = uvs.map_or_else(Vec::new, |uvs| {
+        let mut uvs = uvs.map_or_else(Vec::new, |uvs| {
             let corners = triangles.par_iter();
             corners.map(|t| t.map(|v| uvs[v as usize])).collect()
         });
@@ -105,6 +105,16 @@ impl SurfaceMesh {
             }
             let corners = triangles.as_flattened_mut().par_iter_mut();
             corners.for_each(|v| *v = joined[*v as usize]);
+            // Faces without width, such as those of an inset of zero, are gone now. The
+            // faces beside them meet instead.
+            let whole = |[a, b, c]: &[u32; 3]| a != b && b != c && c != a;
+            if !triangles.par_iter().all(whole) {
+                if !uvs.is_empty() {
+                    let kept = uvs.iter().zip(&triangles).filter(|(_, t)| whole(t));
+                    uvs = kept.map(|(uvs, _)| *uvs).collect();
+                }
+                triangles.retain(whole);
+            }
         }
         let valid = triangles.par_iter().all(|corners| {
             let normal = area_normal(corners.map(|v| positions[v as usize]));
@@ -195,6 +205,26 @@ mod tests {
     }
 
     #[test]
+    fn faces_without_width_are_left_out() {
+        let mut cube = Mesh::from(Cuboid::new(1.0, 2.0, 3.0));
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            cube.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!()
+        };
+        let (count, first) = (positions.len() as u32, positions[0]);
+        let mut thin = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
+        thin.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![first; 24]);
+        cube.merge(&thin).unwrap();
+        assert!(cube.count_vertices() as u32 > count);
+        let cube = ChunkedMesh::from_bevy_mesh(&cube).unwrap();
+        assert_eq!(
+            (cube.total_vertex_count(), cube.total_face_count()),
+            (8, 12)
+        );
+    }
+
+    #[test]
     fn parts_that_touch_stay_separate() {
         // Three sheets on one line would share an edge if they were joined.
         let mut mesh = Mesh::from(Plane3d::default().mesh().size(1.0, 1.0));
@@ -219,7 +249,12 @@ mod tests {
     fn malformed_meshes_are_refused() {
         let good = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
         let mut no_area = good.clone();
-        no_area.scale_by(Vec3::new(1.0, 0.0, 1.0));
+        no_area.remove_indices();
+        no_area.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            (0..24).map(|i| [i as f32, 0.0, 0.0]).collect::<Vec<_>>(),
+        );
+        no_area.insert_indices(Indices::U32((0..24).collect()));
         assert_eq!(
             ChunkedMesh::from_bevy_mesh(&no_area).unwrap_err(),
             ImportError::Build(BuildError::Degenerate)
