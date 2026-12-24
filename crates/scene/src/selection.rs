@@ -66,8 +66,32 @@ pub(crate) fn register(world: &mut World, entity: Entity, id: String, select: bo
     world.entity_mut(entity).insert(Selectable { id });
 }
 
+/// Add an object to the selection if it can be selected.
+#[cfg(feature = "atmosphere")]
+pub(crate) fn add(world: &mut World, entity: Entity) {
+    let Some(id) = world.get::<Selectable>(entity).map(|s| s.id.clone()) else {
+        return;
+    };
+    world.entity_mut(entity).insert(Selected);
+    if let Some(mut state) = world.get_resource_mut::<SelectionState>()
+        && !state.selected_ids.contains(&id)
+    {
+        state.selected_ids.push(id);
+    }
+}
+
+/// Take an object out of the selection.
+#[cfg(feature = "atmosphere")]
+pub(crate) fn deselect(world: &mut World, entity: Entity) {
+    let id = world.get::<Selectable>(entity).map(|s| s.id.clone());
+    world.entity_mut(entity).remove::<Selected>();
+    if let Some(mut state) = world.get_resource_mut::<SelectionState>() {
+        state.selected_ids.retain(|own| Some(own) != id.as_ref());
+    }
+}
+
 /// Handle click events for selection using Pointer events
-fn handle_click_selection(
+pub(crate) fn handle_click_selection(
     mut commands: Commands,
     key_input: Res<ButtonInput<KeyCode>>,
     mut selection: ResMut<SelectionState>,

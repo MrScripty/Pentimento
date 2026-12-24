@@ -7,9 +7,9 @@ This directory holds the active Svelte components that make up Pentimento's brow
 | File/Folder | Description |
 |-------------|-------------|
 | `Toolbar.svelte` | Top-level scene controls, menus, and view toggles. |
-| `SidePanel.svelte` | Material, lighting, and ambient-occlusion controls. |
+| `SidePanel.svelte` | Object mode's dock: material, lights, surroundings, camera and presenting. |
 | `AddObjectMenu.svelte` | Keyboard-accessible add-object dialog used by the active viewport workflows. |
-| `ProjectDialog.svelte` | Save, open and new project, import and export of models. |
+| `ProjectDialog.svelte` | Save, open and new project, import and export of models, choosing a panorama, saving a picture. |
 | `studio/` | The painting and sculpting workspace. |
 
 ## Problem
@@ -64,5 +64,5 @@ current values after a reload, and reports also reflect keyboard adjustments. Se
 [painting and sculpting workspaces](../../../../docs/brush_panels.md).
 
 The Edit menu uses the same edit mode and history availability as the workspace.
-Undo and Redo send one paint or sculpt command and are disabled without history or
+Undo and Redo send one paint, sculpt or object command and are disabled without history or
 during a stroke. Keyboard shortcuts belong to the renderer; the page adds none.

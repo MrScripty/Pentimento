@@ -56,6 +56,19 @@ function assertBevyToUiMessage(message) {
       assert.ok(message.data.path === null || typeof message.data.path === 'string');
       for (const flag of ['replace', 'available']) assert.equal(typeof message.data[flag], 'boolean');
       return;
+    case 'LookStateChanged': {
+      const [light] = message.data.lights;
+      assert.equal(light.light.kind, 'Spot');
+      assert.equal(light.light.temperature, null);
+      assertTuple(light.light.color, 3, 'light color');
+      assert.equal(message.data.surroundings.kind, 'Sky');
+      assert.equal(message.data.view.tone, 'Aces');
+      assert.equal(message.data.view.focus, null);
+      assert.equal(typeof message.data.material.material.roughness, 'number');
+      assert.deepEqual(message.data.turntable, { lights: false, seconds: 20 });
+      for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy']) assert.equal(typeof message.data[flag], 'boolean');
+      return;
+    }
     case 'DepthViewRejected':
       assert.equal(typeof message.data.reason, 'string');
       return;
@@ -176,6 +189,12 @@ function assertUiToBevyMessage(message) {
     case 'ModelCommand':
       assert.equal(typeof (message.data.Import ?? message.data.Export).path, 'string');
       if (message.data.Export) for (const flag of ['selected_only', 'replace']) assert.equal(typeof message.data.Export[flag], 'boolean');
+      return;
+    case 'LookCommand':
+      if (message.data === 'GetState') return;
+      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object)$/);
+      if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
+      if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
       return;
     case 'ChooseFile':
       for (const field of ['purpose', 'current']) assert.equal(typeof message.data[field], 'string');

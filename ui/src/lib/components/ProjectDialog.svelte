@@ -10,14 +10,20 @@
         Save: { title: 'Save project', action: 'Save', example: '/home/me/artwork.pentimento', about: 'Save editable geometry and paint layers to a local .pentimento file.' },
         Open: { title: 'Open project', action: 'Open', example: '/home/me/artwork.pentimento', about: 'Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.' },
         Import: { title: 'Import model', action: 'Import', example: '/home/me/chair.glb', about: 'Add the objects of a glTF, OBJ, STL or PLY file to the scene, with their materials and textures.' },
+        Surroundings: { title: 'Choose a panorama', action: 'Use', example: '/home/me/studio.hdr', about: 'Light the scene with a picture of real surroundings. It is a .hdr or .exr file, twice as wide as it is high, and becomes part of the project.' },
+        Render: { title: 'Save picture', action: 'Save', example: '/home/me/chair.png', about: 'Save what the camera sees as a .png file, without handles and signs of lights.' },
         Export: { title: 'Export model', action: 'Export', example: '/home/me/chair.glb', about: 'Write objects as they look now. A .glb file holds everything; .obj is written with a material file and images beside it.' },
     };
+    const sizes = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160], [2048, 2048], [1080, 1350]];
     let text = $derived(texts[operation]);
     // Freeze the owner at confirmation creation; later state receipts cannot retarget it.
     let generation="";
     let path=$state('');
     let selectedOnly=$state(false);
     let replace=$state(false);
+    let width=$state(1920);
+    let height=$state(1080);
+    let transparent=$state(false);
     /** A path whose replacement the user agreed to in the chooser. */
     let agreed:string|null=null;
     let choosing=$state(false);
@@ -77,6 +83,8 @@
         else if(operation==='Open')bridge.projectCommand({Open:{path:file}});
         else if(operation==='Save')bridge.projectCommand(over?{SaveOver:{path:file}}:{Save:{path:file}});
         else if(operation==='Import')bridge.modelCommand({Import:{path:file}});
+        else if(operation==='Surroundings')bridge.lookCommand({LoadSurroundings:{path:file}});
+        else if(operation==='Render')bridge.lookCommand({SavePicture:{path:file,width,height,transparent,replace:replace||over}});
         else bridge.modelCommand({Export:{path:file,selected_only:selectedOnly,replace:replace||over}});
     }
 </script>
@@ -91,6 +99,12 @@
             {#if operation==='Export'}
                 <label class="option"><input type="checkbox" bind:checked={selectedOnly} disabled={pending} />Only selected objects</label>
                 <label class="option"><input type="checkbox" bind:checked={replace} disabled={pending} />Replace existing files</label>
+            {/if}
+            {#if operation==='Render'}
+                <div class="size"><label>Width<input type="number" min="16" max="8192" step="1" required bind:value={width} disabled={pending} /></label><label>Height<input type="number" min="16" max="8192" step="1" required bind:value={height} disabled={pending} /></label></div>
+                <div class="sizes" role="group" aria-label="Usual sizes">{#each sizes as [w,h]}<button type="button" aria-pressed={width===w&&height===h} disabled={pending} onclick={()=>{width=w;height=h;}}>{w} × {h}</button>{/each}</div>
+                <label class="option"><input type="checkbox" bind:checked={transparent} disabled={pending} />Transparent background, without the ground</label>
+                <label class="option"><input type="checkbox" bind:checked={replace} disabled={pending} />Replace an existing file</label>
             {/if}
             {#if pending && project.notice}<p role="status" class="progress">{project.notice}</p>{/if}
             {#if error}<p role="alert" class="error">{error}</p>{/if}
@@ -107,6 +121,7 @@
     h2{font-size:20px;margin:0 0 12px}p{font-size:13px;line-height:1.5;margin:0 0 16px;color:#ccc}
     label{display:block;font-size:13px;margin-bottom:6px}input{box-sizing:border-box;width:100%;padding:10px;border:1px solid #666;border-radius:4px;background:#16171a;color:#fff}
     .actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}button{padding:8px 16px;border:1px solid #666;border-radius:4px;background:#383b43;color:#fff}button:disabled{opacity:.5}.error{color:#ffb0a8;margin-top:14px}.progress{margin:14px 0 0}
+    .size{display:flex;gap:12px;margin-top:14px}.size label{flex:1;margin:0}.sizes{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.sizes button{padding:4px 8px;font-size:12px}.sizes button[aria-pressed='true']{border-color:var(--accent)}
     .path{display:flex;gap:8px}.path button{flex-shrink:0}.option{display:flex;align-items:center;gap:8px;margin:12px 0 0}.option input{width:auto}
     input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>

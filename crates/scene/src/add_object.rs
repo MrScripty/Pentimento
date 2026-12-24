@@ -135,6 +135,9 @@ fn handle_add_object_event(
             }
         }
 
+        #[cfg(feature = "atmosphere")]
+        commands.queue(move |world: &mut World| crate::look::history::added(world, vec![entity]));
+
         info!("Added object '{}' (id: {}) at {:?}", name, id, position);
     }
 }

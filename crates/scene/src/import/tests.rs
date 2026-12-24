@@ -360,7 +360,7 @@ fn benchmark_large_models() {
         std::fs::remove_file(path).unwrap();
         app
     };
-    read(folder.file("large.stl", stl));
+    drop(read(folder.file("large.stl", stl)));
     let mut app = read(folder.file("large.obj", obj));
     let path = folder.0.join("large.glb");
     let export = ModelCommand::Export {
@@ -371,5 +371,5 @@ fn benchmark_large_models() {
     let started = std::time::Instant::now();
     run(&mut app, export).unwrap();
     println!("exported in {} ms", started.elapsed().as_millis());
-    read(path);
+    drop(read(path));
 }

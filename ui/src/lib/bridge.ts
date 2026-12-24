@@ -6,7 +6,7 @@
  * - WASM modes (Tauri/Electron): Uses CustomEvents for WASM <-> JS communication
  */
 
-import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, PaintCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse } from './types';
+import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, PaintCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse, LookCommand, LightingSettings, AmbientOcclusionSettings } from './types';
 
 // Declare the IPC interface injected by Rust (native modes)
 declare global {
@@ -149,7 +149,7 @@ class BevyBridge {
                 // A fresh direct state supersedes any older startup snapshot.
                 this.pendingNativeState.delete(msg.type);
                 ipc.postMessage(JSON.stringify(msg));
-            } else if (['RequestBrushState', 'GetDepthViewState', 'LayoutUpdate', 'SetUiInputCapture', 'UiDirty'].includes(msg.type)) {
+            } else if (['RequestBrushState', 'GetDepthViewState', 'LayoutUpdate', 'SetUiInputCapture', 'UiDirty'].includes(msg.type) || (msg.type === 'LookCommand' && msg.data === 'GetState')) {
                 this.pendingNativeState.set(msg.type, msg);
             } else {
                 console.warn('IPC not available; mutation command was not queued.');
@@ -304,52 +304,17 @@ class BevyBridge {
         this.send({ type: 'CancelDiffusion', data: { task_id: taskId } });
     }
 
-    // Lighting controls
-    updateLighting(settings: {
-        sunDirection?: [number, number, number];
-        sunColor?: [number, number, number];
-        sunIntensity?: number;
-        ambientColor?: [number, number, number];
-        ambientIntensity?: number;
-        timeOfDay?: number;
-        cloudiness?: number;
-        useTimeOfDay?: boolean;
-        moonPhase?: number;
-        azimuthAngle?: number;
-        pollution?: number;
-    }): void {
-        this.send({
-            type: 'UpdateLighting',
-            data: {
-                sun_direction: settings.sunDirection ?? [-0.5, -0.7, -0.5],
-                sun_color: settings.sunColor ?? [1.0, 0.98, 0.95],
-                sun_intensity: settings.sunIntensity ?? 10000.0,
-                ambient_color: settings.ambientColor ?? [0.6, 0.7, 1.0],
-                ambient_intensity: settings.ambientIntensity ?? 500.0,
-                time_of_day: settings.timeOfDay ?? 12.0,
-                cloudiness: settings.cloudiness ?? 0.0,
-                use_time_of_day: settings.useTimeOfDay ?? true,
-                moon_phase: settings.moonPhase ?? 0.5,
-                azimuth_angle: settings.azimuthAngle ?? 0.0,
-                pollution: settings.pollution ?? 0.0,
-            }
-        });
+    // Lights and look
+    lighting(settings: LightingSettings): void {
+        this.send({ type: 'UpdateLighting', data: settings });
     }
 
-    // Ambient occlusion controls
-    updateAmbientOcclusion(settings: {
-        enabled: boolean;
-        qualityLevel: number;
-        constantObjectThickness: number;
-    }): void {
-        this.send({
-            type: 'UpdateAmbientOcclusion',
-            data: {
-                enabled: settings.enabled,
-                quality_level: settings.qualityLevel,
-                constant_object_thickness: settings.constantObjectThickness,
-            }
-        });
+    ambientOcclusion(settings: AmbientOcclusionSettings): void {
+        this.send({ type: 'UpdateAmbientOcclusion', data: settings });
+    }
+
+    lookCommand(command: LookCommand): void {
+        this.send({ type: 'LookCommand', data: command });
     }
 
     // Add object to scene

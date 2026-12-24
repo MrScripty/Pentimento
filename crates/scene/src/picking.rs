@@ -136,6 +136,40 @@ type Indexed<'a> = (
     Option<&'a Pickable>,
 );
 
+/// The entity under the pointer, its distance, and the place and normal there.
+type Pick = (Entity, f32, Vec3, Vec3);
+
+/// The signs of lights, which are lines and not meshes.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Signs<'w, 's> {
+    #[cfg(feature = "atmosphere")]
+    lights: Query<'w, 's, (Entity, &'static GlobalTransform), With<crate::look::SceneLight>>,
+    gizmo: Option<Res<'w, crate::GizmoState>>,
+    marker: std::marker::PhantomData<&'s ()>,
+}
+
+impl Signs<'_, '_> {
+    /// Lights can be chosen only where their signs are shown.
+    fn pick(&self, ray: &Ray3d, picks: &mut Vec<Pick>) {
+        if !self
+            .gizmo
+            .as_ref()
+            .is_some_and(|gizmo| gizmo.always_visible)
+        {
+            return;
+        }
+        #[cfg(feature = "atmosphere")]
+        for (entity, place) in &self.lights {
+            // A sign is seen through objects, so it is also chosen through them.
+            if crate::look::pick_light(ray, place).is_some() {
+                picks.push((entity, 0.0, place.translation(), -*ray.direction));
+            }
+        }
+        #[cfg(not(feature = "atmosphere"))]
+        let _ = (ray, picks);
+    }
+}
+
 fn pick_objects(
     rays: Res<RayMap>,
     cameras: Query<(&Camera, Option<&RenderLayers>)>,
@@ -143,6 +177,7 @@ fn pick_objects(
     layers: Query<&RenderLayers>,
     sculpted: Query<Sculpted>,
     indexed: Query<Indexed, Without<SculptSurface>>,
+    signs: Signs,
     mut ray_cast: MeshRayCast,
     mut hits: MessageWriter<PointerHits>,
 ) {
@@ -165,7 +200,7 @@ fn pick_objects(
             early_exit_test: &|entity| pickables.get(entity).is_ok_and(|p| p.should_block_lower),
             ..default()
         };
-        let mut picks: Vec<_> = ray_cast
+        let mut picks: Vec<Pick> = ray_cast
             .cast_ray(ray, &settings)
             .iter()
             .map(|(entity, hit)| (*entity, hit.distance, hit.point, hit.normal))
@@ -196,6 +231,7 @@ fn pick_objects(
                 (entity, hit.t, ray.get_point(hit.t), normal)
             }));
         }
+        signs.pick(&ray, &mut picks);
         if !picks.is_empty() {
             let picks = picks.into_iter().map(|(entity, distance, at, normal)| {
                 let hit = HitData::new(id.camera, distance, Some(at), Some(normal));

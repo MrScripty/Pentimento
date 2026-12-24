@@ -37,6 +37,8 @@ mod gizmo_raycast;
 #[cfg(not(target_arch = "wasm32"))]
 mod import;
 mod lighting;
+#[cfg(feature = "atmosphere")]
+mod look;
 #[cfg(feature = "mesh_painting")]
 mod material_paint;
 #[cfg(feature = "mesh_editing")]
@@ -54,6 +56,8 @@ mod mesh_uv_history;
 mod model_files;
 #[cfg(feature = "mesh_painting")]
 mod normal_indicator;
+#[cfg(feature = "atmosphere")]
+mod object_material;
 #[cfg(feature = "selection")]
 mod outline;
 #[cfg(feature = "mesh_painting")]
@@ -114,6 +118,8 @@ pub use gizmo_raycast::{GizmoGeometry, GizmoHandle};
 #[cfg(feature = "atmosphere")]
 pub use lighting::AtmosphereState;
 pub use lighting::{LightingPlugin, SceneLighting, SunLight};
+#[cfg(feature = "atmosphere")]
+pub use look::{duplicate_objects, remove_objects};
 #[cfg(feature = "mesh_editing")]
 pub use mesh_edit_highlight::MeshEditHighlightPlugin;
 #[cfg(feature = "mesh_editing")]
@@ -231,9 +237,33 @@ impl Plugin for ScenePlugin {
             app.add_plugins(OutlinePlugin);
         }
 
+        #[cfg(feature = "atmosphere")]
+        app.add_plugins(look::LookPlugin);
+
         #[cfg(feature = "wireframe")]
         app.add_plugins(WireframeOverlayPlugin);
     }
+}
+
+/// The plane below the objects. It is not selected and belongs to no tool.
+#[derive(Component)]
+pub(crate) struct Ground;
+
+fn ground(
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) -> impl Bundle + use<> {
+    let material = StandardMaterial {
+        base_color: Color::srgb(0.3, 0.3, 0.3),
+        perceptual_roughness: 0.8,
+        ..default()
+    };
+    (
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(10.0, 10.0))),
+        MeshMaterial3d(materials.add(material)),
+        Visibility::Visible,
+        Ground,
+    )
 }
 
 /// Set up a basic PBR test scene
@@ -259,15 +289,7 @@ fn setup_scene(
 
     // Sun lighting is handled by LightingPlugin
 
-    // Ground plane
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(10.0, 10.0))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.3, 0.3, 0.3),
-            perceptual_roughness: 0.8,
-            ..default()
-        })),
-    ));
+    commands.spawn(ground(&mut meshes, &mut materials));
 
     // Test cube
     #[allow(unused_variables)]

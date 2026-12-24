@@ -70,6 +70,7 @@ pub(super) fn add(world: &mut World, mut model: Model) -> Result<String, String>
         crate::selection::clear(world);
     }
     let count = model.objects.len();
+    let mut added = Vec::with_capacity(count);
     let mut number = crate::add_object::project_counter(world);
     for object in model.objects {
         let from = object.material.map(|m| &model.materials[m]);
@@ -98,9 +99,12 @@ pub(super) fn add(world: &mut World, mut model: Model) -> Result<String, String>
             .id();
         #[cfg(feature = "selection")]
         crate::selection::register(world, entity, format!("object_{number}"), select);
-        #[cfg(not(feature = "selection"))]
-        let _ = entity;
+        added.push(entity);
     }
+    #[cfg(feature = "atmosphere")]
+    crate::look::history::added(world, added);
+    #[cfg(not(feature = "atmosphere"))]
+    let _ = added;
     crate::add_object::restore_project_counter(world, number);
     if select {
         crate::camera::frame_object(world);

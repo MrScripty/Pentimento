@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{
     AddPaintCanvasRequest, BlendModeInfo, BrushPreview, CameraCommand, ColorSampleSource, EditMode,
-    FileChoice, FileUse, GizmoCommand, GizmoMode, LayerInfo, MaterialCommand, MeshEditCommand,
-    MeshEditTool, MeshSelectionMode, ModelCommand, ObjectCommand, PAINT_TEXTURE_SIZES,
-    PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintFillArea, PaintFillAreaInfo,
-    PaintTargetState, PaintTip, PaintTipInfo, PaintTool, PaintToolInfo, SculptAlpha,
-    SculptAlphaInfo, SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool,
+    FileChoice, FileUse, GizmoCommand, GizmoMode, LayerInfo, LookCommand, LookState,
+    MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelCommand, ObjectCommand,
+    PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintFillArea,
+    PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool, PaintToolInfo,
+    SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool,
     SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
 };
 use crate::types::{
@@ -199,6 +199,9 @@ pub enum BevyToUi {
 
     /// The file chooser that `ChooseFile` opened was closed.
     FileChosen(FileChoice),
+
+    /// Lights and look of the scene, once the UI has asked for them.
+    LookStateChanged(Box<LookState>),
 }
 
 impl BevyToUi {
@@ -337,6 +340,9 @@ pub enum UiToBevy {
         /// The path typed so far, where the chooser starts.
         current: String,
     },
+
+    /// Lights, surroundings, camera, materials, and undo in object mode.
+    LookCommand(LookCommand),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

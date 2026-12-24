@@ -1,0 +1,152 @@
+//! Lights and look in a project file.
+
+use super::{Panorama, SceneLight, SceneLook, commands, history, lights};
+use bevy::prelude::*;
+use pentimento_ipc::{LightSettings, Surroundings, SurroundingsKind, ViewSettings};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Lights that a scene can have.
+pub(super) const MOST_LIGHTS: usize = 64;
+
+/// Everything that differs from a new scene. Older projects have none of it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct LookDocument {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lights: Vec<LightDocument>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surroundings: Option<Surroundings>,
+    #[serde(with = "shared", skip_serializing_if = "Option::is_none")]
+    panorama: Option<Arc<Panorama>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<ViewSettings>,
+}
+
+/// A panorama is large, so saving shares it with the scene.
+mod shared {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(of: &Option<Arc<Panorama>>, to: S) -> Result<S::Ok, S::Error> {
+        of.as_deref().serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<Arc<Panorama>>, D::Error> {
+        Ok(Option::<Panorama>::deserialize(from)?.map(Arc::new))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LightDocument {
+    id: u32,
+    name: String,
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    light: LightSettings,
+}
+
+impl LookDocument {
+    /// Memory that the panorama takes.
+    pub fn byte_count(&self) -> usize {
+        self.panorama.as_ref().map_or(0, |p| p.light.bytes())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let damaged = || "The project's lights are damaged.".to_string();
+        if self.lights.len() > MOST_LIGHTS {
+            return Err(damaged());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for light in &self.lights {
+            lights::validate(&light.light)?;
+            let rotation = Quat::from_array(light.rotation);
+            let placed = Vec3::from_array(light.translation).is_finite()
+                && rotation.is_finite()
+                && (rotation.length_squared() - 1.0).abs() < 1.0e-3;
+            if !placed || light.name.len() > commands::LONGEST_NAME {
+                return Err(damaged());
+            }
+            if light.id == 0 || light.id == u32::MAX || !ids.insert(light.id) {
+                return Err(damaged());
+            }
+        }
+        if let Some(panorama) = &self.panorama {
+            panorama.light.validate()?;
+        }
+        if let Some(surroundings) = &self.surroundings {
+            commands::validate_surroundings(surroundings)?;
+            if surroundings.kind == SurroundingsKind::Image && self.panorama.is_none() {
+                return Err("The project's surroundings are missing.".into());
+            }
+        }
+        self.view.as_ref().map_or(Ok(()), commands::validate_view)
+    }
+}
+
+/// The look of the scene, or none if it is that of a new one.
+pub(crate) fn capture(world: &mut World) -> Option<LookDocument> {
+    let look = world.get_resource::<SceneLook>()?.clone();
+    let mut query = world.query::<(&SceneLight, &Name, &Transform)>();
+    let mut lights: Vec<LightDocument> = query
+        .iter(world)
+        .map(|(light, name, place)| LightDocument {
+            id: light.id,
+            name: name.to_string(),
+            translation: place.translation.to_array(),
+            rotation: place.rotation.normalize().to_array(),
+            light: light.settings.clone(),
+        })
+        .collect();
+    lights.sort_by_key(|light| light.id);
+    let document = LookDocument {
+        lights,
+        surroundings: Some(look.surroundings).filter(|s| *s != Surroundings::default()),
+        panorama: look.panorama,
+        view: Some(look.view).filter(|v| *v != ViewSettings::default()),
+    };
+    (document != LookDocument::default()).then_some(document)
+}
+
+/// Replace lights and look with those of a checked document.
+pub(crate) fn install(world: &mut World, document: Option<LookDocument>) {
+    history::clear(world);
+    if !world.contains_resource::<SceneLook>() {
+        return;
+    }
+    let mut old = world.query_filtered::<Entity, With<SceneLight>>();
+    let old: Vec<Entity> = old.iter(world).collect();
+    for entity in old {
+        world.despawn(entity);
+    }
+    let document = document.unwrap_or_default();
+    for light in document.lights {
+        let settings = light.light;
+        let place = Transform {
+            translation: Vec3::from_array(light.translation),
+            rotation: Quat::from_array(light.rotation).normalize(),
+            scale: Vec3::ONE,
+        };
+        let entity = world
+            .spawn((
+                SceneLight {
+                    id: light.id,
+                    settings,
+                },
+                Name::new(light.name),
+                place,
+            ))
+            .id();
+        let selectable = SceneLight::selection_id(light.id);
+        crate::selection::register(world, entity, selectable, false);
+    }
+    world.insert_resource(SceneLook {
+        surroundings: document.surroundings.unwrap_or_default(),
+        panorama: document.panorama,
+        view: document.view.unwrap_or_default(),
+        ..default()
+    });
+}

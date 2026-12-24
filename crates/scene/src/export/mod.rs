@@ -275,7 +275,7 @@ impl Picture {
 }
 
 /// Write a file beside its final place and move it there once it is complete.
-fn write_file(
+pub(crate) fn write_file(
     path: &Path,
     replace: bool,
     write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,

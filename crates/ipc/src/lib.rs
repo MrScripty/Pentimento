@@ -37,6 +37,11 @@ pub use commands::{
     UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
 };
 pub use commands::{FileChoice, FileUse, ModelCommand};
+pub use commands::{
+    LightKind, LightSettings, LookCommand, LookState, ObjectMaterial, PictureRequest,
+    SceneLightInfo, SceneObjectCommand, SelectedMaterial, Surroundings, SurroundingsKind,
+    ToneMapping, Turntable, ViewSettings,
+};
 
 // Input types
 pub use input::{KeyboardEvent, Modifiers, MouseButton, MouseEvent};

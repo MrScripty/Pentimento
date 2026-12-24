@@ -52,6 +52,13 @@ impl PaintedMaterial {
             self.original.restore(material);
         }
     }
+    /// Change what the paint lies on. The object's texture is laid over it anew once
+    /// all of it is drawn again.
+    #[cfg(feature = "atmosphere")]
+    pub(crate) fn set_original(&mut self, roughness: f32, metallic: f32) {
+        self.original.roughness = roughness;
+        self.original.metallic = metallic;
+    }
     /// Whether the material still shows what this component says it does.
     pub(crate) fn owns(&self, material: &StandardMaterial) -> bool {
         !self.bound

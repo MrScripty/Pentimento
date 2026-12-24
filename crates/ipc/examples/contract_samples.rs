@@ -1,13 +1,15 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
     BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, FileChoice, FileUse,
-    GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightingSettings, MeshEditCommand,
-    MeshEditTool, MeshSelectionMode, ModelCommand, Modifiers, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
-    PaintTargetState, PaintTool, PrimitiveType, ProjectCommand, SceneInfo, SceneObject,
-    SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptMeshInfo,
-    SculptOperation, SculptShading, SculptTool, SurfaceMaskSettings, Transform3D, UiToBevy,
-    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
+    GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightKind, LightSettings, LightingSettings,
+    LookCommand, LookState, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelCommand,
+    Modifiers, ObjectMaterial, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
+    PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
+    PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo, SceneObject,
+    SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
+    SculptFalloff, SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SelectedMaterial,
+    SurfaceMaskSettings, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
+    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -16,6 +18,51 @@ struct ContractSamples {
     bevy_to_ui: Vec<BevyToUi>,
     ui_to_bevy: Vec<UiToBevy>,
     native_keyboard: Vec<KeyboardEvent>,
+}
+
+fn material() -> ObjectMaterial {
+    ObjectMaterial {
+        color: [0.7, 0.7, 0.7],
+        opacity: 1.0,
+        metallic: 0.0,
+        roughness: 0.5,
+        reflectance: 0.5,
+        emissive: [1.0; 3],
+        emissive_strength: 0.0,
+        clearcoat: 0.0,
+        clearcoat_roughness: 0.5,
+        double_sided: false,
+    }
+}
+
+fn look_state() -> LookState {
+    LookState {
+        lights: vec![SceneLightInfo {
+            id: 1,
+            name: "Spot light".into(),
+            selected: true,
+            light: LightSettings::new(LightKind::Spot),
+        }],
+        surroundings: Surroundings::default(),
+        panorama: Some("studio.hdr".into()),
+        ground: true,
+        view: ViewSettings::default(),
+        sky: LightingSettings::default(),
+        ambient_occlusion: AmbientOcclusionSettings::default(),
+        material: Some(SelectedMaterial {
+            name: "Chair".into(),
+            material: material(),
+        }),
+        selected: 2,
+        can_undo: true,
+        can_redo: false,
+        picking_focus: false,
+        turntable: Some(Turntable {
+            lights: false,
+            seconds: 20.0,
+        }),
+        busy: false,
+    }
 }
 
 fn main() {
@@ -252,6 +299,7 @@ fn main() {
             BevyToUi::ProjectionModeChanged {
                 live_projection: true,
             },
+            BevyToUi::LookStateChanged(Box::new(look_state())),
             BevyToUi::CloseMenus,
         ],
         ui_to_bevy: vec![
@@ -415,6 +463,26 @@ fn main() {
                 purpose: FileUse::ImportModel,
                 current: String::new(),
             },
+            UiToBevy::LookCommand(LookCommand::GetState),
+            UiToBevy::LookCommand(LookCommand::AddLight {
+                kind: LightKind::Area,
+            }),
+            UiToBevy::LookCommand(LookCommand::SetLight {
+                id: 1,
+                light: LightSettings::new(LightKind::Spot),
+            }),
+            UiToBevy::LookCommand(LookCommand::SetSurroundings(Surroundings::default())),
+            UiToBevy::LookCommand(LookCommand::SetView(ViewSettings::default())),
+            UiToBevy::LookCommand(LookCommand::SetMaterial(material())),
+            UiToBevy::LookCommand(LookCommand::SetTurntable(None)),
+            UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
+                path: "/tmp/chair.png".into(),
+                width: 1920,
+                height: 1080,
+                transparent: true,
+                replace: false,
+            })),
+            UiToBevy::LookCommand(LookCommand::Object(SceneObjectCommand::Duplicate)),
             UiToBevy::ProjectCommand(ProjectCommand::SaveOver {
                 path: "/tmp/example.pentimento".into(),
             }),

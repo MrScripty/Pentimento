@@ -61,7 +61,8 @@ export type BevyToUi =
     | { type: 'ToolCatalog'; data: ToolCatalog }
     | { type: 'BrushPreviews'; data: BrushPreviews }
     | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
-    | { type: 'FileChosen'; data: FileChoice };
+    | { type: 'FileChosen'; data: FileChoice }
+    | { type: 'LookStateChanged'; data: LookState };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];
@@ -95,7 +96,8 @@ export type UiToBevy =
     | { type: 'SetEditMode'; data: { mode: EditMode } }
     | { type: 'GetDepthViewState' }
     | { type: 'ModelCommand'; data: ModelCommand }
-    | { type: 'ChooseFile'; data: { purpose: FileUse; current: string } };
+    | { type: 'ChooseFile'; data: { purpose: FileUse; current: string } }
+    | { type: 'LookCommand'; data: LookCommand };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -111,7 +113,7 @@ export interface ProjectState {generation:string;path:string|null;available:bool
 export type ModelCommand =
     | { Import: { path: string } }
     | { Export: { path: string; selected_only: boolean; replace: boolean } };
-export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel';
+export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel' | 'OpenPanorama' | 'SavePicture';
 export interface FileChoice {
     purpose: FileUse;
     /** Null if the user closed the chooser. */
@@ -119,6 +121,93 @@ export interface FileChoice {
     /** The user agreed to replace the existing file. */
     replace: boolean;
     available: boolean;
+}
+
+// Lights, surroundings, camera and materials
+export type Rgb = [number, number, number];
+export type LightKind = 'Point' | 'Spot' | 'Directional' | 'Area';
+export interface LightSettings {
+    kind: LightKind;
+    enabled: boolean;
+    color: Rgb;
+    /** Kelvin of a glowing body whose color the light takes, beside its own. */
+    temperature: number | null;
+    /** Lumens, or lux for a directional light. */
+    intensity: number;
+    radius: number;
+    /** Degrees across. */
+    cone: number;
+    blend: number;
+    size: [number, number];
+    shadows: boolean;
+}
+export type SurroundingsKind = 'Sky' | 'Image' | 'ThreePoint' | 'SoftBox' | 'Rim';
+export interface Surroundings {
+    kind: SurroundingsKind;
+    rotation: number;
+    brightness: number;
+    blur: number;
+    background: boolean;
+    background_color: Rgb;
+}
+export type ToneMapping = 'Aces' | 'AgX' | 'Neutral' | 'Filmic' | 'Reinhard' | 'None';
+export interface ViewSettings {
+    exposure: number;
+    tone: ToneMapping;
+    field_of_view: number;
+    bloom: number;
+    depth_of_field: boolean;
+    /** Null keeps what the camera turns around in focus. */
+    focus: number | null;
+    aperture: number;
+}
+export interface ObjectMaterial {
+    color: Rgb;
+    opacity: number;
+    metallic: number;
+    roughness: number;
+    reflectance: number;
+    emissive: Rgb;
+    emissive_strength: number;
+    clearcoat: number;
+    clearcoat_roughness: number;
+    double_sided: boolean;
+}
+export interface Turntable { lights: boolean; seconds: number }
+export interface PictureRequest { path: string; width: number; height: number; transparent: boolean; replace: boolean }
+export type SceneObjectCommand = 'Delete' | 'Duplicate' | 'Undo' | 'Redo';
+export type LookCommand =
+    | 'GetState'
+    | { AddLight: { kind: LightKind } }
+    | { SetLight: { id: number; light: LightSettings } }
+    | { RenameLight: { id: number; name: string } }
+    | { SelectLight: { id: number } }
+    | { SetSurroundings: Surroundings }
+    | { LoadSurroundings: { path: string } }
+    | { ShowGround: { visible: boolean } }
+    | { SetView: ViewSettings }
+    | { PickFocus: { active: boolean } }
+    | { SetMaterial: ObjectMaterial }
+    | { SetTurntable: Turntable | null }
+    | { SavePicture: PictureRequest }
+    | { Object: SceneObjectCommand };
+export interface LookState {
+    lights: { id: number; name: string; selected: boolean; light: LightSettings }[];
+    surroundings: Surroundings;
+    /** File name of the panorama in the project. */
+    panorama: string | null;
+    ground: boolean;
+    view: ViewSettings;
+    sky: LightingSettings;
+    ambient_occlusion: AmbientOcclusionSettings;
+    /** Of the selected object, if there is exactly one. */
+    material: { name: string; material: ObjectMaterial } | null;
+    selected: number;
+    can_undo: boolean;
+    can_redo: boolean;
+    picking_focus: boolean;
+    turntable: Turntable | null;
+    busy: boolean;
 }
 
 // Scene types

@@ -6,6 +6,7 @@
     import type { DepthViewController } from '$lib/depth-view';
     import type { EditMode, SculptHistoryState } from '$lib/types';
     import { files } from '$lib/files.svelte';
+    import { look, objectsWith } from '$lib/look.svelte';
     import ProjectDialog from './ProjectDialog.svelte';
 
     interface Props {
@@ -22,8 +23,9 @@
     let paintUndo = $state(false);
     let paintRedo = $state(false);
     let sculptHistory = $state<SculptHistoryState>({ undo_strokes: 0, redo_strokes: 0, active: false, notice: null });
-    let canUndo = $derived(mode === 'Paint' ? paintUndo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.undo_strokes > 0);
-    let canRedo = $derived(mode === 'Paint' ? paintRedo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.redo_strokes > 0);
+    let canUndo = $derived(mode === 'None' ? !!look.state?.can_undo : mode === 'Paint' ? paintUndo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.undo_strokes > 0);
+    let chosen = $derived(mode === 'None' && (look.state?.selected ?? 0) > 0);
+    let canRedo = $derived(mode === 'None' ? !!look.state?.can_redo : mode === 'Paint' ? paintRedo : mode === 'Sculpt' && !sculptHistory.active && sculptHistory.redo_strokes > 0);
 
     onMount(() => bridge.subscribe(message => {
         if (message.type === 'PaintBrushStateChanged') {
@@ -113,7 +115,11 @@
             const command = action === 'undo' ? 'Undo' : 'Redo';
             if (mode === 'Paint') bridge.paintCommand(command);
             else if (mode === 'Sculpt') bridge.sculptCommand(command);
+            else objectsWith(command);
         }
+        if (action === 'duplicate' && chosen) objectsWith('Duplicate');
+        if (action === 'delete' && chosen) objectsWith('Delete');
+        if (action === 'picture') files.ask('Render');
         if (action === 'export') studio.exporting = true;
         if (action === 'zoom-in') bridge.cameraZoom(2);
         if (action === 'zoom-out') bridge.cameraZoom(-2);
@@ -150,6 +156,7 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('import')}>Import model...</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('export-model')}>Export model...</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={mode !== 'Paint'} onclick={() => handleMenuAction('export')}>Export images...</button>
+                        {#if look.state}<button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready || look.state.busy} onclick={() => handleMenuAction('picture')}>Save picture...</button>{/if}
                         {#if project.notice}<p class="project-notice" role="status">{project.notice}</p>{/if}
                     </div>
                 {/if}
@@ -170,9 +177,8 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!canUndo} onclick={() => handleMenuAction('undo')}>Undo<kbd aria-hidden="true">Ctrl Z</kbd></button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!canRedo} onclick={() => handleMenuAction('redo')}>Redo<kbd aria-hidden="true">Ctrl Shift Z</kbd></button>
                         <div class="dropdown-divider"></div>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('cut')}>Cut</button>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('copy')}>Copy</button>
-                        <button type="button" class="dropdown-item" role="menuitem" onclick={() => handleMenuAction('paste')}>Paste</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('duplicate')}>Duplicate<kbd aria-hidden="true">Shift D</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('delete')}>Delete<kbd aria-hidden="true">Del</kbd></button>
                     </div>
                 {/if}
             </div>

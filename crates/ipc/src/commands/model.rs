@@ -24,11 +24,17 @@ pub enum FileUse {
     SaveProject,
     ImportModel,
     ExportModel,
+    /// A panorama that lights the scene.
+    OpenPanorama,
+    SavePicture,
 }
 
 impl FileUse {
     pub fn saves(self) -> bool {
-        matches!(self, Self::SaveProject | Self::ExportModel)
+        matches!(
+            self,
+            Self::SaveProject | Self::ExportModel | Self::SavePicture
+        )
     }
 }
 

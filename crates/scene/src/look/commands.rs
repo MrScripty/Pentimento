@@ -1,0 +1,435 @@
+//! Commands from the interface, and the state it is told in return.
+
+use super::history::{self, Change, SceneHistory, Subject};
+use super::{Ground, LookSettings, SceneLight, SceneLook, lights, tell};
+use crate::object_material;
+use crate::{CanvasPlane, OutboundUiMessages, Selected};
+use bevy::prelude::*;
+use pentimento_ipc::{
+    AmbientOcclusionSettings, BevyToUi, LightSettings, LightingSettings, LookCommand, LookState,
+    ObjectMaterial, SceneLightInfo, SceneObjectCommand, SelectedMaterial, Surroundings,
+    SurroundingsKind, Turntable, ViewSettings,
+};
+
+/// Longest name of a light in bytes.
+pub(super) const LONGEST_NAME: usize = 256;
+
+pub(super) struct StatePlugin;
+
+impl Plugin for StatePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Published>()
+            .add_systems(Last, publish)
+            .add_systems(
+                Update,
+                lights::pick_focus
+                    .run_if(|look: Res<SceneLook>| look.picking_focus)
+                    .before(crate::selection::handle_click_selection),
+            );
+    }
+}
+
+/// The state as the interface knows it, once it has asked.
+#[derive(Resource, Default)]
+struct Published {
+    wanted: bool,
+    last: Option<LookState>,
+}
+
+pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
+    if matches!(command, LookCommand::GetState) {
+        *world.resource_mut::<Published>() = Published {
+            wanted: true,
+            last: None,
+        };
+        return;
+    }
+    let done = match command.clone() {
+        LookCommand::GetState => Ok(()),
+        LookCommand::AddLight { kind } => add_light(world, LightSettings::new(kind)),
+        LookCommand::SetLight { id, light } => set_light(world, id, light),
+        LookCommand::RenameLight { id, name } => rename_light(world, id, name),
+        LookCommand::SelectLight { id } => find_light(world, id).map(|(entity, _)| {
+            crate::selection::clear(world);
+            crate::selection::add(world, entity);
+        }),
+        LookCommand::SetSurroundings(next) => set_surroundings(world, next),
+        LookCommand::LoadSurroundings { path } => {
+            super::surroundings::load(world, &path);
+            Ok(())
+        }
+        LookCommand::ShowGround { visible } => {
+            show_ground(world, visible);
+            Ok(())
+        }
+        LookCommand::SetView(next) => set_view(world, next),
+        LookCommand::PickFocus { active } => {
+            world.resource_mut::<SceneLook>().picking_focus = active;
+            Ok(())
+        }
+        LookCommand::SetMaterial(next) => set_material(world, next),
+        LookCommand::SetTurntable(next) => set_turntable(world, next),
+        LookCommand::SavePicture(request) => {
+            super::picture::begin(world, request);
+            Ok(())
+        }
+        LookCommand::Object(command) => object_command(world, command),
+    };
+    if let Err(message) = done {
+        // The interface goes back to what is true.
+        world.resource_mut::<Published>().last = None;
+        tell(world, message);
+    }
+}
+
+fn add_light(world: &mut World, settings: LightSettings) -> Result<(), String> {
+    use crate::MainCamera;
+    if lights_in(world) >= super::document::MOST_LIGHTS {
+        return Err("The scene has as many lights as it can hold. Delete one first.".into());
+    }
+    let camera = world
+        .query_filtered::<(&crate::OrbitCamera, &Transform), With<MainCamera>>()
+        .iter(world)
+        .next()
+        .map(|(orbit, place)| lights::beside_camera(orbit, place));
+    let place = camera
+        .unwrap_or_else(|| Transform::from_xyz(2.0, 3.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y));
+    let name = lights::name(settings.kind).to_owned();
+    let light = lights::spawn(world, settings, name, place);
+    crate::selection::clear(world);
+    crate::selection::add(world, light);
+    history::added(world, vec![light]);
+    Ok(())
+}
+
+pub(super) fn lights_in(world: &mut World) -> usize {
+    world.query::<&SceneLight>().iter(world).count()
+}
+
+fn find_light(world: &mut World, id: u32) -> Result<(Entity, SceneLight), String> {
+    let mut lights = world.query::<(Entity, &SceneLight)>();
+    let found = lights.iter(world).find(|(_, light)| light.id == id);
+    found
+        .map(|(entity, light)| (entity, light.clone()))
+        .ok_or("This light is no longer there.".into())
+}
+
+fn set_light(world: &mut World, id: u32, next: LightSettings) -> Result<(), String> {
+    lights::validate(&next)?;
+    let (entity, before) = find_light(world, id)?;
+    if next.kind != before.settings.kind {
+        return Err("A light cannot become one of another kind. Add a new one.".into());
+    }
+    if next == before.settings {
+        return Ok(());
+    }
+    let name = world.get::<Name>(entity).cloned().unwrap_or_default();
+    history::record(
+        world,
+        Subject::Light(id),
+        Change::Light(entity, before, name),
+    );
+    world
+        .entity_mut(entity)
+        .insert(SceneLight { id, settings: next });
+    Ok(())
+}
+
+fn rename_light(world: &mut World, id: u32, name: String) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > LONGEST_NAME {
+        return Err("Enter a shorter name that is not empty.".into());
+    }
+    let (entity, light) = find_light(world, id)?;
+    let before = world.get::<Name>(entity).cloned().unwrap_or_default();
+    if before.as_str() != name {
+        history::record(world, Subject::Once, Change::Light(entity, light, before));
+        world.entity_mut(entity).insert(Name::new(name.to_owned()));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_surroundings(next: &Surroundings) -> Result<(), String> {
+    let unit = |v: &f32| (0.0..=1.0).contains(v);
+    let valid = (-360.0..=360.0).contains(&next.rotation)
+        && (0.0..=100.0).contains(&next.brightness)
+        && unit(&next.blur)
+        && next.background_color.iter().all(unit);
+    valid
+        .then_some(())
+        .ok_or("These surroundings are not possible.".into())
+}
+
+/// Remember the present settings before a change of one part of them.
+fn record_settings(world: &mut World, subject: Subject) {
+    let before = Box::new(LookSettings::of(world));
+    history::record(world, subject, Change::Settings(before));
+}
+
+fn set_surroundings(world: &mut World, next: Surroundings) -> Result<(), String> {
+    validate_surroundings(&next)?;
+    let look = world.resource::<SceneLook>();
+    if next.kind == SurroundingsKind::Image && look.panorama.is_none() {
+        return Err("Choose a .hdr or .exr file first.".into());
+    }
+    if next != look.surroundings {
+        let subject = match next.kind == look.surroundings.kind {
+            true => Subject::Surroundings,
+            false => Subject::Once,
+        };
+        record_settings(world, subject);
+        world.resource_mut::<SceneLook>().surroundings = next;
+    }
+    Ok(())
+}
+
+/// Use a panorama that has been read.
+pub(super) fn use_panorama(world: &mut World, panorama: super::Panorama) {
+    record_settings(world, Subject::Once);
+    let mut look = world.resource_mut::<SceneLook>();
+    look.panorama = Some(std::sync::Arc::new(panorama));
+    look.surroundings.kind = SurroundingsKind::Image;
+}
+
+fn show_ground(world: &mut World, visible: bool) {
+    let mut grounds = world.query_filtered::<(Entity, &Visibility), With<Ground>>();
+    let before: Vec<_> = grounds.iter(world).map(|(e, v)| (e, *v)).collect();
+    if before.is_empty() {
+        if visible {
+            add_ground(world);
+        }
+        return;
+    }
+    let next = match visible {
+        true => Visibility::Visible,
+        false => Visibility::Hidden,
+    };
+    for (entity, _) in &before {
+        world.entity_mut(*entity).insert(next);
+    }
+    history::record(world, Subject::Once, Change::Shown(before));
+}
+
+/// Lay the ground that a new project does not have.
+fn add_ground(world: &mut World) {
+    let ground = world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        crate::ground(&mut meshes, &mut materials)
+    });
+    let ground = world.spawn(ground).id();
+    history::added(world, vec![ground]);
+}
+
+pub(super) fn validate_view(view: &ViewSettings) -> Result<(), String> {
+    let valid = (-6.0..=24.0).contains(&view.exposure)
+        && (5.0..=120.0).contains(&view.field_of_view)
+        && (0.0..=1.0).contains(&view.bloom)
+        && view.focus.is_none_or(|f| (0.01..=10_000.0).contains(&f))
+        && (0.1..=64.0).contains(&view.aperture);
+    valid
+        .then_some(())
+        .ok_or("These camera values are not possible.".into())
+}
+
+fn set_view(world: &mut World, next: ViewSettings) -> Result<(), String> {
+    validate_view(&next)?;
+    if next != world.resource::<SceneLook>().view {
+        record_settings(world, Subject::View);
+        world.resource_mut::<SceneLook>().view = next;
+    }
+    Ok(())
+}
+
+pub(super) fn focus_at(world: &mut World, depth: f32) {
+    let mut view = world.resource::<SceneLook>().view.clone();
+    view.focus = Some(depth.clamp(0.01, 10_000.0));
+    view.depth_of_field = true;
+    if let Err(message) = set_view(world, view) {
+        tell(world, message);
+    }
+}
+
+/// Change the sun and the air.
+pub(crate) fn set_sky(world: &mut World, next: LightingSettings) {
+    let Some(sky) = world.get_resource::<crate::SceneLighting>() else {
+        return;
+    };
+    if let Err(message) = crate::project::validate_lighting(&next) {
+        world.resource_mut::<Published>().last = None;
+        return tell(world, message);
+    }
+    if sky.settings != next {
+        record_settings(world, Subject::Sky);
+        world.resource_mut::<crate::SceneLighting>().settings = next;
+    }
+}
+
+/// Change the shading of corners.
+pub(crate) fn set_shading(world: &mut World, next: AmbientOcclusionSettings) {
+    let Some(shading) = world.get_resource::<crate::SceneAmbientOcclusion>() else {
+        return;
+    };
+    if let Err(message) = crate::project::validate_ambient_occlusion(&next) {
+        world.resource_mut::<Published>().last = None;
+        return tell(world, message);
+    }
+    if shading.settings != next {
+        record_settings(world, Subject::Shading);
+        let mut shading = world.resource_mut::<crate::SceneAmbientOcclusion>();
+        shading.update(next);
+    }
+}
+
+type OneMaterial = (
+    With<Selected>,
+    With<MeshMaterial3d<StandardMaterial>>,
+    Without<CanvasPlane>,
+);
+
+/// The object whose material is shown: the only one that is selected.
+fn material_owner(world: &mut World) -> Option<Entity> {
+    let mut selected = world.query_filtered::<Entity, OneMaterial>();
+    let mut selected = selected.iter(world);
+    selected.next().filter(|_| selected.next().is_none())
+}
+
+fn set_material(world: &mut World, next: ObjectMaterial) -> Result<(), String> {
+    let owner = material_owner(world).ok_or("Select one object to change its material.")?;
+    let before = object_material::read(world, owner).ok_or("This object has no material.")?;
+    if before.values != next {
+        object_material::write(world, owner, &before.with(next))?;
+        let change = Change::Material(owner, Box::new(before));
+        history::record(world, Subject::Material(owner), change);
+    }
+    Ok(())
+}
+
+fn set_turntable(world: &mut World, next: Option<Turntable>) -> Result<(), String> {
+    if next.is_some_and(|t| !(2.0..=600.0).contains(&t.seconds)) {
+        return Err("One turn takes between 2 seconds and 10 minutes.".into());
+    }
+    world.resource_mut::<SceneLook>().turntable = next;
+    Ok(())
+}
+
+pub(super) fn object_command(world: &mut World, command: SceneObjectCommand) -> Result<(), String> {
+    let brush = world
+        .get_resource::<crate::GizmoState>()
+        .is_some_and(|gizmo| !gizmo.always_visible || gizmo.is_active);
+    if brush {
+        return Err("Finish what you are doing and switch to Object mode first.".into());
+    }
+    let selected = |world: &mut World| -> Vec<Entity> {
+        let mut selected = world.query_filtered::<Entity, With<Selected>>();
+        let mut selected: Vec<_> = selected.iter(world).collect();
+        selected.sort();
+        selected
+    };
+    match command {
+        SceneObjectCommand::Undo => {
+            history::undo(world);
+        }
+        SceneObjectCommand::Redo => {
+            history::redo(world);
+        }
+        SceneObjectCommand::Delete => {
+            let selected = selected(world);
+            remove_objects(world, selected)?;
+        }
+        SceneObjectCommand::Duplicate => {
+            let selected = selected(world);
+            super::duplicate_objects(world, &selected)?;
+        }
+    }
+    Ok(())
+}
+
+/// Delete objects and lights so that they can come back with undo.
+pub fn remove_objects(world: &mut World, entities: Vec<Entity>) -> Result<(), String> {
+    #[cfg(feature = "mesh_painting")]
+    for entity in &entities {
+        let plane = world.get::<CanvasPlane>(*entity).map(|c| c.plane_id);
+        let targets = world.get_resource::<crate::ProjectionTargets>();
+        if let (Some(plane), Some(targets)) = (plane, targets)
+            && targets.shows_plane(plane)
+        {
+            return Err(
+                "Paint from this canvas is still on an object, so it stays. Apply or \
+                        clear that paint first."
+                    .into(),
+            );
+        }
+    }
+    if let Some(mut canvas) = world.get_resource_mut::<crate::ActiveCanvasPlane>()
+        && canvas.entity.is_some_and(|e| entities.contains(&e))
+    {
+        canvas.entity = None;
+    }
+    if let Some(mut paint) = world.get_resource_mut::<crate::PaintMode>()
+        && paint.direct_target.is_some_and(|e| entities.contains(&e))
+    {
+        paint.direct_target = None;
+    }
+    history::remove(world, entities);
+    Ok(())
+}
+
+fn state(world: &mut World) -> LookState {
+    let mut lights = world.query::<(&SceneLight, &Name, Has<Selected>)>();
+    let mut lights: Vec<SceneLightInfo> = lights
+        .iter(world)
+        .map(|(light, name, selected)| SceneLightInfo {
+            id: light.id,
+            name: name.to_string(),
+            selected,
+            light: light.settings.clone(),
+        })
+        .collect();
+    lights.sort_by_key(|light| light.id);
+    let mut selected = world.query_filtered::<(), With<Selected>>();
+    let selected = selected.iter(world).count() as u32;
+    let mut grounds = world.query_filtered::<&Visibility, With<Ground>>();
+    let ground = grounds.iter(world).any(|v| *v != Visibility::Hidden);
+    let material = material_owner(world).and_then(|owner| {
+        let name = world.get::<Name>(owner).map_or("Object", |n| n.as_str());
+        Some(SelectedMaterial {
+            name: name.to_owned(),
+            material: object_material::read(world, owner)?.values,
+        })
+    });
+    let busy = super::picture::busy(world);
+    let settings = LookSettings::of(world);
+    let look = world.resource::<SceneLook>();
+    let history = world.resource::<SceneHistory>();
+    LookState {
+        lights,
+        surroundings: settings.surroundings,
+        panorama: settings.panorama.map(|p| p.name.clone()),
+        ground,
+        view: settings.view,
+        sky: settings.sky,
+        ambient_occlusion: settings.shading,
+        material,
+        selected,
+        can_undo: history.can_undo(),
+        can_redo: history.can_redo(),
+        picking_focus: look.picking_focus,
+        turntable: look.turntable,
+        busy,
+    }
+}
+
+/// Tell the interface when something it shows has changed.
+fn publish(world: &mut World) {
+    if !world.resource::<Published>().wanted {
+        return;
+    }
+    let now = state(world);
+    if world.resource::<Published>().last.as_ref() == Some(&now) {
+        return;
+    }
+    if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+        outbound.send(BevyToUi::LookStateChanged(Box::new(now.clone())));
+        world.resource_mut::<Published>().last = Some(now);
+    }
+}

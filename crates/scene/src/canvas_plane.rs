@@ -169,7 +169,7 @@ pub(crate) fn handle_canvas_plane_events(
     mut active_plane: ResMut<ActiveCanvasPlane>,
     mut id_generator: ResMut<CanvasPlaneIdGenerator>,
     mut canvas_query: Query<&mut CanvasPlane>,
-    camera_query: Query<&GlobalTransform, With<MainCamera>>,
+    camera_query: Query<(&GlobalTransform, Option<&Projection>), With<MainCamera>>,
     mut orbit_camera_query: Query<&mut OrbitCamera>,
     mut paint_mode: ResMut<PaintMode>,
     edit_mode: Res<crate::edit_mode::EditModeState>,
@@ -254,7 +254,7 @@ pub(crate) fn handle_canvas_plane_events(
             }
             CanvasPlaneEvent::CreateInFrontOfCamera { width, height } => {
                 // Get camera position and forward direction
-                let Ok(camera_transform) = camera_query.single() else {
+                let Ok((camera_transform, projection)) = camera_query.single() else {
                     warn!("No main camera found for CreateInFrontOfCamera");
                     continue;
                 };
@@ -269,8 +269,7 @@ pub(crate) fn handle_canvas_plane_events(
                 let plane_id = id_generator.next();
 
                 // Calculate plane size to fill camera's field of view
-                // Default Bevy FOV is 45 degrees (vertical)
-                let fov = std::f32::consts::FRAC_PI_4;
+                let (fov, _) = crate::camera::field_of_view(projection);
                 let half_height = (fov / 2.0).tan() * distance;
                 // Use canvas aspect ratio for the plane
                 let aspect_ratio = *width as f32 / *height as f32;

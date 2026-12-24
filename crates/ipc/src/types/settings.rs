@@ -27,7 +27,7 @@ impl Default for AppSettings {
 }
 
 /// Configurable lighting settings for the scene.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightingSettings {
     /// Sun direction as normalized vector (pointing toward light source)
     pub sun_direction: [f32; 3],
@@ -86,7 +86,7 @@ impl Default for LightingSettings {
 }
 
 /// Screen-space ambient occlusion settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmbientOcclusionSettings {
     /// Enable/disable SSAO
     pub enabled: bool,

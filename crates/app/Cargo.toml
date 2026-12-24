@@ -18,6 +18,7 @@ bevy = { workspace = true, features = [
     "3d",
     "bevy_ui",
     "bevy_ui_render",
+    "area_light_luts",
     "wayland",
     "x11",
     "ktx2",

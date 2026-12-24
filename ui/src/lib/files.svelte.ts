@@ -1,7 +1,7 @@
 /** File work the user asked for, wherever its command stands in the interface. */
 import type { FileUse, ProjectState } from './types';
 
-export type FileOperation = 'Save' | 'Open' | 'New' | 'Import' | 'Export';
+export type FileOperation = 'Save' | 'Open' | 'New' | 'Import' | 'Export' | 'Surroundings' | 'Render';
 
 class Files {
     /** The operation whose dialog is open. */
@@ -23,4 +23,5 @@ export const files = new Files();
 
 export const fileUses: Record<Exclude<FileOperation, 'New'>, FileUse> = {
     Save: 'SaveProject', Open: 'OpenProject', Import: 'ImportModel', Export: 'ExportModel',
+    Surroundings: 'OpenPanorama', Render: 'SavePicture',
 };
