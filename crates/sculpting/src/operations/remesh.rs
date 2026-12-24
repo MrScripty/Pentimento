@@ -511,7 +511,7 @@ fn line_of(axis: usize, [x, y, z]: [u32; 3]) -> (u64, u32) {
 }
 
 /// The edges around each opening of a surface.
-fn caps(mesh: &TriMesh) -> Vec<Vec<(u32, u32)>> {
+pub(super) fn caps(mesh: &TriMesh) -> Vec<Vec<(u32, u32)>> {
     let mut visited = vec![false; mesh.triangles.len() * 3];
     let mut caps = Vec::new();
     for start in 0..visited.len() as u32 {

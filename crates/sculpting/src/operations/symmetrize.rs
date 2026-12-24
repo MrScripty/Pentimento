@@ -1,7 +1,7 @@
 //! Replacing one side of the surface by the mirror image of the other.
 
 use super::OperationError;
-use crate::chunking::{ChunkedMesh, SurfaceMesh};
+use crate::chunking::{ChunkedMesh, NO_DIAGONAL, SurfaceMesh};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
@@ -79,6 +79,7 @@ pub(super) fn symmetrize(
 
     let mut triangles = Vec::new();
     let mut uvs = Vec::new();
+    let mut diagonals = Vec::new();
     for (face, corners) in surface.triangles.iter().enumerate() {
         if !corners.iter().any(|&v| above(v)) {
             continue; // Below the plane or in it.
@@ -96,6 +97,16 @@ pub(super) fn symmetrize(
             } else if above(a) && below(b) {
                 polygon.push((cut(b, a), uv_b.lerp(uv_a, share(b, a))));
             }
+        }
+        if !surface.diagonals.is_empty() {
+            // Cut faces become triangles, and with them their other halves.
+            let whole = polygon.len() == 3 && polygon.iter().zip(corners).all(|(a, b)| a.0 == *b);
+            let edge = if whole {
+                surface.diagonals[face]
+            } else {
+                NO_DIAGONAL
+            };
+            diagonals.extend(std::iter::repeat_n(edge, polygon.len() - 2));
         }
         for i in 1..polygon.len() - 1 {
             let part = [polygon[0], polygon[i], polygon[i + 1]];
@@ -160,6 +171,12 @@ pub(super) fn symmetrize(
     let mirrored: Vec<_> = uvs.iter().map(|&[a, b, c]| [a, c, b]).collect();
     result.uvs = uvs;
     result.uvs.extend(mirrored);
+    let mirrored: Vec<_> = diagonals
+        .iter()
+        .map(|&edge| if edge == NO_DIAGONAL { edge } else { 2 - edge })
+        .collect();
+    result.diagonals = diagonals;
+    result.diagonals.extend(mirrored);
     if result.triangles.is_empty() {
         return Err(OperationError::Empty);
     }

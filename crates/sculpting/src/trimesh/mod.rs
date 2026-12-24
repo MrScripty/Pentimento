@@ -15,6 +15,8 @@ use std::ops::BitOr;
 
 /// Marks an absent edge, vertex or triangle.
 pub const NONE: u32 = u32::MAX;
+/// Marks a triangle that is not part of a four-sided face.
+pub const NO_DIAGONAL: u8 = 3;
 
 /// Properties of a vertex.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,6 +67,10 @@ pub struct TriMesh {
     pub(crate) twins: Vec<[u32; 3]>,
     /// Texture coordinates by corner. Empty for a mesh without them.
     pub(crate) uvs: Vec<[Vec2; 3]>,
+    /// The edge of each triangle, 0 to 2, that is the diagonal of a four-sided face,
+    /// or [`NO_DIAGONAL`]. It counts only if the triangle behind it agrees, so an edit
+    /// of one half is enough to dissolve the face. Empty if there are none.
+    pub(crate) diagonals: Vec<u8>,
 }
 
 /// The next edge around a triangle.
@@ -136,6 +142,7 @@ impl TriMesh {
             triangles,
             twins: Vec::new(),
             uvs,
+            diagonals: Vec::new(),
         };
         mesh.connect()?;
         Ok(mesh)
@@ -298,6 +305,28 @@ impl TriMesh {
         }
     }
 
+    /// The other half of the four-sided face that a triangle belongs to.
+    pub fn other_half(&self, face: u32) -> Option<u32> {
+        let half = |face: u32| {
+            let edge = *self.diagonals.get(face as usize)?;
+            (edge < NO_DIAGONAL).then_some(face * 3 + u32::from(edge))
+        };
+        let twin = self.twin(half(face)?)?;
+        (half(twin / 3) == Some(twin)).then_some(twin / 3)
+    }
+
+    /// Whether any two triangles form a four-sided face.
+    pub fn has_quads(&self) -> bool {
+        (0..self.diagonals.len() as u32).any(|face| self.other_half(face).is_some())
+    }
+
+    /// The triangle changed: it is no half of a four-sided face any more.
+    fn dissolve(&mut self, face: u32) {
+        if let Some(edge) = self.diagonals.get_mut(face as usize) {
+            *edge = NO_DIAGONAL;
+        }
+    }
+
     pub fn corners(&self, face: u32) -> [Vec3; 3] {
         self.triangles[face as usize].map(|v| self.positions[v as usize])
     }
@@ -423,6 +452,7 @@ impl TriMesh {
             + bytes(&self.triangles)
             + bytes(&self.twins)
             + bytes(&self.uvs)
+            + bytes(&self.diagonals)
     }
 
     /// Check that all references are in range, edges pair up and vertices without
@@ -434,6 +464,7 @@ impl TriMesh {
             || ![0, vertices].contains(&self.layer.len())
             || self.twins.len() != self.triangles.len()
             || ![0, self.triangles.len()].contains(&self.uvs.len())
+            || ![0, self.triangles.len()].contains(&self.diagonals.len())
         {
             return Err("attribute arrays of different lengths");
         }

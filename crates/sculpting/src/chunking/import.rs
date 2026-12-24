@@ -140,6 +140,7 @@ impl SurfaceMesh {
             mask: Vec::new(),
             triangles,
             uvs,
+            ..Default::default()
         })
     }
 }

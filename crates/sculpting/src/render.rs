@@ -9,7 +9,7 @@
 //! vertex several texture coordinates, or a hard edge several normals.
 
 use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk};
-use crate::trimesh::{NONE, shading_normal};
+use crate::trimesh::{NONE, TriMesh, shading_normal};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use glam::{Vec2, Vec3};
@@ -186,6 +186,21 @@ fn separate_fans(indices: &mut [u32], divided: &[bool]) -> Vec<usize> {
     copies
 }
 
+/// Triangles in the order in which a wireframe of four-sided faces expects them: every
+/// two that follow each other are one face. An empty triangle stands beside one that is
+/// alone, so that it keeps all its edges.
+fn in_quads(mesh: &TriMesh, corners: &[[u32; 3]]) -> Vec<[u32; 3]> {
+    let mut ordered = Vec::with_capacity(corners.len() + corners.len() / 8);
+    for (face, own) in corners.iter().enumerate() {
+        match mesh.other_half(face as u32) {
+            Some(half) if half as usize > face => ordered.extend([*own, corners[half as usize]]),
+            Some(_) => {}
+            None => ordered.extend([*own, [own[0]; 3]]),
+        }
+    }
+    ordered
+}
+
 fn triangle_mesh(
     usage: RenderAssetUsages,
     positions: Vec<Vec3>,
@@ -228,7 +243,10 @@ impl ChunkedMesh {
     }
 
     fn chunk_mesh(&self, chunk: &MeshChunk, hard: &HardCorners) -> Mesh {
-        let shown = Shown::new(self, chunk, hard);
+        let mut shown = Shown::new(self, chunk, hard);
+        if chunk.mesh.has_quads() {
+            shown.corners = in_quads(&chunk.mesh, &shown.corners);
+        }
         let positions = chunk.mesh.positions();
         let count = shown.sources.len();
         let indices = match u16::try_from(count) {

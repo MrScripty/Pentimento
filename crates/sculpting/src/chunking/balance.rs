@@ -2,7 +2,7 @@
 
 use super::{ChunkId, ChunkedMesh, MeshChunk, Seam};
 use crate::ChunkConfig;
-use crate::trimesh::{NONE, TriMesh, VertexFlags};
+use crate::trimesh::{NO_DIAGONAL, NONE, TriMesh, VertexFlags};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a rebalance did. Created chunks may themselves have been replaced again.
@@ -88,16 +88,26 @@ pub fn split_chunk(mesh: &mut ChunkedMesh, id: ChunkId) -> Option<(ChunkId, Chun
         return None;
     }
     let axis = chunk.bounds.longest_axis();
+    // Both triangles of a four-sided face stay together.
     let mut faces: Vec<(f32, u32)> = (0..count as u32)
+        .filter(|&face| chunk.mesh.other_half(face).is_none_or(|half| face < half))
         .map(|face| (chunk.mesh.corners(face).iter().map(|p| p[axis]).sum(), face))
         .collect();
-    faces.select_nth_unstable_by(count / 2, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let middle = faces.len() / 2;
+    if middle == 0 {
+        return None;
+    }
+    faces.select_nth_unstable_by(middle, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     let half = |faces: &[(f32, u32)]| {
-        let mut faces: Vec<_> = faces.iter().map(|(_, face)| *face).collect();
+        let faces = faces.iter().map(|(_, face)| *face);
+        let mut faces: Vec<_> = faces
+            .flat_map(|face| [Some(face), chunk.mesh.other_half(face)])
+            .flatten()
+            .collect();
         faces.sort_unstable();
         chunk.mesh.extract(&faces)
     };
-    let halves = [half(&faces[..count / 2]), half(&faces[count / 2..])];
+    let halves = [half(&faces[..middle]), half(&faces[middle..])];
     mesh.chunks.remove(&id);
     let mut places = vec![[NONE; 2]; chunk.vertex_count()];
     let mut created = [ChunkId(0); 2];
@@ -230,6 +240,7 @@ impl TriMesh {
                     *place
                 }));
             result.uvs.extend(self.uvs.get(face as usize));
+            result.diagonals.extend(self.diagonals.get(face as usize));
         }
         for &source in &sources {
             result.push_copy(self, source);
@@ -270,6 +281,13 @@ impl TriMesh {
         self.triangles
             .extend(faces.map(|corners| corners.map(|v| place[v as usize])));
         self.uvs.extend_from_slice(&from.uvs);
+        if !self.diagonals.is_empty() || !from.diagonals.is_empty() {
+            let count = self.triangles.len();
+            self.diagonals
+                .resize(count - from.triangles.len(), NO_DIAGONAL);
+            self.diagonals.extend_from_slice(&from.diagonals);
+            self.diagonals.resize(count, NO_DIAGONAL);
+        }
     }
 }
 

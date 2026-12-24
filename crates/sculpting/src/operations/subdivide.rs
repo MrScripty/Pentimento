@@ -2,7 +2,7 @@
 
 use super::{MAX_FACES, OperationError};
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
-use crate::trimesh::{TriMesh, next, prev};
+use crate::trimesh::{NO_DIAGONAL, TriMesh, next, prev};
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
 
@@ -54,7 +54,15 @@ pub(super) fn subdivide(mesh: &ChunkedMesh) -> Result<SurfaceMesh, OperationErro
         let (ab, bc, ca) = (middle(a, b), middle(b, c), middle(c, a));
         [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
     });
+    // The parts of a four-sided face are four such faces again.
+    let diagonals = old.diagonals.par_iter().flat_map_iter(|&edge| match edge {
+        0 => [0, 0, 0, 1],
+        1 => [1, 1, 1, 2],
+        2 => [2, 2, 2, 0],
+        _ => [NO_DIAGONAL; 4],
+    });
     let mut surface = SurfaceMesh {
+        diagonals: diagonals.collect(),
         normals,
         // Rounding removes hard edges.
         hard: Vec::new(),

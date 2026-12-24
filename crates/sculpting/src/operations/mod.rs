@@ -127,6 +127,7 @@ impl SurfaceMesh {
         let mut mesh = TriMesh::new(self.positions, self.normals, self.triangles, self.uvs)
             .map_err(|e| OperationError::Invalid(e.to_string()))?;
         mesh.mask = self.mask;
+        mesh.diagonals = self.diagonals;
         for (flags, hard) in mesh.flags.iter_mut().zip(self.hard) {
             flags.set(crate::trimesh::VertexFlags::HARD, hard);
         }
@@ -172,6 +173,7 @@ impl SurfaceMesh {
             mask: mesh.mask,
             triangles: mesh.triangles,
             uvs: mesh.uvs,
+            diagonals: mesh.diagonals,
         })
     }
 
