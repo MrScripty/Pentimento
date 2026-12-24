@@ -51,7 +51,7 @@
     {#if one}
         {@const light = one.light}
         <Swatch label="Color" color={light.color} onchange={color => set({ color })} />
-        <Check label="Color of a hot body" checked={light.temperature !== null} hint="Candles have about 1900 kelvin, bulbs 2700, daylight 6500 and shade 9000." onchange={on => set({ temperature: on ? 5000 : null })} />
+        <Check label="Color by temperature" checked={light.temperature !== null} hint="Candles have about 1900 kelvin, bulbs 2700, daylight 6500 and shade 9000." onchange={on => set({ temperature: on ? 5000 : null })} />
         {#if light.temperature !== null}<Slider label="Temperature" value={light.temperature} min={1000} max={20000} step={50} power={2} unit="K" onchange={temperature => set({ temperature })} />{/if}
         {#if light.kind === 'Directional'}
             <Slider label="Intensity" value={light.intensity} min={0} max={200000} step={10} power={3} unit="lx" hint="The sun at noon gives about 100,000 lux." onchange={intensity => set({ intensity })} />

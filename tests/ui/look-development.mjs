@@ -42,7 +42,7 @@ try {
     await type('Cone', 70);
     assert.deepEqual(await command(), { SetLight: { id: 3, light: { ...spot, cone: 70 } } });
     assert.equal(await slider('Width').count(), 0, 'sizes belong to area lights');
-    await page.getByRole('checkbox', { name: 'Color of a hot body' }).click();
+    await page.getByRole('checkbox', { name: 'Color by temperature' }).click();
     assert.equal((await command()).SetLight.light.temperature, 5000);
     await button('Switch off Spot light').click();
     assert.equal((await command()).SetLight.light.enabled, false);
