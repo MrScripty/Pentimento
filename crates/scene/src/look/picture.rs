@@ -69,6 +69,8 @@ struct Task {
     taken: bool,
     /// Grounds that are left out of a transparent picture.
     hidden: Vec<(Entity, Visibility)>,
+    /// Whether the depth of field had to be left out.
+    sharpened: bool,
     /// Whether lines such as handles were drawn before.
     lines: bool,
 }
@@ -210,7 +212,10 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
     if let Some(bloom) = view::bloom(view) {
         camera.insert(bloom);
     }
-    if let Some(lens) = view::lens(view, around, (height * scale) as f32) {
+    // The blur of a lens makes every pixel opaque.
+    let lens = view::lens(view, around, (height * scale) as f32);
+    let sharpened = lens.is_some() && request.transparent;
+    if let Some(lens) = lens.filter(|_| !sharpened) {
         camera.insert(lens);
     }
     let camera = camera.id();
@@ -229,6 +234,7 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
         ready: 0,
         taken: false,
         hidden,
+        sharpened,
     };
     world.insert_resource(task);
     Ok(())
@@ -316,7 +322,10 @@ fn save(world: &mut World, image: Image) {
         .ok_or("The picture could not be read.")?;
         write(&task.path, &pixels, width, height, request.replace)?;
         let name = task.path.file_name().unwrap_or_default().to_string_lossy();
-        let message = format!("Saved {name}, {width} by {height} pixels.");
+        let mut message = format!("Saved {name}, {width} by {height} pixels.");
+        if task.sharpened {
+            message += " Depth of field was left out, because it needs a background.";
+        }
         Ok(Box::new(move |_: &mut World| Ok(message)))
     });
 }
