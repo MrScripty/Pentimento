@@ -313,7 +313,7 @@ pub fn likeness(a: [f32; 4], b: [f32; 4], tolerance: f32) -> f32 {
     }
 }
 
-fn to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
+pub(crate) fn to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     let v = c[0].max(c[1]).max(c[2]);
     let range = v - c[0].min(c[1]).min(c[2]);
     if range <= 0.0 {
@@ -328,7 +328,7 @@ fn to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     };
     ((h / 6.0).rem_euclid(1.0), range / v, v)
 }
-fn from_hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
+pub(crate) fn from_hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
     [5.0f32, 3.0, 1.0].map(|n| {
         let k = (n + h * 6.0) % 6.0;
         v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
