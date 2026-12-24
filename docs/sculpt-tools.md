@@ -66,3 +66,9 @@ Leaving sculpt mode abandons it.
 - **Reduce** collapses edges by quadric error. Borders and texture seams stay.
 - **Symmetrize** cuts the object at the plane and replaces one side by the mirrored other.
 - **Filters** smooth, sharpen, inflate, relax or roughen everything outside the mask.
+
+## Display
+
+Clay, Wax, Metal and Normals depend on the direction of the surface to the viewer and need
+no lights. They and the wireframe belong to the entities that show the chunks. The object's
+material is not touched, and both end with sculpt mode.

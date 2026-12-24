@@ -483,3 +483,53 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
     }
     update_pipeline(world, configure_brush);
 }
+
+/// Tool letters and [ ] for the radius while sculpting.
+pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
+    let Some(state) = world.get_resource::<SculptState>().filter(|s| s.active) else {
+        return;
+    };
+    let (radius, free) = (
+        state.brush_radius,
+        state.current_stroke_id.is_none() && state.adjust_mode == BrushAdjustMode::None,
+    );
+    let blocked = world.get_resource::<crate::FrontendInputBlockState>();
+    let blocked = blocked.is_some_and(|blocks| blocks.blocks_keyboard());
+    let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
+        return;
+    };
+    let modified = keys.any_pressed([
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::ShiftLeft,
+        KeyCode::ShiftRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+    ]);
+    if blocked || modified || !free {
+        return;
+    }
+    let command = keys.get_just_pressed().find_map(|key| match key {
+        KeyCode::BracketLeft => Some(SculptCommand::SetRadius {
+            radius: radius / 1.15,
+        }),
+        KeyCode::BracketRight => Some(SculptCommand::SetRadius {
+            radius: radius * 1.15,
+        }),
+        key => shortcut_tool(*key).map(|tool| SculptCommand::SetTool { tool }),
+    });
+    if let Some(command) = command {
+        apply_sculpt_command(world, &command);
+    }
+}
+
+/// The tool whose letter is on a key.
+fn shortcut_tool(key: KeyCode) -> Option<SculptTool> {
+    // Letter keys are named "KeyA" to "KeyZ".
+    let name = format!("{key:?}");
+    let letter = name.strip_prefix("Key")?;
+    let mut tools = SculptTool::SHELF.into_iter();
+    tools.find(|tool| tool.info().shortcut.as_deref() == Some(letter))
+}

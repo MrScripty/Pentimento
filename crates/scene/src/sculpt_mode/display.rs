@@ -3,13 +3,16 @@
 //! While sculpting, the target's own mesh is hidden and every chunk of the surface
 //! has an entity below the target, so a stroke uploads only the chunks it touches.
 //! Transform and visibility come from the target. If the target is selected, the
-//! chunks take part in its outline as well.
+//! chunks take part in its outline as well. The look chosen for sculpting belongs
+//! to these entities; the target's material never changes.
 
+use super::shading::SculptLook;
 use super::{SculptState, SculptingData};
 use crate::outline::{EntityIdMaterial, IdBufferMirror};
 use bevy::camera::visibility::RenderLayers;
 use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
+use pentimento_ipc::SculptShading;
 use sculpting::ChunkId;
 use std::collections::BTreeMap;
 
@@ -26,6 +29,8 @@ struct ShownChunk {
 #[derive(Default)]
 pub(crate) struct ChunkDisplay {
     chunks: BTreeMap<ChunkId, ShownChunk>,
+    /// Look and wireframe of the chunks.
+    look: (SculptShading, bool),
     /// Layers of the target, which is hidden while its chunks are shown.
     layers: Option<RenderLayers>,
     /// Outline mirror of the target, and its counterparts for the chunks.
@@ -57,6 +62,46 @@ impl ChunkDisplay {
         }
     }
 
+    /// Give the entities of new chunks, or of all if the choice changed, their look.
+    fn apply_look(
+        &mut self,
+        state: &SculptState,
+        added: &[Entity],
+        own: &MeshMaterial3d<StandardMaterial>,
+        looks: Option<ResMut<Assets<SculptLook>>>,
+        commands: &mut Commands,
+    ) {
+        let wanted = (state.shading, state.wireframe);
+        let entities: Vec<_> = if self.look == wanted {
+            added.to_vec()
+        } else {
+            self.look = wanted;
+            self.chunks.values().map(|shown| shown.entity).collect()
+        };
+        if entities.is_empty() {
+            return;
+        }
+        let look = SculptLook::of(state.shading);
+        let look = look.and_then(|look| Some(looks?.add(look)));
+        for entity in entities {
+            let mut entity = commands.entity(entity);
+            match &look {
+                Some(look) => entity
+                    .remove::<MeshMaterial3d<StandardMaterial>>()
+                    .insert(MeshMaterial3d(look.clone())),
+                None => entity
+                    .remove::<MeshMaterial3d<SculptLook>>()
+                    .insert(own.clone()),
+            };
+            #[cfg(feature = "wireframe")]
+            if state.wireframe {
+                entity.insert(bevy::pbr::wireframe::Wireframe);
+            } else {
+                entity.remove::<bevy::pbr::wireframe::Wireframe>();
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn meshes(&self) -> impl Iterator<Item = &Handle<Mesh>> {
         self.chunks.values().map(|shown| &shown.mesh)
@@ -68,6 +113,7 @@ pub(super) fn show_sculpted_surface(
     state: Res<SculptState>,
     mut data: ResMut<SculptingData>,
     mut meshes: ResMut<Assets<Mesh>>,
+    looks: Option<ResMut<Assets<SculptLook>>>,
     targets: Query<(&MeshMaterial3d<StandardMaterial>, Option<&RenderLayers>)>,
     mirrors: Query<(Entity, &IdBufferMirror, &MeshMaterial3d<EntityIdMaterial>)>,
     mut commands: Commands,
@@ -83,6 +129,7 @@ pub(super) fn show_sculpted_surface(
         return;
     };
     let display = &mut data.display;
+    let mut added = Vec::new();
     if mesh.chunks.values().any(|chunk| chunk.dirty) {
         if display.chunks.is_empty() {
             display.layers = layers.cloned();
@@ -99,13 +146,13 @@ pub(super) fn show_sculpted_surface(
                 SculptChunkDisplay,
                 ChildOf(target),
                 Mesh3d(shown.clone()),
-                material.clone(),
                 Pickable::IGNORE,
             ));
             if let Some(layers) = &display.layers {
                 entity.insert(layers.clone());
             }
             let entity = entity.id();
+            added.push(entity);
             let mesh = shown;
             display.chunks.insert(id, ShownChunk { mesh, entity });
         }
@@ -118,6 +165,7 @@ pub(super) fn show_sculpted_surface(
         });
         data.geometry_revision += 1;
     }
+    display.apply_look(&state, &added, material, looks, &mut commands);
 
     let mirror = mirrors
         .iter()

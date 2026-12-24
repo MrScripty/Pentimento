@@ -6,6 +6,7 @@
 //! - `display`: what the scene shows of the surface
 //! - `brush`: tool settings shared with the user interface
 //! - `operations`: changes of the whole object
+//! - `shading`: looks of the surface that replace its material on screen
 //! - `view`: camera dependent detail and the brush cursor
 
 mod brush;
@@ -14,6 +15,7 @@ mod input;
 mod native;
 mod operations;
 mod session;
+mod shading;
 mod view;
 
 #[cfg(test)]
@@ -276,12 +278,14 @@ impl Plugin for SculptModePlugin {
                 session::drop_outdated_surfaces
                     .run_if(resource_exists::<Messages<AssetEvent<Mesh>>>),
             )
+            .add_plugins(shading::plugin)
             .add_systems(
                 Update,
                 (
                     view::update_sculpt_screen_config,
                     view::update_sculpt_budget,
                     operations::finish,
+                    brush::handle_sculpt_shortcuts,
                     input::handle_sculpt_mode_hotkey,
                     input::handle_brush_adjustment,
                     input::handle_sculpt_input,

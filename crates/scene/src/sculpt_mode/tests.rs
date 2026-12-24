@@ -1735,3 +1735,72 @@ fn strokes_and_history_wait_for_a_running_operation() {
     assert_ne!(shown_faces(&app), faces);
     assert!((2000..8000).contains(&shown_faces(&app)));
 }
+
+#[test]
+fn a_sculpting_look_leaves_the_material_of_the_object_alone() {
+    let (mut app, target) = displayed_app();
+    app.init_resource::<Assets<shading::SculptLook>>();
+    let own = |app: &App| {
+        let material = app.world().get::<MeshMaterial3d<StandardMaterial>>(target);
+        material.cloned()
+    };
+    let before = own(&app);
+    let count = |app: &mut App| {
+        let world = app.world_mut();
+        let mut looks = world.query_filtered::<(), (
+            With<SculptChunkDisplay>,
+            With<MeshMaterial3d<shading::SculptLook>>,
+        )>();
+        let looks = looks.iter(world).count();
+        let mut plain = world.query_filtered::<(), (
+            With<SculptChunkDisplay>,
+            With<MeshMaterial3d<StandardMaterial>>,
+        )>();
+        (looks, plain.iter(world).count())
+    };
+    let (looks, plain) = count(&mut app);
+    assert!(looks == 0 && plain > 0);
+    let shading = |shading| SculptCommand::SetShading { shading };
+    apply_sculpt_command(app.world_mut(), &shading(SculptShading::Clay));
+    app.update();
+    assert_eq!(count(&mut app), (plain, 0));
+    assert_eq!(own(&app), before);
+    apply_sculpt_command(app.world_mut(), &shading(SculptShading::Object));
+    app.update();
+    assert_eq!(count(&mut app), (0, plain));
+}
+
+#[test]
+fn letters_choose_tools_and_brackets_the_radius_only_while_sculpting() {
+    let mut world = World::new();
+    world.init_resource::<SculptState>();
+    world.init_resource::<ButtonInput<KeyCode>>();
+    let press = |world: &mut World, keys: &[KeyCode]| {
+        let mut input = world.resource_mut::<ButtonInput<KeyCode>>();
+        input.reset_all();
+        for key in keys {
+            input.press(*key);
+        }
+        brush::handle_sculpt_shortcuts(world);
+        let settings = sculpt_snapshot(world.resource::<SculptState>());
+        (settings.tool, settings.radius)
+    };
+    let idle = press(&mut world, &[KeyCode::KeyG]);
+    assert_eq!(idle.0, SculptTool::Push);
+    world.resource_mut::<SculptState>().active = true;
+    assert_eq!(press(&mut world, &[KeyCode::KeyG]).0, SculptTool::Grab);
+    let modified = press(&mut world, &[KeyCode::ControlLeft, KeyCode::KeyC]);
+    assert_eq!(modified.0, SculptTool::Grab);
+    assert!(press(&mut world, &[KeyCode::BracketRight]).1 > idle.1);
+
+    // No letter belongs to two tools or to the history and radius keys.
+    let mut letters: Vec<_> = SculptTool::SHELF
+        .iter()
+        .filter_map(|tool| tool.info().shortcut)
+        .collect();
+    letters.extend(["F", "Z", "Y"].map(String::from));
+    let count = letters.len();
+    letters.sort();
+    letters.dedup();
+    assert_eq!(letters.len(), count);
+}
