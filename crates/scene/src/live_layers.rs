@@ -164,6 +164,9 @@ type Told = (u32, u32, LiveLayer, u32, bool);
 struct Stance {
     mesh: AssetId<Mesh>,
     placement: Placement,
+    /// The mesh asset is still the one from before sculpting, whose texture layout
+    /// may have been replaced. Layers wait for the end of the session.
+    sculpted: bool,
 }
 
 impl LiveLayers {
@@ -303,8 +306,14 @@ impl LiveLayers {
     }
 
     /// The next layer to work out: from the bottom up, first those of `first`.
-    fn next(&self, painting: &MeshPaintingResource, first: Option<u32>) -> Option<(u32, u32)> {
-        let mut objects: Vec<u32> = self.objects.keys().copied().collect();
+    fn next(
+        &self,
+        painting: &MeshPaintingResource,
+        stances: &HashMap<u32, Stance>,
+        first: Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let ready = |id: &u32| stances.get(id).is_some_and(|stance| !stance.sculpted);
+        let mut objects: Vec<u32> = self.objects.keys().copied().filter(ready).collect();
         objects.sort_by_key(|id| (Some(*id) != first, *id));
         objects.into_iter().find_map(|id| {
             let object = &self.objects[&id];
@@ -631,8 +640,13 @@ pub(crate) fn update_live_layers(
     mode: Option<Res<crate::PaintMode>>,
     objects: Query<(Entity, &PaintableMesh, &Mesh3d, &GlobalTransform)>,
     suns: Query<&GlobalTransform, With<SunLight>>,
+    #[cfg(feature = "sculpting")] sculpt: Option<Res<crate::sculpt_mode::SculptState>>,
     mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
 ) {
+    #[cfg(feature = "sculpting")]
+    let sculpted = sculpt.and_then(|state| state.target_entity);
+    #[cfg(not(feature = "sculpting"))]
+    let sculpted: Option<Entity> = None;
     let live = &mut *live;
     let painting = painting.bypass_change_detection();
     let mut stances = HashMap::new();
@@ -658,6 +672,7 @@ pub(crate) fn update_live_layers(
             Stance {
                 mesh: mesh.0.id(),
                 placement,
+                sculpted: sculpted == Some(entity),
             },
         );
     }
@@ -687,7 +702,7 @@ pub(crate) fn update_live_layers(
     // Work on a shape that is already another would show nonsense for a moment.
     if live.job.is_none()
         && live.knows_shapes(tick)
-        && let Some(next) = live.next(painting, selected)
+        && let Some(next) = live.next(painting, &stances, selected)
         && let Some(stance) = stances.get(&next.0)
     {
         live.start(next, painting, stance, &mut cache, &meshes);

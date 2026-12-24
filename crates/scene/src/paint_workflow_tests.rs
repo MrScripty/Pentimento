@@ -993,6 +993,14 @@ mod with_live_layers {
             assert!(started.elapsed().as_secs() < 60, "the operation hangs");
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        s.app.update();
+        // It moved with the surface, and is not worked out from the old one again.
+        let moved = document(&s);
+        for _ in 0..100 {
+            s.app.update();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(document(&s) == moved);
         s.send(UiToBevy::SetEditMode {
             mode: EditMode::Paint,
         });
