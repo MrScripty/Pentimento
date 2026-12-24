@@ -11,6 +11,7 @@ bevy = ["dep:bevy"]
 
 [dependencies]
 serde = { workspace = true }
+serde_json = { workspace = true }
 bytemuck = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -21,6 +22,3 @@ bevy = { workspace = true, optional = true, features = [
     "bevy_asset",
     "bevy_render",
 ] }
-
-[dev-dependencies]
-serde_json = { workspace = true }

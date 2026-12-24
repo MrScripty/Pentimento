@@ -238,6 +238,10 @@ fn main() {
                             locked: false,
                             alpha_locked: false,
                             is_active: true,
+                            live: Some(pentimento_ipc::LiveLayerInfo {
+                                filled: true,
+                                masks: 1,
+                            }),
                         }],
                         can_undo: true,
                         can_redo: false,
@@ -291,6 +295,38 @@ fn main() {
                 }),
             },
             BevyToUi::tool_catalog(true),
+            BevyToUi::MaterialCatalog {
+                catalog: serde_json::json!({ "nodes": [], "masks": [] }),
+                materials: vec![pentimento_ipc::MaterialInfo {
+                    key: "wood".into(),
+                    label: "Wood".into(),
+                    hint: "Yearly rings".into(),
+                }],
+            },
+            BevyToUi::MaterialPictures {
+                pictures: vec![pentimento_ipc::MaterialPicture {
+                    key: "wood".into(),
+                    image: "data:image/png;base64,AA==".into(),
+                }],
+            },
+            BevyToUi::LiveLayerChanged {
+                layer: Some(pentimento_ipc::LiveLayerState {
+                    mesh_id: 12,
+                    layer_id: 3,
+                    graph: None,
+                    masks: serde_json::json!([{ "id": 1, "kind": "Edges" }]),
+                    edit: 4,
+                    working: true,
+                }),
+            },
+            BevyToUi::NodePictures {
+                layer_id: 3,
+                mask: None,
+                pictures: vec![pentimento_ipc::NodePicture {
+                    node: 1,
+                    image: "data:image/png;base64,AA==".into(),
+                }],
+            },
             BevyToUi::BrushPreviews {
                 width: 2,
                 height: 1,

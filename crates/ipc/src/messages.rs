@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{
     AddPaintCanvasRequest, BlendModeInfo, BrushPreview, CameraCommand, ColorSampleSource, EditMode,
-    FileChoice, FileUse, GizmoCommand, GizmoMode, LayerInfo, LookCommand, LookState,
-    MaterialCommand, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelCommand, ModelToolInfo,
-    ModelingCommand, ModelingState, ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip,
-    PaintTipInfo, PaintTool, PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings,
-    SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
-    UvLayerBlendMode,
+    FileChoice, FileUse, GizmoCommand, GizmoMode, LayerInfo, LiveLayerState, LookCommand,
+    LookState, MaterialCommand, MaterialInfo, MaterialPicture, MeshEditCommand, MeshEditTool,
+    MeshSelectionMode, ModelCommand, ModelToolInfo, ModelingCommand, ModelingState, NodePicture,
+    ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
+    PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool,
+    PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand,
+    SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -207,6 +207,23 @@ pub enum BevyToUi {
 
     /// Lights and look of the scene, once the UI has asked for them.
     LookStateChanged(Box<LookState>),
+
+    /// Everything a live layer can be made of, and the materials to start from.
+    /// Sent when an interface asks for its state or for the materials.
+    MaterialCatalog {
+        catalog: serde_json::Value,
+        materials: Vec<MaterialInfo>,
+    },
+    /// Pictures of the materials to start from, once they are drawn.
+    MaterialPictures { pictures: Vec<MaterialPicture> },
+    /// The live part of the active layer of the painted object, if it has one.
+    LiveLayerChanged { layer: Option<LiveLayerState> },
+    /// New pictures for nodes of the graph an editor shows; other nodes keep theirs.
+    NodePictures {
+        layer_id: u32,
+        mask: Option<u32>,
+        pictures: Vec<NodePicture>,
+    },
 }
 
 impl BevyToUi {

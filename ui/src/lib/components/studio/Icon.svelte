@@ -20,6 +20,9 @@
         check: 'M5 12.5 L10 17.5 L19 7',
         close: 'M6 6 L18 18 M18 6 L6 18',
         save: 'M12 4 L12 15 M7.5 10.5 L12 15 L16.5 10.5 M5 20 L19 20',
+        search: 'M10.5 5 C17.5 5 17.5 16 10.5 16 C3.5 16 3.5 5 10.5 5 Z M14.7 14.7 L20 20',
+        frame: 'M4 9 L4 4 L9 4 M15 4 L20 4 L20 9 M20 15 L20 20 L15 20 M9 20 L4 20 L4 15 M9 9 L15 9 L15 15 L9 15 Z',
+        graph: 'M3 5 L9 5 L9 10 L3 10 Z M15 14 L21 14 L21 19 L15 19 Z M9 7.5 C14 7.5 10 16.5 15 16.5',
         reset: 'M6 6 L6 11 L11 11 M6.5 10.5 C9 4 19 5 19 12.5 C19 20 8.5 21 6 15',
     } as const;
     export type Mark = keyof typeof marks;

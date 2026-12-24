@@ -47,6 +47,12 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
             if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
                 outbound.send(BevyToUi::tool_catalog(cfg!(feature = "sculpting")));
                 outbound.send(previews);
+                #[cfg(feature = "mesh_painting")]
+                outbound.send(crate::live_pictures::catalog());
+            }
+            #[cfg(feature = "mesh_painting")]
+            if let Some(mut live) = world.get_resource_mut::<crate::live_layers::LiveLayers>() {
+                live.repeat();
             }
             send_brush_state(world);
             let layers = layer_message(world);

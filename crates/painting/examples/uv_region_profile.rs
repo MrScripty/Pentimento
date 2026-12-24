@@ -35,6 +35,8 @@ fn main() {
                 mask: None,
                 material: None,
                 height: None,
+                live: None,
+                live_mask: None,
             })
             .collect(),
     };

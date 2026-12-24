@@ -4,10 +4,9 @@
 //! answer is stored, so fills cross seams and masks show none.
 
 use glam::{Mat3, Vec2, Vec3};
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 use crate::pixel_filter::likeness;
+use crate::surface_bends::{Bends, face_normal};
 use crate::surface_brush::{SurfaceAtlas, is_chart_border};
 use crate::surface_mesh::{NO_FACE, SurfaceMesh, SurfacePoint};
 use crate::threads;
@@ -269,9 +268,9 @@ pub fn fill_coverage(
             !is_chart_border(mesh, face, edge)
         }),
         FillArea::FlatSide => {
-            let first = normal(mesh, linear, at.face);
+            let first = face_normal(mesh, linear, at.face);
             connected(mesh, at.face, |face, edge| {
-                normal(mesh, linear, mesh.neighbors(face)[edge]).dot(first) > 0.999
+                face_normal(mesh, linear, mesh.neighbors(face)[edge]).dot(first) > 0.999
             })
         }
         FillArea::Similar(tolerance) => return similar(atlas, at, look, tolerance),
@@ -285,7 +284,11 @@ pub fn fill_coverage(
     out
 }
 
-fn connected(mesh: &SurfaceMesh, start: u32, crosses: impl Fn(u32, usize) -> bool) -> Vec<u32> {
+pub(crate) fn connected(
+    mesh: &SurfaceMesh,
+    start: u32,
+    crosses: impl Fn(u32, usize) -> bool,
+) -> Vec<u32> {
     let mut seen = vec![false; mesh.face_count()];
     seen[start as usize] = true;
     let mut found = vec![start];
@@ -441,23 +444,19 @@ fn similar(atlas: &SurfaceAtlas, at: &SurfacePoint, look: &[[f32; 4]], tolerance
     out
 }
 
-fn normal(mesh: &SurfaceMesh, linear: Mat3, face: u32) -> Vec3 {
-    if face == NO_FACE {
-        return Vec3::ZERO;
-    }
-    let p = mesh.face_positions(face).map(|p| linear * p);
-    (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero()
-}
-
 /// Coverage that follows the object's shape, for every texel.
 pub fn mask_coverage(atlas: &SurfaceAtlas, linear: Mat3, mask: &SurfaceMask) -> Vec<f32> {
     let mesh = atlas.mesh();
     let size = mask.size.max(1.0e-5);
     let shape = match mask.kind {
-        SurfaceMaskKind::Edges => Some(Bends::new(mesh, linear, size, 1.0)),
-        SurfaceMaskKind::Cavities => Some(Bends::new(mesh, linear, size, -1.0)),
+        SurfaceMaskKind::Edges => Some(1.0),
+        SurfaceMaskKind::Cavities => Some(-1.0),
         _ => None,
-    };
+    }
+    .map(|side| {
+        let bends = Bends::new(mesh, linear);
+        (bends.within(mesh, size, side), bends)
+    });
     let normals = (mask.kind == SurfaceMaskKind::Top).then(|| vertex_normals(mesh, linear));
     let heights: Vec<f32> = (0..mesh.vertex_count() as u32)
         .map(|v| (linear * mesh.position(v)).y)
@@ -479,9 +478,9 @@ pub fn mask_coverage(atlas: &SurfaceAtlas, linear: Mat3, mask: &SurfaceMask) -> 
         let value = match mask.kind {
             SurfaceMaskKind::Edges | SurfaceMaskKind::Cavities => shape
                 .as_ref()
-                .map_or(0.0, |s| s.value(mesh, linear, face, w, at)),
+                .map_or(0.0, |(near, bends)| near.value(bends, mesh, face, w, at)),
             SurfaceMaskKind::Top => {
-                let flat = normal(mesh, linear, face);
+                let flat = face_normal(mesh, linear, face);
                 let ids = mesh.triangle(face);
                 let corner = |c: usize| {
                     let n = normals.as_ref().map_or(flat, |n| n[ids[c] as usize]);
@@ -515,7 +514,7 @@ pub fn mask_coverage(atlas: &SurfaceAtlas, linear: Mat3, mask: &SurfaceMask) -> 
     out
 }
 
-fn vertex_normals(mesh: &SurfaceMesh, linear: Mat3) -> Vec<Vec3> {
+pub(crate) fn vertex_normals(mesh: &SurfaceMesh, linear: Mat3) -> Vec<Vec3> {
     let mut out = vec![Vec3::ZERO; mesh.vertex_count()];
     for face in 0..mesh.face_count() as u32 {
         let p = mesh.face_positions(face).map(|p| linear * p);
@@ -528,163 +527,6 @@ fn vertex_normals(mesh: &SurfaceMesh, linear: Mat3) -> Vec<Vec3> {
         *n = n.normalize_or_zero();
     }
     out
-}
-
-/// Where a surface bends outward (`side` 1) or inward (-1): distance to its hard
-/// edges for modelled shapes, and curvature for smooth ones.
-struct Bends {
-    size: f32,
-    side: f32,
-    /// Distance from each vertex to a hard edge, up to `size`.
-    distance: Vec<f32>,
-    curvature: Vec<f32>,
-}
-
-impl Bends {
-    /// Sharper than this many radians counts as a hard edge.
-    const HARD: f32 = 0.35;
-
-    fn angle(mesh: &SurfaceMesh, linear: Mat3, face: u32, edge: usize) -> f32 {
-        let next = mesh.neighbors(face)[edge];
-        if next == NO_FACE {
-            return 0.0;
-        }
-        let (a, b) = (normal(mesh, linear, face), normal(mesh, linear, next));
-        let middle = |f: u32| {
-            mesh.face_positions(f)
-                .map(|p| linear * p)
-                .iter()
-                .sum::<Vec3>()
-                / 3.0
-        };
-        let outward = (middle(next) - middle(face)).dot(a) < 0.0;
-        let angle = a.dot(b).clamp(-1.0, 1.0).acos();
-        if outward { angle } else { -angle }
-    }
-
-    fn new(mesh: &SurfaceMesh, linear: Mat3, size: f32, side: f32) -> Self {
-        let count = mesh.vertex_count();
-        let mut distance = vec![f32::INFINITY; count];
-        let mut bend = vec![0.0f32; count];
-        let mut area = vec![0.0f32; count];
-        let mut start = vec![0u32; count + 1];
-        let mut edges = Vec::new();
-        let mut open = BinaryHeap::new();
-        for face in 0..mesh.face_count() as u32 {
-            let ids = mesh.triangle(face);
-            let p = mesh.face_positions(face).map(|p| linear * p);
-            let a = (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5;
-            for edge in 0..3 {
-                let (i, j) = (ids[edge], ids[(edge + 1) % 3]);
-                let length = p[edge].distance(p[(edge + 1) % 3]);
-                area[i as usize] += a / 3.0;
-                // Interior edges are seen from both sides.
-                let angle = Self::angle(mesh, linear, face, edge) * side;
-                // Hard edges are found by distance. As curvature they would spread over
-                // the large flat triangles beside them.
-                if angle.abs() <= Self::HARD {
-                    bend[i as usize] += angle * length * 0.25;
-                    bend[j as usize] += angle * length * 0.25;
-                }
-                edges.push((i, j, length));
-                edges.push((j, i, length));
-                if angle > Self::HARD {
-                    distance[i as usize] = 0.0;
-                    distance[j as usize] = 0.0;
-                }
-            }
-        }
-        edges.sort_unstable_by_key(|e| (e.0, e.1));
-        for e in &edges {
-            start[e.0 as usize + 1] += 1;
-        }
-        for i in 0..count {
-            start[i + 1] += start[i];
-        }
-        let around = |v: usize| &edges[start[v] as usize..start[v + 1] as usize];
-        for (v, d) in distance.iter().enumerate() {
-            if *d == 0.0 {
-                open.push(Step(0.0, v as u32));
-            }
-        }
-        while let Some(Step(d, v)) = open.pop() {
-            if d > distance[v as usize] || d > size {
-                continue;
-            }
-            for &(_, next, length) in around(v as usize) {
-                let further = d + length;
-                if further < distance[next as usize] {
-                    distance[next as usize] = further;
-                    open.push(Step(further, next));
-                }
-            }
-        }
-        let mut curvature: Vec<f32> = bend
-            .iter()
-            .zip(&area)
-            .map(|(b, a)| if *a > 0.0 { b / (2.0 * a) } else { 0.0 })
-            .collect();
-        // Even out noise of the triangulation, but only within the reach asked for.
-        for _ in 0..2 {
-            let before = curvature.clone();
-            for (v, c) in curvature.iter_mut().enumerate() {
-                let (mut sum, mut weight) = (before[v], 1.0);
-                for &(_, next, length) in around(v) {
-                    if length < size {
-                        sum += before[next as usize] * 0.5;
-                        weight += 0.5;
-                    }
-                }
-                *c = sum / weight;
-            }
-        }
-        Self {
-            size,
-            side,
-            distance,
-            curvature,
-        }
-    }
-
-    fn value(&self, mesh: &SurfaceMesh, linear: Mat3, face: u32, w: Vec3, at: Vec3) -> f32 {
-        let ids = mesh.triangle(face);
-        let p = mesh.face_positions(face).map(|p| linear * p);
-        let mut nearest = f32::INFINITY;
-        let mut curved = 0.0;
-        for c in 0..3 {
-            nearest = nearest.min(self.distance[ids[c] as usize] + at.distance(p[c]));
-            curved += self.curvature[ids[c] as usize] * w[c];
-        }
-        // Large flat triangles measure to their own hard edges directly.
-        for edge in 0..3 {
-            if Self::angle(mesh, linear, face, edge) * self.side > Self::HARD {
-                let (a, b) = (p[edge], p[(edge + 1) % 3]);
-                let t = (at - a).dot(b - a) / (b - a).length_squared().max(1.0e-20);
-                nearest = nearest.min(at.distance(a.lerp(b, t.clamp(0.0, 1.0))));
-            }
-        }
-        let hard = (1.0 - nearest / self.size).max(0.0);
-        hard.max((curved * self.size * 1.5 - 0.1).clamp(0.0, 1.0))
-    }
-}
-
-struct Step(f32, u32);
-impl PartialEq for Step {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-impl Eq for Step {}
-impl PartialOrd for Step {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Step {
-    // Reversed: the heap pops the nearest first.
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.0.total_cmp(&self.0).then(other.1.cmp(&self.1))
-    }
 }
 
 #[cfg(test)]

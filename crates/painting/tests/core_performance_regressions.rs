@@ -136,6 +136,8 @@ fn document(mode: UvBlendMode, target: UvPaintTarget) -> UvLayersDocument {
                 ),
                 material: None,
                 height: None,
+                live: None,
+                live_mask: None,
             })
             .collect(),
     }

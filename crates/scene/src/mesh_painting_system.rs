@@ -361,6 +361,83 @@ impl MeshPaintingResource {
         }
         true
     }
+    /// Whether a live layer must wait before it changes under the user's hand.
+    pub(crate) fn is_busy_with(&self, id: u32, layer: u32) -> bool {
+        let active = self
+            .uv_layers
+            .get(&id)
+            .is_some_and(|l| l.document().active_layer == layer);
+        let previewed = self.projection_preview.as_ref();
+        active && (self.stroke_on(id).is_some() || previewed.is_some_and(|p| p.mesh_id == id))
+    }
+    /// Rectangles of an object's texture that are not shown yet.
+    pub(crate) fn changed_regions(&self, id: u32) -> Vec<Region> {
+        let Some(surface) = self.uv_surfaces.get(&id) else {
+            return Vec::new();
+        };
+        let tiles = surface.atlas.dirty_tiles();
+        tiles.map(|t| surface.atlas.get_tile_bounds(t)).collect()
+    }
+    /// Lay a finished result into a live layer and show it.
+    pub(crate) fn lay_live(&mut self, id: u32, layer: u32, planes: painting::LivePlanes) -> bool {
+        let region = planes.region;
+        let laid = self
+            .uv_layers
+            .get_mut(&id)
+            .is_some_and(|layers| layers.lay(layer, planes));
+        if laid {
+            let active = self.uv_layers[&id].active();
+            if active.meta.id == layer && active.meta.paint_target == UvPaintTarget::Color {
+                self.sync_active_layer(id);
+            } else {
+                self.show_region(id, region);
+            }
+        }
+        laid
+    }
+    fn show_region(&mut self, id: u32, (x, y, width, height): Region) {
+        if let Some(surface) = self.uv_surfaces.get_mut(&id) {
+            surface.atlas.mark_region_dirty(x, y, width, height);
+        }
+    }
+    /// Set what fills a layer, as one undoable step. The layer shows it once it is
+    /// worked out.
+    pub(crate) fn set_live_layer(
+        &mut self,
+        id: u32,
+        layer: u32,
+        live: painting::LiveLayer,
+        run: u64,
+    ) -> Result<bool, String> {
+        if self.has_active_stroke() || self.has_projection_preview() || self.blocked.contains(&id) {
+            return Err("Finish the UV transaction or reopen its conflicted owner".into());
+        }
+        let layers = self
+            .uv_layers
+            .get_mut(&id)
+            .ok_or("Enable UV layers first")?;
+        let has_mask = |layers: &painting::uv_layers::UvLayers| {
+            let mut all = layers.document().layers.iter();
+            all.any(|l| l.meta.id == layer && l.live_mask.is_some())
+        };
+        let before = has_mask(layers);
+        let op = painting::uv_layers::UvLayerOp::SetLive {
+            id: layer,
+            live,
+            run,
+        };
+        let changed = layers.edit(op)?;
+        let unmasked = before && !has_mask(layers);
+        let (width, height) = (layers.document().width, layers.document().height);
+        if changed {
+            self.discard_uv_redo(id);
+            self.trim_shared_history(id);
+        }
+        if unmasked {
+            self.show_region(id, (0, 0, width, height));
+        }
+        Ok(changed)
+    }
     /// Rework the active layer, or its mask when that is being painted, as one
     /// undoable step.
     pub(crate) fn edit_layer_pixels(
@@ -899,12 +976,15 @@ impl Plugin for MeshPaintingSystemPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MeshPaintingResource>()
             .init_resource::<SurfaceCache>()
+            .init_resource::<crate::live_layers::LiveLayers>()
+            .init_resource::<crate::live_pictures::LivePictures>()
             .add_systems(
                 Update,
                 (
                     setup_mesh_paint_textures,
                     sync_mesh_paint_owners,
                     process_mesh_paint_events,
+                    crate::live_layers::update_live_layers,
                     // Reads the same changed tiles, which the next one clears.
                     crate::material_paint::upload_painted_material,
                     crate::painted_relief::upload_painted_relief,

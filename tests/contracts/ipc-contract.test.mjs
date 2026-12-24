@@ -123,7 +123,7 @@ function assertBevyToUiMessage(message) {
       assert.match(message.data.settings.blend_mode, /^(Normal|Erase)$/);
       assert.equal(message.data.settings.dynamics.tip, 'Round');
       assert.equal(message.data.settings.tools.tool, 'Brush');
-      assert.deepEqual(message.data.settings.tools.material, { color: true, roughness: null, metallic: null });
+      assert.deepEqual(message.data.settings.tools.material, { color: true, roughness: null, metallic: null, height: null, level: false });
       assert.equal(typeof message.data.settings.customized, 'boolean');
       assert.ok(Array.isArray(message.data.presets));
       assert.equal(typeof message.data.can_undo, 'boolean');
@@ -166,6 +166,23 @@ function assertBevyToUiMessage(message) {
         assert.match(tool.icon, /^M[\dMLCZ. ]+$/);
       }
       assert.equal(message.data.blend_modes.length, 18);
+      return;
+    case 'MaterialCatalog':
+      assert.ok(Array.isArray(message.data.catalog.nodes));
+      for (const field of ['key', 'label', 'hint']) assert.ok(message.data.materials[0][field].length > 0);
+      return;
+    case 'MaterialPictures':
+      assert.match(message.data.pictures[0].image, /^data:image\/png;base64,/);
+      return;
+    case 'LiveLayerChanged':
+      assert.equal(message.data.layer.graph, null);
+      assert.equal(message.data.layer.masks[0].kind, 'Edges');
+      assert.equal(typeof message.data.layer.edit, 'number');
+      assert.equal(typeof message.data.layer.working, 'boolean');
+      return;
+    case 'NodePictures':
+      assert.equal(message.data.mask, null);
+      assert.equal(typeof message.data.pictures[0].node, 'number');
       return;
     case 'BrushPreviews':
       assert.equal(message.data.built_in[0].coverage.length, 2 * message.data.width * message.data.height);

@@ -1,7 +1,8 @@
 //! One stack of layers to show, whether it belongs to a canvas or to an object.
 use crate::NativeUiState;
 use pentimento_ipc::{
-    PaintCommand, PaintTarget, UvLayerBlendMode, UvLayerCommand, UvLayerPaintTarget,
+    LiveLayerCommand, LiveLayerInfo, PaintCommand, PaintTarget, UvLayerBlendMode, UvLayerCommand,
+    UvLayerPaintTarget,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +17,8 @@ pub struct LayerRow {
     pub alpha_locked: bool,
     /// Only layers of an object have one.
     pub mask: Option<LayerMask>,
+    /// Present when something fills the layer or its mask by itself.
+    pub live: Option<LiveLayerInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,8 @@ pub enum LayerEdit {
     RemoveMask,
     MaskEnabled(bool),
     PaintMask(bool),
+    /// Turn a live layer into ordinary paint.
+    Bake,
 }
 
 /// Top layer first, as painters read a stack.
@@ -67,6 +72,7 @@ pub fn layer_rows(state: &NativeUiState) -> Vec<LayerRow> {
                     enabled: l.mask_enabled,
                     painting: l.paint_target == UvLayerPaintTarget::Mask,
                 }),
+                live: l.live,
             })
             .collect();
     }
@@ -82,6 +88,7 @@ pub fn layer_rows(state: &NativeUiState) -> Vec<LayerRow> {
             locked: l.locked,
             alpha_locked: l.alpha_locked,
             mask: None,
+            live: None,
         })
         .collect()
 }
@@ -94,6 +101,16 @@ pub fn add_layer(on_object: bool) -> PaintCommand {
         }
     } else {
         PaintCommand::AddLayer { name }
+    }
+}
+
+/// A new layer filled by one of the materials to start from.
+pub fn add_material(key: &str) -> PaintCommand {
+    let command = LiveLayerCommand::CreateMaterial {
+        material: key.into(),
+    };
+    PaintCommand::UvLayers {
+        command: UvLayerCommand::Live { command },
     }
 }
 
@@ -121,7 +138,8 @@ pub fn layer_command(on_object: bool, layer_id: u32, edit: LayerEdit) -> Option<
         LayerEdit::AddMask
         | LayerEdit::RemoveMask
         | LayerEdit::MaskEnabled(_)
-        | LayerEdit::PaintMask(_) => return None,
+        | LayerEdit::PaintMask(_)
+        | LayerEdit::Bake => return None,
     })
 }
 
@@ -151,6 +169,9 @@ fn object_command(layer_id: u32, edit: LayerEdit) -> UvLayerCommand {
             } else {
                 UvLayerPaintTarget::Color
             },
+        },
+        LayerEdit::Bake => UvLayerCommand::Live {
+            command: LiveLayerCommand::Bake { layer_id },
         },
     }
 }
@@ -218,5 +239,14 @@ mod tests {
         ));
         assert!(layer_command(false, 4, LayerEdit::AddMask).is_none());
         assert!(layer_command(true, 4, LayerEdit::AddMask).is_some());
+        assert!(layer_command(false, 4, LayerEdit::Bake).is_none());
+        assert!(matches!(
+            layer_command(true, 4, LayerEdit::Bake),
+            Some(PaintCommand::UvLayers {
+                command: UvLayerCommand::Live {
+                    command: LiveLayerCommand::Bake { layer_id: 4 }
+                }
+            })
+        ));
     }
 }

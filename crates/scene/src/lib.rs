@@ -37,6 +37,10 @@ mod gizmo_raycast;
 #[cfg(not(target_arch = "wasm32"))]
 mod import;
 mod lighting;
+#[cfg(feature = "mesh_painting")]
+mod live_layers;
+#[cfg(feature = "mesh_painting")]
+mod live_pictures;
 #[cfg(feature = "atmosphere")]
 mod look;
 #[cfg(feature = "mesh_painting")]

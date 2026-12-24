@@ -288,7 +288,8 @@ fn decode<T: bytemuck::Pod>(text: &str) -> Result<Vec<T>, &'static str> {
 
 const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn to_base64(bytes: &[u8], text: &mut String) {
+/// Append bytes as base64 text.
+pub fn to_base64(bytes: &[u8], text: &mut String) {
     for chunk in bytes.chunks(3) {
         let mut word = [0; 4];
         word[1..=chunk.len()].copy_from_slice(chunk);

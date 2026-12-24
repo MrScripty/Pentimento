@@ -13,6 +13,7 @@
 //! - [`surface_mesh`] - Welded triangle surface with picking and closest-point queries
 //! - [`surface_brush`] - Brush that follows the curvature of a 3D surface
 //! - [`unwrap`] - Automatic UV layout for objects without paintable UVs
+//! - [`procedural`] - Live masks and materials made by node graphs
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
 
 pub mod blend;
@@ -21,6 +22,7 @@ pub mod constants;
 #[cfg(feature = "bevy")]
 pub mod half_edge;
 pub mod layer;
+pub mod live_layer;
 pub mod log;
 pub mod material;
 pub mod mesh_surface;
@@ -29,12 +31,14 @@ pub mod pixel_codec;
 pub mod pixel_filter;
 pub mod poly_mesh;
 pub mod preview;
+pub mod procedural;
 pub mod projection;
 pub mod projection_target;
 pub mod raycast;
 pub mod relief;
 pub mod stroke_paint;
 pub mod surface;
+mod surface_bends;
 pub mod surface_brush;
 pub mod surface_fill;
 pub mod surface_mesh;
@@ -53,6 +57,7 @@ pub use constants::*;
 #[cfg(feature = "bevy")]
 pub use half_edge::*;
 pub use layer::{Layer, LayerStack};
+pub use live_layer::{LiveLayer, LivePlanes};
 pub use log::*;
 pub use material::MaterialPaint;
 pub use mesh_surface::*;

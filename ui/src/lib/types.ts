@@ -2,6 +2,8 @@
  * TypeScript types matching the Rust IPC protocol
  */
 
+import type { MaskStack, MaterialCatalog, MaterialGraph } from './material-graph';
+
 // Native host input; separate from the browser DOM KeyboardEvent.
 export interface NativeKeyModifiers {
     shift: boolean;
@@ -60,6 +62,10 @@ export type BevyToUi =
     | { type: 'SculptMeshChanged'; data: { mesh: SculptMeshInfo | null } }
     | { type: 'ToolCatalog'; data: ToolCatalog }
     | { type: 'BrushPreviews'; data: BrushPreviews }
+    | { type: 'MaterialCatalog'; data: { catalog: MaterialCatalog; materials: MaterialInfo[] } }
+    | { type: 'MaterialPictures'; data: { pictures: { key: string; image: string }[] } }
+    | { type: 'LiveLayerChanged'; data: { layer: LiveLayerState | null } }
+    | { type: 'NodePictures'; data: { layer_id: number; mask: number | null; pictures: { node: number; image: string }[] } }
     | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
     | { type: 'ModelingStateChanged'; data: ModelingState }
     | { type: 'FileChosen'; data: FileChoice }
@@ -410,7 +416,18 @@ export type LayerBlendMode = 'Normal' | 'Multiply' | 'Screen' | 'Overlay' | 'Dar
     | 'ColorDodge' | 'ColorBurn' | 'HardLight' | 'SoftLight' | 'Difference' | 'Exclusion' | 'Add'
     | 'Subtract' | 'Hue' | 'Saturation' | 'Color' | 'Luminosity';
 export type UvLayerPaintTarget = 'Color' | 'Mask';
-export interface UvLayerInfo { id:number; name:string; visible:boolean; opacity:number; locked:boolean; alpha_locked:boolean; is_active:boolean; blend_mode:LayerBlendMode; has_mask:boolean; mask_enabled:boolean; paint_target:UvLayerPaintTarget }
+export interface UvLayerInfo { id:number; name:string; visible:boolean; opacity:number; locked:boolean; alpha_locked:boolean; is_active:boolean; blend_mode:LayerBlendMode; has_mask:boolean; mask_enabled:boolean; paint_target:UvLayerPaintTarget; live?:LiveLayerInfo|null }
+/** Something fills the layer or its mask by itself. */
+export interface LiveLayerInfo { filled:boolean; masks:number }
+/** The live part of the active layer; `edit` is the last change of an interface it includes. */
+export interface LiveLayerState { mesh_id:number; layer_id:number; graph:MaterialGraph|null; masks:MaskStack; edit:number; working:boolean }
+/** A material to start from. */
+export interface MaterialInfo { key:string; label:string; hint:string }
+export type LiveLayerCommand = 'ShowMaterials'
+    | {CreateMaterial:{material:string}} | {Bake:{layer_id:number}}
+    | {SetGraph:{layer_id:number;graph:MaterialGraph;edit:number;run:number}}
+    | {SetMasks:{layer_id:number;masks:MaskStack;edit:number;run:number}}
+    | {ShowGraph:{layer_id:number|null;mask:number|null}};
 export interface UvLayerState { receivers:{mesh_id:number;name:string;layered:boolean}[]; receiver:number|null; enabled:boolean; size:[number,number]; finer_levels?:boolean; layers:UvLayerInfo[]; can_undo:boolean; can_redo:boolean; active:boolean; projection_preview?:boolean; conflicted:boolean; notice:string|null }
 export type UvLayerCommand = 'Enable' | 'Undo' | 'Redo'
     | {SelectReceiver:{mesh_id:number}} | {Create:{name:string}} | {Duplicate:{layer_id:number}}
@@ -420,7 +437,8 @@ export type UvLayerCommand = 'Enable' | 'Undo' | 'Redo'
     | {AlphaLock:{layer_id:number;locked:boolean}} | {MergeDown:{layer_id:number}}
     | {BlendMode:{layer_id:number;mode:LayerBlendMode}}
     | {AddMask:{layer_id:number}} | {RemoveMask:{layer_id:number}}
-    | {MaskEnabled:{layer_id:number;enabled:boolean}} | {PaintTarget:{layer_id:number;target:UvLayerPaintTarget}};
+    | {MaskEnabled:{layer_id:number;enabled:boolean}} | {PaintTarget:{layer_id:number;target:UvLayerPaintTarget}}
+    | {Live:{command:LiveLayerCommand}};
 export type PaintCommand =
     | {UvLayers:{command:UvLayerCommand}}
     | { SetTarget: { target: PaintTarget } }

@@ -4,7 +4,9 @@ use crate::{
     egui,
     state::{EguiUiRuntime, EguiUiSnapshot},
 };
-use pentimento_frontend_core::{LayerEdit, LayerRow, add_layer, layer_command, layer_rows};
+use pentimento_frontend_core::{
+    LayerEdit, LayerRow, add_layer, add_material, layer_command, layer_rows,
+};
 use pentimento_ipc::{UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerState};
 
 fn object(commands: &mut Vec<UiToBevy>, command: UvLayerCommand) {
@@ -59,6 +61,18 @@ pub(crate) fn show(
         };
         if ui.button("New layer").clicked() {
             paint(commands, add_layer(on_object));
+        }
+        if on_object && !snapshot.materials.is_empty() {
+            egui::ComboBox::from_id_salt("new material layer")
+                .selected_text("New material layer")
+                .show_ui(ui, |ui| {
+                    for material in &snapshot.materials {
+                        let entry = ui.selectable_label(false, &material.label);
+                        if entry.on_hover_text(&material.hint).clicked() {
+                            paint(commands, add_material(&material.key));
+                        }
+                    }
+                });
         }
     });
     if layers.is_some_and(|l| l.projection_preview) {
@@ -199,6 +213,21 @@ fn properties(
             edit(id, LayerEdit::Delete);
         }
     });
+    if let Some(live) = row.live {
+        ui.horizontal_wrapped(|ui| {
+            ui.small(match live.filled {
+                true => "Filled by a material",
+                false => "Masked by the shape",
+            });
+            if ui
+                .button("Bake to paint")
+                .on_hover_text("Turn this layer into ordinary paint and an ordinary mask.")
+                .clicked()
+            {
+                edit(id, LayerEdit::Bake);
+            }
+        });
+    }
     match row.mask {
         Some(mask) => {
             ui.horizontal_wrapped(|ui| {

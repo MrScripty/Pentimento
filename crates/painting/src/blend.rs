@@ -59,7 +59,7 @@ impl LayerBlend {
 
     /// Blend of straight colours, before either alpha is applied.
     #[inline]
-    fn mix(self, cs: [f32; 3], cb: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn mix(self, cs: [f32; 3], cb: [f32; 3]) -> [f32; 3] {
         let each = |f: fn(f32, f32) -> f32| std::array::from_fn(|c| f(cs[c], cb[c]));
         match self {
             Self::Normal => cs,

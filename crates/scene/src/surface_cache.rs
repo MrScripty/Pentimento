@@ -71,6 +71,33 @@ impl SurfaceCache {
         Some(atlas)
     }
 
+    /// The layout for a texture size, if nothing has to be built for it.
+    pub fn known_atlas(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+        size: (u32, u32),
+    ) -> Option<Arc<SurfaceAtlas>> {
+        let atlases = &self.entry(meshes, id)?.atlases;
+        atlases.iter().find(|a| a.dimensions() == size).cloned()
+    }
+
+    /// Keep a surface and layout that were built elsewhere, if the mesh still has
+    /// the contents they were built from.
+    pub fn adopt(
+        &mut self,
+        id: AssetId<Mesh>,
+        contents: u64,
+        surface: Arc<SurfaceMesh>,
+        atlas: Arc<SurfaceAtlas>,
+    ) {
+        let entry = self.entries.get_mut(&id);
+        if let Some(entry) = entry.filter(|e| e.fingerprint == contents && e.surface.is_none()) {
+            entry.surface = Some(Some(surface));
+            entry.atlases.push(atlas);
+        }
+    }
+
     fn entry(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<&mut Entry> {
         let tick = meshes.last_changed();
         if self.pruned != Some(tick) {

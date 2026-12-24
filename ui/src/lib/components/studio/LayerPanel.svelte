@@ -3,6 +3,7 @@
     import { paintWith, studio } from '$lib/studio.svelte';
     import { tooltip } from '$lib/tooltip';
     import Icon, { type Mark } from './Icon.svelte';
+    import MaterialGallery from './MaterialGallery.svelte';
     import Menu from './Menu.svelte';
     import Slider from './Slider.svelte';
     const rows = $derived(layerRows(studio.target, studio.canvasLayers));
@@ -11,6 +12,7 @@
     const object = $derived(studio.target.uv_layers);
     const held = $derived(studio.painting || !!object?.active || (studio.onObject && !!(object?.conflicted || object?.projection_preview)));
     let renaming = $state<number | null>(null);
+    let choosing = $state(false);
     function edit(id: number, change: LayerEdit) {
         const command = layerCommand(studio.onObject, id, change);
         if (command && !held) paintWith(command);
@@ -72,8 +74,8 @@
                     <!-- svelte-ignore a11y_autofocus -->
                     <input class="text" type="text" aria-label="Layer name" value={row.name} maxlength="256" autofocus onfocus={event => event.currentTarget.select()} onblur={event => rename(event, row)} onkeydown={event => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { renaming = null; event.stopPropagation(); } }} />
                 {:else}
-                    <button type="button" class="name" class:dim={!row.visible} aria-label={`${row.name}${row.active ? ', active layer' : ''}`} aria-pressed={row.active} disabled={held} onclick={() => { if (!row.active) edit(row.id, 'select'); }} ondblclick={() => renaming = row.id} onkeydown={event => key(event, row, index)}
-                        onpointerdown={event => { if (event.button === 0 && rows.length > 1) { dragged = row.id; over = null; } }}>{row.name}{#if row.alphaLocked}<Icon name="alphaLock" size={13} />{/if}{#if row.locked}<Icon name="lock" size={13} />{/if}</button>
+                    <button type="button" class="name" class:dim={!row.visible} aria-label={`${row.name}${row.live?.filled ? ', filled by a material' : row.live ? ', masked by the shape' : ''}${row.active ? ', active layer' : ''}`} aria-pressed={row.active} disabled={held} onclick={() => { if (!row.active) edit(row.id, 'select'); }} ondblclick={() => renaming = row.id} onkeydown={event => key(event, row, index)}
+                        onpointerdown={event => { if (event.button === 0 && rows.length > 1) { dragged = row.id; over = null; } }}>{row.name}{#if row.live}<Icon name="graph" size={13} />{/if}{#if row.alphaLocked}<Icon name="alphaLock" size={13} />{/if}{#if row.locked}<Icon name="lock" size={13} />{/if}</button>
                 {/if}
                 {#if row.mask}
                     <button type="button" class="tool" aria-label={`Paint mask of ${row.name}`} aria-pressed={row.active && row.mask.painting} class:off={!row.mask.enabled} disabled={held || !row.mask.enabled} use:tooltip={{ title: 'Paint this mask', hint: 'White shows the layer and black hides it. Click again to paint color.', side: 'left' }}
@@ -84,6 +86,7 @@
     </div>
     <div class="bar" role="toolbar" aria-label="Layer actions">
         {@render tool('add', 'New layer', held, () => paintWith(addLayer(studio.onObject)))}
+        {#if studio.onObject}{@render tool('graph', 'New material layer', held, () => choosing = !choosing, choosing, 'A layer that follows the shape of the object, such as worn paint, wood or moss.')}{/if}
         {@render tool('duplicate', 'Duplicate layer', held || !active, () => active && edit(active.id, 'duplicate'))}
         {@render tool('merge', 'Merge down', held || !active || at >= rows.length - 1, () => active && edit(active.id, 'mergeDown'), undefined, 'Combine this layer with the one below it.')}
         {#if studio.onObject}
@@ -98,6 +101,7 @@
         {@render tool('trash', 'Delete layer', held || !active || rows.length === 1, () => active && edit(active.id, 'delete'))}
     </div>
 {/if}
+{#if choosing && studio.onObject && rows.length > 0}<MaterialGallery disabled={held} onclose={() => choosing = false} />{/if}
 {#if object?.conflicted}<p class="notice" role="status">This object's texture was changed elsewhere. Reopen the project before painting it.</p>{/if}
 <style>
     .layers { display: flex; flex-direction: column; gap: 1px; min-height: 96px; max-height: 260px; overflow-y: auto; border-radius: 3px; background: var(--well); padding: 1px; }

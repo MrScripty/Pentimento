@@ -1,0 +1,31 @@
+{
+  "nodes": [
+    {"id":1,"kind":"Veins","at":[-1150,-60],"values":{"size":34,"width":0.16,"distortion":0.75,"detail":6}},
+    {"id":2,"kind":"Veins","at":[-1150,220],"values":{"size":13,"width":0.09,"distortion":0.6,"detail":5,"seed":8}},
+    {"id":3,"kind":"Ramp","at":[-920,300],"values":{"ramp":[{"at":0.25,"color":[0.5841,0.5711,0.5647]},{"at":0.5,"color":[0.8388,0.8228,0.7913]},{"at":0.8,"color":[0.9216,0.9047,0.8714]}]}},
+    {"id":4,"kind":"Math","at":[-920,110],"values":{"operation":"Multiply","b":0.45}},
+    {"id":5,"kind":"Mix","at":[-690,160],"values":{"above":[0.2747,0.2664,0.2789]}},
+    {"id":6,"kind":"Math","at":[-690,-40],"values":{"operation":"Multiply","b":0.92}},
+    {"id":7,"kind":"Mix","at":[-460,-10],"values":{"above":[0.0704,0.0685,0.0802]}},
+    {"id":8,"kind":"Noise","at":[-690,-350],"values":{"size":50,"detail":3,"seed":4}},
+    {"id":9,"kind":"MapRange","at":[-460,-270],"values":{"from_low":0.55,"from_high":0.8,"to_low":0,"to_high":0.35,"curve":"Smooth"}},
+    {"id":10,"kind":"Mix","at":[-230,-160],"values":{"above":[0.6939,0.4851,0.2542],"blend":"Multiply"}},
+    {"id":11,"kind":"MixValues","at":[-230,60],"values":{"a":0.09,"b":0.2}},
+    {"id":12,"kind":"Material","at":[0,-100]}
+  ],
+  "links": [
+    {"from":1,"output":"clouds","to":3,"input":"value"},
+    {"from":2,"output":"veins","to":4,"input":"a"},
+    {"from":4,"output":"value","to":5,"input":"factor"},
+    {"from":3,"output":"color","to":5,"input":"below"},
+    {"from":1,"output":"veins","to":6,"input":"a"},
+    {"from":6,"output":"value","to":7,"input":"factor"},
+    {"from":5,"output":"color","to":7,"input":"below"},
+    {"from":8,"output":"value","to":9,"input":"value"},
+    {"from":9,"output":"value","to":10,"input":"factor"},
+    {"from":7,"output":"color","to":10,"input":"below"},
+    {"from":1,"output":"veins","to":11,"input":"factor"},
+    {"from":10,"output":"color","to":12,"input":"color"},
+    {"from":11,"output":"value","to":12,"input":"roughness"}
+  ]
+}

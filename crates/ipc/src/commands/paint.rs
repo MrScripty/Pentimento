@@ -414,6 +414,10 @@ pub enum UvLayerCommand {
     },
     Undo,
     Redo,
+    /// Materials and masks that fill a layer by themselves.
+    Live {
+        command: super::LiveLayerCommand,
+    },
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UvLayerInfo {
@@ -433,6 +437,9 @@ pub struct UvLayerInfo {
     pub mask_enabled: bool,
     #[serde(default)]
     pub paint_target: UvLayerPaintTarget,
+    /// Present when something fills the layer or its mask by itself.
+    #[serde(default)]
+    pub live: Option<super::LiveLayerInfo>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UvReceiverInfo {

@@ -322,7 +322,7 @@ pub(crate) fn capture(
     crate::material_paint::unpainted(world, entity, &mut original);
     Ok(Some((layers.document().clone(), original)))
 }
-fn selected(world: &World) -> Option<(Entity, u32)> {
+pub(crate) fn selected(world: &World) -> Option<(Entity, u32)> {
     let e = world.get_resource::<PaintMode>()?.direct_target?;
     Some((e, world.get::<PaintableMesh>(e)?.mesh_id))
 }
@@ -385,6 +385,10 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
                         UvPaintTarget::Mask => WireTarget::Mask,
                     },
                     is_active: l.meta.id == l_document_active(r, id),
+                    live: l.live.as_ref().map(|live| pentimento_ipc::LiveLayerInfo {
+                        filled: live.graph.is_some(),
+                        masks: live.masks.masks.len() as u32,
+                    }),
                 })
                 .collect();
             result.can_undo = l.undo_count() > 0;
@@ -593,6 +597,8 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         mask: None,
         material: None,
         height: None,
+        live: None,
+        live_mask: None,
         pixels,
     };
     // A canvas projected over direct paint used that paint's texture as its base.
@@ -791,6 +797,11 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
     let PaintCommand::UvLayers { command } = command else {
         return false;
     };
+    if let Command::Live { command } = command
+        && crate::live_layers::note_command(world, command)
+    {
+        return true;
+    }
     let locked = crate::brush_presets::active(world)
         || world
             .get_resource::<crate::FrontendScenePointerInput>()
@@ -840,6 +851,17 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
             } else {
                 Err("UV layer history is unavailable or conflicted".into())
             };
+        }
+        if let Command::Live { command } = command {
+            return crate::live_layers::edit_command(world, id, command);
+        }
+        if let Command::MergeDown { layer_id } = command {
+            // Whatever is live in either of the two becomes fixed.
+            crate::live_layers::settled(world, id, |layers, layer| {
+                let place = |id| layers.layers.iter().position(|l| l.meta.id == id);
+                let (upper, other) = (place(*layer_id), place(layer));
+                upper == other || upper == other.map(|i| i + 1)
+            })?;
         }
         let op = match command {
             Command::AddMask { layer_id } => UvLayerOp::AddMask(*layer_id),
@@ -978,11 +1000,7 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
         * document
             .layers
             .iter()
-            .map(|l| {
-                1 + l.mask.is_some() as usize
-                    + l.material.is_some() as usize
-                    + l.height.is_some() as usize
-            })
+            .map(UvLayerDocument::planes)
             .sum::<usize>();
     if samples > painting::uv_layers::UV_MAX_PIXELS {
         return Err("This many layers do not fit at that size. Merge some first.".into());
@@ -1018,26 +1036,12 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
             .ok_or("This object's layout does not fit that size")?
     };
     for layer in &mut document.layers {
-        layer.pixels = painting::surface_fill::resample(&surface, &layer.pixels, width);
-        painting::pixel_filter::keep_valid(&mut layer.pixels, None);
-        if let Some(material) = &mut layer.material {
-            *material = painting::surface_fill::resample(&surface, material, width)
-                .into_iter()
-                .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
-                .collect();
-        }
-        if let Some(height) = &mut layer.height {
-            let old: Vec<[f32; 1]> = height.iter().map(|v| [*v]).collect();
-            let moved = painting::surface_fill::resample(&surface, &old, width).into_iter();
-            *height = moved.map(|[v]| v).collect();
-        }
-        if let Some(mask) = &mut layer.mask {
-            let old: Vec<[f32; 1]> = mask.iter().map(|v| [*v]).collect();
-            *mask = painting::surface_fill::resample(&surface, &old, width)
-                .into_iter()
-                .map(|[v]| v.clamp(0.0, 1.0))
-                .collect();
-        }
+        use painting::surface_fill::resample;
+        move_planes(
+            layer,
+            |plane| resample(&surface, plane, width),
+            |plane| resample(&surface, plane, width),
+        );
     }
     // The object's own texture lies below the paint texel for texel.
     let original_texture = match &texture.original_texture {
@@ -1051,6 +1055,32 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
         }
     };
     replace(world, entity, document, original_texture)
+}
+
+/// Bring every plane of a layer to another layout of the texture.
+fn move_planes(
+    layer: &mut UvLayerDocument,
+    texels: impl Fn(&[[f32; 4]]) -> Vec<[f32; 4]>,
+    values: impl Fn(&[[f32; 1]]) -> Vec<[f32; 1]>,
+) {
+    layer.pixels = texels(&layer.pixels);
+    painting::pixel_filter::keep_valid(&mut layer.pixels, None);
+    if let Some(material) = &mut layer.material {
+        *material = texels(material)
+            .into_iter()
+            .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
+            .collect();
+    }
+    let moved = |plane: &[f32]| values(bytemuck::cast_slice(plane)).into_iter();
+    if let Some(height) = &mut layer.height {
+        *height = moved(height).map(|[v]| v).collect();
+    }
+    for mask in [&mut layer.mask, &mut layer.live_mask]
+        .into_iter()
+        .flatten()
+    {
+        *mask = moved(mask).map(|[v]| v.clamp(0.0, 1.0)).collect();
+    }
 }
 
 /// Exchange all paint of a layered object. `original_texture` lies below it.
@@ -1167,24 +1197,11 @@ impl PlacedPaint {
         use painting::surface_fill::carry;
         let mut layers = self.layers.clone();
         for layer in layers.iter_mut().flat_map(|l| &mut l.layers) {
-            layer.pixels = carry(places, &layer.pixels, width);
-            painting::pixel_filter::keep_valid(&mut layer.pixels, None);
-            if let Some(material) = &mut layer.material {
-                *material = carry(places, material, width)
-                    .into_iter()
-                    .map(|p| painting::material::over(p, 1.0, [0.0; 4]))
-                    .collect();
-            }
-            if let Some(height) = &mut layer.height {
-                let old: Vec<[f32; 1]> = height.iter().map(|v| [*v]).collect();
-                let moved = carry(places, &old, width).into_iter();
-                *height = moved.map(|[v]| v).collect();
-            }
-            if let Some(mask) = &mut layer.mask {
-                let old: Vec<[f32; 1]> = mask.iter().map(|v| [*v]).collect();
-                let moved = carry(places, &old, width).into_iter();
-                *mask = moved.map(|[v]| v.clamp(0.0, 1.0)).collect();
-            }
+            move_planes(
+                layer,
+                |plane| carry(places, plane, width),
+                |plane| carry(places, plane, width),
+            );
         }
         let texture = match &self.texture {
             None => None,

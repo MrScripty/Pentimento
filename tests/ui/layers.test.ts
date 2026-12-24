@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addLayer, layerCommand, layerRows } from '../../ui/src/lib/layers.ts';
+import { addLayer, layerCommand, layerRows, liveCommand } from '../../ui/src/lib/layers.ts';
 import { fromTravel, hexToHsv, hsvToHex, parseHex, toTravel } from '../../ui/src/lib/color.ts';
 
 const target = (mode: string, uv_layers?: unknown) => ({ mode, uv_layers }) as never;
@@ -13,8 +13,10 @@ test('canvas and object layers both read from the top down', () => {
     assert.deepEqual(canvas.map(row => row.id), [3, 2, 1]);
     assert.deepEqual(object.map(row => row.id), [3, 2, 1]);
     assert.deepEqual(object[0].mask, { enabled: true, painting: true });
-    assert.equal(canvas.every(row => row.mask === null), true);
+    assert.equal(canvas.every(row => row.mask === null && row.live === null), true);
     assert.deepEqual(layerRows(target('DirectUv'), [info(1)]), []);
+    const [filled, plain] = layerRows(target('DirectUv', { layers: [info(2, { live: { filled: true, masks: 1 } }), info(1)] }), []);
+    assert.deepEqual([filled.live, plain.live], [{ filled: true, masks: 1 }, null]);
 });
 
 test('each edit becomes the command of the stack it belongs to', () => {
@@ -24,6 +26,7 @@ test('each edit becomes the command of the stack it belongs to', () => {
     assert.deepEqual(layerCommand(true, 4, { blend: 'Hue' }), { UvLayers: { command: { BlendMode: { layer_id: 4, mode: 'Hue' } } } });
     assert.deepEqual(layerCommand(false, 4, { moveTo: 0 }), { ReorderLayer: { layer_id: 4, new_index: 0 } });
     assert.deepEqual(layerCommand(true, 4, 'mergeDown'), { UvLayers: { command: { MergeDown: { layer_id: 4 } } } });
+    assert.deepEqual(liveCommand({ Bake: { layer_id: 4 } }), { UvLayers: { command: { Live: { command: { Bake: { layer_id: 4 } } } } } });
     assert.equal(layerCommand(false, 4, 'addMask'), null);
     assert.equal(layerCommand(false, 4, { paint: 'Mask' }), null);
 });
