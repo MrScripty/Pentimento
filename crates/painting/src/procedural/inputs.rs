@@ -128,11 +128,11 @@ impl Texels {
         self.index.is_empty()
     }
     /// Place of a point in the image.
-    pub(super) fn index(&self, i: usize) -> usize {
+    pub(crate) fn index(&self, i: usize) -> usize {
         self.index[i] as usize
     }
     /// The first point at or after a place in the image.
-    pub(super) fn first_from(&self, place: usize) -> usize {
+    pub(crate) fn first_from(&self, place: usize) -> usize {
         self.index.partition_point(|i| (*i as usize) < place)
     }
     pub(super) fn face(&self, i: usize) -> u32 {
@@ -194,18 +194,20 @@ const KEPT_BAKES: usize = 12;
 
 type Baked = Arc<Vec<f32>>;
 
-/// A shape and its texels, with everything learned about them so far.
+/// A shape and its texels, with everything learned about them so far. Copies are
+/// cheap and share what either of them learns.
+#[derive(Clone)]
 pub struct SurfaceInputs {
     mesh: Arc<SurfaceMesh>,
-    texels: Texels,
+    texels: Arc<Texels>,
     placement: Placement,
     scale: Vec3,
     /// From the object's axes at its real size to the scene's, and for normals.
     turn: Mat3,
     turn_normals: Mat3,
-    shape: Shape,
+    shape: Arc<Shape>,
     /// The most recently used last.
-    baked: Mutex<Vec<(Bake, Baked)>>,
+    baked: Arc<Mutex<Vec<(Bake, Baked)>>>,
 }
 
 /// Learned from the shape at its size alone.
@@ -224,13 +226,13 @@ impl SurfaceInputs {
     pub fn new(mesh: Arc<SurfaceMesh>, texels: Texels, placement: Placement) -> Self {
         let mut out = Self {
             mesh,
-            texels,
+            texels: Arc::new(texels),
             placement,
             scale: Vec3::ONE,
             turn: Mat3::IDENTITY,
             turn_normals: Mat3::IDENTITY,
-            shape: Shape::default(),
-            baked: Mutex::new(Vec::new()),
+            shape: Arc::default(),
+            baked: Arc::default(),
         };
         out.turn_to(placement);
         out
@@ -246,8 +248,8 @@ impl SurfaceInputs {
         self.turn_to(placement);
         // Turning an object rounds its scale a little differently.
         if (self.scale / before - 1.0).abs().max_element() > 1.0e-4 {
-            self.shape = Shape::default();
-            self.baked = Mutex::new(Vec::new());
+            self.shape = Arc::default();
+            self.baked = Arc::default();
         } else {
             self.scale = before;
         }

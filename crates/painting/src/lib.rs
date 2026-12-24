@@ -22,6 +22,7 @@ pub mod constants;
 #[cfg(feature = "bevy")]
 pub mod half_edge;
 pub mod layer;
+pub mod live_layer;
 pub mod log;
 pub mod material;
 pub mod mesh_surface;
@@ -55,6 +56,7 @@ pub use constants::*;
 #[cfg(feature = "bevy")]
 pub use half_edge::*;
 pub use layer::{Layer, LayerStack};
+pub use live_layer::{LiveLayer, LivePlanes};
 pub use log::*;
 pub use material::MaterialPaint;
 pub use mesh_surface::*;

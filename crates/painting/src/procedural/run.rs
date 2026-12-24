@@ -27,16 +27,17 @@ const SHARE: usize = 16;
 /// The most inputs a step has.
 const INPUTS: usize = 13;
 
-/// What was painted on the layer by hand, by place in the image.
+/// What was painted by hand, by place in the image.
 #[derive(Clone, Copy, Default)]
 pub struct Painted<'a> {
+    /// The layer's own mask.
     pub mask: Option<&'a [f32]>,
-    /// Associated linear colour.
-    pub color: Option<&'a [[f32; 4]]>,
+    /// What the layers under it show, as associated linear colour.
+    pub below: Option<&'a [[f32; 4]]>,
 }
 
-/// The channels a program made, by place in the image. Places without surface are
-/// zero. Channels that the layer leaves alone are absent.
+/// The channels a program made for a rectangle of the image, row by row. Places
+/// without surface are zero. Channels that the layer leaves alone are absent.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filled {
     pub width: u32,
@@ -50,12 +51,15 @@ pub struct Filled {
     pub mask: Option<Vec<f32>>,
 }
 
-/// A part of every wanted channel that one thread fills.
-#[derive(Default)]
+/// A rectangle of an image: left, top, width and height.
+pub type Region = (u32, u32, u32, u32);
+
+/// Some rows of every wanted channel, which one thread fills.
 struct Part<'a> {
-    /// Texels by their number, and the place of the first one in the image.
-    texels: Range<usize>,
-    first: usize,
+    /// Texels by their number, without gaps inside a run.
+    runs: Vec<Range<usize>>,
+    /// First row in the image.
+    top: usize,
     color: Option<&'a mut [[f32; 3]]>,
     /// Roughness, metal, relief and mask.
     single: [Option<&'a mut [f32]>; 4],
@@ -70,6 +74,13 @@ struct Scene<'a> {
     boxes: [(Vec3, Vec3); 2],
 }
 
+/// The first `count` values, taken off the front of what is left.
+fn cut<'a, T>(left: &mut Option<&'a mut [T]>, count: usize) -> Option<&'a mut [T]> {
+    let (taken, rest) = left.take()?.split_at_mut(count);
+    *left = Some(rest);
+    Some(taken)
+}
+
 impl Program {
     /// Fill the whole image. `None` if `stop` was raised meanwhile.
     pub fn run(
@@ -79,49 +90,30 @@ impl Program {
         stop: &AtomicBool,
     ) -> Option<Filled> {
         let (width, height) = inputs.texels().dimensions();
-        let mut out = self.empty(width, height);
-        self.run_rows(inputs, painted, 0..height, &mut out, stop)
-            .then_some(out)
+        self.run_region(inputs, painted, (0, 0, width, height), stop)
     }
 
-    /// Room for the channels this program makes.
-    pub fn empty(&self, width: u32, height: u32) -> Filled {
-        let count = width as usize * height as usize;
-        let c = &self.channels;
-        let single = |lane: Option<u32>| lane.map(|_| vec![0.0; count]);
-        Filled {
-            width,
-            height,
-            color: c.color.map(|_| vec![[0.0; 3]; count]),
-            roughness: single(c.roughness),
-            metallic: single(c.metallic),
-            relief: single(c.height),
-            mask: single(c.mask),
-        }
-    }
-
-    /// Fill some rows of `out`, which [`Program::empty`] made, after paint changed
-    /// there. Returns whether it came to the end.
-    pub fn run_rows(
+    /// Fill a rectangle of the image. `None` if it does not lie inside, if the paint
+    /// is of another size, or if `stop` was raised meanwhile.
+    pub fn run_region(
         &self,
         inputs: &SurfaceInputs,
         painted: Painted,
-        rows: Range<u32>,
-        out: &mut Filled,
+        region: Region,
         stop: &AtomicBool,
-    ) -> bool {
-        let count = out.width as usize * out.height as usize;
-        let fits = inputs.texels().dimensions() == (out.width, out.height)
-            && out.color.as_ref().is_none_or(|c| c.len() == count)
+    ) -> Option<Filled> {
+        let (width, height) = inputs.texels().dimensions();
+        let count = width as usize * height as usize;
+        let (x, y, w, h) = region;
+        let fits = x.checked_add(w).is_some_and(|end| end <= width)
+            && y.checked_add(h).is_some_and(|end| end <= height)
             && painted.mask.is_none_or(|m| m.len() == count)
-            && painted.color.is_none_or(|c| c.len() == count);
+            && painted.below.is_none_or(|c| c.len() == count);
         if !fits {
-            return false;
+            return None;
         }
         let bakes: Vec<Bake> = self.needs.iter().map(|n| bake_of(n, inputs)).collect();
-        let Some(measured) = inputs.prepare(&bakes, stop) else {
-            return false;
-        };
+        let measured = inputs.prepare(&bakes, stop)?;
         let scene = Scene {
             inputs,
             measured,
@@ -140,32 +132,47 @@ impl Program {
                 }
             }),
         };
-        let parts = self.split(inputs, rows, out);
-        let texels: usize = parts.iter().map(|p| p.texels.len()).sum();
+        let mut out = self.empty(w, h);
+        let parts = self.split(inputs, region, &mut out);
+        let texels: usize = parts.iter().flat_map(|p| &p.runs).map(Range::len).sum();
         let threads = threads::for_work(texels * self.ops.len().max(8), 1 << 14);
         let parts: Vec<Mutex<Part>> = parts.into_iter().map(Mutex::new).collect();
         threads::in_order(threads, parts.len(), |i| {
             // Each part belongs to the one thread that took its number.
             let mut part = parts[i].lock().unwrap_or_else(|e| e.into_inner());
             if !stop.load(Ordering::Relaxed) {
-                self.fill(&scene, &mut part);
+                self.fill(&scene, region, &mut part);
             }
         });
-        !stop.load(Ordering::Relaxed)
+        drop(parts);
+        (!stop.load(Ordering::Relaxed)).then_some(out)
     }
 
-    /// Divide the texels of some rows, and the image places they fill, into parts.
+    /// Room for the channels this program makes.
+    fn empty(&self, width: u32, height: u32) -> Filled {
+        let count = width as usize * height as usize;
+        let c = &self.channels;
+        let single = |lane: Option<u32>| lane.map(|_| vec![0.0; count]);
+        Filled {
+            width,
+            height,
+            color: c.color.map(|_| vec![[0.0; 3]; count]),
+            roughness: single(c.roughness),
+            metallic: single(c.metallic),
+            relief: single(c.height),
+            mask: single(c.mask),
+        }
+    }
+
+    /// Divide a rectangle into groups of rows of about equal work.
     fn split<'a>(
         &self,
         inputs: &SurfaceInputs,
-        rows: Range<u32>,
+        (x, y, w, h): Region,
         out: &'a mut Filled,
     ) -> Vec<Part<'a>> {
         let texels = inputs.texels();
-        let width = out.width as usize;
-        let place = |row: u32| row.min(out.height) as usize * width;
-        let (start, end) = (place(rows.start), place(rows.end));
-        let (mut from, to) = (texels.first_from(start), texels.first_from(end));
+        let stride = texels.dimensions().0 as usize;
         let mut color = out.color.as_deref_mut();
         let mut single = [
             out.roughness.as_deref_mut(),
@@ -173,45 +180,45 @@ impl Program {
             out.relief.as_deref_mut(),
             out.mask.as_deref_mut(),
         ];
-        /// Take the places before `end` off the front, of which `done` are gone.
-        fn cut<'a, T>(
-            left: &mut Option<&'a mut [T]>,
-            done: usize,
-            start: usize,
-            end: usize,
-        ) -> Option<&'a mut [T]> {
-            let all = left.take()?;
-            let (taken, rest) = all.split_at_mut(end - done);
-            *left = Some(rest);
-            Some(&mut taken[start - done..])
-        }
         let mut parts = Vec::new();
-        let mut done = 0;
-        while from < to {
-            let next = (from + BATCH * SHARE).min(to);
-            let (first, after) = (texels.index(from), texels.index(next - 1) + 1);
+        let (mut top, mut runs, mut found) = (y, Vec::<Range<usize>>::new(), 0);
+        for row in y..y + h {
+            let start = row as usize * stride + x as usize;
+            let run = texels.first_from(start)..texels.first_from(start + w as usize);
+            found += run.len();
+            match runs.last_mut() {
+                // Over the full width, one row follows the other.
+                Some(last) if last.end == run.start => last.end = run.end,
+                _ => runs.push(run),
+            }
+            if found < BATCH * SHARE && row + 1 < y + h {
+                continue;
+            }
+            let count = (row + 1 - top) as usize * w as usize;
             parts.push(Part {
-                texels: from..next,
-                first,
-                color: cut(&mut color, done, first, after),
-                single: single
-                    .each_mut()
-                    .map(|channel| cut(channel, done, first, after)),
+                runs: std::mem::take(&mut runs),
+                top: top as usize,
+                color: cut(&mut color, count),
+                single: single.each_mut().map(|channel| cut(channel, count)),
             });
-            (from, done) = (next, after);
+            (top, found) = (row + 1, 0);
         }
         parts
     }
 
-    fn fill(&self, scene: &Scene, part: &mut Part) {
+    fn fill(&self, scene: &Scene, (left, _, width, _): Region, part: &mut Part) {
+        let stride = scene.inputs.texels().dimensions().0 as usize;
         let mut lanes: Vec<Vec<f32>> = vec![Vec::new(); self.lanes];
         for (i, lane) in lanes.iter_mut().enumerate() {
             *lane = vec![self.constants.get(i).copied().unwrap_or(0.0); BATCH];
         }
         let c = &self.channels;
         let single = [c.roughness, c.metallic, c.height, c.mask];
-        for start in part.texels.clone().step_by(BATCH) {
-            let texels = start..(start + BATCH).min(part.texels.end);
+        let batches = part.runs.iter().flat_map(|run| {
+            let batch = move |start: usize| start..(start + BATCH).min(run.end);
+            run.clone().step_by(BATCH).map(batch)
+        });
+        for texels in batches {
             for op in &self.ops {
                 let first = op.outputs.start as usize;
                 // Steps write four lanes at most.
@@ -238,7 +245,8 @@ impl Program {
             // Whatever a graph calculates, what reaches the layer is a number.
             let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
             for (i, texel) in texels.enumerate() {
-                let at = scene.inputs.texels().index(texel) - part.first;
+                let place = scene.inputs.texels().index(texel) - part.top * stride;
+                let at = place / stride * width as usize + place % stride - left as usize;
                 if let (Some(color), Some(from)) = (&mut part.color, c.color) {
                     color[at] = from.map(|lane| finite(lanes[lane as usize][i]));
                 }
@@ -557,9 +565,9 @@ fn surface(s: Surface, scene: &Scene, texels: Range<usize>, out: &mut [Vec<f32>;
                 (d - n * d.dot(n)).normalize_or(n.any_orthonormal_vector())
             });
         }
-        Surface::PaintedColor => {
+        Surface::ColorBelow => {
             return three(&|i| {
-                let paint = scene.painted.color.map(|c| c[inputs.texels().index(i)]);
+                let paint = scene.painted.below.map(|c| c[inputs.texels().index(i)]);
                 paint.map_or(Vec3::ZERO, |[r, g, b, a]| {
                     if a > 0.0 {
                         Vec3::new(r, g, b) / a
@@ -598,8 +606,8 @@ fn surface(s: Surface, scene: &Scene, texels: Range<usize>, out: &mut [Vec<f32>;
             let mask = scene.painted.mask;
             mask.map_or(1.0, |m| m[inputs.texels().index(i)])
         }),
-        Surface::PaintedOpacity => one(&|i| {
-            let color = scene.painted.color;
+        Surface::OpacityBelow => one(&|i| {
+            let color = scene.painted.below;
             color.map_or(0.0, |c| c[inputs.texels().index(i)][3])
         }),
         _ => unreachable!("three-lane properties return above"),

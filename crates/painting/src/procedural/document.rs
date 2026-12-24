@@ -283,6 +283,30 @@ impl MaterialGraph {
         }
     }
 
+    /// Whether the painted mask decides, through any links, where the layer shows.
+    pub fn masks_by_paint(&self) -> bool {
+        let mut open: Vec<u32> = self
+            .links
+            .iter()
+            .filter(|l| l.input == "mask" && self.material().is_some_and(|m| m.id == l.to))
+            .map(|l| l.from)
+            .collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = open.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if self
+                .node(id)
+                .is_some_and(|n| n.kind == NodeKind::PaintedMask)
+            {
+                return true;
+            }
+            open.extend(self.links.iter().filter(|l| l.to == id).map(|l| l.from));
+        }
+        false
+    }
+
     /// Identity of what a node shows: it changes when the node, or anything that
     /// leads to it, is set differently, and not when nodes are only moved.
     pub fn look(&self, id: u32) -> u64 {
@@ -325,6 +349,14 @@ impl MaterialGraph {
 impl MaskStack {
     pub fn is_empty(&self) -> bool {
         self.masks.is_empty()
+    }
+
+    /// Whether the painted mask has a place of its own in the stack.
+    pub fn masks_by_paint(&self) -> bool {
+        self.masks.iter().filter(|m| m.on).any(|m| {
+            m.kind == MaskKind::Painted
+                || m.graph.as_ref().is_some_and(MaterialGraph::masks_by_paint)
+        })
     }
 
     pub fn check(&self) -> Result<(), DocumentError> {

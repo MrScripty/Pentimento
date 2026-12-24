@@ -28,4 +28,4 @@ pub use document::{
 pub use inputs::{Placement, SurfaceInputs, Texels};
 pub use preview::Preview;
 pub use program::Program;
-pub use run::{Filled, Painted};
+pub use run::{Filled, Painted, Region};

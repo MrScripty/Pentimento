@@ -56,8 +56,8 @@ pub(super) enum Surface {
         seed: u32,
     },
     PaintedMask,
-    PaintedColor,
-    PaintedOpacity,
+    ColorBelow,
+    OpacityBelow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -376,16 +376,20 @@ impl Program {
         Ok(b.finish(channels))
     }
 
-    /// The result changes when the layer is painted on.
-    pub fn uses_paint(&self) -> bool {
-        self.ops.iter().any(|op| {
-            matches!(
-                op.code,
-                Code::Surface(
-                    Surface::PaintedMask | Surface::PaintedColor | Surface::PaintedOpacity
-                )
-            )
-        })
+    fn reads(&self, any: &[Surface]) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op.code, Code::Surface(s) if any.contains(&s)))
+    }
+
+    /// The result changes when the layer's mask is painted.
+    pub fn uses_painted_mask(&self) -> bool {
+        self.reads(&[Surface::PaintedMask])
+    }
+
+    /// The result changes when the layers below change their colour.
+    pub fn uses_color_below(&self) -> bool {
+        self.reads(&[Surface::ColorBelow, Surface::OpacityBelow])
     }
 
     /// The result changes when the scene's sun moves.
@@ -473,7 +477,7 @@ impl Builder {
                 | Surface::Island { .. }
                 | Surface::Object { .. }
                 | Surface::PaintedMask
-                | Surface::PaintedOpacity
+                | Surface::OpacityBelow
         );
         let lanes = if single {
             [self.one(Code::Surface(s), &[]); 3]
@@ -649,9 +653,9 @@ impl Builder {
             NodeKind::Value => one("value", n.value(self, "value")),
             NodeKind::ColorValue => vec![("color", n.triple(self, "color"))],
             NodeKind::PaintedMask => vec![("value", self.surface(Surface::PaintedMask))],
-            NodeKind::PaintedColor => vec![
-                ("color", self.surface(Surface::PaintedColor)),
-                ("opacity", self.surface(Surface::PaintedOpacity)),
+            NodeKind::ColorBelow => vec![
+                ("color", self.surface(Surface::ColorBelow)),
+                ("opacity", self.surface(Surface::OpacityBelow)),
             ],
             NodeKind::Noise => {
                 let style = match n.set.choice("style") {

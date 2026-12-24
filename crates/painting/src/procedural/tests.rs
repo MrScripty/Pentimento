@@ -25,10 +25,10 @@ fn run(program: &Program, inputs: &SurfaceInputs) -> Filled {
         .run(inputs, Painted::default(), &AtomicBool::new(false))
         .unwrap()
 }
-fn painted<'a>(mask: &'a [f32], color: &'a [[f32; 4]]) -> Painted<'a> {
+fn painted<'a>(mask: &'a [f32], below: &'a [[f32; 4]]) -> Painted<'a> {
     Painted {
         mask: Some(mask),
-        color: Some(color),
+        below: Some(below),
     }
 }
 fn number(v: f32) -> ParamValue {
@@ -379,50 +379,50 @@ fn painted_inputs_and_rows_reach_the_result() {
         &[
             (NodeKind::Material, &[]),
             (NodeKind::PaintedMask, &[]),
-            (NodeKind::PaintedColor, &[]),
+            (NodeKind::ColorBelow, &[]),
         ],
         &[(1, "value", 0, "mask"), (2, "color", 0, "color")],
     );
     let program = Program::material(&g).unwrap();
-    assert!(program.uses_paint() && !program.uses_place());
+    assert!(program.uses_painted_mask() && program.uses_color_below());
+    assert!(!program.uses_place());
     let count = 64 * 64;
     let mut paint = vec![0.25; count];
     let color = vec![[0.1, 0.2, 0.3, 0.5]; count];
     let stop = AtomicBool::new(false);
-    let mut out = program
+    let out = program
         .run(&inputs, painted(&paint, &color), &stop)
         .unwrap();
     let texel = inputs.texels().index(100);
     assert_eq!(out.mask.as_ref().unwrap()[texel], 0.25);
     assert_eq!(out.color.as_ref().unwrap()[texel], [0.2, 0.4, 0.6]);
-    // After a stroke only its rows are worked out again.
-    paint.fill(0.75);
-    let row = texel as u32 / 64;
-    assert!(program.run_rows(
-        &inputs,
-        painted(&paint, &color),
-        row..row + 1,
-        &mut out,
-        &stop
-    ));
+    // After a stroke only the places it touched are worked out again.
+    paint[texel] = 0.75;
+    let region = (
+        (texel as u32 % 64).clamp(2, 57) - 2,
+        texel as u32 / 64,
+        9,
+        3,
+    );
+    let part = program
+        .run_region(&inputs, painted(&paint, &color), region, &stop)
+        .unwrap();
     let whole = program
         .run(&inputs, painted(&paint, &color), &stop)
         .unwrap();
-    let (partly, whole) = (out.mask.unwrap(), whole.mask.unwrap());
-    for i in 0..count {
-        let same = i / 64 == row as usize;
-        let on = whole[i] > 0.0;
+    assert_eq!((part.width, part.height), (9, 3));
+    for (i, value) in part.mask.as_ref().unwrap().iter().enumerate() {
+        let (x, y) = (region.0 + i as u32 % 9, region.1 + i as u32 / 9);
+        let place = (y * 64 + x) as usize;
+        assert_eq!(*value, whole.mask.as_ref().unwrap()[place]);
         assert_eq!(
-            partly[i],
-            if same {
-                whole[i]
-            } else if on {
-                0.25
-            } else {
-                0.0
-            }
+            part.color.as_ref().unwrap()[i],
+            whole.color.as_ref().unwrap()[place]
         );
     }
+    let outside = (60, 0, 9, 3);
+    let refused = program.run_region(&inputs, painted(&paint, &color), outside, &stop);
+    assert!(refused.is_none());
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(
         program
