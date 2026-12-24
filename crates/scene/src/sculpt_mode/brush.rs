@@ -406,7 +406,8 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
             }
             return;
         }
-        SculptCommand::Operation { .. } => {
+        SculptCommand::Operation { operation } => {
+            super::operations::start(world, operation);
             return;
         }
         SculptCommand::SetAutoSmooth { .. } if stroking || state.deformation_type.is_anchored() => {

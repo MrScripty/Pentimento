@@ -26,7 +26,7 @@ apply to the next one.
 Symmetry mirrors each dab across any of the object's axes. A vertex reached by several
 images gets the average of their displacements, weighted by their influence, so the
 middle is neither doubled nor torn, and a vertex on the plane stays on it. Symmetry does
-not make an uneven mesh even.
+not make an uneven mesh even; use Symmetrize for that.
 
 The stabilizer pulls the brush behind the cursor on a rope of up to 80 pixels. A pen or
 finger gives pressure for the size, the strength or both; a mouse counts as full pressure.
@@ -42,8 +42,8 @@ removes a fold before later dabs deepen it. A sharp point under the brush gets b
 ## Mask
 
 Each vertex has a protection from 0 to 1, shown as darkening. It scales the influence of
-every other tool. Undo, leaving sculpt mode, saving and refinement keep
-it.
+every other tool and of the filters. Undo, leaving sculpt mode, saving and refinement keep
+it. Remeshing and subdividing carry it over. Reducing keeps vertices masked by half or more.
 
 ## Density
 
@@ -52,3 +52,17 @@ it.
 | Fixed | stay as they are |
 | Screen | are kept near a size on screen, so zooming in adds detail |
 | Constant | are kept near an edge length in object units |
+
+## Operations
+
+Each operation is one undo step. It works on a copy in the background. The view stays
+responsive, while strokes and history wait; `SculptMeshInfo.busy` names what is running.
+Leaving sculpt mode abandons it.
+
+- **Subdivide** splits every triangle in four (Loop's scheme, hard edges stay). The limit
+  is 24 million faces.
+- **Remesh** rebuilds the surface on a grid from about the given number of faces. Overlapping
+  parts become one, openings are closed. Texture coordinates are lost.
+- **Reduce** collapses edges by quadric error. Borders and texture seams stay.
+- **Symmetrize** cuts the object at the plane and replaces one side by the mirrored other.
+- **Filters** smooth, sharpen, inflate, relax or roughen everything outside the mask.

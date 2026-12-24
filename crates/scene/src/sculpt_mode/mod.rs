@@ -5,12 +5,14 @@
 //! - `session`: entering, leaving, strokes and history
 //! - `display`: what the scene shows of the surface
 //! - `brush`: tool settings shared with the user interface
+//! - `operations`: changes of the whole object
 //! - `view`: camera dependent detail and the brush cursor
 
 mod brush;
 mod display;
 mod input;
 mod native;
+mod operations;
 mod session;
 mod view;
 
@@ -24,6 +26,7 @@ pub(crate) use brush::{
     sculpt_snapshot,
 };
 pub(crate) use display::SculptChunkDisplay;
+pub(crate) use operations::mesh_message;
 pub(crate) use session::SculptSurface;
 
 use bevy::ecs::message::Message;
@@ -166,6 +169,8 @@ pub struct SculptingData {
     pub model_matrix: Option<Mat4>,
     /// Entities that show the chunks.
     pub(crate) display: display::ChunkDisplay,
+    /// Operation on the whole object that runs in the background.
+    pub(crate) running: Option<operations::Running>,
     /// The surface the target's mesh asset shows, if it is known.
     pub(crate) published: Option<ChunkedMesh>,
     /// Counts published geometry changes, so derived values know when to refresh.
@@ -276,11 +281,13 @@ impl Plugin for SculptModePlugin {
                 (
                     view::update_sculpt_screen_config,
                     view::update_sculpt_budget,
+                    operations::finish,
                     input::handle_sculpt_mode_hotkey,
                     input::handle_brush_adjustment,
                     input::handle_sculpt_input,
                     dispatch,
                     display::show_sculpted_surface,
+                    operations::report_mesh,
                     view::render_sculpt_brush_gizmo,
                 )
                     .chain(),

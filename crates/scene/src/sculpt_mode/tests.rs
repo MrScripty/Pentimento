@@ -12,7 +12,7 @@ use bevy::input::mouse::MouseButton;
 use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
 use painting::half_edge::HalfEdgeMesh;
-use pentimento_ipc::{BevyToUi, EditMode, SculptCommand, SculptTool};
+use pentimento_ipc::{BevyToUi, EditMode, SculptCommand, SculptOperation, SculptTool};
 use sculpting::BrushInput;
 
 #[test]
@@ -1637,4 +1637,101 @@ fn grab_keeps_dragging_after_the_cursor_leaves_the_mesh() {
         .map(|position| position.x)
         .fold(0., f32::max);
     assert!(farthest > 1.2, "{farthest}");
+}
+
+fn shown_faces(app: &App) -> usize {
+    let data = app.world().resource::<SculptingData>();
+    data.chunked_mesh.as_ref().unwrap().total_face_count()
+}
+
+/// Run frames until the background operation has ended.
+fn finish_operation(app: &mut App) {
+    let started = std::time::Instant::now();
+    while app.world().resource::<SculptingData>().running.is_some() {
+        assert!(started.elapsed().as_secs() < 60, "the operation hangs");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        app.update();
+    }
+}
+
+fn operation_app() -> App {
+    let mut app = entered_history_app();
+    app.add_systems(
+        Update,
+        (
+            operations::finish.before(handle_sculpt_events),
+            show_sculpted_surface.after(handle_sculpt_events),
+            operations::report_mesh.after(show_sculpted_surface),
+        ),
+    );
+    app.update();
+    app
+}
+
+fn operate(app: &mut App, operation: SculptOperation) {
+    apply_sculpt_command(app.world_mut(), &SculptCommand::Operation { operation });
+    app.update();
+}
+
+/// The latest description of the object sent to the user interfaces.
+fn reported(app: &mut App) -> Option<pentimento_ipc::SculptMeshInfo> {
+    let messages = app.world_mut().resource_mut::<OutboundUiMessages>().drain();
+    let mut reports = messages.into_iter().filter_map(|message| match message {
+        BevyToUi::SculptMeshChanged { mesh } => Some(mesh),
+        _ => None,
+    });
+    reports.next_back().flatten()
+}
+
+#[test]
+fn an_operation_is_one_undo_step_and_is_described_to_the_interface() {
+    let mut app = operation_app();
+    let before = shown_faces(&app);
+    assert_eq!(reported(&mut app).unwrap().faces, before);
+
+    operate(&mut app, SculptOperation::Subdivide);
+    finish_operation(&mut app);
+    app.update();
+    assert_eq!(shown_faces(&app), before * 4);
+    let info = reported(&mut app).unwrap();
+    assert_eq!(
+        (info.faces, info.busy, info.masked),
+        (before * 4, None, false)
+    );
+
+    app.world_mut().write_message(SculptEvent::Undo);
+    app.update();
+    assert_eq!(shown_faces(&app), before);
+
+    operate(&mut app, SculptOperation::FillMask);
+    assert!(reported(&mut app).unwrap().masked);
+    app.world_mut().write_message(SculptEvent::Undo);
+    app.update();
+    assert!(!reported(&mut app).unwrap().masked);
+}
+
+#[test]
+fn strokes_and_history_wait_for_a_running_operation() {
+    let mut app = operation_app();
+    let faces = shown_faces(&app);
+    operate(&mut app, SculptOperation::Remesh { faces: 4000 });
+    let data = app.world().resource::<SculptingData>();
+    if data.running.is_some() {
+        assert_eq!(reported(&mut app).unwrap().busy.unwrap(), "Remeshing");
+        app.world_mut().write_message(SculptEvent::StrokeStart {
+            world_pos: Vec3::Z,
+            normal: Vec3::Z,
+            pressure: 1.,
+            stroke_id: 5,
+        });
+        app.world_mut().write_message(SculptEvent::Undo);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SculptState>().current_stroke_id,
+            None
+        );
+    }
+    finish_operation(&mut app);
+    assert_ne!(shown_faces(&app), faces);
+    assert!((2000..8000).contains(&shown_faces(&app)));
 }

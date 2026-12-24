@@ -426,6 +426,7 @@ pub(super) fn handle_sculpt_input(
             Pointer::Press(cursor, pressure) => {
                 if open_stroke.is_none()
                     && !focus_lost
+                    && sculpting_data.running.is_none()
                     && let Some(cursor) = cursor
                     && let Some((world_pos, normal)) = view.hit(cursor, mesh)
                 {

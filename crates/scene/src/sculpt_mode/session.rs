@@ -300,6 +300,7 @@ pub(super) fn apply_sculpt_event(
                 }
                 if sculpt_state.suppress_left_until_release
                     || sculpt_state.current_stroke_id.is_some()
+                    || sculpting_data.running.is_some()
                 {
                     continue;
                 }
@@ -580,6 +581,10 @@ pub(super) fn apply_sculpt_event(
                 pressure,
                 stroke_id,
             } => {
+                // An operation in progress replaces the surface when it ends.
+                if sculpting_data.running.is_some() {
+                    continue;
+                }
                 sculpt_state.current_stroke_id = Some(*stroke_id);
                 sculpt_state.last_world_pos = Some(*world_pos);
                 sculpt_state.last_time = time.elapsed_secs_f64();
@@ -658,7 +663,7 @@ pub(super) fn apply_sculpt_event(
                 unreachable!("keyboard intents are resolved before dispatch")
             }
             SculptEvent::Undo | SculptEvent::Redo => {
-                if !sculpt_state.active {
+                if !sculpt_state.active || sculpting_data.running.is_some() {
                     continue;
                 }
                 let SculptingData {

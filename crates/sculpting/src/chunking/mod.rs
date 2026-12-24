@@ -159,6 +159,16 @@ impl Default for Aabb {
 }
 
 impl ChunkedMesh {
+    /// Free the masks of chunks where nothing is masked.
+    pub(crate) fn drop_empty_masks(&mut self) {
+        for chunk in self.chunks.values_mut() {
+            let empty = |masks: &[f32]| masks.iter().all(|mask| *mask == 0.0);
+            if chunk.mesh.masks().is_some_and(empty) {
+                chunk.mesh.drop_empty_mask();
+            }
+        }
+    }
+
     /// Whether any vertex is masked.
     pub fn is_masked(&self) -> bool {
         let mut chunks = self.chunks.values();

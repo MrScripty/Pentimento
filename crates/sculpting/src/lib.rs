@@ -35,6 +35,7 @@ pub mod deformation;
 pub mod history;
 mod influence;
 mod normals;
+pub mod operations;
 pub mod pipeline;
 mod region;
 #[cfg(feature = "bevy")]
@@ -57,6 +58,7 @@ pub use chunking::{
     SurfaceMesh, merge_two_chunks, rebalance_chunks, split_chunk,
 };
 pub use deformation::DabInfo;
+pub use operations::{Filter, MaskOperation, Operation, OperationError};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};
 pub use safety::{SafetyError, validate_sculpt_surface};
 pub use tessellation::{Refinement, ScreenSpaceConfig, TessellationStats, refine_region};

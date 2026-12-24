@@ -42,7 +42,11 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
                 outbound.send(layers);
             }
             let mode = crate::edit_mode::current(world);
+            #[cfg(feature = "sculpting")]
+            let mesh = crate::sculpt_mode::mesh_message(world);
             if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+                #[cfg(feature = "sculpting")]
+                outbound.messages.extend(mesh);
                 outbound.send(BevyToUi::EditModeChanged { mode });
             }
         }
