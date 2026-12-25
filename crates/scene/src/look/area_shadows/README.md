@@ -17,6 +17,7 @@ Soft shadows of area lights: sharp at a contact, softer with distance, and shape
 | `tests.rs` | Pictures from the renderer beside shadows by rays, and timings. |
 | `tests/changes.rs` | Several lights, holes and glass, and that every change is noticed. |
 | `tests/editor.rs` | The same in the whole editor: sculpting, paint, undo, panoramas and saved pictures. |
+| `tests/surroundings.rs` | Not about shadows: reflections of the surroundings, and changing them. It uses the same way of looking at pictures. |
 
 ## Problem
 The engine lights surfaces with rectangles but has no shadows for them. One map from the middle of a large light does not know what other parts of it see, and many maps for each frame cost too much.

@@ -5,18 +5,18 @@ use pentimento_ipc::{
     BevyToUi, LookCommand, PictureRequest, SceneObjectCommand, SurroundingsKind, UiToBevy,
 };
 
-fn send(app: &mut App, command: UiToBevy) {
+pub(super) fn send(app: &mut App, command: UiToBevy) {
     assert!(crate::dispatch_brush_ui_command(app.world_mut(), &command));
     app.update();
 }
 
-fn look(app: &mut App, command: LookCommand) {
+pub(super) fn look(app: &mut App, command: LookCommand) {
     send(app, UiToBevy::LookCommand(command));
 }
 
 impl Studio {
     /// The whole editor with a scene of its own, which only its area lights light.
-    fn editor(scene: &Scene, size: UVec2) -> Self {
+    pub(super) fn editor(scene: &Scene, size: UVec2) -> Self {
         let mut app = without_window();
         app.add_plugins(crate::ScenePlugin)
             .insert_resource(GlobalAmbientLight::NONE);
@@ -96,7 +96,7 @@ impl Studio {
         studio
     }
 
-    fn wait(&mut self, until: impl Fn(&World) -> bool) {
+    pub(super) fn wait(&mut self, until: impl Fn(&World) -> bool) {
         let started = std::time::Instant::now();
         while !until(self.app.world()) {
             assert!(started.elapsed().as_secs() < 60, "this never happens");
@@ -373,12 +373,7 @@ fn a_panorama_and_an_area_light_show_together() {
     assert_eq!(of.kind, SurroundingsKind::Image);
     (of.brightness, of.background) = (1.0, true);
     look(&mut studio.app, LookCommand::SetSurroundings(of));
-    type Making = bevy::light::GeneratedEnvironmentMapLight;
-    let world = studio.app.world_mut();
-    let mut cameras = world.query_filtered::<Entity, With<MainCamera>>();
-    let camera = cameras.single(world).unwrap();
-    studio.wait(|world| world.get::<Making>(camera).is_some());
-    studio.wait(|world| world.get::<Making>(camera).is_none());
+    studio.wait(|world| world.resource::<crate::look::surroundings::Cubes>().ready());
     studio.rest();
     let all = studio.light();
     studio.shadows(false);

@@ -2,6 +2,7 @@
 
 mod changes;
 mod editor;
+mod surroundings;
 
 use super::*;
 use bevy::camera::{Hdr, RenderTarget};
@@ -263,6 +264,11 @@ struct Picture(Vec<u8>);
 struct Stirred;
 
 fn without_window() -> App {
+    without_window_as(true)
+}
+
+/// Only an editor that draws nothing until it is prepared shows the same every time.
+fn without_window_as(prepared: bool) -> App {
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -272,7 +278,7 @@ fn without_window() -> App {
                 ..default()
             })
             .set(RenderPlugin {
-                synchronous_pipeline_compilation: true,
+                synchronous_pipeline_compilation: prepared,
                 ..default()
             }),
     );
