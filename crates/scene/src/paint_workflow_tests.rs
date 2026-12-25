@@ -16,6 +16,7 @@ impl Studio {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
+            AssetPlugin::default(),
             InputPlugin,
             TransformPlugin,
             VisibilityPlugin,
@@ -25,14 +26,13 @@ impl Studio {
         .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_millis(20),
         ))
-        .init_resource::<Assets<Mesh>>()
-        .init_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
-        .init_resource::<Assets<Image>>()
-        .init_resource::<Assets<StandardMaterial>>()
+        .init_asset::<Mesh>()
+        .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>()
+        .init_asset::<Image>()
+        .init_asset::<StandardMaterial>()
         .init_resource::<OutboundUiMessages>()
         .init_resource::<FrontendInputBlockState>()
         .init_resource::<crate::project::ProjectState>()
-        .add_message::<AssetEvent<Mesh>>()
         .add_message::<WindowEvent>()
         .add_message::<CursorMoved>()
         .add_plugins((

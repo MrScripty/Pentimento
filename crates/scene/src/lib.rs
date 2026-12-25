@@ -18,6 +18,9 @@ use bevy::pbr::AtmosphereSettings;
 
 mod add_object;
 mod ambient_occlusion;
+mod asset_changes;
+#[cfg(all(test, feature = "mesh_painting"))]
+mod asset_changes_tests;
 mod brush_presets;
 mod brush_ui;
 mod camera;
