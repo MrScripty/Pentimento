@@ -301,3 +301,131 @@ fn relief_on_displaced_geometry_faces_as_the_true_surface_does() {
     assert!(displaced < 1.2, "{displaced} {flat} degrees");
     assert!(displaced < flat * 0.5, "{displaced} {flat} degrees");
 }
+
+/// The map that is shown on a displaced surface, and what is left of it for `whole`,
+/// with the place on the object of every texel.
+struct Maps {
+    shown: Vec<Vec3>,
+    left: Vec<Vec3>,
+    places: Vec<Option<(u32, Vec3)>>,
+}
+
+fn maps(model: &Model, shown: &ShownSurface, whole: &Whole, map: &HeightMap) -> Maps {
+    let (width, height) = map.size();
+    let atlas = SurfaceAtlas::new(model.mesh(), width, height).unwrap();
+    let relief = Relief::new(Arc::new(atlas));
+    let tangents = model.tangents();
+    let vertices = relief::Vertices {
+        normals: &model.normals,
+        tangents: &tangents,
+    };
+    let all = (0, 0, width, height);
+    let normals = relief.normals(&vertices, &map.times(1.0), all, Ground::Displaced);
+    let mut places = Vec::new();
+    relief.places(all, |place| places.push(place));
+    Maps {
+        left: whole.remaining(shown, &relief, all, &normals),
+        shown: normals,
+        places,
+    }
+}
+
+/// How far a map leans away from the surface, on average over the object.
+fn leaning(map: &[Vec3], places: &[Option<(u32, Vec3)>]) -> f32 {
+    let on = map.iter().zip(places).filter(|(_, place)| place.is_some());
+    let (sum, count) = on.fold((0.0, 0.0), |(sum, count), (normal, _)| {
+        (sum + normal.truncate().length(), count + 1.0)
+    });
+    sum / count
+}
+
+#[test]
+fn a_joined_surface_looks_the_same_with_the_map_that_is_left() {
+    let ball = Model::ball(96, 48);
+    let map = ball.painted(256, waves);
+    let mut before = f32::INFINITY;
+    for splits in [0, 1] {
+        let (mesh, shown) = ball.shown(splits, &map, 1.0);
+        let whole = shown.whole();
+        // The same triangles, without copies at the borders of the pieces.
+        let corners = whole.indices.iter().map(|i| whole.positions[*i as usize]);
+        let pieces = shown.pieces().iter();
+        let of_pieces = pieces.flat_map(|p| p.indices.iter().map(|i| p.positions[usize::from(*i)]));
+        assert!(corners.eq(of_pieces.map(|p| p.to_array())));
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let looks: std::collections::HashSet<_> = (0..whole.positions.len())
+            .map(|v| {
+                let at = [bits(&whole.positions[v]), bits(&whole.normals[v])];
+                (at, bits(&whole.uvs[v]))
+            })
+            .collect();
+        assert_eq!(looks.len(), whole.positions.len());
+
+        // The normal that a renderer finds at each texel, against that of the ball with
+        // waves.
+        let maps = maps(&ball, &shown, &whole, &map);
+        let truth = |p: Vec3| {
+            let (a, b) = p.any_orthonormal_pair();
+            let at = |q: Vec3| q.normalize() * (1.0 + waves(q));
+            let step = |d: Vec3| at(p + d * 1.0e-2) - at(p - d * 1.0e-2);
+            step(a).cross(step(b)).normalize()
+        };
+        let (mut worst, mut sum, mut count) = (0.0f32, 0.0, 0.0);
+        for (left, place) in maps.left.iter().zip(&maps.places) {
+            let Some((face, weights)) = *place else {
+                continue;
+            };
+            let on = mix(mesh.face_positions(face), weights);
+            if on.y.abs() > 0.9 {
+                // Texels are long and thin there, and so is what they measure.
+                continue;
+            }
+            let (part, weights) = super::finer::in_part(splits, weights);
+            let (piece, corners) = shown.corners_of(face, part);
+            let vertices = corners.map(|v| whole.vertex(piece, v));
+            let seen = super::whole::frame(
+                vertices.map(|v| whole.normals[v].into()),
+                vertices.map(|v| whole.tangents[v]),
+                weights,
+            ) * *left;
+            let wrong = seen.angle_between(truth(on.normalize())).to_degrees();
+            worst = worst.max(wrong);
+            sum += wrong;
+            count += 1.0;
+        }
+        assert!(count > 40_000.0);
+        assert!(worst < 4.0 && sum / count < 1.0, "{worst} {}", sum / count);
+
+        // Triangles show the waves, so they are gone from the map.
+        let [shown, left] = [&maps.shown, &maps.left].map(|map| leaning(map, &maps.places));
+        println!("{splits} splits: map leans by {shown}, then by {left}");
+        assert!(shown > 0.1 && left < shown * 0.2, "{shown} {left}");
+        assert!(left < before, "finer triangles leave less");
+        before = left;
+    }
+}
+
+#[test]
+fn a_joined_surface_keeps_its_hard_edges_and_what_did_not_move() {
+    let cube = Model::cube();
+    let map = cube.painted(192, |_| 0.25);
+    let (_, shown) = cube.shown(2, &map, 1.0);
+    let whole = shown.whole();
+    for (at, normal) in whole.positions.iter().zip(&whole.normals) {
+        let (at, normal) = (Vec3::from(*at), Vec3::from(*normal));
+        assert!((normal.abs().max_element() - 1.0).abs() < 1e-5, "{normal}");
+        assert!((at.dot(normal) - 1.25).abs() < 1e-5, "{at}");
+    }
+    let maps = maps(&cube, &shown, &whole, &map);
+    let flat = |n: &Vec3| n.distance(Vec3::Z) < 1e-4;
+    assert!(maps.left.iter().all(flat));
+
+    // Smooth shading of coarse geometry stays as it was given.
+    let ball = Model::ball(12, 6);
+    let none = HeightMap::new((64, 64), vec![0.0; 64 * 64]);
+    let (_, shown) = ball.shown(0, &none, 1.0);
+    let whole = shown.whole();
+    for (at, normal) in whole.positions.iter().zip(&whole.normals) {
+        assert!(Vec3::from(*at).distance((*normal).into()) < 1e-5);
+    }
+}

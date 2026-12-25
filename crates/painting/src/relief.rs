@@ -171,6 +171,17 @@ impl Relief {
             .all(|face| mesh.render_corners(face).into_iter().all(|c| c < count))
     }
 
+    /// The triangle at every texel of a rectangle, with the weights of its corners, or
+    /// that of the texel inside which it repeats.
+    pub(crate) fn places(&self, region: Rectangle, mut visit: impl FnMut(Option<(u32, Vec3)>)) {
+        let across = self.atlas.dimensions().0;
+        self.slopes.visit(region, |texel| {
+            let face = self.owner[texel as usize];
+            let weights = || self.atlas.weights(face, texel % across, texel / across);
+            visit((face != NO_FACE).then(|| (face, weights())));
+        });
+    }
+
     /// Normals in tangent space for a rectangle of texels: straight up is
     /// `(0, 0, 1)` and the second value points up the texture. `heights` covers at
     /// least [`Self::reach`] of the rectangle.
