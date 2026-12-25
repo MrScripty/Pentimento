@@ -4,7 +4,6 @@ use super::*;
 use crate::surface_shading::dressed;
 use bevy::camera::{Hdr, RenderTarget, ScalingMode};
 use bevy::core_pipeline::tonemapping::Tonemapping;
-use bevy::image::ToExtents;
 use bevy::light::GlobalAmbientLight;
 use bevy::render::RenderPlugin;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};

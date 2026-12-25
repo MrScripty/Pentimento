@@ -452,7 +452,8 @@ fn draw(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let span = diagnostics.pass_span(&mut pass, "scattered_light");
+        let name = ["scattered_light", "scattered_light_behind"][half as usize];
+        let span = diagnostics.pass_span(&mut pass, name);
         if let Some(viewport) = &viewport {
             pass.set_camera_viewport(viewport);
         }

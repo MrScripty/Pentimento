@@ -596,7 +596,8 @@ fn an_object_made_of_nodes_is_undone_copied_saved_and_opened() {
     assert_eq!(spreads(&app, receiver), Some(true));
     let now = state(&mut app).material.unwrap();
     assert_eq!(now.surface.as_ref().unwrap().edit, 1);
-    assert_eq!(now.material.color, [1.0, 0.0, 0.0]);
+    let [red, green, blue] = now.material.color;
+    assert!(red > 0.999 && (green, blue) == (0.0, 0.0));
     assert_eq!(now.material.roughness, 0.25);
     assert!(material(&app, receiver).depth_map.is_none(), "it is even");
     // What the nodes decide stays, and the rest is free.

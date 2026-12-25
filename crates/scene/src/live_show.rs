@@ -424,14 +424,16 @@ impl Drawing {
         spare: &Spare,
         stop: &AtomicBool,
     ) -> Option<Option<Made>> {
-        let sole = self.layers.glance(stop, |document| {
+        let simple = self.layers.glance(stop, |document| {
             let stack = document.stack_with(self.layer, live, planes)?;
-            Some((stack.has_shading(), stack.sole_shading(None, ground)))
+            Some(match stack.sole_shading(None, ground) {
+                _ if !stack.has_shading() => Some(None),
+                Some(_) => Some(Some(Made::Even)),
+                None => None,
+            })
         })??;
-        match sole {
-            (false, _) => return Some(None),
-            (true, Some(sole)) => return Some(Some(Made::Even(sole))),
-            (true, None) => {}
+        if let Some(done) = simple {
+            return Some(done);
         }
         let lay = |region, texels: &mut [Shades]| {
             if stop.load(Ordering::Relaxed) {

@@ -4,6 +4,8 @@ mod changes;
 mod editor;
 mod medium;
 mod patterns;
+#[cfg(feature = "mesh_painting")]
+mod scattering;
 mod surroundings;
 
 use super::*;

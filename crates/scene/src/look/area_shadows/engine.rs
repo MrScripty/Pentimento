@@ -238,7 +238,7 @@ impl Shaders {
 }
 
 /// Change shaders in the frame in which they arrive, before the renderer takes them.
-pub(super) fn change_shaders(
+pub(in crate::look) fn change_shaders(
     mut arrived: MessageReader<AssetEvent<Shader>>,
     mut shaders: ResMut<Assets<Shader>>,
     mut done: ResMut<Shaders>,

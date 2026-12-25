@@ -29,7 +29,7 @@ impl Studio {
         self.patterns()
     }
 
-    fn view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
+    pub(super) fn view(&mut self, change: impl FnOnce(&mut ViewSettings)) {
         let mut view = self
             .app
             .world()

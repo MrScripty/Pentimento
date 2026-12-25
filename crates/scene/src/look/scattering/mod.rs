@@ -42,7 +42,11 @@ impl Plugin for ScatteringPlugin {
                 ),
             );
         #[cfg(feature = "sculpting")]
-        app.add_systems(Last, follow_materials::<crate::sculpt_mode::SculptMaterial>);
+        app.add_systems(
+            Last,
+            follow_materials::<crate::sculpt_mode::SculptMaterial>
+                .run_if(resource_exists::<Assets<crate::sculpt_mode::SculptMaterial>>),
+        );
     }
 
     fn finish(&self, app: &mut App) {

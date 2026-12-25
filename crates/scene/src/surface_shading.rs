@@ -278,7 +278,8 @@ pub(crate) struct Sheet {
 
 /// What a worker found out for an object, with memory that the card can read.
 pub(crate) enum Made {
-    Even(Shades),
+    /// The same everywhere, which needs no texture.
+    Even,
     Sheet {
         sheet: Sheet,
         /// What the layers lay on.
@@ -632,7 +633,7 @@ impl Painted<'_> {
             if before.tiles() == packing.tiles()
                 && let Some(upload) = upload
                 && let Some(uploads) = uploads.as_mut()
-                && let Some(image) = images.bypass_change_detection().get_mut_untracked(old.id())
+                && let Some(image) = images.get_mut_untracked(old.id())
                 && image.data.as_ref().map(Vec::len) == Some(sheet.bytes.len())
             {
                 image.data = Some(sheet.bytes);
@@ -681,9 +682,7 @@ impl Painted<'_> {
         }
         let incremental = uploads.is_some();
         let found = match incremental {
-            true => images
-                .bypass_change_detection()
-                .get_mut_untracked(image.id()),
+            true => images.get_mut_untracked(image.id()),
             false => images.get_mut(image.id()).map(|image| image.into_inner()),
         };
         let Some(data) = found.and_then(|image| image.data.as_mut()) else {
