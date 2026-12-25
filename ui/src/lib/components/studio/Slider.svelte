@@ -78,7 +78,7 @@
     <span class="name" aria-hidden="true">{label}</span>
     <input class="bar" type="range" aria-label={label} aria-valuetext={`${shown}${unit ? ` ${unit}` : ''}`} min="0" max={TRAVEL} step="1" {disabled} value={Math.round(travel * TRAVEL)}
         oninput={event => set(snap(fromTravel(event.currentTarget.valueAsNumber / TRAVEL, min, max, power)))} onkeydown={key} />
-    <input bind:this={number} class="number" type="number" aria-label={`${label} value`} {min} {max} step="any" {disabled} value={Number(shown.toFixed(places))} onchange={type} onfocus={event => event.currentTarget.select()} onkeydown={leave} />
+    <input bind:this={number} class="number" style:min-width={`${String(Math.trunc(max)).length + 1}ch`} type="number" aria-label={`${label} value`} {min} {max} step="any" {disabled} value={Number(shown.toFixed(places))} onchange={type} onfocus={event => event.currentTarget.select()} onkeydown={leave} />
     <span class="unit" aria-hidden="true">{unit}</span>
 </div>
 <style>
