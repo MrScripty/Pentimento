@@ -34,6 +34,8 @@ mod brush_tests;
 #[cfg(test)]
 mod guide_tests;
 #[cfg(test)]
+mod preview_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 pub(crate) use brush::{

@@ -86,8 +86,9 @@ try {
     await type('Stay within', 2); assert.deepEqual(await preview(), { Show: { rebuild: { Reduce: { ratio: 0.25, quads: false, deviation: 0.02 } } } });
     await shown({ stage: 'Ready', text: '900 faces, at most 2.0% of the object\'s size from the original.', again: true });
     await page.getByText('900 faces, at most 2.0%').waitFor(); await page.getByText('Made from the shape before the last rebuild').waitFor();
-    const before = (await page.evaluate(() => window.commands.length));
-    await type('Distance', 0.5); assert.equal(await page.evaluate(() => window.commands.length), before, 'the other section is not previewed');
+    const commands = () => page.evaluate(() => window.commands.filter(message => message.type === 'SculptCommand').length);
+    const before = await commands();
+    await type('Distance', 0.5); assert.equal(await commands(), before, 'the other section is not previewed');
     await button('Apply this result').click(); assert.equal(await preview(), 'Apply');
     await shown({ stage: 'Ready' }); await button('Back to the original').click(); assert.equal(await preview(), 'Cancel');
     await mesh({ quads: 4001 }); await live.nth(1).click(); assert.equal((await preview()).Show.rebuild.Flow.settings.deviation, 0.005);
