@@ -267,6 +267,10 @@ impl MeshPaintingResource {
             original,
         ));
     }
+    /// Ids under which paint storage was ever installed and not dropped.
+    pub(crate) fn installed_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.installed_owners.keys().copied()
+    }
     /// Drop everything known about an object's storage before it is replaced.
     pub(crate) fn forget_owner(&mut self, id: u32) {
         self.invalidate_mesh(id);

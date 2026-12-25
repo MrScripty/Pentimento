@@ -233,7 +233,7 @@ impl Object {
         }
         #[cfg(feature = "mesh_painting")]
         if let Some(storage_mode) = self.storage {
-            let mesh_id = world.resource_mut::<crate::MeshIdGenerator>().next();
+            let mesh_id = crate::paint_receivers::free_id(world);
             world.entity_mut(entity).insert(crate::PaintableMesh {
                 mesh_id,
                 storage_mode,
