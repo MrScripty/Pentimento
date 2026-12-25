@@ -385,6 +385,14 @@ fn height_that_is_kept_after_baking_does_not_show_twice() {
     let shown = settings(s.app.world(), s.cube);
     assert_eq!((shown.view, shown.amount), (PaintedHeightView::Hidden, 0.5));
     assert!(refusal(&mut s, bake).unwrap().contains("hidden"));
+    // Undo of painting reaches the bake before the stroke that it was made from.
+    s.paint(PaintCommand::Undo);
+    finish(&mut s);
+    assert_near(front(&own(&s)), FRONT);
+    assert!(height_left(&s) && relief_is_shown(&s));
+    s.paint(PaintCommand::Redo);
+    finish(&mut s);
+    assert_near(front(&own(&s)), FRONT + 0.5 * RAISED);
     enter(&mut s, EditMode::None);
     scene_step(&mut s, false);
     assert_near(front(&own(&s)), FRONT);
