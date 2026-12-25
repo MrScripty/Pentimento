@@ -7,6 +7,11 @@ fn water_takes_red_away_first_and_is_opaque_at_its_visibility() {
     let numbers = Numbers::of(&water);
     let lost = numbers.extinction;
     assert!(lost.x > 1.8 * lost.z && lost.y > lost.z, "{lost}");
+    let shares = lost / lost.x;
+    assert!(
+        (shares.y - 0.5).abs() < 0.01 && (shares.z - 0.42).abs() < 0.01,
+        "{shares}"
+    );
     let left = (-lost.min_element() * water.visibility).exp();
     assert!((left - 0.02).abs() < 1.0e-3, "{left}");
     let mist = Numbers::of(&Medium::new(MediumKind::Mist)).extinction;

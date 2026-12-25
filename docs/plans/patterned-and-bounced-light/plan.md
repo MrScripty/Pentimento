@@ -38,6 +38,9 @@ neither materials of objects nor their paint.
 - Shafts of light are gathered at half the size by a pass of our own. The engine's fog does
   not read patterns of lights and has one density for all colours.
 
+The values that clear water starts from are provisional. The user has not approved a look
+for it yet. They are in one place, `Medium::new`.
+
 ## Bounced light, before it is written
 
 From reading the engine and our own code; none of it is measured yet.

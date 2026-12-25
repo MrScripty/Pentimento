@@ -44,7 +44,8 @@ test('the tool catalog used by the browser tests matches the renderer', () => {
 
 function assertMedium(medium, kind) {
   assert.equal(medium.kind, kind);
-  assert.equal(medium.color, null);
+  if (kind === 'ClearWater') assertTuple(medium.color, 3, 'medium color');
+  else assert.equal(medium.color, null);
   assertTuple(medium.tint, 3, 'medium tint');
   for (const field of ['visibility', 'start', 'scattering', 'glow', 'shafts', 'specks', 'speck_size', 'drift']) assert.equal(typeof medium[field], 'number');
 }

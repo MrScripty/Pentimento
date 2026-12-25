@@ -15,7 +15,8 @@ pub enum MediumKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Medium {
     pub kind: MediumKind,
-    /// Colour that light keeps longest, as sRGB. Water keeps blue and loses red first.
+    /// Colour that light keeps longest, as sRGB, which sets the loss of red, green and
+    /// blue. Water keeps blue and loses red first.
     pub tint: [f32; 3],
     /// Metres after which almost nothing is left of what an object looks like.
     pub visibility: f32,
@@ -39,13 +40,14 @@ pub struct Medium {
 
 impl Medium {
     pub fn new(kind: MediumKind) -> Self {
+        // Turquoise and thin. Green is lost half as fast as red, and blue a little slower.
         let water = Self {
             kind,
-            tint: [0.35, 0.83, 1.0],
-            visibility: 30.0,
-            start: 1.0,
+            tint: [0.279, 0.846, 1.0],
+            visibility: 45.0,
+            start: 2.0,
             scattering: 1.0,
-            color: None,
+            color: Some([0.123, 0.473, 0.58]),
             glow: 0.5,
             shafts: 0.5,
             specks: 0.25,
@@ -56,6 +58,7 @@ impl Medium {
             MediumKind::ClearWater => water,
             MediumKind::MurkyWater => Self {
                 tint: [0.55, 0.8, 0.55],
+                color: None,
                 visibility: 8.0,
                 start: 0.0,
                 glow: 0.3,
@@ -66,6 +69,7 @@ impl Medium {
             },
             MediumKind::Mist => Self {
                 tint: [1.0; 3],
+                color: None,
                 visibility: 40.0,
                 start: 0.0,
                 glow: 0.4,
@@ -74,6 +78,7 @@ impl Medium {
             },
             MediumKind::Dust => Self {
                 tint: [1.0, 0.93, 0.82],
+                color: None,
                 visibility: 60.0,
                 start: 0.0,
                 glow: 0.6,
