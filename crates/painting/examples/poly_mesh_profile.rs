@@ -1,8 +1,9 @@
 //! Times of the modeling core on wavy grids of quads; run with
 //! `cargo run --locked -p painting --example poly_mesh_profile [side ...]`.
 use glam::Vec3;
+use painting::poly_mesh::search::Finder;
 use painting::poly_mesh::{Element, Links, Patched, PolyMesh, Selection, Topology};
-use painting::poly_mesh::{import, select, shading, tools};
+use painting::poly_mesh::{import, pick, select, shading, tools};
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
@@ -83,6 +84,17 @@ fn main() {
         time(n, "loop cut", || {
             let patch = tools::loop_cut(topology, edge, 1, 0.0).unwrap();
             Patched::new(&mesh, &links, patch).unwrap()
+        });
+        let mut finder = time(n, "search tree", || Finder::new(topology));
+        let from = mesh.face_center(middle) + Vec3::Z;
+        time(n, "face at a ray", || {
+            pick::face_at(&finder, from, Vec3::NEG_Z).unwrap()
+        });
+        let patch = tools::extrude_faces(topology, &one, tools::Extrusion::Together, 0.01);
+        let after = Patched::new(&mesh, &links, patch.unwrap()).unwrap();
+        time(n, "follow extruded face", || {
+            finder.follow(after.topology());
+            finder.follow(topology);
         });
         time(n, "find edge loop", || select::edge_loop(topology, edge));
         if tools::subdivide(topology, &all, 1).is_err() {

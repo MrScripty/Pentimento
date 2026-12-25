@@ -12,6 +12,7 @@
 //! - [`projection`] - Tangent-space helpers
 //! - [`surface_mesh`] - Welded triangle surface with picking and closest-point queries
 //! - [`surface_brush`] - Brush that follows the curvature of a 3D surface
+//! - [`memory`] - Whether large work fits into the free memory
 //! - [`unwrap`] - Automatic UV layout for objects without paintable UVs
 //! - [`procedural`] - Live masks and materials made by node graphs
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
@@ -25,6 +26,7 @@ pub mod layer;
 pub mod live_layer;
 pub mod log;
 pub mod material;
+pub mod memory;
 pub mod mesh_surface;
 pub mod pipeline;
 pub mod pixel_codec;

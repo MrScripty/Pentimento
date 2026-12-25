@@ -5,10 +5,10 @@
 //! patch closes the gap where three or more strips meet.
 
 use super::radial;
-use super::{MAX_ADDED, NO_EDGES, TOO_MANY, faces_at, flagged, mitre, travel_limit};
+use super::{NO_EDGES, faces_at, mitre, room_for, travel_limit};
 use crate::poly_mesh::links::Topology;
 use crate::poly_mesh::pieces::uv_at;
-use crate::poly_mesh::{Corner, NewFace, Patch, Picked, Refusal, Selection};
+use crate::poly_mesh::{Corner, Marks, NewFace, Patch, Picked, Refusal, Selection};
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -44,13 +44,13 @@ enum End {
 }
 
 impl Joint {
-    fn new(topology: Topology, vertex: u32, bevelled: &[bool]) -> Result<Self, Refusal> {
+    fn new(topology: Topology, vertex: u32, bevelled: &Marks) -> Result<Self, Refusal> {
         const TANGLED: Refusal = Refusal::new(
             "The faces around one of these edges are not joined properly, so it cannot be bevelled.",
         );
         let fan = topology.fan(vertex).ok_or(TANGLED)?;
         let mut corners = fan.corners;
-        let on = |corner: u32| bevelled[topology.edge_of(corner) as usize];
+        let on = |corner: u32| bevelled.has(topology.edge_of(corner));
         let count = corners.iter().filter(|c| on(**c)).count();
         if fan.closed {
             // Begin at a bevelled edge.
@@ -190,10 +190,10 @@ struct Bevel<'a> {
 impl Bevel<'_> {
     fn add(&mut self, point: Vec3) -> u32 {
         self.vertices.push(point);
-        (self.topology.mesh.vertex_count() + self.vertices.len() - 1) as u32
+        (self.topology.mesh.vertex_slots() + self.vertices.len() - 1) as u32
     }
     fn position(&self, vertex: u32) -> Vec3 {
-        self.vertices[vertex as usize - self.topology.mesh.vertex_count()]
+        self.vertices[vertex as usize - self.topology.mesh.vertex_slots()]
     }
     /// The bevelled point that replaces a corner.
     fn point(&self, corner: u32) -> u32 {
@@ -257,27 +257,24 @@ pub fn bevel(
     let mesh = topology.mesh;
     let segments = segments.clamp(1, 64) as usize;
     let mut bevelled = selection.edges(topology);
-    if !bevelled.iter().any(|on| *on) {
+    if bevelled.is_empty() {
         return Err(NO_EDGES);
     }
-    for (edge, on) in bevelled.iter_mut().enumerate() {
-        *on &= topology
-            .twin(topology.edge_corners(edge as u32)[0])
-            .is_some();
-    }
-    let edges = flagged(&bevelled);
+    let mut edges = bevelled.to_vec();
+    edges.retain(|edge| {
+        let between = topology.twin(topology.edge_corners(*edge)[0]).is_some();
+        if !between {
+            bevelled.set(*edge, false);
+        }
+        between
+    });
     if edges.is_empty() {
         return Err(Refusal::new(
             "Only edges between two faces can be bevelled.",
         ));
     }
-    if edges
-        .len()
-        .saturating_mul(segments * 5 + segments * segments)
-        > MAX_ADDED
-    {
-        return Err(TOO_MANY);
-    }
+    let added = segments * 5 + segments * segments;
+    room_for(topology, edges.len().saturating_mul(added))?;
     let mut touched: Vec<u32> = edges.iter().flat_map(|e| topology.ends(*e)).collect();
     touched.sort_unstable();
     touched.dedup();
@@ -321,7 +318,7 @@ pub fn bevel(
             }
         }
     }
-    let count = mesh.face_count() as u32;
+    let count = mesh.face_slots() as u32;
     let (strips, arcs) = work.strips(&edges);
     let mut faces = strips;
     for &vertex in &touched {

@@ -1,113 +1,435 @@
 //! Which faces meet at an edge or a vertex.
 
+use super::patch::NewFace;
+use super::store::{ListWriter, Lists, Paged};
 use super::{Corner, PolyMesh};
+use crate::threads;
 use glam::Vec3;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 /// Edges of a mesh and the neighbourhood of its elements. It depends only on the
-/// faces, so it stays valid while vertices move.
+/// faces, so it stays valid while vertices move. Copies share what did not change.
 #[derive(Clone, Debug, Default)]
 pub struct Links {
-    /// Ends of every edge, the lower vertex first, in ascending order.
-    edges: Vec<[u32; 2]>,
-    corner_edge: Vec<u32>,
-    corner_face: Vec<u32>,
+    /// Ends of every edge, the lower vertex first. [`GONE`] twice if a number has no
+    /// edge. In ascending order if the links were made for the whole mesh at once.
+    edges: Paged<[u32; 2]>,
+    edge_count: usize,
+    corner_edge: Paged<u32>,
+    corner_face: Paged<u32>,
+    /// Corners by edge and by vertex, and edges by vertex, each ascending.
     edge_corners: Lists,
     vertex_corners: Lists,
     vertex_edges: Lists,
 }
 
-/// Many short lists in one allocation.
-#[derive(Clone, Debug, Default)]
-struct Lists {
-    starts: Vec<u32>,
-    items: Vec<u32>,
+pub(crate) const GONE: u32 = u32::MAX;
+/// Elements that are worth a thread.
+const SHARE: usize = 1 << 16;
+
+/// Even parts of a range of numbers, one for each thread.
+fn parts(count: usize, threads: usize) -> Vec<Range<u32>> {
+    let size = count.div_ceil(threads).max(1);
+    let parts = (0..count.div_ceil(size)).map(|i| i * size..count.min((i + 1) * size));
+    parts.map(|r| r.start as u32..r.end as u32).collect()
 }
 
-impl Lists {
-    /// Sort the numbers of `owners` into one list for each owner.
-    fn new(count: usize, owners: impl Iterator<Item = u32> + Clone) -> Self {
-        let mut starts = vec![0u32; count + 1];
-        for owner in owners.clone() {
-            starts[owner as usize + 1] += 1;
+/// Sort numbered items by their owner. Each thread looks at all items and takes those
+/// of its part of the owners.
+fn sorted<I: Iterator<Item = (u32, u32)>>(
+    threads: usize,
+    owners: usize,
+    pairs: impl Fn() -> I + Sync,
+) -> Lists {
+    let parts = parts(owners, threads);
+    let made = threads::in_order(threads, parts.len(), |part| {
+        let owners = parts[part].clone();
+        let (starts, items) = gathered(owners.clone(), pairs());
+        let mut out = ListWriter::new(owners.len());
+        for i in 0..owners.len() {
+            out.list(&items[starts[i] as usize..starts[i + 1] as usize]);
         }
-        for i in 1..starts.len() {
-            starts[i] += starts[i - 1];
+        out
+    });
+    Lists::from_parts(made)
+}
+
+/// Items of these owners: where the list of each begins, and the lists. `pairs` gives
+/// an owner and an item each.
+fn gathered(owners: Range<u32>, pairs: impl Iterator<Item = (u32, u32)>) -> (Vec<u32>, Vec<u32>) {
+    let mut own: Vec<(u32, u32)> = Vec::new();
+    let mut starts = vec![0u32; owners.len() + 1];
+    for (owner, item) in pairs {
+        if owners.contains(&owner) {
+            own.push((owner - owners.start, item));
+            starts[(owner - owners.start) as usize + 1] += 1;
         }
-        let mut items = vec![0; starts[count] as usize];
-        let mut next = starts.clone();
-        for (item, owner) in owners.enumerate() {
-            let place = &mut next[owner as usize];
-            items[*place as usize] = item as u32;
-            *place += 1;
-        }
-        Self { starts, items }
     }
-    fn get(&self, i: u32) -> &[u32] {
-        let i = i as usize;
-        &self.items[self.starts[i] as usize..self.starts[i + 1] as usize]
+    for i in 1..starts.len() {
+        starts[i] += starts[i - 1];
+    }
+    let mut next = starts.clone();
+    let mut items = vec![0; own.len()];
+    for (owner, item) in own {
+        let place = &mut next[owner as usize];
+        items[*place as usize] = item;
+        *place += 1;
+    }
+    (starts, items)
+}
+
+/// Both ends of the edge that begins at each corner, and its face.
+struct Ends {
+    low: Vec<u32>,
+    high: Vec<u32>,
+    face: Vec<u32>,
+}
+
+impl Ends {
+    fn new(mesh: &PolyMesh, threads: usize) -> Self {
+        let count = mesh.corner_slots();
+        let mut out = Self {
+            low: vec![GONE; count],
+            high: vec![GONE; count],
+            face: vec![GONE; count],
+        };
+        // Later faces have later corners, so every thread writes to a part of its own.
+        let mut jobs = Vec::new();
+        let (mut low, mut high) = (&mut out.low[..], &mut out.high[..]);
+        let mut face = &mut out.face[..];
+        let mut done = 0;
+        for faces in parts(mesh.face_slots(), threads) {
+            let mut next = faces.end..mesh.face_slots() as u32;
+            let next = next.find(|face| mesh.has_face(*face));
+            let end = next.map_or(count, |face| mesh.face_range(face).start as usize);
+            let (a, b, c);
+            (a, low) = low.split_at_mut(end - done);
+            (b, high) = high.split_at_mut(end - done);
+            (c, face) = face.split_at_mut(end - done);
+            jobs.push((faces, done, a, b, c));
+            done = end;
+        }
+        std::thread::scope(|scope| {
+            for (faces, shift, low, high, own) in jobs {
+                let work = move || {
+                    for face in faces.filter(|f| mesh.has_face(*f)) {
+                        let corners = mesh.face(face);
+                        let first = mesh.face_range(face).start as usize - shift;
+                        for (i, corner) in corners.iter().enumerate() {
+                            let next = corners.get(i + 1).unwrap_or(&corners[0]);
+                            low[first + i] = corner.vertex.min(next.vertex);
+                            high[first + i] = corner.vertex.max(next.vertex);
+                            own[first + i] = face;
+                        }
+                    }
+                };
+                if threads == 1 {
+                    work();
+                } else {
+                    scope.spawn(work);
+                }
+            }
+        });
+        out
     }
 }
 
 impl Links {
     pub fn new(mesh: &PolyMesh) -> Self {
-        let corners = mesh.corners();
-        let mut corner_face = vec![0; corners.len()];
-        let mut ends = vec![[0u32; 2]; corners.len()];
-        for face in 0..mesh.face_count() as u32 {
-            let range = mesh.face_range(face);
-            for corner in range.clone() {
-                corner_face[corner as usize] = face;
-                let next = if corner + 1 == range.end {
-                    range.start
-                } else {
-                    corner + 1
-                };
-                let (a, b) = (
-                    corners[corner as usize].vertex,
-                    corners[next as usize].vertex,
-                );
-                ends[corner as usize] = [a.min(b), a.max(b)];
-            }
+        let threads = threads::for_work(mesh.corner_slots(), SHARE);
+        Self::with_threads(mesh, threads)
+    }
+
+    pub(super) fn with_threads(mesh: &PolyMesh, threads: usize) -> Self {
+        let vertices = mesh.vertex_slots();
+        let ends = Ends::new(mesh, threads);
+        // The edges of each lower vertex follow each other, ordered by the upper one.
+        struct Part {
+            edges: Vec<[u32; 2]>,
+            /// Edges before those of each vertex of the part.
+            before: Vec<u32>,
+            corners: ListWriter,
         }
-        let by_lower = Lists::new(mesh.vertex_count(), ends.iter().map(|e| e[0]));
-        let mut edges = Vec::with_capacity(corners.len() / 2 + 1);
-        let mut corner_edge = vec![0; corners.len()];
-        let mut around: Vec<(u32, u32)> = Vec::new();
-        for vertex in 0..mesh.vertex_count() as u32 {
-            around.clear();
-            around.extend(
-                by_lower
-                    .get(vertex)
-                    .iter()
-                    .map(|&c| (ends[c as usize][1], c)),
-            );
-            around.sort_unstable();
-            for &(other, corner) in &around {
-                if edges.last() != Some(&[vertex, other]) {
-                    edges.push([vertex, other]);
+        let split = parts(vertices, threads);
+        let made = threads::in_order(threads, split.len(), |part| {
+            let own = split[part].clone();
+            let lows = ends.low.iter().enumerate();
+            let pairs = lows.map(|(corner, low)| (*low, corner as u32));
+            let (starts, items) = gathered(own.clone(), pairs);
+            let mut part = Part {
+                edges: Vec::with_capacity(items.len() / 2 + 1),
+                before: Vec::with_capacity(own.len()),
+                corners: ListWriter::new(items.len() / 2 + 1),
+            };
+            let mut around: Vec<(u32, u32)> = Vec::new();
+            let mut list = Vec::new();
+            for (i, vertex) in own.enumerate() {
+                part.before.push(part.edges.len() as u32);
+                around.clear();
+                let corners = &items[starts[i] as usize..starts[i + 1] as usize];
+                around.extend(corners.iter().map(|&c| (ends.high[c as usize], c)));
+                around.sort_unstable();
+                for edge in around.chunk_by(|a, b| a.0 == b.0) {
+                    part.edges.push([vertex, edge[0].0]);
+                    list.clear();
+                    list.extend(edge.iter().map(|(_, corner)| *corner));
+                    part.corners.list(&list);
                 }
-                corner_edge[corner as usize] = edges.len() as u32 - 1;
             }
+            part
+        });
+        let total = made.iter().map(|part| part.edges.len()).sum();
+        let mut edges = Vec::with_capacity(total);
+        let mut before = Vec::with_capacity(vertices + 1);
+        let mut corners = Vec::with_capacity(made.len());
+        for part in made {
+            let shift = edges.len() as u32;
+            before.extend(part.before.iter().map(|n| n + shift));
+            edges.extend(part.edges);
+            corners.push(part.corners);
         }
-        let edge_corners = Lists::new(edges.len(), corner_edge.iter().copied());
-        let vertex_corners = Lists::new(mesh.vertex_count(), corners.iter().map(|c| c.vertex));
-        let mut vertex_edges =
-            Lists::new(mesh.vertex_count(), edges.as_flattened().iter().copied());
-        for item in &mut vertex_edges.items {
-            *item /= 2;
-        }
+        before.push(edges.len() as u32);
+        let corner_edge = Paged::build(ends.low.len(), |range, out| {
+            out.extend(range.map(|corner| {
+                let low = ends.low[corner];
+                if low == GONE {
+                    return GONE;
+                }
+                let [from, to] = [low, low + 1].map(|v| before[v as usize]);
+                let own = &edges[from as usize..to as usize];
+                let high = ends.high[corner];
+                let place = own.binary_search_by(|edge| edge[1].cmp(&high));
+                from + place.expect("every corner has an edge") as u32
+            }));
+        });
+        let corner_face = Paged::from_slice(&ends.face);
+        drop(ends);
+        let vertex_corners = sorted(threads, vertices, || {
+            mesh.corner_vertices().map(|(corner, v)| (v, corner))
+        });
+        let vertex_edges = sorted(threads, vertices, || {
+            let edges = edges.iter().enumerate();
+            edges.flat_map(|(i, [a, b])| [(*a, i as u32), (*b, i as u32)])
+        });
         Self {
-            edges,
+            edge_count: edges.len(),
+            edges: Paged::from_slice(&edges),
             corner_edge,
             corner_face,
-            edge_corners,
+            edge_corners: Lists::from_parts(corners),
             vertex_corners,
             vertex_edges,
         }
     }
-    pub fn edges(&self) -> &[[u32; 2]] {
-        &self.edges
+
+    /// Ends of all edges.
+    pub fn edges(&self) -> Vec<[u32; 2]> {
+        let edges = self.edges.iter().copied();
+        edges.filter(|edge| edge[0] != GONE).collect()
     }
+
+    /// The links after faces were taken away and others added at the end of the list.
+    /// Looks only at the neighbourhood of these faces.
+    ///
+    /// `mesh` is the one before the change, `added` the new faces and `first` the
+    /// number of the first corner of each. Returns also the vertices that no face uses
+    /// any more.
+    pub(super) fn changed(
+        &self,
+        mesh: &PolyMesh,
+        [vertices, corners]: [usize; 2],
+        removed: &[u32],
+        added: &[NewFace],
+        first: &[u32],
+    ) -> (Self, Vec<u32>) {
+        let mut new = self.clone();
+        new.corner_edge.resize(corners);
+        new.corner_face.resize(corners);
+        new.vertex_corners.resize(vertices);
+        new.vertex_edges.resize(vertices);
+        // New corners by vertex and by edge, in ascending order.
+        let mut at_vertex: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut at_edge: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut gone: HashSet<u32> = HashSet::new();
+        for &face in removed {
+            for corner in mesh.face_range(face) {
+                gone.insert(corner);
+                at_vertex.entry(mesh.corner(corner).vertex).or_default();
+                at_edge.entry(self.corner_edge[corner]).or_default();
+            }
+        }
+        let old = mesh.vertex_slots() as u32;
+        let mut made: HashMap<[u32; 2], u32> = HashMap::new();
+        let mut edges_at: HashMap<u32, Vec<u32>> = HashMap::new();
+        for ((i, face), first) in added.iter().enumerate().zip(first) {
+            let number = (mesh.face_slots() + i) as u32;
+            for (k, corner) in face.corners.iter().enumerate() {
+                let place = first + k as u32;
+                let next = face.corners[(k + 1) % face.corners.len()].vertex;
+                let ends = [corner.vertex.min(next), corner.vertex.max(next)];
+                let known = made.get(&ends).copied().or_else(|| {
+                    let known = ends[1] < old;
+                    known.then(|| self.edge_between(ends[0], ends[1])).flatten()
+                });
+                let edge = known.unwrap_or_else(|| {
+                    let edge = new.edges.len() as u32;
+                    new.edges.extend([ends]);
+                    made.insert(ends, edge);
+                    for vertex in ends {
+                        edges_at.entry(vertex).or_default().push(edge);
+                    }
+                    edge
+                });
+                new.corner_face.set(place, number);
+                new.corner_edge.set(place, edge);
+                at_vertex.entry(corner.vertex).or_default().push(place);
+                at_edge.entry(edge).or_default().push(place);
+            }
+        }
+        new.edge_corners.resize(new.edges.len());
+        new.edge_count += made.len();
+        let mut list = Vec::new();
+        let mut lost: HashSet<u32> = HashSet::new();
+        // In a fixed order, so the same change always gives the same memory.
+        for (edge, corners) in in_order(at_edge) {
+            list.clear();
+            list.extend(
+                new.edge_corners
+                    .get(edge)
+                    .iter()
+                    .filter(|c| !gone.contains(c)),
+            );
+            list.extend(corners);
+            if list.is_empty() {
+                lost.insert(edge);
+                for vertex in self.edges[edge] {
+                    edges_at.entry(vertex).or_default();
+                }
+                new.edges.set(edge, [GONE; 2]);
+                new.edge_count -= 1;
+            }
+            new.edge_corners.set(edge, &list);
+        }
+        for (vertex, edges) in in_order(edges_at) {
+            list.clear();
+            list.extend(
+                new.vertex_edges
+                    .get(vertex)
+                    .iter()
+                    .filter(|e| !lost.contains(e)),
+            );
+            list.extend(edges);
+            new.vertex_edges.set(vertex, &list);
+        }
+        let mut unused = Vec::new();
+        for (vertex, corners) in in_order(at_vertex) {
+            list.clear();
+            list.extend(
+                new.vertex_corners
+                    .get(vertex)
+                    .iter()
+                    .filter(|c| !gone.contains(c)),
+            );
+            list.extend(corners);
+            if list.is_empty() {
+                unused.push(vertex);
+            }
+            new.vertex_corners.set(vertex, &list);
+        }
+        (new, unused)
+    }
+
+    fn edge_between(&self, a: u32, b: u32) -> Option<u32> {
+        let ends = [a.min(b), a.max(b)];
+        let [one, other] = [a, b].map(|v| self.vertex_edges.get(v));
+        let shorter = if one.len() <= other.len() { one } else { other };
+        shorter.iter().copied().find(|e| self.edges[*e] == ends)
+    }
+
+    /// The lists hold much more that was thrown away than what is in use.
+    pub(super) fn are_worn(&self, corners: usize) -> bool {
+        let lists = [&self.edge_corners, &self.vertex_corners, &self.vertex_edges];
+        lists.iter().any(|list| list.item_count() > 4 * corners)
+    }
+
+    /// No face has this vertex.
+    pub(super) fn is_unused(&self, vertex: u32) -> bool {
+        self.vertex_corners.get(vertex).is_empty()
+    }
+
+    /// Memory that this copy does not share with `other`.
+    pub fn bytes_beside(&self, other: Option<&Self>) -> usize {
+        self.edges.bytes_beside(other.map(|o| &o.edges))
+            + self.corner_edge.bytes_beside(other.map(|o| &o.corner_edge))
+            + self.corner_face.bytes_beside(other.map(|o| &o.corner_face))
+            + self
+                .edge_corners
+                .bytes_beside(other.map(|o| &o.edge_corners))
+            + self
+                .vertex_corners
+                .bytes_beside(other.map(|o| &o.vertex_corners))
+            + self
+                .vertex_edges
+                .bytes_beside(other.map(|o| &o.vertex_edges))
+    }
+
+    /// These were made anew instead of following a change, so that edges have other
+    /// numbers, or the change was large.
+    pub fn is_far_from(&self, other: &Self) -> bool {
+        let pages = self.edges.page_count();
+        self.edges.apart(&other.edges).count() * 3 > pages
+    }
+
+    /// Whether these are the links of the mesh, whatever changes they went through.
+    #[cfg(test)]
+    pub(crate) fn belong_to(&self, mesh: &PolyMesh) -> Result<(), String> {
+        let fresh = Self::new(mesh);
+        let wrong = |what: &str, i: u32| Err(format!("{what} {i} differs"));
+        if self.edge_count != fresh.edge_count {
+            return Err(format!(
+                "{} edges, not {}",
+                self.edge_count, fresh.edge_count
+            ));
+        }
+        // Edges may have other numbers.
+        let mut same = HashMap::new();
+        for (i, ends) in (0..).zip(self.edges.iter()).filter(|(_, e)| e[0] != GONE) {
+            let Some(other) = fresh.edge_between(ends[0], ends[1]) else {
+                return wrong("edge", i);
+            };
+            if self.edge_corners.get(i) != fresh.edge_corners.get(other) {
+                return wrong("edge", i);
+            }
+            same.insert(i, other);
+        }
+        for corner in mesh.faces().flat_map(|f| mesh.face_range(f)) {
+            let edge = same.get(&self.corner_edge[corner]);
+            if edge != Some(&fresh.corner_edge[corner])
+                || self.corner_face[corner] != fresh.corner_face[corner]
+            {
+                return wrong("corner", corner);
+            }
+        }
+        for vertex in 0..mesh.vertex_slots() as u32 {
+            let edges = self.vertex_edges.get(vertex).iter();
+            let mut edges: Vec<u32> = edges.filter_map(|e| same.get(e).copied()).collect();
+            edges.sort_unstable();
+            if self.vertex_corners.get(vertex) != fresh.vertex_corners.get(vertex)
+                || self.vertex_edges.get(vertex).len() != edges.len()
+                || edges != fresh.vertex_edges.get(vertex)
+            {
+                return wrong("vertex", vertex);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn in_order<T>(map: HashMap<u32, T>) -> Vec<(u32, T)> {
+    let mut all: Vec<(u32, T)> = map.into_iter().collect();
+    all.sort_unstable_by_key(|(key, _)| *key);
+    all
 }
 
 /// A mesh together with its links.
@@ -126,24 +448,32 @@ pub(crate) struct Fan {
 
 impl<'a> Topology<'a> {
     pub fn new(mesh: &'a PolyMesh, links: &'a Links) -> Self {
-        debug_assert_eq!(mesh.corner_count(), links.corner_edge.len());
+        debug_assert_eq!(mesh.corner_slots(), links.corner_edge.len());
         Self { mesh, links }
     }
     pub fn edge_count(&self) -> usize {
+        self.links.edge_count
+    }
+    /// All edges have lower numbers than this.
+    pub fn edge_slots(&self) -> usize {
         self.links.edges.len()
     }
+    pub fn has_edge(&self, edge: u32) -> bool {
+        self.links.edges[edge][0] != GONE
+    }
+    /// The numbers of all edges, ascending.
+    pub fn edges(&self) -> impl Iterator<Item = u32> + Clone + 'a {
+        let links = self.links;
+        (0..self.edge_slots() as u32).filter(move |e| links.edges[*e][0] != GONE)
+    }
     pub fn ends(&self, edge: u32) -> [u32; 2] {
-        self.links.edges[edge as usize]
+        self.links.edges[edge]
     }
     pub fn edge_points(&self, edge: u32) -> [Vec3; 2] {
         self.ends(edge).map(|v| self.mesh.position(v))
     }
     pub fn edge_between(&self, a: u32, b: u32) -> Option<u32> {
-        self.links
-            .edges
-            .binary_search(&[a.min(b), a.max(b)])
-            .ok()
-            .map(|e| e as u32)
+        self.links.edge_between(a, b)
     }
     /// The end of an edge that is not `vertex`.
     pub fn across(&self, edge: u32, vertex: u32) -> u32 {
@@ -151,11 +481,28 @@ impl<'a> Topology<'a> {
         if a == vertex { b } else { a }
     }
     pub fn face_of(&self, corner: u32) -> u32 {
-        self.links.corner_face[corner as usize]
+        self.links.corner_face[corner]
+    }
+    /// The number belongs to a corner of a face that is still there.
+    pub(super) fn is_used(&self, corner: u32) -> bool {
+        let face = self.face_of(corner);
+        face != GONE && self.mesh.face_range(face).contains(&corner)
+    }
+    /// The face of a number that need not belong to a corner any more.
+    pub fn face_with(&self, corner: u32) -> Option<u32> {
+        let known = (corner as usize) < self.mesh.corner_slots() && self.is_used(corner);
+        known.then(|| self.face_of(corner))
+    }
+    /// The number belongs to a vertex, or may have done so.
+    pub fn has_vertex_number(&self, vertex: u32) -> bool {
+        (vertex as usize) < self.mesh.vertex_slots()
+    }
+    pub fn has_edge_number(&self, edge: u32) -> bool {
+        (edge as usize) < self.edge_slots()
     }
     /// The edge from a corner to the next one of its face.
     pub fn edge_of(&self, corner: u32) -> u32 {
-        self.links.corner_edge[corner as usize]
+        self.links.corner_edge[corner]
     }
     pub fn corner(&self, corner: u32) -> &'a Corner {
         self.mesh.corner(corner)
@@ -196,13 +543,13 @@ impl<'a> Topology<'a> {
         let links = self.links;
         self.mesh
             .face_range(face)
-            .map(move |c| links.corner_edge[c as usize])
+            .map(move |c| links.corner_edge[c])
     }
     pub fn edge_faces(&self, edge: u32) -> impl Iterator<Item = u32> + Clone + 'a {
         let links = self.links;
         self.edge_corners(edge)
             .iter()
-            .map(move |&c| links.corner_face[c as usize])
+            .map(move |&c| links.corner_face[c])
     }
     /// The same edge as seen from the face on its other side. `None` at the border
     /// and where the faces do not continue each other.

@@ -29,7 +29,7 @@ pub fn complete(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>
     let mut taken = vec![false; width as usize * height as usize];
     let mut missing = Vec::new();
     let mut densities = Vec::new();
-    for face in 0..mesh.face_count() as u32 {
+    for face in mesh.faces() {
         let list = triangles.of(face);
         let texels = |t: &[u32; 3]| t.map(|c| topology.corner(c).uv * size);
         let mapped: f32 = list
@@ -68,7 +68,7 @@ pub fn complete(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>
             densities.push((mapped / area).sqrt());
         }
     }
-    let mut uvs: Vec<Vec2> = mesh.corners().iter().map(|c| c.uv).collect();
+    let mut uvs = mesh.corner_uvs();
     if missing.is_empty() {
         return Some(uvs);
     }
@@ -92,7 +92,7 @@ pub fn complete(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>
 pub fn fresh(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>> {
     let mesh = topology.mesh;
     let triangles = Triangles::new(topology);
-    let faces: Vec<u32> = (0..mesh.face_count() as u32).collect();
+    let faces: Vec<u32> = mesh.faces().collect();
     let (corners, mut charts): (Vec<_>, Vec<_>) = charts(topology, &triangles, &faces)
         .into_iter()
         .map(|c| (c.corners, c.chart))
@@ -103,7 +103,7 @@ pub fn fresh(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>> {
         .zip(charts)
         .map(|(corners, chart)| Island { corners, chart })
         .collect();
-    let mut uvs = vec![Vec2::ZERO; mesh.corner_count()];
+    let mut uvs = vec![Vec2::ZERO; mesh.corner_slots()];
     write(
         &charts,
         scale,
@@ -138,7 +138,11 @@ impl Triangles {
             starts: vec![0],
         };
         let mut points = Vec::new();
-        for face in 0..mesh.face_count() as u32 {
+        for face in 0..mesh.face_slots() as u32 {
+            if !mesh.has_face(face) {
+                out.starts.push(out.list.len() as u32);
+                continue;
+            }
             points.clear();
             points.extend(mesh.points(face));
             let from = out.list.len();
@@ -165,9 +169,12 @@ struct Island {
 
 /// Group faces that look nearly the same way and lie next to each other.
 fn charts(topology: Topology, triangles: &Triangles, faces: &[u32]) -> Vec<Island> {
-    let count = topology.mesh.face_count();
+    let count = topology.mesh.face_slots();
     let normals: Vec<Vec3> = (0..count as u32)
-        .map(|f| topology.mesh.area_normal(f).normalize_or_zero())
+        .map(|f| match topology.mesh.has_face(f) {
+            true => topology.mesh.area_normal(f).normalize_or_zero(),
+            false => Vec3::ZERO,
+        })
         .collect();
     let mut open = vec![0u32; count];
     let mut out = Vec::new();
@@ -357,11 +364,11 @@ pub fn places(
     keep: bool,
 ) -> Option<Vec<Vec2>> {
     let mesh = topology.mesh;
-    let positions: Vec<[f32; 3]> = mesh
-        .corners()
-        .iter()
-        .map(|c| mesh.position(c.vertex).to_array())
-        .collect();
+    let any = mesh.position(mesh.corner_vertices().next()?.1);
+    let mut positions = vec![any.to_array(); mesh.corner_slots()];
+    for (corner, vertex) in mesh.corner_vertices() {
+        positions[corner as usize] = mesh.position(vertex).to_array();
+    }
     let layout: Vec<[f32; 2]> = uvs.iter().map(|uv| uv.to_array()).collect();
     let triangles = Triangles::new(topology);
     let corners = triangles.list.as_flattened().iter().copied();

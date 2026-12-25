@@ -1,7 +1,8 @@
 //! How faces look and which way they face. The shape stays the same.
 
-use super::{NO_EDGES, NO_FACES, flagged, reversed};
+use super::{NO_EDGES, NO_FACES, reversed};
 use crate::poly_mesh::links::Topology;
+use crate::poly_mesh::store::Seen;
 use crate::poly_mesh::{Element, NewFace, Patch, Picked, Refusal, Selection};
 use glam::Vec3;
 
@@ -21,7 +22,7 @@ fn rewritten(
         change(face, &mut new);
         new
     };
-    let count = mesh.face_count() as u32;
+    let count = mesh.face_slots() as u32;
     let picked = match selection.kind() {
         Element::Vertex => Picked::Vertices(selection.items().collect()),
         Element::Edge => Picked::Edges(selection.items().map(|e| topology.ends(e)).collect()),
@@ -43,9 +44,9 @@ fn rewritten(
 
 /// Shade the selected faces smooth or flat, or all if none is selected.
 pub fn shade(topology: Topology, selection: &Selection, smooth: bool) -> Result<Patch, Refusal> {
-    let mut faces = flagged(&selection.faces(topology));
+    let mut faces = selection.faces(topology).to_vec();
     if faces.is_empty() {
-        faces = (0..topology.mesh.face_count() as u32).collect();
+        faces = topology.mesh.faces().collect();
     }
     faces.retain(|f| topology.mesh.smooth(*f) != smooth);
     if faces.is_empty() {
@@ -64,14 +65,14 @@ pub fn shade(topology: Topology, selection: &Selection, smooth: bool) -> Result<
 pub fn mark_hard(topology: Topology, selection: &Selection, hard: bool) -> Result<Patch, Refusal> {
     let edges = selection.edges(topology);
     let marked = |corner: u32| topology.corner(corner).hard;
-    let mut faces: Vec<u32> = flagged(&edges)
+    let mut faces: Vec<u32> = edges
         .iter()
-        .flat_map(|edge| topology.edge_corners(*edge))
+        .flat_map(|edge| topology.edge_corners(edge))
         .filter(|c| marked(**c) != hard)
         .map(|c| topology.face_of(*c))
         .collect();
     if faces.is_empty() {
-        return Err(if edges.iter().any(|on| *on) {
+        return Err(if !edges.is_empty() {
             Refusal::new("These edges already look like this.")
         } else {
             NO_EDGES
@@ -81,7 +82,7 @@ pub fn mark_hard(topology: Topology, selection: &Selection, hard: bool) -> Resul
     faces.dedup();
     Ok(rewritten(topology, selection, faces, |face, new| {
         for (corner, out) in topology.mesh.face_range(face).zip(&mut new.corners) {
-            if edges[topology.edge_of(corner) as usize] {
+            if edges.has(topology.edge_of(corner)) {
                 out.hard = hard;
             }
         }
@@ -89,11 +90,11 @@ pub fn mark_hard(topology: Topology, selection: &Selection, hard: bool) -> Resul
 }
 
 /// Faces that hang together by edges, for every part that contains a selected face.
-fn shells(topology: Topology, selected: &[bool]) -> Vec<Vec<u32>> {
-    let mut seen = vec![false; selected.len()];
+fn shells(topology: Topology, selected: &[u32]) -> Vec<Vec<u32>> {
+    let mut seen = Seen::new(topology.mesh.face_slots());
     let mut out = Vec::new();
-    for start in flagged(selected) {
-        if std::mem::replace(&mut seen[start as usize], true) {
+    for &start in selected {
+        if !seen.insert(start) {
             continue;
         }
         let mut shell = vec![start];
@@ -102,7 +103,7 @@ fn shells(topology: Topology, selected: &[bool]) -> Vec<Vec<u32>> {
             next += 1;
             for edge in topology.face_edges(face) {
                 for other in topology.edge_faces(edge) {
-                    if !std::mem::replace(&mut seen[other as usize], true) {
+                    if seen.insert(other) {
                         shell.push(other);
                     }
                 }
@@ -116,7 +117,7 @@ fn shells(topology: Topology, selected: &[bool]) -> Vec<Vec<u32>> {
 /// Turn the selected surfaces inside out. Faces that are joined to selected ones turn
 /// with them, because neighbours have to look the same way.
 pub fn flip(topology: Topology, selection: &Selection) -> Result<Patch, Refusal> {
-    let mut faces = shells(topology, &selection.faces(topology)).concat();
+    let mut faces = shells(topology, &selection.faces(topology).to_vec()).concat();
     if faces.is_empty() {
         return Err(NO_FACES);
     }
@@ -130,11 +131,11 @@ pub fn flip(topology: Topology, selection: &Selection) -> Result<Patch, Refusal>
 /// from their inside.
 pub fn face_outside(topology: Topology, selection: &Selection) -> Result<Patch, Refusal> {
     let mesh = topology.mesh;
-    let mut selected = selection.faces(topology);
-    if !selected.iter().any(|on| *on) {
-        selected.fill(true);
+    let mut selected = selection.faces(topology).to_vec();
+    if selected.is_empty() {
+        selected = mesh.faces().collect();
     }
-    let mut turned: Vec<Option<bool>> = vec![None; mesh.face_count()];
+    let mut turned: Vec<Option<bool>> = vec![None; mesh.face_slots()];
     let mut wrong = Vec::new();
     for shell in shells(topology, &selected) {
         // Agree with the neighbours first, as far as two faces meet at an edge.

@@ -1,10 +1,10 @@
 //! Extruding and insetting: lifting faces off the surface and closing the gap
 //! around them with new faces.
 
-use super::{NO_FACES, flagged, mitre, reversed, travel_limit, without_place};
+use super::{NO_FACES, mitre, reversed, travel_limit, without_place};
 use crate::poly_mesh::links::{Slots, Topology};
 use crate::poly_mesh::pieces::uv_at;
-use crate::poly_mesh::{Corner, NewFace, Patch, Picked, Refusal, Selection};
+use crate::poly_mesh::{Corner, Marks, NewFace, Patch, Picked, Refusal, Selection};
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -28,7 +28,7 @@ const CREASE: f32 = 0.7;
 struct Region<'a> {
     topology: Topology<'a>,
     faces: Vec<u32>,
-    inside: Vec<bool>,
+    inside: Marks,
     each: bool,
     group_of: Slots,
     groups: Vec<Group>,
@@ -42,13 +42,13 @@ struct Group {
 }
 
 impl<'a> Region<'a> {
-    fn new(topology: Topology<'a>, inside: Vec<bool>, each: bool) -> Self {
+    fn new(topology: Topology<'a>, inside: Marks, each: bool) -> Self {
         let mut region = Self {
             topology,
-            faces: flagged(&inside),
+            faces: inside.to_vec(),
             inside,
             each,
-            group_of: Slots::new(topology.mesh.corner_count()),
+            group_of: Slots::new(topology.mesh.corner_slots()),
             groups: Vec::new(),
         };
         for &face in &region.faces.clone() {
@@ -66,7 +66,7 @@ impl<'a> Region<'a> {
             && self
                 .topology
                 .twin(corner)
-                .is_some_and(|twin| self.inside[self.topology.face_of(twin) as usize])
+                .is_some_and(|twin| self.inside.has(self.topology.face_of(twin)))
     }
     fn gather(&mut self, start: u32) {
         let topology = self.topology;
@@ -177,7 +177,7 @@ impl<'a> Region<'a> {
     ) -> Patch {
         let topology = self.topology;
         let mesh = topology.mesh;
-        let first = mesh.vertex_count() as u32;
+        let first = mesh.vertex_slots() as u32;
         let new = |corner: u32| first + self.group(corner);
         let mut faces: Vec<NewFace> = Vec::with_capacity(self.faces.len());
         for &face in &self.faces {
@@ -217,7 +217,7 @@ impl<'a> Region<'a> {
                 smooth: mesh.smooth(topology.face_of(corner)),
             });
         }
-        let count = mesh.face_count() as u32;
+        let count = mesh.face_slots() as u32;
         Patch {
             removed: self.faces.clone(),
             vertices: places.to_vec(),
@@ -409,7 +409,7 @@ pub fn extrude_edges(
     selection: &Selection,
     offset: Vec3,
 ) -> Result<Patch, Refusal> {
-    let edges = flagged(&selection.edges(topology));
+    let edges = selection.edges(topology).to_vec();
     if edges.is_empty() {
         return Err(super::NO_EDGES);
     }
@@ -419,7 +419,7 @@ pub fn extrude_edges(
         ));
     }
     let mesh = topology.mesh;
-    let first = mesh.vertex_count() as u32;
+    let first = mesh.vertex_slots() as u32;
     let mut new: HashMap<u32, u32> = HashMap::new();
     let mut patch = Patch::default();
     let mut picked = Vec::with_capacity(edges.len());

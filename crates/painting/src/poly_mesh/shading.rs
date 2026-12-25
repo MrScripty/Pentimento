@@ -6,7 +6,6 @@ use super::triangulate::triangulate;
 use crate::threads;
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
-use std::ops::Range;
 
 /// Triangles for a part of a mesh.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -17,23 +16,48 @@ pub struct RenderMesh {
     pub indices: Vec<u32>,
 }
 
+/// Area normals of the faces that were asked for last. Neighbours ask for the same
+/// ones again and again.
+struct Normals<'a> {
+    topology: Topology<'a>,
+    known: Vec<(u32, Vec3)>,
+}
+
+impl<'a> Normals<'a> {
+    const BITS: u32 = 13;
+
+    fn new(topology: Topology<'a>) -> Self {
+        Self {
+            topology,
+            known: vec![(u32::MAX, Vec3::ZERO); 1 << Self::BITS],
+        }
+    }
+    fn of(&mut self, face: u32) -> Vec3 {
+        let place = face.wrapping_mul(0x9e37_79b9) >> (32 - Self::BITS);
+        let place = &mut self.known[place as usize];
+        if place.0 != face {
+            *place = (face, self.topology.mesh.area_normal(face));
+        }
+        place.1
+    }
+}
+
 /// Share of a face in the normal of a corner: weighted by its angle, so the number
 /// of corners of a face does not tilt the normal.
-fn weighted(topology: Topology, normals: &[Vec3], corner: u32) -> Vec3 {
+fn weighted(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3 {
     let at = topology.point(corner);
     let to = topology.point(topology.next(corner)) - at;
     let from = topology.point(topology.previous(corner)) - at;
     let angle = to.angle_between(from);
-    let face = topology.face_of(corner);
     let weight = if angle.is_finite() { angle } else { 0.0 };
-    normals[face as usize].normalize_or_zero() * weight
+    normals.of(topology.face_of(corner)).normalize_or_zero() * weight
 }
 
 /// Normal shown at a corner. It is shared by the faces around the vertex up to the
-/// nearest crease. `normals` holds the area normal of every face.
-pub fn corner_normal(topology: Topology, normals: &[Vec3], corner: u32) -> Vec3 {
+/// nearest crease.
+fn corner_normal(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3 {
     let face = topology.face_of(corner);
-    let own = normals[face as usize].normalize_or(Vec3::Y);
+    let own = normals.of(face).normalize_or(Vec3::Y);
     if !topology.mesh.smooth(face) {
         return own;
     }
@@ -81,26 +105,10 @@ pub fn corner_normal(topology: Topology, normals: &[Vec3], corner: u32) -> Vec3 
     sum.try_normalize().unwrap_or(own)
 }
 
-/// Area normals of all faces.
-pub fn face_normals(topology: Topology) -> Vec<Vec3> {
-    let faces = topology.mesh.face_count();
-    const PART: usize = 1 << 14;
-    let parts = threads::in_order(
-        threads::for_work(faces, PART),
-        faces.div_ceil(PART),
-        |part| {
-            let end = faces.min((part + 1) * PART);
-            (part * PART..end)
-                .map(|f| topology.mesh.area_normal(f as u32))
-                .collect::<Vec<_>>()
-        },
-    );
-    parts.concat()
-}
-
 /// Triangles of some faces in their order. Corners that look the same share a vertex.
-pub fn render_faces(topology: Topology, normals: &[Vec3], faces: Range<u32>) -> RenderMesh {
+pub fn render_faces(topology: Topology, faces: impl Iterator<Item = u32>) -> RenderMesh {
     let mesh = topology.mesh;
+    let normals = &mut Normals::new(topology);
     let mut out = RenderMesh::default();
     let mut shared: HashMap<(u32, [u32; 2], [u32; 3]), u32> = HashMap::new();
     let (mut points, mut triangles, mut corners) = (Vec::new(), Vec::new(), Vec::new());
@@ -135,18 +143,24 @@ pub fn render_faces(topology: Topology, normals: &[Vec3], faces: Range<u32>) -> 
 
 /// The whole mesh. Triangles follow the order of the faces.
 pub fn render(topology: Topology) -> RenderMesh {
-    let normals = face_normals(topology);
-    let faces = topology.mesh.face_count();
+    let faces = topology.mesh.face_slots();
     const PART: usize = 1 << 13;
     let parts = threads::in_order(
         threads::for_work(faces, PART),
         faces.div_ceil(PART),
         |part| {
             let end = faces.min((part + 1) * PART);
-            render_faces(topology, &normals, (part * PART) as u32..end as u32)
+            let faces = (part * PART) as u32..end as u32;
+            render_faces(topology, faces.filter(|face| topology.mesh.has_face(*face)))
         },
     );
     let mut out = RenderMesh::default();
+    let sum = |size: fn(&RenderMesh) -> usize| parts.iter().map(size).sum::<usize>();
+    let (vertices, indices) = (sum(|p| p.positions.len()), sum(|p| p.indices.len()));
+    out.positions.reserve_exact(vertices);
+    out.normals.reserve_exact(vertices);
+    out.uvs.reserve_exact(vertices);
+    out.indices.reserve_exact(indices);
     for part in parts {
         let shift = out.positions.len() as u32;
         out.positions.extend(part.positions);
@@ -159,7 +173,8 @@ pub fn render(topology: Topology) -> RenderMesh {
 
 /// Number of the face that each triangle of [`render`] belongs to.
 pub fn triangle_faces(topology: Topology) -> Vec<u32> {
-    (0..topology.mesh.face_count() as u32)
+    let faces = topology.mesh.faces();
+    faces
         .flat_map(|face| {
             let triangles = topology.mesh.face(face).len() - 2;
             std::iter::repeat_n(face, triangles)
