@@ -257,7 +257,7 @@ struct ObjectDocument {
     surface: Option<SurfaceDocument>,
     /// The polygons whose triangles are in `mesh`, if it was modeled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    polygons: Option<painting::poly_mesh::document::PolygonDocument>,
+    polygons: Option<painting::poly_mesh::document::Polygons>,
     /// Lines drawn on the object for remeshing.
     #[cfg(feature = "sculpting")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1826,6 +1826,11 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
 /// Save now, or in a later frame if commands sent before are still to be carried out.
 fn save_when_ready(world: &mut World, save: WaitingSave) {
     if pending_document_commands(world) && save.since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(save);
+        return;
+    }
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::delays_save(world) {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;
     }
