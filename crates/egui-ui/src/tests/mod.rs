@@ -12,6 +12,7 @@ use pentimento_ipc::*;
 
 mod files;
 mod graph;
+mod height;
 mod layers;
 mod modeling;
 mod object;

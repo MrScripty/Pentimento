@@ -5,6 +5,7 @@ use crate::{
     brushes,
     egui::{self, Rect, Ui},
     graph::masks::MaskList,
+    height,
     state::{EguiUiRuntime, EguiUiSnapshot},
     widgets::Section,
 };
@@ -110,10 +111,25 @@ pub(crate) fn dock(
         .note(name.unwrap_or_default())
         .show(ui, |ui| layers::show(ui, state, paint, runtime, asks));
 
+    if let Some(mesh) = object.and_then(|o| o.receiver) {
+        live_layer(ui, state, paint, runtime, mesh, asks);
+    }
+    if on_object {
+        height::show(ui, state, &mut runtime.height, !held(paint), asks);
+    }
+}
+
+/// What fills the active layer or decides where it shows.
+fn live_layer(
+    ui: &mut Ui,
+    state: &EguiUiSnapshot,
+    paint: &NativePaintState,
+    runtime: &mut EguiUiRuntime,
+    mesh: u32,
+    asks: &mut Asks,
+) {
     let row = layer_rows(state).into_iter().find(|row| row.active);
-    let (Some(mesh), Some(row)) = (object.and_then(|o| o.receiver), row) else {
-        return;
-    };
+    let Some(row) = row else { return };
     let of = Some((mesh, row.id));
     if runtime.paint.masks_of != of {
         runtime.paint.masks_of = of;

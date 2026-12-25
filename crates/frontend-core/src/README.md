@@ -15,6 +15,7 @@ frontend implementations depend on at runtime.
 | `material_graph.rs`, `material_graph/` | Documents of material graphs and mask stacks with every edit of them, and the catalog of nodes, masks and settings that the renderer sends. |
 | `graph_layout.rs` | Sizes of nodes, places of sockets, link curves, and panning and zooming of a graph. |
 | `files.rs` | File work: its words, options and commands. |
+| `painted_height.rs` | Ways to show painted height, and the details that baking offers. |
 | `look.rs` | Names and units of lights, surroundings and the camera. |
 | `modeling.rs` | Menus and adjustable numbers of mesh operations. |
 | `adjustments.rs` | Adjustments of paint and height with their numbers. |

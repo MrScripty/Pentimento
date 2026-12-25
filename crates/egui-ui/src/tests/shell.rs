@@ -14,6 +14,9 @@ fn mount_requests_authoritative_brush_and_document_state_once() {
     assert_eq!(asked(&commands, brushes), 1);
     assert_eq!(asked(&commands, project), 1);
     assert_eq!(asked(&commands, look), 1);
+    let height =
+        |c: &UiToBevy| matches!(c, UiToBevy::PaintedHeight(PaintedHeightCommand::GetState));
+    assert_eq!(asked(&commands, height), 1);
     assert!(h.frame(vec![]).is_empty());
     assert!(h.snapshot.paint.is_none());
     h.snapshot.edit_mode = EditMode::Sculpt;

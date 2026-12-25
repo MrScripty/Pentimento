@@ -9,7 +9,7 @@ use crate::{
     toolbar,
     widgets::hint,
 };
-use pentimento_ipc::{EditMode, LookCommand, ProjectCommand, UiToBevy};
+use pentimento_ipc::{EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, UiToBevy};
 
 const OPTIONS_HEIGHT: f32 = 40.0;
 const STRIP_WIDTH: f32 = 44.0;
@@ -280,6 +280,7 @@ impl EguiUiRuntime {
         }
         if self.last_mode != Some(snapshot.edit_mode) {
             asks.send(UiToBevy::RequestBrushState);
+            asks.height(PaintedHeightCommand::GetState);
         }
         self.sync_from_snapshot(ctx, snapshot);
         self.last_mode = Some(snapshot.edit_mode);

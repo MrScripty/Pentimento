@@ -4,6 +4,7 @@ use crate::{
     asks::Asks,
     brushes,
     egui::{self, Ui},
+    height,
     paint::{current_tool, mirror_line, narrow, wide},
     state::{EguiUiRuntime, EguiUiSnapshot},
     toolbar,
@@ -222,7 +223,12 @@ pub(crate) fn dock(
         if let Some(visible) = check(ui, "Show edges", brush.wireframe, "") {
             asks.sculpt(SculptCommand::SetWireframe { visible });
         }
+        let about = "Shows height from Paint mode on the surface, as light and shade or as real shape. Strokes work on the geometry below it.";
+        if let Some(visible) = check(ui, "Show painted height", brush.painted_height, about) {
+            asks.sculpt(SculptCommand::SetPaintedHeight { visible });
+        }
     });
+    height::show(ui, state, &mut runtime.height, free, asks);
 }
 
 /// Shapes of the falloff in a box of 30 by 20.
