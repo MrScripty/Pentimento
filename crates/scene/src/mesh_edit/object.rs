@@ -233,7 +233,7 @@ pub(super) fn identity(world: &World, entity: Entity) -> Option<[usize; 4]> {
 pub(super) enum Source {
     Polygons(PolyMesh),
     /// It was edited before and is still the same.
-    Known(Stage, Option<Finder>),
+    Known(Box<(Stage, Option<Finder>)>),
     #[cfg(feature = "sculpting")]
     Sculpt(sculpting::ChunkedMesh),
     Triangles(RenderMesh),
@@ -263,8 +263,8 @@ impl Source {
             && let Some(mesh) = known.current(asset)
         {
             let history = world.get::<History>(entity);
-            if let Some((stage, finder)) = history.and_then(|history| history.last_of(mesh)) {
-                return Ok(Self::Known(stage, finder));
+            if let Some(last) = history.and_then(|history| history.last_of(mesh)) {
+                return Ok(Self::Known(Box::new(last)));
             }
             return Ok(Self::Polygons(mesh.clone()));
         }
@@ -283,7 +283,7 @@ impl Source {
     pub fn polygons(self) -> Result<PolyMesh, String> {
         let shown = match self {
             Self::Polygons(mesh) => return Ok(mesh),
-            Self::Known(stage, _) => return Ok(stage.mesh),
+            Self::Known(last) => return Ok(last.0.mesh),
             #[cfg(feature = "sculpting")]
             Self::Sculpt(sculpt) => match from_sculpt(&sculpt) {
                 Some(mesh) => return Ok(mesh),

@@ -360,7 +360,7 @@ fn numbers_are_found_by_their_owner() {
     use super::links::{GONE, Owned};
     // Near numbers have near owners at first, then any.
     let owner = |i: u32| match i {
-        _ if i % 7 == 0 => GONE,
+        _ if i.is_multiple_of(7) => GONE,
         0..70_000 => i / 100,
         _ => i.wrapping_mul(0x9e37_79b9) % 1000,
     };

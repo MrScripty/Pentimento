@@ -104,7 +104,8 @@ impl Opened {
     fn new(source: Source, mode: MeshSelectionMode) -> Result<Self, String> {
         let kind = element(mode);
         let (stage, finder) = match source {
-            Source::Known(stage, finder) => {
+            Source::Known(last) => {
+                let (stage, finder) = *last;
                 let stage = stage.without_selection(kind);
                 let finder = session::follow(finder, &stage);
                 (stage, finder)

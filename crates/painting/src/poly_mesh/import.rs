@@ -292,8 +292,8 @@ impl<'a> Soup<'a> {
         let found = threads::in_order(threads::for_work(count, SHARE), shares.len(), |share| {
             let mut out = Found::default();
             for members in shares[share].chunk_by(|a, b| of(a) == of(b)) {
-                if !self.outline(members, &of, &mut out) {
-                    self.pair(members, &of, &mut out);
+                if !self.outline(members, of, &mut out) {
+                    self.pair(members, of, &mut out);
                 }
             }
             out
