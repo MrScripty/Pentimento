@@ -12,6 +12,7 @@ pub(crate) mod history;
 mod keys;
 mod light_pattern;
 mod lights;
+mod medium;
 mod picture;
 mod reflections;
 mod rehearsal;
@@ -26,7 +27,8 @@ use crate::Ground;
 use bevy::prelude::*;
 use environment::Environment;
 use pentimento_ipc::{
-    AmbientOcclusionSettings, BevyToUi, LightingSettings, Surroundings, Turntable, ViewSettings,
+    AmbientOcclusionSettings, BevyToUi, LightingSettings, Medium, Surroundings, Turntable,
+    ViewSettings,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -55,6 +57,7 @@ impl Plugin for LookPlugin {
                 keys::KeysPlugin,
                 light_pattern::LightPatternPlugin,
                 lights::LightsPlugin,
+                medium::MediumPlugin,
                 picture::PicturePlugin,
                 surroundings::SurroundingsPlugin,
                 turntable::TurntablePlugin,
@@ -83,6 +86,8 @@ pub(crate) struct SceneLook {
     pub surroundings: Surroundings,
     pub panorama: Option<Arc<Panorama>>,
     pub view: ViewSettings,
+    /// Water or air between the camera and the objects.
+    pub medium: Option<Medium>,
     /// The next click sets the distance that is in focus.
     pub picking_focus: bool,
     pub turntable: Option<Turntable>,
@@ -94,6 +99,7 @@ pub(crate) struct LookSettings {
     surroundings: Surroundings,
     panorama: Option<Arc<Panorama>>,
     view: ViewSettings,
+    medium: Option<Medium>,
     sky: LightingSettings,
     shading: AmbientOcclusionSettings,
 }
@@ -107,6 +113,7 @@ impl LookSettings {
             surroundings: look.surroundings.clone(),
             panorama: look.panorama.clone(),
             view: look.view.clone(),
+            medium: look.medium.clone(),
             sky: sky.map(|s| s.settings.clone()).unwrap_or_default(),
             shading: shading.map(|s| s.settings.clone()).unwrap_or_default(),
         }
@@ -117,6 +124,7 @@ impl LookSettings {
         look.surroundings = self.surroundings;
         look.panorama = self.panorama;
         look.view = self.view;
+        look.medium = self.medium;
         if let Some(mut sky) = world.get_resource_mut::<crate::SceneLighting>()
             && sky.settings != self.sky
         {

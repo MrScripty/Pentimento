@@ -31,8 +31,12 @@ neither materials of objects nor their paint.
 
 - A net of caustics is the main light of a scene, not a dimmer: its lines are many times
   brighter than an even light, and its average is one. It is kept in high dynamic range.
-- Water and haze are worked out for every pixel from its depth, after all light and before
-  the lens and tone mapping, in linear light.
+- Water and haze are worked out for every sample of a pixel from its depth, in linear light,
+  after all opaque light and the sky and directly before transparent objects, which leave no
+  depth and go through the medium in their own shader. Particles come after the lens and
+  before tone mapping. `crates/scene/src/look/medium/README.md` has the reasons.
+- Shafts of light are gathered at half the size by a pass of our own. The engine's fog does
+  not read patterns of lights and has one density for all colours.
 
 ## Acceptance
 

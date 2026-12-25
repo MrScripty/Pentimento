@@ -47,6 +47,7 @@ pub(super) fn look() -> LookState {
         turntable: None,
         busy: false,
         light_patterns: true,
+        medium: None,
     }
 }
 fn with(change: impl FnOnce(&mut LookState)) -> Harness {
@@ -309,4 +310,27 @@ fn a_spot_light_shines_through_water_or_a_picture() {
         !h.has("Pattern: Pattern: none"),
         "nothing is offered in vain"
     );
+}
+
+#[test]
+fn water_and_haze_start_from_a_kind_and_are_changed_from_there() {
+    let changed = |commands| match asked(commands) {
+        LookCommand::SetMedium(Some(medium)) => medium,
+        other => panic!("{other:?}"),
+    };
+    let h = with(|_| {});
+    assert!(h.has("Water and haze: None") && !h.has("Visibility"));
+    let dust = Medium::new(MediumKind::Dust);
+    let mut h = with(|look| look.medium = Some(dust.clone()));
+    assert_eq!(changed(h.number("Visibility", "12")).visibility, 12.0);
+    assert_eq!(changed(h.number("Light shafts", "20")).shafts, 0.2);
+    let own = changed(h.click("Light of the surroundings"));
+    assert_eq!(own.color, Some(dust.tint));
+    let h = with(|look| {
+        look.medium = Some(Medium {
+            specks: 0.0,
+            ..dust
+        });
+    });
+    assert!(!h.has("Particle size"));
 }

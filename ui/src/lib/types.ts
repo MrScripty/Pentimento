@@ -175,6 +175,25 @@ export interface LightSettings {
     /** What a spot or directional light shines through. */
     pattern?: LightPattern | null;
 }
+/** What the settings of a medium started from. */
+export type MediumKind = 'ClearWater' | 'MurkyWater' | 'Mist' | 'Dust';
+export interface Medium {
+    kind: MediumKind;
+    /** What light keeps longest. */
+    tint: Rgb;
+    /** Metres. */
+    visibility: number;
+    start: number;
+    scattering: number;
+    /** Null for the light of the surroundings. */
+    color: Rgb | null;
+    glow: number;
+    shafts: number;
+    specks: number;
+    /** Millimetres. */
+    speck_size: number;
+    drift: number;
+}
 export type SurroundingsKind = 'Sky' | 'Image' | 'ThreePoint' | 'SoftBox' | 'Rim';
 export interface Surroundings {
     kind: SurroundingsKind;
@@ -225,7 +244,9 @@ export type LookCommand =
     | { SetTurntable: Turntable | null }
     | { SavePicture: PictureRequest }
     | { Object: SceneObjectCommand }
-    | { LoadLightPicture: { id: number; path: string } };
+    | { LoadLightPicture: { id: number; path: string } }
+    | { SetMedium: Medium | null }
+    | { StartMedium: MediumKind };
 export interface LookState {
     /** `picture` names the file that was chosen for the pattern of the light. */
     lights: { id: number; name: string; selected: boolean; light: LightSettings; picture: string | null }[];
@@ -246,6 +267,8 @@ export interface LookState {
     busy: boolean;
     /** Whether this graphics card can show patterns of lights. */
     light_patterns: boolean;
+    /** Water or air between the camera and the objects. */
+    medium: Medium | null;
 }
 
 // Scene types

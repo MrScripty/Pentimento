@@ -1,6 +1,6 @@
 //! Lights, surroundings, the look of the camera and materials of objects.
 
-use super::LightPattern;
+use super::{LightPattern, Medium, MediumKind};
 use crate::types::{AmbientOcclusionSettings, LightingSettings};
 use serde::{Deserialize, Serialize};
 
@@ -240,6 +240,10 @@ pub enum LookCommand {
         id: u32,
         path: String,
     },
+    /// Change the water or air before the camera, or take it away.
+    SetMedium(Option<Medium>),
+    /// Fill the scene with water or air, with the settings it starts from.
+    StartMedium(MediumKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,4 +285,6 @@ pub struct LookState {
     pub busy: bool,
     /// Whether this graphics card can show patterns of lights.
     pub light_patterns: bool,
+    /// Water or air between the camera and the objects.
+    pub medium: Option<Medium>,
 }

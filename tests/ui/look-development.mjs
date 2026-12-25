@@ -10,7 +10,7 @@ const state = {
     lights: [], surroundings: { kind: 'Sky', rotation: 0, brightness: 1, blur: 0, background: true, background_color: [0.2, 0.2, 0.2] },
     panorama: null, ground: true, view: { exposure: 13, tone: 'Aces', field_of_view: 45, bloom: 0, depth_of_field: false, focus: null, aperture: 1.4 },
     sky, ambient_occlusion: { enabled: false, quality_level: 2, constant_object_thickness: 0.25 }, material: null,
-    selected: 0, can_undo: false, can_redo: false, picking_focus: false, turntable: null, busy: false, light_patterns: true,
+    selected: 0, can_undo: false, can_redo: false, picking_focus: false, turntable: null, busy: false, light_patterns: true, medium: null,
 };
 const report = change => receive('LookStateChanged', { ...state, ...change });
 const button = name => page.getByRole('button', { name, exact: true });
@@ -125,6 +125,26 @@ try {
     await button('Use').click();
     assert.deepEqual(await command(), { LoadSurroundings: { path: '/tmp/room.hdr' } });
     await receive('ProjectOperationFinished', { operation: 'Surroundings', success: true, message: 'Lit.' });
+
+    await button('Water and haze: None').click();
+    await page.getByRole('option', { name: 'Murky water' }).click();
+    assert.deepEqual(await command(), { StartMedium: 'MurkyWater' });
+    const medium = { kind: 'MurkyWater', tint: [0.5, 0.8, 0.5], visibility: 8, start: 0, scattering: 1, color: null, glow: 0.3, shafts: 0.6, specks: 0.6, speck_size: 4, drift: 0.3 };
+    await report({ medium });
+    await type('Visibility', 12);
+    assert.deepEqual(await command(), { SetMedium: { ...medium, visibility: 12 } });
+    await type('Light shafts', 25);
+    assert.equal((await command()).SetMedium.shafts, 0.25);
+    await page.getByRole('checkbox', { name: 'Light of the surroundings' }).click();
+    assert.deepEqual((await command()).SetMedium.color, medium.tint);
+    await report({ medium: { ...medium, color: [0, 0, 1], specks: 0 } });
+    assert.equal(await button('Its own color: #0000ff').count(), 1);
+    assert.equal(await slider('Particle size').count(), 0);
+    if (process.env.PENTIMENTO_UI_PICTURES) await page.screenshot({ path: `${process.env.PENTIMENTO_UI_PICTURES}/medium.png` });
+    await button('Water and haze: Murky water').click();
+    await page.getByRole('option', { name: 'None' }).click();
+    assert.deepEqual(await command(), { SetMedium: null });
+    await report({ medium: null });
 
     await report({ material: { name: 'Chair', material }, selected: 1 });
     await type('Roughness', 0.1);

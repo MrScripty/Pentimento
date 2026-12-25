@@ -9,7 +9,7 @@ use crate::look::light_pattern::ready_for_picture;
 use pentimento_ipc::{LightPattern, LightPatternKind, LookCommand, PictureRequest, SceneLightInfo};
 
 /// A wall stands on a wide floor, seen from above.
-fn yard(eye: Vec3) -> Scene {
+pub(super) fn yard(eye: Vec3) -> Scene {
     Scene {
         shapes: vec![
             Shape::Floor,
@@ -27,7 +27,12 @@ fn yard(eye: Vec3) -> Scene {
 
 impl Studio {
     /// Add a light with a pattern through the commands of the interface.
-    fn patterned(&mut self, kind: LightKind, place: Transform, intensity: f32) -> SceneLightInfo {
+    pub(super) fn patterned(
+        &mut self,
+        kind: LightKind,
+        place: Transform,
+        intensity: f32,
+    ) -> SceneLightInfo {
         look(&mut self.app, LookCommand::AddLight { kind });
         let world = self.app.world_mut();
         let mut lights = world.query::<(&mut Transform, &SceneLight)>();
@@ -45,7 +50,7 @@ impl Studio {
         light
     }
 
-    fn set(&mut self, light: &SceneLightInfo, pattern: Option<LightPattern>) {
+    pub(super) fn set(&mut self, light: &SceneLightInfo, pattern: Option<LightPattern>) {
         let light = LookCommand::SetLight {
             id: light.id,
             light: LightSettings {
@@ -57,7 +62,7 @@ impl Studio {
     }
 
     /// The light once every pattern is there.
-    fn patterns(&mut self) -> Vec<f32> {
+    pub(super) fn patterns(&mut self) -> Vec<f32> {
         let started = std::time::Instant::now();
         while !ready_for_picture(self.app.world_mut()) {
             assert!(started.elapsed().as_secs() < 60, "a pattern is never ready");
@@ -67,7 +72,7 @@ impl Studio {
         self.light()
     }
 
-    fn save(&mut self, name: &str) {
+    pub(super) fn save(&mut self, name: &str) {
         let Some(folder) = std::env::var_os("PENTIMENTO_SHADOW_PICTURES") else {
             return;
         };
@@ -87,7 +92,7 @@ impl Studio {
     }
 }
 
-fn mean(values: impl IntoIterator<Item = f32>) -> f32 {
+pub(super) fn mean(values: impl IntoIterator<Item = f32>) -> f32 {
     let (sum, count) = values
         .into_iter()
         .fold((0.0, 0), |(sum, count), v| (sum + v, count + 1));

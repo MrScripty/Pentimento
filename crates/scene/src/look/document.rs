@@ -1,9 +1,9 @@
 //! Lights and look in a project file.
 
 use super::light_pattern::{self, Slide};
-use super::{Panorama, SceneLight, SceneLook, commands, history, lights};
+use super::{Panorama, SceneLight, SceneLook, commands, history, lights, medium};
 use bevy::prelude::*;
-use pentimento_ipc::{LightSettings, Surroundings, SurroundingsKind, ViewSettings};
+use pentimento_ipc::{LightSettings, Medium, Surroundings, SurroundingsKind, ViewSettings};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -25,6 +25,8 @@ pub(crate) struct LookDocument {
     panorama: Option<Arc<Panorama>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<ViewSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    medium: Option<Medium>,
 }
 
 /// A panorama is large, so saving shares it with the scene.
@@ -125,6 +127,7 @@ impl LookDocument {
                 return Err("The project's surroundings are missing.".into());
             }
         }
+        self.medium.as_ref().map_or(Ok(()), medium::validate)?;
         self.view.as_ref().map_or(Ok(()), commands::validate_view)
     }
 }
@@ -160,6 +163,7 @@ pub(crate) fn capture(world: &mut World) -> Option<LookDocument> {
         surroundings: Some(look.surroundings).filter(|s| *s != Surroundings::default()),
         panorama: look.panorama,
         view: Some(look.view).filter(|v| *v != ViewSettings::default()),
+        medium: look.medium,
     };
     (document != LookDocument::default()).then_some(document)
 }
@@ -191,6 +195,7 @@ pub(crate) fn install(world: &mut World, document: Option<LookDocument>) {
         surroundings: document.surroundings.unwrap_or_default(),
         panorama: document.panorama,
         view: document.view.unwrap_or_default(),
+        medium: document.medium,
         ..default()
     });
 }

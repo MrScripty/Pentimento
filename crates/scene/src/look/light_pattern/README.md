@@ -25,6 +25,8 @@ Nets are made on the processor from rays through a sum of waves that fit the til
 
 The engine's table of light textures is filled with numbers of our own after the engine has filled it. `area_shadows/engine.rs` replaces the lines that read it with calls to `light_pattern`. The table and its textures are part of every program already, so a first pattern needs no new ones.
 
+The same table carries the water or haze of `../medium/`, which is always its first entry, to materials of transparent objects.
+
 The shader lays the net out twice, at another angle, and goes slowly from one to the other across the ground. One repetition is then not seen on a wide floor, and the average stays.
 
 ## Alternatives Rejected

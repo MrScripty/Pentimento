@@ -2,14 +2,15 @@
 
 use super::history::{self, Change, SceneHistory, Subject};
 use super::light_pattern::{self, Slide};
+use super::medium;
 use super::{Ground, LookSettings, SceneLight, SceneLook, lights, tell};
 use crate::object_material;
 use crate::{CanvasPlane, OutboundUiMessages, Selected};
 use bevy::prelude::*;
 use pentimento_ipc::{
     AmbientOcclusionSettings, BevyToUi, LightKind, LightPattern, LightPatternKind, LightSettings,
-    LightingSettings, LookCommand, LookState, ObjectMaterial, SceneLightInfo, SceneObjectCommand,
-    SelectedMaterial, Surroundings, SurroundingsKind, Turntable, ViewSettings,
+    LightingSettings, LookCommand, LookState, Medium, ObjectMaterial, SceneLightInfo,
+    SceneObjectCommand, SelectedMaterial, Surroundings, SurroundingsKind, Turntable, ViewSettings,
 };
 use std::sync::Arc;
 
@@ -77,6 +78,8 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
         }
         LookCommand::Object(command) => object_command(world, command),
         LookCommand::LoadLightPicture { id, path } => load_picture(world, id, &path),
+        LookCommand::SetMedium(next) => set_medium(world, next),
+        LookCommand::StartMedium(kind) => set_medium(world, Some(Medium::new(kind))),
     };
     if let Err(message) = done {
         // The interface goes back to what is true.
@@ -286,6 +289,21 @@ fn set_view(world: &mut World, next: ViewSettings) -> Result<(), String> {
     Ok(())
 }
 
+fn set_medium(world: &mut World, next: Option<Medium>) -> Result<(), String> {
+    next.as_ref().map_or(Ok(()), medium::validate)?;
+    let kind = |medium: &Option<Medium>| medium.as_ref().map(|m| m.kind);
+    let now = &world.resource::<SceneLook>().medium;
+    if next != *now {
+        let subject = match kind(&next) == kind(now) {
+            true => Subject::Medium,
+            false => Subject::Once,
+        };
+        record_settings(world, subject);
+        world.resource_mut::<SceneLook>().medium = next;
+    }
+    Ok(())
+}
+
 pub(super) fn focus_at(world: &mut World, depth: f32) {
     let mut view = world.resource::<SceneLook>().view.clone();
     view.focus = Some(depth.clamp(0.01, 10_000.0));
@@ -465,6 +483,7 @@ fn state(world: &mut World) -> LookState {
         turntable: look.turntable,
         busy,
         light_patterns,
+        medium: settings.medium,
     }
 }
 

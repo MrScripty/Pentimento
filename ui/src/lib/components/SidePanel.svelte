@@ -6,6 +6,7 @@
     import HeightSection from './studio/HeightSection.svelte';
     import LightsSection from './studio/LightsSection.svelte';
     import MaterialSection from './studio/MaterialSection.svelte';
+    import MediumSection from './studio/MediumSection.svelte';
     import SurroundingsSection from './studio/SurroundingsSection.svelte';
     onMount(() => look.connect());
 </script>
@@ -15,6 +16,7 @@
     <HeightSection />
     {#if look.state}<LightsSection />{/if}
     <SurroundingsSection />
+    {#if look.state}<MediumSection />{/if}
     <CameraSection />
 </aside>
 </div>

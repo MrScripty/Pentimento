@@ -5,7 +5,7 @@
 //! at twice its size where that is possible, which smooths edges, also against a
 //! transparent background.
 
-use super::{Ground, SceneLook, area_shadows, light_pattern, surroundings, tell, view};
+use super::{Ground, SceneLook, area_shadows, light_pattern, medium, surroundings, tell, view};
 use crate::{MainCamera, OrbitCamera};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, RenderTarget};
@@ -167,6 +167,7 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
     };
     let look = world.resource::<SceneLook>().clone();
     let view = &look.view;
+    let medium = medium::Before::of(world);
     type Main<'a> = (
         &'a Transform,
         &'a OrbitCamera,
@@ -213,6 +214,9 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
     ));
     if let Some(shading) = shading {
         camera.insert(shading);
+    }
+    if let Some(medium) = medium {
+        camera.insert(medium);
     }
     if let Some(bloom) = view::bloom(view) {
         camera.insert(bloom);

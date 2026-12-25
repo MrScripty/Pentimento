@@ -14,6 +14,7 @@ Lights that the user places, the surroundings, the look of the camera, and undo 
 | `lights.rs` | Lights, their signs in the viewport, and choosing them there. |
 | `area_shadows/` | Soft shadows of area lights. |
 | `light_pattern/` | Caustics and pictures that spot and directional lights shine through. |
+| `medium/` | Water or air between the camera and the objects, with particles. |
 | `environment.rs` | Panoramas: reading, packing, and the cube that is seen behind the scene. |
 | `reflections/` | Soft light and blurred reflections of a panorama. |
 | `studio.rs` | Built-in studios, drawn as panoramas. |

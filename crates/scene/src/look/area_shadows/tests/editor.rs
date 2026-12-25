@@ -18,7 +18,7 @@ impl Studio {
     /// The whole editor with a scene of its own, which only its lights light.
     pub(super) fn editor(scene: &Scene, size: UVec2) -> Self {
         let mut app = without_window();
-        app.add_plugins(crate::ScenePlugin)
+        app.add_plugins((crate::ScenePlugin, RenderDiagnosticsPlugin))
             .insert_resource(GlobalAmbientLight::NONE);
         // There is no window, and the sky must have a view.
         let target = seen_by_tests(&mut app, size);

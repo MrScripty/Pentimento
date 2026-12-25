@@ -20,7 +20,7 @@ mesh and mask controls.
 | `graph/` | Node graphs of live materials and stacks of live masks. |
 | `ModelOptions.svelte`, `ModelPanel.svelte`, `LastOperation.svelte`, `ModelMenu.svelte` | Mesh edit mode: kind of selection, actions, numbers of the last operation, and menus that keys open at the pointer. |
 | `HeightSection.svelte` | How painted height is shown, and baking it into geometry; in the docks of Object, Paint and Sculpt. |
-| `MaterialSection.svelte`, `LightsSection.svelte`, `SurroundingsSection.svelte`, `CameraSection.svelte` | Object mode's dock, composed by `../SidePanel.svelte`. |
+| `MaterialSection.svelte`, `LightsSection.svelte`, `SurroundingsSection.svelte`, `MediumSection.svelte`, `CameraSection.svelte` | Object mode's dock, composed by `../SidePanel.svelte`. |
 | `HueField.svelte`, `Swatch.svelte`, `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
 
 ## Constraints

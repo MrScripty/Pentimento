@@ -2,6 +2,7 @@
 
 mod changes;
 mod editor;
+mod medium;
 mod patterns;
 mod surroundings;
 

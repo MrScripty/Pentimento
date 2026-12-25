@@ -42,9 +42,9 @@ pub use commands::{
 };
 pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{
-    LightKind, LightPattern, LightPatternKind, LightSettings, LookCommand, LookState,
-    ObjectMaterial, PictureRequest, SceneLightInfo, SceneObjectCommand, SelectedMaterial,
-    Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,
+    LightKind, LightPattern, LightPatternKind, LightSettings, LookCommand, LookState, Medium,
+    MediumKind, ObjectMaterial, PictureRequest, SceneLightInfo, SceneObjectCommand,
+    SelectedMaterial, Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,
 };
 pub use commands::{
     PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,

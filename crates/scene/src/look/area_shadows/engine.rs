@@ -4,6 +4,7 @@
 //! have no place for a shadow. It is changed here, when it was read and before anything
 //! is made of it. So neither the engine nor any material needs a version of its own.
 
+use crate::look::{light_pattern, medium};
 use bevy::prelude::*;
 use bevy::shader::{Shader, Source};
 
@@ -80,8 +81,21 @@ const CHANGES: [Change; 2] = [
         transmitted_light += transmitted_light_contrib * area_transmitted;
 ",
             ),
+            // Transparent objects go through water or air by themselves.
+            (
+                "    var output_color = input_color;\n",
+                "    var output_color = input_color;
+    @if(CLUSTERED_DECALS_ARE_USABLE) {
+        output_color = medium_over(
+            output_color,
+            pbr_input.material.flags,
+            pbr_input.world_position.xyz,
+        );
+    }
+",
+            ),
         ],
-        more: lookup,
+        more: || lookup() + &medium::over(),
     },
     Change {
         file: "bevy_pbr/render/pbr_lighting.wesl",
@@ -100,7 +114,7 @@ const CHANGES: [Change; 2] = [
             (SPOT_TEXTURE, SPOT_PATTERN),
             (SUN_TEXTURE, SUN_PATTERN),
         ],
-        more: super::super::light_pattern::shader,
+        more: || light_pattern::shader() + &medium::sunlight(),
     },
 ];
 

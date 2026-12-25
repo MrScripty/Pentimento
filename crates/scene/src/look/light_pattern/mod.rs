@@ -279,7 +279,7 @@ type Lit<'a> = (
 
 /// Enter patterns into the engine's table for lights with a texture. The engine tells
 /// each light its entry afterwards.
-fn extract(
+pub(super) fn extract(
     lights: Extract<Query<Lit>>,
     shaders: Extract<Option<Res<Shaders>>>,
     mut table: ResMut<RenderClusteredDecals>,

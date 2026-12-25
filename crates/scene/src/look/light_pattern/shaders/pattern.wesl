@@ -15,6 +15,15 @@ fn light_pattern(decal_index: u32, P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     if decal_index == NO_LIGHT_PATTERN {
         return vec3<f32>(1.0);
     }
+    return light_pattern_wide(decal_index, P, light_pattern_pixel(P, N));
+}
+
+// The same, as the mean over so many metres.
+@if(LIGHT_TEXTURES)
+fn light_pattern_wide(decal_index: u32, P: vec3<f32>, wide: f32) -> vec3<f32> {
+    if decal_index == NO_LIGHT_PATTERN {
+        return vec3<f32>(1.0);
+    }
     let entry = &view_bindings::clustered_decals.decals[decal_index];
     let rows = transpose((*entry).local_from_world);
     let whole = vec4<f32>(P, 1.0);
@@ -25,7 +34,7 @@ fn light_pattern(decal_index: u32, P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     }
     let place = vec2<f32>(dot(rows[0], whole), dot(rows[1], whole)) / depth + 0.5;
     let size = vec2<f32>((*entry).world_position.z, (*entry).bounding_sphere_radius);
-    let texels = light_pattern_pixel(P, N) * length(rows[0].xyz) / depth * size.x;
+    let texels = wide * length(rows[0].xyz) / depth * size.x;
     let level = log2(max(texels, 1.0));
     let image = (*entry).base_color_texture_index;
     let sway = (*entry).world_position.y;
