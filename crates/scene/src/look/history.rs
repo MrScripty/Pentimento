@@ -162,6 +162,11 @@ fn show(world: &mut World, entity: Entity, present: bool) {
     object.remove_recursive::<Children, Disabled>();
     if let Some(Absent(Some(mesh))) = object.take::<Absent>() {
         object.insert(mesh);
+        // The renderer forgot the material together with the mesh, and only looks at
+        // changed ones.
+        if let Some(mut paint) = object.get_mut::<MeshMaterial3d<StandardMaterial>>() {
+            paint.set_changed();
+        }
     }
     if let Some(mut light) = object.get_mut::<SceneLight>() {
         // Its light source is made anew.
