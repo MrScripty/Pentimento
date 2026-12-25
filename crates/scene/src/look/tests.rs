@@ -3,7 +3,7 @@
 use super::*;
 use crate::import::tests::{Folder, material, named};
 use crate::project::tests::{editor, open, save};
-use bevy::light::{AtmosphereEnvironmentMapLight, GeneratedEnvironmentMapLight, Skybox};
+use bevy::light::{AtmosphereEnvironmentMapLight, EnvironmentMapLight, Skybox};
 use bevy::pbr::AtmosphereSettings;
 use pentimento_ipc::{
     LightKind, LookCommand, LookState, SceneObjectCommand, SurroundingsKind, ToneMapping, UiToBevy,
@@ -347,7 +347,7 @@ fn studios_replace_the_sky_and_give_it_back() {
         send(app, LookCommand::SetSurroundings(surroundings.clone()));
         let started = std::time::Instant::now();
         app.update();
-        while !app.world().resource::<surroundings::Cubes>().made() {
+        while !app.world().resource::<surroundings::Cubes>().ready() {
             assert!(started.elapsed().as_secs() < 60);
             app.update();
         }
@@ -356,7 +356,7 @@ fn studios_replace_the_sky_and_give_it_back() {
     type View = (
         Has<AtmosphereSettings>,
         Has<Skybox>,
-        Has<GeneratedEnvironmentMapLight>,
+        Has<EnvironmentMapLight>,
     );
     let view = |app: &mut App| {
         let world = app.world_mut();
@@ -378,7 +378,7 @@ fn studios_replace_the_sky_and_give_it_back() {
     set(&mut app, &chosen);
     assert_eq!(view(&mut app), (false, false, true));
     let world = app.world_mut();
-    let mut lit = world.query::<&GeneratedEnvironmentMapLight>();
+    let mut lit = world.query::<&EnvironmentMapLight>();
     let turned = lit.single(world).unwrap().rotation * Vec3::Z;
     assert!(turned.distance(Vec3::X) < 1.0e-5);
     chosen.kind = SurroundingsKind::Sky;
