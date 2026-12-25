@@ -325,6 +325,37 @@ fn everything_in_a_low_dock_can_be_scrolled_to() {
 }
 
 #[test]
+fn a_mode_opens_at_the_start_of_its_dock() {
+    let mut h = Harness::new();
+    h.size = egui::vec2(800.0, 500.0);
+    workspace(&mut h, false);
+    h.settle();
+    let first = h.control("Color").rect.top();
+    let dock = h.runtime.ui_regions()[3];
+    h.frame(vec![
+        egui::Event::PointerMoved(dock.center()),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -10.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        },
+    ]);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    h.settle();
+    let scrolled = h.control("Color").rect.top();
+    assert!(scrolled < first);
+    h.sculpt();
+    h.settle();
+    assert_eq!(h.control("Brush").rect.top(), first);
+    h.snapshot.edit_mode = EditMode::Paint;
+    h.settle();
+    assert_eq!(h.control("Color").rect.top(), scrolled, "where it was left");
+}
+
+#[test]
 fn tools_stay_in_reach_at_every_window_size() {
     let mut h = Harness::new();
     workspace(&mut h, true);
