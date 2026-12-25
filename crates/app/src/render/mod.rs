@@ -415,12 +415,15 @@ pub fn update_ui_texture(
     }
 
     // Capture and upload texture if dirty
+    // Its message still names this picture. Marking the whole store in the middle of a
+    // frame would let the painting tools compare all of theirs.
+    let images = images.bypass_change_detection();
     if let Some(capture_result) = frontend.backend.capture_if_dirty() {
         match capture_result {
             CaptureResult::Rgba(data, cap_width, cap_height) => {
                 // RGBA format (WebKit/Capture mode)
                 upload_texture_data(
-                    &mut images,
+                    images,
                     &ui_texture.handle,
                     data,
                     cap_width,
@@ -433,7 +436,7 @@ pub fn update_ui_texture(
                 // BGRA format (CEF mode) - unwrap Arc to get owned Vec
                 let bgra_data = Arc::try_unwrap(arc_data).unwrap_or_else(|arc| (*arc).clone());
                 upload_texture_data(
-                    &mut images,
+                    images,
                     &ui_texture.handle,
                     bgra_data,
                     cap_width,
