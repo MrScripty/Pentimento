@@ -43,6 +43,7 @@ mod tests {
                 .add_systems(Update, sync_bevy_messages);
             let context = egui::Context::default();
             context.all_styles_mut(|style| style.animation_time = 0.0);
+            context.enable_accesskit();
             Self {
                 app,
                 context,
@@ -74,22 +75,15 @@ mod tests {
         fn click(&mut self, label: &str) -> Vec<UiToBevy> {
             self.frame(vec![]);
             let (output, _) = self.frame(vec![]);
-            fn locate(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
-                match shape {
-                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
-                        Some(text.pos + text.galley.size() / 2.0)
-                    }
-                    egui::epaint::Shape::Vec(shapes) => {
-                        shapes.iter().find_map(|shape| locate(shape, label))
-                    }
-                    _ => None,
-                }
-            }
-            let position = output
-                .shapes
-                .iter()
-                .find_map(|shape| locate(&shape.shape, label))
-                .unwrap_or_else(|| panic!("Missing toolbar widget: {label}"));
+            // Found by the name that assistive technology reads.
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let found = tree.nodes.iter().find(|(_, node)| {
+                node.label() == Some(label) && node.role() != egui::accesskit::Role::Label
+            });
+            let bounds = found.and_then(|(_, node)| node.bounds());
+            let bounds = bounds.unwrap_or_else(|| panic!("Missing toolbar widget: {label}"));
+            let middle = [bounds.x0 + bounds.x1, bounds.y0 + bounds.y1];
+            let position = egui::pos2(middle[0] as f32 / 2.0, middle[1] as f32 / 2.0);
             self.frame(vec![egui::Event::PointerMoved(position)]);
             self.frame(vec![egui::Event::PointerButton {
                 pos: position,
@@ -121,7 +115,7 @@ mod tests {
             .world_mut()
             .resource_mut::<DepthViewSettings>()
             .enabled = true;
-        let commands = toolbar.click("Depth View");
+        let commands = toolbar.click("Toggle depth view");
         assert!(
             !commands
                 .iter()
@@ -139,9 +133,9 @@ mod tests {
     #[test]
     fn depth_toolbar_roundtrips_authoritative_scene_state() {
         let mut toolbar = ToolbarHarness::new();
-        for (label, enabled) in [("Depth View: Off", true), ("Depth View: On", false)] {
+        for enabled in [true, false] {
             let commands: Vec<_> = toolbar
-                .click(label)
+                .click("Toggle depth view")
                 .into_iter()
                 .filter(|command| matches!(command, UiToBevy::SetDepthView { .. }))
                 .collect();
@@ -181,7 +175,7 @@ mod tests {
             .world_mut()
             .resource_mut::<DepthViewSettings>()
             .enabled = true;
-        let commands = toolbar.click("Depth View: On");
+        let commands = toolbar.click("Toggle depth view");
         assert!(
             commands
                 .iter()

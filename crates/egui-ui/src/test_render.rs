@@ -53,7 +53,7 @@ impl Textures {
             let clip = clipped
                 .clip_rect
                 .intersect(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
-            for triangle in mesh.indices.chunks_exact(3) {
+            for triangle in mesh.indices.as_chunks::<3>().0 {
                 let mut v = [
                     mesh.vertices[triangle[0] as usize],
                     mesh.vertices[triangle[1] as usize],

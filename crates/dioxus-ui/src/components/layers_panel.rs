@@ -107,7 +107,7 @@ pub fn LayersPanel(props: LayersPanelProps) -> Element {
     let object = paint.target.uv_layers.as_ref().filter(|_| on_object);
     let receivers = object.map(|o| o.receivers.clone()).unwrap_or_default();
     let materials = if on_object {
-        state.materials.clone()
+        state.live.materials.clone()
     } else {
         Vec::new()
     };

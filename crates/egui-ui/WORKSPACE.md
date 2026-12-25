@@ -1,8 +1,8 @@
 # Native brush workspace
 
-The experimental egui frontend separates frequent brush controls, brush selection
-and layer editing into stable, visible areas. It still sends only existing IPC
-commands and renders accepted backend state.
+The egui frontend has the arrangement of the Svelte workspace, and is compared with it
+row by row in [README.md](README.md). It sends the same IPC commands and draws accepted
+backend state.
 
 **Evidence boundary:** the optional captures are UI-only CPU rasterizations of
 actual egui output with fixture snapshots. They do not render a Bevy scene and
@@ -10,27 +10,23 @@ do not qualify the full native app, GPU or physical stylus.
 
 ## Layout
 
-- Global toolbar: document menu, current mode, Add, camera reset and depth view.
-- Tool strip at the left: every paint or sculpt tool from the renderer's catalog,
-  grouped, with its hint and key.
-- Options bar above the viewport: what the chosen tool offers, such as size,
-  opacity, flow, blend mode, mirroring and steadying, plus Undo/Redo.
-- Right dock in Paint: the two colors, brushes with samples drawn by the paint
-  engine, brush dynamics, material, layers, and whole-layer operations.
-- Right dock in Sculpt: falloff, detail, mask, remeshing, filters and shading.
-- Layers are one list for canvases and objects. A row selects its layer and shows
-  or hides it; one editor below works on the acknowledged active layer. Stacks
-  scroll on their own instead of growing a form per layer.
-- Startup: visible Paint Canvas creation and mesh-selection/Ctrl+Tab guidance.
-  IPC does not expose a sculpt mode-entry command, so the UI does not fabricate
-  an entry button or inject synthetic keyboard events.
+- Toolbar: File, Edit and View menus at the left, the modes in the middle, and depth
+  view, camera reset and frame times at the right.
+- Tool strip at the left: every tool of the mode from the renderer's catalog, grouped,
+  with its hint and key.
+- Options above the view: what the chosen tool offers, work on whole layers, and
+  Undo/Redo. The line scrolls sideways on narrow windows.
+- Dock at the right: foldable sections of the mode. It scrolls as a whole; long shelves
+  and layer lists scroll by themselves.
+- Graph of a material or mask below the object, with an edge that sets its height.
+- Cards for operations and the gallery of materials at the upper right of the view, so
+  that their result stays visible.
 
-Canvas order is bottom-to-top in the snapshot and is reversed for presentation.
-UV snapshots are already top-to-bottom; move commands convert to owner indices.
-Saved-brush tiles choose a candidate; Use explicitly recalls it, and the current
-saved brush changes only after acknowledgement. Existing active-stroke,
-projection-preview, conflict, rename, modal and document lifecycle guards remain.
-Sculpt stroke history is not advertised as nondestructive authoring layers.
+Layers are one list for canvases and objects, from the top down. They are moved by
+dragging or with Alt and an arrow, and renamed in place with a double click or F2.
+Active-stroke, projection-preview, conflict, modal and document lifecycle guards hold
+the controls that the renderer would refuse. Sculpt stroke history is not advertised as
+nondestructive authoring layers.
 
 The layout follows concrete conventions from the official Krita manual:
 
@@ -50,12 +46,10 @@ Run the CPU widget suite:
 cargo test -p pentimento-egui-ui --lib --locked
 ```
 
-The suite runs actual egui frames and pointer/key interactions. In addition to
-existing lifecycle and history regressions it covers 640×720, 800×900 and
-1440×900 layouts, disjoint panel capture regions, visible primary controls,
-resize/repeated actions, real numeric toolbar keyboard edits with accepted-state
-reconciliation, authoritative selected-layer targeting and reorder
-indices, mode-entry guidance, owner locks, and bounded 200-layer/64-preset views.
+The suite runs actual egui frames and pointer/key interactions, and finds controls by
+their accessible names. It covers each section, 640×720, 800×900 and 1440×900 layouts,
+disjoint capture regions, scrolling, keyboard ownership, typed numbers with
+accepted-state reconciliation, owner locks, and views with 200 layers and 64 presets.
 It asserts typed dispatch and accepted state, not a substitute layer engine.
 Production native-controller/Scene tests are a separate integration gate.
 
@@ -67,8 +61,7 @@ PENTIMENTO_EGUI_EVIDENCE_DIR=/tmp/pentimento-egui-evidence \
   cargo test -p pentimento-egui-ui --lib capture_actual_egui_workspaces_when_requested
 ```
 
-This writes Paint, Sculpt and DirectUV wide/narrow PPM images outside the source
-checkout. The captures use deterministic fixture snapshots. The center is blank
+This writes PPM images of every mode, wide and narrow, outside the source checkout. The captures use deterministic fixture snapshots. The center is blank
 because no Bevy scene is rendered. They are UI layout evidence, not screenshots
 of a running Bevy app, physical GPU/stylus acceptance, or performance evidence.
 The optional renderer adds no Cargo dependency and is excluded from release

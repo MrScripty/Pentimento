@@ -3674,6 +3674,7 @@ fn egui_snapshot(f: &mut Fixture) -> pentimento_egui_ui::EguiUiSnapshot {
     }
     snapshot
 }
+const EGUI_WINDOW: [f32; 2] = [1000., 1800.];
 fn egui_frame(
     context: &pentimento_egui_ui::egui::Context,
     snapshot: &mut pentimento_egui_ui::EguiUiSnapshot,
@@ -3686,7 +3687,7 @@ fn egui_frame(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1000., 1800.),
+                EGUI_WINDOW.into(),
             )),
             events,
             ..default()
@@ -3702,6 +3703,31 @@ fn egui_frame(
     output.textures_delta.clear();
     (output, commands)
 }
+/// The middle of a control, found by the name that assistive technology reads.
+fn egui_control(
+    context: &pentimento_egui_ui::egui::Context,
+    snapshot: &mut pentimento_egui_ui::EguiUiSnapshot,
+    runtime: &mut pentimento_egui_ui::EguiUiRuntime,
+    name: &str,
+) -> pentimento_egui_ui::egui::Pos2 {
+    use pentimento_egui_ui::egui::{self, accesskit::Role};
+    context.enable_accesskit();
+    egui_frame(context, snapshot, runtime, vec![]);
+    let (output, _) = egui_frame(context, snapshot, runtime, vec![]);
+    let tree = output.platform_output.accesskit_update.unwrap();
+    let mut found = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .filter(|node| node.label() == Some(name) && node.role() != Role::Label)
+        .filter_map(|node| node.bounds())
+        // The options along the top go on beyond a small window.
+        .filter(|bounds| bounds.x1 <= EGUI_WINDOW[0] as f64);
+    let bounds = found.next();
+    let bounds = bounds.unwrap_or_else(|| panic!("missing egui widget: {name}"));
+    let middle = [(bounds.x0 + bounds.x1) / 2., (bounds.y0 + bounds.y1) / 2.];
+    egui::pos2(middle[0] as f32, middle[1] as f32)
+}
 fn egui_click(
     f: &mut Fixture,
     context: &pentimento_egui_ui::egui::Context,
@@ -3711,21 +3737,7 @@ fn egui_click(
 ) {
     use pentimento_egui_ui::egui;
     egui_frame(context, snapshot, runtime, vec![]);
-    let (output, _) = egui_frame(context, snapshot, runtime, vec![]);
-    fn position(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
-        match shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == label => {
-                Some(text.pos + text.galley.size() / 2.)
-            }
-            egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(|s| position(s, label)),
-            _ => None,
-        }
-    }
-    let pos = output
-        .shapes
-        .iter()
-        .find_map(|s| position(&s.shape, label))
-        .unwrap_or_else(|| panic!("missing egui widget: {label}"));
+    let pos = egui_control(context, snapshot, runtime, label);
     egui_frame(
         context,
         snapshot,
@@ -3757,6 +3769,17 @@ fn egui_click(
     crate::render::dispatch_ui_commands(f.app.world_mut(), commands);
     f.settle();
 }
+/// Chooses an entry of the Edit menu.
+fn egui_menu(
+    f: &mut Fixture,
+    context: &pentimento_egui_ui::egui::Context,
+    snapshot: &mut pentimento_egui_ui::EguiUiSnapshot,
+    runtime: &mut pentimento_egui_ui::EguiUiRuntime,
+    entry: &str,
+) {
+    egui_click(f, context, snapshot, runtime, "Edit");
+    egui_click(f, context, snapshot, runtime, entry);
+}
 #[test]
 fn egui_widgets_restore_real_directuv_pixels_and_redo_via_shared_backend() {
     let mut f = Fixture::new();
@@ -3774,11 +3797,11 @@ fn egui_widgets_restore_real_directuv_pixels_and_redo_via_shared_backend() {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert!(same(&before, &f.raw()));
     assert_eq!(counts(&f), (0, 1));
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert!(same(&accepted, &f.raw()));
     assert_eq!(counts(&f), (1, 0));
 }
@@ -3797,15 +3820,7 @@ fn egui_hex_color_reaches_real_directuv_stroke_and_history_restores_pixels() {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
-    let color = snapshot.paint.as_ref().unwrap().settings.color;
-    let [r, g, b] = [color[0], color[1], color[2]].map(egui::ecolor::gamma_u8_from_linear_f32);
-    egui_click(
-        &mut f,
-        &ctx,
-        &mut snapshot,
-        &mut runtime,
-        &format!("#{r:02x}{g:02x}{b:02x}"),
-    );
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Hex color");
     assert!(ctx.egui_wants_keyboard_input());
     let key = |key, modifiers| egui::Event::Key {
         key,
@@ -3848,10 +3863,10 @@ fn egui_hex_color_reaches_real_directuv_stroke_and_history_restores_pixels() {
     let painted = f.image();
     assert_ne!(painted, before, "must paint real mesh image pixels");
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert_eq!(f.image(), before);
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert_eq!(f.image(), painted);
     assert_eq!(counts(&f), (1, 0));
 }
@@ -3873,15 +3888,16 @@ fn egui_uv_mask_controls_roundtrip_actual_document_and_composited_image() {
     assert!(masked.layers[0].mask.is_some());
     let pixels_masked = f.image();
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert_eq!(f.layers(), before);
     assert_eq!(f.image(), pixels_before);
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert_eq!(f.layers(), masked);
     assert_eq!(f.image(), pixels_masked);
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Mask");
+    let mask = format!("Paint mask of {}", f.layers().layers[0].meta.name);
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, &mask);
     assert_eq!(
         f.layers().layers[0].meta.paint_target,
         painting::uv_layers::UvPaintTarget::Mask
@@ -3950,7 +3966,7 @@ fn egui_sculpt_settings_during_active_stroke_preserve_cancel_and_history_ownersh
     let mut snapshot = egui_snapshot(&mut f);
     assert!(snapshot.sculpt_history.active);
     // The panels lock during a stroke; commands from elsewhere still arrive.
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     let sculpt = |f: &mut Fixture, command| {
         crate::render::dispatch_ui_commands(f.app.world_mut(), [UiToBevy::SculptCommand(command)]);
         f.settle();
@@ -4029,7 +4045,8 @@ fn egui_widgets_select_and_remove_the_real_uv_mask() {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Mask");
+    let mask = format!("Paint mask of {}", f.layers().layers[0].meta.name);
+    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, &mask);
     assert_eq!(
         f.layers().layers[0].meta.paint_target,
         painting::uv_layers::UvPaintTarget::Mask
@@ -4104,47 +4121,14 @@ fn egui_actual_file_popup_captures_a_stationary_native_press() {
 
 // A real, initially unfocused TextEdit supplies the hit position. The native
 // batch still starts with block_keyboard=false: egui acknowledges focus later.
-fn egui_rename_field(f: &mut Fixture, direct: bool) -> pentimento_egui_ui::egui::Pos2 {
+fn egui_text_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
     use pentimento_egui_ui::egui;
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(f);
-    let name = if direct {
-        snapshot
-            .paint
-            .as_ref()
-            .unwrap()
-            .target
-            .uv_layers
-            .as_ref()
-            .unwrap()
-            .layers[0]
-            .name
-            .clone()
-    } else {
-        snapshot.layers[0].name.clone()
-    };
     egui_frame(&ctx, &mut snapshot, &mut runtime, vec![]);
-    let (output, _) = egui_frame(&ctx, &mut snapshot, &mut runtime, vec![]);
-    fn matching_text(shape: &egui::epaint::Shape, name: &str, points: &mut Vec<egui::Pos2>) {
-        match shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == name => {
-                points.push(text.pos + text.galley.size() / 2.);
-            }
-            egui::epaint::Shape::Vec(shapes) => {
-                for shape in shapes {
-                    matching_text(shape, name, points);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut points = Vec::new();
-    for shape in output.shapes {
-        matching_text(&shape.shape, &name, &mut points);
-    }
-    let point = *points.last().expect("actual layer rename TextEdit");
+    let point = egui_control(&ctx, &mut snapshot, &mut runtime, "Hex color");
     assert!(!ctx.egui_wants_keyboard_input());
     egui_frame(
         &ctx,
@@ -4220,7 +4204,7 @@ fn egui_fresh_field_history_case(direct: bool, prefix: bool, touch_field: bool) 
     };
     assert_eq!(history_count(&f), (1, 0));
     let accepted = if direct { f.image() } else { f.source() };
-    let point = egui_rename_field(&mut f, direct);
+    let point = egui_text_field(&mut f);
     let w = f.window;
     let mut events = Vec::new();
     if prefix {
@@ -4493,21 +4477,9 @@ fn egui_sculpt_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(f);
-    fn text(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
-        match shape {
-            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
-                Some(t.pos + t.galley.size() / 2.)
-            }
-            egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| text(s, label)),
-            _ => None,
-        }
-    }
-    let (output, _) = egui_frame(&ctx, &mut snapshot, &mut runtime, vec![]);
-    let point = output
-        .shapes
-        .iter()
-        .find_map(|s| text(&s.shape, "Brush name"))
-        .expect("actual Sculpt saved-brush TextEdit");
+    snapshot.saved_brushes.available = true;
+    egui_click(f, &ctx, &mut snapshot, &mut runtime, "Save this brush");
+    let point = egui_control(&ctx, &mut snapshot, &mut runtime, "Brush name");
     egui_frame(
         &ctx,
         &mut snapshot,
@@ -4541,11 +4513,20 @@ fn egui_sculpt_field(f: &mut Fixture) -> pentimento_egui_ui::egui::Pos2 {
         "real Sculpt TextEdit must gain focus"
     );
     let (output, _) = egui_frame(&ctx, &mut snapshot, &mut runtime, vec![]);
-    let point = output
-        .shapes
-        .iter()
-        .find_map(|s| text(&s.shape, "Sculpt keyboard regression"))
-        .expect("typed text must render in real Sculpt TextEdit");
+    fn shows(shape: &egui::epaint::Shape, typed: &str) -> bool {
+        match shape {
+            egui::epaint::Shape::Text(t) => t.galley.text() == typed,
+            egui::epaint::Shape::Vec(v) => v.iter().any(|s| shows(s, typed)),
+            _ => false,
+        }
+    }
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| shows(&s.shape, "Sculpt keyboard regression")),
+        "typed text must render in real Sculpt TextEdit"
+    );
     ctx.memory_mut(|m| {
         if let Some(id) = m.focused() {
             m.surrender_focus(id);

@@ -41,7 +41,8 @@ that owns resource setup, outbound message ingestion, and per-frame rendering.
   accepted-state commands; this adapter dispatches through the shared scene owner.
 - Every frame publishes actual egui panel and floating popup rectangles in window
   logical coordinates. Native forwarding latches a UI-origin press through release,
-  including a stationary press. Startup waits for egui's own layout, and document
+  including a stationary press. Keys reach the scene unless a field, a popup menu, the
+  graph editor or a control reached with F6 has the keyboard. Startup waits for egui's own layout, and document
   modals capture the whole viewport and block scene keyboard input.
 - CEF/Electron/Dioxus transport and geometry/history algorithms remain independently
   owned. A passing headless widget/controller test is not native renderer validation.

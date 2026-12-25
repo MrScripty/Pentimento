@@ -1,65 +1,72 @@
-use egui::{self, Vec2};
-use pentimento_ipc::{
-    AddObjectRequest, AmbientOcclusionSettings, CameraCommand, EditMode, LightingSettings,
-    PrimitiveType, ProjectCommand, UiToBevy,
+//! The arrangement: menus along the top, options below them, tools at the left, the
+//! dock at the right, a graph below the object, and what floats above all of that.
+use crate::{
+    asks::Asks,
+    egui::{self, Panel, Ui},
+    graph, modeling, notices, object, paint, sculpt,
+    state::{EguiUiRuntime, EguiUiSnapshot},
+    theme::{self, LINE, PANEL},
+    toolbar,
+    widgets::hint,
 };
+use pentimento_ipc::{EditMode, LookCommand, ProjectCommand, UiToBevy};
 
-use crate::state::{EguiUiRuntime, EguiUiSnapshot};
-
-const SIDE_PANEL_WIDTH: f32 = 310.0;
-const TOOL_STRIP_WIDTH: f32 = 76.0;
-const WINDOW_PADDING: f32 = 12.0;
-const ADD_MENU_DEFAULT_X: f32 = 24.0;
-const ADD_MENU_DEFAULT_Y: f32 = 72.0;
+const OPTIONS_HEIGHT: f32 = 40.0;
+const STRIP_WIDTH: f32 = 44.0;
+const DOCK_WIDTH: f32 = 304.0;
 
 pub fn show_root_ui(
     ctx: &egui::Context,
     snapshot: &mut EguiUiSnapshot,
     runtime: &mut EguiUiRuntime,
 ) -> Vec<UiToBevy> {
-    runtime.sync_from_snapshot(snapshot);
+    let mut asks = Asks::default();
+    runtime.start_frame(ctx, snapshot, &mut asks);
+    keyboard(ctx, runtime);
 
-    let mut commands = Vec::new();
-    if !runtime.depth_view_state_requested {
-        commands.push(UiToBevy::GetDepthViewState);
-        runtime.depth_view_state_requested = true;
-    }
-    runtime.ui_regions.clear();
-    if runtime.last_mode != Some(snapshot.edit_mode) {
-        commands.push(UiToBevy::RequestBrushState);
-        runtime.last_mode = Some(snapshot.edit_mode);
-    }
-    if !runtime.project_requested {
-        commands.push(UiToBevy::ProjectCommand(ProjectCommand::GetState));
-        runtime.project_requested = true;
-    }
-
-    // bevy_egui owns the frame. Panels share one viewport Ui so the side
-    // panel occupies the space remaining below the toolbar.
-    let mut viewport_ui = egui::Ui::new(
+    let state = &*snapshot;
+    // bevy_egui owns the frame. Panels share one viewport Ui, and each takes its part
+    // of what the ones before it left.
+    let mut ui = Ui::new(
         ctx.clone(),
         egui::Id::new("pentimento_viewport"),
         egui::UiBuilder::new()
             .layer_id(egui::LayerId::background())
             .max_rect(ctx.viewport_rect()),
     );
-    draw_top_panel(&mut viewport_ui, snapshot, runtime, &mut commands);
-    if snapshot.edit_mode != EditMode::None {
-        draw_context_toolbar(&mut viewport_ui, snapshot, runtime, &mut commands);
-        draw_tool_strip(&mut viewport_ui, snapshot, runtime, &mut commands);
+    let bar = Panel::top("toolbar")
+        .exact_size(toolbar::HEIGHT)
+        .frame(egui::Frame::NONE.fill(theme::TOOLBAR));
+    region(bar, &mut ui, runtime, |ui, runtime| {
+        toolbar::show(ui, state, runtime, &mut asks)
+    });
+    if state.edit_mode != EditMode::None {
+        workspace(&mut ui, state, runtime, &mut asks);
+    } else {
+        dock(&mut ui, runtime, |ui, runtime| {
+            object::show(ui, state, runtime, &mut asks)
+        });
     }
-    draw_side_panel(&mut viewport_ui, snapshot, runtime, &mut commands);
-    draw_add_object_menu(ctx, snapshot, runtime, &mut commands);
+    // What is left shows the scene.
+    let scene = ui.available_rect_before_wrap();
+    if state.edit_mode == EditMode::Paint {
+        paint::cards(ctx, scene, state, runtime, &mut asks);
+    }
+    if state.edit_mode == EditMode::MeshEdit {
+        modeling::menu(ctx, state, runtime, &mut asks);
+    }
+    crate::add_menu::show(ctx, state, runtime, &mut asks);
+    let dismissed = notices::show(ctx, state, runtime);
+    crate::file_dialog::show(ctx, state, runtime, &mut asks);
 
-    crate::project_dialog::show(ctx, snapshot, runtime, &mut commands);
     if runtime.modal_open() {
         runtime.ui_regions.push(ctx.viewport_rect());
     }
-    // Menus and color-picker popups can extend beyond the fixed panels.
-    // Include their actual areas in the same native hit-test contract.
+    // Menus and cards extend beyond the fixed panels. Include their actual areas in the
+    // same native hit-test contract.
     let floating = ctx.memory(|memory| {
-        memory
-            .areas()
+        let areas = memory.areas();
+        areas
             .visible_layer_ids()
             .into_iter()
             .filter(|layer| matches!(layer.order, egui::Order::Middle | egui::Order::Foreground))
@@ -67,325 +74,218 @@ pub fn show_root_ui(
             .collect::<Vec<_>>()
     });
     runtime.ui_regions.extend(floating);
-    commands
-}
-
-fn draw_top_panel(
-    viewport_ui: &mut egui::Ui,
-    snapshot: &EguiUiSnapshot,
-    runtime: &mut EguiUiRuntime,
-    commands: &mut Vec<UiToBevy>,
-) {
-    let panel = egui::Panel::top("egui_toolbar")
-        .resizable(false)
-        .show(viewport_ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Pentimento");
-                crate::project_dialog::toolbar(ui, snapshot, runtime, commands);
-                ui.separator();
-                mode_switcher(ui, snapshot, commands);
-                ui.separator();
-                if ui.button("Add").clicked() {
-                    runtime.add_object_menu_open = true;
-                }
-                if ui
-                    .button("Frame Object")
-                    .on_hover_text("Show the whole object. Shortcut: . (period)")
-                    .clicked()
-                {
-                    commands.push(UiToBevy::CameraCommand(CameraCommand::Frame));
-                }
-                if ui.button("Reset Camera").clicked() {
-                    commands.push(UiToBevy::CameraCommand(CameraCommand::Reset));
-                }
-                let depth_label = if !snapshot.depth_view_available {
-                    "Depth View"
-                } else if snapshot.depth_view_enabled {
-                    "Depth View: On"
-                } else {
-                    "Depth View: Off"
-                };
-                let depth_response = ui.add_enabled(
-                    snapshot.depth_view_available,
-                    egui::Button::new(depth_label).selected(snapshot.depth_view_enabled),
-                );
-                if depth_response.clicked() {
-                    commands.push(UiToBevy::SetDepthView {
-                        enabled: !snapshot.depth_view_enabled,
-                    });
-                }
-                if let Some(reason) = snapshot.depth_view_reason.as_deref() {
-                    depth_response.on_disabled_hover_text(reason);
-                    ui.label(reason);
-                } else if !snapshot.depth_view_available {
-                    ui.label("Depth view is unavailable.");
-                }
-            });
-        });
-    runtime.ui_regions.push(panel.response.rect);
-}
-
-fn draw_context_toolbar(
-    viewport_ui: &mut egui::Ui,
-    snapshot: &EguiUiSnapshot,
-    runtime: &mut EguiUiRuntime,
-    commands: &mut Vec<UiToBevy>,
-) {
-    let panel = egui::Panel::top("brush_options_toolbar")
-        .resizable(false)
-        .show(viewport_ui, |ui| match snapshot.edit_mode {
-            EditMode::Paint => crate::paint_panel::toolbar(ui, snapshot, commands),
-            EditMode::Sculpt => crate::sculpt_panel::toolbar(ui, snapshot, commands),
-            EditMode::MeshEdit => crate::modeling_panel::toolbar(ui, snapshot, commands),
-            _ => {}
-        });
-    runtime.ui_regions.push(panel.response.rect);
-}
-
-fn draw_tool_strip(
-    viewport_ui: &mut egui::Ui,
-    snapshot: &EguiUiSnapshot,
-    runtime: &mut EguiUiRuntime,
-    commands: &mut Vec<UiToBevy>,
-) {
-    let response = egui::Panel::left("tool_strip")
-        .exact_size(TOOL_STRIP_WIDTH)
-        .resizable(false)
-        .show(viewport_ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("tool_strip_scroll")
-                .show(ui, |ui| match snapshot.edit_mode {
-                    EditMode::Paint => crate::paint_panel::strip(ui, snapshot, commands),
-                    EditMode::Sculpt => crate::sculpt_panel::strip(ui, snapshot, commands),
-                    EditMode::MeshEdit => crate::modeling_panel::strip(ui, snapshot, commands),
-                    _ => {}
-                });
-        });
-    runtime.ui_regions.push(response.response.rect);
-}
-
-fn draw_side_panel(
-    viewport_ui: &mut egui::Ui,
-    snapshot: &EguiUiSnapshot,
-    runtime: &mut EguiUiRuntime,
-    commands: &mut Vec<UiToBevy>,
-) {
-    let panel = egui::Panel::right("egui_side_panel")
-        .resizable(false)
-        .exact_size(SIDE_PANEL_WIDTH.min(viewport_ui.available_width() * 0.48))
-        .show(viewport_ui, |ui| {
-            ui.add_space(WINDOW_PADDING);
-            egui::ScrollArea::vertical()
-                .id_salt("properties_scroll")
-                .show(ui, |ui| {
-                    match snapshot.edit_mode {
-                        EditMode::Paint => {
-                            crate::paint_panel::show(ui, snapshot, runtime, commands)
-                        }
-                        EditMode::Sculpt => {
-                            crate::sculpt_panel::show(ui, snapshot, runtime, commands)
-                        }
-                        EditMode::MeshEdit => crate::modeling_panel::show(ui, snapshot, commands),
-                        _ => draw_scene_panel(ui, runtime, commands),
-                    }
-                    // Painting shows its own refusals beside the controls.
-                    let shown = snapshot
-                        .paint
-                        .as_ref()
-                        .filter(|_| snapshot.edit_mode == EditMode::Paint);
-                    let shown = shown.and_then(|p| p.target.notice.as_ref());
-                    if let Some(error) = snapshot.error.as_ref().filter(|e| Some(*e) != shown) {
-                        ui.colored_label(egui::Color32::LIGHT_RED, error);
-                    }
-                });
-        });
-    runtime.ui_regions.push(panel.response.rect);
-}
-
-fn draw_scene_panel(ui: &mut egui::Ui, runtime: &mut EguiUiRuntime, commands: &mut Vec<UiToBevy>) {
-    ui.heading("Create & edit");
-    if ui.button("Paint Canvas").clicked() {
-        commands.push(UiToBevy::AddPaintCanvas(
-            pentimento_ipc::AddPaintCanvasRequest {
-                width: None,
-                height: None,
-            },
-        ));
+    if dismissed {
+        snapshot.error = None;
     }
-    ui.small("Creates a flat canvas to paint on and project onto objects.");
-    ui.separator();
-    ui.strong("Paint in 3D");
-    ui.label("Choose Paint above, then brush directly on any object.");
-    ui.small("Shortcut: Shift+Tab");
-    ui.separator();
-    ui.strong("Sculpt a mesh");
-    ui.label("Click an object to select it, then choose Sculpt above.");
-    ui.small("Shortcut: Ctrl+Tab. Tab toggles mesh editing for the selected object.");
-    ui.separator();
-    ui.strong("Add Object");
-    ui.horizontal_wrapped(|ui| {
-        let _ = primitive_buttons(ui, commands);
-    });
+    asks.finish(&mut snapshot.live, ctx.input(|i| i.time))
+}
 
-    ui.add_space(WINDOW_PADDING);
-
-    ui.collapsing("Lighting", |ui| {
-        let mut changed = false;
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.time_of_day, 0.0..=24.0).text("Time"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.cloudiness, 0.0..=100.0).text("Clouds"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.moon_phase_percent, 0.0..=100.0).text("Moon"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.azimuth_angle, 0.0..=360.0).text("Azimuth"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.pollution_percent, 0.0..=100.0).text("Pollution"))
-            .changed();
-
-        if changed {
-            commands.push(UiToBevy::UpdateLighting(LightingSettings {
-                time_of_day: runtime.time_of_day,
-                cloudiness: runtime.cloudiness / 100.0,
-                moon_phase: runtime.moon_phase_percent / 100.0,
-                azimuth_angle: runtime.azimuth_angle,
-                pollution: runtime.pollution_percent / 100.0,
-                ..LightingSettings::default()
-            }));
-        }
-    });
-
-    ui.add_space(WINDOW_PADDING);
-
-    ui.collapsing("Ambient Occlusion", |ui| {
-        let mut changed = ui.checkbox(&mut runtime.ao_enabled, "Enabled").changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.ao_quality_level, 0..=3).text("Quality"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut runtime.ao_thickness, 0.0625..=4.0).text("Thickness"))
-            .changed();
-
-        if changed {
-            commands.push(UiToBevy::UpdateAmbientOcclusion(AmbientOcclusionSettings {
-                enabled: runtime.ao_enabled,
-                quality_level: runtime.ao_quality_level,
-                constant_object_thickness: runtime.ao_thickness,
-            }));
+/// Tab belongs to the scene as long as no control has the keyboard: the renderer enters
+/// and leaves mesh editing with it. F6 brings the keyboard to the controls, from where
+/// Tab goes on and Escape leads back.
+fn keyboard(ctx: &egui::Context, runtime: &EguiUiRuntime) {
+    let wanted = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F6));
+    ctx.memory_mut(|memory| {
+        if memory.focused().is_none() {
+            if wanted {
+                memory.move_focus(egui::FocusDirection::Next);
+            } else if !runtime.modal_open() {
+                memory.move_focus(egui::FocusDirection::None);
+            }
         }
     });
 }
 
-fn draw_add_object_menu(
-    ctx: &egui::Context,
-    snapshot: &EguiUiSnapshot,
+/// Adds a panel and remembers that strokes do not start on it.
+fn region(
+    panel: Panel,
+    ui: &mut Ui,
     runtime: &mut EguiUiRuntime,
-    commands: &mut Vec<UiToBevy>,
+    contents: impl FnOnce(&mut Ui, &mut EguiUiRuntime),
 ) {
-    if !runtime.add_object_menu_open {
+    let shown = panel
+        .resizable(false)
+        .show_separator_line(true)
+        .show(ui, |ui| contents(ui, runtime));
+    runtime.ui_regions.push(shown.response.rect);
+}
+
+fn dock(
+    ui: &mut Ui,
+    runtime: &mut EguiUiRuntime,
+    contents: impl FnOnce(&mut Ui, &mut EguiUiRuntime),
+) {
+    let width = DOCK_WIDTH.min(ui.available_width() * 0.6);
+    let panel = Panel::right("dock")
+        .exact_size(width)
+        .frame(egui::Frame::NONE.fill(PANEL));
+    region(panel, ui, runtime, |ui, runtime| {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                contents(ui, runtime);
+            });
+    });
+}
+
+fn workspace(ui: &mut Ui, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime, asks: &mut Asks) {
+    let mode = state.edit_mode;
+    let ready = match mode {
+        EditMode::Paint => state.paint.is_some(),
+        EditMode::Sculpt => state.sculpt.is_some(),
+        _ => state.mesh_edit_active,
+    };
+    let options = Panel::top("tool options")
+        .exact_size(OPTIONS_HEIGHT)
+        .frame(egui::Frame::NONE.fill(PANEL));
+    region(options, ui, runtime, |ui, runtime| {
+        options_line(ui, |ui| match mode {
+            _ if !ready => {
+                let missing = mode == EditMode::Sculpt && state.sculpt_received;
+                hint(
+                    ui,
+                    if missing {
+                        "This build has no sculpting engine."
+                    } else {
+                        "Waiting for the renderer."
+                    },
+                );
+            }
+            EditMode::Paint => paint::options(ui, state, runtime, asks),
+            EditMode::Sculpt => sculpt::options(ui, state, runtime, asks),
+            _ => modeling::options(ui, state, asks),
+        });
+    });
+    if !ready {
         return;
     }
+    let strip = Panel::left("tool strip")
+        .exact_size(STRIP_WIDTH)
+        .frame(egui::Frame::NONE.fill(PANEL));
+    region(strip, ui, runtime, |ui, _| match mode {
+        EditMode::Paint => paint::strip(ui, state, asks),
+        EditMode::Sculpt => sculpt::strip(ui, state, asks),
+        _ => modeling::strip(ui, state, asks),
+    });
+    dock(ui, runtime, |ui, runtime| match mode {
+        EditMode::Paint => paint::dock(ui, state, runtime, asks),
+        EditMode::Sculpt => sculpt::dock(ui, state, runtime, asks),
+        _ => modeling::dock(ui, state, asks),
+    });
+    if mode == EditMode::Paint {
+        graph::pane(ui, state, runtime, asks);
+    }
+}
 
-    let position = snapshot.add_menu_position;
-    let position = egui::pos2(
-        if position.0 == 0.0 {
-            ADD_MENU_DEFAULT_X
-        } else {
-            position.0
-        },
-        if position.1 == 0.0 {
-            ADD_MENU_DEFAULT_Y
-        } else {
-            position.1
-        },
-    );
+/// One line of controls that scrolls sideways when the window is too narrow.
+fn options_line(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let width = ui.available_width();
+    egui::ScrollArea::horizontal()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            let line = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(egui::vec2(width, OPTIONS_HEIGHT), line, |ui| {
+                ui.set_min_height(OPTIONS_HEIGHT);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_space(10.0);
+                contents(ui);
+                ui.add_space(8.0);
+            });
+        });
+}
 
-    let mut open = runtime.add_object_menu_open;
-    let mut should_close_menu = false;
-    let response = egui::Window::new("Add Object")
-        .default_pos(position)
-        .default_size(Vec2::new(180.0, 220.0))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            should_close_menu |= primitive_buttons(ui, commands);
+/// Pushes what follows in a line of options to its right end. `width` is what comes.
+pub(crate) fn spring(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with(name);
+    let width: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let gap = ui.spacing().item_spacing.x;
+    let free = ui.max_rect().right() - ui.cursor().left() - width - gap - 12.0;
+    ui.add_space(free.max(0.0));
+    let line = egui::Layout::left_to_right(egui::Align::Center);
+    let shown = ui.with_layout(line, contents);
+    let now = shown.response.rect.width();
+    if (now - width).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, now));
+        ui.ctx().request_repaint();
+    }
+}
 
-            ui.separator();
-
-            if ui.button("Paint Canvas").clicked() {
-                commands.push(UiToBevy::AddPaintCanvas(
-                    pentimento_ipc::AddPaintCanvasRequest {
-                        width: None,
-                        height: None,
-                    },
-                ));
-                should_close_menu = true;
+/// The names of the tools, as buttons in groups.
+pub(crate) struct Tool<'a, T> {
+    pub(crate) tool: T,
+    pub(crate) label: &'a str,
+    pub(crate) hint: &'a str,
+    pub(crate) key: Option<&'a str>,
+    pub(crate) icon: &'a str,
+    /// Tools of the same group stand together.
+    pub(crate) group: u8,
+}
+pub(crate) fn tool_strip<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    enabled: bool,
+    tools: &[Tool<T>],
+) -> Option<T> {
+    let mut chosen = None;
+    // Lower buttons on low windows, so that few have to be scrolled to.
+    let height = if ui.ctx().content_rect().height() <= 780.0 {
+        27.0
+    } else {
+        32.0
+    };
+    egui::ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add_space(4.0);
+            let mut group = None;
+            for tool in tools {
+                if group.is_some_and(|g| g != tool.group) {
+                    let (_, rect) = ui.allocate_space(egui::vec2(STRIP_WIDTH, 7.0));
+                    let line = egui::Stroke::new(1.0, LINE);
+                    ui.painter().hline(rect.x_range(), rect.center().y, line);
+                }
+                group = Some(tool.group);
+                ui.horizontal(|ui| {
+                    ui.add_space(5.0);
+                    let tip = crate::widgets::Tip::new(tool.label)
+                        .key(tool.key.unwrap_or_default())
+                        .hint(tool.hint);
+                    let on = tool.tool == current;
+                    let button = crate::widgets::IconButton::of(tool.icon, tool.label)
+                        .on(on)
+                        .enabled(enabled)
+                        .size(34.0, height, 22.0)
+                        .tip(tip);
+                    if button.clicked(ui) && !on {
+                        chosen = Some(tool.tool);
+                    }
+                });
             }
         });
-
-    if let Some(response) = response {
-        runtime.ui_regions.push(response.response.rect);
-    }
-    runtime.add_object_menu_open = open && !should_close_menu;
+    chosen
 }
 
-fn primitive_buttons(ui: &mut egui::Ui, commands: &mut Vec<UiToBevy>) -> bool {
-    let mut activated = false;
-
-    for primitive in [
-        PrimitiveType::Cube,
-        PrimitiveType::Sphere,
-        PrimitiveType::Cylinder,
-        PrimitiveType::Plane,
-        PrimitiveType::Torus,
-        PrimitiveType::Cone,
-        PrimitiveType::Capsule,
-    ] {
-        if ui.button(format!("{primitive:?}")).clicked() {
-            commands.push(UiToBevy::AddObject(AddObjectRequest {
-                primitive_type: primitive,
-                position: None,
-                name: None,
-            }));
-            activated = true;
+impl EguiUiRuntime {
+    /// Asks once for what is only sent on request, and follows what the renderer did.
+    fn start_frame(&mut self, ctx: &egui::Context, snapshot: &mut EguiUiSnapshot, asks: &mut Asks) {
+        if !self.started {
+            theme::apply(ctx);
+            asks.send(UiToBevy::GetDepthViewState);
+            asks.look(LookCommand::GetState);
+            asks.send(UiToBevy::ProjectCommand(ProjectCommand::GetState));
+            self.started = true;
         }
-    }
-
-    activated
-}
-
-fn mode_switcher(ui: &mut egui::Ui, snapshot: &EguiUiSnapshot, commands: &mut Vec<UiToBevy>) {
-    for (mode, label, hint) in [
-        (EditMode::None, "Object", "Select, move and add objects"),
-        (
-            EditMode::Paint,
-            "Paint",
-            "Paint on objects or a canvas (Shift+Tab)",
-        ),
-        (
-            EditMode::Sculpt,
-            "Sculpt",
-            "Shape the selected object (Ctrl+Tab)",
-        ),
-        (
-            EditMode::MeshEdit,
-            "Edit mesh",
-            "Model the selected object from vertices, edges and faces (Tab)",
-        ),
-    ] {
-        let selected = snapshot.edit_mode == mode;
-        if ui
-            .selectable_label(selected, label)
-            .on_hover_text(hint)
-            .clicked()
-            && !selected
-        {
-            commands.push(UiToBevy::SetEditMode { mode });
+        if self.last_mode != Some(snapshot.edit_mode) {
+            asks.send(UiToBevy::RequestBrushState);
+        }
+        self.sync_from_snapshot(ctx, snapshot);
+        self.last_mode = Some(snapshot.edit_mode);
+        self.ui_regions.clear();
+        if snapshot.live.editing().is_some() && snapshot.edit_mode != EditMode::Paint {
+            asks.close_graph();
         }
     }
 }

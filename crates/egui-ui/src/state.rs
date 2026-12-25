@@ -1,61 +1,33 @@
+use crate::{
+    add_menu::AddMenu, brushes::BrushNames, file_dialog::FileDialog, graph::Editor,
+    modeling::OpenMenu, notices, object::Object, paint::Paint, pictures::Pictures, sculpt::Sculpt,
+};
 use pentimento_frontend_core::{NativeUiState, apply_native_ui_message};
 use pentimento_ipc::{BevyToUi, EditMode};
 
 pub type EguiUiSnapshot = NativeUiState;
 
-/// UI-local state owned by the egui presentation layer.
-#[derive(Debug, Clone)]
+/// UI-local state owned by the egui presentation layer: what is open, typed or chosen
+/// but not sent. Everything else is in the snapshot.
+#[derive(Default)]
 pub struct EguiUiRuntime {
-    pub(crate) depth_view_state_requested: bool,
-    pub add_object_menu_open: bool,
-    pub time_of_day: f32,
-    pub cloudiness: f32,
-    pub moon_phase_percent: f32,
-    pub azimuth_angle: f32,
-    pub pollution_percent: f32,
-    pub ao_enabled: bool,
-    pub ao_quality_level: u8,
-    pub ao_thickness: f32,
+    /// The look is set up, and the first questions are sent.
+    pub(crate) started: bool,
     pub(crate) last_mode: Option<EditMode>,
-    pub(crate) paint_hex_color: Option<([f32; 3], String)>,
-    pub(crate) brush_name: String,
-    /// Layer being renamed, its accepted name and the edited one.
-    layer_name: Option<((bool, u32), String, String)>,
-    pub(crate) paint_operation: crate::paint_operations::Draft,
-    pub(crate) sculpt_operation: crate::sculpt_panel::Draft,
-    pub(crate) samples: crate::brush_panel::Samples,
-    pub(crate) project_dialog: Option<crate::project_dialog::ProjectDialog>,
-    pub(crate) project_requested: bool,
+    pub(crate) add_menu: Option<AddMenu>,
+    pub(crate) file_dialog: Option<FileDialog>,
+    /// The desktop is known to have no file chooser.
+    pub(crate) no_file_chooser: bool,
+    pub(crate) receipt: notices::ShownReceipt,
+    pub(crate) brush_names: BrushNames,
+    pub(crate) pictures: Pictures,
+    pub(crate) object: Object,
+    pub(crate) paint: Paint,
+    pub(crate) sculpt: Sculpt,
+    pub(crate) graph: Editor,
+    pub(crate) model_menu: Option<OpenMenu>,
     pub(crate) ui_regions: Vec<egui::Rect>,
     last_generation: Option<String>,
-}
-
-impl Default for EguiUiRuntime {
-    fn default() -> Self {
-        Self {
-            depth_view_state_requested: false,
-            add_object_menu_open: false,
-            time_of_day: 12.0,
-            cloudiness: 0.0,
-            moon_phase_percent: 50.0,
-            azimuth_angle: 0.0,
-            pollution_percent: 0.0,
-            ao_enabled: false,
-            ao_quality_level: 2,
-            ao_thickness: 0.25,
-            last_mode: None,
-            paint_hex_color: None,
-            brush_name: String::new(),
-            layer_name: None,
-            paint_operation: Default::default(),
-            sculpt_operation: Default::default(),
-            samples: Default::default(),
-            project_dialog: None,
-            project_requested: false,
-            ui_regions: Vec::new(),
-            last_generation: None,
-        }
-    }
 }
 
 impl EguiUiRuntime {
@@ -63,36 +35,30 @@ impl EguiUiRuntime {
     pub fn ui_regions(&self) -> &[egui::Rect] {
         &self.ui_regions
     }
+    /// Something waits for an answer, and the scene takes no input until then.
     pub fn modal_open(&self) -> bool {
-        self.project_dialog.is_some()
+        self.file_dialog.is_some() || self.add_menu.is_some()
     }
 
-    /// Text of the name field of a layer. It starts over when the renderer
-    /// reports another name or another layer is chosen.
-    pub(crate) fn layer_name_draft(&mut self, layer: (bool, u32), name: &str) -> &mut String {
-        let known = self
-            .layer_name
-            .as_ref()
-            .is_some_and(|(of, accepted, _)| *of == layer && accepted == name);
-        if !known {
-            self.layer_name = None;
+    /// Forgets what belongs to a project or mode that is gone.
+    pub(crate) fn sync_from_snapshot(
+        &mut self,
+        ctx: &egui::Context,
+        snapshot: &mut EguiUiSnapshot,
+    ) {
+        let another = self.last_generation.as_ref() != Some(&snapshot.project.generation);
+        if another || self.last_mode != Some(snapshot.edit_mode) {
+            self.brush_names = Default::default();
+            self.paint.leave();
+            self.sculpt = Default::default();
+            self.graph.leave();
         }
-        let start = || (layer, name.to_owned(), name.to_owned());
-        &mut self.layer_name.get_or_insert_with(start).2
-    }
-
-    pub fn sync_from_snapshot(&mut self, snapshot: &mut EguiUiSnapshot) {
-        if self.last_generation.as_ref() != Some(&snapshot.project.generation) {
-            self.layer_name = None;
-            self.paint_hex_color = None;
+        self.pictures.next_pass();
+        if another {
             self.last_generation = Some(snapshot.project.generation.clone());
         }
-        if self.last_mode != Some(snapshot.edit_mode) {
-            self.paint_hex_color = None;
-        }
-        if snapshot.show_add_menu {
-            self.add_object_menu_open = true;
-            snapshot.show_add_menu = false;
+        if std::mem::take(&mut snapshot.show_add_menu) {
+            self.add_menu = Some(AddMenu::open(ctx, snapshot.add_menu_position));
         }
     }
 }
