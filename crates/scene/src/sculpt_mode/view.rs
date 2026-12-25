@@ -185,10 +185,12 @@ pub(super) fn render_sculpt_brush_gizmo(
         camera,
         camera_transform,
         transform,
+        displacement: sculpting_data.displacement.as_deref(),
     };
-    let Some((world_pos, world_normal)) = view.hit(cursor, mesh) else {
+    let Some(hit) = view.hit(cursor, mesh) else {
         return;
     };
+    let (world_pos, world_normal) = (hit.seen, hit.normal);
 
     // The brush is a sphere in mesh space: draw it there, so a scaled object shows
     // the area that is really affected.

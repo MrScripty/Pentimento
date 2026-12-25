@@ -28,6 +28,22 @@ pub struct ModelPolygons {
 }
 
 impl ModelPolygons {
+    /// The polygons as they were when the asset was made from them.
+    #[cfg(all(test, feature = "mesh_painting"))]
+    pub(crate) fn mesh(&self) -> &PolyMesh {
+        &self.mesh
+    }
+
+    /// Give an object the polygons it would be edited with.
+    #[cfg(all(test, feature = "mesh_painting"))]
+    pub(crate) fn give(world: &mut World, entity: Entity) {
+        let mesh = open(world, entity).unwrap();
+        let handle = world.get::<Mesh3d>(entity).unwrap().0.clone();
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
+        let own = Self::show(mesh, &mut meshes.get_mut(&handle).unwrap());
+        world.entity_mut(entity).insert(own);
+    }
+
     /// The polygons, unless something else changed the asset since.
     pub fn current(&self, asset: &Mesh) -> Option<&PolyMesh> {
         (crate::surface_cache::fingerprint(asset) == self.asset).then_some(&self.mesh)

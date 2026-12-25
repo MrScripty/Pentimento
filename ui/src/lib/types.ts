@@ -69,7 +69,8 @@ export type BevyToUi =
     | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
     | { type: 'ModelingStateChanged'; data: ModelingState }
     | { type: 'FileChosen'; data: FileChoice }
-    | { type: 'LookStateChanged'; data: LookState };
+    | { type: 'LookStateChanged'; data: LookState }
+    | { type: 'PaintedHeightChanged'; data: { object: PaintedHeightInfo | null } };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];
@@ -105,7 +106,8 @@ export type UiToBevy =
     | { type: 'Modeling'; data: ModelingCommand }
     | { type: 'ModelCommand'; data: ModelCommand }
     | { type: 'ChooseFile'; data: { purpose: FileUse; current: string } }
-    | { type: 'LookCommand'; data: LookCommand };
+    | { type: 'LookCommand'; data: LookCommand }
+    | { type: 'PaintedHeight'; data: PaintedHeightCommand };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -648,6 +650,7 @@ export interface SculptBrushSettings {
     detail: SculptDetail;
     shading: SculptShading;
     wireframe: boolean;
+    painted_height: boolean;
 }
 export interface SculptHistoryState { undo_strokes: number; redo_strokes: number; active: boolean; notice: string | null }
 export type SculptCommand =
@@ -671,10 +674,27 @@ export type SculptCommand =
     | { SetDetail: { detail: SculptDetail } }
     | { SetShading: { shading: SculptShading } }
     | { SetWireframe: { visible: boolean } }
+    | { SetPaintedHeight: { visible: boolean } }
     | 'ResetTool'
     | { Operation: { operation: SculptOperation } }
     | { Flow: { command: SculptFlowCommand } }
     | { Level: { change: SculptLevelChange } };
+
+// Height painted on the object being sculpted or painted, or on the only selected one.
+export type PaintedHeightView = 'Hidden' | 'Relief' | 'Displaced';
+export interface PaintedHeightSettings { view: PaintedHeightView; amount: number; finer: boolean }
+export type PaintedHeightCommand =
+    | 'GetState'
+    | { Set: PaintedHeightSettings }
+    | { Bake: { splits: number; keep_height: boolean } };
+export interface PaintedHeightInfo {
+    object: string; settings: PaintedHeightSettings; painted: boolean;
+    /** Triangles after splitting every one in four no, one, two or more times. */
+    faces: number[];
+    /** The place in `faces` that resolves the details of the texture. */
+    detailed: number;
+    shown_faces: number | null; busy: string | null;
+}
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }

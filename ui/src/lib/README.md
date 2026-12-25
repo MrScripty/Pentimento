@@ -10,6 +10,7 @@ This directory contains the browser-side interop layer and reusable primitives t
 | `types.ts` | TypeScript mirror of the active Rust IPC contract. |
 | `studio.svelte.ts` | The renderer's last report on brushes, tools and layers, and the commands that change them. |
 | `look.svelte.ts` | The renderer's last report on lights, surroundings, camera and materials. |
+| `painted-height.svelte.ts` | How the current object shows its painted height, and what baking it would make. |
 | `files.svelte.ts` | The open file dialog and what the renderer reported about the project. |
 | `live-layer.svelte.ts` | The active layer's material and masks, with edits that show before they are reported. |
 | `layers.ts` | One layer model for canvases and objects. |

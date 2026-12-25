@@ -11,6 +11,17 @@ use std::collections::BTreeMap;
 pub(crate) struct Moved(BTreeMap<ChunkId, Vec<bool>>);
 
 impl Moved {
+    /// Every vertex.
+    #[cfg(feature = "bevy")]
+    pub fn all(mesh: &ChunkedMesh) -> Self {
+        let chunks = mesh.chunks.values();
+        Self(
+            chunks
+                .map(|c| (c.id, vec![true; c.vertex_count()]))
+                .collect(),
+        )
+    }
+
     /// Add vertices of a chunk. Other copies of them must be added as well.
     pub fn add(
         &mut self,

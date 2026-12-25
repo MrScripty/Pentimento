@@ -11,6 +11,7 @@ use super::overlay::Overlay;
 use super::session::Session;
 use super::view::Sighting;
 use super::{MeshEditState, ModelDisplay};
+use crate::edit_mode::{ShownHeight, layers_of};
 use crate::gizmo::draw_handles;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
@@ -384,6 +385,7 @@ pub(super) fn show(
     targets: Query<(
         Option<&MeshMaterial3d<StandardMaterial>>,
         Option<&RenderLayers>,
+        ShownHeight,
     )>,
     mut commands: Commands,
 ) {
@@ -393,12 +395,12 @@ pub(super) fn show(
     };
     let (display, controls) = (&mut state.display, &mut state.controls);
     let target = session.entity;
-    let Ok((material, layers)) = targets.get(target) else {
+    let Ok((material, layers, height)) = targets.get(target) else {
         return;
     };
     if !display.hidden {
         display.hidden = true;
-        display.layers = layers.cloned();
+        display.layers = layers_of(target, layers, height, &mut commands);
         commands.entity(target).insert(RenderLayers::none());
     }
     let changed = {

@@ -7,9 +7,14 @@
 mod decimate;
 mod filter;
 pub(crate) mod flow;
+#[cfg(feature = "bevy")]
+mod height;
 mod remesh;
 mod subdivide;
 mod symmetrize;
+
+#[cfg(feature = "bevy")]
+pub use height::bake_height;
 
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
 use crate::levels::LevelChange;
@@ -83,6 +88,10 @@ pub enum OperationError {
     Empty,
     #[error("The object has no such level.")]
     NoLevel,
+    #[error(
+        "Finer detail needs the highest level. Show it first, or bake with the detail as it is."
+    )]
+    NotHighest,
     #[error("The surface could not be rebuilt: {0}.")]
     Invalid(String),
 }

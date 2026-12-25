@@ -8,6 +8,7 @@
 use glam::{Mat3, Vec2, Vec3};
 use std::sync::Arc;
 
+use crate::slopes::Slopes;
 use crate::surface_brush::{SurfaceAtlas, is_chart_border};
 use crate::surface_mesh::{NO_FACE, SurfaceMesh};
 use crate::threads;
@@ -47,12 +48,13 @@ impl HeightPaint {
 pub type Rectangle = (u32, u32, u32, u32);
 
 /// Heights of a rectangle of texels.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Heights {
     pub region: Rectangle,
     pub values: Vec<f32>,
 }
 impl Heights {
-    fn at(&self, x: u32, y: u32) -> f32 {
+    pub(crate) fn at(&self, x: u32, y: u32) -> f32 {
         let (left, top, width, height) = self.region;
         match (x.checked_sub(left), y.checked_sub(top)) {
             (Some(x), Some(y)) if x < width && y < height => {
@@ -71,59 +73,85 @@ pub struct Vertices<'a> {
     pub tangents: &'a [[f32; 4]],
 }
 
-/// Finds the slope of painted height on an object.
+/// The surface on which height is shown as relief.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ground {
+    /// The object as it is.
+    #[default]
+    Flat,
+    /// Geometry that was moved by the same height. A texel covers another length
+    /// there, as that surface lies farther out or in.
+    Displaced,
+}
+
+/// Finds the normals that painted height gives to an object.
 pub struct Relief {
     atlas: Arc<SurfaceAtlas>,
     /// Triangle at each texel; `NO_FACE` off the object.
     owner: Vec<u32>,
-    /// Number of each triangle's chart.
-    chart: Vec<u32>,
-    /// Texels just outside a chart and the texel inside that each repeats, sorted.
-    gutter: Vec<(u32, u32)>,
+    texels: usize,
+    slopes: Arc<Slopes>,
+}
+
+/// The triangle at every texel, and where the charts end.
+fn texels(atlas: &SurfaceAtlas) -> (Vec<u32>, Slopes) {
+    let mesh = atlas.mesh();
+    let (width, height) = atlas.dimensions();
+    let faces = mesh.face_count();
+    let mut owner = vec![NO_FACE; width as usize * height as usize];
+    const PART: usize = 4096;
+    let threads = threads::for_work(owner.len() + faces, 1 << 16);
+    let found = threads::in_order(threads, faces.div_ceil(PART), |part| {
+        let mut texels = Vec::new();
+        for face in part * PART..faces.min((part + 1) * PART) {
+            atlas.visit_inside(face as u32, |texel, _| texels.push((texel, face as u32)));
+        }
+        texels
+    });
+    for (texel, face) in found.into_iter().flatten() {
+        owner[texel as usize] = face;
+    }
+    let mut gutter: Vec<(u32, u32)> = Vec::new();
+    for face in 0..faces as u32 {
+        let Some(uv) = mesh.face_uvs(face) else {
+            continue;
+        };
+        for (texel, w) in atlas.gutter_texels(face) {
+            let at = uv[0] * w.x + uv[1] * w.y + uv[2] * w.z;
+            let at = at * Vec2::new(width as f32, height as f32) - 0.5;
+            if let Some(inside) = nearest_inside(&owner, (width, height), at) {
+                gutter.push((texel, inside));
+            }
+        }
+    }
+    gutter.sort_unstable();
+    let slopes = Slopes::new((width, height), &owner, &charts(mesh), gutter);
+    (owner, slopes)
+}
+
+/// Where the charts of a texture end, for a surface that needs no [`Relief`].
+pub fn slopes_of(atlas: &SurfaceAtlas) -> Slopes {
+    texels(atlas).1
 }
 
 impl Relief {
-    /// Texels around a rectangle whose height its normals depend on.
-    const MARGIN: u32 = 5;
-
     pub fn new(atlas: Arc<SurfaceAtlas>) -> Self {
-        let mesh = atlas.mesh();
-        let (width, height) = atlas.dimensions();
-        let faces = mesh.face_count();
-        let mut owner = vec![NO_FACE; width as usize * height as usize];
-        const PART: usize = 4096;
-        let threads = threads::for_work(owner.len() + faces, 1 << 16);
-        let found = threads::in_order(threads, faces.div_ceil(PART), |part| {
-            let mut texels = Vec::new();
-            for face in part * PART..faces.min((part + 1) * PART) {
-                atlas.visit_inside(face as u32, |texel, _| texels.push((texel, face as u32)));
-            }
-            texels
-        });
-        for (texel, face) in found.into_iter().flatten() {
-            owner[texel as usize] = face;
-        }
-        let mut gutter: Vec<(u32, u32)> = Vec::new();
-        for face in 0..faces as u32 {
-            let Some(uv) = mesh.face_uvs(face) else {
-                continue;
-            };
-            for (texel, w) in atlas.gutter_texels(face) {
-                let at = uv[0] * w.x + uv[1] * w.y + uv[2] * w.z;
-                let at = at * Vec2::new(width as f32, height as f32) - 0.5;
-                if let Some(inside) = nearest_inside(&owner, (width, height), at) {
-                    gutter.push((texel, inside));
-                }
-            }
-        }
-        gutter.sort_unstable();
-        let chart = charts(mesh);
+        let (owner, slopes) = texels(&atlas);
         Self {
             atlas,
+            texels: owner.iter().filter(|face| **face != NO_FACE).count(),
             owner,
-            chart,
-            gutter,
+            slopes: Arc::new(slopes),
         }
+    }
+
+    /// The part of it that outlives the geometry.
+    pub fn slopes(&self) -> &Arc<Slopes> {
+        &self.slopes
+    }
+    /// Texels whose centre lies on the object.
+    pub fn texels(&self) -> usize {
+        self.texels
     }
 
     pub fn atlas(&self) -> &Arc<SurfaceAtlas> {
@@ -131,13 +159,8 @@ impl Relief {
     }
 
     /// The rectangle of heights that the normals of `region` depend on.
-    pub fn reach(&self, (x, y, width, height): Rectangle) -> Rectangle {
-        let (across, down) = self.atlas.dimensions();
-        let left = x.saturating_sub(Self::MARGIN);
-        let top = y.saturating_sub(Self::MARGIN);
-        let right = (x + width + Self::MARGIN).min(across);
-        let bottom = (y + height + Self::MARGIN).min(down);
-        (left, top, right - left, bottom - top)
+    pub fn reach(&self, region: Rectangle) -> Rectangle {
+        self.slopes.reach(region)
     }
 
     /// Whether every triangle's corners have the vertices `normals` needs.
@@ -151,24 +174,21 @@ impl Relief {
     /// Normals in tangent space for a rectangle of texels: straight up is
     /// `(0, 0, 1)` and the second value points up the texture. `heights` covers at
     /// least [`Self::reach`] of the rectangle.
-    pub fn normals(&self, vertices: &Vertices, heights: &Heights, region: Rectangle) -> Vec<Vec3> {
-        let (x0, y0, width, height) = region;
-        let across = self.atlas.dimensions().0;
-        let mut out = Vec::with_capacity(width as usize * height as usize);
-        let mut face = Face::default();
-        for y in y0..y0 + height {
-            let row = y * across + x0;
-            let start = self.gutter.partition_point(|g| g.0 < row);
-            let mut outside = self.gutter[start..].iter().peekable();
-            for texel in row..row + width {
-                let mut source = texel;
-                while outside.next_if(|g| g.0 < texel).is_some() {}
-                if let Some(g) = outside.next_if(|g| g.0 == texel) {
-                    source = g.1;
-                }
-                out.push(self.normal(vertices, heights, source, &mut face));
-            }
-        }
+    pub fn normals(
+        &self,
+        vertices: &Vertices,
+        heights: &Heights,
+        region: Rectangle,
+        ground: Ground,
+    ) -> Vec<Vec3> {
+        let mut face = Face {
+            ground,
+            ..Face::default()
+        };
+        let mut out = Vec::with_capacity(region.2 as usize * region.3 as usize);
+        self.slopes.visit(region, |texel| {
+            out.push(self.normal(vertices, heights, texel, &mut face));
+        });
         out
     }
 
@@ -179,36 +199,14 @@ impl Relief {
         }
         let (across, down) = self.atlas.dimensions();
         let (x, y) = (texel % across, texel / across);
-        let here = heights.at(x, y);
-        // Heights beyond the chart belong to some other part of the object.
-        let same = |x: Option<u32>, y: Option<u32>| {
-            let (x, y) = (x.filter(|x| *x < across)?, y.filter(|y| *y < down)?);
-            let other = self.owner[(y * across + x) as usize];
-            (other == id
-                || other != NO_FACE && self.chart[other as usize] == self.chart[id as usize])
-                .then(|| heights.at(x, y))
-        };
-        let change = |before: Option<f32>, after: Option<f32>| match (before, after) {
-            (Some(a), Some(b)) => (b - a) * 0.5,
-            (Some(a), None) => here - a,
-            (None, Some(b)) => b - here,
-            (None, None) => 0.0,
-        };
-        let du = change(
-            same(x.checked_sub(1), Some(y)),
-            same(x.checked_add(1), Some(y)),
-        );
-        let dv = change(
-            same(Some(x), y.checked_sub(1)),
-            same(Some(x), y.checked_add(1)),
-        );
+        let [du, dv] = self.slopes.at(heights, texel);
         if du == 0.0 && dv == 0.0 {
             return Vec3::Z;
         }
         if face.id != Some(id) {
-            *face = Face::new(self.atlas.mesh(), id, (across, down), vertices);
+            *face = Face::new(self.atlas.mesh(), id, (across, down), vertices, face.ground);
         }
-        face.normal(self.atlas.weights(id, x, y), du, dv)
+        face.normal(self.atlas.weights(id, x, y), heights.at(x, y), du, dv)
     }
 }
 
@@ -358,7 +356,10 @@ fn charts(mesh: &SurfaceMesh) -> Vec<u32> {
 /// What one triangle needs to turn a change of height into a normal.
 #[derive(Default)]
 struct Face {
+    ground: Ground,
     id: Option<u32>,
+    /// Corners of the triangle, and their places in texels.
+    corners: Option<([Vec3; 3], [Vec2; 3])>,
     /// Gradient on the surface of a value that grows by one each texel.
     along: Vec3,
     down: Vec3,
@@ -367,30 +368,47 @@ struct Face {
     side: f32,
 }
 impl Face {
-    fn new(mesh: &SurfaceMesh, id: u32, size: (u32, u32), vertices: &Vertices) -> Self {
+    fn new(
+        mesh: &SurfaceMesh,
+        id: u32,
+        size: (u32, u32),
+        vertices: &Vertices,
+        ground: Ground,
+    ) -> Self {
         let corners = mesh.render_corners(id).map(|c| c as usize);
+        let size = Vec2::new(size.0 as f32, size.1 as f32);
+        let uvs = mesh.face_uvs(id).map(|uv| uv.map(|uv| uv * size));
         let mut face = Self {
             id: Some(id),
+            corners: uvs.map(|uvs| (mesh.face_positions(id), uvs)),
             normals: corners.map(|c| Vec3::from(vertices.normals[c])),
             tangents: corners.map(|c| Vec3::from_slice(&vertices.tangents[c][..3])),
             side: vertices.tangents[corners[0]][3],
+            ground,
             ..Self::default()
         };
-        let size = Vec2::new(size.0 as f32, size.1 as f32);
-        let steps = mesh
-            .face_uvs(id)
-            .and_then(|uv| texture_axes(mesh.face_positions(id), uv.map(|uv| uv * size)));
+        face.measure(0.0);
+        face
+    }
+    /// Find the gradients on the triangle, moved out by a height.
+    fn measure(&mut self, height: f32) {
+        let steps = self.corners.and_then(|(p, uv)| {
+            texture_axes([0, 1, 2].map(|i| p[i] + self.normals[i] * height), uv)
+        });
+        (self.along, self.down) = (Vec3::ZERO, Vec3::ZERO);
         if let Some((u, v)) = steps {
             let up = u.cross(v);
             let (along, down) = (v.cross(up), up.cross(u));
             let (a, d) = (along.dot(u), down.dot(v));
             if a != 0.0 && d != 0.0 {
-                (face.along, face.down) = (along / a, down / d);
+                (self.along, self.down) = (along / a, down / d);
             }
         }
-        face
     }
-    fn normal(&self, w: Vec3, du: f32, dv: f32) -> Vec3 {
+    fn normal(&mut self, w: Vec3, height: f32, du: f32, dv: f32) -> Vec3 {
+        if self.ground == Ground::Displaced {
+            self.measure(height);
+        }
         let mix = |v: &[Vec3; 3]| v[0] * w.x + v[1] * w.y + v[2] * w.z;
         let (up, tangent) = (mix(&self.normals), mix(&self.tangents));
         let frame = Mat3::from_cols(tangent, up.cross(tangent) * self.side, up);
@@ -516,7 +534,8 @@ mod tests {
                 tangents: &self.tangents,
             };
             assert!(self.relief.fits(&vertices));
-            self.relief.normals(&vertices, &heights, region)
+            self.relief
+                .normals(&vertices, &heights, region, Ground::Flat)
         }
     }
 

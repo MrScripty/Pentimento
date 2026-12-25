@@ -322,6 +322,7 @@ pub(super) fn apply_sculpt_event(
                     camera,
                     camera_transform,
                     transform,
+                    displacement: sculpting_data.displacement.as_deref(),
                 };
                 let reached = view.reach(from, *position, mesh);
                 sculpt_state.approach = Some((stroke_id, *position));
@@ -381,8 +382,9 @@ pub(super) fn apply_sculpt_event(
                     camera,
                     camera_transform,
                     transform,
+                    displacement: sculpting_data.displacement.as_deref(),
                 };
-                let Some((world_pos, normal)) = view.hit(*cursor, mesh) else {
+                let Some(hit) = view.hit(*cursor, mesh) else {
                     sculpt_state.approach = Some((*stroke_id, *cursor));
                     continue;
                 };
@@ -394,13 +396,13 @@ pub(super) fn apply_sculpt_event(
                 sculpt_state.trace = Some(StrokeTrace::new(
                     *stroke_id,
                     *cursor,
-                    world_pos,
+                    hit,
                     grab,
                     sculpt_state.stabilizer,
                 ));
                 resolved = SculptEvent::StrokeStart {
-                    world_pos,
-                    normal,
+                    world_pos: hit.position,
+                    normal: hit.normal,
                     pressure: *pressure,
                     stroke_id: *stroke_id,
                 };
@@ -436,12 +438,14 @@ pub(super) fn apply_sculpt_event(
                 ) else {
                     continue;
                 };
+                // Every sample sees the surface as the previous one left it.
+                let displacement = sculpting_data.displacement.clone();
                 let view = PointerView {
                     camera,
                     camera_transform,
                     transform,
+                    displacement: displacement.as_deref(),
                 };
-                // Every sample sees the surface as the previous one left it.
                 let radius = sampled_radius(&sculpt_state, &sculpting_data);
                 for cursor in trace.path(*position, &view, radius) {
                     let Some(mesh) = &sculpting_data.chunked_mesh else {
@@ -680,6 +684,7 @@ pub(super) fn apply_sculpt_event(
                                 camera,
                                 camera_transform,
                                 transform,
+                                displacement: None,
                             };
                             view.length_of(ERASER_PIXELS, *world_pos)
                         }

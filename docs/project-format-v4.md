@@ -47,7 +47,7 @@ arrays in layer, material or mesh documents need nothing but that codec; the con
 not know them. A JSON project file with `"version": 4` and plain arrays is valid as well,
 which `project_file_as_json` uses for tests.
 
-Two things differ from v3:
+These things differ from v3:
 
 - An object with a sculpted surface has `surface` instead of `mesh` and `sculpt`. The render
   mesh is derived from it on opening, so it is not stored twice.
@@ -55,6 +55,8 @@ Two things differ from v3:
   hard flags, mask, triangles, texture coordinates and the links between chunks. Texture
   coordinates are one per vertex plus a list of the corners which differ. The adjacency of
   the triangles is rebuilt and the surface validated on opening.
+- An object that shows its painted height in another way than usual has `painted_height`:
+  the view, the amount and whether more triangles may be shown. It is left out otherwise.
 - A sculpted surface with detail levels has `surface.levels`: the lowest level, the offsets of
   each higher one from its smooth subdivision, their masks, and the number of each vertex of
   the chunks in the shown level. The numbering follows from the triangles of the lowest level

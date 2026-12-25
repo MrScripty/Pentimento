@@ -13,6 +13,8 @@ use sculpting::{
     ChunkedMesh, FLOW_FACES, Filter, FlowSettings, GuideCurve, LevelChange, MaskOperation,
     Operation, OperationError,
 };
+#[cfg(feature = "mesh_painting")]
+use sculpting::{Displacement, operations::bake_height};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
@@ -25,6 +27,22 @@ struct Made {
     mesh: ChunkedMesh,
     #[cfg(feature = "mesh_painting")]
     carried: Option<super::layout::Carried>,
+    /// The painted height is in the geometry now: the layout before, and whether to
+    /// keep the height on its layers.
+    #[cfg(feature = "mesh_painting")]
+    baked: Option<(u32, bool)>,
+}
+
+impl From<ChunkedMesh> for Made {
+    fn from(mesh: ChunkedMesh) -> Self {
+        Self {
+            mesh,
+            #[cfg(feature = "mesh_painting")]
+            carried: None,
+            #[cfg(feature = "mesh_painting")]
+            baked: None,
+        }
+    }
 }
 
 type Outcome = Result<Made, OperationError>;
@@ -34,6 +52,18 @@ enum Task {
     Plain(Operation),
     /// Four-sided faces along the shape and the guides.
     Flow(FlowSettings, Vec<GuideCurve>),
+    /// Painted height becomes geometry.
+    #[cfg(feature = "mesh_painting")]
+    Height(Bake),
+}
+
+#[cfg(feature = "mesh_painting")]
+struct Bake {
+    displacement: Displacement,
+    splits: u32,
+    keep: bool,
+    /// Number of the layout in which that height is gone.
+    layout: u32,
 }
 
 impl Task {
@@ -41,6 +71,12 @@ impl Task {
         match self {
             Self::Plain(operation) => operation.apply(mesh),
             Self::Flow(settings, guides) => sculpting::flow(mesh, settings, guides),
+            #[cfg(feature = "mesh_painting")]
+            Self::Height(bake) => {
+                let mut baked = bake_height(mesh, &bake.displacement, bake.splits)?;
+                baked.uv_layout = bake.layout;
+                Ok(baked)
+            }
         }
     }
 
@@ -62,15 +98,20 @@ fn perform(task: &Task, mesh: &ChunkedMesh, texture: Option<((u32, u32), u32)>) 
         && let Some((mesh, carried)) =
             super::layout::lay_out(mesh, &made, size, layout).map_err(OperationError::Invalid)?
     {
-        let carried = Some(carried);
-        return Ok(Made { mesh, carried });
+        return Ok(Made {
+            carried: Some(carried),
+            ..mesh.into()
+        });
     }
     let _ = texture;
-    Ok(Made {
-        mesh: made,
-        #[cfg(feature = "mesh_painting")]
-        carried: None,
-    })
+    #[cfg(feature = "mesh_painting")]
+    if let Task::Height(bake) = task {
+        return Ok(Made {
+            baked: Some((mesh.uv_layout, bake.keep)),
+            ..made.into()
+        });
+    }
+    Ok(made.into())
 }
 
 /// An operation in progress.
@@ -243,6 +284,39 @@ fn flow_task(settings: SculptFlowSettings, guides: Vec<GuideCurve>) -> Task {
     Task::Flow(settings, guides)
 }
 
+/// Turn painted height into geometry, for the painted_height module.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn bake_painted_height(
+    world: &mut World,
+    displacement: Displacement,
+    splits: u32,
+    keep: bool,
+) {
+    let layout = world.resource_mut::<SculptingData>().layouts.next();
+    let bake = Bake {
+        displacement,
+        splits,
+        keep,
+        layout,
+    };
+    begin(world, "Baking the painted height", Task::Height(bake));
+}
+
+/// What the running operation does, if there is one.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn running(world: &World) -> Option<&'static str> {
+    let data = world.get_resource::<SculptingData>()?;
+    data.running.as_ref().map(|running| running.title)
+}
+
+/// Whether the shown level is the highest, so that finer triangles can be added.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn at_highest_level(world: &World) -> bool {
+    let data = world.get_resource::<SculptingData>();
+    let mesh = data.and_then(|data| data.chunked_mesh.as_ref());
+    mesh.is_none_or(|mesh| mesh.level() + 1 == mesh.level_count())
+}
+
 fn begin(world: &mut World, title: &'static str, task: Task) {
     let Some(data) = world.get_resource::<SculptingData>() else {
         return;
@@ -271,8 +345,10 @@ fn begin(world: &mut World, title: &'static str, task: Task) {
     let replaces = task.replaces();
     let texture = if replaces { new_texture(world) } else { None };
     // Every level may have to be worked out, whichever is shown.
-    let faces = match task {
+    let faces = match &task {
         Task::Plain(Operation::Level(_)) => faces_of_a_new_level(&mesh),
+        #[cfg(feature = "mesh_painting")]
+        Task::Height(Bake { splits, .. }) => faces_of_a_new_level(&mesh) << (2 * splits),
         _ => mesh.total_face_count(),
     };
     if faces <= QUICK_FACES && !replaces {
@@ -332,7 +408,13 @@ fn complete(world: &mut World, title: &'static str, started: Instant, outcome: O
         installed.map_err(|e| e.to_string())?;
         #[cfg(feature = "mesh_painting")]
         if let Some(carried) = made.carried {
-            data.layouts.arrive(carried);
+            data.layouts.arrive(carried, &mut data.height);
+        }
+        #[cfg(feature = "mesh_painting")]
+        if let Some((from, keep)) = made.baked {
+            let layout = mesh.uv_layout;
+            data.layouts.baked(layout, from, keep);
+            data.height.same_borders(from, layout);
         }
         Ok(())
     });
@@ -368,6 +450,16 @@ fn describe_mesh(
             max_faces: MAX_FACES,
         },
     })
+}
+
+/// Triangles of an object that is being sculpted.
+pub(crate) fn face_count(world: &World, object: Entity) -> Option<usize> {
+    let state = world.get_resource::<SculptState>()?;
+    let mesh = world
+        .get_resource::<SculptingData>()?
+        .chunked_mesh
+        .as_ref()?;
+    (state.active && state.target_entity == Some(object)).then(|| mesh.total_face_count())
 }
 
 pub(crate) fn mesh_message(world: &World) -> Option<BevyToUi> {

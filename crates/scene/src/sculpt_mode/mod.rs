@@ -4,6 +4,7 @@
 //! - `native`: ordering of native input between sculpting and painting
 //! - `session`: entering, leaving, strokes and history
 //! - `display`: what the scene shows of the surface
+//! - `height`: height painted on the object, on the sculpted surface
 //! - `guides`: lines drawn on the object for a remesh to follow
 //! - `brush`: tool settings shared with the user interface
 //! - `operations`: changes of the whole object
@@ -13,6 +14,8 @@
 mod brush;
 mod display;
 mod guides;
+#[cfg(feature = "mesh_painting")]
+mod height;
 mod input;
 #[cfg(feature = "mesh_painting")]
 mod layout;
@@ -37,7 +40,9 @@ pub(crate) use display::SculptChunkDisplay;
 pub(crate) use guides::SculptGuides;
 #[cfg(feature = "mesh_painting")]
 pub(crate) use layout::{finer_height, has_finer_levels, lay_out_levels};
-pub(crate) use operations::mesh_message;
+#[cfg(feature = "mesh_painting")]
+pub(crate) use operations::{at_highest_level, bake_painted_height, running};
+pub(crate) use operations::{face_count, mesh_message};
 pub(crate) use session::SculptSurface;
 
 use bevy::ecs::message::Message;
@@ -45,9 +50,11 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use pentimento_ipc::{SculptAlpha, SculptDetail, SculptShading};
 use sculpting::{
-    BrushPreset, ChunkedMesh, DeformationType, FalloffCurve, SculptingPipeline, TessellationConfig,
+    BrushPreset, ChunkedMesh, DeformationType, Displacement, FalloffCurve, SculptingPipeline,
+    TessellationConfig,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::sculpt_picking::StrokeTrace;
 
@@ -106,6 +113,8 @@ pub struct SculptState {
     pub(crate) shading: SculptShading,
     /// Show the edges of the triangles
     pub(crate) wireframe: bool,
+    /// Show the height painted on the object
+    pub(crate) painted_height: bool,
     /// Current stroke ID (if stroke in progress)
     pub current_stroke_id: Option<u64>,
     /// Last world position of the active stroke
@@ -154,6 +163,7 @@ impl Default for SculptState {
             tessellation_config: TessellationConfig::default(),
             shading: SculptShading::Object,
             wireframe: false,
+            painted_height: true,
             current_stroke_id: None,
             last_world_pos: None,
             trace: None,
@@ -192,6 +202,13 @@ pub struct SculptingData {
     /// Texture layouts of this session's surfaces.
     #[cfg(feature = "mesh_painting")]
     pub(crate) layouts: layout::Layouts,
+    /// What is known of the height painted on the target.
+    #[cfg(feature = "mesh_painting")]
+    pub(crate) height: height::SculptHeight,
+    /// Painted height that moves the shown surface, but not the sculpted one.
+    pub(crate) displacement: Option<Arc<Displacement>>,
+    /// Painted height as light and shade.
+    pub(crate) relief: shading::ShownRelief,
     /// Lines drawn on the object.
     pub(crate) guides: guides::GuideSession,
     /// The surface the target's mesh asset shows, if it is known.
@@ -313,6 +330,8 @@ impl Plugin for SculptModePlugin {
                     dispatch,
                     #[cfg(feature = "mesh_painting")]
                     layout::follow,
+                    #[cfg(feature = "mesh_painting")]
+                    height::prepare.before(crate::mesh_painting_system::upload_mesh_dirty_tiles),
                     display::show_sculpted_surface,
                     guides::show_guides,
                     operations::report_mesh,
@@ -337,6 +356,7 @@ pub(crate) fn headless(app: &mut App) {
                 operations::finish,
                 native::handle_sculpt_events,
                 layout::follow,
+                height::prepare.before(crate::mesh_painting_system::upload_mesh_dirty_tiles),
                 display::show_sculpted_surface,
                 guides::show_guides,
             )

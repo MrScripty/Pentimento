@@ -31,6 +31,10 @@ pub use commands::remove_objects;
 pub(crate) use commands::{dispatch, set_shading, set_sky};
 pub use copies::duplicate as duplicate_objects;
 pub(crate) use document::{LookDocument, capture, install};
+#[cfg(feature = "mesh_painting")]
+pub(crate) use history::{Change, Subject, record};
+#[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
+pub(crate) use history::{bake_is_next, redo, undo};
 pub(crate) use lights::{SceneLight, pick as pick_light};
 
 pub(crate) struct LookPlugin;

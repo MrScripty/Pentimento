@@ -9,7 +9,7 @@ use crate::frontend_input::{
     FrontendInputBlockState, FrontendSceneKeyboardInput, FrontendScenePointerInput,
 };
 use crate::paint_mode::StrokeIdGenerator;
-use crate::sculpt_picking::{PointerView, StrokeTrace};
+use crate::sculpt_picking::{PointerView, Sight, StrokeTrace};
 #[cfg(feature = "selection")]
 use crate::selection::Selected;
 use bevy::input::mouse::MouseButton;
@@ -404,22 +404,23 @@ pub(super) fn handle_sculpt_input(
         camera,
         camera_transform,
         transform,
+        displacement: sculpting_data.displacement.as_deref(),
     };
 
     // Event handling follows after this system, so a stroke started in this
     // batch is tracked locally until its queued Start/Move/End events execute.
     let mut open_stroke = sculpt_state.current_stroke_id;
     let mut focus_lost = false;
-    let mut begin = |state: &mut SculptState, cursor, (world_pos, normal), pressure| {
+    let mut begin = |state: &mut SculptState, cursor, hit: Sight, pressure| {
         let stroke_id = stroke_id_gen.next();
         let grab = state.deformation_type.moves_freely()
             && !stroke_modifiers(keys.as_deref()).smooth
             && !sculpting_data.guides.is_drawing();
         let steady = state.stabilizer;
-        state.trace = Some(StrokeTrace::new(stroke_id, cursor, world_pos, grab, steady));
+        state.trace = Some(StrokeTrace::new(stroke_id, cursor, hit, grab, steady));
         let start = SculptEvent::StrokeStart {
-            world_pos,
-            normal,
+            world_pos: hit.position,
+            normal: hit.normal,
             pressure,
             stroke_id,
         };

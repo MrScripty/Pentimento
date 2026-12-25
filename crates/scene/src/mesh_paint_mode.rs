@@ -22,6 +22,7 @@ use painting::{FaceSides, SurfaceHit, SurfaceMesh};
 use crate::camera::MainCamera;
 use crate::frontend_input::FrontendInputBlockState;
 use crate::paint_mode::{PaintMode, StrokeIdGenerator};
+use crate::painted_height::{self, Displaced, HeightPiece};
 use crate::surface_cache::{SurfaceCache, describe_hit, raycast_world, visible_sides};
 
 /// Component marking a mesh as paintable
@@ -442,7 +443,10 @@ fn press_direct(world: &mut World, position: Vec2, pressure: f32, keys: &ButtonI
     if let Some((entity, end)) = end
         && nearest(world, position).is_some_and(|(hit, _)| hit == entity)
         && let Some((camera, view)) = main_camera(world)
-        && let Ok(from) = camera.world_to_viewport(&view, end)
+        && let Ok(from) = camera.world_to_viewport(
+            &view,
+            painted_height::seen_above(world, entity, end).unwrap_or(end),
+        )
         // The end may have turned out of sight since.
         && nearest(world, from).is_some_and(|(hit, at)| {
             hit == entity && at.world_pos.distance(end) < 0.02 * view.translation().distance(end)
@@ -602,12 +606,13 @@ fn start_direct(world: &mut World, position: Vec2, pressure: f32) {
     }
     let stroke_id = world.resource_mut::<StrokeIdGenerator>().next();
     let time = world.resource::<Time>().elapsed_secs_f64();
+    let seen = painted_height::seen(world, entity, &hit);
     world.resource_mut::<MeshPaintState>().active_mesh = Some(entity);
     world.resource_mut::<MeshPaintState>().current_stroke = Some(MeshStrokeState {
         stroke_id,
         mesh_id: p.mesh_id,
         start_time: (time * 1000.) as u64,
-        last_world_pos: Some(hit.world_pos),
+        last_world_pos: Some(seen),
         last_cursor: Some((position, pressure)),
         last_time: time,
     });
@@ -628,6 +633,8 @@ pub(crate) struct PickTarget {
     pub transform: GlobalTransform,
     mesh: AssetId<Mesh>,
     surface: std::sync::Arc<SurfaceMesh>,
+    /// The surface that is seen, if painted height moves it.
+    shown: Option<std::sync::Arc<painting::ShownSurface>>,
     sides: FaceSides,
 }
 impl PickTarget {
@@ -650,19 +657,23 @@ pub(crate) fn main_camera(world: &mut World) -> Option<(Camera, GlobalTransform)
 /// Every visible mesh occludes, even one that cannot receive paint.
 pub(crate) fn pick_targets(world: &mut World) -> Vec<PickTarget> {
     let candidates: Vec<_> = world
-        .query::<(
+        .query_filtered::<(
             Entity,
             &Mesh3d,
             &GlobalTransform,
             Option<&Visibility>,
             Option<&InheritedVisibility>,
             Option<&MeshMaterial3d<StandardMaterial>>,
-        )>()
+            Option<&Displaced>,
+        ), Without<HeightPiece>>()
         .iter(world)
-        .filter(|(_, _, _, v, inherited, _)| {
+        .filter(|(_, _, _, v, inherited, ..)| {
             v.is_none_or(|v| *v != Visibility::Hidden) && inherited.is_none_or(|v| v.get())
         })
-        .map(|(e, m, t, _, _, material)| (e, m.0.id(), *t, material.map(|m| m.0.id())))
+        .map(|(e, m, t, _, _, material, displaced)| {
+            let shown = displaced.and_then(|d| Some(d.surface()?.0.clone()));
+            (e, m.0.id(), *t, material.map(|m| m.0.id()), shown)
+        })
         .collect();
     world.init_resource::<SurfaceCache>();
     world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
@@ -670,7 +681,7 @@ pub(crate) fn pick_targets(world: &mut World) -> Vec<PickTarget> {
         let materials = world.resource::<Assets<StandardMaterial>>();
         candidates
             .into_iter()
-            .filter_map(|(entity, mesh, transform, material)| {
+            .filter_map(|(entity, mesh, transform, material, shown)| {
                 let cull = material
                     .and_then(|id| materials.get(id))
                     .and_then(|m| m.cull_mode);
@@ -678,6 +689,7 @@ pub(crate) fn pick_targets(world: &mut World) -> Vec<PickTarget> {
                     entity,
                     mesh,
                     surface: cache.surface(&meshes, mesh)?,
+                    shown,
                     sides: visible_sides(cull, &transform),
                     transform,
                 })
@@ -686,13 +698,28 @@ pub(crate) fn pick_targets(world: &mut World) -> Vec<PickTarget> {
     })
 }
 
+/// The nearest visible surface along a ray. On a displaced object that is what is
+/// seen, and the hit is the point of its real surface below it, where paint goes.
 pub(crate) fn pick<'a>(
     targets: &'a [PickTarget],
     ray: &Ray3d,
 ) -> Option<(&'a PickTarget, SurfaceHit)> {
     targets
         .iter()
-        .filter_map(|t| Some((t, raycast_world(&t.surface, &t.transform, ray, t.sides)?)))
+        .filter_map(|t| {
+            let hit = match &t.shown {
+                Some(shown) => {
+                    let hit =
+                        painted_height::raycast(shown, &t.surface, &t.transform, ray, t.sides)?;
+                    SurfaceHit {
+                        t: hit.t,
+                        point: hit.point,
+                    }
+                }
+                None => raycast_world(&t.surface, &t.transform, ray, t.sides)?,
+            };
+            Some((t, hit))
+        })
         .min_by(|a, b| a.1.t.total_cmp(&b.1.t))
 }
 

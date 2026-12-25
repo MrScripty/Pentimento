@@ -107,6 +107,7 @@ pub(crate) fn dispatch_ui_commands(
             | UiToBevy::ModelCommand(_)
             | UiToBevy::ChooseFile { .. }
             | UiToBevy::LookCommand(_)
+            | UiToBevy::PaintedHeight(_)
             | UiToBevy::NodeGraphUpdate(_) => {
                 debug!("Unhandled shared UI command: {:?}", command);
             }

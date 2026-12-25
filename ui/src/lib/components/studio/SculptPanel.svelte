@@ -5,6 +5,7 @@
     import Check from './Check.svelte';
     import Choice from './Choice.svelte';
     import FlowSection from './FlowSection.svelte';
+    import HeightSection from './HeightSection.svelte';
     import Menu from './Menu.svelte';
     import SculptLevels from './SculptLevels.svelte';
     import Section from './Section.svelte';
@@ -99,5 +100,7 @@
 <Section title="Display">
     <Menu label="Shading" value={brush.shading} options={shadings} onchange={shading => sculptWith({ SetShading: { shading } })} />
     <Check label="Show edges" checked={brush.wireframe} onchange={visible => sculptWith({ SetWireframe: { visible } })} />
+    <Check label="Show painted height" checked={brush.painted_height} hint="Shows height from Paint mode on the surface, as light and shade or as real shape. Strokes work on the geometry below it." onchange={visible => sculptWith({ SetPaintedHeight: { visible } })} />
 </Section>
+<HeightSection disabled={locked} />
 <style>.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }</style>

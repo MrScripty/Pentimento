@@ -4,7 +4,7 @@
 //! later samples of a stroke land on the surface its earlier samples left behind.
 
 use bevy::prelude::*;
-use sculpting::ChunkedMesh;
+use sculpting::{ChunkedMesh, Displacement};
 
 /// Farthest the brush moves between two surface samples, in brush radii. Without
 /// intermediate samples a fast stroke would cut straight through a curved surface.
@@ -16,21 +16,39 @@ const MAX_SAMPLES: f32 = 32.0;
 /// Longest distance in pixels at which a steadied brush trails behind the cursor.
 const LONGEST_ROPE: f32 = 80.0;
 
-/// World position and unit normal where a ray meets the surface.
+/// Where a ray meets the surface, in world space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Sight {
+    /// The place on the sculpted surface, which strokes work on.
+    pub position: Vec3,
+    /// Where that place is seen. Painted height may move it.
+    pub seen: Vec3,
+    /// Unit normal of the sculpted surface.
+    pub normal: Vec3,
+}
+
+/// `displacement` moves what is shown of the surface.
 pub(crate) fn pick(
     ray: &Ray3d,
     mesh: &ChunkedMesh,
+    displacement: Option<&Displacement>,
     transform: &GlobalTransform,
-) -> Option<(Vec3, Vec3)> {
+) -> Option<Sight> {
     let inverse = transform.affine().inverse();
-    let hit = mesh.raycast(
-        inverse.transform_point3(ray.origin),
-        inverse.transform_vector3(*ray.direction),
-    )?;
-    let position = transform.transform_point(hit.position);
-    // Inverse transpose, including nonuniform scale; rotation alone is wrong.
-    let normal = (inverse.matrix3.transpose() * hit.normal).try_normalize()?;
-    (position.is_finite() && normal.is_finite()).then_some((position, normal))
+    let origin = inverse.transform_point3(ray.origin);
+    let direction = inverse.transform_vector3(*ray.direction);
+    let hit = match displacement {
+        Some(displacement) => mesh.raycast_moved(origin, direction, displacement)?,
+        None => mesh.raycast(origin, direction)?,
+    };
+    let sight = Sight {
+        position: transform.transform_point(hit.position),
+        seen: transform.transform_point(hit.seen),
+        // Inverse transpose, including nonuniform scale; rotation alone is wrong.
+        normal: (inverse.matrix3.transpose() * hit.normal).try_normalize()?,
+    };
+    let finite = sight.position.is_finite() && sight.seen.is_finite();
+    (finite && sight.normal.is_finite()).then_some(sight)
 }
 
 /// The view through which the pointer reaches the sculpted object.
@@ -39,15 +57,17 @@ pub(crate) struct PointerView<'a> {
     pub camera: &'a Camera,
     pub camera_transform: &'a GlobalTransform,
     pub transform: &'a GlobalTransform,
+    /// Painted height that moves the shown surface.
+    pub displacement: Option<&'a Displacement>,
 }
 
 impl PointerView<'_> {
-    pub fn hit(&self, cursor: Vec2, mesh: &ChunkedMesh) -> Option<(Vec3, Vec3)> {
+    pub fn hit(&self, cursor: Vec2, mesh: &ChunkedMesh) -> Option<Sight> {
         let ray = self
             .camera
             .viewport_to_world(self.camera_transform, cursor)
             .ok()?;
-        pick(&ray, mesh, self.transform)
+        pick(&ray, mesh, self.displacement, self.transform)
     }
 
     /// Where a drag that began beside the object first crosses onto it.
@@ -112,8 +132,9 @@ impl PointerView<'_> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StrokeTrace {
     pub stroke_id: u64,
-    /// Where a Grab stroke took hold, in world space.
-    grabbed: Option<Vec3>,
+    /// Where a Grab stroke took hold of what is seen, in world space, and the way from
+    /// there to the sculpted surface.
+    grabbed: Option<(Vec3, Vec3)>,
     cursor: Vec2,
     last: Vec3,
     lifted: bool,
@@ -133,12 +154,12 @@ pub(crate) struct StrokeSample {
 
 impl StrokeTrace {
     /// `steady` from 0 to 1 is the length of the rope between cursor and brush.
-    pub fn new(stroke_id: u64, cursor: Vec2, hit: Vec3, grab: bool, steady: f32) -> Self {
+    pub fn new(stroke_id: u64, cursor: Vec2, hit: Sight, grab: bool, steady: f32) -> Self {
         Self {
             stroke_id,
-            grabbed: grab.then_some(hit),
+            grabbed: grab.then_some((hit.seen, hit.position - hit.seen)),
             cursor,
-            last: hit,
+            last: hit.seen,
             lifted: false,
             rope: if grab { 0.0 } else { steady * LONGEST_ROPE },
         }
@@ -180,14 +201,23 @@ impl StrokeTrace {
     ) -> Option<StrokeSample> {
         self.cursor = cursor;
         let sample = match self.grabbed {
-            Some(grabbed) => view.drag(cursor, grabbed),
+            Some((seen, below)) => view.drag(cursor, seen).map(|(seen, normal)| Sight {
+                position: seen + below,
+                seen,
+                normal,
+            }),
             None => view.hit(cursor, mesh),
         };
-        let Some((world_pos, normal)) = sample else {
+        let Some(Sight {
+            position: world_pos,
+            seen,
+            normal,
+        }) = sample
+        else {
             self.lifted = true;
             return None;
         };
-        self.last = world_pos;
+        self.last = seen;
         Some(StrokeSample {
             world_pos,
             normal,

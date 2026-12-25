@@ -223,6 +223,7 @@ pub(crate) fn sculpt_snapshot(state: &SculptState) -> SculptBrushSettings {
         detail: state.detail,
         shading: state.shading,
         wireframe: state.wireframe,
+        painted_height: state.painted_height,
     }
 }
 
@@ -234,6 +235,7 @@ pub(crate) fn same_brush(a: &SculptBrushSettings, b: &SculptBrushSettings) -> bo
         detail: b.detail,
         shading: b.shading,
         wireframe: b.wireframe,
+        painted_height: b.painted_height,
         stabilizer: b.stabilizer,
         ..settings.clone()
     };
@@ -322,6 +324,7 @@ fn state_from_saved(
         alpha: settings.alpha,
         shading: settings.shading,
         wireframe: settings.wireframe,
+        painted_height: settings.painted_height,
         ..Default::default()
     };
     state.set_detail(settings.detail);
@@ -368,6 +371,7 @@ pub(crate) fn restore_saved_brush(
         state.stabilizer = saved.stabilizer;
         state.shading = saved.shading;
         state.wireframe = saved.wireframe;
+        state.painted_height = saved.painted_height;
         state.set_detail(saved.detail);
         update_pipeline(world, configure_detail);
     }
@@ -490,6 +494,7 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
         }
         SculptCommand::SetShading { shading } => state.shading = shading,
         SculptCommand::SetWireframe { visible } => state.wireframe = visible,
+        SculptCommand::SetPaintedHeight { visible } => state.painted_height = visible,
         // Handled by the store of saved brushes.
         SculptCommand::SaveBrushPreset { .. } | SculptCommand::SelectSavedBrushPreset { .. } => {
             return;

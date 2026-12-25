@@ -6,9 +6,11 @@
 //! the operation brings the earlier paint back unchanged.
 
 use super::{SculptSurface, SculptingData};
+use crate::painted_height::PutAway;
 use crate::uv_layer_scene::PlacedPaint;
 pub(super) use crate::uv_layer_scene::texture_size;
 use bevy::prelude::*;
+use painting::Slopes;
 use painting::surface_fill::carry_map;
 use painting::surface_mesh::SurfaceMesh;
 use painting::{surface_brush::SurfaceAtlas, unwrap::unwrap_polygons};
@@ -18,22 +20,38 @@ use std::sync::Arc;
 
 /// Where the texels of a new layout were in the one before.
 pub(super) struct Carried {
-    from: u32,
+    pub from: u32,
     size: (u32, u32),
     places: Vec<Vec2>,
+    /// The new layout, and where its charts end.
+    layout: u32,
+    slopes: Arc<Slopes>,
 }
 
-/// Paint of the sculpted object by texture layout.
+/// How paint gets from one layout to the next one and back.
+enum Passage {
+    /// Its texels are still to be moved.
+    Carry(Carried),
+    /// The paint of the side that is not shown.
+    Paint(PlacedPaint),
+    /// The texels stay, but the height that became geometry is still to be put away,
+    /// or only hidden.
+    Bake { keep: bool },
+    /// What that changed, for the side that is not shown.
+    Baked(PutAway),
+}
+
+/// Paint of the sculpted object by texture layout. The layouts of a session form a
+/// line, like the steps of its history, along which the paint moves step by step.
 #[derive(Default)]
 pub(crate) struct Layouts {
     /// Layout that the object's paint belongs to at present.
     shown: u32,
     newest: u32,
-    carried: Option<Carried>,
+    /// The layout that each one came from, and the way between the two.
+    steps: HashMap<u32, (u32, Passage)>,
     /// A layout the paint could not be moved to.
     refused: Option<u32>,
-    /// Paint of the layouts shown before, for undoing.
-    left: HashMap<u32, PlacedPaint>,
 }
 
 impl Layouts {
@@ -49,13 +67,44 @@ impl Layouts {
         self.newest += 1;
         self.newest
     }
-    pub(super) fn arrive(&mut self, carried: Carried) {
-        self.carried = Some(carried);
+    /// The layout that the paint belongs to.
+    pub fn shown(&self) -> u32 {
+        self.shown
+    }
+    pub(super) fn arrive(&mut self, carried: Carried, height: &mut super::height::SculptHeight) {
+        height.borders(carried.layout, carried.slopes.clone());
+        self.add(carried.layout, carried.from, Passage::Carry(carried));
+    }
+    /// The surface of `layout` holds the height that was painted before.
+    pub(super) fn baked(&mut self, layout: u32, from: u32, keep: bool) {
+        self.add(layout, from, Passage::Bake { keep });
+    }
+    fn add(&mut self, layout: u32, from: u32, passage: Passage) {
+        // Whatever was undone cannot come back any more.
+        let line = self.line(from);
+        self.steps.retain(|step, _| line.contains(step));
+        self.steps.insert(layout, (from, passage));
+    }
+    /// A layout and those it came from, the newest first.
+    fn line(&self, layout: u32) -> Vec<u32> {
+        let before = |layout: &u32| self.steps.get(layout).map(|(from, _)| *from);
+        std::iter::successors(Some(layout), before).collect()
+    }
+    /// The next step from the shown layout to another one: the layout it belongs to and
+    /// the one it leads to.
+    fn step_to(&self, layout: u32) -> Option<(u32, u32)> {
+        if self.line(self.shown).contains(&layout) {
+            return Some((self.shown, self.steps.get(&self.shown)?.0));
+        }
+        let line = self.line(layout);
+        let at = line.iter().position(|step| *step == self.shown)?;
+        let next = *line.get(at.checked_sub(1)?)?;
+        Some((next, next))
     }
 }
 
 /// The surface as the painting tools see it. Faces keep their order.
-fn painted(surface: sculpting::chunking::SurfaceMesh) -> Option<SurfaceMesh> {
+pub(super) fn painted(surface: sculpting::chunking::SurfaceMesh) -> Option<SurfaceMesh> {
     SurfaceMesh::from_joined(surface.positions, surface.triangles, surface.uvs).ok()
 }
 
@@ -107,6 +156,8 @@ pub(super) fn lay_out(
         from: before.uv_layout,
         size,
         places,
+        layout,
+        slopes: Arc::new(painting::relief::slopes_of(&atlas)),
     };
     Ok(Some((mesh, carried)))
 }
@@ -198,30 +249,49 @@ pub(super) fn follow(world: &mut World) {
     let Some(entity) = target.filter(|_| layouts.refused != Some(layout)) else {
         return;
     };
-    let shown = layouts.shown;
-    let carried = layouts.carried.take().filter(|c| c.from == shown);
-    let known = layouts.left.remove(&layout);
-    let moved = PlacedPaint::take(world, entity).and_then(|paint| {
-        let next = match (known, carried) {
-            (Some(known), _) => known,
-            (None, Some(carried)) => paint.carried(world, carried.size, &carried.places)?,
-            (None, None) => return Err("It has no place there.".into()),
-        };
-        next.put(world, entity)?;
-        Ok(paint)
-    });
-    let layouts = &mut world.resource_mut::<SculptingData>().layouts;
-    match moved {
-        Ok(paint) => {
-            layouts.shown = layout;
-            layouts.left.insert(shown, paint);
-        }
-        Err(message) => {
-            layouts.refused = Some(layout);
-            super::operations::refuse(
+    while world.resource::<SculptingData>().layouts.shown != layout {
+        if let Err(message) = step(world, entity, layout) {
+            world.resource_mut::<SculptingData>().layouts.refused = Some(layout);
+            return super::operations::refuse(
                 world,
                 format!("The paint of this object could not follow its new surface. {message}"),
             );
         }
+    }
+}
+
+/// Move the paint one step along the line towards a layout.
+fn step(world: &mut World, entity: Entity, layout: u32) -> Result<(), String> {
+    let layouts = &mut world.resource_mut::<SculptingData>().layouts;
+    let (of, next) = layouts.step_to(layout).ok_or("It has no place there.")?;
+    let (from, passage) = layouts.steps.remove(&of).ok_or("It has no place there.")?;
+    let (passage, done) = pass(world, entity, passage);
+    let layouts = &mut world.resource_mut::<SculptingData>().layouts;
+    layouts.steps.insert(of, (from, passage));
+    done.map(|()| layouts.shown = next)
+}
+
+/// Bring the paint to the other side of a step. What is returned leads back, or is as
+/// before if that failed.
+fn pass(world: &mut World, entity: Entity, mut passage: Passage) -> (Passage, Result<(), String>) {
+    let moved = match &mut passage {
+        Passage::Carry(carried) => PlacedPaint::take(world, entity).and_then(|paint| {
+            let next = paint.carried(world, carried.size, &carried.places)?;
+            next.put(world, entity)?;
+            Ok(Passage::Paint(paint))
+        }),
+        Passage::Paint(known) => PlacedPaint::take(world, entity).and_then(|paint| {
+            known.put(world, entity)?;
+            Ok(Passage::Paint(paint))
+        }),
+        Passage::Bake { keep } => PutAway::perform(world, entity, *keep).map(Passage::Baked),
+        Passage::Baked(away) => match away.exchange(world, entity) {
+            Ok(()) => return (passage, Ok(())),
+            Err(message) => Err(message),
+        },
+    };
+    match moved {
+        Ok(back) => (back, Ok(())),
+        Err(message) => (passage, Err(message)),
     }
 }

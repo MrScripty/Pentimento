@@ -130,3 +130,11 @@ makes four such faces of each.
 Clay, Wax, Metal and Normals depend on the direction of the surface to the viewer and need
 no lights. They and the wireframe belong to the entities that show the chunks. The object's
 material is not touched, and both end with sculpt mode.
+
+**Show painted height** adds the height from Paint mode to every one of these looks, in the
+way the object's [Painted height](surface_painting.md#displacement) setting says: as light
+and shade, or as real shape. It follows strokes, new detail, levels, remeshing and undo.
+Strokes still work on the geometry below: the pointer meets the shown surface, and the dab
+goes to the point of the geometry that is seen there. The mask, its brushes and all
+operations ignore the height, except **Bake into geometry**, which is an operation like
+those above.
