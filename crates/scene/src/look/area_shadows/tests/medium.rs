@@ -156,24 +156,68 @@ fn glass_goes_through_water_by_its_own_distance() {
     assert!(apart < most * 0.03);
 }
 
+/// Metres to where a ray enters the wall of the yard.
+fn to_wall(from: Vec3, way: Vec3) -> Option<f32> {
+    let (least, most) = (Vec3::new(1.5, 0.0, -2.0), Vec3::new(2.5, 2.0, 2.0));
+    let (a, b) = ((least - from) / way, (most - from) / way);
+    let (enter, leave) = (a.min(b).max_element(), a.max(b).min_element());
+    (leave > enter.max(0.0)).then(|| enter.max(0.0))
+}
+
+/// The share of the medium's sunlight that the shadow of the wall takes from a pixel,
+/// added up in many small steps.
+fn shaded_share(eye: Vec3, size: UVec2, pixel: UVec2, toward_sun: Vec3, visibility: f32) -> f32 {
+    let view = Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Y);
+    let share = (pixel.as_vec2() + 0.5) / size.as_vec2() * 2.0 - 1.0;
+    let high = (FIELD / 2.0).tan();
+    let across = high * size.x as f32 / size.y as f32;
+    let way = view.rotation * Vec3::new(share.x * across, -share.y * high, -1.0).normalize();
+    let floor = if way.y < 0.0 { -eye.y / way.y } else { 40.0 };
+    let away = to_wall(eye, way).unwrap_or(floor).min(floor).min(40.0);
+    let left = |away: f32| {
+        let path = away * away / (away + 0.1 * visibility);
+        (-3.912 / visibility * path).exp()
+    };
+    let step = away / 400.0;
+    let steps = (0..400).map(|i| i as f32 * step);
+    let shaded = steps.filter(|at| to_wall(eye + way * (at + 0.5 * step), toward_sun).is_some());
+    shaded.map(|at| left(at) - left(at + step)).sum()
+}
+
 #[test]
 #[ignore = "needs a graphics adapter"]
 fn a_wall_throws_a_shaft_of_shadow_and_the_light_stays_the_same() {
     let size = UVec2::new(640, 360);
-    let mut studio = Studio::editor(&yard(Vec3::new(3.0, 1.5, 9.0)), size);
+    let eye = Vec3::new(3.0, 1.5, 9.0);
+    let mut studio = Studio::editor(&yard(eye), size);
     let sun = studio.sun(4000.0);
+    // Water that is almost black has no light but that of the sun.
     let water = |shafts| Medium {
-        color: Some([0.05; 3]),
+        color: Some([0.001; 3]),
+        glow: 0.0,
         shafts,
         ..plain()
     };
     let even = studio.fill(Some(water(0.0)));
     let shafts = studio.fill(Some(water(1.0)));
-    let least = even
-        .iter()
-        .zip(&shafts)
-        .map(|(a, b)| b / a.max(1.0e-6))
-        .fold(1.0, f32::min);
+    // Without a glow the endless water has the same light everywhere, as in the sky.
+    let whole = even[5];
+    let toward_sun = Vec3::new(-3.0, 9.0, -4.0).normalize();
+    let (mut deepest, mut apart) = (0.0_f32, Vec::new());
+    for y in (2..size.y).step_by(4) {
+        for x in (2..size.x).step_by(4) {
+            let index = (y * size.x + x) as usize;
+            let drawn = (even[index] - shafts[index]) / whole;
+            let wanted = shaded_share(eye, size, UVec2::new(x, y), toward_sun, 12.0);
+            deepest = deepest.max(wanted);
+            apart.push((drawn - wanted).abs());
+        }
+    }
+    apart.sort_by(f32::total_cmp);
+    let (average, high) = (mean(apart.iter().copied()), apart[apart.len() * 99 / 100]);
+    println!("the shadow takes up to {deepest}; off by {average}, 1 of 100 by {high}");
+    assert!(deepest > 0.1, "the shadow is seen in the water");
+    assert!(average < 0.003 && high < 0.03);
     let light = LightSettings {
         shadows: false,
         ..sun.light.clone()
@@ -183,8 +227,7 @@ fn a_wall_throws_a_shaft_of_shadow_and_the_light_stays_the_same() {
     let analytic = studio.fill(Some(water(0.0)));
     keep("medium-shafts", size, &[&even, &shafts, &open]);
     let (marched, exact) = (mean(open), mean(analytic));
-    println!("darkest {least}; marched {marched}, exact {exact}");
-    assert!(least < 0.8, "the shadow is seen in the water");
+    println!("marched {marched}, exact {exact}");
     assert!((marched / exact - 1.0).abs() < 0.03);
 
     let net = LightPattern::new(LightPatternKind::Caustics, LightKind::Directional);

@@ -15,7 +15,7 @@ import bevy_pbr::render::{
 
 const STEPS: u32 = 16u;
 // Beyond this many times the mean free path nothing is seen.
-const DEEPEST: f32 = 5.0;
+const DEEPEST: f32 = 7.0;
 const FARTHEST: f32 = 1.0e6;
 
 struct Water {
