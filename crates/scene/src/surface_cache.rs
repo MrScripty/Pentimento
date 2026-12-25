@@ -117,6 +117,29 @@ impl SurfaceCache {
         }
     }
 
+    /// Take a surface and layout that were built elsewhere for contents that a mesh has
+    /// just got.
+    #[cfg(feature = "sculpting")]
+    pub fn replace(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+        contents: u64,
+        surface: Arc<SurfaceMesh>,
+        atlas: Arc<SurfaceAtlas>,
+    ) {
+        let entry = Entry {
+            checked: meshes.last_changed(),
+            is_quiet: true,
+            fingerprint: contents,
+            takes_paint: None,
+            surface: Some(Some(surface)),
+            atlases: vec![atlas],
+        };
+        let before = self.entries.insert(id, entry);
+        crate::background::discard(before);
+    }
+
     fn entry(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<&mut Entry> {
         let tick = meshes.last_changed();
         if self.pruned != Some(tick) {
@@ -214,6 +237,42 @@ pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
 /// A copy of a list that may be long, made by all threads.
 pub(crate) fn copied<T: Copy + Send + Sync>(values: &[T]) -> Vec<T> {
     values.par_iter().copied().collect()
+}
+
+/// What sculpting reads of a mesh.
+#[cfg(feature = "sculpting")]
+pub(crate) fn copy_of(mesh: &Mesh) -> Mesh {
+    let mut copy = Mesh::new(mesh.primitive_topology(), mesh.asset_usage);
+    for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+        if let Some(VertexAttributeValues::Float32x3(values)) = mesh.attribute(attribute) {
+            copy.insert_attribute(attribute, copied(values));
+        }
+    }
+    if let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+        copy.insert_attribute(Mesh::ATTRIBUTE_UV_0, copied(uvs));
+    }
+    match mesh.indices() {
+        Some(Indices::U16(indices)) => copy.insert_indices(Indices::U16(indices.clone())),
+        Some(Indices::U32(indices)) => copy.insert_indices(Indices::U32(copied(indices))),
+        None => {}
+    }
+    copy
+}
+
+/// Where the contents of a mesh lie in memory, and how many triangles they have.
+/// Contents that are made anew lie elsewhere, so this tells them apart at once.
+pub(crate) fn place_of(mesh: &Mesh) -> [usize; 4] {
+    let place = |attribute| {
+        let values = mesh.attribute(attribute);
+        values.map_or(0, |values| values.get_bytes().as_ptr() as usize)
+    };
+    let corners = mesh.indices().map_or(mesh.count_vertices(), Indices::len);
+    [
+        place(Mesh::ATTRIBUTE_POSITION),
+        place(Mesh::ATTRIBUTE_NORMAL),
+        place(Mesh::ATTRIBUTE_UV_0),
+        corners / 3,
+    ]
 }
 
 /// Bytes that the data of a mesh takes.
