@@ -9,12 +9,14 @@ pub(super) fn look() -> LookState {
                 name: "Lamp".into(),
                 selected: true,
                 light: LightSettings::new(LightKind::Spot),
+                picture: None,
             },
             SceneLightInfo {
                 id: 5,
                 name: "Window".into(),
                 selected: false,
                 light: LightSettings::new(LightKind::Area),
+                picture: None,
             },
         ],
         surroundings: Surroundings::default(),
@@ -44,6 +46,7 @@ pub(super) fn look() -> LookState {
         picking_focus: false,
         turntable: None,
         busy: false,
+        light_patterns: true,
     }
 }
 fn with(change: impl FnOnce(&mut LookState)) -> Harness {
@@ -272,4 +275,38 @@ fn the_camera_and_the_turntable_are_set() {
     assert!(!h.has("Thickness"));
     let commands = h.click("Shade corners");
     assert!(matches!(&commands[..], [UiToBevy::UpdateAmbientOcclusion(shade)] if shade.enabled));
+}
+
+#[test]
+fn a_spot_light_shines_through_water_or_a_picture() {
+    let changed = |commands| match asked(commands) {
+        LookCommand::SetLight { id: 4, light } => light.pattern.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let net = LightPattern::new(LightPatternKind::Caustics, LightKind::Spot);
+    let mut h = with(|look| look.lights[0].light.pattern = Some(net.clone()));
+    assert_eq!(changed(h.number("Pattern size", "50")).size, 0.5);
+    assert_eq!(changed(h.number("Pattern drift", "2")).drift, 2.0);
+    assert!(h.has("Pattern sharpness") && !h.has("Repeat the picture"));
+    h.click("Choose a picture…");
+    h.settle();
+    let commands = h.enter("/tmp/leaves.png");
+    assert!(
+        matches!(asked(commands), LookCommand::LoadLightPicture { id: 4, path } if path == "/tmp/leaves.png")
+    );
+    let mut h = with(|look| {
+        look.lights[0].light.pattern = Some(LightPattern {
+            kind: LightPatternKind::Picture,
+            ..net
+        });
+        look.lights[0].picture = Some("leaves.png".into());
+    });
+    assert!(h.has("Pattern: Pattern: leaves.png"));
+    assert!(changed(h.click("Repeat the picture")).repeat);
+    assert!(!h.has("Pattern sharpness") && !h.has("Pattern drift"));
+    let h = with(|look| look.light_patterns = false);
+    assert!(
+        !h.has("Pattern: Pattern: none"),
+        "nothing is offered in vain"
+    );
 }

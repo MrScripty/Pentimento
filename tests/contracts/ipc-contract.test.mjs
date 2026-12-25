@@ -61,12 +61,16 @@ function assertBevyToUiMessage(message) {
       assert.equal(light.light.kind, 'Spot');
       assert.equal(light.light.temperature, null);
       assertTuple(light.light.color, 3, 'light color');
+      assert.equal(light.picture, 'leaves.png');
+      assert.equal(light.light.pattern.kind, 'Caustics');
+      for (const field of ['size', 'strength', 'sharpness', 'turn', 'drift']) assert.equal(typeof light.light.pattern[field], 'number');
+      assert.equal(light.light.pattern.repeat, false);
       assert.equal(message.data.surroundings.kind, 'Sky');
       assert.equal(message.data.view.tone, 'Aces');
       assert.equal(message.data.view.focus, null);
       assert.equal(typeof message.data.material.material.roughness, 'number');
       assert.deepEqual(message.data.turntable, { lights: false, seconds: 20 });
-      for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy']) assert.equal(typeof message.data[flag], 'boolean');
+      for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy', 'light_patterns']) assert.equal(typeof message.data[flag], 'boolean');
       return;
     }
     case 'DepthViewRejected':
@@ -238,9 +242,10 @@ function assertUiToBevyMessage(message) {
       return;
     case 'LookCommand':
       if (message.data === 'GetState') return;
-      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object)$/);
+      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object|LoadLightPicture)$/);
       if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
       if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
+      if (message.data.LoadLightPicture) assert.deepEqual(message.data.LoadLightPicture, { id: 1, path: '/tmp/leaves.png' });
       return;
     case 'ChooseFile':
       for (const field of ['purpose', 'current']) assert.equal(typeof message.data[field], 'string');

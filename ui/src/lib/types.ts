@@ -131,7 +131,7 @@ export type ModelCommand =
         };
     }
     | 'GetDisplaced';
-export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel' | 'OpenPanorama' | 'SavePicture';
+export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel' | 'OpenPanorama' | 'SavePicture' | 'OpenLightPicture';
 export interface FileChoice {
     purpose: FileUse;
     /** Null if the user closed the chooser. */
@@ -144,6 +144,20 @@ export interface FileChoice {
 // Lights, surroundings, camera and materials
 export type Rgb = [number, number, number];
 export type LightKind = 'Point' | 'Spot' | 'Directional' | 'Area';
+/** `Caustics` is the net of light under water; `Picture` is the file chosen for the light. */
+export type LightPatternKind = 'Caustics' | 'Picture';
+export interface LightPattern {
+    kind: LightPatternKind;
+    /** One repetition: metres for a directional light, share of the cone for a spot light. */
+    size: number;
+    strength: number;
+    sharpness: number;
+    /** Degrees. */
+    turn: number;
+    /** 1 as below calm water, 0 stands still. */
+    drift: number;
+    repeat: boolean;
+}
 export interface LightSettings {
     kind: LightKind;
     enabled: boolean;
@@ -158,6 +172,8 @@ export interface LightSettings {
     blend: number;
     size: [number, number];
     shadows: boolean;
+    /** What a spot or directional light shines through. */
+    pattern?: LightPattern | null;
 }
 export type SurroundingsKind = 'Sky' | 'Image' | 'ThreePoint' | 'SoftBox' | 'Rim';
 export interface Surroundings {
@@ -208,9 +224,11 @@ export type LookCommand =
     | { SetMaterial: ObjectMaterial }
     | { SetTurntable: Turntable | null }
     | { SavePicture: PictureRequest }
-    | { Object: SceneObjectCommand };
+    | { Object: SceneObjectCommand }
+    | { LoadLightPicture: { id: number; path: string } };
 export interface LookState {
-    lights: { id: number; name: string; selected: boolean; light: LightSettings }[];
+    /** `picture` names the file that was chosen for the pattern of the light. */
+    lights: { id: number; name: string; selected: boolean; light: LightSettings; picture: string | null }[];
     surroundings: Surroundings;
     /** File name of the panorama in the project. */
     panorama: string | null;
@@ -226,6 +244,8 @@ export interface LookState {
     picking_focus: boolean;
     turntable: Turntable | null;
     busy: boolean;
+    /** Whether this graphics card can show patterns of lights. */
+    light_patterns: boolean;
 }
 
 // Scene types

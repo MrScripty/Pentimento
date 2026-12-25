@@ -47,7 +47,7 @@ pub(crate) fn show(
         Section::new("Surroundings").show(ui, |ui| hint(ui, "Waiting for the renderer."));
         return;
     };
-    lights::show(ui, look, &mut runtime.object, asks);
+    lights::show(ui, state, look, runtime, asks);
     surroundings::show(ui, state, look, runtime, asks);
     camera::show(ui, look, asks);
     camera::present(ui, state, look, runtime, asks);

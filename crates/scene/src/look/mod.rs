@@ -10,6 +10,7 @@ mod document;
 pub(crate) mod environment;
 pub(crate) mod history;
 mod keys;
+mod light_pattern;
 mod lights;
 mod picture;
 mod reflections;
@@ -52,6 +53,7 @@ impl Plugin for LookPlugin {
                 area_shadows::AreaShadowsPlugin,
                 commands::StatePlugin,
                 keys::KeysPlugin,
+                light_pattern::LightPatternPlugin,
                 lights::LightsPlugin,
                 picture::PicturePlugin,
                 surroundings::SurroundingsPlugin,

@@ -2,13 +2,13 @@ use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
     BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, ExtrudeAlong,
     FileChoice, FileUse, GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightKind,
-    LightSettings, LightingSettings, LookCommand, LookState, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ModelAction, ModelCommand, ModelOperation, ModelingCommand, ModelingState,
-    Modifiers, ObjectMaterial, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
-    PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
-    PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
-    PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo, SceneObject,
-    SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
+    LightPattern, LightPatternKind, LightSettings, LightingSettings, LookCommand, LookState,
+    MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelAction, ModelCommand, ModelOperation,
+    ModelingCommand, ModelingState, Modifiers, ObjectMaterial, PaintBrushPresetInfo,
+    PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
+    PaintTargetState, PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings,
+    PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo,
+    SceneObject, SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
     SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
     SculptLevels, SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SelectedMaterial,
     SurfaceMaskSettings, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
@@ -44,7 +44,14 @@ fn look_state() -> LookState {
             id: 1,
             name: "Spot light".into(),
             selected: true,
-            light: LightSettings::new(LightKind::Spot),
+            light: LightSettings {
+                pattern: Some(LightPattern::new(
+                    LightPatternKind::Caustics,
+                    LightKind::Spot,
+                )),
+                ..LightSettings::new(LightKind::Spot)
+            },
+            picture: Some("leaves.png".into()),
         }],
         surroundings: Surroundings::default(),
         panorama: Some("studio.hdr".into()),
@@ -65,6 +72,7 @@ fn look_state() -> LookState {
             seconds: 20.0,
         }),
         busy: false,
+        light_patterns: true,
     }
 }
 
@@ -591,6 +599,10 @@ fn main() {
                 replace: false,
             })),
             UiToBevy::LookCommand(LookCommand::Object(SceneObjectCommand::Duplicate)),
+            UiToBevy::LookCommand(LookCommand::LoadLightPicture {
+                id: 1,
+                path: "/tmp/leaves.png".into(),
+            }),
             UiToBevy::ProjectCommand(ProjectCommand::SaveOver {
                 path: "/tmp/example.pentimento".into(),
             }),

@@ -15,7 +15,7 @@ pub(super) fn look(app: &mut App, command: LookCommand) {
 }
 
 impl Studio {
-    /// The whole editor with a scene of its own, which only its area lights light.
+    /// The whole editor with a scene of its own, which only its lights light.
     pub(super) fn editor(scene: &Scene, size: UVec2) -> Self {
         let mut app = without_window();
         app.add_plugins(crate::ScenePlugin)
@@ -86,13 +86,15 @@ impl Studio {
                 size: sides.to_array(),
                 ..LightSettings::new(LightKind::Area)
             };
-            crate::look::lights::spawn(world, settings, "Area light".into(), *place);
+            crate::look::lights::spawn(world, settings, None, "Area light".into(), *place);
         }
         let mut studio = Self { app, size, parts };
         // The surroundings are made in the background.
         type Sky = bevy::pbr::AtmosphereSettings;
         studio.wait(|world| world.get::<Sky>(camera).is_none());
-        studio.wait(|world| !world.resource::<Planner>().slots.is_empty());
+        if !scene.lights.is_empty() {
+            studio.wait(|world| !world.resource::<Planner>().slots.is_empty());
+        }
         studio
     }
 

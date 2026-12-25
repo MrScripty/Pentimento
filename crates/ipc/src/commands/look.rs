@@ -1,5 +1,6 @@
 //! Lights, surroundings, the look of the camera and materials of objects.
 
+use super::LightPattern;
 use crate::types::{AmbientOcclusionSettings, LightingSettings};
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,9 @@ pub struct LightSettings {
     /// Metres along the sides of an area light.
     pub size: [f32; 2],
     pub shadows: bool,
+    /// What a spot or directional light shines through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<LightPattern>,
 }
 
 impl LightSettings {
@@ -50,6 +54,7 @@ impl LightSettings {
             blend: 0.2,
             size: [1.0, 1.0],
             shadows: true,
+            pattern: None,
         }
     }
 }
@@ -229,6 +234,12 @@ pub enum LookCommand {
     SetTurntable(Option<Turntable>),
     SavePicture(PictureRequest),
     Object(SceneObjectCommand),
+    /// Let a spot or directional light shine through a picture from a file. It ends
+    /// with a `ProjectOperationFinished` for `LightPicture`.
+    LoadLightPicture {
+        id: u32,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,6 +248,8 @@ pub struct SceneLightInfo {
     pub name: String,
     pub selected: bool,
     pub light: LightSettings,
+    /// Name of the picture that was chosen for its pattern.
+    pub picture: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -266,4 +279,6 @@ pub struct LookState {
     pub turntable: Option<Turntable>,
     /// A picture is being made.
     pub busy: bool,
+    /// Whether this graphics card can show patterns of lights.
+    pub light_patterns: bool,
 }

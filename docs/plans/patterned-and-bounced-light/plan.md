@@ -1,15 +1,16 @@
-# Patterned light and bounced light
+# Patterned light, water and bounced light
 
 - Status: Active.
-- Objective: a lit scene can show light through water, and light that one object throws
-  onto another.
+- Objective: a scene can show light through water, the water or air itself, and light that
+  one object throws onto another.
 - Base: `b4e7157` on `work/integration`. Integration owner: the main session.
 
 ## Stages
 
 | Stage | Outcome |
 | --- | --- |
-| 1. Light pattern | Spot and sun lights shine through a pattern: built-in caustics, or an image file. Size, sharpness, strength, turn and drift |
+| 1a. Light pattern | Spot and sun lights shine through a pattern: built-in caustics, or an image file. Size, sharpness, strength, turn and drift |
+| 1b. Water and haze | What lies between the camera and the objects takes light away by colour and adds scattered light, with fine particles, and shafts of light where the engine can draw them well |
 | 2. Bounced light | The scene's own light is gathered at points in space and lights the objects again |
 
 Light that shines through leaves and skin was part of the first stage. It is left to shader
@@ -27,6 +28,11 @@ neither materials of objects nor their paint.
   Ray tracing hardware is not required. It is worked out beside the work and is off at first.
 - New project data are optional fields with a default. All interfaces keep building; Svelte
   and egui get every control.
+
+- A net of caustics is the main light of a scene, not a dimmer: its lines are many times
+  brighter than an even light, and its average is one. It is kept in high dynamic range.
+- Water and haze are worked out for every pixel from its depth, after all light and before
+  the lens and tone mapping, in linear light.
 
 ## Acceptance
 

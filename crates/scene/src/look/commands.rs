@@ -1,15 +1,17 @@
 //! Commands from the interface, and the state it is told in return.
 
 use super::history::{self, Change, SceneHistory, Subject};
+use super::light_pattern::{self, Slide};
 use super::{Ground, LookSettings, SceneLight, SceneLook, lights, tell};
 use crate::object_material;
 use crate::{CanvasPlane, OutboundUiMessages, Selected};
 use bevy::prelude::*;
 use pentimento_ipc::{
-    AmbientOcclusionSettings, BevyToUi, LightSettings, LightingSettings, LookCommand, LookState,
-    ObjectMaterial, SceneLightInfo, SceneObjectCommand, SelectedMaterial, Surroundings,
-    SurroundingsKind, Turntable, ViewSettings,
+    AmbientOcclusionSettings, BevyToUi, LightKind, LightPattern, LightPatternKind, LightSettings,
+    LightingSettings, LookCommand, LookState, ObjectMaterial, SceneLightInfo, SceneObjectCommand,
+    SelectedMaterial, Surroundings, SurroundingsKind, Turntable, ViewSettings,
 };
+use std::sync::Arc;
 
 /// Longest name of a light in bytes.
 pub(super) const LONGEST_NAME: usize = 256;
@@ -74,6 +76,7 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
             Ok(())
         }
         LookCommand::Object(command) => object_command(world, command),
+        LookCommand::LoadLightPicture { id, path } => load_picture(world, id, &path),
     };
     if let Err(message) = done {
         // The interface goes back to what is true.
@@ -95,7 +98,7 @@ fn add_light(world: &mut World, settings: LightSettings) -> Result<(), String> {
     let place = camera
         .unwrap_or_else(|| Transform::from_xyz(2.0, 3.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y));
     let name = lights::name(settings.kind).to_owned();
-    let light = lights::spawn(world, settings, name, place);
+    let light = lights::spawn(world, settings, None, name, place);
     crate::selection::clear(world);
     crate::selection::add(world, light);
     history::added(world, vec![light]);
@@ -123,16 +126,59 @@ fn set_light(world: &mut World, id: u32, next: LightSettings) -> Result<(), Stri
     if next == before.settings {
         return Ok(());
     }
+    let next = SceneLight {
+        settings: next,
+        ..before.clone()
+    };
+    change_light(world, entity, Subject::Light(id), before, next)
+}
+
+/// Exchange a light, if all lights can then be shown together.
+fn change_light(
+    world: &mut World,
+    entity: Entity,
+    subject: Subject,
+    before: SceneLight,
+    next: SceneLight,
+) -> Result<(), String> {
+    let mut lights = world.query::<&SceneLight>();
+    let others = lights.iter(world).filter(|light| light.id != next.id);
+    light_pattern::validate_all(others.chain([&next]))?;
     let name = world.get::<Name>(entity).cloned().unwrap_or_default();
-    history::record(
-        world,
-        Subject::Light(id),
-        Change::Light(entity, before, name),
-    );
-    world
-        .entity_mut(entity)
-        .insert(SceneLight { id, settings: next });
+    history::record(world, subject, Change::Light(entity, before, name));
+    world.entity_mut(entity).insert(next);
     Ok(())
+}
+
+fn load_picture(world: &mut World, id: u32, path: &str) -> Result<(), String> {
+    let (_, light) = find_light(world, id)?;
+    if !matches!(
+        light.settings.kind,
+        LightKind::Spot | LightKind::Directional
+    ) {
+        return Err("Only spot and directional lights shine through a picture.".into());
+    }
+    light_pattern::load(world, id, path);
+    Ok(())
+}
+
+/// Let a light shine through a picture that has been read.
+pub(super) fn use_slide(world: &mut World, id: u32, slide: Slide) -> Result<(), String> {
+    let (entity, before) = find_light(world, id)?;
+    let mut next = before.clone();
+    // The same picture in another light is the same texture.
+    let mut lights = world.query::<&SceneLight>();
+    let mut known = lights.iter(world).filter_map(|light| light.slide.as_ref());
+    let known = known.find(|known| ***known == slide).cloned();
+    next.slide = Some(known.unwrap_or_else(|| Arc::new(slide)));
+    match &mut next.settings.pattern {
+        Some(pattern) => pattern.kind = LightPatternKind::Picture,
+        none => {
+            let kind = next.settings.kind;
+            *none = Some(LightPattern::new(LightPatternKind::Picture, kind));
+        }
+    }
+    change_light(world, entity, Subject::Once, before, next)
 }
 
 fn rename_light(world: &mut World, id: u32, name: String) -> Result<(), String> {
@@ -383,6 +429,7 @@ fn state(world: &mut World) -> LookState {
             name: name.to_string(),
             selected,
             light: light.settings.clone(),
+            picture: light.slide.as_ref().map(|slide| slide.name.clone()),
         })
         .collect();
     lights.sort_by_key(|light| light.id);
@@ -398,6 +445,7 @@ fn state(world: &mut World) -> LookState {
         })
     });
     let busy = super::picture::busy(world);
+    let light_patterns = world.resource::<light_pattern::Patterns>().usable;
     let settings = LookSettings::of(world);
     let look = world.resource::<SceneLook>();
     let history = world.resource::<SceneHistory>();
@@ -416,6 +464,7 @@ fn state(world: &mut World) -> LookState {
         picking_focus: look.picking_focus,
         turntable: look.turntable,
         busy,
+        light_patterns,
     }
 }
 

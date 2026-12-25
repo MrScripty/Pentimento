@@ -1,9 +1,11 @@
 //! Copies of objects and lights, with their paint and sculpted surfaces.
 
+use super::light_pattern::Slide;
 use super::{SceneLight, history, lights};
 use crate::object_material;
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
+use std::sync::Arc;
 
 /// Copy objects and put the copies beside them, selected.
 pub fn duplicate(world: &mut World, entities: &[Entity]) -> Result<(), String> {
@@ -91,7 +93,7 @@ struct Original {
 }
 
 enum Kind {
-    Light(pentimento_ipc::LightSettings),
+    Light(pentimento_ipc::LightSettings, Option<Arc<Slide>>),
     Object(Box<Object>),
 }
 
@@ -99,7 +101,7 @@ impl Original {
     fn read(world: &World, entity: Entity) -> Result<Self, String> {
         let name = world.get::<Name>(entity).map_or("Object", |n| n.as_str());
         let kind = match world.get::<SceneLight>(entity) {
-            Some(light) => Kind::Light(light.settings.clone()),
+            Some(light) => Kind::Light(light.settings.clone(), light.slide.clone()),
             None => Kind::Object(Box::new(Object::read(world, entity)?)),
         };
         Ok(Self {
@@ -114,7 +116,9 @@ impl Original {
         let mut place = self.place;
         place.translation.x += beside;
         let entity = match self.kind {
-            Kind::Light(light) => return lights::spawn(world, light, self.name, place),
+            Kind::Light(light, slide) => {
+                return lights::spawn(world, light, slide, self.name, place);
+            }
             Kind::Object(object) => object.place(world, place),
         };
         world.entity_mut(entity).insert(Name::new(self.name));

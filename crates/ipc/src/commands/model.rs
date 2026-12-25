@@ -33,6 +33,8 @@ pub enum FileUse {
     /// A panorama that lights the scene.
     OpenPanorama,
     SavePicture,
+    /// A picture that a light shines through.
+    OpenLightPicture,
 }
 
 impl FileUse {
