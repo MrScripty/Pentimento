@@ -4,7 +4,7 @@
 //! the look of area lights. While area lights have shadows, a larger texture takes its
 //! place, with the tables in a corner and the maps in further layers.
 
-use super::{Draw, NEAR, POINTS, Seen, Work, engine};
+use super::{Draw, Kept, NEAR, POINTS, Seen, Work, engine};
 use bevy::asset::{embedded_asset, uuid_handle};
 use bevy::camera::primitives::CUBE_MAP_FACES;
 use bevy::core_pipeline::schedule::RootNonCameraView;
@@ -115,6 +115,8 @@ struct Maps {
     /// The engine's own tables.
     tables: Handle<Image>,
     texture: Texture,
+    /// Layers of depth, and lights that share them.
+    shared: (u32, u32),
     tables_copied: bool,
     /// Whether anything can be drawn into it yet.
     usable: bool,
@@ -312,6 +314,7 @@ fn maps_image(device: &RenderDevice, layers: u32, tables: &GpuImage) -> GpuImage
         format: FORMAT,
         usage: TextureUsages::TEXTURE_BINDING
             | TextureUsages::STORAGE_BINDING
+            | TextureUsages::COPY_SRC
             | TextureUsages::COPY_DST,
         view_formats: &[] as &'static [TextureFormat],
     };
@@ -361,13 +364,16 @@ fn prepare(
         }
         return;
     }
-    let layers = TABLES + work.layers + work.slots.div_ceil(LIGHTS_PER_LAYER);
-    let mut larger = None;
+    let shared = (work.layers, work.slots);
+    let mut other = None;
     let maps = match maps {
-        Some(maps) if maps.texture.depth_or_array_layers() == layers => maps.into_inner(),
+        Some(maps) if maps.shared == shared => maps.into_inner(),
         old => {
-            // Its shadows are drawn anew. Until it has the tables, the engine's are used.
-            let own = old.map_or_else(|| tables.image.clone(), |old| old.tables.clone());
+            // Until it has the tables, the engine's are used.
+            let layers = arriving(work.layers, work.slots - 1) + 1;
+            let own = old
+                .as_ref()
+                .map_or_else(|| tables.image.clone(), |old| old.tables.clone());
             let Some(engine) = images.get(&own) else {
                 return;
             };
@@ -375,12 +381,17 @@ fn prepare(
             tables.image = own.clone();
             let texture = image.texture.clone();
             images.insert(&MAPS, image);
-            larger.insert(Maps {
+            let mut drawn = vec![false; work.layers as usize];
+            if let Some(old) = &old {
+                keep(old, &texture, &work, &mut drawn, (&device, &queue));
+            }
+            other.insert(Maps {
                 tables: own,
                 texture,
+                shared,
                 tables_copied: false,
                 usable: false,
-                drawn: vec![false; work.layers as usize],
+                drawn,
                 entries: Vec::new(),
                 steps: Vec::new(),
             })
@@ -403,9 +414,63 @@ fn prepare(
     if maps.tables_copied {
         tables.image = MAPS;
     }
-    if let Some(maps) = larger {
+    if let Some(maps) = other {
         commands.insert_resource(maps);
     }
+}
+
+/// Layer with the arriving light of a light.
+fn arriving(layers: u32, slot: u32) -> u32 {
+    TABLES + layers + slot / LIGHTS_PER_LAYER
+}
+
+/// Left upper texel of a light's part in that layer.
+fn corner(slot: u32) -> UVec2 {
+    let part = slot % LIGHTS_PER_LAYER;
+    UVec2::new(part % 2, part / 2) * EDGE / 2
+}
+
+/// Take shadows along from the texture that was in use until now.
+fn keep(
+    old: &Maps,
+    texture: &Texture,
+    work: &Work,
+    drawn: &mut [bool],
+    (device, queue): (&RenderDevice, &RenderQueue),
+) {
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("area_shadow_keep"),
+    });
+    let mut copy = |from: (u32, UVec2), to: (u32, UVec2), level: u32, edge: u32| {
+        let part = |texture, (z, UVec2 { x, y })| TexelCopyTextureInfo {
+            texture,
+            mip_level: level,
+            origin: Origin3d { x, y, z },
+            aspect: TextureAspect::All,
+        };
+        let size = UVec2::splat(edge).to_extents();
+        encoder.copy_texture_to_texture(part(&old.texture, from), part(texture, to), size);
+    };
+    for Kept { from, to, layers } in &work.kept {
+        for i in 0..*layers {
+            let (before, after) = (from.layer + i, to.layer + i);
+            // A renderer that was replaced meanwhile has nothing to keep.
+            if !old.drawn.get(before as usize).is_some_and(|drawn| *drawn) {
+                continue;
+            }
+            drawn[after as usize] = true;
+            for level in 0..LEVELS {
+                let (before, after) = (TABLES + before, TABLES + after);
+                let corner = UVec2::ZERO;
+                copy((before, corner), (after, corner), level, EDGE >> level);
+            }
+        }
+        let before = arriving(old.shared.0, from.slot);
+        let after = arriving(work.layers, to.slot);
+        let (before, after) = ((before, corner(from.slot)), (after, corner(to.slot)));
+        copy(before, after, 0, EDGE / 2);
+    }
+    queue.submit([encoder.finish()]);
 }
 
 /// What the steps of a frame are made from.
@@ -468,7 +533,7 @@ impl Context<'_, '_, '_> {
             entries[index] = [
                 light.layer + TABLES,
                 light.points,
-                self.arriving(light),
+                arriving(self.work.layers, light.slot),
                 part,
             ];
         }
@@ -502,13 +567,7 @@ impl Context<'_, '_, '_> {
         Some(())
     }
 
-    /// Layer with the arriving light of a light.
-    fn arriving(&self, light: &Seen) -> u32 {
-        TABLES + self.work.layers + light.slot / LIGHTS_PER_LAYER
-    }
-
     fn resolve(&self, maps: &mut Maps, draw: &Draw, light: &Seen) -> Option<()> {
-        let part = light.slot % LIGHTS_PER_LAYER;
         let mut uniform = UniformBuffer::from(ResolveUniform {
             sides: draw.sides,
             points: light.points,
@@ -517,7 +576,7 @@ impl Context<'_, '_, '_> {
                 true => 2,
                 false => POINTS as u32,
             },
-            corner: UVec2::new(part % 2, part / 2) * EDGE / 2,
+            corner: corner(light.slot),
         });
         uniform.write_buffer(self.device, self.queue);
         let seen = maps.texture.create_view(&TextureViewDescriptor {
@@ -527,7 +586,7 @@ impl Context<'_, '_, '_> {
             array_layer_count: Some(light.points / POINTS as u32),
             ..default()
         });
-        let after = view(&maps.texture, self.arriving(light), 0);
+        let after = view(&maps.texture, arriving(self.work.layers, light.slot), 0);
         maps.steps.push(Step {
             pipeline: self.pipelines.resolve,
             group: self.device.create_bind_group(

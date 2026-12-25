@@ -32,6 +32,8 @@ The rays are the costly part, so their result is kept too: for all that the firs
 
 On a machine that takes more than a twentieth of a second for a frame, some frames leave the shadows as they are while something moves.
 
+The number of lights decides how many layers each one gets. When it changes, the texture is replaced by one that is divided in another way. What is shown is copied there, so other lights lose nothing until they are drawn again.
+
 What a shadow depends on is summed up in one number: place, shape and visibility of each object, and what its material lets through. Meshes and pictures that change where they are count by the engine's events, and paint by the texels that wait for the graphics card, for which there is no event.
 
 Sources of light that give no light stand at the points, and the engine draws their depth as for every light. Materials get the maps through the binding of the engine's tables for area lights, in a texture that also holds those tables. The shaders of the engine are changed when they are loaded.
@@ -53,7 +55,8 @@ Sources of light that give no light stand at the points, and the engine draws th
 
 ## Known Limits
 - A map knows only the first surface on its way. Light that passes behind something thin may be judged wrongly by one of the points; more points make that rarer.
-- What a surface lets through is not coloured, and transparent materials cast the shadows that the engine gives them for all lights.
+- Glass and other see-through materials cast the shadow of their whole outline, as they do for all lights in the engine; only parts with less than a twentieth of full opacity cast none. The shadow is never coloured by them.
+- Light that shines through a thin material from behind (`diffuse_transmission`) takes the shadow at the far side of the material. No tool of the editor sets this, and no test covers it.
 - At most 16 area lights have shadows at once. More would leave too few points for each.
 - The texture takes about 80 MB for one light, 250 MB for sixteen, and up to 430 MB while a picture is made. The engine needs 96 MB for the depth.
 

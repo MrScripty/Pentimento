@@ -76,6 +76,23 @@ struct Work {
     slots: u32,
     lights: Vec<Seen>,
     draw: Option<Draw>,
+    /// What goes along when the texture is replaced by one with other places.
+    kept: Vec<Kept>,
+}
+
+/// Maps of a light that move to another place, with its arriving light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Kept {
+    from: Place,
+    to: Place,
+    /// Layers of four points each.
+    layers: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    layer: u32,
+    slot: u32,
 }
 
 /// A light, and which layers show what it sees.
@@ -137,6 +154,8 @@ pub(super) struct Planner {
     pause: u32,
     drew: bool,
     for_picture: bool,
+    /// What moves in this frame, because the lights share the layers in another way.
+    kept: Vec<Kept>,
 }
 
 /// Steps for each light, and lights that there is room for.
@@ -155,9 +174,9 @@ impl Planner {
     fn follow(&mut self, lights: &[(Entity, u64)], casters: u64, for_picture: bool) {
         let (steps, room) = room(lights.len(), for_picture);
         self.for_picture = for_picture;
+        self.kept.clear();
         if (steps, room) != (self.steps, self.slots.len()) {
-            self.slots = vec![None; room];
-            self.steps = steps;
+            self.share(lights, steps, room);
         }
         let changed = std::mem::replace(&mut self.casters, casters) != casters;
         for slot in &mut self.slots {
@@ -180,6 +199,40 @@ impl Planner {
             {
                 *free = Some(Slot::new(*light, *place));
             }
+        }
+    }
+
+    /// Share the layers in another way. Shadows that are shown stay until they are
+    /// drawn again, so nothing is seen of this.
+    fn share(&mut self, lights: &[(Entity, u64)], steps: u32, room: usize) {
+        let before = std::mem::replace(&mut self.slots, vec![None; room]);
+        let old_steps = std::mem::replace(&mut self.steps, steps);
+        let place = |index: usize, steps: u32| Place {
+            layer: index as u32 * steps,
+            slot: index as u32,
+        };
+        let shown = before.into_iter().enumerate();
+        let shown = shown.filter_map(|(index, slot)| Some((index, slot?)));
+        let shown = shown.filter(|(_, slot)| {
+            slot.steps > 0 && lights.iter().any(|(light, _)| *light == slot.light)
+        });
+        // Those that have to move take what the others leave.
+        let (staying, moving): (Vec<_>, Vec<_>) = shown.partition(|(index, _)| *index < room);
+        for (index, mut slot) in staying.into_iter().chain(moving) {
+            let free = match self.slots.get(index) {
+                Some(None) => Some(index),
+                _ => self.slots.iter().position(Option::is_none),
+            };
+            let Some(free) = free else {
+                continue;
+            };
+            slot.steps = slot.steps.min(steps);
+            self.kept.push(Kept {
+                from: place(index, old_steps),
+                to: place(free, steps),
+                layers: slot.steps,
+            });
+            self.slots[free] = Some(slot);
         }
     }
 
@@ -512,6 +565,7 @@ fn plan(
         lights: seen,
         slots: planner.slots.len() as u32,
         draw,
+        kept: planner.kept.clone(),
     });
 }
 
@@ -593,6 +647,40 @@ mod plan_tests {
     }
 
     #[test]
+    fn shadows_stay_when_lights_come_and_go() {
+        let mut planner = Planner::default();
+        planner.follow(&lights(1), 1, false);
+        settle(&mut planner);
+        for (count, points) in [(2, 16), (3, 16), (5, 8), (9, 4)] {
+            planner.follow(&lights(count), 1, false);
+            let seen = planner.seen();
+            assert!(seen.iter().all(|seen| seen.points == points), "{count}");
+            assert_eq!(seen.len(), planner.kept.len());
+            assert!(
+                seen.len() * 2 >= count as usize,
+                "only new ones are missing"
+            );
+            for (seen, kept) in seen.iter().zip(&planner.kept) {
+                assert_eq!((seen.layer, seen.slot), (kept.to.layer, kept.to.slot));
+                assert_eq!(kept.layers, points / POINTS as u32);
+            }
+            settle(&mut planner);
+            planner.follow(&lights(count), 1, false);
+            assert!(planner.kept.is_empty(), "they move once");
+        }
+        // The last two are left, and there are only two places.
+        let last = lights(9).split_off(7);
+        planner.follow(&last, 1, false);
+        let seen: Vec<Entity> = planner.seen().iter().map(|seen| seen.light).collect();
+        assert!(last.iter().all(|(light, _)| seen.contains(light)));
+        let places: Vec<u32> = planner.kept.iter().map(|kept| kept.to.slot).collect();
+        assert_eq!(places, [0, 1]);
+        assert_eq!(planner.kept[1].from.slot, 8);
+        settle(&mut planner);
+        assert!(planner.seen().iter().all(|seen| seen.points == 16));
+    }
+
+    #[test]
     fn a_picture_waits_for_shadows_of_its_own() {
         let mut planner = Planner::default();
         planner.follow(&lights(1), 1, false);
@@ -601,6 +689,10 @@ mod plan_tests {
         assert!(!planner.finished());
         settle(&mut planner);
         assert_eq!(planner.seen()[0].points, 64);
+        // The view goes on with a part of them.
+        planner.follow(&lights(1), 1, false);
+        assert!(planner.finished());
+        assert_eq!(planner.seen()[0].points, 16);
     }
 
     #[test]
