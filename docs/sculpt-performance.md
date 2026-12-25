@@ -121,9 +121,9 @@ Measured on 2026-12-25 in the development profile, which optimizes the painting 
 crates fully and this one mostly, on a sphere of 4,995,224 faces with a 4096 x 4096 texture. The
 whole editor runs without a window, so uploading and drawing are not included. Old and new
 programs ran one after the other, while other programs used 27 to 38 % of the processor and the
-load was 10 to 25. One run each, so differences of a third mean nothing. Every pair is the time before and after pressing, entering and
-leaving were made faster. "Longest" is the longest single frame, "All" the time until the result
-is there.
+load was 10 to 25. One run each, so differences of a third mean nothing. Every pair is the time
+before and after pressing, entering and leaving were made faster. "Longest" is the longest single
+frame, "All" the time until the result is there.
 
 | Step | Side | Pole |
 | --- | --- | --- |
@@ -159,7 +159,7 @@ These still happen in one frame, with the longest frame in brackets: changing th
 365), baking while sculpting (277 to 388), undoing that (306 to 522), the first stroke with its
 storage (2,400 to 3,700) and changing the size of the texture (3,100 to 4,000). They were not
 part of this work, and old and new are equal within the noise. The process never held more than
-5.2 GB before and 4.6 GB now.
+5.4 GB before and 5.3 GB now.
 
 ## Everything around a stroke
 
