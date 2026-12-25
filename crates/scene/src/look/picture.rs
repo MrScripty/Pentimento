@@ -13,8 +13,9 @@ use bevy::light::{EnvironmentMapLight, Skybox};
 use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    Extent3d, PipelineCache, TextureDimension, TextureFormat, TextureUsages,
+    Extent3d, PipelineCache, PollType, TextureDimension, TextureFormat, TextureUsages,
 };
+use bevy::render::renderer::RenderDevice;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::render::{Render, RenderApp};
 use pentimento_ipc::{BevyToUi, PictureRequest, SurroundingsKind};
@@ -278,6 +279,13 @@ fn advance(world: &mut World) {
     }
     task.ready = if prepared { task.ready + 1 } else { 0 };
     if task.ready < READY_FRAMES {
+        // The engine sorts lights with numbers that come back from the graphics card. A
+        // slow card is some frames behind, and the picture would lack the lights.
+        if let Some(device) = world.get_resource::<RenderDevice>()
+            && let Err(problem) = device.poll(PollType::wait_indefinitely())
+        {
+            warn!("The graphics card did not answer in time for the picture: {problem}");
+        }
         return;
     }
     task.taken = true;
