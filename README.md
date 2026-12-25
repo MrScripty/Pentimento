@@ -1,6 +1,6 @@
 # Pentimento
 
-**Sculpt, texture, light and render 3D art in one place.** Pentimento is a desktop app for Linux, free and open source under the permissive [Apache 2.0 license](LICENSE).
+**Sculpt, texture, light and render 3D art.** Pentimento is a desktop app, free and open source under the permissive [Apache 2.0 license](LICENSE).
 
 ![The Paint workspace with a lit reef scene: an octopus on a mossy rock, with corals, kelp and a crab around it, and brushes, colors and layers in the dock](docs/images/painting.jpg)
 
