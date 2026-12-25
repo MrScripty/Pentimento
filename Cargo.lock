@@ -6597,6 +6597,7 @@ dependencies = [
  "egui",
  "pentimento-frontend-core",
  "pentimento-ipc",
+ "serde_json",
 ]
 
 [[package]]

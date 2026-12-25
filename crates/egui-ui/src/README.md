@@ -8,19 +8,15 @@ experimental Bevy-integrated frontend path.
 | File/Folder | Description |
 |-------------|-------------|
 | `lib.rs` | Public facade for the egui UI crate and its exported state types. |
-| `state.rs` | Framework-neutral egui-facing snapshot/runtime state and inbound message application. |
-| `app.rs` | Tool strip, options bar, properties dock, startup guidance and native capture geometry. |
-| `icons.rs` | Draws the catalog's SVG path icons. |
-| `paint_color.rs` | Color editor and the two current colors. |
-| `brush_panel.rs` | Brush shelf with engine-drawn samples, saved brushes and brush dynamics. |
-| `paint_panel.rs` | Paint options, color, material, canvas and projection. |
-| `paint_operations.rs` | Whole-layer fills, adjustments, texture size and export. |
-| `layers_panel.rs` | One layer list for canvases and objects, with masks and blend modes. |
-| `sculpt_panel.rs` | Sculpt options, mask, detail, remeshing, filters and shading. |
-| `modeling_panel.rs` | Mesh edit tools, actions and the numbers of the last operation. |
-| `project_dialog.rs` | Local Save/Open/New workflows, frozen owner confirmation and pending receipts. |
-| `controls.rs` | Shared typed command and widget helpers. |
-| `tests.rs` | Actual headless egui interaction, responsive layout, repeated dispatch and lifecycle regressions. |
+| `app.rs` | Arrangement of the window, keyboard ownership, and the areas that strokes keep off. |
+| `state.rs` | What the interface remembers itself, and the snapshot of the renderer's reports. |
+| `asks.rs` | Collects the commands of one frame. |
+| `toolbar.rs`, `add_menu.rs`, `file_dialog.rs`, `notices.rs` | Menus and modes, adding objects, all file work, errors and notices. |
+| `object/`, `paint/`, `sculpt/`, `modeling/` | One mode each. |
+| `graph/` | Editor for the graphs of materials and masks. |
+| `brushes.rs` | The brush shelf that painting and sculpting share. |
+| `widgets/`, `theme.rs`, `icons.rs`, `pictures.rs` | Controls, colors, icons, and pictures on the graphics card. |
+| `tests/` | The workspace driven by real input. |
 | `test_render.rs` | Test-only CPU capture of actual egui triangles, clipping and font-atlas output. |
 
 ## Problem
@@ -54,9 +50,8 @@ backend-derived native frontend state lives in `crates/frontend-core`.
   scene mutation lifecycles.
 
 ## Revisit Triggers
-- The egui path grows enough panel complexity to justify subdirectories.
-- A framework-neutral native UI core is extracted and reduces the responsibility
-  currently held by `state.rs`.
+- A mode needs state that outlives a project.
+- Dioxus gets the same sections, and more of them can be shared.
 
 ## Dependencies
 **Internal:** `crates/ipc`, `crates/frontend-core`  
@@ -82,7 +77,8 @@ let _commands = show_root_ui(&egui::Context::default(), &mut snapshot, &mut runt
   receipts before drawing and dispatches returned commands through the shared owner.
 - Brush settings, selection, history availability, projection status and document
   ownership come from acknowledged snapshots. Editing controls send commands;
-  they do not optimistically change accepted settings.
+  they do not optimistically change accepted settings. Graphs and masks of live
+  layers show an edit at once, as `frontend_core::live_layers` describes.
 - `runtime.ui_regions()` supplies real panel/window/menu/picker rectangles in egui
   points. The native adapter converts by `pixels_per_point / window_scale_factor`
   and publishes `LayoutUpdate`; an open document modal includes the whole viewport.
@@ -90,8 +86,11 @@ let _commands = show_root_ui(&egui::Context::default(), &mut snapshot, &mut runt
   operations suppress duplicate submission and cancellation; only a newer matching
   operation receipt closes the modal. The shared native reducer retains exactly
   three latest operation receipts so a different operation cannot hide completion.
-- Rename drafts reconcile with changed accepted names and reset on submission.
-  Draft maps retain live layer identities and clear on document/receiver replacement.
+- A name is typed in the place where it is shown and sent with Enter. What is typed
+  but not sent is forgotten when the project or the mode changes.
+- Keys belong to the scene until a control asks for them: typing in a field, a menu,
+  the canvas of a graph, or F6, which brings the keyboard to the controls. Tab then goes
+  on, and Escape gives the keyboard back.
 - UV history counters describe retained/pending payload, not total process memory.
   Backend notices expose expiration, admission refusal and external-edit conflicts.
   Sculpt Undo/Redo restores committed strokes through the existing validated owner;
@@ -99,8 +98,8 @@ let _commands = show_root_ui(&egui::Context::default(), &mut snapshot, &mut runt
 
 ## Native Workspace
 
-Paint and Sculpt use a tool strip at the left, an options bar along the top and a
-properties and layer dock at the right. Tools, tips and blend modes come from the
+Every mode has a dock at the right; Paint, Sculpt and Edit mesh add a tool strip at the
+left and an options bar along the top. Tools, tips and blend modes come from the
 renderer's catalog. See [workspace design and evidence](../WORKSPACE.md).
 
 ## Validation
@@ -117,27 +116,5 @@ and the egui version coupling remain a separate workstream.
 - No persisted artifact or stable external serialization is produced here.
 
 ## Native Input Contract
-The egui producer publishes admitted keys with chronological modifiers, focus and
-cursor origins. One Scene dispatcher orders Canvas, DirectUV and Sculpt pointer
-segments with Undo/Redo, Escape, Ctrl+Tab, Shift+Tab and F/Enter brush adjustments.
-Each segment settles through the existing owner before the next intent. Scheduled
-and explicit queue processing share one cached reader; other message observers
-retain their messages. Mode changes resolve against accepted state.
-
-Empty or stale document frames do not fall back to raw keys. Frame reconciliation
-samples held Canvas gestures once and touches only verified native strokes.
-Public Canvas and DirectUV strokes retain their owner; native mode changes refuse
-until those strokes finish. Public Sculpt events retain their existing Exit
-semantics. A public replacement or termination detaches stale native input ownership,
-including reused IDs, without cancelling the public stroke. Open discards old
-input and starts fresh history. Existing validated geometry restoration, memory
-limits and external-edit conflict handling remain authoritative. Other frontends
-retain their existing routes.
-
-Production CPU regressions exercise real egui fields, mouse/touch capture, held
-modifiers, repeated chords, AltGraph, focus return, stroke/history order, rejected
-targets, public lifecycle ownership and New/Open replacement. Fresh Scene/App/Core/
-UI compilation against compatible official Bevy 0.18.1 and egui 0.33.3 libraries
-qualified 154 controller tests, 135 Scene tests and 14 widget tests; two manual tests
-remain ignored. Native GUI, GPU, physical stylus and Bevy 0.20 renderer/UI migration
-remain separate qualifications.
+How keys and presses reach the scene in order is described once, in
+[the adapter's README](../../app/src/render/ui_egui/README.md#native-input-contract).
