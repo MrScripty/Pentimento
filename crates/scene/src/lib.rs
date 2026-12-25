@@ -397,15 +397,20 @@ mod start_tests {
 
     #[test]
     fn the_sky_finds_the_air_that_the_lighting_makes() {
-        let mut app = App::new();
-        app.add_plugins(MinimalPlugins)
-            .init_resource::<Assets<Mesh>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<Assets<bevy::light::atmosphere::ScatteringMedium>>()
-            // In this order the sky would be first if nothing else were said.
-            .add_plugins((start, LightingPlugin));
-        app.update();
-        let mut skies = app.world_mut().query::<&Atmosphere>();
-        assert_eq!(skies.iter(app.world()).count(), 1);
+        // Without an order of their own, systems run in one that depends on this.
+        for lighting_first in [true, false] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .init_resource::<Assets<Mesh>>()
+                .init_resource::<Assets<StandardMaterial>>()
+                .init_resource::<Assets<bevy::light::atmosphere::ScatteringMedium>>();
+            match lighting_first {
+                true => app.add_plugins((LightingPlugin, start)),
+                false => app.add_plugins((start, LightingPlugin)),
+            };
+            app.update();
+            let mut skies = app.world_mut().query::<&Atmosphere>();
+            assert_eq!(skies.iter(app.world()).count(), 1);
+        }
     }
 }
