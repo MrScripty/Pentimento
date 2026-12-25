@@ -11,6 +11,7 @@ Moves the vertices of a surface by the height that is painted on it.
 | `offset.rs` | The way of one vertex, from the sides that meet in it. |
 | `finer.rs` | Splitting triangles in four without changing the surface. |
 | `shown.rs` | `ShownSurface`: pieces for the renderer, moved one by one, and rays against them. |
+| `whole.rs` | `Whole`: all pieces joined, with their own normals and the normal map that is left. |
 | `polygons.rs` | Baking into polygons: dividing faces into four-sided ones, then moving them. |
 | `tests.rs` | Numbers: positions against the height map, closed seams, rays, normals. |
 
@@ -33,6 +34,11 @@ The shown surface keeps the normals and tangents of the surface at rest. The nor
 of the painted height tilts them, and it holds all slopes, coarse and fine. Geometry
 therefore gives silhouette, shadows and picking, and the normal map all of the shading,
 so nothing counts twice however coarse the mesh is.
+
+Other programs light the triangles they are given. `Whole` therefore has normals that are
+turned as far as the triangles were, and `remaining` works out for each texel which normal
+the map must hold on top of those to look the same as here. Slopes that the triangles show
+leave the map in this way, and finer ones stay.
 
 Pieces follow a space-filling curve, have 16-bit indices and know the cells of the
 height map they read. Boxes around 64 triangles make rays fast without a tree that would

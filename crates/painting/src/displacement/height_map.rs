@@ -56,6 +56,13 @@ impl HeightMap {
     pub fn values(&self) -> &[f32] {
         &self.heights.values
     }
+    /// All heights as they are shown.
+    pub fn times(&self, amount: f32) -> Heights {
+        Heights {
+            region: self.heights.region,
+            values: self.values().iter().map(|h| h * amount).collect(),
+        }
+    }
     /// A bound of all heights on both sides of zero.
     pub fn most(&self) -> f32 {
         self.most

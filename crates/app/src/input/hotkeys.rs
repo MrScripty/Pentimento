@@ -56,6 +56,7 @@ pub fn handle_devtools_hotkey(
 }
 
 /// Whether one of two keys is down. A quick press may end in the frame that it began in.
+#[cfg(feature = "cef")]
 fn held(keys: &ButtonInput<KeyCode>, either: [KeyCode; 2]) -> bool {
     keys.any_pressed(either) || keys.any_just_released(either)
 }

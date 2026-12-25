@@ -11,6 +11,7 @@ object's geometry.
 | `display.rs` | Pieces that show a displaced object, and rays against them. |
 | `bake.rs` | Baking on a thread, installing the result, and the undo step. |
 | `tests.rs` | Everything through the real commands, with undo, save and open. |
+| `tests/export.rs` | Displaced objects in files of other programs, read again and compared. |
 
 ## Problem
 Height painted on layers is a length at each texel. A normal map shows its slopes but no

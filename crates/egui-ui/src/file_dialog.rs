@@ -5,10 +5,12 @@ use crate::{
     egui::{self, Key, Ui},
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::{self, ERROR, MUTED, STRONG},
-    widgets::{check, name_field, toggle_action},
+    widgets::{check, hint, name_field, toggle_action},
 };
-use pentimento_frontend_core::files::{FileOperation, FileOptions, PICTURE_SIDE, PICTURE_SIZES};
-use pentimento_ipc::UiToBevy;
+use pentimento_frontend_core::files::{
+    DisplacedObjects, FileOperation, FileOptions, PICTURE_SIDE, PICTURE_SIZES, SHAPES,
+};
+use pentimento_ipc::{ModelCommand, UiToBevy};
 
 const NO_CHOOSER: &str = "This desktop offers no file chooser. Type the path instead.";
 
@@ -28,6 +30,8 @@ pub(crate) struct FileDialog {
     error: Option<String>,
     /// Gives the keyboard to the first control.
     start: bool,
+    /// Whether the renderer still has to be asked what there is to choose.
+    unasked: bool,
 }
 
 impl FileDialog {
@@ -52,6 +56,7 @@ impl FileDialog {
             choosing: None,
             error: None,
             start: true,
+            unasked: operation == FileOperation::Export,
         });
     }
 
@@ -119,6 +124,9 @@ pub(crate) fn show(
     let Some(dialog) = runtime.file_dialog.as_mut() else {
         return;
     };
+    if std::mem::take(&mut dialog.unasked) {
+        asks.send(UiToBevy::ModelCommand(ModelCommand::GetDisplaced));
+    }
     let mut close = dialog.answers(state, &mut runtime.no_file_chooser, asks);
     let window = ctx.content_rect();
     let frame = egui::Frame::window(&ctx.global_style())
@@ -193,7 +201,7 @@ fn contents(
             }
         });
     }
-    ui.add_enabled_ui(!working, |ui| options(ui, dialog));
+    ui.add_enabled_ui(!working, |ui| options(ui, dialog, state.displaced));
     if let Some(notice) = state.project.notice.as_ref().filter(|_| working) {
         ui.colored_label(MUTED, notice);
     }
@@ -223,7 +231,7 @@ fn contents(
     close
 }
 
-fn options(ui: &mut Ui, dialog: &mut FileDialog) {
+fn options(ui: &mut Ui, dialog: &mut FileDialog, displaced: DisplacedObjects) {
     let options = &mut dialog.options;
     let set = |ui: &mut Ui, label, on: &mut bool| {
         *on = check(ui, label, *on, "").unwrap_or(*on);
@@ -231,6 +239,20 @@ fn options(ui: &mut Ui, dialog: &mut FileDialog) {
     match dialog.operation {
         FileOperation::Export => {
             set(ui, "Only selected objects", &mut options.selected_only);
+            if displaced.matter(options) {
+                ui.label("Shape of displaced objects");
+                ui.horizontal(|ui| {
+                    for (own, label, _) in SHAPES {
+                        if toggle_action(ui, options.own_geometry == own, label) {
+                            options.own_geometry = own;
+                        }
+                    }
+                });
+                let chosen = SHAPES.iter().find(|shape| shape.0 == options.own_geometry);
+                if let Some((.., about)) = chosen {
+                    hint(ui, *about);
+                }
+            }
             set(ui, "Replace existing files", &mut options.replace);
         }
         FileOperation::Render => {

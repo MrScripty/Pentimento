@@ -63,10 +63,25 @@ try {
     await page.keyboard.press('Escape');
 
     await file('Export model...');
+    assert.equal(await last('ModelCommand'), 'GetDisplaced');
+    assert.equal(await button('As displayed').count(), 0, 'nothing is displaced');
+    await receive('DisplacedObjects', { all: 2, selected: 1 });
+    assert.equal(await button('As displayed').getAttribute('aria-pressed'), 'true');
+    await button('Own geometry').click();
+    await page.getByText('Objects keep the triangles they have.').waitFor();
+    await path.fill('/tmp/own.glb');
+    await button('Export').click();
+    assert.deepEqual(await last('ModelCommand'), { Export: { path: '/tmp/own.glb', selected_only: false, replace: false, own_geometry: true } });
+    await finish('Export', true, 'Exported 2 objects to own.glb.');
+
+    await file('Export model...');
+    await receive('DisplacedObjects', { all: 2, selected: 0 });
+    await button('As displayed').waitFor();
     await page.getByLabel('Only selected objects').check();
+    assert.equal(await button('As displayed').count(), 0, 'none of the selected ones');
     await path.fill('/tmp/out.obj');
     await button('Export').click();
-    assert.deepEqual(await last('ModelCommand'), { Export: { path: '/tmp/out.obj', selected_only: true, replace: false } });
+    assert.deepEqual(await last('ModelCommand'), { Export: { path: '/tmp/out.obj', selected_only: true, replace: false, own_geometry: false } });
     await finish('Export', false, 'There is a file out.obj already. Choose another name.');
     await page.getByLabel('Replace existing files').check();
     await button('Export').click();
@@ -92,6 +107,8 @@ try {
     if (process.env.PENTIMENTO_UI_SHOTS) {
         await page.keyboard.press('Escape');
         await file('Export model...');
+        await receive('DisplacedObjects', { all: 2, selected: 1 });
+        await button('As displayed').waitFor();
         await page.screenshot({ path: `${process.env.PENTIMENTO_UI_SHOTS}/export-model.png` });
     }
     assert.deepEqual(errors, []);

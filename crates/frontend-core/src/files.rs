@@ -26,6 +26,8 @@ pub struct FileWords {
 pub struct FileOptions {
     /// Export only what is selected.
     pub selected_only: bool,
+    /// Export displaced objects without the shape that they are displayed in.
+    pub own_geometry: bool,
     pub replace: bool,
     pub size: [u32; 2],
     pub transparent: bool,
@@ -34,6 +36,7 @@ impl Default for FileOptions {
     fn default() -> Self {
         Self {
             selected_only: false,
+            own_geometry: false,
             replace: false,
             size: [1920, 1080],
             transparent: false,
@@ -51,6 +54,37 @@ pub const PICTURE_SIZES: [[u32; 2]; 6] = [
     [2048, 2048],
     [1080, 1350],
 ];
+
+/// What an export can write of objects that are displaced by their painted height: the
+/// value of `own_geometry`, its name, and what it means.
+pub const SHAPES: [(bool, &str, &str); 2] = [
+    (
+        false,
+        "As displayed",
+        "Painted height becomes triangles. Details finer than those stay in the normal map.",
+    ),
+    (
+        true,
+        "Own geometry",
+        "Objects keep the triangles they have. All painted height stays in the normal map.",
+    ),
+];
+
+/// Objects of the scene that are displayed in another shape than their own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisplacedObjects {
+    pub all: usize,
+    pub selected: usize,
+}
+impl DisplacedObjects {
+    /// Whether an export has a choice between [`SHAPES`].
+    pub fn matter(self, options: &FileOptions) -> bool {
+        match options.selected_only {
+            true => self.selected > 0,
+            false => self.all > 0,
+        }
+    }
+}
 
 impl FileOperation {
     pub const ALL: [Self; 7] = [
@@ -169,6 +203,7 @@ impl FileOperation {
             Self::Export => UiToBevy::ModelCommand(ModelCommand::Export {
                 path,
                 selected_only: options.selected_only,
+                own_geometry: options.own_geometry,
                 replace,
             }),
             Self::Surroundings => UiToBevy::LookCommand(LookCommand::LoadSurroundings { path }),
@@ -208,6 +243,30 @@ mod tests {
             assert!(matches!(
                 send(FileOperation::Render, agreed),
                 UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest { replace, width: 1920, .. })) if replace == agreed
+            ));
+        }
+    }
+
+    #[test]
+    fn the_shape_is_a_choice_only_where_it_makes_a_difference() {
+        let displaced = |all, selected| DisplacedObjects { all, selected };
+        let options = |selected_only| FileOptions {
+            selected_only,
+            ..FileOptions::default()
+        };
+        assert!(!displaced(0, 0).matter(&options(false)));
+        assert!(displaced(2, 0).matter(&options(false)));
+        assert!(!displaced(2, 0).matter(&options(true)));
+        assert!(displaced(0, 1).matter(&options(true)), "it is hidden");
+        assert!(!SHAPES[0].0, "the displayed shape comes first");
+        for (own, ..) in SHAPES {
+            let options = FileOptions {
+                own_geometry: own,
+                ..FileOptions::default()
+            };
+            assert!(matches!(
+                FileOperation::Export.command("/tmp/a.glb", "7", &options, false),
+                UiToBevy::ModelCommand(ModelCommand::Export { own_geometry, .. }) if own_geometry == own
             ));
         }
     }

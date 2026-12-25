@@ -14,6 +14,8 @@ mod tests;
 pub(crate) use bake::Baked;
 #[cfg(feature = "sculpting")]
 pub(crate) use bake::PutAway;
+#[cfg(feature = "sculpting")]
+pub(crate) use display::vertices;
 pub(crate) use display::{Displaced, HeightPiece, raycast, seen, seen_above, show_displaced};
 
 use crate::mesh_paint_mode::PaintableMesh;

@@ -93,6 +93,10 @@ impl Displaced {
         let shown = self.shown.as_ref()?;
         Some((&shown.surface, self.relief.atlas().mesh()))
     }
+    /// The geometry it was made for, and what moves that.
+    pub fn moved_by(&self) -> (&Arc<Relief>, &HeightMap, f32) {
+        (&self.relief, &self.map, self.amount)
+    }
     /// The shown surface as an ordinary one.
     pub fn whole(&self) -> Option<Arc<SurfaceMesh>> {
         let shown = self.shown.as_ref()?;
@@ -188,7 +192,7 @@ pub(crate) fn raycast(
 }
 
 /// Attributes of a mesh with tangents, which painted relief has seen to.
-fn vertices(mesh: &Mesh, surface: &SurfaceMesh) -> Option<Vertices> {
+pub(crate) fn vertices(mesh: &Mesh, surface: &SurfaceMesh) -> Option<Vertices> {
     let (
         Some(VertexAttributeValues::Float32x3(positions)),
         Some(VertexAttributeValues::Float32x3(normals)),

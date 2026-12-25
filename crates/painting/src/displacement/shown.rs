@@ -25,7 +25,7 @@ const NOWHERE: Bounds = (Vec3::INFINITY, Vec3::NEG_INFINITY);
 #[derive(Clone)]
 pub struct Piece {
     /// Places on the surface as it is.
-    rest: Vec<Vec3>,
+    pub(super) rest: Vec<Vec3>,
     /// Places on the displaced surface.
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
@@ -110,6 +110,16 @@ impl ShownSurface {
     }
     pub fn face_count(&self) -> usize {
         self.places.len()
+    }
+    pub(super) fn splits(&self) -> u32 {
+        self.splits
+    }
+    /// The piece that shows a part of a triangle, and the vertices of the part in it.
+    pub(super) fn corners_of(&self, face: u32, part: u32) -> (usize, [usize; 3]) {
+        let place = self.places[((face << (2 * self.splits)) + part) as usize] as usize;
+        let (at, face) = (place / PIECE, place % PIECE);
+        let indices = &self.pieces[at].indices;
+        (at, [0, 1, 2].map(|i| usize::from(indices[face * 3 + i])))
     }
 
     /// Move everything, for another amount.

@@ -9,7 +9,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use painting::relief::{Ground, Relief, Vertices};
+use painting::relief::{Ground, Heights, Relief, Vertices};
 use pentimento_ipc::PaintedHeightView;
 use std::sync::Arc;
 
@@ -69,11 +69,7 @@ pub(crate) struct OwnRelief {
 }
 impl PaintedRelief {
     pub(crate) fn own(&self, images: &Assets<Image>) -> OwnRelief {
-        let below = Below::new(&self.original, images);
-        OwnRelief {
-            texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
-            flipped: below.flipped,
-        }
+        OwnRelief::copied(&self.original, images)
     }
     /// Shown height for each unit of the painted one, and what it lies on.
     pub(crate) fn look(&self) -> (f32, Ground) {
@@ -85,13 +81,45 @@ impl PaintedRelief {
     }
 }
 impl OwnRelief {
+    fn copied(original: &Original, images: &Assets<Image>) -> Self {
+        let below = Below::new(original, images);
+        Self {
+            texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
+            flipped: below.flipped,
+        }
+    }
+    /// The map that a material has without paint.
+    pub(crate) fn of(
+        painted: Option<&PaintedRelief>,
+        material: &StandardMaterial,
+        images: &Assets<Image>,
+    ) -> Self {
+        match painted.filter(|painted| painted.bound) {
+            Some(painted) => painted.own(images),
+            None => Self::copied(&Original::of(material), images),
+        }
+    }
+    fn below(&self) -> Below<'_> {
+        let texture = self.texture.as_ref();
+        Below {
+            texture: texture.map(|(data, w, h)| (data.as_slice(), *w, *h)),
+            flipped: self.flipped,
+        }
+    }
+    /// The normals that a surface shows after `heights` moved it.
+    pub(crate) fn displaced_normals(
+        &self,
+        relief: &Relief,
+        vertices: &Vertices,
+        heights: &Heights,
+        region: Region,
+    ) -> Vec<Vec3> {
+        self.below()
+            .normals(relief, vertices, heights, region, Ground::Displaced)
+    }
     /// Bytes of the texture for one rectangle of painted normals.
     pub(crate) fn write(&self, normals: &[Vec3], region: Region, size: (u32, u32), out: &mut [u8]) {
-        let texture = self.texture.as_ref();
-        let below = Below {
-            texture: texture.map(|(data, w, h)| (&data[..], *w, *h)),
-            flipped: self.flipped,
-        };
+        let below = self.below();
         let across = (region.2 as usize).max(1);
         let out = out.as_chunks_mut::<4>().0.chunks_mut(across);
         for ((normals, out), y) in normals.chunks(across).zip(out).zip(region.1..) {
@@ -124,7 +152,24 @@ impl<'a> Below<'a> {
             flipped: original.flipped,
         }
     }
-    /// Painted relief on top of the object's own at a texel.
+    /// Painted relief on top of the object's own for a rectangle of texels.
+    fn normals(
+        &self,
+        relief: &Relief,
+        vertices: &Vertices,
+        heights: &Heights,
+        region: Region,
+        ground: Ground,
+    ) -> Vec<Vec3> {
+        let size = relief.atlas().dimensions();
+        let mut normals = relief.normals(vertices, heights, region, ground);
+        for (i, normal) in (0u32..).zip(&mut normals) {
+            let texel = (region.0 + i % region.2, region.1 + i / region.2);
+            *normal = self.with(*normal, texel, size);
+        }
+        normals
+    }
+    /// The same at a texel.
     #[inline]
     fn with(&self, painted: Vec3, (x, y): (u32, u32), (width, height): (u32, u32)) -> Vec3 {
         let Some((data, w, h)) = self.texture else {
@@ -321,13 +366,8 @@ pub(crate) fn upload_painted_relief(
                 let mut heights =
                     document.height_region(Some(active), stroke, relief.reach(region));
                 heights.values.iter_mut().for_each(|h| *h *= look.0);
-                let normals = relief.normals(&vertices, &heights, region, ground);
-                let texel = |i: u32| (region.0 + i % region.2, region.1 + i / region.2);
-                let bytes: Vec<u8> = normals
-                    .into_iter()
-                    .enumerate()
-                    .flat_map(|(i, n)| encoded(below.with(n, texel(i as u32), size)))
-                    .collect();
+                let normals = below.normals(&relief, &vertices, &heights, region, ground);
+                let bytes: Vec<u8> = normals.into_iter().flat_map(encoded).collect();
                 (region, bytes)
             };
             crate::projection_mapping::in_parallel(regions.len(), |i| vec![compose(regions[i])])

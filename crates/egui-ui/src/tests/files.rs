@@ -149,8 +149,48 @@ fn an_export_says_what_and_whether_to_replace() {
     assert!(
         matches!(
             &commands[..],
-            [UiToBevy::ModelCommand(ModelCommand::Export { path, selected_only: true, replace: true })]
+            [UiToBevy::ModelCommand(ModelCommand::Export { path, selected_only: true, replace: true, own_geometry: false })]
                 if path == "/tmp/chair.glb"
+        ),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn an_export_offers_two_shapes_only_if_objects_are_displaced() {
+    let mut h = Harness::new();
+    h.project();
+    let commands = h.choose("File", "Export model...");
+    let asked = |c: &UiToBevy| matches!(c, UiToBevy::ModelCommand(ModelCommand::GetDisplaced));
+    assert_eq!(commands.iter().filter(|c| asked(c)).count(), 1);
+    assert!(!h.has("As displayed"));
+    h.tell(BevyToUi::DisplacedObjects {
+        all: 1,
+        selected: 0,
+    });
+    h.settle();
+    assert!(h.shows(
+        "Painted height becomes triangles. Details finer than those stay in the normal map."
+    ));
+    h.click("Only selected objects");
+    h.settle();
+    assert!(!h.has("As displayed"), "none of the selected ones");
+    h.click("Only selected objects");
+    h.settle();
+    h.click("Own geometry");
+    h.settle();
+    assert!(h.shows(
+        "Objects keep the triangles they have. All painted height stays in the normal map."
+    ));
+    h.click("Absolute local file path");
+    let commands = h.enter("/tmp/chair.obj");
+    assert!(
+        matches!(
+            &commands[..],
+            [UiToBevy::ModelCommand(ModelCommand::Export {
+                own_geometry: true,
+                ..
+            })]
         ),
         "{commands:?}"
     );

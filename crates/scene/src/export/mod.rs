@@ -4,6 +4,8 @@
 //! under their name only once they are complete.
 
 mod glb;
+#[cfg(feature = "mesh_painting")]
+mod shape;
 mod wavefront;
 
 use crate::surface_cache::copied;
@@ -18,11 +20,14 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 /// One object with its place in the world.
+#[derive(Default)]
 struct Piece {
     name: String,
     place: Transform,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    /// Empty where the normal map was made without particular ones.
+    tangents: Vec<[f32; 4]>,
     /// Empty if the object has none.
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
@@ -53,14 +58,30 @@ struct Scene {
     pieces: Vec<Piece>,
     looks: Vec<Look>,
     pictures: Vec<Picture>,
+    /// Surfaces that are still to be made, each for one of the pieces.
+    #[cfg(feature = "mesh_painting")]
+    shapes: Vec<(usize, shape::Shape)>,
 }
 
-pub(crate) fn export(world: &mut World, path: &str, selected_only: bool, replace: bool) {
+/// What to write, and whether it may take the place of files.
+#[derive(Clone, Copy)]
+pub(crate) struct Choice {
+    pub selected_only: bool,
+    /// Leave out the shape that painted height gives an object on screen.
+    pub own_geometry: bool,
+    pub replace: bool,
+}
+
+pub(crate) fn export(world: &mut World, path: &str, choice: Choice) {
     const OPERATION: &str = "Export";
     let path = PathBuf::from(path.trim());
-    let scene = check(&path, replace).and_then(|()| copy(world, selected_only));
+    let replace = choice.replace;
+    let scene = check(&path, replace).and_then(|()| copy(world, choice));
     crate::project::run_file_work(world, OPERATION, "Exporting the model.", move || {
-        let scene = scene?;
+        #[cfg_attr(not(feature = "mesh_painting"), allow(unused_mut))]
+        let mut scene = scene?;
+        #[cfg(feature = "mesh_painting")]
+        scene.make_shapes()?;
         let count = scene.pieces.len();
         match is_binary(&path) {
             true => glb::write(&scene, &path, replace)?,
@@ -71,6 +92,49 @@ pub(crate) fn export(world: &mut World, path: &str, selected_only: bool, replace
         let message = format!("Exported {count} {objects} to {name}.");
         Ok(Box::new(move |_: &mut World| Ok(message)))
     });
+}
+
+/// Tell interfaces how many objects are shown in another shape than their own.
+pub(crate) fn report_displaced(world: &mut World) {
+    let mut count = |selected_only| {
+        let entities = exported(world, selected_only).into_iter();
+        entities
+            .filter(|entity| is_displaced(world, *entity))
+            .count()
+    };
+    let message = pentimento_ipc::BevyToUi::DisplacedObjects {
+        all: count(false),
+        selected: count(true),
+    };
+    if let Some(mut outbound) = world.get_resource_mut::<crate::OutboundUiMessages>() {
+        outbound.send(message);
+    }
+}
+
+#[cfg(feature = "mesh_painting")]
+use shape::is_displaced;
+#[cfg(not(feature = "mesh_painting"))]
+fn is_displaced(_: &World, _: Entity) -> bool {
+    false
+}
+
+#[cfg(feature = "mesh_painting")]
+impl Scene {
+    /// Work out the displayed surfaces, one after the other to need less memory.
+    fn make_shapes(&mut self) -> Result<(), String> {
+        for (at, shape) in std::mem::take(&mut self.shapes) {
+            let (whole, normals) = shape.make()?;
+            let piece = &mut self.pieces[at];
+            piece.positions = whole.positions;
+            piece.normals = whole.normals;
+            piece.tangents = whole.tangents;
+            piece.uvs = whole.uvs;
+            piece.indices = whole.indices;
+            self.looks[piece.material].normal = Some(self.pictures.len());
+            self.pictures.push(normals);
+        }
+        Ok(())
+    }
 }
 
 fn is_binary(path: &Path) -> bool {
@@ -103,10 +167,10 @@ fn taken(path: &Path) -> String {
 }
 
 /// Copy what is shown, which includes paint and the state of a sculpted object.
-fn copy(world: &mut World, selected_only: bool) -> Result<Scene, String> {
-    let entities = exported(world, selected_only);
+fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
+    let entities = exported(world, choice.selected_only);
     if entities.is_empty() {
-        return Err(match selected_only {
+        return Err(match choice.selected_only {
             true => "Select the objects to export first.".into(),
             false => "There are no objects to export.".into(),
         });
@@ -117,19 +181,52 @@ fn copy(world: &mut World, selected_only: bool) -> Result<Scene, String> {
     let mut scene = Scene::default();
     let mut known = HashMap::new();
     let mut placed = HashMap::new();
+    // Memory that the work after this copy needs, over all objects.
+    let mut later = 0;
     for entity in entities {
         let name = world.get::<Name>(entity).map_or("Object", |n| n.as_str());
+        let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+        let handle = handle.ok_or("An object has no material.")?;
+        let place = world.get::<Transform>(entity).copied().unwrap_or_default();
+        #[cfg(feature = "mesh_painting")]
+        if !choice.own_geometry && is_displaced(world, entity) {
+            let from = materials.get(&handle.0);
+            let from = from.ok_or("A material is still loading.")?;
+            if let Some(shape) = shape::Shape::of(world, entity, name, from)? {
+                later += shape.bytes();
+                painting::memory::room_for(later).map_err(|shortage| {
+                    format!(
+                        "{name} cannot be exported in its displayed shape now. {shortage} Its own \
+                         geometry needs less."
+                    )
+                })?;
+                // Its normal map fits nothing else, so it has a material of its own.
+                let from = StandardMaterial {
+                    normal_map_texture: None,
+                    ..from.clone()
+                };
+                let look = look(&from, images, &mut placed, &mut scene.pictures);
+                scene.looks.push(look);
+                scene.shapes.push((scene.pieces.len(), shape));
+                scene.pieces.push(Piece {
+                    name: name.to_owned(),
+                    place,
+                    material: scene.looks.len() - 1,
+                    ..default()
+                });
+                continue;
+            }
+        }
         let mesh = world.get::<Mesh3d>(entity).and_then(|m| meshes.get(&m.0));
         #[cfg(feature = "sculpting")]
         let sculpted = sculpted(world, entity);
         #[cfg(feature = "sculpting")]
         let mesh = sculpted.as_ref().or(mesh);
         // The copy here, and the file, which is put together in memory.
-        let bytes = mesh.map_or(0, crate::surface_cache::size) * 3;
-        painting::memory::room_for(bytes)
+        let bytes = mesh.map_or(0, crate::surface_cache::size);
+        later += bytes * 2;
+        painting::memory::room_for(bytes + later)
             .map_err(|shortage| format!("{name} cannot be exported now. {shortage}"))?;
-        let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
-        let handle = handle.ok_or("An object has no material.")?;
         let material = match known.get(&handle.0.id()) {
             Some(at) => *at,
             None => {
@@ -144,7 +241,7 @@ fn copy(world: &mut World, selected_only: bool) -> Result<Scene, String> {
         };
         scene.pieces.push(Piece {
             name: name.to_owned(),
-            place: world.get::<Transform>(entity).copied().unwrap_or_default(),
+            place,
             material,
             ..piece(mesh.ok_or("An object is still loading.")?)
                 .ok_or_else(|| format!("{name} has no triangles to export."))?
@@ -160,7 +257,13 @@ fn exported(world: &mut World, selected_only: bool) -> Vec<Entity> {
         With<crate::Selectable>,
         Without<crate::CanvasPlane>,
     );
-    #[cfg(not(feature = "selection"))]
+    #[cfg(all(not(feature = "selection"), feature = "mesh_painting"))]
+    type Exported = (
+        With<Mesh3d>,
+        Without<crate::CanvasPlane>,
+        Without<crate::painted_height::HeightPiece>,
+    );
+    #[cfg(not(any(feature = "selection", feature = "mesh_painting")))]
     type Exported = (With<Mesh3d>, Without<crate::CanvasPlane>);
     let mut query = world.query_filtered::<(Entity, Option<&Visibility>), Exported>();
     let mut entities: Vec<Entity> = query
@@ -200,8 +303,6 @@ fn piece(mesh: &Mesh) -> Option<Piece> {
         return None;
     }
     Some(Piece {
-        name: String::new(),
-        place: Transform::IDENTITY,
         normals: floats(Mesh::ATTRIBUTE_NORMAL).filter(|n| n.len() == count)?,
         uvs: match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
             Some(VertexAttributeValues::Float32x2(uvs)) if uvs.len() == count => copied(uvs),
@@ -209,7 +310,7 @@ fn piece(mesh: &Mesh) -> Option<Piece> {
         },
         positions,
         indices,
-        material: 0,
+        ..default()
     })
 }
 
