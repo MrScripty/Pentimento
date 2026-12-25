@@ -7,7 +7,7 @@ use pentimento_ipc::{BevyToUi, EditMode, PaintCommand, PaintTarget, ProjectComma
 
 pub(crate) struct Studio {
     pub app: App,
-    window: Entity,
+    pub window: Entity,
     pub cube: Entity,
 }
 
@@ -125,7 +125,7 @@ impl Studio {
             self.app.update();
         }
     }
-    fn events(&mut self, events: Vec<WindowEvent>) {
+    pub fn events(&mut self, events: Vec<WindowEvent>) {
         for event in events {
             match &event {
                 WindowEvent::CursorMoved(e) => {

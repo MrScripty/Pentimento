@@ -4,7 +4,10 @@ use super::*;
 use crate::paint_workflow_tests::Studio;
 use crate::sculpt_mode::SculptingData;
 use crate::{SculptEvent, Selected};
+use bevy::input::ButtonState;
+use bevy::input::mouse::MouseButtonInput;
 use bevy::mesh::VertexAttributeValues;
+use bevy::window::{CursorMoved, WindowEvent};
 use pentimento_ipc::{
     EditMode, LiveLayerCommand, PaintCommand, PaintMaterial, PaintedHeightView, ProjectCommand,
     SculptCommand, SculptOperation, UiToBevy, UvLayerCommand,
@@ -579,6 +582,18 @@ fn sculpting_shows_painted_height_when_that_is_switched_on() {
     sculpt(&mut s, SculptCommand::SetPaintedHeight { visible: true });
     assert_near(seen_front(&mut s), FRONT + RAISED);
 
+    // Nothing is looked through again while nothing happens.
+    let touched = |s: &Studio| {
+        let world = s.app.world();
+        let images = world.resource_ref::<Assets<Image>>().last_changed();
+        let meshes = world.resource_ref::<Assets<Mesh>>().last_changed();
+        (images, meshes)
+    };
+    let before = touched(&s);
+    s.app.update();
+    s.app.update();
+    assert!(touched(&s) == before);
+
     // Strokes, a new surface and its undo keep it, and never crack.
     s.app.world_mut().write_message(SculptEvent::StrokeStart {
         world_pos: Vec3::Z * FRONT,
@@ -726,6 +741,46 @@ fn timed(s: &mut Studio, name: &str, step: impl FnOnce(&mut Studio)) {
     );
 }
 
+/// Paint a stroke with one step of the cursor in every frame, and time those.
+fn timed_stroke(s: &mut Studio, name: &str, y: f32) {
+    let window = s.window;
+    let at = |x: f32| {
+        WindowEvent::CursorMoved(CursorMoved {
+            window,
+            position: Vec2::new(x, y),
+            delta: None,
+        })
+    };
+    let button = |state| {
+        WindowEvent::MouseButtonInput(MouseButtonInput {
+            button: MouseButton::Left,
+            state,
+            window,
+        })
+    };
+    let frame = |s: &mut Studio, event| {
+        let started = std::time::Instant::now();
+        s.events(vec![event]);
+        started.elapsed().as_secs_f64() * 1e3
+    };
+    s.events(vec![at(450.0)]);
+    let press = frame(s, button(ButtonState::Pressed));
+    let mut frames: Vec<f64> = (1..=30)
+        .map(|step| frame(s, at(450.0 + 10.0 * step as f32)))
+        .collect();
+    let release = frame(s, button(ButtonState::Released));
+    // Not every step is long enough for another dab.
+    frames.retain(|time| *time > 1.0);
+    frames.sort_unstable_by(f64::total_cmp);
+    println!(
+        "{name}: press {press:.1} ms, {} frames of {:.1} ms, longest {:.1} ms, release {release:.1} ms",
+        frames.len(),
+        frames[frames.len() / 2],
+        frames[frames.len() - 1]
+    );
+    s.settle();
+}
+
 #[test]
 #[ignore = "manual CPU benchmark; run with --ignored --nocapture"]
 fn benchmark_painted_height_at_five_million_faces() {
@@ -739,14 +794,12 @@ fn benchmark_painted_height_at_five_million_faces() {
     timed(&mut s, "resize the texture", |s| {
         s.paint(PaintCommand::Operation { operation });
     });
-    timed(&mut s, "a stroke of height as shading", |s| s.drag(480.));
+    timed_stroke(&mut s, "a stroke of height as shading", 480.);
     let set = |amount| UiToBevy::PaintedHeight(view(PaintedHeightView::Displaced, amount));
     timed(&mut s, "displace", |s| s.send(set(1.0)));
     timed(&mut s, "change the strength", |s| s.send(set(0.8)));
-    timed(&mut s, "a stroke of height, displaced", |s| s.drag(520.));
-    timed(&mut s, "a stroke of height, displaced, again", |s| {
-        s.drag(500.)
-    });
+    timed_stroke(&mut s, "a stroke of height, displaced", 520.);
+    timed_stroke(&mut s, "a stroke of height, displaced, again", 500.);
     timed(&mut s, "undo it", |s| s.paint(PaintCommand::Undo));
     timed(&mut s, "sculpt it", |s| {
         s.send(UiToBevy::SetEditMode {
@@ -798,7 +851,8 @@ fn benchmark_painted_height_at_five_million_faces() {
     });
     assert!(height_left(&s));
     timed(&mut s, "bake", |s| s.send(bake(false)));
-    assert_near(front(&own(&s)), FRONT + 0.8 * RAISED);
+    // Three strokes lie on each other in the middle.
+    assert_near(front(&own(&s)), FRONT + 3.0 * 0.8 * RAISED);
     timed(&mut s, "undo it", |s| s.paint(PaintCommand::Undo));
     assert!(height_left(&s));
 }
