@@ -21,7 +21,7 @@ const FRAME: Duration = Duration::from_micros(16_667);
 const LOOKS: usize = 4096;
 
 /// The lumpy ball of `procedural_profile`: 99,000 triangles for 316 sectors.
-fn ball(sectors: u32) -> Mesh {
+pub(crate) fn ball(sectors: u32) -> Mesh {
     let stacks = sectors / 2;
     let (mut positions, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..=stacks {
@@ -61,7 +61,7 @@ fn ball(sectors: u32) -> Mesh {
     .with_computed_smooth_normals()
 }
 
-struct Frame {
+pub(crate) struct Frame {
     /// Since the command, at the end of the frame.
     at: Duration,
     /// Work of the frame without the wait for the next one.
@@ -69,16 +69,18 @@ struct Frame {
     looks: Vec<[f32; 3]>,
 }
 
-struct Bench {
-    app: App,
-    object: Entity,
-    id: u32,
-    layer: u32,
+pub(crate) struct Bench {
+    pub(crate) app: App,
+    /// What the camera sees.
+    pub(crate) target: Handle<Image>,
+    pub(crate) object: Entity,
+    pub(crate) id: u32,
+    pub(crate) layer: u32,
     edits: u32,
 }
 
 impl Bench {
-    fn new(sectors: u32, size: u32) -> Self {
+    pub(crate) fn new(sectors: u32, size: u32) -> Self {
         let mut app = App::new();
         app.add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: None,
@@ -103,6 +105,12 @@ impl Bench {
             .init_resource::<crate::sculpt_mode::SculptingData>();
         app.finish();
         app.cleanup();
+        if let Some(mut card) = app
+            .world_mut()
+            .get_resource_mut::<crate::live_gpu::LiveCard>()
+        {
+            card.off = std::env::var_os("LIVE_WITHOUT_CARD").is_some();
+        }
         let world = app.world_mut();
         let target = Image::new_target_texture(1280, 720, TextureFormat::Rgba8UnormSrgb, None);
         let target = world.resource_mut::<Assets<Image>>().add(target);
@@ -110,7 +118,7 @@ impl Bench {
             MainCamera,
             OrbitCamera::default(),
             Camera3d::default(),
-            RenderTarget::Image(target.into()),
+            RenderTarget::Image(target.clone().into()),
             Transform::from_xyz(0., 0., 1.6).looking_at(Vec3::ZERO, Vec3::Y),
         ));
         world.spawn((
@@ -136,6 +144,7 @@ impl Bench {
             .id();
         let mut bench = Self {
             app,
+            target,
             object,
             id: 0,
             layer: 0,
@@ -155,14 +164,14 @@ impl Bench {
             .mesh_id;
         bench
     }
-    fn send(&mut self, command: UiToBevy) {
+    pub(crate) fn send(&mut self, command: UiToBevy) {
         assert!(dispatch_brush_ui_command(self.app.world_mut(), &command));
     }
     fn live(&mut self, command: LiveLayerCommand) {
         let command = UvLayerCommand::Live { command };
         self.send(UiToBevy::PaintCommand(PaintCommand::UvLayers { command }));
     }
-    fn rest(&mut self, frames: usize) {
+    pub(crate) fn rest(&mut self, frames: usize) {
         for _ in 0..frames {
             self.app.update();
         }
@@ -170,7 +179,7 @@ impl Bench {
     fn settled(&self) -> bool {
         crate::live_layers::settled(self.app.world(), self.id, |_, _| true).is_ok()
     }
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         let started = Instant::now();
         while !self.settled() {
             self.app.update();
@@ -179,7 +188,7 @@ impl Bench {
         }
         self.rest(10);
     }
-    fn create(&mut self, key: &str) {
+    pub(crate) fn create(&mut self, key: &str) {
         let material = key.into();
         self.live(LiveLayerCommand::CreateMaterial { material });
         self.app.update();
@@ -187,7 +196,7 @@ impl Bench {
         self.layer = painting.uv_layers(self.id).unwrap().document().active_layer;
         self.wait();
     }
-    fn set(&mut self, graph: &MaterialGraph, run: u32) {
+    pub(crate) fn set(&mut self, graph: &MaterialGraph, run: u32) {
         self.edits += 1;
         self.live(LiveLayerCommand::SetGraph {
             layer_id: self.layer,
@@ -226,7 +235,7 @@ impl Bench {
         looks
     }
     /// Change the material and follow it until it is certainly finished.
-    fn follow(&mut self, graph: &MaterialGraph) -> Vec<Frame> {
+    pub(crate) fn follow(&mut self, graph: &MaterialGraph) -> Vec<Frame> {
         let started = Instant::now();
         self.set(graph, 0);
         let mut frames = Vec::new();
@@ -283,7 +292,7 @@ fn settings(graph: &MaterialGraph) -> Vec<(usize, u32, String)> {
 }
 
 /// The graph with some of its numbers a little different.
-fn changed(graph: &MaterialGraph, which: impl Fn(u32, &str) -> bool) -> MaterialGraph {
+pub(crate) fn changed(graph: &MaterialGraph, which: impl Fn(u32, &str) -> bool) -> MaterialGraph {
     let mut graph = graph.clone();
     for (_, id, key) in settings(&graph) {
         if !which(id, &key) {

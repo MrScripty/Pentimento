@@ -152,6 +152,36 @@ impl<'a> Below<'a> {
     }
 }
 
+/// What painted roughness and metalness lie on, for a thread of its own.
+pub(crate) struct Ground {
+    values: [f32; 2],
+    texture: Option<(Vec<u8>, u32, u32)>,
+}
+impl PaintedMaterial {
+    pub(crate) fn ground(&self, images: &Assets<Image>) -> Ground {
+        let below = Below::new(&self.original, images);
+        Ground {
+            values: below.values,
+            texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
+        }
+    }
+    /// The object's own values and texture, below the painted ones.
+    pub(crate) fn below(&self) -> ([f32; 2], Option<&Handle<Image>>) {
+        let own = &self.original;
+        ([own.roughness, own.metallic], own.texture.as_ref())
+    }
+}
+impl Ground {
+    pub(crate) fn bytes(&self, painted: &[[f32; 4]], region: Region, size: (u32, u32)) -> Vec<u8> {
+        let texture = self.texture.as_ref();
+        let below = Below {
+            values: self.values,
+            texture: texture.map(|(data, w, h)| (&data[..], *w, *h)),
+        };
+        material_bytes(painted, &below, region, size)
+    }
+}
+
 /// Bytes of the texture for one rectangle of painted texels.
 fn material_bytes(
     painted: &[[f32; 4]],

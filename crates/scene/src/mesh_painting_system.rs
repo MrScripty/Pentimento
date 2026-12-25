@@ -395,6 +395,47 @@ impl MeshPaintingResource {
         }
         laid
     }
+    /// Whether an object shows everything that it is painted with, and nothing is
+    /// under way on it.
+    pub(crate) fn is_at_rest(&self, id: u32) -> bool {
+        let shown = self
+            .uv_surfaces
+            .get(&id)
+            .is_some_and(|s| !s.has_dirty_tiles());
+        shown
+            && self.stroke_on(id).is_none()
+            && !self.preview_owned(id)
+            && !self.blocked.contains(&id)
+    }
+    /// Lay a result into a live layer whose look was prepared elsewhere. `working` is
+    /// its colour for the surface that brushes work on, if they do.
+    pub(crate) fn lay_shown(
+        &mut self,
+        id: u32,
+        layer: u32,
+        planes: painting::LivePlanes,
+        witness: Option<Vec<u8>>,
+        working: Option<Vec<[f32; 4]>>,
+        spare: &painting::spare::Spare,
+    ) -> bool {
+        let laid = self
+            .uv_layers
+            .get_mut(&id)
+            .is_some_and(|layers| layers.lay_from(layer, planes, spare));
+        if !laid {
+            return false;
+        }
+        if let Some(witness) = witness
+            && let Some(old) = self.shared_display_bytes.insert(id, witness)
+        {
+            spare.keep_byte(old);
+        }
+        if let (Some(working), Some(surface)) = (working, self.uv_surfaces.get_mut(&id)) {
+            let work = surface.atlas.surface_mut();
+            spare.keep_color(work.swap_pixels(working));
+        }
+        true
+    }
     fn show_region(&mut self, id: u32, (x, y, width, height): Region) {
         if let Some(surface) = self.uv_surfaces.get_mut(&id) {
             surface.atlas.mark_region_dirty(x, y, width, height);
@@ -977,6 +1018,7 @@ impl Plugin for MeshPaintingSystemPlugin {
         app.init_resource::<MeshPaintingResource>()
             .init_resource::<SurfaceCache>()
             .init_resource::<crate::live_layers::LiveLayers>()
+            .init_resource::<crate::live_gpu::LiveCard>()
             .init_resource::<crate::live_pictures::LivePictures>()
             .add_systems(
                 Update,

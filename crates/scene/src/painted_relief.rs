@@ -57,6 +57,40 @@ impl PaintedRelief {
     }
 }
 
+/// What painted relief lies on, for a thread of its own.
+pub(crate) struct Ground {
+    texture: Option<(Vec<u8>, u32, u32)>,
+    flipped: bool,
+}
+impl PaintedRelief {
+    pub(crate) fn ground(&self, images: &Assets<Image>) -> Ground {
+        let below = Below::new(&self.original, images);
+        Ground {
+            texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
+            flipped: below.flipped,
+        }
+    }
+    /// The object's own normal map, below the painted one.
+    pub(crate) fn below(&self) -> Option<&Handle<Image>> {
+        self.original.texture.as_ref()
+    }
+}
+impl Ground {
+    /// Bytes of the texture for one rectangle of painted normals.
+    pub(crate) fn write(&self, normals: &[Vec3], region: Region, size: (u32, u32), out: &mut [u8]) {
+        let texture = self.texture.as_ref();
+        let below = Below {
+            texture: texture.map(|(data, w, h)| (&data[..], *w, *h)),
+            flipped: self.flipped,
+        };
+        let texel = |i: u32| (region.0 + i % region.2, region.1 + i / region.2);
+        let texels = out.as_chunks_mut::<4>().0.iter_mut().zip(normals);
+        for (i, (out, n)) in texels.enumerate() {
+            *out = encoded(below.with(*n, texel(i as u32), size));
+        }
+    }
+}
+
 /// Slopes of an object's own normal map, if it has one.
 struct Below<'a> {
     texture: Option<(&'a [u8], u32, u32)>,

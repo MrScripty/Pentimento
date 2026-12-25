@@ -10,7 +10,7 @@ use bevy::render::{
     extract_resource::ExtractResource,
     render_asset::RenderAssets,
     render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages},
-    renderer::RenderQueue,
+    renderer::{RenderDevice, RenderQueue},
     texture::GpuImage,
 };
 use std::collections::{HashMap, HashSet};
@@ -231,6 +231,13 @@ pub struct DirtyTileUpload {
     pub data: Arc<[u8]>,
 }
 
+/// A whole new picture that waits in memory which the graphics card can read.
+pub struct WholeUpload {
+    pub(crate) buffer: wgpu::Buffer,
+    pub(crate) bytes_per_row: u32,
+    pub(crate) size: (u32, u32),
+}
+
 /// Per-canvas dirty tile buffer
 #[derive(Clone)]
 pub struct CanvasDirtyTileBuffer {
@@ -238,6 +245,8 @@ pub struct CanvasDirtyTileBuffer {
     pub image_id: AssetId<Image>,
     /// Revision acknowledged only after all of this batch reaches the queue.
     revision: u64,
+    /// Goes before the tiles.
+    whole: Option<Arc<WholeUpload>>,
     /// Pending tile uploads
     pub tiles: Vec<DirtyTileUpload>,
 }
@@ -316,9 +325,26 @@ impl DirtyTileUploadBuffer {
             self.canvases.push(CanvasDirtyTileBuffer {
                 image_id,
                 revision,
+                whole: None,
                 tiles,
             });
         }
+    }
+
+    /// Show a whole new picture instead of everything that is pending.
+    #[cfg(feature = "mesh_painting")]
+    pub(crate) fn replace(&mut self, image_id: AssetId<Image>, whole: Arc<WholeUpload>) {
+        self.discard(image_id);
+        self.next_revision = self
+            .next_revision
+            .checked_add(1)
+            .expect("canvas upload revision exhausted");
+        self.canvases.push(CanvasDirtyTileBuffer {
+            image_id,
+            revision: self.next_revision,
+            whole: Some(whole),
+            tiles: Vec::new(),
+        });
     }
 }
 
@@ -813,6 +839,7 @@ fn patch_canvas_backing(image: &mut Image, tile: &DirtyTileUpload) {
 /// during plugin initialization (e.g., in headless or test configurations).
 fn upload_dirty_tiles_to_gpu(
     buffer: Option<Res<DirtyTileUploadBuffer>>,
+    render_device: Option<Res<RenderDevice>>,
     render_queue: Option<Res<RenderQueue>>,
     gpu_images: Option<Res<RenderAssets<GpuImage>>>,
 ) {
@@ -828,6 +855,26 @@ fn upload_dirty_tiles_to_gpu(
             continue;
         };
 
+        if let (Some(whole), Some(device)) = (&canvas.whole, &render_device) {
+            let size = gpu_image.texture.size();
+            // A picture of a texture that was resized meanwhile is of no use.
+            if (size.width, size.height) == whole.size {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &whole.buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(whole.bytes_per_row),
+                            rows_per_image: None,
+                        },
+                    },
+                    gpu_image.texture.as_image_copy(),
+                    size,
+                );
+                render_queue.submit([encoder.finish()]);
+            }
+        }
         for tile in &canvas.tiles {
             render_queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
