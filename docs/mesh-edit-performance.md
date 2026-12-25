@@ -16,27 +16,49 @@ frame and refused more than four million triangles.
 
 | Step | 1 million, before | 1 million: frame, shown | 5 million: frame, shown |
 | --- | --- | --- | --- |
-| Open | 3,452 | 9, 1,724 | 23, 12,873 |
+| Open | 3,452 | 9, 1,724 | 23, 10,681 |
 | Pointer moves | 0 | 0 | 0 |
-| Click a vertex | 22 | 1.5 | 7 |
-| Move one vertex | 20 | 7 | 11 |
-| Select one face | 96 | 1 | 3 |
-| Extrude one face | 450 | 7 | 14 |
-| Inset one face | | 7 | 15 |
-| Undo a small step | | 5 | 11 |
-| Select a box of 1% | | 0.3, 9 | 5, 101 |
-| Move that box | | 1, 29 | (a) |
-| Select all | 38 | 0.2, 42 | 3, 208 |
-| Move everything | 410 | 4, 200 | 32, 2,112 |
-| Undo that | 205 | 1.3, 161 | (a) |
-| Leave after a change | 608 | 1.7, 141 | 15, 1,458 |
+| Click a vertex | 22 | 1.5 | 3 |
+| Move one vertex | 20 | 7 | 8 |
+| Select one face | 96 | 1 | 2 |
+| Extrude one face | 450 | 7 | 11 |
+| Inset one face | | 7 | 12 |
+| Undo a small step | | 5 | 9 |
+| Select a box of 1% | | 0.3, 9 | 2, 28 |
+| Move that box | | 1, 29 | 6, 72 |
+| Select all | 38 | 0.2, 42 | 0.8, 196 |
+| Move everything | 410 | 4, 205 | 10, 1,435 |
+| Undo that | 205 | 1.3, 161 | 7, 1,061 |
+| Leave after a change | 608 | 1.7, 141 | 17, 1,246 |
 
-Conditions: before, load 15 to 20; one million, load 14 with 21 GB of memory available; five
-million, load 11 with 18 GB available. (a) was not measured with the present way of
-replacing groups, which came after the run at five million.
+Conditions: before, load 15 to 20; now, one run each at load 13 to 14 with 18 to 21 GB of
+memory available. "Before" had no number for five million, because it refused that object.
 
-At five million faces the program held 3.0 GB with the object open and at most 5.0 GB, of
-which the object itself takes 0.8.
+At five million faces the program held 3.9 GB with the object open and at most 5.5 GB, of
+which 1.3 were there before. Twenty million faces were not measured: they need about 22 GB
+by this measure.
+
+## Files
+
+    PENTIMENTO_SIDES="1000 2236" PENTIMENTO_BENCH_FOLDER=/a/folder/with/room cargo test ... \
+      -- --ignored --nocapture time_of_files_with_large_objects
+
+One run each, at load 13 and 9, with 18 to 19 GB of memory available. The regular grid packs
+unusually well, into 4 and 26 MB, so its projects are quicker to read and write than those
+of a scan. "Frame" is the work in the frame of the command, in milliseconds; the frame that
+takes over the result is not in it. "Done" is in seconds.
+
+| Step | 1 million: frame, done | 5 million: frame, done |
+| --- | --- | --- |
+| Save | 11, 0.17 | 44, 0.75 |
+| Export as .glb | 5, 0.13 | 28, 0.68 |
+| Export as .obj | 4, 0.37 | 29, 1.16 |
+| Open | 183, 0.18 | 0.1, 0.82 |
+| Import from .glb | 0.1, 0.07 | 0.1, 0.37 |
+| Import from .obj | 0.0, 0.37 | 0.0, 2.03 |
+
+Small files are opened within a frame, so the smaller project here is, too. The program held
+at most 1.6 and 7.4 GB.
 
 ## The modeling core
 
