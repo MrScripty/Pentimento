@@ -297,9 +297,7 @@ impl SurfaceMesh {
             let node = &self.nodes[index as usize];
             ray_box(node.min, node.max, origin, inverse, limit)
         };
-        if enter(0, limit).is_none() {
-            return None;
-        }
+        enter(0, limit)?;
         while len > 0 {
             len -= 1;
             let index = stack[len];

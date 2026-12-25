@@ -207,6 +207,7 @@ fn outline_faces(entity: &mut EntityCommands, quads: bool) {
 }
 
 /// Show the changed chunks of the sculpted surface.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_sculpted_surface(
     state: Res<SculptState>,
     mut data: ResMut<SculptingData>,

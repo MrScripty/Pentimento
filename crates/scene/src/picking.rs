@@ -172,21 +172,20 @@ impl Signs<'_, '_> {
     }
 }
 
+#[cfg(feature = "mesh_painting")]
+type MovedObject = (
+    Entity,
+    &'static crate::painted_height::Displaced,
+    &'static GlobalTransform,
+    Option<&'static InheritedVisibility>,
+    Option<&'static Pickable>,
+);
+
 /// Objects whose shown surface is moved by their painted height.
 #[derive(bevy::ecs::system::SystemParam)]
 struct Moved<'w, 's> {
     #[cfg(feature = "mesh_painting")]
-    objects: Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static crate::painted_height::Displaced,
-            &'static GlobalTransform,
-            Option<&'static InheritedVisibility>,
-            Option<&'static Pickable>,
-        ),
-    >,
+    objects: Query<'w, 's, MovedObject>,
     marker: std::marker::PhantomData<(&'w (), &'s ())>,
 }
 

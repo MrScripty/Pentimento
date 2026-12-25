@@ -17,12 +17,15 @@ use std::sync::{Arc, Mutex, Weak};
 /// Chunks whose places are remembered for the next rays.
 const KEPT: usize = 64;
 
+/// A chunk, and where its vertices are shown.
+type Known = (Weak<MeshChunk>, Arc<Vec<Vec3>>);
+
 /// What moves the shown surface: the height at every texel, and how much of it.
 pub struct Displacement {
     map: Arc<HeightMap>,
     amount: f32,
     /// Places of vertices by chunk, as long as the chunk stays the same.
-    known: Mutex<HashMap<ChunkId, (Weak<MeshChunk>, Arc<Vec<Vec3>>)>>,
+    known: Mutex<HashMap<ChunkId, Known>>,
 }
 
 impl Displacement {

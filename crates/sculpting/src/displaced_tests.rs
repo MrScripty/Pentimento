@@ -118,7 +118,7 @@ fn smooth_vertices_move_along_their_normal_by_the_height_at_their_texel() {
 fn strokes_update_the_moved_surface_as_if_it_was_made_anew() {
     let displacement = Displacement::new(waves(), 1.0);
     for source in [
-        Sphere::new(1.0).mesh().uv(48, 24).into(),
+        Sphere::new(1.0).mesh().uv(48, 24),
         Mesh::from(Cuboid::new(1.2, 1.2, 1.2)),
     ] {
         let mut mesh = test_mesh(&source, 200);
