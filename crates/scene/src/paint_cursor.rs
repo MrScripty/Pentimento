@@ -211,6 +211,8 @@ fn surface_outline(world: &mut World, cursor: Vec2, size: f32) -> Option<PaintCu
     let linear = Mat3::from(affine.matrix3);
     let inverse = affine.inverse();
     let radius = size * painting::SURFACE_BRUSH_UNIT * 0.5;
+    let displaced = world.get::<crate::painted_height::Displaced>(entity);
+    let displaced = displaced.and_then(|displaced| displaced.surface());
     // Walk outward along the surface so the outline follows folds and corners.
     const STEPS: usize = 8;
     let (x, y) = hit.normal.any_orthonormal_pair();
@@ -220,6 +222,7 @@ fn surface_outline(world: &mut World, cursor: Vec2, size: f32) -> Option<PaintCu
             let mut heading = x * turn.cos() + y * turn.sin();
             let mut position = hit.world_pos;
             let mut normal = hit.normal;
+            let mut reached = None;
             for _ in 0..STEPS {
                 let step = radius / STEPS as f32;
                 let next = inverse.transform_point3(position + heading * step);
@@ -227,17 +230,22 @@ fn surface_outline(world: &mut World, cursor: Vec2, size: f32) -> Option<PaintCu
                     break;
                 };
                 position = affine.transform_point3(point.position);
+                reached = Some(point);
                 let p = surface.face_positions(point.face).map(|p| linear * p);
                 let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or(normal);
                 normal = if face.dot(normal) < 0.0 { -face } else { face };
                 heading = (heading - normal * heading.dot(normal)).normalize_or(heading);
+            }
+            // Paint lies on the surface itself, but a displaced one is seen elsewhere.
+            if let (Some(point), Some((shown, _))) = (reached, &displaced) {
+                position = affine.transform_point3(shown.position(&point));
             }
             position + normal * (radius * 0.01).max(0.001)
         })
         .collect();
     Some(PaintCursor {
         outline,
-        center: Some((hit.world_pos, hit.normal)),
+        center: Some((crate::painted_height::seen(world, entity, &hit), hit.normal)),
     })
 }
 

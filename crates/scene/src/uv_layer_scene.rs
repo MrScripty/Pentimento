@@ -391,8 +391,9 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
                     }),
                 })
                 .collect();
-            result.can_undo = l.undo_count() > 0;
-            result.can_redo = l.redo_count() > 0;
+            let bake = |redo| crate::painted_height::bake_is_next(world, entity, redo);
+            result.can_undo = l.undo_count() > 0 || bake(false);
+            result.can_redo = l.redo_count() > 0 || bake(true);
         }
     }
     result.projection_preview = world

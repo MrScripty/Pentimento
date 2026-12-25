@@ -261,6 +261,9 @@ struct ObjectDocument {
     #[cfg(feature = "sculpting")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guides: Option<crate::sculpt_mode::SculptGuides>,
+    /// How painted height is shown, unless it is as relief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    painted_height: Option<pentimento_ipc::PaintedHeightSettings>,
 }
 /// A sculpted surface, which is saved as flat arrays.
 #[cfg(feature = "sculpting")]
@@ -433,6 +436,13 @@ fn document_entities(world: &mut World) -> Vec<Entity> {
             }
             #[cfg(feature = "mesh_editing")]
             if world.get::<crate::mesh_edit::ModelDisplay>(*e).is_some() {
+                return false;
+            }
+            #[cfg(feature = "mesh_painting")]
+            if world
+                .get::<crate::painted_height::HeightPiece>(*e)
+                .is_some()
+            {
                 return false;
             }
             #[cfg(feature = "selection")]
@@ -679,6 +689,10 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             guides: world
                 .get::<crate::sculpt_mode::SculptGuides>(entity)
                 .cloned(),
+            #[cfg(feature = "mesh_painting")]
+            painted_height: crate::painted_height::saved(world, entity),
+            #[cfg(not(feature = "mesh_painting"))]
+            painted_height: None,
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -948,6 +962,9 @@ impl ProjectDocument {
             #[cfg(feature = "sculpting")]
             if let Some(guides) = &o.guides {
                 guides.validate()?;
+            }
+            if o.painted_height.is_some_and(|height| !height.is_valid()) {
+                return Err("The project has invalid settings for painted height.".into());
             }
             #[cfg(feature = "sculpting")]
             let derived = o.surface.is_some();
@@ -1476,6 +1493,10 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         #[cfg(feature = "sculpting")]
         if let Some(guides) = o.guides {
             entity.insert(guides);
+        }
+        #[cfg(feature = "mesh_painting")]
+        if let Some(height) = o.painted_height {
+            entity.insert(crate::painted_height::PaintedHeight(height));
         }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(

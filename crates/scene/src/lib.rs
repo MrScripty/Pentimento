@@ -70,6 +70,8 @@ mod paint_tools;
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 mod paint_workflow_tests;
 #[cfg(feature = "mesh_painting")]
+mod painted_height;
+#[cfg(feature = "mesh_painting")]
 mod painted_relief;
 mod painting_system;
 #[cfg(feature = "selection")]
@@ -218,6 +220,7 @@ impl Plugin for ScenePlugin {
             app.add_plugins(MeshPaintingSystemPlugin);
             app.add_plugins(NormalIndicatorPlugin);
             app.add_plugins(paint_cursor::PaintCursorPlugin);
+            app.add_plugins(painted_height::PaintedHeightPlugin);
         }
 
         #[cfg(feature = "sculpting")]

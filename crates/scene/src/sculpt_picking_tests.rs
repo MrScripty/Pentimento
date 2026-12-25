@@ -57,7 +57,8 @@ fn nearest_of_two_close_shells_supplies_its_own_normal() {
         vec![0, 1, 2, 3, 4, 5],
     );
     let ray = Ray3d::new(Vec3::new(0.25, 0.25, 1.), Dir3::NEG_Z);
-    let (point, normal) = pick(&ray, &mesh, &GlobalTransform::IDENTITY).unwrap();
+    let hit = pick(&ray, &mesh, None, &GlobalTransform::IDENTITY).unwrap();
+    let (point, normal) = (hit.position, hit.normal);
     assert!((point.z - 0.0005).abs() < 1e-7);
     assert_eq!(normal, Vec3::Z);
 }
@@ -74,11 +75,12 @@ fn normals_use_the_inverse_transpose_and_singular_transforms_miss() {
     let point = transform.transform_point(Vec3::new(0.5, -0.25, -0.25));
     let expected = Vec3::new(0.5, 1., 2.).normalize();
     let ray = Ray3d::new(point + expected * 3., Dir3::new(-expected).unwrap());
-    let (hit, actual) = pick(&ray, &mesh, &transform).unwrap();
+    let hit = pick(&ray, &mesh, None, &transform).unwrap();
+    let (hit, actual) = (hit.position, hit.normal);
     assert!(hit.distance(point) < 1e-5);
     assert!(actual.distance(expected) < 1e-6);
     let singular = GlobalTransform::from(Transform::from_scale(Vec3::ZERO));
-    assert!(pick(&ray, &mesh, &singular).is_none());
+    assert!(pick(&ray, &mesh, None, &singular).is_none());
 }
 
 #[test]
@@ -89,9 +91,10 @@ fn a_fast_move_is_sampled_along_the_surface() {
         camera: &camera,
         camera_transform: &camera_transform,
         transform: &GlobalTransform::IDENTITY,
+        displacement: None,
     };
     let (from, to) = (Vec2::new(250., 500.), Vec2::new(750., 500.));
-    let start = view.hit(from, &mesh).unwrap().0;
+    let start = view.hit(from, &mesh).unwrap();
     let mut trace = StrokeTrace::new(1, from, start, false, 0.0);
     let path: Vec<_> = trace.path(to, &view, 0.2).collect();
     assert!((8..=32).contains(&path.len()), "{}", path.len());
@@ -113,9 +116,10 @@ fn a_steadied_brush_trails_the_cursor_and_ignores_tremble() {
         camera: &camera,
         camera_transform: &camera_transform,
         transform: &GlobalTransform::IDENTITY,
+        displacement: None,
     };
     let from = Vec2::new(400., 500.);
-    let start = view.hit(from, &mesh).unwrap().0;
+    let start = view.hit(from, &mesh).unwrap();
     let mut trace = StrokeTrace::new(1, from, start, false, 0.5);
     assert_eq!(trace.path(from + Vec2::Y * 20., &view, 0.2).count(), 0);
     let mut last = from;
@@ -140,9 +144,10 @@ fn leaving_the_surface_lifts_the_brush_but_not_a_grab() {
         camera: &camera,
         camera_transform: &camera_transform,
         transform: &GlobalTransform::IDENTITY,
+        displacement: None,
     };
     let center = Vec2::splat(500.);
-    let hit = view.hit(center, &mesh).unwrap().0;
+    let hit = view.hit(center, &mesh).unwrap();
     let mut brush = StrokeTrace::new(1, center, hit, false, 0.0);
     assert!(brush.sample(Vec2::splat(2.), &view, &mesh).is_none());
     assert!(brush.sample(center, &view, &mesh).unwrap().landed);
@@ -152,7 +157,7 @@ fn leaving_the_surface_lifts_the_brush_but_not_a_grab() {
     let off = grab.sample(Vec2::new(990., 500.), &view, &mesh).unwrap();
     // Off the sphere, still at the depth of the grabbed point.
     assert!(off.world_pos.x > 1.1);
-    assert!((off.world_pos.z - hit.z).abs() < 1e-4);
+    assert!((off.world_pos.z - hit.position.z).abs() < 1e-4);
     assert!(!off.landed);
 }
 
@@ -166,6 +171,7 @@ fn benchmark_sculpt_picking() {
         camera: &camera,
         camera_transform: &camera_transform,
         transform: &GlobalTransform::IDENTITY,
+        displacement: None,
     };
     let cursors: Vec<_> = (0..128)
         .map(|step| {

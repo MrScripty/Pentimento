@@ -311,6 +311,8 @@ struct MeshStamp {
     mesh: AssetId<Mesh>,
     /// Identity of the mesh's geometry and UVs, so edits in place are noticed.
     contents: Option<u64>,
+    /// The present state of a surface that is moved by its painted height.
+    displaced: Option<u64>,
     transform: Mat4,
     visible: bool,
     cull_mode: Option<Face>,
@@ -524,7 +526,8 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         Option<&ProjectionTarget>,
         Option<&InheritedVisibility>,
         &MeshMaterial3d<StandardMaterial>,
-    ), Without<CanvasPlane>>();
+        MovedBy,
+    ), (Without<CanvasPlane>, Whole)>();
     let mut geometry: Vec<_> =
         world.resource_scope(|world, mut cache: Mut<SurfaceCache>| -> Result<_, String> {
             let meshes = world
@@ -533,18 +536,21 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
             let materials = world.resource::<Assets<StandardMaterial>>();
             Ok(query
                 .iter(world)
-                .filter_map(|(entity, mesh, transform, target, visible, material)| {
-                    Some(geometry_stamp(
-                        &mut cache,
-                        &meshes,
-                        entity,
-                        mesh.0.id(),
-                        transform.to_matrix(),
-                        visible.is_none_or(|v| v.get()),
-                        materials.get(&material.0)?,
-                        target,
-                    ))
-                })
+                .filter_map(
+                    |(entity, mesh, transform, target, visible, material, moved)| {
+                        Some(geometry_stamp(
+                            &mut cache,
+                            &meshes,
+                            entity,
+                            mesh.0.id(),
+                            transform.to_matrix(),
+                            visible.is_none_or(|v| v.get()),
+                            materials.get(&material.0)?,
+                            target,
+                            moved,
+                        ))
+                    },
+                )
                 .collect())
         })?;
     geometry.sort_unstable_by_key(|g| g.entity.to_bits());
@@ -666,6 +672,37 @@ impl ProjectionSession {
     }
 }
 
+/// The painted height that moves a surface, and what keeps its pieces apart from the
+/// objects of the scene.
+#[cfg(feature = "mesh_painting")]
+type MovedBy<'a> = Option<&'a crate::painted_height::Displaced>;
+#[cfg(feature = "mesh_painting")]
+type Whole = Without<crate::painted_height::HeightPiece>;
+#[cfg(not(feature = "mesh_painting"))]
+type MovedBy<'a> = ();
+#[cfg(not(feature = "mesh_painting"))]
+type Whole = ();
+
+#[cfg(feature = "mesh_painting")]
+fn revision(displaced: MovedBy) -> Option<u64> {
+    displaced.filter(|d| d.is_shown()).map(|d| d.revision())
+}
+#[cfg(not(feature = "mesh_painting"))]
+fn revision((): MovedBy) -> Option<u64> {
+    None
+}
+
+/// The surface that is seen, if it is not that of the mesh, and its texture layout.
+#[cfg(feature = "mesh_painting")]
+fn moved_surface(displaced: MovedBy) -> Option<std::sync::Arc<painting::SurfaceMesh>> {
+    displaced.and_then(|d| d.whole())
+}
+#[cfg(not(feature = "mesh_painting"))]
+fn moved_surface((): MovedBy) -> Option<std::sync::Arc<painting::SurfaceMesh>> {
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn geometry_stamp(
     cache: &mut SurfaceCache,
     meshes: &impl crate::surface_cache::MeshAssets,
@@ -675,12 +712,14 @@ fn geometry_stamp(
     visible: bool,
     material: &StandardMaterial,
     target: Option<&ProjectionTarget>,
+    displaced: MovedBy,
 ) -> MeshStamp {
     MeshStamp {
         entity,
         mesh,
         // Hidden geometry cannot affect the projection until it is shown.
         contents: visible.then(|| cache.contents(meshes, mesh)).flatten(),
+        displaced: revision(displaced),
         transform,
         visible,
         cull_mode: material.cull_mode,
@@ -761,7 +800,8 @@ pub(crate) fn document_projection_settled(world: &mut World) -> bool {
         Option<&InheritedVisibility>,
         Option<&Visibility>,
         &MeshMaterial3d<StandardMaterial>,
-    ), Without<CanvasPlane>>();
+        MovedBy,
+    ), (Without<CanvasPlane>, Whole)>();
     world.init_resource::<SurfaceCache>();
     // Asset edits can precede publication of their Modified messages, so stamps
     // identify the actual contents, including UV-less occluders.
@@ -769,7 +809,7 @@ pub(crate) fn document_projection_settled(world: &mut World) -> bool {
         let meshes = world.get_resource_ref::<Assets<Mesh>>()?;
         let materials = world.get_resource::<Assets<StandardMaterial>>()?;
         let mut geometry = Vec::new();
-        for (entity, mesh, global, local, parent, target, inherited, visibility, material) in
+        for (entity, mesh, global, local, parent, target, inherited, visibility, material, moved) in
             query.iter(world)
         {
             // Project v1 rejects parented authoring objects rather than using stale globals.
@@ -794,6 +834,7 @@ pub(crate) fn document_projection_settled(world: &mut World) -> bool {
                 ),
                 material,
                 target,
+                moved,
             ));
         }
         geometry.sort_unstable_by_key(|stamp| stamp.entity.to_bits());
@@ -1100,8 +1141,13 @@ type ProjectionMeshQuery<'w, 's> = Query<
         Option<&'static ProjectionTarget>,
         Option<&'static InheritedVisibility>,
         &'static MeshMaterial3d<StandardMaterial>,
+        MovedBy<'static>,
     ),
-    (Without<CanvasPlane>, With<MeshMaterial3d<StandardMaterial>>),
+    (
+        Without<CanvasPlane>,
+        With<MeshMaterial3d<StandardMaterial>>,
+        Whole,
+    ),
 >;
 
 #[derive(SystemParam)]
@@ -1297,18 +1343,21 @@ fn live_projection_system(
     };
     let mut geometry: Vec<MeshStamp> = mesh_query
         .iter()
-        .filter_map(|(entity, mesh, transform, target, visibility, material)| {
-            Some(geometry_stamp(
-                &mut cache,
-                &meshes,
-                entity,
-                mesh.0.id(),
-                transform.to_matrix(),
-                visibility.is_none_or(|v| v.get()),
-                materials.get(&material.0)?,
-                target,
-            ))
-        })
+        .filter_map(
+            |(entity, mesh, transform, target, visibility, material, moved)| {
+                Some(geometry_stamp(
+                    &mut cache,
+                    &meshes,
+                    entity,
+                    mesh.0.id(),
+                    transform.to_matrix(),
+                    visibility.is_none_or(|v| v.get()),
+                    materials.get(&material.0)?,
+                    target,
+                    moved,
+                ))
+            },
+        )
         .collect();
     geometry.sort_unstable_by_key(|stamp| stamp.entity.to_bits());
     #[cfg(feature = "mesh_painting")]
@@ -1353,18 +1402,30 @@ fn live_projection_system(
                         FaceSides::Back => FaceSides::Front,
                     };
                 }
+                let moved = mesh_query.get(stamp.entity).ok();
+                let moved = moved.and_then(|object| moved_surface(object.6));
                 Some(ProjectionMesh {
                     entity: stamp.entity,
-                    surface: cache.surface(&meshes, stamp.mesh)?,
-                    transform,
-                    sides,
                     receiver: stamp
                         .resolution
                         .filter(|_| targets.get(stamp.entity).is_some())
                         .map(|resolution| Receiver {
                             resolution,
-                            atlas: cache.atlas(&meshes, stamp.mesh, resolution),
+                            atlas: match &moved {
+                                Some(moved) => {
+                                    let (w, h) = resolution;
+                                    painting::surface_brush::SurfaceAtlas::new(moved.clone(), w, h)
+                                        .map(Arc::new)
+                                }
+                                None => cache.atlas(&meshes, stamp.mesh, resolution),
+                            },
                         }),
+                    surface: match moved {
+                        Some(moved) => moved,
+                        None => cache.surface(&meshes, stamp.mesh)?,
+                    },
+                    transform,
+                    sides,
                 })
             })
             .collect();
@@ -1898,7 +1959,7 @@ fn projection_native_inspection(
         )
     })
     .flatten();
-    for (entity, handle, transform, _, _, material_handle) in &scene.mesh_query {
+    for (entity, handle, transform, _, _, material_handle, _) in &scene.mesh_query {
         let Some(target) = targets.get(entity) else {
             continue;
         };

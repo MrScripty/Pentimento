@@ -70,9 +70,9 @@ fn locate(world: &mut World) -> Option<NormalIndicatorHit> {
         .iter(world)
         .next()?
         .cursor_position()?;
-    let (_, hit) = nearest(world, cursor)?;
+    let (entity, hit) = nearest(world, cursor)?;
     Some(NormalIndicatorHit {
-        position: hit.world_pos,
+        position: crate::painted_height::seen(world, entity, &hit),
         normal: hit.normal,
     })
 }

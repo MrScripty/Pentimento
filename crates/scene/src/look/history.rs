@@ -11,6 +11,8 @@ use bevy::prelude::*;
 use std::time::{Duration, Instant};
 
 const MOST_STEPS: usize = 100;
+/// Geometry and paint that steps may hold together. The last one stays in any case.
+const MOST_BYTES: usize = 2 << 30;
 /// Changes of one slider within this time belong together.
 const TOGETHER: Duration = Duration::from_millis(800);
 
@@ -23,6 +25,10 @@ pub(crate) enum Change {
     Light(Entity, SceneLight, Name),
     Material(Entity, Box<OwnMaterial>),
     Shown(Vec<(Entity, Visibility)>),
+    #[cfg(feature = "mesh_painting")]
+    PaintedHeight(Entity, Option<crate::painted_height::PaintedHeight>),
+    #[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
+    BakedHeight(Box<crate::painted_height::Baked>),
     Settings(Box<LookSettings>),
 }
 
@@ -31,6 +37,8 @@ pub(crate) enum Change {
 pub(crate) enum Subject {
     Light(u32),
     Material(Entity),
+    #[cfg(feature = "mesh_painting")]
+    PaintedHeight(Entity),
     Surroundings,
     View,
     Sky,
@@ -49,6 +57,13 @@ impl Step {
         match &self.change {
             Change::Presence(entities) => entities,
             _ => &[],
+        }
+    }
+    fn bytes(&self) -> usize {
+        match &self.change {
+            #[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
+            Change::BakedHeight(baked) => baked.bytes(),
+            _ => 0,
         }
     }
 }
@@ -90,7 +105,10 @@ pub(crate) fn record(world: &mut World, subject: Subject, change: Change) {
                 subject,
                 at,
             });
-            if history.undo.len() > MOST_STEPS {
+            while history.undo.len() > MOST_STEPS
+                || history.undo.len() > 1
+                    && history.undo.iter().map(Step::bytes).sum::<usize>() > MOST_BYTES
+            {
                 gone.push(history.undo.remove(0));
             }
         }
@@ -190,7 +208,10 @@ fn step(world: &mut World, forward: bool) -> bool {
     let Some(mut step) = taken else {
         return false;
     };
-    exchange(world, &mut step.change);
+    if !exchange(world, &mut step.change) {
+        // It was refused for good. The steps before it still work.
+        return true;
+    }
     // A change that follows is a step of its own.
     step.subject = Subject::Once;
     let mut history = world.resource_mut::<SceneHistory>();
@@ -202,8 +223,25 @@ fn step(world: &mut World, forward: bool) -> bool {
     true
 }
 
-/// Swap what the step holds with what the scene has.
-fn exchange(world: &mut World, change: &mut Change) {
+/// Whether the next step back or forward is a bake of painted height into this object.
+#[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
+pub(crate) fn bake_is_next(world: &World, object: Entity, forward: bool) -> bool {
+    let next = world.get_resource::<SceneHistory>().and_then(|history| {
+        match forward {
+            true => &history.redo,
+            false => &history.undo,
+        }
+        .last()
+    });
+    next.is_some_and(|step| match &step.change {
+        Change::BakedHeight(baked) => baked.object() == object,
+        _ => false,
+    })
+}
+
+/// Swap what the step holds with what the scene has. False if that is not possible any
+/// more.
+fn exchange(world: &mut World, change: &mut Change) -> bool {
     match change {
         Change::Presence(entities) => {
             let appearing = entities.iter().any(|e| world.get::<Disabled>(*e).is_some());
@@ -245,11 +283,23 @@ fn exchange(world: &mut World, change: &mut Change) {
                 }
             }
         }
+        #[cfg(feature = "mesh_painting")]
+        Change::PaintedHeight(entity, height) => {
+            crate::painted_height::exchange(world, *entity, height);
+        }
+        #[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
+        Change::BakedHeight(baked) => {
+            if let Err(reason) = baked.exchange(world) {
+                super::tell(world, reason);
+                return false;
+            }
+        }
         Change::Settings(settings) => {
             let now = LookSettings::of(world);
             std::mem::replace(&mut **settings, now).restore(world);
         }
     }
+    true
 }
 
 /// Remember where objects were once the handles are let go.
