@@ -3,22 +3,27 @@
 //! Immediate-mode native UI components for the experimental Bevy + egui
 //! frontend path.
 
+mod add_menu;
 mod app;
-mod brush_panel;
-mod controls;
+mod asks;
+mod brushes;
+mod file_dialog;
+mod graph;
 mod icons;
-mod layers_panel;
-mod modeling_panel;
-mod paint_color;
-mod paint_operations;
-mod paint_panel;
-mod project_dialog;
-mod sculpt_panel;
+mod modeling;
+mod notices;
+mod object;
+mod paint;
+mod pictures;
+mod sculpt;
 mod state;
 #[cfg(test)]
 mod test_render;
 #[cfg(test)]
 mod tests;
+mod theme;
+mod toolbar;
+mod widgets;
 
 pub use app::show_root_ui;
 pub use egui;

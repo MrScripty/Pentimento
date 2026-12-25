@@ -42,7 +42,7 @@ use glam::Vec3;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Identifies a chunk. Numbers are never reused within one mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -129,6 +129,16 @@ impl SharedChunk {
     /// Whether both hold the same unmodified data. A cheap proof of equality.
     pub fn shares_data_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.data, &other.data)
+    }
+
+    /// A mark of the present data that does not keep it, see [`Self::is`].
+    pub(crate) fn weak(&self) -> Weak<MeshChunk> {
+        Arc::downgrade(&self.data)
+    }
+
+    /// Whether the chunk has not changed since the mark was taken.
+    pub(crate) fn is(&self, mark: &Weak<MeshChunk>) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.data), mark.as_ptr())
     }
 
     pub fn mark_moved(&mut self) {

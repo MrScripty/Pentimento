@@ -12,13 +12,16 @@
 //! - [`projection`] - Tangent-space helpers
 //! - [`surface_mesh`] - Welded triangle surface with picking and closest-point queries
 //! - [`surface_brush`] - Brush that follows the curvature of a 3D surface
+//! - [`memory`] - Whether large work fits into the free memory
 //! - [`unwrap`] - Automatic UV layout for objects without paintable UVs
+//! - [`displacement`] - Geometry moved by painted height
 //! - [`procedural`] - Live masks and materials made by node graphs
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
 
 pub mod blend;
 pub mod brush;
 pub mod constants;
+pub mod displacement;
 #[cfg(feature = "bevy")]
 pub mod half_edge;
 pub mod layer;
@@ -26,6 +29,7 @@ pub mod lent;
 pub mod live_layer;
 pub mod log;
 pub mod material;
+pub mod memory;
 pub mod mesh_surface;
 pub mod pipeline;
 pub mod pixel_codec;
@@ -37,6 +41,7 @@ pub mod projection;
 pub mod projection_target;
 pub mod raycast;
 pub mod relief;
+pub mod slopes;
 pub mod spare;
 pub mod stroke_paint;
 pub mod surface;
@@ -56,6 +61,7 @@ pub mod validation;
 pub use blend::LayerBlend;
 pub use brush::*;
 pub use constants::*;
+pub use displacement::{HeightMap, ShownHit, ShownSurface};
 #[cfg(feature = "bevy")]
 pub use half_edge::*;
 pub use layer::{Layer, LayerStack};
@@ -70,6 +76,7 @@ pub use projection::*;
 pub use projection_target::*;
 pub use raycast::*;
 pub use relief::HeightPaint;
+pub use slopes::Slopes;
 pub use stroke_paint::{BrushEffect, BrushTexel, ChangedBlock, StrokePaint, StrokeStyle};
 pub use surface::*;
 pub use surface_brush::{

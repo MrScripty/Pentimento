@@ -488,6 +488,21 @@ impl MeshPaintingResource {
     ) -> Result<bool, String> {
         self.edit_layer(id, |layers| layers.edit_pixels(change))
     }
+    /// Take height off layers or give it back, away from the paint's own history.
+    pub(crate) fn change_height(
+        &mut self,
+        id: u32,
+        change: impl FnOnce(&mut painting::uv_layers::UvLayers) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.has_active_stroke() || self.has_projection_preview() || self.blocked.contains(&id) {
+            return Err("Finish or cancel the stroke or projection preview first".into());
+        }
+        let layers = self.uv_layers.get_mut(&id);
+        change(layers.ok_or("This object's paint has no layers")?)?;
+        self.history.clear_mesh(id);
+        self.sync_active_layer(id);
+        Ok(())
+    }
     /// Rework the height of the active layer as one undoable step.
     pub(crate) fn edit_layer_height(
         &mut self,
@@ -1030,6 +1045,7 @@ impl Plugin for MeshPaintingSystemPlugin {
                     // Reads the same changed tiles, which the next one clears.
                     crate::material_paint::upload_painted_material,
                     crate::painted_relief::upload_painted_relief,
+                    crate::painted_height::show_displaced,
                     upload_mesh_dirty_tiles,
                 )
                     .chain(),
@@ -1070,7 +1086,8 @@ fn exchange_mesh_paint(world: &mut World, entity: Entity, redo: bool) -> bool {
     if r.blocked.contains(&id) {
         return false;
     }
-    if redo { r.redo(id) } else { r.undo(id) }
+    let changed = if redo { r.redo(id) } else { r.undo(id) };
+    changed || crate::painted_height::exchange_bake(world, entity, redo)
 }
 
 /// Objects whose geometry or UVs no longer match their undo history. Bevy marks

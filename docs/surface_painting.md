@@ -80,13 +80,55 @@ Sharpen and Clone rework it as they rework color, and so across UV seams.
 Height shows as a normal map, worked out from its slope on the object
 (crates/painting/src/relief.rs), and is added to the normal map the object came with.
 Because it is a length, a bump looks equally steep however large its chart is, and the
-geometry and its outline do not change. A mesh without tangents gets them with its
+geometry and its outline do not change unless the object is displaced, see below. A mesh without tangents gets them with its
 first relief. Adjust > Height from sculpted detail fills the layer with what the sculpted levels
 above the shown one add to it, so a light object can look like the full sculpt. Where
 the sculpt is finer than the texture, its height is averaged.
 
 Export writes a 16-bit height image, whose middle gray is the surface,
 and a 16-bit normal map with green pointing up the texture.
+
+## Displacement
+
+**Painted height** in the dock of Object, Paint and Sculpt mode chooses for each object how
+its height is shown: not at all, as light and shade, or as real shape. **Strength** scales
+it; 1 is the height as painted and less than zero turns hills into hollows. The choice is
+saved with the object and undone in Object mode.
+
+With **Real shape** the surface on screen moves, and so do its outline, shadows,
+highlighted border and saved pictures. The object itself keeps its geometry, paint and
+texture coordinates. All copies of a vertex at texture seams and hard edges move to the
+same place, so nothing opens. An object with few triangles is shown with more of them, up
+to one for every two texels or two million (**More triangles on screen**); what is still
+finer is shown by the normal map. That map holds the whole slope of the height and the
+moved triangles keep their old normals, so no slope counts twice.
+
+The tools meet the surface that is seen. A press lands on the hill under the cursor, and
+the paint goes to the texels of that hill. The brush keeps its size in centimetres along
+the real surface below, so a dab on a steep displaced side looks stretched on screen.
+Choosing objects, canvas projection and the brush outline use the shown surface as well.
+In Sculpt mode the pointer also meets the shown surface, and the stroke works on the
+geometry below that point; the paint moves along with it. Edit mesh shows and edits the
+geometry itself, without displacement.
+
+**Bake into geometry** makes the height, times its strength, part of the object. The detail
+is the object's own, or each triangle is split in four as often as wanted, which does not
+change its shape before it moves. It is one undo step for geometry and paint together.
+
+- The height is taken off all visible layers, or kept but switched off, so it never shows
+  twice. Colour, roughness, metalness and masks stay. Hidden layers keep their height,
+  since it was not part of what was shown.
+- A live material layer stays live, and its height is switched off in its material node.
+  Turning that on again adds the height to the new surface. Like after any change of the
+  shape, the layer is worked out again: colours stay in place, but patterns and masks that
+  look for edges and creases now find those of the baked height too. **Bake to paint**
+  before keeps them as they were.
+- An object with sculpted levels gets a new highest level for each split. Without splits its
+  shown level moves, like after a stroke. Polygons made in Edit mesh stay polygons: each
+  split makes four-sided faces, and the wireframe of a quad remesh keeps its quads.
+- Other objects that share the mesh are not changed.
+- The undo steps that the paint had before are gone, like after a remesh. In Paint mode,
+  undo takes back the bake once the strokes made after it are undone.
 
 ## Layers that fill themselves
 
@@ -132,6 +174,8 @@ resamples along the surface, so charts do not bleed into each other.
 - crates/scene/src/mesh_painting_system.rs: strokes, history, texture updates
 - crates/scene/src/live_layers.rs, live_pictures.rs: keeping live layers up to date,
   and pictures of nodes
+- crates/painting/src/displacement/, crates/scene/src/painted_height/: moving the shown
+  surface by the height, and baking it
 - crates/scene/src/material_paint.rs: showing painted roughness and metalness
 
 History keeps only the atlas tiles or spans a stroke changed. Texture updates copy

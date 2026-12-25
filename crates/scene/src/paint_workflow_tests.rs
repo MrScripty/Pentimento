@@ -5,14 +5,14 @@ use bevy::input::{ButtonState, InputPlugin, mouse::MouseButtonInput};
 use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
 use pentimento_ipc::{BevyToUi, EditMode, PaintCommand, PaintTarget, ProjectCommand, UiToBevy};
 
-struct Studio {
-    app: App,
-    window: Entity,
-    cube: Entity,
+pub(crate) struct Studio {
+    pub app: App,
+    pub window: Entity,
+    pub cube: Entity,
 }
 
 impl Studio {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -97,11 +97,11 @@ impl Studio {
         app.update();
         Self { app, window, cube }
     }
-    fn send(&mut self, command: UiToBevy) {
+    pub fn send(&mut self, command: UiToBevy) {
         assert!(dispatch_brush_ui_command(self.app.world_mut(), &command));
     }
     /// Send a command that must not be refused.
-    fn paint(&mut self, command: PaintCommand) {
+    pub fn paint(&mut self, command: PaintCommand) {
         self.app
             .world_mut()
             .resource_mut::<OutboundUiMessages>()
@@ -120,12 +120,12 @@ impl Studio {
             });
         assert_eq!(refusal, None, "{name}");
     }
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for _ in 0..4 {
             self.app.update();
         }
     }
-    fn events(&mut self, events: Vec<WindowEvent>) {
+    pub fn events(&mut self, events: Vec<WindowEvent>) {
         for event in events {
             match &event {
                 WindowEvent::CursorMoved(e) => {
@@ -145,11 +145,11 @@ impl Studio {
         }
         self.app.update();
     }
-    fn drag(&mut self, y: f32) {
+    pub fn drag(&mut self, y: f32) {
         self.drag_through(y, &[450., 500., 550.]);
     }
     /// Press at the first position, move through the others, then release.
-    fn drag_through(&mut self, y: f32, positions: &[f32]) {
+    pub fn drag_through(&mut self, y: f32, positions: &[f32]) {
         let window = self.window;
         let at = |x: f32| {
             WindowEvent::CursorMoved(CursorMoved {
@@ -171,7 +171,7 @@ impl Studio {
         self.events(events);
         self.settle();
     }
-    fn succeeded(&mut self, command: ProjectCommand) -> Result<(), String> {
+    pub fn succeeded(&mut self, command: ProjectCommand) -> Result<(), String> {
         self.send(UiToBevy::ProjectCommand(command));
         crate::project::wait_for_project_operation(self.app.world_mut());
         self.app
@@ -193,7 +193,7 @@ impl Studio {
             .unwrap()
     }
     /// Displayed sRGB color at a point of the cube.
-    fn color_at(&mut self, point: Vec3) -> [u8; 4] {
+    pub fn color_at(&mut self, point: Vec3) -> [u8; 4] {
         let world = self.app.world_mut();
         let mesh = world.get::<Mesh3d>(self.cube).unwrap().0.id();
         let surface = world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {

@@ -12,8 +12,9 @@ use bevy::gizmos::retained::Gizmo;
 use bevy::prelude::*;
 use pentimento_ipc::SculptGuideInfo;
 use rayon::prelude::*;
-use sculpting::{BrushInput, ChunkedMesh, GuideCurve};
+use sculpting::{BrushInput, ChunkedMesh, Displacement, GuideCurve};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Bounds of what a project may hold and a session may collect.
 const MAX_GUIDES: usize = 512;
@@ -107,6 +108,8 @@ pub(crate) struct GuideSession {
 
 struct Shown {
     revision: u64,
+    /// Painted height that moved the surface below them.
+    displacement: Option<Arc<Displacement>>,
     entity: Entity,
 }
 
@@ -493,9 +496,14 @@ pub(super) fn show_guides(
     };
     let geometry = data.geometry_revision;
     let resting = state.current_stroke_id.is_none();
+    let displacement = data.displacement.clone();
+    let as_deep = |shown: &Shown| {
+        shown.displacement.as_ref().map(Arc::as_ptr) == displacement.as_ref().map(Arc::as_ptr)
+    };
     let needed = |guides: &GuideSession| {
         let shown = guides.shown.as_ref().map(|shown| shown.revision);
         guides.unsaved
+            || guides.shown.as_ref().is_some_and(|shown| !as_deep(shown))
             || guides.lies_on != geometry
             || shown != Some(guides.revision) && (shown.is_some() || !guides.is_blank())
     };
@@ -513,7 +521,8 @@ pub(super) fn show_guides(
         data.guides.store(target, &mut commands);
     }
     let guides = &mut data.guides;
-    let current = guides.shown.as_ref().map(|shown| shown.revision) == Some(guides.revision);
+    let current = guides.shown.as_ref();
+    let current = current.is_some_and(|s| s.revision == guides.revision && as_deep(s));
     let Some(mut gizmos) = gizmos.filter(|_| !current) else {
         return;
     };
@@ -521,11 +530,11 @@ pub(super) fn show_guides(
     if guides.is_blank() {
         return;
     }
-    let size = data.chunked_mesh.as_ref().map_or(1.0, size);
+    let picture = guides.picture(data.chunked_mesh.as_ref(), data.displacement.as_deref());
     let entity = commands.spawn((
         ChildOf(target),
         Gizmo {
-            handle: gizmos.add(guides.picture(size)),
+            handle: gizmos.add(picture),
             line_config: GizmoLineConfig {
                 width: if guides.drawing { 5.0 } else { 2.5 },
                 ..default()
@@ -536,6 +545,7 @@ pub(super) fn show_guides(
     ));
     guides.shown = Some(Shown {
         revision: guides.revision,
+        displacement,
         entity: entity.id(),
     });
 }
@@ -546,7 +556,21 @@ impl GuideSession {
         self.guides.is_empty() && !matches!(self.open, Some(Open::Draw(_)))
     }
 
-    fn picture(&self, size: f32) -> GizmoAsset {
+    /// The lines a little above the surface, as it is shown.
+    fn picture(
+        &self,
+        mesh: Option<&ChunkedMesh>,
+        displacement: Option<&Displacement>,
+    ) -> GizmoAsset {
+        let size = mesh.map_or(1.0, size);
+        let seen = |point: &GuidePoint| {
+            let (Some(mesh), Some(displacement)) = (mesh, displacement) else {
+                return point.at;
+            };
+            let from = point.at + point.normal * size * 0.001;
+            let hit = mesh.raycast(from, -point.normal);
+            hit.map_or(point.at, |hit| mesh.seen(&hit, displacement))
+        };
         const GUIDE: Color = Color::srgb(1.0, 0.62, 0.1);
         const OPEN: Color = Color::srgb(1.0, 0.85, 0.3);
         let mut picture = GizmoAsset::default();
@@ -557,7 +581,7 @@ impl GuideSession {
         let guides = self.guides.iter().map(|guide| (guide, GUIDE));
         for (guide, color) in guides.chain(open) {
             for line in guide.lines.iter().filter(|line| line.len() > 1) {
-                let above = line.iter().map(|p| p.at + p.normal * size * 0.0015);
+                let above = line.iter().map(|p| seen(p) + p.normal * size * 0.0015);
                 picture.linestrip(above, color);
             }
         }

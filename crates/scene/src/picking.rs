@@ -2,7 +2,8 @@
 //!
 //! The mesh picking of Bevy tests every triangle of an object on every frame. A
 //! sculpted object may have millions, so its surface answers through its chunks.
-//! Other large objects get a search tree, which is made in the background.
+//! Other large objects get a search tree, which is made in the background. An object
+//! displaced by painted height is picked where it is seen.
 
 use bevy::camera::visibility::RenderLayers;
 use bevy::picking::PickingSystems;
@@ -171,6 +172,66 @@ impl Signs<'_, '_> {
     }
 }
 
+#[cfg(feature = "mesh_painting")]
+type MovedObject = (
+    Entity,
+    &'static crate::painted_height::Displaced,
+    &'static GlobalTransform,
+    Option<&'static InheritedVisibility>,
+    Option<&'static Pickable>,
+);
+
+/// Objects whose shown surface is moved by their painted height.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Moved<'w, 's> {
+    #[cfg(feature = "mesh_painting")]
+    objects: Query<'w, 's, MovedObject>,
+    marker: std::marker::PhantomData<(&'w (), &'s ())>,
+}
+
+impl Moved<'_, '_> {
+    fn has(&self, entity: Entity) -> bool {
+        #[cfg(feature = "mesh_painting")]
+        return self.objects.get(entity).is_ok_and(|o| o.1.is_shown());
+        #[cfg(not(feature = "mesh_painting"))]
+        {
+            let _ = entity;
+            false
+        }
+    }
+
+    fn pick(
+        &self,
+        ray: &Ray3d,
+        seen: impl Fn(Option<&RenderLayers>) -> bool,
+        picks: &mut Vec<Pick>,
+    ) {
+        #[cfg(feature = "mesh_painting")]
+        for (entity, displaced, transform, visible, pickable) in &self.objects {
+            let Some((shown, surface)) = displaced.surface() else {
+                continue;
+            };
+            // The object's own mesh is hidden, so its view visibility says nothing.
+            if !visible.is_none_or(|v| v.get())
+                || !seen(displaced.layers())
+                || !pickable.is_none_or(|p| p.is_hoverable)
+            {
+                continue;
+            }
+            let front = painting::FaceSides::Front;
+            let hit = crate::painted_height::raycast(shown, surface, transform, ray, front);
+            picks.extend(hit.map(|hit| {
+                let normal = transform.affine().matrix3.inverse().transpose() * hit.normal;
+                let normal = normal.normalize_or(Vec3::Y);
+                (entity, hit.t, ray.get_point(hit.t), normal)
+            }));
+        }
+        #[cfg(not(feature = "mesh_painting"))]
+        let _ = (ray, seen, picks);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pick_objects(
     rays: Res<RayMap>,
     cameras: Query<(&Camera, Option<&RenderLayers>)>,
@@ -179,6 +240,7 @@ fn pick_objects(
     sculpted: Query<Sculpted>,
     indexed: Query<Indexed, Without<SculptSurface>>,
     signs: Signs,
+    moved: Moved,
     mut ray_cast: MeshRayCast,
     mut hits: MessageWriter<PointerHits>,
 ) {
@@ -194,6 +256,7 @@ fn pick_objects(
         let settings = MeshRayCastSettings {
             filter: &|entity| {
                 !sculpted.contains(entity)
+                    && !moved.has(entity)
                     && indexed.get(entity).map_or(true, |o| o.1.made.is_none())
                     && seen(layers.get(entity).ok())
                     && hoverable(pickables.get(entity).ok())
@@ -208,16 +271,19 @@ fn pick_objects(
             .collect();
         #[cfg(feature = "sculpting")]
         for (entity, surface, transform, visible, layers, pickable) in &sculpted {
-            if visible.get() && seen(layers) && hoverable(pickable) {
-                let hit = crate::sculpt_picking::pick(&ray, surface.mesh(), transform);
-                picks.extend(hit.map(|(at, normal)| (entity, ray.origin.distance(at), at, normal)));
+            if visible.get() && seen(layers) && hoverable(pickable) && !moved.has(entity) {
+                let hit = crate::sculpt_picking::pick(&ray, surface.mesh(), None, transform);
+                picks.extend(hit.map(|hit| {
+                    let at = hit.position;
+                    (entity, ray.origin.distance(at), at, hit.normal)
+                }));
             }
         }
         for (entity, tree, transform, visible, layers, pickable) in &indexed {
             let Some(surface) = tree.made.as_ref().filter(|_| visible.get()) else {
                 continue;
             };
-            if !seen(layers) || !hoverable(pickable) {
+            if !seen(layers) || !hoverable(pickable) || moved.has(entity) {
                 continue;
             }
             // Like Bevy, hit only sides that face the pointer.
@@ -232,6 +298,7 @@ fn pick_objects(
                 (entity, hit.t, ray.get_point(hit.t), normal)
             }));
         }
+        moved.pick(&ray, seen, &mut picks);
         signs.pick(&ray, &mut picks);
         if !picks.is_empty() {
             let picks = picks.into_iter().map(|(entity, distance, at, normal)| {

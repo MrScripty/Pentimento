@@ -1,17 +1,19 @@
 //! What keys and pointer do while an object is modeled.
 
 use super::drag::Drag;
-use super::session::{Order, Session, center, loop_preview};
+use super::session::{Choice, Order, Session, center, loop_preview};
 use super::view::Sighting;
 use crate::gizmo::{GizmoState, handle_axis_key};
 use crate::gizmo_raycast::{GizmoGeometry, GizmoHandle, raycast_gizmo};
 use bevy::prelude::*;
+use painting::poly_mesh::search::Finder;
 use painting::poly_mesh::tools::{Knife, KnifePoint, Spot};
-use painting::poly_mesh::{Element, Refusal, Selection, Topology, pick, select};
+use painting::poly_mesh::{Element, Refusal, Selection, pick, select};
 use pentimento_ipc::{
     ExtrudeAlong, GizmoAxis, GizmoMode, MeshEditTool, MeshSelectionMode, ModelAction, ModelMenu,
     ModelOperation, ModelingCommand,
 };
+use std::collections::VecDeque;
 
 /// Pixels that the pointer moves before a press counts as dragging.
 const DRAG_START: f32 = 4.0;
@@ -21,6 +23,10 @@ const REACH: f32 = 18.0;
 const SNAP: f32 = 9.0;
 /// Length of the handles.
 const HANDLE_PIXELS: f32 = 95.0;
+/// Keys and clicks that are kept while something is worked out. If that takes longer
+/// than this many seconds, nobody expects them to count any more.
+const PATIENCE: f32 = 1.0;
+const MOST_WAITING: usize = 32;
 
 /// Keys and pointer of one frame.
 #[derive(Clone, Default)]
@@ -55,6 +61,8 @@ pub(super) enum Running {
     },
     Knife {
         knife: Box<Knife>,
+        /// Follows the cut, which the mesh of the session does not have yet.
+        finder: Option<Box<Finder>>,
         hover: Option<KnifePoint>,
         way: Vec<Vec3>,
         blocked: bool,
@@ -76,6 +84,8 @@ pub(super) struct Controls {
     pub pivot: Option<Vec3>,
     /// What the pointer and the camera were when hovering was last worked out.
     seen: Option<(Vec2, Mat4)>,
+    /// Keys and clicks for when the running work is done, oldest first.
+    waiting: VecDeque<Input>,
     /// Sentences for the user.
     pub messages: Vec<String>,
 }
@@ -95,6 +105,7 @@ impl Default for Controls {
             },
             pivot: None,
             seen: None,
+            waiting: VecDeque::new(),
             messages: Vec::new(),
         }
     }
@@ -127,6 +138,7 @@ fn loop_cut_tool() -> Running {
 fn knife_tool(session: &Session) -> Running {
     Running::Knife {
         knife: Box::new(Knife::new(&session.now().mesh, &session.now().links)),
+        finder: None,
         hover: None,
         way: Vec::new(),
         blocked: false,
@@ -229,13 +241,14 @@ impl Controls {
         match self.running.take() {
             Some(Running::Drag(drag)) if drag.does_nothing() => session.cancel(),
             Some(Running::Drag(_)) => session.apply(),
-            Some(Running::Knife { knife, .. }) => {
+            Some(Running::Knife { knife, finder, .. }) => {
                 match knife.finish() {
                     Ok((mesh, links, picked)) => session.accept(mesh, links, &picked),
                     Err(refusal) => {
                         self.messages.push(refusal.to_string());
                         self.running = Some(Running::Knife {
                             knife,
+                            finder,
                             hover: None,
                             way: Vec::new(),
                             blocked: false,
@@ -283,32 +296,10 @@ impl Controls {
                 let result = session.act(action);
                 self.note(result);
             }
-            ModelingCommand::SelectMore => {
-                let grown = session.now().selection.grown(session.now().topology());
-                session.select(grown);
-            }
-            ModelingCommand::SelectLess => {
-                let shrunk = session.now().selection.shrunk(session.now().topology());
-                session.select(shrunk);
-            }
-            ModelingCommand::SelectLinked => {
-                let linked = session.now().selection.linked(session.now().topology());
-                session.select(linked);
-            }
-            ModelingCommand::SelectLoop => {
-                let stage = session.now();
-                let edges = stage.selection.converted(stage.topology(), Element::Edge);
-                if edges.is_empty() {
-                    self.messages.push("Select an edge first.".into());
-                    return;
-                }
-                let loops = edges
-                    .items()
-                    .flat_map(|e| select::edge_loop(stage.topology(), e));
-                let all = Selection::of(stage.topology(), Element::Edge, loops);
-                let all = all.converted(stage.topology(), stage.selection.kind());
-                session.select(all);
-            }
+            ModelingCommand::SelectMore => self.choose(session, Choice::More),
+            ModelingCommand::SelectLess => self.choose(session, Choice::Less),
+            ModelingCommand::SelectLinked => self.choose(session, Choice::Linked),
+            ModelingCommand::SelectLoop => self.choose(session, Choice::Loops),
             ModelingCommand::Undo => {
                 session.undo();
             }
@@ -317,7 +308,6 @@ impl Controls {
             }
             ModelingCommand::SetSeeThrough(on) => {
                 self.see_through = on;
-                session.changes.selection = true;
             }
             ModelingCommand::SetSoftRadius(radius) => {
                 if radius.is_finite() {
@@ -350,39 +340,80 @@ impl Controls {
         }
     }
 
+    fn choose(&mut self, session: &mut Session, choice: Choice) {
+        let result = session.choose(choice);
+        self.note(result);
+    }
+
     pub fn select_all(&mut self, session: &mut Session, on: bool) {
         self.cancel(session);
+        if on {
+            return self.choose(session, Choice::All);
+        }
         let stage = session.now();
-        let kind = stage.selection.kind();
-        let selection = if on {
-            Selection::all(stage.topology(), kind)
-        } else {
-            Selection::none(stage.topology(), kind)
-        };
-        session.select(selection);
+        session.select(Selection::none(stage.topology(), stage.selection.kind()));
     }
 
     pub fn toggle_all(&mut self, session: &mut Session) {
-        let stage = session.now();
-        let all = stage.selection.invert().is_empty();
+        let all = session.now().is_all_selected();
         self.select_all(session, !all);
     }
 
     pub fn invert(&mut self, session: &mut Session) {
         self.cancel(session);
-        let inverted = session.now().selection.invert();
-        session.select(inverted);
+        self.choose(session, Choice::Invert);
     }
 
     pub fn set_mode(&mut self, session: &mut Session, mode: MeshSelectionMode) {
         self.cancel(session);
-        let stage = session.now();
-        let converted = stage.selection.converted(stage.topology(), element(mode));
-        session.select(converted);
+        self.choose(session, Choice::Kind(element(mode)));
     }
 
-    /// Handle one frame of input.
+    /// Take over what is finished, and tell why something was not possible.
+    pub fn poll(&mut self, session: &mut Session) {
+        let Some(refusal) = session.poll() else {
+            return;
+        };
+        self.messages.push(refusal.to_string());
+        if matches!(self.running, Some(Running::Drag(_))) && !session.has_preview() {
+            self.cancel(session);
+        }
+    }
+
+    /// Forget keys and clicks that came during work that was given up.
+    pub fn forget_waiting(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// Handle one frame of input, after all that had to wait. What comes when the running
+    /// work has taken long already is left out, except the end of a click.
     pub fn step(&mut self, session: &mut Session, input: &Input, view: &Sighting) {
+        let mut inputs = std::mem::take(&mut self.waiting);
+        let is_soon = session.waited() < PATIENCE && inputs.len() < MOST_WAITING;
+        if !session.is_working() || is_soon || input.released {
+            inputs.push_back(input.clone());
+        }
+        let escape = |input: &Input| input.keys.contains(&KeyCode::Escape);
+        if session.is_working() && (escape(input) || inputs.iter().any(escape)) {
+            self.cancel(session);
+            return;
+        }
+        while let Some(input) = inputs.pop_front() {
+            let points = input.pressed || input.released || input.keys.contains(&KeyCode::KeyL);
+            if !session.is_working() && (!points || session.finder(false).is_some()) {
+                self.act_on(session, &input, view);
+                continue;
+            }
+            inputs.push_front(input);
+            inputs.retain(|input| {
+                !input.keys.is_empty() || input.pressed || input.released || input.right
+            });
+            self.waiting = inputs;
+            return;
+        }
+    }
+
+    fn act_on(&mut self, session: &mut Session, input: &Input, view: &Sighting) {
         for &key in &input.keys {
             self.key(session, key, input, view);
             self.refresh(session, input, view);
@@ -685,8 +716,7 @@ impl Controls {
     /// Faces are extruded along their direction, open edges with the pointer.
     fn extrusion(&self, session: &Session) -> ModelOperation {
         let stage = session.now();
-        let faces = stage.selection.faces(stage.topology());
-        if faces.iter().any(|on| *on) || stage.selection.is_empty() {
+        if stage.selected().counts[2] > 0 || stage.selection.is_empty() {
             ModelOperation::Extrude {
                 distance: 0.0,
                 along: ExtrudeAlong::Together,
@@ -819,26 +849,31 @@ impl Controls {
                 cuts, edge, lines, ..
             }) if moved => {
                 let seen = view.local(&session.space, self.see_through);
-                let found = pick::nearest(
-                    session.now().topology(),
-                    &seen,
-                    Element::Edge,
-                    pointer,
-                    2.0 * REACH,
-                );
+                let Some(finder) = session.finder(false) else {
+                    return;
+                };
+                let found = pick::nearest(finder, &seen, Element::Edge, pointer, 2.0 * REACH);
                 *edge = found.map(|(edge, _)| edge);
                 *lines = edge.map_or_else(Vec::new, |edge| loop_preview(session, edge, *cuts));
             }
             Some(Running::Knife {
                 knife,
+                finder,
                 hover,
                 way,
                 blocked,
-                ..
             }) if moved => {
                 let seen = view.local(&session.space, self.see_through);
                 let ray = view.local_ray(&session.space, pointer);
-                *hover = knife_point(knife.topology(), &seen, ray, pointer, input.ctrl);
+                if finder.is_none() {
+                    let current = session.finder(false).cloned();
+                    *finder = current.map(Box::new);
+                }
+                let Some(finder) = finder else {
+                    return;
+                };
+                finder.follow(knife.topology());
+                *hover = knife_point(finder, &seen, ray, pointer, input.ctrl);
                 *way = Vec::new();
                 *blocked = false;
                 if let Some(point) = hover {
@@ -925,16 +960,14 @@ impl Controls {
             Some(Running::Box { from, .. }) => {
                 self.running = None;
                 let seen = view.local(&session.space, self.see_through);
-                let stage = session.now();
-                let mut selection = stage.selection.clone();
-                if !input.shift && !input.ctrl {
-                    selection = Selection::none(stage.topology(), selection.kind());
-                }
-                let (low, high) = (from.min(pointer), from.max(pointer));
-                for item in pick::in_box(stage.topology(), &seen, selection.kind(), low, high) {
-                    selection.set(item, !input.ctrl);
-                }
-                session.select(selection);
+                let choice = Choice::Box {
+                    view: seen,
+                    low: from.min(pointer),
+                    high: from.max(pointer),
+                    add: input.shift || input.ctrl,
+                    remove: input.ctrl,
+                };
+                self.choose(session, choice);
             }
             Some(Running::Drag(Drag { held: true, .. })) => {
                 self.apply(session);
@@ -945,15 +978,17 @@ impl Controls {
     }
 
     fn click(&mut self, session: &mut Session, pointer: Vec2, input: &Input, view: &Sighting) {
-        let stage = session.now();
+        let seen = view.local(&session.space, self.see_through);
+        let ray = view.local_ray(&session.space, pointer);
+        let Some((stage, finder)) = session.stage_and_finder() else {
+            return;
+        };
         let topology = stage.topology();
         let kind = stage.selection.kind();
-        let seen = view.local(&session.space, self.see_through);
         let mut selection = stage.selection.clone();
         if input.alt {
             // A loop, whatever kind of element is selected.
-            let Some((edge, _)) =
-                pick::nearest(topology, &seen, Element::Edge, pointer, 2.0 * REACH)
+            let Some((edge, _)) = pick::nearest(finder, &seen, Element::Edge, pointer, 2.0 * REACH)
             else {
                 return;
             };
@@ -977,13 +1012,7 @@ impl Controls {
             session.select(selection);
             return;
         }
-        let found = element_at(
-            topology,
-            &seen,
-            view.local_ray(&session.space, pointer),
-            kind,
-            pointer,
-        );
+        let found = element_at(finder, &seen, ray, kind, pointer);
         match found {
             Some(item) if input.shift => {
                 let on = !selection.has(item);
@@ -1001,22 +1030,14 @@ impl Controls {
 
     /// Select everything connected to the element under the pointer.
     fn select_linked_at(&mut self, session: &mut Session, pointer: Vec2, view: &Sighting) {
-        let stage = session.now();
-        let topology = stage.topology();
-        let kind = stage.selection.kind();
+        let kind = session.now().selection.kind();
         let seen = view.local(&session.space, self.see_through);
         let ray = view.local_ray(&session.space, pointer);
-        let Some(item) = element_at(topology, &seen, ray, kind, pointer) else {
-            return self.command(session, ModelingCommand::SelectLinked);
-        };
-        let mut selection = stage.selection.clone();
-        for item in Selection::of(topology, kind, [item])
-            .linked(topology)
-            .items()
-        {
-            selection.set(item, true);
-        }
-        session.select(selection);
+        let finder = session.finder(false);
+        let item = finder.and_then(|finder| element_at(finder, &seen, ray, kind, pointer));
+        let choice = item.map_or(Choice::Linked, Choice::LinkedTo);
+        self.cancel(session);
+        self.choose(session, choice);
     }
 
     /// Work out where the handles belong after the selection or the mesh changed.
@@ -1028,33 +1049,34 @@ impl Controls {
 }
 
 fn element_at(
-    topology: Topology,
+    finder: &Finder,
     seen: &pick::View,
     (origin, direction): (Vec3, Vec3),
     kind: Element,
     pointer: Vec2,
 ) -> Option<u32> {
     match kind {
-        Element::Face => pick::face_at(topology, origin, direction).map(|hit| hit.face),
-        kind => pick::nearest(topology, seen, kind, pointer, REACH).map(|(item, _)| item),
+        Element::Face => pick::face_at(finder, origin, direction).map(|hit| hit.face),
+        kind => pick::nearest(finder, seen, kind, pointer, REACH).map(|(item, _)| item),
     }
 }
 
 /// The vertex, edge or face that a click of the knife means.
 fn knife_point(
-    topology: Topology,
+    finder: &Finder,
     seen: &pick::View,
     (origin, direction): (Vec3, Vec3),
     pointer: Vec2,
     middle: bool,
 ) -> Option<KnifePoint> {
-    if let Some((vertex, _)) = pick::nearest(topology, seen, Element::Vertex, pointer, SNAP) {
+    let topology = finder.topology();
+    if let Some((vertex, _)) = pick::nearest(finder, seen, Element::Vertex, pointer, SNAP) {
         return Some(KnifePoint {
             spot: Spot::Vertex(vertex),
             place: topology.mesh.position(vertex),
         });
     }
-    if let Some((edge, at)) = pick::nearest(topology, seen, Element::Edge, pointer, SNAP) {
+    if let Some((edge, at)) = pick::nearest(finder, seen, Element::Edge, pointer, SNAP) {
         let at = if middle { 0.5 } else { at.clamp(0.001, 0.999) };
         let [low, high] = topology.edge_points(edge);
         return Some(KnifePoint {
@@ -1062,7 +1084,7 @@ fn knife_point(
             place: low.lerp(high, at),
         });
     }
-    let hit = pick::face_at(topology, origin, direction)?;
+    let hit = pick::face_at(finder, origin, direction)?;
     Some(KnifePoint {
         spot: Spot::Face(hit.face),
         place: hit.place,

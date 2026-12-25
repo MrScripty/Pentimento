@@ -29,22 +29,24 @@ pub use shade::{face_outside, flip, mark_hard, shade};
 pub use transform::{Motion, transform};
 
 use super::links::Topology;
-use super::{Corner, Refusal};
+use super::{Corner, MAX_CORNERS, Refusal, TOO_MANY_CORNERS};
+use crate::memory;
 use glam::{Vec2, Vec3};
 
 const NOTHING: Refusal = Refusal::new("Select something first.");
 const NO_FACES: Refusal = Refusal::new("Select one or more whole faces first.");
 const NO_EDGES: Refusal = Refusal::new("Select one or more edges first.");
-const TOO_MANY: Refusal =
-    Refusal::new("This would make too many polygons. Use a smaller number or select less.");
 
-/// Most corners that one operation adds. Beyond this a slip of a slider would
-/// freeze the application.
-const MAX_ADDED: usize = 16_000_000;
-
-fn flagged(flags: &[bool]) -> Vec<u32> {
-    let on = flags.iter().enumerate().filter(|(_, on)| **on);
-    on.map(|(i, _)| i as u32).collect()
+/// Refuse an operation that adds more corners than fit into the numbers of a mesh or
+/// into memory.
+fn room_for(topology: Topology, corners: usize) -> Result<(), Refusal> {
+    /// Bytes for a corner with its share of everything else: the patch, the mesh, its
+    /// links and what is shown.
+    const CORNER: u64 = 160;
+    if topology.mesh.corner_slots().saturating_add(corners) > MAX_CORNERS {
+        return Err(TOO_MANY_CORNERS);
+    }
+    Ok(memory::room_for(corners as u64 * CORNER)?)
 }
 
 /// The faces around these vertices, ascending.

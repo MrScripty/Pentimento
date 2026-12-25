@@ -37,6 +37,8 @@ and the pores should follow.
 - **Going down.** A change of a high level is averaged for each vertex of the level below,
   and what this misses is averaged once more. A large bulge made high arrives low in full,
   grain by about a quarter over two levels. The rest stays as detail.
+- **Baking.** `add_flat` adds a level with the shape of the one below, not a rounded one.
+  What rounding would have moved is kept as detail. Painted height is baked into it.
 - **Topology.** Dynamic detail and rebalancing of chunks do nothing while levels exist.
   Operations that build a new surface return one without levels. The state before is in
   the history, so undo brings the levels back.

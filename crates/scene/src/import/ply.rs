@@ -3,7 +3,7 @@
 use super::polygon::triangulate;
 use super::surface::Surface;
 use super::text::words;
-use super::{Draft, MOST_TRIANGLES, MOST_VERTICES, Part, too_large, upright};
+use super::{Draft, MOST, Part, room_for, too_large, upright};
 use bevy::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -207,9 +207,7 @@ fn read_vertices(
     element: &Element,
     surface: &mut Surface,
 ) -> Result<(), String> {
-    if element.count > MOST_VERTICES {
-        return Err(too_large());
-    }
+    room_for(element.count, 0)?;
     let places: Vec<Option<usize>> = element
         .properties
         .iter()
@@ -261,6 +259,8 @@ fn read_faces(values: &mut Values, element: &Element, surface: &mut Surface) -> 
     if !element.properties.iter().any(is_corners) {
         return Err("This PLY file has faces without corners.".into());
     }
+    // Mostly four-sided faces.
+    room_for(0, element.count.saturating_mul(2))?;
     let mut face: Vec<u32> = Vec::new();
     let mut at: Vec<Vec3> = Vec::new();
     for _ in 0..element.count {
@@ -287,7 +287,7 @@ fn read_faces(values: &mut Values, element: &Element, surface: &mut Surface) -> 
                 at.push(Vec3::from(*place));
             }
             triangulate(&at, |t| surface.triangles.push(t.map(|i| face[i])));
-            if surface.triangles.len() > MOST_TRIANGLES {
+            if surface.triangles.len() > MOST {
                 return Err(too_large());
             }
         }

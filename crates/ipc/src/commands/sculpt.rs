@@ -385,6 +385,11 @@ pub enum SculptCommand {
     SetWireframe {
         visible: bool,
     },
+    /// Show the painted height on the sculpted surface, in the way that the object's
+    /// [`super::PaintedHeightSettings`] say.
+    SetPaintedHeight {
+        visible: bool,
+    },
     /// Return the active tool to its built-in settings.
     ResetTool,
     Operation {
@@ -432,6 +437,8 @@ pub struct SculptBrushSettings {
     pub shading: SculptShading,
     #[serde(default)]
     pub wireframe: bool,
+    #[serde(default = "enabled")]
+    pub painted_height: bool,
 }
 
 fn default_spacing() -> f32 {

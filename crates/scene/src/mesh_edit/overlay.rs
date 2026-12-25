@@ -12,20 +12,24 @@ use bevy::shader::ShaderRef;
 const SHADER: &str = "embedded://pentimento_scene/mesh_edit/shaders/overlay.wesl";
 
 #[derive(Asset, AsBindGroup, TypePath, Clone)]
-#[bind_group_data(SeeThrough)]
+#[bind_group_data(Look)]
 pub(super) struct Overlay {
     #[uniform(0)]
     strength: f32,
-    see_through: bool,
+    look: Look,
 }
 
-/// Whether surfaces in front do not hide the overlay.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SeeThrough(bool);
+pub(super) struct Look {
+    /// Surfaces in front do not hide the overlay.
+    see_through: bool,
+    /// All of a surface has the color of selected faces.
+    tint: bool,
+}
 
-impl From<&Overlay> for SeeThrough {
+impl From<&Overlay> for Look {
     fn from(overlay: &Overlay) -> Self {
-        Self(overlay.see_through)
+        overlay.look
     }
 }
 
@@ -33,8 +37,17 @@ impl Overlay {
     pub fn new(see_through: bool) -> Self {
         Self {
             strength: if see_through { 0.7 } else { 1.0 },
-            see_through,
+            look: Look {
+                see_through,
+                tint: false,
+            },
         }
+    }
+    /// For showing the mesh of a surface once more, all of it selected.
+    pub fn tint(see_through: bool) -> Self {
+        let mut out = Self::new(see_through);
+        out.look.tint = true;
+        out
     }
 }
 
@@ -61,17 +74,22 @@ impl Material for Overlay {
         layout: &MeshVertexBufferLayoutRef,
         key: MaterialPipelineKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
-        // The normal holds the other end of a wide edge.
+        let look = key.bind_group_data;
         let mut attributes = vec![Mesh::ATTRIBUTE_POSITION.at_shader_location(0)];
-        if layout.0.contains(Mesh::ATTRIBUTE_NORMAL) {
-            attributes.push(Mesh::ATTRIBUTE_NORMAL.at_shader_location(1));
+        if look.tint {
+            descriptor.vertex.shader_defs.push("TINT".into());
+        } else {
+            // The normal holds the other end of a wide edge.
+            if layout.0.contains(Mesh::ATTRIBUTE_NORMAL) {
+                attributes.push(Mesh::ATTRIBUTE_NORMAL.at_shader_location(1));
+            }
+            attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(2));
         }
-        attributes.push(Mesh::ATTRIBUTE_UV_0.at_shader_location(2));
         descriptor.vertex.buffers = vec![layout.0.get_layout(&attributes)?];
         descriptor.primitive.cull_mode = None;
         if let Some(depth) = &mut descriptor.depth_stencil {
             depth.depth_write_enabled = Some(false);
-            if key.bind_group_data.0 {
+            if look.see_through {
                 depth.depth_compare = Some(CompareFunction::Always);
             }
         }

@@ -7,9 +7,14 @@
 mod decimate;
 mod filter;
 pub(crate) mod flow;
+#[cfg(feature = "bevy")]
+mod height;
 mod remesh;
 mod subdivide;
 mod symmetrize;
+
+#[cfg(feature = "bevy")]
+pub use height::bake_height;
 
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
 use crate::levels::LevelChange;
@@ -20,8 +25,38 @@ use crate::types::ChunkConfig;
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 
-/// Largest surface an operation may create.
-pub const MAX_FACES: usize = 24_000_000;
+/// Most faces of a surface. The corners of more could not be numbered with 32 bits.
+/// Long before that the memory decides, see [`room_for`].
+pub const MOST_FACES: usize = 1 << 30;
+
+/// Memory for each face of a new surface while it is made: the working arrays, the
+/// surface itself and its picture on the way to the graphics card.
+pub(crate) const FACE_BYTES: u64 = 450;
+
+/// Refuse to make a surface that is too large for the memory that is free.
+pub fn room_for(faces: Option<usize>) -> Result<(), OperationError> {
+    let faces = faces.filter(|faces| *faces <= MOST_FACES);
+    let faces = faces.ok_or(OperationError::TooLarge)?;
+    let needed = faces as u64 * FACE_BYTES;
+    #[cfg(test)]
+    if let Some(free) = FREE.get().filter(|free| needed > *free) {
+        let shortage = painting::memory::Shortage { needed, free };
+        return Err(OperationError::Memory(shortage));
+    }
+    painting::memory::room_for(needed).map_err(OperationError::Memory)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands for the free memory of a small computer.
+    pub(crate) static FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Faces of a new surface for which there is room now, if the system tells.
+pub fn most_faces() -> usize {
+    let room = painting::memory::room().map(|bytes| (bytes / FACE_BYTES) as usize);
+    room.map_or(MOST_FACES, |faces| faces.min(MOST_FACES))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaskOperation {
@@ -77,12 +112,21 @@ pub enum Operation {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OperationError {
-    #[error("The result would have more than {} million faces.", MAX_FACES / 1_000_000)]
+    #[error(
+        "The result would have more than {} million faces, which is the most that can be numbered.",
+        MOST_FACES / 1_000_000
+    )]
     TooLarge,
+    #[error("{0}")]
+    Memory(painting::memory::Shortage),
     #[error("Nothing of the surface would be left.")]
     Empty,
     #[error("The object has no such level.")]
     NoLevel,
+    #[error(
+        "Finer detail needs the highest level. Show it first, or bake with the detail as it is."
+    )]
+    NotHighest,
     #[error("The surface could not be rebuilt: {0}.")]
     Invalid(String),
 }

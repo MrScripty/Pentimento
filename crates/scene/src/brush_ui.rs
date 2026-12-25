@@ -23,6 +23,8 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
         }
         #[cfg(feature = "atmosphere")]
         UiToBevy::LookCommand(command) => crate::look::dispatch(world, command),
+        #[cfg(feature = "mesh_painting")]
+        UiToBevy::PaintedHeight(command) => crate::painted_height::dispatch(world, command),
         #[cfg(feature = "atmosphere")]
         UiToBevy::UpdateLighting(settings) => crate::look::set_sky(world, settings.clone()),
         #[cfg(feature = "atmosphere")]
@@ -250,16 +252,22 @@ fn paint_message(world: &mut World) -> Option<BevyToUi> {
         .is_some_and(|p| p.can_redo());
     #[cfg(feature = "mesh_painting")]
     if target.mode == pentimento_ipc::PaintTarget::DirectUv {
-        let owner = world
+        let object = world
             .get_resource::<crate::PaintMode>()
-            .and_then(|p| p.direct_target)
-            .and_then(|e| world.get::<crate::PaintableMesh>(e));
+            .and_then(|p| p.direct_target);
+        let owner = object.and_then(|e| world.get::<crate::PaintableMesh>(e));
         let r = world.get_resource::<crate::MeshPaintingResource>();
+        let bake =
+            |redo| object.is_some_and(|e| crate::painted_height::bake_is_next(world, e, redo));
         can_undo = owner.zip(r).is_some_and(|(p, r)| {
-            !target.active && !r.history_conflicted(p.mesh_id) && r.undo_count(p.mesh_id) > 0
+            !target.active
+                && !r.history_conflicted(p.mesh_id)
+                && (r.undo_count(p.mesh_id) > 0 || bake(false))
         });
         can_redo = owner.zip(r).is_some_and(|(p, r)| {
-            !target.active && !r.history_conflicted(p.mesh_id) && r.redo_count(p.mesh_id) > 0
+            !target.active
+                && !r.history_conflicted(p.mesh_id)
+                && (r.redo_count(p.mesh_id) > 0 || bake(true))
         });
     }
     Some(BevyToUi::PaintBrushStateChanged {

@@ -21,9 +21,10 @@ struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
     // Wide marks only: the other end of an edge.
-    @if(VERTEX_NORMALS)
+    @if(VERTEX_NORMALS && !TINT)
     @location(1) other: vec3<f32>,
     // Kind of mark, and the corner of its quad.
+    @if(!TINT)
     @location(2) mark: vec2<f32>,
 }
 
@@ -45,7 +46,18 @@ fn clip_of(position: vec3<f32>, instance: u32) -> vec4<f32> {
     return clip;
 }
 
-@if(!VERTEX_NORMALS)
+// The mesh of a surface whose faces are all selected.
+@if(TINT)
+@vertex
+fn vertex(in: Vertex) -> Shown {
+    var out: Shown;
+    out.position = clip_of(in.position, in.instance_index);
+    out.color = vec4(SELECTED.rgb, 0.22);
+    out.across = vec2(0.0);
+    return out;
+}
+
+@if(!VERTEX_NORMALS && !TINT)
 @vertex
 fn vertex(in: Vertex) -> Shown {
     var out: Shown;
@@ -58,7 +70,7 @@ fn vertex(in: Vertex) -> Shown {
     return out;
 }
 
-@if(VERTEX_NORMALS)
+@if(VERTEX_NORMALS && !TINT)
 @vertex
 fn vertex(in: Vertex) -> Shown {
     var out: Shown;

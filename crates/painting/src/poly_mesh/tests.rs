@@ -1,5 +1,6 @@
 use super::document::{PolygonDocument, is_shown_by};
 use super::import::{Triangles, polygons};
+use super::search::Finder;
 use super::shading::{RenderMesh, render, triangle_faces};
 use super::tools::*;
 use super::*;
@@ -7,6 +8,7 @@ use crate::surface_mesh::SurfaceMesh;
 use crate::unwrap::uvs_are_paintable;
 use glam::{Mat4, Quat, Vec4};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 fn from_quads(points: &[[f32; 3]], faces: &[&[u32]]) -> PolyMesh {
     let points = points.iter().map(|p| Vec3::from(*p)).collect();
@@ -15,7 +17,7 @@ fn from_quads(points: &[[f32; 3]], faces: &[&[u32]]) -> PolyMesh {
 }
 
 /// A box of size 2 around the origin, each side with a sixth of the texture.
-fn cube() -> PolyMesh {
+pub(super) fn cube() -> PolyMesh {
     let points: Vec<[f32; 3]> = (0..8)
         .map(|i| [i & 1, i >> 1 & 1, i >> 2 & 1].map(|bit| bit as f32 * 2.0 - 1.0))
         .collect();
@@ -42,7 +44,7 @@ fn cube() -> PolyMesh {
 }
 
 /// `n` by `n` squares over the unit square, mapped straight to the texture.
-fn grid(n: u32) -> PolyMesh {
+pub(super) fn grid(n: u32) -> PolyMesh {
     let point = |i: u32| Vec3::new((i % (n + 1)) as f32, 0.0, -((i / (n + 1)) as f32)) / n as f32;
     let points: Vec<Vec3> = (0..(n + 1) * (n + 1)).map(point).collect();
     let faces: Vec<NewFace> = (0..n * n)
@@ -63,7 +65,7 @@ fn grid(n: u32) -> PolyMesh {
 }
 
 /// A closed prism with one face at each end.
-fn prism(sides: u32) -> PolyMesh {
+pub(super) fn prism(sides: u32) -> PolyMesh {
     let ring = |y: f32| {
         (0..sides).map(move |i| {
             let a = -(i as f32) / sides as f32 * std::f32::consts::TAU;
@@ -82,17 +84,17 @@ fn prism(sides: u32) -> PolyMesh {
     PolyMesh::from_polygons(points, faces.iter().map(Vec::as_slice), true).unwrap()
 }
 
-struct Shape {
-    mesh: PolyMesh,
-    links: Arc<Links>,
+pub(super) struct Shape {
+    pub mesh: PolyMesh,
+    pub links: Arc<Links>,
 }
 
 impl Shape {
-    fn new(mesh: PolyMesh) -> Self {
+    pub fn new(mesh: PolyMesh) -> Self {
         let links = Arc::new(Links::new(&mesh));
         Self { mesh, links }
     }
-    fn topology(&self) -> Topology<'_> {
+    pub fn topology(&self) -> Topology<'_> {
         Topology::new(&self.mesh, &self.links)
     }
     fn faces(&self, faces: &[u32]) -> Selection {
@@ -115,6 +117,7 @@ impl Shape {
         // The links of a patched mesh are those of the mesh by itself.
         let fresh = Links::new(&done.mesh);
         assert_eq!(fresh.edges(), done.links.edges());
+        done.links.belong_to(&done.mesh).unwrap();
         let picked = done.picked.clone();
         let shape = Self {
             mesh: done.mesh,
@@ -731,7 +734,7 @@ fn selections_grow_and_follow_the_faces() {
     assert_eq!(more.count(), 5);
     assert_eq!(more.shrunk(topology), one);
     assert_eq!(one.linked(topology).count(), 25);
-    assert_eq!(one.invert().count(), 24);
+    assert_eq!(one.invert(topology).count(), 24);
     let face = sheet.faces(&[5]);
     assert_eq!(face.converted(topology, Element::Edge).count(), 4);
     assert_eq!(face.converted(topology, Element::Vertex).count(), 4);
@@ -863,13 +866,14 @@ fn a_straight_cut_crosses_many_faces() {
     // A second cut across the first meets it in new vertices.
     let before = cut.mesh.face_count();
     let topology = knife.topology();
-    let start = pick::face_at(topology, Vec3::new(0.1, 1., -0.9), Vec3::NEG_Y).unwrap();
+    let finder = Finder::new(topology);
+    let start = pick::face_at(&finder, Vec3::new(0.1, 1., -0.9), Vec3::NEG_Y).unwrap();
     let mut other = Knife::new(topology.mesh, &Arc::new(topology.links.clone()));
     let spot = |hit: pick::Hit| KnifePoint {
         spot: Spot::Face(hit.face),
         place: hit.place,
     };
-    let end = pick::face_at(topology, Vec3::new(0.9, 1., -0.1), Vec3::NEG_Y).unwrap();
+    let end = pick::face_at(&finder, Vec3::new(0.9, 1., -0.1), Vec3::NEG_Y).unwrap();
     other.add(spot(start), above).unwrap();
     other.add(spot(end), above).unwrap();
     let (mesh, links, _) = other.finish().unwrap();
@@ -879,7 +883,7 @@ fn a_straight_cut_crosses_many_faces() {
     assert!(cut.has_fans());
 }
 
-fn view(eye: Vec3, see_through: bool) -> pick::View {
+pub(super) fn view(eye: Vec3, see_through: bool) -> pick::View {
     // Infinite reversed depth, as the renderer uses.
     let look = glam::camera::rh::view::look_at_mat4(eye, Vec3::ZERO, Vec3::Y);
     let project = Mat4::from_cols(
@@ -900,29 +904,30 @@ fn view(eye: Vec3, see_through: bool) -> pick::View {
 fn picking_finds_what_is_visible() {
     let cube = Shape::new(cube());
     let topology = cube.topology();
+    let finder = &Finder::new(topology);
     let eye = Vec3::new(2.0, 3.0, 6.0);
     let solid = view(eye, false);
     let clear = view(eye, true);
     let pixel = |v: u32| solid.project(cube.mesh.position(v)).unwrap().0;
     let vertex = |view: &pick::View, v: u32| {
-        pick::nearest(topology, view, Element::Vertex, pixel(v) + 3.0, 10.0).map(|f| f.0)
+        pick::nearest(finder, view, Element::Vertex, pixel(v) + 3.0, 10.0).map(|f| f.0)
     };
     assert_eq!(vertex(&solid, 7), Some(7));
     // The corner behind and below is hidden.
     assert_eq!(vertex(&solid, 0), None);
     assert_eq!(vertex(&clear, 0), Some(0));
     let middle = (pixel(6) + pixel(7)) / 2.0;
-    let (edge, share) = pick::nearest(topology, &solid, Element::Edge, middle, 5.0).unwrap();
+    let (edge, share) = pick::nearest(finder, &solid, Element::Edge, middle, 5.0).unwrap();
     assert_eq!(topology.ends(edge), [6, 7]);
     assert!(share > 0.4 && share < 0.6);
     let all = |view: &pick::View, kind| {
-        pick::in_box(topology, view, kind, Vec2::ZERO, Vec2::splat(800.0)).len()
+        pick::in_box(finder, view, kind, Vec2::ZERO, Vec2::splat(800.0)).len()
     };
     assert_eq!(all(&solid, Element::Vertex), 7);
     assert_eq!(all(&clear, Element::Vertex), 8);
     assert_eq!(all(&solid, Element::Edge), 9);
     assert_eq!(all(&solid, Element::Face), 3);
-    let hit = pick::face_at(topology, eye, -eye).unwrap();
+    let hit = pick::face_at(finder, eye, -eye).unwrap();
     assert_eq!(hit.face, 1);
 }
 
@@ -981,26 +986,26 @@ fn a_saved_mesh_comes_back_exactly_and_damage_is_noticed() {
 }
 
 /// A small generator, so a failure can be repeated.
-struct Dice(u64);
+pub(super) struct Dice(pub u64);
 
 impl Dice {
-    fn roll(&mut self, sides: usize) -> usize {
+    pub fn roll(&mut self, sides: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 20) as usize % sides.max(1)
     }
-    fn share(&mut self) -> f32 {
+    pub fn share(&mut self) -> f32 {
         self.roll(1000) as f32 / 1000.0
     }
 }
 
-fn random_selection(shape: &Shape, dice: &mut Dice) -> Selection {
+pub(super) fn random_selection(shape: &Shape, dice: &mut Dice) -> Selection {
     let topology = shape.topology();
     let kind = [Element::Vertex, Element::Edge, Element::Face][dice.roll(3)];
-    let count = Selection::none(topology, kind).invert().count();
+    let all: Vec<u32> = Selection::all(topology, kind).items().collect();
     let wanted = 1 + dice.roll(4);
-    let items: Vec<u32> = (0..wanted).map(|_| dice.roll(count) as u32).collect();
+    let items: Vec<u32> = (0..wanted).map(|_| all[dice.roll(all.len())]).collect();
     let mut selection = Selection::of(topology, kind, items);
     if dice.roll(3) == 0 {
         selection = selection.grown(topology);
@@ -1008,7 +1013,7 @@ fn random_selection(shape: &Shape, dice: &mut Dice) -> Selection {
     selection
 }
 
-fn random_patch(
+pub(super) fn random_patch(
     shape: &Shape,
     selection: &Selection,
     dice: &mut Dice,
@@ -1032,7 +1037,10 @@ fn random_patch(
             ("bevel", bevel(topology, selection, amount, segments))
         }
         4 | 5 => {
-            let edge = dice.roll(topology.edge_count()) as u32;
+            let edge = topology
+                .edges()
+                .nth(dice.roll(topology.edge_count()))
+                .unwrap();
             let cuts = 1 + dice.roll(3) as u32;
             ("loop cut", loop_cut(topology, edge, cuts, amount))
         }
@@ -1068,7 +1076,7 @@ fn random_patch(
 }
 
 /// Edges that join more than two faces, or two that look in opposite directions.
-fn badly_joined(topology: Topology) -> usize {
+pub(super) fn badly_joined(topology: Topology) -> usize {
     let bad = |edge: &u32| {
         let corners = topology.edge_corners(*edge);
         corners.len() != 1 && topology.twin(corners[0]).is_none()
@@ -1100,7 +1108,7 @@ fn trouble(before: &Shape, after: &Shape, work: &str) -> Option<String> {
 }
 
 /// A small mesh in a form that a test can start from.
-fn described(shape: &Shape, selection: &Selection) -> String {
+pub(super) fn described(shape: &Shape, selection: &Selection) -> String {
     let outline = |f: u32| -> Vec<u32> { shape.mesh.face(f).iter().map(|c| c.vertex).collect() };
     let faces: Vec<Vec<u32>> = (0..shape.mesh.face_count() as u32).map(outline).collect();
     let items: Vec<u32> = selection.items().collect();

@@ -18,6 +18,9 @@
     const lights = $derived(look.state?.lights ?? []);
     const chosen = $derived(lights.filter(light => light.selected));
     const one = $derived(chosen.length === 1 ? chosen[0] : null);
+    /** Area lights that cast shadows at once; the renderer has the same number. */
+    const MOST_SHADOWED = 16;
+    const shadowed = $derived(lights.filter(({ light }) => light.kind === 'Area' && light.enabled && light.shadows).length);
     const switched = (id: number, light: LightSettings) => lookWith({ SetLight: { id, light } });
     function set(change: Partial<LightSettings>) {
         if (one) switched(one.id, { ...one.light, ...change });
@@ -68,8 +71,9 @@
         {#if light.kind === 'Area'}
             <Slider label="Width" value={light.size[0]} min={0.01} max={100} step={0.01} power={3} unit="m" onchange={width => set({ size: [width, light.size[1]] })} />
             <Slider label="Height" value={light.size[1]} min={0.01} max={100} step={0.01} power={3} unit="m" onchange={height => set({ size: [light.size[0], height] })} />
-            <p class="hint">Area lights cast no shadows.</p>
-        {:else}<Check label="Shadows" checked={light.shadows} onchange={shadows => set({ shadows })} />{/if}
+        {/if}
+        <Check label="Shadows" checked={light.shadows} onchange={shadows => set({ shadows })} />
+        {#if light.kind === 'Area' && light.shadows && shadowed > MOST_SHADOWED}<p class="hint">{shadowed} area lights have shadows switched on, but only {MOST_SHADOWED} can cast them at once: those that light the middle of the view most. To choose yourself, switch off the shadows of others.</p>{/if}
     {/if}
 </Section>
 <style>

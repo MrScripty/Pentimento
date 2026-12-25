@@ -293,9 +293,11 @@ impl SurfaceMesh {
         let mut limit = max_t;
         let mut stack = [0u32; 64];
         let mut len = 1;
-        if ray_box(&self.nodes[0], origin, inverse, limit).is_none() {
-            return None;
-        }
+        let enter = |index: u32, limit: f32| {
+            let node = &self.nodes[index as usize];
+            ray_box(node.min, node.max, origin, inverse, limit)
+        };
+        enter(0, limit)?;
         while len > 0 {
             len -= 1;
             let index = stack[len];
@@ -317,8 +319,8 @@ impl SurfaceMesh {
                 continue;
             }
             let (left, right) = (index + 1, node.start);
-            let a = ray_box(&self.nodes[left as usize], origin, inverse, limit);
-            let b = ray_box(&self.nodes[right as usize], origin, inverse, limit);
+            let a = enter(left, limit);
+            let b = enter(right, limit);
             // Visit the nearer child first so the farther one is usually culled.
             let (near, far) = match (a, b) {
                 (Some(a), Some(b)) if a <= b => (Some(left), Some(right)),
@@ -438,7 +440,7 @@ impl SurfaceMesh {
         }
     }
 
-    fn point(&self, face: u32, barycentric: Vec3) -> SurfacePoint {
+    pub(crate) fn point(&self, face: u32, barycentric: Vec3) -> SurfacePoint {
         let p = self.face_positions(face);
         SurfacePoint {
             face,
@@ -687,14 +689,24 @@ fn build_node(shape: Shape, order: &mut [u32], offset: usize, nodes: &mut Vec<No
     }
 }
 
-fn ray_box(node: &Node, origin: Vec3, inverse: Vec3, max_t: f32) -> Option<f32> {
-    let a = (node.min - origin) * inverse;
-    let b = (node.max - origin) * inverse;
-    // A ray lying exactly in a slab plane yields 0 * inf; f32 min/max drop the
-    // NaN operand, which leaves that axis unconstrained.
+/// Where a ray enters a box, if it does before `max_t`.
+pub(crate) fn ray_box(
+    low: Vec3,
+    high: Vec3,
+    origin: Vec3,
+    inverse: Vec3,
+    max_t: f32,
+) -> Option<f32> {
+    let a = (low - origin) * inverse;
+    let b = (high - origin) * inverse;
     let mut near = 0.0f32;
     let mut far = max_t;
     for axis in 0..3 {
+        // A ray lying exactly in the plane of a side yields 0 * inf, which is no number.
+        // It touches the box along this axis everywhere.
+        if a[axis].is_nan() || b[axis].is_nan() {
+            continue;
+        }
         near = near.max(a[axis].min(b[axis]));
         far = far.min(a[axis].max(b[axis]));
     }
@@ -710,7 +722,7 @@ fn box_distance_squared(node: &Node, p: Vec3) -> f32 {
 }
 
 /// Scale-independent ray/triangle test returning `t` and corner weights.
-fn ray_triangle(
+pub(crate) fn ray_triangle(
     origin: Vec3,
     direction: Vec3,
     p: [Vec3; 3],
@@ -854,6 +866,20 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ray_in_the_plane_of_a_side_meets_the_box() {
+        let origin = Vec3::new(4.0, 0.0, 0.5);
+        for (low, high) in [(0.0, 1.0), (-1.0, 0.0)] {
+            let (low, high) = (Vec3::new(-1.0, low, 0.0), Vec3::new(1.0, high, 1.0));
+            for zero in [0.0, -0.0] {
+                let inverse = Vec3::new(-1.0, zero, zero).recip();
+                assert_eq!(ray_box(low, high, origin, inverse, 9.0), Some(3.0));
+                let above = origin + Vec3::Y * 1.5;
+                assert_eq!(ray_box(low, high, above, inverse, 9.0), None);
+            }
+        }
+    }
 
     #[test]
     fn welding_closes_seams_and_hard_edges() {

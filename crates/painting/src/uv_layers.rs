@@ -1013,6 +1013,19 @@ impl Stamps {
         LAST.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
+/// The height of one layer, away from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerHeight {
+    id: u32,
+    height: Option<Vec<f32>>,
+    /// Whether the material of a live layer gives height, if that differs.
+    lays: Option<bool>,
+}
+impl LayerHeight {
+    pub fn bytes(&self) -> usize {
+        self.height.as_ref().map_or(0, |plane| plane.len() * 4)
+    }
+}
 pub struct UvLayers {
     document: Lent<UvLayersDocument>,
     /// Of layers changed since they were loaded, at `loaded`.
@@ -1186,6 +1199,56 @@ impl UvLayers {
         }
         self.touch(id, false);
         true
+    }
+    /// Take the height off every visible layer, for turning it into geometry. Colour,
+    /// roughness, metalness and masks stay. The material of a live layer goes on
+    /// working and gives no height any more. Hidden layers keep theirs: it was not part
+    /// of what was shown.
+    ///
+    /// This is no step of the paint's own history, which ends here, because its steps
+    /// know nothing of the height that is gone.
+    pub fn take_height(&mut self) -> Vec<LayerHeight> {
+        let mut taken: Vec<_> = self
+            .document
+            .layers
+            .iter()
+            .filter(|l| l.meta.visible)
+            .map(|l| LayerHeight {
+                id: l.meta.id,
+                height: None,
+                lays: l
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.laid().height)
+                    .then_some(false),
+            })
+            .collect();
+        self.exchange_height(&mut taken)
+            .expect("nothing to give back");
+        taken
+    }
+    /// Swap the height of layers with what is kept elsewhere. Layers that are gone stay
+    /// out of it. An error if the layers have another size since.
+    pub fn exchange_height(&mut self, heights: &mut [LayerHeight]) -> Result<(), String> {
+        let texels = self.document.width as usize * self.document.height as usize;
+        let mut planes = heights.iter().filter_map(|kept| kept.height.as_ref());
+        if planes.any(|plane| plane.len() != texels) {
+            return Err("The size of its texture changed since.".into());
+        }
+        for kept in heights {
+            let mut layers = self.document.layers.iter_mut();
+            let Some(layer) = layers.find(|l| l.meta.id == kept.id) else {
+                continue;
+            };
+            std::mem::swap(&mut layer.height, &mut kept.height);
+            if let (Some(live), Some(lays)) = (&mut layer.live, &mut kept.lays) {
+                let before = live.laid().height;
+                live.set_lays_height(std::mem::replace(lays, before));
+            }
+            self.touch(kept.id, false);
+        }
+        self.clear_history();
+        Ok(())
     }
     pub fn paintable(&self) -> Result<(), String> {
         if self.active().is_filled() && self.active().meta.paint_target == UvPaintTarget::Color {

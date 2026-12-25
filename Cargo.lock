@@ -6597,6 +6597,7 @@ dependencies = [
  "egui",
  "pentimento-frontend-core",
  "pentimento-ipc",
+ "serde_json",
 ]
 
 [[package]]
@@ -6605,6 +6606,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "pentimento-ipc",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]

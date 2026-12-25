@@ -71,10 +71,10 @@ impl<'a> Pieces<'a> {
     }
     pub fn add_vertex(&mut self, position: Vec3) -> u32 {
         self.vertices.push(position);
-        (self.topology.mesh.vertex_count() + self.vertices.len() - 1) as u32
+        (self.topology.mesh.vertex_slots() + self.vertices.len() - 1) as u32
     }
     pub fn position(&self, vertex: u32) -> Vec3 {
-        let count = self.topology.mesh.vertex_count();
+        let count = self.topology.mesh.vertex_slots();
         match (vertex as usize).checked_sub(count) {
             Some(new) => self.vertices[new],
             None => self.topology.mesh.position(vertex),
@@ -194,7 +194,7 @@ impl<'a> Pieces<'a> {
     }
     /// Finish and leave the pieces of some faces selected. `faces` is ascending.
     pub fn finish_with_faces(self, faces: &[u32]) -> Patch {
-        let mut number = self.topology.mesh.face_count() as u32;
+        let mut number = self.topology.mesh.face_slots() as u32;
         let mut picked = Vec::new();
         for (face, pieces) in &self.faces {
             let next = number + pieces.len() as u32;

@@ -374,7 +374,7 @@ fn trace(
     let mut at = *from;
     let mut steps: Vec<Step> = Vec::new();
     let mut front = None;
-    for _ in 0..=topology.edge_count() {
+    for _ in 0..=topology.edge_slots() {
         let done = slice.progress(at.place);
         let mut best: Option<(bool, f32, Step)> = None;
         for face in faces_of(topology, at.spot) {

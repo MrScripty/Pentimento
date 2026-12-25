@@ -28,9 +28,8 @@ const BATCH: usize = 64;
 
 /// Largest JSON part, and largest file without a container.
 pub(crate) const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_BLOBS: u32 = 1 << 16;
-/// Arrays of one document together, once unpacked.
-const MAX_UNPACKED_BYTES: u64 = 16 << 30;
+/// Most arrays of a document. A large sculpted object has some for each of its chunks.
+const MAX_BLOBS: u32 = 1 << 22;
 
 /// Contents of a file as last read or written by this editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,7 +283,8 @@ pub(crate) fn encode(file: File, document: &impl Serialize) -> Result<File, Stri
 struct ArrayReader {
     file: File,
     entries: Vec<Entry>,
-    /// Bytes that may still be unpacked. An array can be referred to repeatedly.
+    /// Bytes that may still be unpacked, which is what the memory has free. An array can
+    /// be referred to repeatedly.
     budget: u64,
 }
 
@@ -293,10 +293,13 @@ const DAMAGED: &str = "Project file is damaged";
 impl BlobReader for ArrayReader {
     fn size(&mut self, blob: u32) -> Result<usize, String> {
         let entry = self.entries.get(blob as usize).ok_or(DAMAGED)?;
-        self.budget = self
-            .budget
-            .checked_sub(entry.unpacked)
-            .ok_or("Project is too large to open")?;
+        // Told by the reader of the file and by the system, so that a small file which
+        // claims to hold a lot is refused before memory is taken for it.
+        self.budget = self.budget.checked_sub(entry.unpacked).ok_or_else(|| {
+            let (needed, free) = (entry.unpacked, self.budget);
+            let shortage = painting::memory::Shortage { needed, free };
+            format!("The project is too large to open now. {shortage}")
+        })?;
         usize::try_from(entry.unpacked).map_err(|_| "Project is too large to open".into())
     }
 
@@ -403,7 +406,6 @@ pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>, 
         if stride == 0
             || stride > BLOCK_BYTES as u64
             || entry.unpacked % stride != 0
-            || entry.unpacked > MAX_UNPACKED_BYTES
             || entry.offset < HEADER_BYTES as u64
             || entry
                 .offset
@@ -417,7 +419,7 @@ pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>, 
     let reader = ArrayReader {
         file: file.try_clone().map_err(failed)?,
         entries,
-        budget: MAX_UNPACKED_BYTES,
+        budget: painting::memory::room().unwrap_or(u64::MAX),
     };
     with_blob_reader(reader, || serde_json::from_slice(json))
         .map(Some)

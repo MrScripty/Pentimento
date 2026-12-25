@@ -6,15 +6,18 @@
 //! chunks take part in its outline as well. The look chosen for sculpting belongs
 //! to these entities; the target's material never changes.
 
-use super::shading::SculptLook;
+use super::shading::{SculptLook, SculptMaterial, ShownRelief, with_relief};
 use super::{SculptState, SculptingData};
+use crate::edit_mode::{ShownHeight, layers_of};
 use crate::outline::{EntityIdMaterial, IdBufferMirror};
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::system::SystemParam;
 use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
 use pentimento_ipc::SculptShading;
-use sculpting::ChunkId;
+use sculpting::{ChunkId, Displacement};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Shows a part of the sculpted surface. Such entities are not scene objects.
 #[derive(Component)]
@@ -28,12 +31,41 @@ struct ShownChunk {
     quads: bool,
 }
 
+/// What the chunks look like.
+#[derive(Default)]
+struct Look {
+    shading: SculptShading,
+    wireframe: bool,
+    relief: ShownRelief,
+    material: ChunkMaterial,
+}
+
+#[derive(Clone, Default, PartialEq)]
+enum ChunkMaterial {
+    #[default]
+    None,
+    /// The object's own.
+    Own(Handle<StandardMaterial>),
+    /// A copy of it with painted height, and the original.
+    Relief(Handle<SculptMaterial>, Handle<StandardMaterial>),
+    Look(Handle<SculptLook>),
+}
+
+/// The materials that chunks can have. Any of them may be missing in tests.
+#[derive(SystemParam)]
+pub(super) struct Materials<'w> {
+    own: Option<Res<'w, Assets<StandardMaterial>>>,
+    relief: Option<ResMut<'w, Assets<SculptMaterial>>>,
+    looks: Option<ResMut<'w, Assets<SculptLook>>>,
+}
+
 /// Entities that currently show the surface.
 #[derive(Default)]
 pub(crate) struct ChunkDisplay {
     chunks: BTreeMap<ChunkId, ShownChunk>,
-    /// Look and wireframe of the chunks.
-    look: (SculptShading, bool),
+    look: Look,
+    /// Painted height that moves the chunks.
+    displacement: Option<Arc<Displacement>>,
     /// Layers of the target, which is hidden while its chunks are shown.
     layers: Option<RenderLayers>,
     /// Outline mirror of the target, and its counterparts for the chunks.
@@ -66,35 +98,52 @@ impl ChunkDisplay {
     }
 
     /// Give the entities of new chunks, or of all if the choice changed, their look.
+    /// `own_changed` says that the object's material was edited.
     fn apply_look(
         &mut self,
         state: &SculptState,
         added: &[Entity],
-        own: &MeshMaterial3d<StandardMaterial>,
-        looks: Option<ResMut<Assets<SculptLook>>>,
+        (own, own_changed): (&MeshMaterial3d<StandardMaterial>, bool),
+        relief: &ShownRelief,
+        materials: &mut Materials,
         commands: &mut Commands,
     ) {
-        let wanted = (state.shading, state.wireframe);
-        let entities: Vec<_> = if self.look == wanted {
-            added.to_vec()
-        } else {
-            self.look = wanted;
-            self.chunks.values().map(|shown| shown.entity).collect()
+        let same = self.look.shading == state.shading && self.look.relief == *relief;
+        let known = match &self.look.material {
+            ChunkMaterial::Own(known) => *known == own.0,
+            ChunkMaterial::Relief(_, known) => *known == own.0 && !own_changed,
+            ChunkMaterial::Look(_) => true,
+            ChunkMaterial::None => false,
         };
-        if entities.is_empty() {
-            return;
-        }
-        let look = SculptLook::of(state.shading);
-        let look = look.and_then(|look| Some(looks?.add(look)));
+        let material = match same && known {
+            true => self.look.material.clone(),
+            false => self.material(state.shading, own, relief, materials),
+        };
+        let all = self.look.material != material || self.look.wireframe != state.wireframe;
+        self.look = Look {
+            shading: state.shading,
+            wireframe: state.wireframe,
+            relief: relief.clone(),
+            material,
+        };
+        let every = self.chunks.values().map(|shown| shown.entity);
+        let entities: Vec<_> = match all {
+            true => every.collect(),
+            false => added.to_vec(),
+        };
         for entity in entities {
             let mut entity = commands.entity(entity);
-            match &look {
-                Some(look) => entity
+            if all {
+                entity
                     .remove::<MeshMaterial3d<StandardMaterial>>()
-                    .insert(MeshMaterial3d(look.clone())),
-                None => entity
-                    .remove::<MeshMaterial3d<SculptLook>>()
-                    .insert(own.clone()),
+                    .remove::<MeshMaterial3d<SculptMaterial>>()
+                    .remove::<MeshMaterial3d<SculptLook>>();
+            }
+            match self.look.material.clone() {
+                ChunkMaterial::None => &mut entity,
+                ChunkMaterial::Own(own) => entity.insert(MeshMaterial3d(own)),
+                ChunkMaterial::Relief(relief, _) => entity.insert(MeshMaterial3d(relief)),
+                ChunkMaterial::Look(look) => entity.insert(MeshMaterial3d(look)),
             };
             #[cfg(feature = "wireframe")]
             if state.wireframe {
@@ -103,6 +152,41 @@ impl ChunkDisplay {
                 entity.remove::<bevy::pbr::wireframe::Wireframe>();
             }
         }
+    }
+
+    /// The material for a look. One that is in use already is changed where it is, so
+    /// moving a slider does not touch the entities.
+    fn material(
+        &self,
+        shading: SculptShading,
+        own: &MeshMaterial3d<StandardMaterial>,
+        relief: &ShownRelief,
+        materials: &mut Materials,
+    ) -> ChunkMaterial {
+        if let Some(look) = SculptLook::of(shading, relief)
+            && let Some(looks) = &mut materials.looks
+        {
+            if let ChunkMaterial::Look(known) = &self.look.material
+                && let Some(mut asset) = looks.get_mut(known)
+            {
+                *asset = look;
+                return self.look.material.clone();
+            }
+            return ChunkMaterial::Look(looks.add(look));
+        }
+        let original = own.0.clone();
+        let original_material = materials.own.as_ref().and_then(|all| all.get(&own.0));
+        let copy = original_material.and_then(|own| with_relief(own, relief));
+        let (Some(material), Some(assets)) = (copy, &mut materials.relief) else {
+            return ChunkMaterial::Own(original);
+        };
+        if let ChunkMaterial::Relief(known, _) = &self.look.material
+            && let Some(mut asset) = assets.get_mut(known)
+        {
+            *asset = material;
+            return ChunkMaterial::Relief(known.clone(), original);
+        }
+        ChunkMaterial::Relief(assets.add(material), original)
     }
 
     #[cfg(test)]
@@ -123,12 +207,19 @@ fn outline_faces(entity: &mut EntityCommands, quads: bool) {
 }
 
 /// Show the changed chunks of the sculpted surface.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_sculpted_surface(
     state: Res<SculptState>,
     mut data: ResMut<SculptingData>,
     mut meshes: ResMut<Assets<Mesh>>,
-    looks: Option<ResMut<Assets<SculptLook>>>,
-    targets: Query<(&MeshMaterial3d<StandardMaterial>, Option<&RenderLayers>)>,
+    mut materials: Materials,
+    // Missing in tests, whose materials never change.
+    edited: Option<MessageReader<AssetEvent<StandardMaterial>>>,
+    targets: Query<(
+        &MeshMaterial3d<StandardMaterial>,
+        Option<&RenderLayers>,
+        ShownHeight,
+    )>,
     mirrors: Query<(Entity, &IdBufferMirror, &MeshMaterial3d<EntityIdMaterial>)>,
     mut commands: Commands,
 ) {
@@ -139,17 +230,28 @@ pub(super) fn show_sculpted_surface(
     let (Some(target), Some(mesh)) = (state.target_entity, &mut data.chunked_mesh) else {
         return;
     };
-    let Ok((material, layers)) = targets.get(target) else {
+    let Ok((material, layers, height)) = targets.get(target) else {
         return;
     };
     let display = &mut data.display;
     let mut added = Vec::new();
+    let edited: Vec<_> =
+        edited.map_or_else(Vec::new, |mut edited| edited.read().cloned().collect());
+    let edited = edited
+        .iter()
+        .any(|event| event.is_modified(material.0.id()));
+    let sculpted = mesh.chunks.values().any(|chunk| chunk.dirty);
+    let displacement = &data.displacement;
+    if display.displacement.as_ref().map(Arc::as_ptr) != displacement.as_ref().map(Arc::as_ptr) {
+        display.displacement.clone_from(displacement);
+        mesh.chunks.values_mut().for_each(|c| c.mark_moved());
+    }
     if mesh.chunks.values().any(|chunk| chunk.dirty) {
         if display.chunks.is_empty() {
-            display.layers = layers.cloned();
+            display.layers = layers_of(target, layers, height, &mut commands);
             commands.entity(target).insert(RenderLayers::none());
         }
-        for (id, changed) in mesh.take_changed_meshes() {
+        for (id, changed) in mesh.take_changed_meshes_moved(displacement.as_deref()) {
             let quads = mesh.chunks[&id].mesh.has_quads();
             if let Some(shown) = display.chunks.get_mut(&id) {
                 if shown.quads != quads {
@@ -190,9 +292,18 @@ pub(super) fn show_sculpted_surface(
             }
             kept
         });
-        data.geometry_revision += 1;
+        // Painted height leaves the geometry as it is.
+        data.geometry_revision += u64::from(sculpted);
     }
-    display.apply_look(&state, &added, material, looks, &mut commands);
+    let own = (material, edited);
+    display.apply_look(
+        &state,
+        &added,
+        own,
+        &data.relief,
+        &mut materials,
+        &mut commands,
+    );
 
     let mirror = mirrors
         .iter()

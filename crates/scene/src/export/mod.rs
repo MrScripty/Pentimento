@@ -6,6 +6,7 @@
 mod glb;
 mod wavefront;
 
+use crate::surface_cache::copied;
 use bevy::image::{ImageAddressMode, ImageSampler};
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
@@ -123,6 +124,10 @@ fn copy(world: &mut World, selected_only: bool) -> Result<Scene, String> {
         let sculpted = sculpted(world, entity);
         #[cfg(feature = "sculpting")]
         let mesh = sculpted.as_ref().or(mesh);
+        // The copy here, and the file, which is put together in memory.
+        let bytes = mesh.map_or(0, crate::surface_cache::size) * 3;
+        painting::memory::room_for(bytes)
+            .map_err(|shortage| format!("{name} cannot be exported now. {shortage}"))?;
         let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
         let handle = handle.ok_or("An object has no material.")?;
         let material = match known.get(&handle.0.id()) {
@@ -181,13 +186,13 @@ fn sculpted(world: &World, entity: Entity) -> Option<Mesh> {
 
 fn piece(mesh: &Mesh) -> Option<Piece> {
     let floats = |attribute| match mesh.attribute(attribute) {
-        Some(VertexAttributeValues::Float32x3(values)) => Some(values.clone()),
+        Some(VertexAttributeValues::Float32x3(values)) => Some(copied(values)),
         _ => None,
     };
     let positions = floats(Mesh::ATTRIBUTE_POSITION)?;
     let count = positions.len();
     let indices: Vec<u32> = match mesh.indices() {
-        Some(Indices::U32(indices)) => indices.clone(),
+        Some(Indices::U32(indices)) => copied(indices),
         Some(Indices::U16(indices)) => indices.iter().map(|i| u32::from(*i)).collect(),
         None => (0..count as u32).collect(),
     };
@@ -199,7 +204,7 @@ fn piece(mesh: &Mesh) -> Option<Piece> {
         place: Transform::IDENTITY,
         normals: floats(Mesh::ATTRIBUTE_NORMAL).filter(|n| n.len() == count)?,
         uvs: match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
-            Some(VertexAttributeValues::Float32x2(uvs)) if uvs.len() == count => uvs.clone(),
+            Some(VertexAttributeValues::Float32x2(uvs)) if uvs.len() == count => copied(uvs),
             _ => Vec::new(),
         },
         positions,

@@ -1,5 +1,6 @@
 //! Meshes, images and materials of a project. Unsupported data is refused, never
 //! silently dropped.
+use crate::surface_cache::copied;
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
@@ -8,6 +9,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, Face, PrimitiveTopology, TextureDimension, TextureFormat},
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -100,19 +102,21 @@ impl MeshDocument {
         if mesh.attributes().any(|(a, _)| !supported.contains(&a.id)) {
             return Err("Project v1 does not support this mesh attribute".into());
         }
+        painting::memory::room_for(crate::surface_cache::size(mesh))
+            .map_err(|shortage| format!("The project cannot be copied now. {shortage}"))?;
         let f3 = |a| match mesh.attribute(a) {
             None => Ok(None),
-            Some(VertexAttributeValues::Float32x3(v)) => Ok(Some(v.clone())),
+            Some(VertexAttributeValues::Float32x3(v)) => Ok(Some(copied(v))),
             _ => Err("Unsupported mesh attribute format".to_string()),
         };
         let f2 = |a| match mesh.attribute(a) {
             None => Ok(None),
-            Some(VertexAttributeValues::Float32x2(v)) => Ok(Some(v.clone())),
+            Some(VertexAttributeValues::Float32x2(v)) => Ok(Some(copied(v))),
             _ => Err("Unsupported mesh attribute format".to_string()),
         };
         let f4 = |a| match mesh.attribute(a) {
             None => Ok(None),
-            Some(VertexAttributeValues::Float32x4(v)) => Ok(Some(v.clone())),
+            Some(VertexAttributeValues::Float32x4(v)) => Ok(Some(copied(v))),
             _ => Err("Unsupported mesh attribute format".to_string()),
         };
         let out = Self {
@@ -125,14 +129,16 @@ impl MeshDocument {
             indices: match mesh.indices() {
                 None => IndexDocument::None,
                 Some(Indices::U16(v)) => IndexDocument::U16(v.clone()),
-                Some(Indices::U32(v)) => IndexDocument::U32(v.clone()),
+                Some(Indices::U32(v)) => IndexDocument::U32(copied(v)),
             },
         };
         out.validate()?;
         Ok(out)
     }
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_within(1 << 27, 3 << 27)
+        // As many as can be numbered. That they fit into memory is known when they are
+        // here.
+        self.validate_within(u32::MAX as usize, 3 << 30)
     }
     /// Project versions 1 to 3 have lower limits.
     pub fn validate_text(&self) -> Result<(), String> {
@@ -147,20 +153,23 @@ impl MeshDocument {
             self.tangents.as_ref().map(Vec::len),
             self.colors.as_ref().map(Vec::len),
         ];
-        let finite = self
-            .positions
-            .iter()
-            .flatten()
-            .chain(self.normals.iter().flat_map(|v| v.iter().flatten()))
-            .chain(self.uv0.iter().flat_map(|v| v.iter().flatten()))
-            .chain(self.uv1.iter().flat_map(|v| v.iter().flatten()))
-            .chain(self.tangents.iter().flat_map(|v| v.iter().flatten()))
-            .chain(self.colors.iter().flat_map(|v| v.iter().flatten()))
-            .all(|v| v.is_finite());
+        fn finite<const N: usize>(values: &[[f32; N]]) -> bool {
+            let values = values.par_iter().with_min_len(1 << 14);
+            values.all(|v| v.iter().all(|v| v.is_finite()))
+        }
+        let finite = finite(&self.positions)
+            && self.normals.as_deref().is_none_or(finite)
+            && self.uv0.as_deref().is_none_or(finite)
+            && self.uv1.as_deref().is_none_or(finite)
+            && self.tangents.as_deref().is_none_or(finite)
+            && self.colors.as_deref().is_none_or(finite);
         let (count, valid) = match &self.indices {
             IndexDocument::None => (n, true),
             IndexDocument::U16(v) => (v.len(), v.iter().all(|&i| (i as usize) < n)),
-            IndexDocument::U32(v) => (v.len(), v.iter().all(|&i| (i as usize) < n)),
+            IndexDocument::U32(v) => {
+                let known = v.par_iter().with_min_len(1 << 14);
+                (v.len(), known.all(|&i| (i as usize) < n))
+            }
         };
         if n == 0
             || n > max_vertices

@@ -45,7 +45,8 @@ const TEXT_LIMITS: Limits = Limits {
 };
 const LIMITS: Limits = Limits {
     pixels: 1 << 28,
-    records: 1 << 28,
+    // Unpacking a file has made sure already that its geometry fits into memory.
+    records: usize::MAX,
     image_bytes: 2 << 30,
 };
 #[derive(Component, Clone, Copy, Debug)]
@@ -256,11 +257,14 @@ struct ObjectDocument {
     surface: Option<SurfaceDocument>,
     /// The polygons whose triangles are in `mesh`, if it was modeled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    polygons: Option<painting::poly_mesh::document::PolygonDocument>,
+    polygons: Option<painting::poly_mesh::document::Polygons>,
     /// Lines drawn on the object for remeshing.
     #[cfg(feature = "sculpting")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guides: Option<crate::sculpt_mode::SculptGuides>,
+    /// How painted height is shown, unless it is as relief.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    painted_height: Option<pentimento_ipc::PaintedHeightSettings>,
 }
 /// A sculpted surface, which is saved as flat arrays.
 #[cfg(feature = "sculpting")]
@@ -433,6 +437,13 @@ fn document_entities(world: &mut World) -> Vec<Entity> {
             }
             #[cfg(feature = "mesh_editing")]
             if world.get::<crate::mesh_edit::ModelDisplay>(*e).is_some() {
+                return false;
+            }
+            #[cfg(feature = "mesh_painting")]
+            if world
+                .get::<crate::painted_height::HeightPiece>(*e)
+                .is_some()
+            {
                 return false;
             }
             #[cfg(feature = "selection")]
@@ -679,6 +690,10 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             guides: world
                 .get::<crate::sculpt_mode::SculptGuides>(entity)
                 .cloned(),
+            #[cfg(feature = "mesh_painting")]
+            painted_height: crate::painted_height::saved(world, entity),
+            #[cfg(not(feature = "mesh_painting"))]
+            painted_height: None,
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -948,6 +963,9 @@ impl ProjectDocument {
             #[cfg(feature = "sculpting")]
             if let Some(guides) = &o.guides {
                 guides.validate()?;
+            }
+            if o.painted_height.is_some_and(|height| !height.is_valid()) {
+                return Err("The project has invalid settings for painted height.".into());
             }
             #[cfg(feature = "sculpting")]
             let derived = o.surface.is_some();
@@ -1271,6 +1289,11 @@ fn new_document(world: &mut World) -> ProjectDocument {
 }
 fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     idle(world)?;
+    let most = crate::graphics_limits::largest_buffer(world);
+    for object in &prepared.objects {
+        crate::graphics_limits::check(&object.mesh, most)
+            .map_err(|e| format!("An object of the project is too large. {e}"))?;
+    }
     if !world.contains_resource::<Assets<Mesh>>()
         || !world.contains_resource::<Assets<Image>>()
         || !world.contains_resource::<Assets<StandardMaterial>>()
@@ -1476,6 +1499,10 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         #[cfg(feature = "sculpting")]
         if let Some(guides) = o.guides {
             entity.insert(guides);
+        }
+        #[cfg(feature = "mesh_painting")]
+        if let Some(height) = o.painted_height {
+            entity.insert(crate::painted_height::PaintedHeight(height));
         }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(
@@ -1824,6 +1851,11 @@ fn save_when_ready(world: &mut World, save: WaitingSave) {
     #[cfg(feature = "mesh_painting")]
     let pending = pending || crate::live_layers::unconfirmed(world);
     if pending && save.since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(save);
+        return;
+    }
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::delays_save(world) {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;
     }

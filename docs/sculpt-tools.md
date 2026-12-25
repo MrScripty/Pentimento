@@ -64,7 +64,7 @@ level carry the detail of the higher ones along, turned with the surface. Forms 
 arrive low as far as the coarser triangles can show them; the rest stays as detail.
 
 - **Add a level** subdivides the highest level, whichever is shown. Masked areas keep their
-  shape. The limit is 24 million faces.
+  shape.
 - **Delete lower** makes the shown level the lowest, **Delete higher** the highest. The shown
   surface stays as it is.
 
@@ -86,8 +86,12 @@ Each operation is one undo step. It works on a copy in the background. The view 
 responsive, while strokes and history wait; `SculptMeshInfo.busy` names what is running.
 Leaving sculpt mode abandons it.
 
-- **Subdivide** splits every triangle in four (Loop's scheme, hard edges stay). The limit
-  is 24 million faces.
+The number of faces has no fixed limit. An operation that would need more memory than the
+computer has free is refused before it begins, with both amounts; `SculptLevels.max_faces`
+tells the interfaces for how many faces there is room now. The numbers of faces and corners
+end at about one billion.
+
+- **Subdivide** splits every triangle in four (Loop's scheme, hard edges stay).
 - **Remesh** rebuilds the surface on a grid from about the given number of faces. Overlapping
   parts become one, openings are closed.
 - **Remesh to quads** rebuilds the surface from about the given number of four-sided faces
@@ -130,3 +134,11 @@ makes four such faces of each.
 Clay, Wax, Metal and Normals depend on the direction of the surface to the viewer and need
 no lights. They and the wireframe belong to the entities that show the chunks. The object's
 material is not touched, and both end with sculpt mode.
+
+**Show painted height** adds the height from Paint mode to every one of these looks, in the
+way the object's [Painted height](surface_painting.md#displacement) setting says: as light
+and shade, or as real shape. It follows strokes, new detail, levels, remeshing and undo.
+Strokes still work on the geometry below: the pointer meets the shown surface, and the dab
+goes to the point of the geometry that is seen there. The mask, its brushes and all
+operations ignore the height, except **Bake into geometry**, which is an operation like
+those above.

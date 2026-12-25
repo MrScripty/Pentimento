@@ -6,6 +6,7 @@ use pentimento_ipc::{
     MeshSelectionMode, ModelAction, ModelCommand, ModelOperation, ModelingCommand, ModelingState,
     Modifiers, ObjectMaterial, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
+    PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
     PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo, SceneObject,
     SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
     SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
@@ -271,9 +272,26 @@ fn main() {
                     detail: SculptDetail::default(),
                     shading: SculptShading::Object,
                     wireframe: false,
+                    painted_height: true,
                 }),
             },
             BevyToUi::SculptBrushStateChanged { settings: None },
+            BevyToUi::PaintedHeightChanged {
+                object: Some(PaintedHeightInfo {
+                    object: "Bust".into(),
+                    settings: PaintedHeightSettings {
+                        view: PaintedHeightView::Displaced,
+                        amount: 0.5,
+                        finer: true,
+                    },
+                    painted: true,
+                    faces: vec![20_000, 80_000, 320_000],
+                    detailed: 1,
+                    shown_faces: Some(80_000),
+                    busy: Some("Baking the painted height".into()),
+                }),
+            },
+            BevyToUi::PaintedHeightChanged { object: None },
             BevyToUi::SculptMeshChanged {
                 mesh: Some(SculptMeshInfo {
                     name: Some("Bust".into()),
@@ -541,6 +559,12 @@ fn main() {
                 purpose: FileUse::ImportModel,
                 current: String::new(),
             },
+            UiToBevy::PaintedHeight(PaintedHeightCommand::GetState),
+            UiToBevy::PaintedHeight(PaintedHeightCommand::Set(PaintedHeightSettings::default())),
+            UiToBevy::PaintedHeight(PaintedHeightCommand::Bake {
+                splits: 1,
+                keep_height: false,
+            }),
             UiToBevy::LookCommand(LookCommand::GetState),
             UiToBevy::LookCommand(LookCommand::AddLight {
                 kind: LightKind::Area,

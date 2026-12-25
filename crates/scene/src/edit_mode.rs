@@ -3,6 +3,8 @@
 //! Tracks whether the user is in a special editing mode (paint, sculpt, etc.)
 //! and coordinates between UI and backend state.
 
+#[cfg(feature = "selection")]
+use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::message::Message;
 use bevy::prelude::*;
 use pentimento_ipc::EditMode;
@@ -14,6 +16,52 @@ pub struct EditModeState {
     pub mode: EditMode,
     /// Entity being edited (e.g., canvas plane in paint mode)
     pub target_entity: Option<Entity>,
+}
+
+/// The pieces that an object displaced by its painted height is shown with.
+#[cfg(all(feature = "mesh_painting", feature = "selection"))]
+pub(crate) type ShownHeight = Option<&'static crate::painted_height::Displaced>;
+#[cfg(all(not(feature = "mesh_painting"), feature = "selection"))]
+pub(crate) type ShownHeight = ();
+
+/// The layers in which an object is seen. A mode that hides it to show its geometry in
+/// its own way asks for them first, and any displaced pieces are removed.
+#[cfg(all(feature = "mesh_painting", feature = "selection"))]
+pub(crate) fn layers_of(
+    object: Entity,
+    layers: Option<&RenderLayers>,
+    height: Option<&crate::painted_height::Displaced>,
+    commands: &mut Commands,
+) -> Option<RenderLayers> {
+    match height {
+        Some(height) => height.give_way(object, commands),
+        None => layers.cloned(),
+    }
+}
+#[cfg(all(not(feature = "mesh_painting"), feature = "selection"))]
+pub(crate) fn layers_of(
+    _: Entity,
+    layers: Option<&RenderLayers>,
+    _: (),
+    _: &mut Commands,
+) -> Option<RenderLayers> {
+    layers.cloned()
+}
+
+/// The layers in which an object is seen, for a mode that does not hide it yet.
+#[cfg(all(feature = "mesh_painting", feature = "selection"))]
+pub(crate) fn layers_seen(
+    layers: Option<&RenderLayers>,
+    height: Option<&crate::painted_height::Displaced>,
+) -> Option<RenderLayers> {
+    match height {
+        Some(height) => height.layers().cloned(),
+        None => layers.cloned(),
+    }
+}
+#[cfg(all(not(feature = "mesh_painting"), feature = "selection"))]
+pub(crate) fn layers_seen(layers: Option<&RenderLayers>, _: ()) -> Option<RenderLayers> {
+    layers.cloned()
 }
 
 /// Message for edit mode changes (internal)

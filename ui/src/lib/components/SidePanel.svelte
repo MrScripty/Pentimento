@@ -1,8 +1,9 @@
 <script lang="ts">
-    // What object mode shows at the right: the selected material, lights and the view.
+    // What object mode shows at the right: the selected material and painted height, lights and the view.
     import { onMount } from 'svelte';
     import { look } from '$lib/look.svelte';
     import CameraSection from './studio/CameraSection.svelte';
+    import HeightSection from './studio/HeightSection.svelte';
     import LightsSection from './studio/LightsSection.svelte';
     import MaterialSection from './studio/MaterialSection.svelte';
     import SurroundingsSection from './studio/SurroundingsSection.svelte';
@@ -10,10 +11,9 @@
 </script>
 <div class="studio">
 <aside class="dock interactive object" data-ui-region="dock" aria-label="Scene controls">
-    {#if look.state}
-        <MaterialSection />
-        <LightsSection />
-    {/if}
+    {#if look.state}<MaterialSection />{/if}
+    <HeightSection />
+    {#if look.state}<LightsSection />{/if}
     <SurroundingsSection />
     <CameraSection />
 </aside>

@@ -6,7 +6,7 @@
 //! cuts around it, and every grid edge with a cut a quad. The result is closed and
 //! even, whatever the surface was like.
 
-use super::{MAX_FACES, OperationError};
+use super::{MOST_FACES, OperationError, room_for};
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
 use crate::trimesh::{TriMesh, next};
 use glam::{DVec3, Vec3};
@@ -22,9 +22,7 @@ const MARGIN: f64 = 4.0;
 const RELAX_PASSES: usize = 3;
 
 pub(super) fn remesh(mesh: &ChunkedMesh, faces: usize) -> Result<SurfaceMesh, OperationError> {
-    if faces > MAX_FACES {
-        return Err(OperationError::TooLarge);
-    }
+    room_for(Some(faces))?;
     let faces = faces.max(MIN_FACES);
     let source = Source::new(mesh.surface())?;
     // An even grid of size h has about three triangles per h² of surface. How much
@@ -373,7 +371,7 @@ impl Source {
         if borders.is_empty() {
             return Ok(SurfaceMesh::default());
         }
-        if borders.len() * 2 > MAX_FACES + MAX_FACES / 4 {
+        if borders.len() * 2 > MOST_FACES {
             return Err(OperationError::TooLarge);
         }
 

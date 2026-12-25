@@ -5,6 +5,7 @@ import bevy_pbr::render::{
     forward_io::VertexOutput,
     mesh_view_bindings::view,
 };
+import package::sculpt_mode::shaders::painted_height::{PaintedHeight, shown_normal};
 
 struct Look {
     // 1 clay, 2 wax, 3 metal, 4 normals
@@ -13,6 +14,12 @@ struct Look {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(0)
 var<uniform> look: Look;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1)
+var<uniform> height: PaintedHeight;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2)
+var slopes: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3)
+var slopes_sampler: sampler;
 
 fn clay(n: vec3<f32>, light: f32, shine: f32) -> vec3<f32> {
     let dark = vec3(0.075, 0.040, 0.030);
@@ -40,7 +47,12 @@ fn metal(n: vec3<f32>, light: f32, shine: f32) -> vec3<f32> {
 
 @fragment
 fn fragment(@builtin(front_facing) front: bool, in: VertexOutput) -> @location(0) vec4<f32> {
-    let world = normalize(in.world_normal) * select(-1.0, 1.0, front);
+    var bent = in.world_normal;
+@if(VERTEX_UVS_A) {
+    let change = textureSample(slopes, slopes_sampler, in.uv).xy;
+    bent = shown_normal(in, height, change, dpdx(in.uv), dpdy(in.uv));
+}
+    let world = normalize(bent) * select(-1.0, 1.0, front);
     let normal = normalize((view.view_from_world * vec4(world, 0.0)).xyz);
     // Turn with the line of sight, so perspective does not distort the look.
     let at = (view.view_from_world * vec4(in.world_position.xyz, 1.0)).xyz;

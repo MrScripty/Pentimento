@@ -3,13 +3,18 @@
 //! Chunk bounds are maintained by every edit, so a query only visits triangles in
 //! the chunks the ray enters, nearest first, and can never see stale geometry.
 
-use super::{Aabb, ChunkId, ChunkedMesh, MeshChunk};
+use super::{Aabb, ChunkId, ChunkedMesh, MeshChunk, SharedChunk};
 use glam::Vec3;
+use std::sync::Arc;
 
 /// Nearest intersection of a ray with the surface, in mesh-local space.
 #[derive(Debug, Clone, Copy)]
 pub struct SurfaceHit {
+    /// Place on the sculpted surface.
     pub position: Vec3,
+    /// Place where the ray meets what is shown: the same unless painted height moves
+    /// the surface.
+    pub seen: Vec3,
     /// Interpolated unit vertex normal, or the face normal at hard edges and where
     /// interpolation vanishes.
     pub normal: Vec3,
@@ -17,6 +22,8 @@ pub struct SurfaceHit {
     pub distance: f32,
     pub chunk: ChunkId,
     pub face: u32,
+    /// Shares of the corners of the face.
+    pub weights: [f32; 3],
 }
 
 impl Aabb {
@@ -43,44 +50,98 @@ impl Aabb {
 impl ChunkedMesh {
     /// Nearest surface point along a ray. `direction` need not be normalized.
     pub fn raycast(&self, origin: Vec3, direction: Vec3) -> Option<SurfaceHit> {
+        self.cast(origin, direction, |_| 0.0, |_| None)
+    }
+
+    /// The same for the surface where painted height moves it, as it is shown. The hit
+    /// tells which place of the sculpted surface is seen there.
+    #[cfg(feature = "bevy")]
+    pub fn raycast_moved(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        displacement: &crate::Displacement,
+    ) -> Option<SurfaceHit> {
+        self.cast(
+            origin,
+            direction,
+            |chunk| displacement.reach(chunk),
+            |chunk| Some(displacement.places(self, chunk)),
+        )
+    }
+
+    /// Where a place on the sculpted surface is seen.
+    #[cfg(feature = "bevy")]
+    pub fn seen(&self, hit: &SurfaceHit, displacement: &crate::Displacement) -> Vec3 {
+        let chunk = &self.chunks[&hit.chunk];
+        hit.on(chunk, &displacement.places(self, chunk))
+    }
+
+    /// `reach` is how far the vertices of a chunk are moved at most, and `places` where
+    /// they are then.
+    fn cast(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        reach: impl Fn(&MeshChunk) -> f32,
+        places: impl Fn(&SharedChunk) -> Option<Arc<Vec<Vec3>>>,
+    ) -> Option<SurfaceHit> {
         if !origin.is_finite() || !direction.is_finite() || direction == Vec3::ZERO {
             return None;
         }
         let mut chunks: Vec<_> = self
             .chunks
-            .iter()
-            .filter_map(|(&id, chunk)| {
-                Some((chunk.bounds.ray_entry(origin, direction)?, id, &**chunk))
+            .values()
+            .filter_map(|chunk| {
+                let reach = Vec3::splat(reach(chunk));
+                let bounds = Aabb {
+                    min: chunk.bounds.min - reach,
+                    max: chunk.bounds.max + reach,
+                };
+                Some((bounds.ray_entry(origin, direction)?, chunk))
             })
             .collect();
-        chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.0.cmp(&b.1.0)));
+        chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.id.0.cmp(&b.1.id.0)));
         let mut best: Option<SurfaceHit> = None;
-        for (entry, id, chunk) in chunks {
+        for (entry, chunk) in chunks {
             if best.is_some_and(|hit| hit.distance < entry) {
                 break;
             }
-            nearest_in_chunk(id, chunk, origin, direction, &mut best);
+            let places = places(chunk);
+            let at = places.as_ref().map_or(chunk.mesh.positions(), |at| at);
+            nearest_in_chunk(chunk, at, origin, direction, &mut best);
         }
         best
     }
 }
 
+impl SurfaceHit {
+    /// The hit place, if the vertices of its chunk were somewhere else.
+    fn on(&self, chunk: &MeshChunk, vertices: &[Vec3]) -> Vec3 {
+        let [a, b, c] = chunk.mesh.triangles()[self.face as usize];
+        let [a, b, c] = [a, b, c].map(|v| vertices[v as usize]);
+        let [u, v, w] = self.weights;
+        a * u + b * v + c * w
+    }
+}
+
+/// `at` is where the vertices of the chunk are hit.
 fn nearest_in_chunk(
-    id: ChunkId,
     chunk: &MeshChunk,
+    at: &[Vec3],
     origin: Vec3,
     direction: Vec3,
     best: &mut Option<SurfaceHit>,
 ) {
     let mut nearest = best.map_or(f32::INFINITY, |hit| hit.distance);
     let mut found = None;
-    for face in 0..chunk.face_count() as u32 {
-        let [a, b, c] = chunk.mesh.corners(face);
+    for (face, corners) in chunk.mesh.triangles().iter().enumerate() {
+        let [a, b, c] = corners.map(|v| at[v as usize]);
         if let Some((distance, u, v)) = intersect(origin, direction, a, b, c)
             && distance < nearest
         {
             nearest = distance;
-            found = Some((face, u, v));
+            found = Some((face as u32, u, v));
         }
     }
     let Some((face, u, v)) = found else {
@@ -96,15 +157,19 @@ fn nearest_in_chunk(
     } else {
         interpolated
     };
-    let [a, b, c] = mesh.corners(face);
     if let Some(normal) = normal {
-        *best = Some(SurfaceHit {
-            position: a * w + b * u + c * v,
+        let mut hit = SurfaceHit {
+            position: Vec3::ZERO,
+            seen: Vec3::ZERO,
             normal,
             distance: nearest,
-            chunk: id,
+            chunk: chunk.id,
             face,
-        });
+            weights: [w, u, v],
+        };
+        hit.position = hit.on(chunk, mesh.positions());
+        hit.seen = hit.on(chunk, at);
+        *best = Some(hit);
     }
 }
 

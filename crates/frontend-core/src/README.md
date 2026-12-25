@@ -11,6 +11,16 @@ frontend implementations depend on at runtime.
 | `cef_keyboard.rs` | Framework-independent Linux CEF virtual-key and UTF-16 text encoding. |
 | `native_state.rs` | Shared native frontend snapshot state and backend message application helpers. |
 | `layers.rs` | One layer list and its commands for canvases and objects. |
+| `live_layers.rs` | Layers that fill themselves: edits that show at once, their numbers, and the graph being edited. |
+| `material_graph.rs`, `material_graph/` | Documents of material graphs and mask stacks with every edit of them, and the catalog of nodes, masks and settings that the renderer sends. |
+| `graph_layout.rs` | Sizes of nodes, places of sockets, link curves, and panning and zooming of a graph. |
+| `files.rs` | File work: its words, options and commands. |
+| `look.rs` | Names and units of lights, surroundings and the camera. |
+| `modeling.rs` | Menus and adjustable numbers of mesh operations. |
+| `adjustments.rs` | Adjustments of paint and height with their numbers. |
+| `numbers.rs` | Ranges, steps, stretched sliders and how numbers are shown and typed. |
+| `colors.rs` | sRGB, light, hue and hex, and the recently used colors. |
+| `pictures.rs` | Pictures that arrive as data addresses. |
 
 ## Problem
 Pentimento now has multiple native frontend implementations. They need a shared
@@ -36,7 +46,12 @@ leaving framework-specific rendering and widget code in their own crates.
 ## Invariants
 - `frontend-core` stays free of frontend framework runtime dependencies.
 - Shared native snapshot state remains derived solely from `crates/ipc`
-  messages.
+  messages. Live layers are the one exception: they show an edit until the
+  report with its number arrives, and only that report has the last word.
+- Words, ranges and starting values stand here once; what the renderer sends in
+  a catalog is taken from there and never repeated.
+- `LiveLayers::take_commands` is called in every frame or turn that may have
+  edited a graph or masks.
 
 ## Revisit Triggers
 - The shared native state grows application-level orchestration logic.
@@ -45,7 +60,7 @@ leaving framework-specific rendering and widget code in their own crates.
 
 ## Dependencies
 **Internal:** `crates/ipc`  
-**External:** `thiserror`
+**External:** `thiserror`, `serde` and `serde_json` (graph documents), `image` (PNG only)
 
 ## Related ADRs
 - `ADR-001` active frontends and contract ownership.

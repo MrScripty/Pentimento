@@ -11,10 +11,11 @@ use bevy::prelude::*;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use painting::lent::Loan;
 use painting::live_layer::{LiveLayer, LivePlanes};
-use painting::relief::{Heights, Relief, Vertices};
+use painting::relief::{Ground, Heights, Relief, Vertices};
 use painting::spare::Spare;
 use painting::threads;
 use painting::uv_layers::{UvLayerMeta, UvLayers, UvLayersDocument, UvPaintTarget};
+use pentimento_ipc::PaintedHeightView;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,8 @@ use crate::live_gpu::{Card, LiveCard};
 use crate::material_paint::{self, PaintedMaterial};
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource};
-use crate::painted_relief::{self, PaintedRelief};
+use crate::painted_height::{Displaced, PaintedHeight};
+use crate::painted_relief::{self, OwnRelief, PaintedRelief};
 use crate::painting_system::{DirtyTileUploadBuffer, WholeUpload};
 
 /// Texels that a thread draws at a time: few enough to stay in its cache, and as
@@ -101,6 +103,11 @@ impl Layers {
     }
 }
 
+/// How many results were shown by exchange, for tests that mean this way.
+#[cfg(test)]
+pub(crate) static EXCHANGED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Which textures differ from those that show now.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Changes {
@@ -116,7 +123,7 @@ pub(crate) struct Backdrop {
     base: [f32; 4],
     color: Option<Vec<u8>>,
     material: Option<material_paint::Ground>,
-    relief: Option<(painted_relief::Ground, Arc<Relief>, Normals)>,
+    relief: Option<(OwnRelief, Arc<Relief>, Normals)>,
 }
 
 /// Normals and tangents of the object's vertices.
@@ -131,6 +138,9 @@ struct Look {
     values: [f32; 6],
     /// Place of the relief, which the backdrop keeps, so that no other gets there.
     relief: Option<usize>,
+    /// Shown height for each unit of the painted one, and what it lies on. `None` while
+    /// height is hidden.
+    height: Option<(f32, Ground)>,
     shape: u64,
 }
 
@@ -236,6 +246,7 @@ impl Drawing {
             let stack = document.stack_with(self.layer, live, planes);
             // A first texture has to be given to the object, which is not done here.
             let [material, relief] = stack?.surface();
+            let relief = relief && back.is.height.is_some();
             let bound = back.is.textures[0].is_some()
                 && (!material || back.material.is_some())
                 && (!relief || back.relief.is_some());
@@ -251,6 +262,8 @@ impl Drawing {
         let mut witness = changes[0].then(|| spare.byte(count * 4));
         let pixels = planes.pixels().filter(|_| self.active);
         let mut working = pixels.map(|_| spare.color(count));
+
+        let (amount, lies_on) = back.is.height.unwrap_or_default();
 
         let rows = (BAND / across).max(1);
         let size = rows * across;
@@ -294,7 +307,9 @@ impl Drawing {
                 }
                 texels.height = back.relief.as_ref().filter(|_| changes[2]).map(|r| {
                     let reach = r.1.reach(region);
-                    stack.height_region(None, None, reach)
+                    let mut heights = stack.height_region(None, None, reach);
+                    heights.values.iter_mut().for_each(|h| *h *= amount);
+                    heights
                 });
                 Some(())
             })??;
@@ -321,15 +336,15 @@ impl Drawing {
             if let (Some(out), Some(ground)) = (material, &back.material) {
                 ground.write(&texels.material, region, whole, out);
             }
-            if let (Some(out), Some((ground, relief, own)), Some(heights)) =
+            if let (Some(out), Some((below, relief, own)), Some(heights)) =
                 (relief, &back.relief, &texels.height)
             {
                 let vertices = Vertices {
                     normals: &own.0,
                     tangents: &own.1,
                 };
-                let normals = relief.normals(&vertices, heights, region);
-                ground.write(&normals, region, whole, out);
+                let normals = relief.normals(&vertices, heights, region, lies_on);
+                below.write(&normals, region, whole, out);
             }
             for (bytes, stage) in band.textures.iter().zip(&stages) {
                 if let (Some(bytes), Some(stage)) = (bytes, stage) {
@@ -446,6 +461,8 @@ pub(crate) struct Shown<'w, 's> {
             &'static MeshPaintTexture,
             Option<&'static PaintedMaterial>,
             Option<&'static PaintedRelief>,
+            Option<&'static PaintedHeight>,
+            Option<&'static mut Displaced>,
         ),
     >,
 }
@@ -462,7 +479,8 @@ impl Shown<'_, '_> {
 
     fn look(&self, id: u32, shape: u64) -> Option<Look> {
         let mut all = self.objects.iter();
-        let (_, texture, material, relief) = all.find(|(p, ..)| p.mesh_id == id)?;
+        let (_, texture, material, relief, height, _) = all.find(|(p, ..)| p.mesh_id == id)?;
+        let hidden = height.is_some_and(|h| h.0.view == PaintedHeightView::Hidden);
         let (material, relief) = (material.filter(|m| m.bound), relief.filter(|r| r.bound));
         let painted = texture.has_paint && !texture.needs_full_upload;
         let below = material.map(PaintedMaterial::below);
@@ -481,6 +499,7 @@ impl Shown<'_, '_> {
             ],
             values: [r, g, bl, al, a, b],
             relief: relief.map(|r| Arc::as_ptr(&r.relief) as usize),
+            height: (!hidden).then(|| relief.map_or((1.0, Ground::Flat), PaintedRelief::look)),
             shape,
         })
     }
@@ -499,7 +518,7 @@ impl Shown<'_, '_> {
             return Some(known.clone());
         }
         let mut all = self.objects.iter();
-        let (_, texture, material, relief) = all.find(|(p, ..)| p.mesh_id == id)?;
+        let (_, texture, material, relief, ..) = all.find(|(p, ..)| p.mesh_id == id)?;
         let own = texture.original_texture.as_ref();
         let own = own.and_then(|handle| self.images.get(handle)?.data.clone());
         let material = material.filter(|m| m.bound);
@@ -508,7 +527,7 @@ impl Shown<'_, '_> {
             let own = (vertices.normals.to_vec(), vertices.tangents.to_vec());
             r.relief
                 .fits(&vertices)
-                .then(|| (r.ground(&self.images), r.relief.clone(), own))
+                .then(|| (r.own(&self.images), r.relief.clone(), own))
         });
         Some(Arc::new(Backdrop {
             is,
@@ -556,9 +575,17 @@ impl Shown<'_, '_> {
         if !fits {
             return Err(planes);
         }
+        let raised = !planes.kept.height || !planes.kept.mask;
         let (witness, working) = (prepared.witness, prepared.working);
         if !painting.lay_shown(id, layer, planes, witness, working, spare) {
             return Ok(false);
+        }
+        // Geometry that height moves watches the marks of tiles, and there are none.
+        let mut all = self.objects.iter_mut();
+        if let Some((.., Some(mut displaced))) = all.find(|(p, ..)| p.mesh_id == id)
+            && raised
+        {
+            displaced.repaint();
         }
         for texture in prepared.textures {
             // Only the exchanged bytes changed, which the card gets by itself.
@@ -573,6 +600,8 @@ impl Shown<'_, '_> {
                 uploads.replace(texture.image, upload);
             }
         }
+        #[cfg(test)]
+        EXCHANGED.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 }

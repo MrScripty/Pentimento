@@ -45,8 +45,7 @@ million faces where the feature works on sculpts, and at 2048 texels a side for 
 - The relief of painted height is not shown while sculpting, and cannot be turned into real
   geometry yet.
 - Import leaves out vertex colors, skeletons, animation and shape keys.
-- Area lights cast no shadows, and pictures with a transparent background have no depth of
-  field.
+- Pictures with a transparent background have no depth of field.
 - Bevel refuses some corners and the knife refuses cuts that cross themselves; both say so.
   Mesh editing takes objects of up to four million triangles.
 - The egui and Dioxus workspaces add materials, bake them and model, but have no graph editor

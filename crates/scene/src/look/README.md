@@ -12,6 +12,7 @@ Lights that the user places, the surroundings, the look of the camera, and undo 
 | `copies.rs` | Duplicates objects and lights with their paint and sculpted surfaces. |
 | `keys.rs` | Undo, redo, delete and duplicate from the keyboard. |
 | `lights.rs` | Lights, their signs in the viewport, and choosing them there. |
+| `area_shadows/` | Soft shadows of area lights. |
 | `environment.rs` | Panoramas: reading, packing, and the cubes the renderer needs. |
 | `studio.rs` | Built-in studios, drawn as panoramas. |
 | `surroundings.rs` | Brings sky, studio or panorama to the camera. |
@@ -35,6 +36,8 @@ The renderer's components are neither what a user sets nor what a project should
 
 Undo keeps what a change replaced and exchanges it. A deleted object stays in the world but is disabled, so its paint, its sculpted surface and its material need no copy.
 
+Baking painted height is a step too. It holds the geometry of the other side and the height that left the layers, so such steps are dropped, the oldest first, beyond 2 GiB. If the geometry was edited in another mode since, the step cannot be exchanged any more; it is dropped with a message and the steps before it still work.
+
 ## Alternatives Rejected
 - Referring to the panorama's file: the project would look different on another computer.
 - Taking pictures from the window: they would have its size, its handles and no transparency.
@@ -47,7 +50,7 @@ Undo keeps what a change replaced and exchanges it. A deleted object stays in th
 - Tone mapping is off while a canvas is painted.
 
 ## Revisit Triggers
-- Bevy offers shadows of area lights or stable soft shadows.
+- Bevy offers shadows of area lights, which would replace `area_shadows/`, or stable soft shadows of other lights.
 - The scene gets more than one camera.
 
 ## Dependencies

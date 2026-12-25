@@ -5,6 +5,7 @@
     import Check from './Check.svelte';
     import Choice from './Choice.svelte';
     import FlowSection from './FlowSection.svelte';
+    import HeightSection from './HeightSection.svelte';
     import Menu from './Menu.svelte';
     import SculptLevels from './SculptLevels.svelte';
     import Section from './Section.svelte';
@@ -74,7 +75,7 @@
     {:else}
         <button type="button" class="action" disabled={locked} onclick={() => operate('Subdivide')}>Subdivide{mesh ? ` to ${count.format(mesh.faces * 4)} faces` : ''}</button>
     {/if}
-    <div class="line"><Slider label="Faces" value={faces} min={1000} max={5_000_000} step={1000} power={4} disabled={locked} hint="Rebuilds the mesh evenly and joins parts that overlap." onchange={v => faces = v} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Remesh: { faces } })}>Remesh</button></div>
+    <div class="line"><Slider label="Faces" value={faces} min={1000} max={100_000_000} step={1000} power={5} disabled={locked} hint="Rebuilds the mesh evenly and joins parts that overlap." onchange={v => faces = v} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Remesh: { faces } })}>Remesh</button></div>
     <div class="line"><Slider label="Keep" value={keep} min={1} max={99} unit="%" disabled={locked} hint="Removes faces where the shape needs them least." onchange={v => keep = v} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Decimate: { ratio: keep / 100 } })}>Reduce</button></div>
     <div class="line"><Menu label="Side to copy" value={side} disabled={locked} options={['X+', 'X-', 'Y+', 'Y-', 'Z+', 'Z-'].map(s => ({ value: s, label: `Copy ${s[0]}${s[1] === '+' ? '+' : '−'} side over` }))} onchange={s => side = s} /><button type="button" class="action" disabled={locked} onclick={() => operate({ Symmetrize: { axis: side[0] as SculptAxis, positive: side[1] === '+' } })}>Mirror</button></div>
 </Section>
@@ -99,5 +100,7 @@
 <Section title="Display">
     <Menu label="Shading" value={brush.shading} options={shadings} onchange={shading => sculptWith({ SetShading: { shading } })} />
     <Check label="Show edges" checked={brush.wireframe} onchange={visible => sculptWith({ SetWireframe: { visible } })} />
+    <Check label="Show painted height" checked={brush.painted_height} hint="Shows height from Paint mode on the surface, as light and shade or as real shape. Strokes work on the geometry below it." onchange={visible => sculptWith({ SetPaintedHeight: { visible } })} />
 </Section>
+<HeightSection disabled={locked} />
 <style>.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }</style>

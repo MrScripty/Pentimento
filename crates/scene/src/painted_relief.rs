@@ -2,17 +2,20 @@
 //!
 //! The slope of the height goes into a normal map, which leaves the geometry
 //! alone and costs nothing while nothing is painted. A normal map needs tangents;
-//! a mesh without any gets them with its first relief.
+//! a mesh without any gets them with its first relief. An object whose height moves its
+//! shown surface keeps the map: it holds all of the shading, see `painted_height`.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use painting::relief::{Relief, Vertices};
+use painting::relief::{Ground, Relief, Vertices};
+use pentimento_ipc::PaintedHeightView;
 use std::sync::Arc;
 
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource, Region, copy_region};
+use crate::painted_height::{Displaced, PaintedHeight};
 use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
 use crate::surface_cache::SurfaceCache;
 
@@ -25,6 +28,8 @@ pub struct PaintedRelief {
     original: Original,
     /// Geometry the map was worked out for.
     pub(crate) relief: Arc<Relief>,
+    /// Shown height for each unit of the painted one, and what it lies on.
+    look: (f32, Ground),
 }
 
 #[derive(Clone, Default)]
@@ -57,25 +62,29 @@ impl PaintedRelief {
     }
 }
 
-/// What painted relief lies on, for a thread of its own.
-pub(crate) struct Ground {
+/// The object's own normal map below painted relief, for a thread of its own.
+pub(crate) struct OwnRelief {
     texture: Option<(Vec<u8>, u32, u32)>,
     flipped: bool,
 }
 impl PaintedRelief {
-    pub(crate) fn ground(&self, images: &Assets<Image>) -> Ground {
+    pub(crate) fn own(&self, images: &Assets<Image>) -> OwnRelief {
         let below = Below::new(&self.original, images);
-        Ground {
+        OwnRelief {
             texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
             flipped: below.flipped,
         }
+    }
+    /// Shown height for each unit of the painted one, and what it lies on.
+    pub(crate) fn look(&self) -> (f32, Ground) {
+        self.look
     }
     /// The object's own normal map, below the painted one.
     pub(crate) fn below(&self) -> Option<&Handle<Image>> {
         self.original.texture.as_ref()
     }
 }
-impl Ground {
+impl OwnRelief {
     /// Bytes of the texture for one rectangle of painted normals.
     pub(crate) fn write(&self, normals: &[Vec3], region: Region, size: (u32, u32), out: &mut [u8]) {
         let texture = self.texture.as_ref();
@@ -160,7 +169,7 @@ pub(crate) fn vertices(mesh: &Mesh) -> Option<Vertices<'_>> {
 }
 
 /// Tangents for a mesh without any. `None` if it cannot have them.
-fn new_tangents(mesh: &Mesh) -> Option<Vec<[f32; 4]>> {
+pub(crate) fn new_tangents(mesh: &Mesh) -> Option<Vec<[f32; 4]>> {
     let (
         Some(VertexAttributeValues::Float32x3(positions)),
         Some(VertexAttributeValues::Float32x3(normals)),
@@ -208,9 +217,11 @@ pub(crate) fn upload_painted_relief(
         &Mesh3d,
         &MeshMaterial3d<StandardMaterial>,
         Option<&mut PaintedRelief>,
+        Option<&PaintedHeight>,
+        Option<&Displaced>,
     )>,
 ) {
-    for (entity, paintable, texture, mesh, handle, mut painted) in &mut query {
+    for (entity, paintable, texture, mesh, handle, mut painted, height, displaced) in &mut query {
         let id = paintable.mesh_id;
         let (Some(layers), Some(surface)) = (painting.uv_layers(id), painting.get_uv_surface(id))
         else {
@@ -221,8 +232,15 @@ pub(crate) fn upload_painted_relief(
         }
         let document = layers.document();
         let stroke = painting.stroke_on(id);
-        let needed = document.has_height()
-            || stroke.is_some_and(|s| s.style().changes_height(false) && !s.is_empty());
+        let settings = height.copied().unwrap_or_default().0;
+        let needed = settings.view != PaintedHeightView::Hidden
+            && (document.has_height()
+                || stroke.is_some_and(|s| s.style().changes_height(false) && !s.is_empty()));
+        let ground = match displaced.is_some_and(Displaced::is_shown) {
+            true => Ground::Displaced,
+            false => Ground::Flat,
+        };
+        let look = (settings.amount, ground);
         let bound = painted.as_ref().is_some_and(|p| p.bound);
         if !needed {
             if bound
@@ -242,7 +260,8 @@ pub(crate) fn upload_painted_relief(
             .as_ref()
             .map(|p| p.relief.clone())
             .filter(|r| Arc::ptr_eq(r.atlas(), &atlas));
-        let full = !bound || known.is_none() || texture.needs_full_upload;
+        let same_look = painted.as_ref().is_some_and(|p| p.look == look);
+        let full = !bound || known.is_none() || texture.needs_full_upload || !same_look;
         if !full && !surface.has_dirty_tiles() {
             continue;
         }
@@ -297,8 +316,10 @@ pub(crate) fn upload_painted_relief(
             let below = Below::new(&original, &images);
             let active = surface.atlas.surface().pixels();
             let compose = |region: Region| {
-                let heights = document.height_region(Some(active), stroke, relief.reach(region));
-                let normals = relief.normals(&vertices, &heights, region);
+                let mut heights =
+                    document.height_region(Some(active), stroke, relief.reach(region));
+                heights.values.iter_mut().for_each(|h| *h *= look.0);
+                let normals = relief.normals(&vertices, &heights, region, ground);
                 let texel = |i: u32| (region.0 + i % region.2, region.1 + i / region.2);
                 let bytes: Vec<u8> = normals
                     .into_iter()
@@ -366,6 +387,7 @@ pub(crate) fn upload_painted_relief(
             bound: true,
             original,
             relief,
+            look,
         };
         match painted.as_mut() {
             Some(painted) => **painted = next,

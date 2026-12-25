@@ -21,7 +21,7 @@ pub(crate) use step::Step;
 pub(crate) use topology::{Topology, refine_diagonals, refine_uvs};
 
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
-use crate::operations::{MAX_FACES, OperationError, rebuild};
+use crate::operations::{OperationError, rebuild, room_for};
 use crate::trimesh::TriMesh;
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
@@ -89,7 +89,7 @@ pub(crate) fn change(
         LevelChange::Go(level) if level >= mesh.level_count() => Err(OperationError::NoLevel),
         LevelChange::Go(level) if level == mesh.level() => Ok(mesh.clone()),
         LevelChange::Go(level) => levels.ok_or(OperationError::NoLevel)?.go(mesh, level),
-        LevelChange::Add => add(mesh),
+        LevelChange::Add => add(mesh, true),
         LevelChange::DeleteHigher => {
             let mut levels = levels.ok_or(OperationError::NoLevel)?.clone();
             levels.details.truncate(levels.current);
@@ -111,12 +111,42 @@ fn with_levels(mesh: &ChunkedMesh, levels: Levels) -> ChunkedMesh {
     }
 }
 
-fn add(mesh: &ChunkedMesh) -> Result<ChunkedMesh, OperationError> {
+/// Subdivide the highest level into a new one that has exactly the same shape, not a
+/// rounded one, and is lit in the same way until its vertices move.
+#[cfg(feature = "bevy")]
+pub(crate) fn add_flat(mesh: &ChunkedMesh) -> Result<ChunkedMesh, OperationError> {
+    let normals = match &mesh.levels {
+        Some(levels) => levels.gather(mesh, Vec3::Y, |chunk, vertex| chunk.normals[vertex]),
+        None => mesh.surface().normals,
+    };
+    let mut fine = add(mesh, false)?;
+    let levels = fine.levels.clone().ok_or(OperationError::NoLevel)?;
+    let step = levels
+        .steps(levels.current)
+        .pop()
+        .ok_or(OperationError::NoLevel)?;
+    let normals = spread_normals(&step, &normals);
+    let chunks: Vec<_> = fine.chunks.values_mut().zip(&*levels.places).collect();
+    chunks.into_par_iter().for_each(|(chunk, places)| {
+        chunk.mesh.normals = places.iter().map(|at| normals[*at as usize]).collect();
+        chunk.mark_moved();
+    });
+    Ok(fine)
+}
+
+/// Normals of the next level that light it like this one.
+pub(crate) fn spread_normals(step: &Step, normals: &[Vec3]) -> Vec<Vec3> {
+    step.spread(normals, |a, b, _| {
+        let (a, b) = (normals[a as usize], normals[b as usize]);
+        (a + b).normalize_or(a)
+    })
+}
+
+/// `rounded` is what subdividing usually does. Otherwise the shape stays, and masks do
+/// not matter.
+fn add(mesh: &ChunkedMesh, rounded: bool) -> Result<ChunkedMesh, OperationError> {
     let above = 2 * (mesh.level_count() - mesh.level()) as u32;
-    let faces = mesh.total_face_count().checked_mul(1 << above);
-    if faces.is_none_or(|faces| faces > MAX_FACES) {
-        return Err(OperationError::TooLarge);
-    }
+    room_for(mesh.total_face_count().checked_mul(1 << above))?;
     let (mut levels, shape) = match &mesh.levels {
         Some(levels) => ((**levels).clone(), levels.gather_shape(mesh)?),
         None => Levels::starting_with(mesh)?,
@@ -128,10 +158,14 @@ fn add(mesh: &ChunkedMesh) -> Result<ChunkedMesh, OperationError> {
     let step = steps.pop().expect("one for the new level");
     let mask = &levels.masks[top];
     let fine = step.spread_mask(mask);
-    let detail = match mask.is_empty() {
-        true => Vec::new(),
+    let detail = match (rounded, mask.is_empty()) {
+        (true, true) => Vec::new(),
         // Masked places keep their shape.
-        false => step.record(&step.round(&shape), &step.round_masked(&shape, mask)),
+        (true, false) => step.record(&step.round(&shape), &step.round_masked(&shape, mask)),
+        (false, _) => {
+            let whole = vec![1.0; shape.len()];
+            step.record(&step.round(&shape), &step.round_masked(&shape, &whole))
+        }
     };
     let shape = step.restore(step.round(&shape), &detail);
     levels.details.push(Arc::new(detail));

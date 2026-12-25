@@ -1,6 +1,6 @@
 //! New faces between open borders.
 
-use super::{MAX_ADDED, TOO_MANY, flagged};
+use super::room_for;
 use crate::poly_mesh::links::Topology;
 use crate::poly_mesh::{Corner, NewFace, Patch, Picked, Refusal, Selection};
 use glam::{Vec2, Vec3};
@@ -48,7 +48,9 @@ fn chains(directed: Vec<[u32; 2]>) -> Result<Vec<Chain>, Refusal> {
 
 /// Selected edges at the border of the surface, as a new face beside them needs them.
 fn open_edges(topology: Topology, selection: &Selection) -> Vec<[u32; 2]> {
-    flagged(&selection.edges(topology))
+    selection
+        .edges(topology)
+        .to_vec()
         .into_iter()
         .filter(|e| topology.is_border(*e))
         .map(|edge| {
@@ -72,7 +74,7 @@ fn is_smooth(topology: Topology, chain: &[u32]) -> bool {
 fn new_face(topology: Topology, vertices: &[u32], smooth: bool) -> NewFace {
     // All corners at one place of the texture: the face still needs room of its own.
     let uv = topology.mesh.has_uvs().then(|| {
-        let known = |v: &&u32| (**v as usize) < topology.mesh.vertex_count();
+        let known = |v: &&u32| (**v as usize) < topology.mesh.vertex_slots();
         let vertex = vertices.iter().find(known)?;
         let corner = topology.vertex_corners(*vertex).first()?;
         Some(topology.corner(*corner).uv)
@@ -100,7 +102,7 @@ pub fn bridge(
     let mesh = topology.mesh;
     let segments = segments.clamp(1, 1000) as usize;
     let inside = selection.faces(topology);
-    let removed = flagged(&inside);
+    let removed = inside.to_vec();
     let directed = if removed.is_empty() {
         open_edges(topology, selection)
     } else {
@@ -108,7 +110,7 @@ pub fn bridge(
         corners
             .filter(|c| {
                 let twin = topology.twin(*c);
-                !twin.is_some_and(|t| inside[topology.face_of(t) as usize])
+                !twin.is_some_and(|t| inside.has(topology.face_of(t)))
             })
             .map(|c| [topology.vertex(c), topology.vertex(topology.next(c))])
             .collect()
@@ -124,9 +126,8 @@ pub fn bridge(
             "One of the borders is a ring and the other is not. Select two of the same kind.",
         ));
     }
-    if (a.vertices.len() + b.vertices.len()).saturating_mul(segments * 4) > MAX_ADDED {
-        return Err(TOO_MANY);
-    }
+    let around = a.vertices.len() + b.vertices.len();
+    room_for(topology, around.saturating_mul(segments * 4))?;
     let from = &a.vertices;
     if b.vertices.iter().any(|v| from.contains(v)) {
         return Err(Refusal::new("The two borders touch each other."));
@@ -159,7 +160,7 @@ pub fn bridge(
                 .lerp(mesh.position(to[next]), at - whole as f32)
         })
         .collect();
-    let first = mesh.vertex_count() as u32;
+    let first = mesh.vertex_slots() as u32;
     let mut row = from.clone();
     for segment in 1..segments {
         let share = segment as f32 / segments as f32;
@@ -174,7 +175,7 @@ pub fn bridge(
         row = new;
     }
     band(topology, &row, &to, a.closed, smooth, &mut patch.faces);
-    let count = mesh.face_count() as u32;
+    let count = mesh.face_slots() as u32;
     patch.picked = Picked::Faces((count..count + patch.faces.len() as u32).collect());
     Ok(patch)
 }
@@ -279,7 +280,7 @@ pub fn fill(topology: Topology, selection: &Selection) -> Result<Patch, Refusal>
             )
         })
         .collect();
-    let count = topology.mesh.face_count() as u32;
+    let count = topology.mesh.face_slots() as u32;
     Ok(Patch {
         picked: Picked::Faces((count..count + faces.len() as u32).collect()),
         faces,

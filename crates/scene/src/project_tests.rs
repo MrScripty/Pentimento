@@ -1737,7 +1737,7 @@ fn benchmark_large_sculpt_file() {
     let ray = Ray3d::new(Vec3::new(0.1, 0.2, 5.), Dir3::NEG_Z);
     timed("pick 1000 times", || {
         for _ in 0..1000 {
-            let hit = crate::sculpt_picking::pick(&ray, &sphere, &GlobalTransform::IDENTITY);
+            let hit = crate::sculpt_picking::pick(&ray, &sphere, None, &GlobalTransform::IDENTITY);
             assert!(hit.is_some());
         }
     });

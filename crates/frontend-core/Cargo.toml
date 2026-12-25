@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 pentimento-ipc = { path = "../ipc" }
 thiserror = "2.0"
-image = { version = "0.25", default-features = false }
-
-[dev-dependencies]
+# PNG for the small pictures that the renderer sends.
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { workspace = true }
 serde_json = { workspace = true }

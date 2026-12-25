@@ -8,3 +8,6 @@ license.workspace = true
 egui = { workspace = true }
 pentimento-frontend-core = { path = "../frontend-core" }
 pentimento-ipc = { path = "../ipc" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -187,6 +187,12 @@ function assertBevyToUiMessage(message) {
     case 'BrushPreviews':
       assert.equal(message.data.built_in[0].coverage.length, 2 * message.data.width * message.data.height);
       return;
+    case 'PaintedHeightChanged':
+      if (message.data.object === null) return;
+      assertPaintedHeightSettings(message.data.object.settings);
+      assert.equal(typeof message.data.object.painted, 'boolean');
+      assert.ok(message.data.object.detailed < message.data.object.faces.length);
+      return;
     case 'SculptHistoryChanged':
       for (const field of ['undo_strokes', 'redo_strokes']) assert.equal(typeof message.data[field], 'number');
       assert.equal(typeof message.data.active, 'boolean');
@@ -203,6 +209,12 @@ function assertBevyToUiMessage(message) {
   }
 }
 
+function assertPaintedHeightSettings(settings) {
+  assert.match(settings.view, /^(Hidden|Relief|Displaced)$/);
+  assert.equal(typeof settings.amount, 'number');
+  assert.equal(typeof settings.finer, 'boolean');
+}
+
 function assertUiToBevyMessage(message) {
   assert.equal(typeof message.type, 'string');
 
@@ -214,6 +226,11 @@ function assertUiToBevyMessage(message) {
     case 'ModelCommand':
       assert.equal(typeof (message.data.Import ?? message.data.Export).path, 'string');
       if (message.data.Export) for (const flag of ['selected_only', 'replace']) assert.equal(typeof message.data.Export[flag], 'boolean');
+      return;
+    case 'PaintedHeight':
+      if (message.data === 'GetState') return;
+      if (message.data.Set) { assertPaintedHeightSettings(message.data.Set); return; }
+      assert.deepEqual(message.data, { Bake: { splits: 1, keep_height: false } });
       return;
     case 'LookCommand':
       if (message.data === 'GetState') return;

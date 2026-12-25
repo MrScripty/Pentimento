@@ -4,7 +4,7 @@ use super::accessor::Buffers;
 use super::source::{Source, decode_uri, embedded};
 use super::surface::Surface;
 use super::textures::{File, Texture};
-use super::{Draft, MOST_TRIANGLES, MOST_VERTICES, Material, Part, too_large};
+use super::{Draft, Material, Part};
 use bevy::math::Affine2;
 use bevy::prelude::*;
 use gltf::mesh::{Mode, Primitive, Semantic};
@@ -15,8 +15,8 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-/// Longest description of a scene, apart from its binary data.
-const MOST_TEXT: usize = 256 << 20;
+/// Memory for each letter of the description of a scene, once it is taken apart.
+const TEXT_BYTES: u64 = 10;
 /// Extensions a file may demand although the reader does not list them. Quantized
 /// numbers are read like all others, and materials without these are close enough.
 const HARMLESS: [&str; 14] = [
@@ -117,9 +117,8 @@ fn split(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), String> {
 
 fn parse(text: &[u8]) -> Result<Document, String> {
     let damaged = |e: &dyn std::fmt::Display| format!("This glTF file is damaged: {e}");
-    if text.len() > MOST_TEXT {
-        return Err("The description in this glTF file is too large.".into());
-    }
+    painting::memory::room_for(text.len() as u64 * TEXT_BYTES)
+        .map_err(|e| format!("The description in this glTF file is too large. {e}"))?;
     let mut json: Value = serde_json::from_slice(text).map_err(|e| damaged(&e))?;
     let version = json.pointer("/asset/version").and_then(Value::as_str);
     if !version.is_some_and(|v| v.starts_with("2.")) {
@@ -269,10 +268,7 @@ fn check_size(document: &Document, places: &[(Node, Mat4)]) -> Result<(), String
         vertices = vertices.saturating_add(sizes[mesh.index()].0);
         triangles = triangles.saturating_add(sizes[mesh.index()].1);
     }
-    if vertices > MOST_VERTICES || triangles > MOST_TRIANGLES {
-        return Err(too_large());
-    }
-    Ok(())
+    super::room_for(vertices, triangles)
 }
 
 /// Which texture coordinates a material uses, and how it moves them.

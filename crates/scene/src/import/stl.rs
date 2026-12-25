@@ -2,7 +2,7 @@
 
 use super::surface::Surface;
 use super::text::{number, words};
-use super::{Draft, MOST_TRIANGLES, Part, too_large, upright};
+use super::{Draft, MOST, Part, room_for, too_large, upright};
 use rayon::prelude::*;
 
 const HEADER: usize = 84;
@@ -38,9 +38,7 @@ pub(super) fn read(bytes: &[u8], name: &str) -> Result<Draft<'static>, String> {
 }
 
 fn read_binary(bytes: &[u8], count: usize) -> Result<Vec<[f32; 3]>, String> {
-    if count > MOST_TRIANGLES {
-        return Err(too_large());
-    }
+    room_for(count.saturating_mul(3), count)?;
     let corner = |record: &[u8], at: usize| {
         [0, 4, 8].map(|i| {
             let at = 12 + at * 12 + i;
@@ -56,6 +54,8 @@ fn read_binary(bytes: &[u8], count: usize) -> Result<Vec<[f32; 3]>, String> {
 type Solid = (String, Vec<[f32; 3]>);
 
 fn read_text(bytes: &[u8], name: &str) -> Result<Vec<Solid>, String> {
+    // A facet takes about 200 letters, and hardly less than 100.
+    room_for(bytes.len() / 100 * 3, bytes.len() / 100)?;
     let mut solids: Vec<Solid> = Vec::new();
     // Corners of the triangle being read.
     let mut open = Vec::new();
@@ -82,7 +82,7 @@ fn read_text(bytes: &[u8], name: &str) -> Result<Vec<Solid>, String> {
                 };
                 corners.append(&mut open);
                 total += 1;
-                if total > MOST_TRIANGLES {
+                if total > MOST {
                     return Err(too_large());
                 }
             }

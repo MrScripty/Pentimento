@@ -1,11 +1,15 @@
 //! Live layers with a real renderer, from the command to the textures and the file.
 
 use crate::live_latency::{Bench, changed};
+use crate::live_show::EXCHANGED;
+use crate::painted_height::{Displaced, PaintedHeight};
 use crate::*;
 use painting::procedural::{MaterialGraph, built_in_materials};
 use painting::uv_layers::UvLayersDocument;
 use pentimento_ipc::UvLayerCommand;
 use pentimento_ipc::{BevyToUi, LiveLayerCommand, PaintCommand, ProjectCommand, UiToBevy};
+use pentimento_ipc::{PaintedHeightSettings, PaintedHeightView};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 fn graph(key: &str) -> MaterialGraph {
@@ -101,27 +105,62 @@ fn the_card_shows_a_change_first_and_the_processor_has_the_last_word() {
 #[test]
 #[ignore = "needs a graphics card"]
 fn exchanged_textures_are_those_that_painting_would_draw() {
-    use bevy::ecs::system::RunSystemOnce;
     let mut bench = studio(true, "mossy_rock");
-    let other = changed(&graph("mossy_rock"), |_, _| true);
-    bench.follow(&other);
-    let exchanged = textures(&bench);
-    assert_eq!(exchanged.len(), 3);
-    let id = bench.id;
-    let world = bench.app.world_mut();
-    world
-        .resource_mut::<MeshPaintingResource>()
-        .sync_active_layer(id);
-    world
-        .run_system_once(crate::material_paint::upload_painted_material)
-        .unwrap();
-    world
-        .run_system_once(crate::painted_relief::upload_painted_relief)
-        .unwrap();
-    world
-        .run_system_once(crate::mesh_painting_system::upload_mesh_dirty_tiles)
-        .unwrap();
-    assert_eq!(greatest_step(&textures(&bench), &exchanged), 0);
+    let own = graph("mossy_rock");
+    let other = changed(&own, |_, _| true);
+    let views = [
+        (PaintedHeightView::Relief, 1.0),
+        (PaintedHeightView::Relief, -2.5),
+        (PaintedHeightView::Displaced, 0.5),
+        (PaintedHeightView::Hidden, 1.0),
+    ];
+    for (turn, (view, amount)) in views.into_iter().enumerate() {
+        let settings = PaintedHeightSettings {
+            view,
+            amount,
+            ..default()
+        };
+        let world = bench.app.world_mut();
+        world
+            .entity_mut(bench.object)
+            .insert(PaintedHeight(settings));
+        bench.rest(10);
+        // One for the first look of the card, one for the word of the processor.
+        let before = EXCHANGED.load(Ordering::Relaxed);
+        let shape = displaced(&bench);
+        bench.follow(if turn % 2 == 0 { &other } else { &own });
+        let exchanged = textures(&bench);
+        assert_eq!(EXCHANGED.load(Ordering::Relaxed), before + 2, "{view:?}");
+        let hidden = view == PaintedHeightView::Hidden;
+        assert_eq!(exchanged.len(), if hidden { 2 } else { 3 });
+        let moved = displaced(&bench);
+        assert_eq!(moved.is_some(), view == PaintedHeightView::Displaced);
+        assert!(moved.is_none() || moved != shape, "geometry follows");
+
+        let id = bench.id;
+        let world = bench.app.world_mut();
+        world
+            .resource_mut::<MeshPaintingResource>()
+            .sync_active_layer(id);
+        for upload in [
+            world.register_system_cached(crate::material_paint::upload_painted_material),
+            world.register_system_cached(crate::painted_relief::upload_painted_relief),
+            world.register_system_cached(crate::painted_height::show_displaced),
+            world.register_system_cached(crate::mesh_painting_system::upload_mesh_dirty_tiles),
+        ] {
+            world.run_system(upload).unwrap();
+        }
+        assert_eq!(greatest_step(&textures(&bench), &exchanged), 0, "{view:?}");
+        assert!(displaced(&bench) == moved, "{view:?}: the same geometry");
+    }
+}
+
+/// Corners of the geometry that painted height moves.
+fn displaced(bench: &Bench) -> Option<Vec<[Vec3; 3]>> {
+    let displaced = bench.app.world().get::<Displaced>(bench.object)?;
+    let surface = displaced.whole()?;
+    let faces = 0..surface.face_count() as u32;
+    Some(faces.map(|face| surface.face_positions(face)).collect())
 }
 
 /// The object as the graphics card draws it.

@@ -1,4 +1,6 @@
 //! Modeling through the real commands, keys and pointer.
+mod large;
+
 use super::*;
 use crate::sculpt_mode::SculptingData;
 use crate::{SculptEvent, SculptState};
@@ -99,6 +101,20 @@ impl Editor {
     /// Wait for a large object that was announced first.
     fn finish_opening(&mut self) {
         while self.state().opening.is_some() {
+            self.app.update();
+        }
+    }
+    /// Wait for work in the background and until the result is shown.
+    fn settle(&mut self) {
+        loop {
+            let state = self.state();
+            let session = state.session.as_ref();
+            let working = session.is_some_and(|s| s.has_preview() && s.is_working());
+            let shown = session.is_none_or(|session| state.display.shows(session.shown()));
+            if !working && shown && state.writing.is_none() && state.waiting.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
             self.app.update();
         }
     }
@@ -600,71 +616,6 @@ fn deleting_the_object_ends_the_mode() {
     editor.app.update();
     assert_eq!(editor.state().target_entity, None);
     assert_eq!(editor.parts(), 0);
-}
-
-/// Times of the steps that a user waits for. Run it with optimization.
-#[test]
-#[ignore = "measures time"]
-fn time_of_editing_large_objects() {
-    for side in [316u32, 1000] {
-        let point = |i: u32| {
-            let (x, y) = (i % (side + 1), i / (side + 1));
-            Vec3::new(x as f32, y as f32, (x as f32 * 0.1).sin()) * (2.0 / side as f32)
-                - Vec3::new(1.0, 1.0, 0.0)
-        };
-        let points: Vec<Vec3> = (0..(side + 1) * (side + 1)).map(point).collect();
-        let faces: Vec<[u32; 4]> = (0..side * side)
-            .map(|i| {
-                let a = i / side * (side + 1) + i % side;
-                [a, a + 1, a + side + 2, a + side + 1]
-            })
-            .collect();
-        let mesh = PolyMesh::from_polygons(points, faces.iter().map(|f| &f[..]), true).unwrap();
-        let mut asset = Mesh::from(Cuboid::default());
-        ModelPolygons::show(mesh, &mut asset);
-        let mut editor = Editor::new(asset);
-        let time = |what: &str, editor: &mut Editor, work: &mut dyn FnMut(&mut Editor)| {
-            let start = std::time::Instant::now();
-            work(editor);
-            let took = start.elapsed().as_secs_f64() * 1000.0;
-            println!("{} faces, {what}: {took:.1} ms", side * side);
-        };
-        time("enter", &mut editor, &mut |e| e.enter());
-        time("idle frame", &mut editor, &mut |e| e.app.update());
-        time("pointer moves", &mut editor, &mut |e| {
-            e.point(Vec3::splat(0.01))
-        });
-        time("click", &mut editor, &mut |e| e.click(Vec3::splat(0.02)));
-        time("start moving", &mut editor, &mut |e| {
-            e.press(&[KeyCode::KeyG])
-        });
-        time("move one vertex", &mut editor, &mut |e| {
-            e.point(Vec3::splat(0.05))
-        });
-        time("apply", &mut editor, &mut |e| e.press(&[KeyCode::Enter]));
-        time("select all", &mut editor, &mut |e| {
-            e.press(&[KeyCode::KeyA])
-        });
-        time("start moving all", &mut editor, &mut |e| {
-            e.press(&[KeyCode::KeyG])
-        });
-        time("move all", &mut editor, &mut |e| e.point(Vec3::splat(0.07)));
-        time("apply all", &mut editor, &mut |e| {
-            e.press(&[KeyCode::Enter])
-        });
-        time("undo", &mut editor, &mut |e| {
-            e.command(ModelingCommand::Undo)
-        });
-        time("one face", &mut editor, &mut |e| {
-            e.faces_mode();
-            e.click(Vec3::splat(0.02));
-        });
-        time("extrude", &mut editor, &mut |e| {
-            e.command(ModelingCommand::Run(EXTRUDE))
-        });
-        time("leave", &mut editor, &mut |e| e.send(MeshEditEvent::Exit));
-        assert!(editor.errors().is_empty(), "{:?}", editor.errors());
-    }
 }
 
 #[test]

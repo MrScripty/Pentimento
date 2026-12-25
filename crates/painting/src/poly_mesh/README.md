@@ -7,32 +7,46 @@ without a renderer or a window.
 ## Contents
 | File/Folder | Description |
 |-------------|-------------|
-| `mod.rs` | `PolyMesh`: faces with any number of corners over shared vertices. |
+| `mod.rs` | `PolyMesh`: faces with any number of corners over shared vertices, and the difference between two states. |
+| `store.rs` | Arrays, lists and marks in pages that copies share. |
 | `import.rs` | Polygons from render triangles: welds vertices, joins flat triangles into quads and larger faces, finds creases. |
 | `links.rs` | Which faces meet at an edge or a vertex. |
-| `patch.rs` | A change as a difference: what moves, goes and is new. |
+| `patch.rs` | A change as a difference: what moves, goes and is new, applied in place or by building anew. |
 | `pieces.rs` | Cutting faces into pieces that stay joined to their neighbours. |
 | `tools/` | The modeling operations. |
 | `select.rs` | Selections, loops, linked parts, growing and soft falloff. |
+| `search.rs` | An order of faces that keeps near ones together, and a tree of boxes over it. |
 | `pick.rs` | Elements under the pointer or in a box. |
 | `shading.rs`, `triangulate.rs` | Normals and triangles for the renderer. |
 | `layout.rs` | Room on the texture for new faces, and where old texels go. |
 | `document.rs` | The saved form, checked on opening. |
+| `tests.rs`, `local_tests.rs` | The tools, and that following changes equals starting anew. |
 
 ## Problem
 A render mesh has triangles, and separate vertices wherever normals or texture
 coordinates differ. Modeling needs the faces, edges and corners a person sees.
 
 ## Constraints
-- Meshes of a million polygons stay usable, so copies share unchanged parts and
-  a change describes only what differs.
+- The amount of geometry has no fixed limit, only the numbers of 32 bits
+  (`MAX_CORNERS`) and the memory (`crate::memory`). A small change of a mesh with
+  millions of faces costs about as much as the part it touches.
 - This crate has no rayon; long loops use `crate::threads`.
 
 ## Decision
 Faces hold their corners in one list, and texture coordinates and hard edges belong to
-corners. Edges have no data of their own; `Links` finds them again after each change.
+corners. Edges have no data of their own; `Links` finds them.
+
+All arrays are divided into pages, and copies of a mesh share the pages that are equal. A
+small patch of a large mesh is applied in place: removed faces, vertices and edges leave
+holes and new ones get numbers at the end, so that `Links`, the search tree, selections and
+the display only follow the difference. A mesh with many holes, a large patch or a small mesh
+is built anew instead, without holes. Loops over numbers therefore ask `has_face`,
+`has_vertex` and `has_edge`, or use `faces()`, `vertices()` and `edges()`; arrays by number
+have `face_slots()` places, not `face_count()`. A saved document has no holes.
 
 ## Alternatives Rejected
+- A tree of patches or chunks with numbers of their own: every tool would have to
+  translate numbers at the seams.
 - Extending `half_edge`: it holds triangles without corners of their own, and cannot
   hold edges with more than two faces, which imported meshes have.
 
@@ -41,12 +55,13 @@ corners. Edges have no data of their own; `Links` finds them again after each ch
   and all numbers are finite. `PolyMesh::check` tests this for every mesh built here.
 - Undoing returns the earlier mesh to the last bit, because it is kept, not recomputed.
 - A hard edge is hard if one of its corners says so.
+- Links and trees that followed changes give the same answers as new ones.
 
 ## Revisit Triggers
 - Data is added that belongs to edges or vertices, such as crease weights.
 
 ## Dependencies
-**Internal:** `crate::unwrap`, `crate::surface_mesh`, `crate::threads`
+**Internal:** `crate::unwrap`, `crate::surface_mesh`, `crate::threads`, `crate::memory`
 **External:** glam, serde
 
 ## Related ADRs
