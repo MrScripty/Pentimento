@@ -45,8 +45,8 @@ for it yet. They are in one place, `Medium::new`.
 
 From reading the engine and our own code; none of it is measured yet.
 
-- Points lie in a grid around the objects. Rays from each go through the triangle trees of
-  `painting::SurfaceMesh`, on other threads, once changes have settled. What a ray meets is
+- Points lie in a grid around the objects. Rays from each go through a tree of
+  triangles, on other threads, once changes have settled. What a ray meets is
   lit by the scene's lights with a ray to each, and a ray that meets nothing brings light
   of the surroundings. A pattern of a light counts as its average, which is one for a net.
 - The volume then holds the surroundings too, so it takes the place of their soft light and
@@ -57,8 +57,17 @@ From reading the engine and our own code; none of it is measured yet.
 - A point inside an object sees faces from behind. It takes its light from its neighbours.
 - A first volume gives every object another program. The camera out of sight in
   `rehearsal.rs` has to draw with one before the scene does.
-- Open: time and memory for the trees of scenes with millions of triangles, and leaks
-  through thin walls. If either cannot be made right, the stage ends with a report.
+- `SurfaceMesh` as it is for painting keeps texture coordinates and neighbours, by its fields
+  around 100 bytes for each triangle. Light that is stored in a coarse grid needs less: a
+  thread first joins corners that lie within a small part of the distance between points,
+  and builds the tree from what is left. Colours are averaged with them. Thin leaves have
+  to survive this.
+- Sculpted objects keep their triangles in chunks and are read from there.
+- Changes are told by the meshes, places, materials, lights and surroundings. A new change
+  drops the work that is under way, and the last volume stays until the next one is ready.
+- Open, to be measured first: time and memory with four million triangles, whether joined
+  corners change the light, and leaks through walls thinner than the grid. If one of them
+  cannot be made right, the stage ends with a report.
 
 ## Acceptance
 
