@@ -107,6 +107,10 @@ impl SculptHeight {
             self.borders.insert(layout, slopes.clone());
         }
     }
+    /// Height map and amount by which the shown surface is moved, if it is.
+    pub fn moving(&self) -> Option<&(Arc<HeightMap>, f32)> {
+        self.moving.as_ref()
+    }
     /// Whether something is still being worked out.
     #[cfg(test)]
     pub fn is_working(&self) -> bool {

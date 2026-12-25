@@ -6,12 +6,17 @@
 //! from the layers and laid into them when it is finished.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
+use crate::procedural::plan::{self, Texel};
 use crate::procedural::{
-    Filled, MaskStack, MaterialGraph, NodeKind, Painted, ParamValue, Program, Region, SurfaceInputs,
+    Filled, Has, MaskStack, MaterialGraph, NodeKind, Painted, ParamValue, Program, Region,
+    SurfaceInputs,
 };
 use crate::relief::valid_height;
+use crate::spare::Spare;
+use crate::threads;
 
 /// What fills a layer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -113,16 +118,46 @@ impl LiveLayer {
     }
 }
 
+/// Planes that stay as the layer has them, because nothing they follow from changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub color: bool,
+    pub material: bool,
+    pub height: bool,
+    pub mask: bool,
+}
+
+impl Kept {
+    pub const ALL: Self = Self {
+        color: true,
+        material: true,
+        height: true,
+        mask: true,
+    };
+}
+
 /// The planes of a live layer for a rectangle of its texture, row by row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LivePlanes {
     pub region: Region,
+    /// Those that are not among the following, although the layer has them.
+    pub kept: Kept,
     /// Absent for a layer that keeps its paint.
     pub(crate) pixels: Option<Vec<[f32; 4]>>,
     pub(crate) material: Option<Vec<[f32; 4]>>,
     /// In the object's own units.
     pub(crate) height: Option<Vec<f32>>,
     pub(crate) mask: Vec<f32>,
+}
+
+/// What a program made for one texel.
+#[derive(Clone, Copy, Default)]
+struct Point {
+    color: [f32; 3],
+    roughness: f32,
+    metallic: f32,
+    relief: f32,
+    mask: f32,
 }
 
 impl LivePlanes {
@@ -137,73 +172,204 @@ impl LivePlanes {
         stop: &AtomicBool,
     ) -> Option<Self> {
         let filled = program.run_region(inputs, painted, region, stop)?;
-        let count = filled.width as usize * filled.height as usize;
-        let mask = filled.mask.clone().unwrap_or_else(|| vec![1.0; count]);
-        if live.graph.is_none() {
-            return Some(Self {
-                region,
-                pixels: None,
-                material: None,
-                height: None,
-                mask,
-            });
-        }
-        let laid = live.laid();
-        let on_surface = covered(inputs, region);
-        let pixels = match &filled.color {
-            Some(color) => color
-                .iter()
-                .zip(&on_surface)
-                .map(|([r, g, b], on)| if *on { [*r, *g, *b, 1.0] } else { [0.0; 4] })
-                .collect(),
-            None => vec![[0.0; 4]; count],
+        let spare = Spare::default();
+        let made = Self::of_filled(live, &filled, inputs, region, Kept::default(), &spare);
+        Some(made)
+    }
+
+    /// The planes for what a program made for this rectangle. `kept` are those that
+    /// it was not asked for.
+    pub fn of_filled(
+        live: &LiveLayer,
+        filled: &Filled,
+        inputs: &SurfaceInputs,
+        region: Region,
+        kept: Kept,
+        spare: &Spare,
+    ) -> Self {
+        let single = |channel: &Option<Vec<f32>>, i: usize| channel.as_ref().map_or(0.0, |c| c[i]);
+        let has = Has {
+            color: filled.color.is_some(),
+            roughness: filled.roughness.is_some(),
+            metallic: filled.metallic.is_some(),
+            height: filled.relief.is_some(),
+            mask: filled.mask.is_some(),
         };
-        let material = laid.material().then(|| material(&filled, &on_surface));
-        // Documents measure height in the scene, layers in the object's own units.
-        let scale = inputs.placement().linear.determinant().abs().cbrt();
-        let height = filled.relief.as_ref().map(|relief| {
-            let own = |h: &f32| if scale > 0.0 { h / scale } else { 0.0 };
-            relief.iter().map(|h| valid_height(own(h))).collect()
-        });
-        Some(Self {
-            region,
-            pixels: Some(pixels),
-            material,
-            height,
-            mask,
+        lay_out(live, has, inputs, region, kept, spare, |_, place| Point {
+            color: filled.color.as_ref().map_or([0.0; 3], |c| c[place]),
+            roughness: single(&filled.roughness, place),
+            metallic: single(&filled.metallic, place),
+            relief: single(&filled.relief, place),
+            mask: single(&filled.mask, place),
         })
     }
+
+    /// The planes for the whole texture from finished points of a
+    /// [`Plan`](crate::procedural::plan::Plan) of `program`. `None` if there is not
+    /// one for each texel on the surface.
+    pub fn of_texels(
+        live: &LiveLayer,
+        program: &Program,
+        found: &[Texel],
+        inputs: &SurfaceInputs,
+        kept: Kept,
+        spare: &Spare,
+    ) -> Option<Self> {
+        if found.len() != inputs.texels().len() {
+            return None;
+        }
+        let (width, height) = inputs.texels().dimensions();
+        let has = program.makes();
+        let whole = (0, 0, width, height);
+        Some(lay_out(live, has, inputs, whole, kept, spare, |i, _| {
+            let [r, g, b, roughness, metallic, mask] = plan::shares(&found[i]);
+            Point {
+                color: [r, g, b],
+                roughness,
+                metallic,
+                relief: f32::from_bits(found[i][3]),
+                mask,
+            }
+        }))
+    }
+
+    /// The colour of each texel, if the layer gets a new one.
+    pub fn pixels(&self) -> Option<&[[f32; 4]]> {
+        self.pixels.as_deref()
+    }
+
+    /// All channels as plain numbers: colour, material, height and mask. Those that
+    /// are not there are empty.
+    pub fn channels(&self) -> [Vec<f32>; 4] {
+        let color = |p: &Option<Vec<[f32; 4]>>| p.iter().flatten().flatten().copied().collect();
+        [
+            color(&self.pixels),
+            color(&self.material),
+            self.height.clone().unwrap_or_default(),
+            self.mask.clone(),
+        ]
+    }
+
+    /// Give the planes back instead of laying them.
+    pub fn recycle(self, spare: &Spare) {
+        self.pixels.into_iter().for_each(|p| spare.keep_color(p));
+        self.material.into_iter().for_each(|p| spare.keep_color(p));
+        self.height.into_iter().for_each(|p| spare.keep_value(p));
+        spare.keep_value(self.mask);
+    }
 }
 
-/// Which texels of a rectangle lie on the object or repeat its border.
-fn covered(inputs: &SurfaceInputs, (x, y, w, h): Region) -> Vec<bool> {
+/// Rows of every plane that one thread fills.
+struct Band<'a> {
+    pixels: Option<&'a mut [[f32; 4]]>,
+    material: Option<&'a mut [[f32; 4]]>,
+    height: Option<&'a mut [f32]>,
+    mask: Option<&'a mut [f32]>,
+}
+
+/// Put points into planes. `point` gets the number of a texel on the surface and its
+/// place in the rectangle.
+fn lay_out(
+    live: &LiveLayer,
+    has: Has,
+    inputs: &SurfaceInputs,
+    region: Region,
+    kept: Kept,
+    spare: &Spare,
+    point: impl Fn(usize, usize) -> Point + Sync,
+) -> LivePlanes {
+    const ROWS: usize = 32;
+    let (x, y, w, h) = region;
+    let (w, count) = (w as usize, w as usize * h as usize);
+    let (laid, filled) = (live.laid(), live.graph.is_some());
+    let mut pixels = (filled && !kept.color).then(|| spare.color(count));
+    let mut material = (filled && !kept.material && laid.material()).then(|| spare.color(count));
+    let mut height = (filled && !kept.height && has.height).then(|| spare.value(count));
+    let mut mask = if kept.mask {
+        Vec::new()
+    } else {
+        spare.value(count)
+    };
+    // Documents measure height in the scene, layers in the object's own units.
+    let scale = inputs.placement().linear.determinant().abs().cbrt();
+    let size = (ROWS * w).max(1);
+    fn cut<'a, T>(
+        plane: Option<&'a mut Vec<T>>,
+        size: usize,
+    ) -> impl FnMut() -> Option<&'a mut [T]> {
+        let mut parts = plane.map(|p| p.chunks_mut(size));
+        move || parts.as_mut().and_then(Iterator::next)
+    }
+    let bands: Vec<Mutex<Band>> = {
+        let mut pixels = cut(pixels.as_mut(), size);
+        let mut material = cut(material.as_mut(), size);
+        let mut height = cut(height.as_mut(), size);
+        let mut mask = cut((!kept.mask).then_some(&mut mask), size);
+        let mut band = |_| {
+            Mutex::new(Band {
+                pixels: pixels(),
+                material: material(),
+                height: height(),
+                mask: mask(),
+            })
+        };
+        (0..count.div_ceil(size)).map(&mut band).collect()
+    };
     let texels = inputs.texels();
     let stride = texels.dimensions().0 as usize;
-    let mut out = vec![false; w as usize * h as usize];
-    for row in 0..h as usize {
-        let start = (y as usize + row) * stride + x as usize;
-        for i in texels.first_from(start)..texels.first_from(start + w as usize) {
-            out[row * w as usize + texels.index(i) - start] = true;
+    let threads = threads::for_layers(count, 1 << 15);
+    threads::in_order(threads, bands.len(), |number| {
+        // Each band belongs to the one thread that took its number.
+        let mut band = bands[number].lock().unwrap_or_else(|e| e.into_inner());
+        let band = &mut *band;
+        // Nothing shows beside the surface.
+        band.pixels.iter_mut().for_each(|p| p.fill([0.0; 4]));
+        band.material.iter_mut().for_each(|p| p.fill([0.0; 4]));
+        band.height.iter_mut().for_each(|p| p.fill(0.0));
+        let whole = if has.mask { 0.0 } else { 1.0 };
+        band.mask.iter_mut().for_each(|p| p.fill(whole));
+        let first = number * ROWS;
+        for row in first..(first + ROWS).min(h as usize) {
+            let start = (y as usize + row) * stride + x as usize;
+            for i in texels.first_from(start)..texels.first_from(start + w) {
+                let place = row * w + texels.index(i) - start;
+                let at = place - first * w;
+                let made = point(i, place);
+                if let Some(pixels) = &mut band.pixels {
+                    let [r, g, b] = made.color;
+                    pixels[at] = if has.color { [r, g, b, 1.0] } else { [0.0; 4] };
+                }
+                if let Some(material) = &mut band.material {
+                    let channel = |on, value| if on { [value, 1.0] } else { [0.0; 2] };
+                    let [rough, a] = channel(has.roughness, made.roughness);
+                    let [metal, b] = channel(has.metallic, made.metallic);
+                    material[at] = [rough, a, metal, b];
+                }
+                if let Some(height) = &mut band.height {
+                    let own = if scale > 0.0 {
+                        made.relief / scale
+                    } else {
+                        0.0
+                    };
+                    height[at] = valid_height(own);
+                }
+                if let Some(mask) = &mut band.mask
+                    && has.mask
+                {
+                    mask[at] = made.mask;
+                }
+            }
         }
+    });
+    drop(bands);
+    LivePlanes {
+        region,
+        kept,
+        pixels,
+        material,
+        height,
+        mask,
     }
-    out
-}
-
-/// Roughness and metalness as [`crate::material`] stores them.
-fn material(filled: &Filled, on_surface: &[bool]) -> Vec<[f32; 4]> {
-    let channel = |values: &Option<Vec<f32>>, i: usize| match values {
-        Some(values) => [values[i], 1.0],
-        None => [0.0; 2],
-    };
-    let texel = |(i, on): (usize, &bool)| {
-        if !on {
-            return [0.0; 4];
-        }
-        let ([rough, a], [metal, b]) =
-            (channel(&filled.roughness, i), channel(&filled.metallic, i));
-        [rough, a, metal, b]
-    };
-    on_surface.iter().enumerate().map(texel).collect()
 }
 
 #[cfg(test)]

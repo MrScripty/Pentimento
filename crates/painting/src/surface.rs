@@ -110,6 +110,15 @@ impl CpuSurface {
         &self.pixels
     }
 
+    /// Take other pixels of the same size without copying them. Returns the old ones,
+    /// or the new ones if they do not fit.
+    pub fn swap_pixels(&mut self, pixels: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+        if pixels.len() != self.pixels.len() {
+            return pixels;
+        }
+        std::mem::replace(&mut self.pixels, pixels)
+    }
+
     /// Get mutable access to pixel data (for advanced operations)
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [[f32; 4]] {

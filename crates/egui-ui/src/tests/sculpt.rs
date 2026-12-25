@@ -174,6 +174,24 @@ fn numbers_of_an_operation_wait_for_its_button() {
 }
 
 #[test]
+fn very_large_meshes_can_be_asked_for() {
+    let mut h = with_mesh(SculptMeshInfo::default());
+    assert!(h.number("Faces", "100000000").is_empty());
+    assert!(h.shows("100000000"), "the whole number has room");
+    assert_eq!(
+        operation(h.click("Remesh")),
+        SculptOperation::Remesh { faces: 100_000_000 }
+    );
+    assert!(h.number("Quads", "5000000").is_empty());
+    match asked(h.click("Remesh to quads")) {
+        SculptCommand::Flow {
+            command: SculptFlowCommand::Remesh { settings },
+        } => assert_eq!(settings.faces, 5_000_000),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn levels_are_shown_added_and_deleted() {
     let level = |commands| match asked(commands) {
         SculptCommand::Level { change } => change,
@@ -206,6 +224,7 @@ fn levels_are_shown_added_and_deleted() {
     assert!(h.click("By view").is_empty(), "strokes keep the levels");
     h.snapshot.sculpt_mesh.as_mut().unwrap().levels.next_faces = 96_000_000;
     assert!(h.click("Add level 3 with 96,000,000 faces").is_empty());
+    assert!(h.shows("The free memory is enough for 24,000,000 faces at most. Close other programs or reduce the faces first."));
 }
 
 #[test]

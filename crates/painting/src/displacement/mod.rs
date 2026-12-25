@@ -9,12 +9,14 @@ mod polygons;
 mod shown;
 #[cfg(test)]
 mod tests;
+mod whole;
 
 pub use finer::splits_for;
 pub use height_map::HeightMap;
 pub use offset::{Side, offset, settle};
 pub use polygons::{displaced_polygons, triangles_when_divided};
 pub use shown::{Piece, ShownHit, ShownSurface};
+pub use whole::Whole;
 
 use crate::surface_mesh::SurfaceMesh;
 use glam::{Vec2, Vec3};

@@ -5,7 +5,7 @@
 //! at twice its size where that is possible, which smooths edges, also against a
 //! transparent background.
 
-use super::{Ground, SceneLook, surroundings, tell, view};
+use super::{Ground, SceneLook, area_shadows, surroundings, tell, view};
 use crate::{MainCamera, OrbitCamera};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, RenderTarget};
@@ -13,8 +13,9 @@ use bevy::light::{EnvironmentMapLight, Skybox};
 use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    Extent3d, PipelineCache, TextureDimension, TextureFormat, TextureUsages,
+    Extent3d, PipelineCache, PollType, TextureDimension, TextureFormat, TextureUsages,
 };
+use bevy::render::renderer::RenderDevice;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::render::{Render, RenderApp};
 use pentimento_ipc::{BevyToUi, PictureRequest, SurroundingsKind};
@@ -48,12 +49,22 @@ impl Plugin for PicturePlugin {
 /// Whether the renderer has all of its programs. It leaves out what it cannot draw
 /// yet, which a picture must not.
 #[derive(Resource, Clone, Default)]
-struct Prepared(Arc<AtomicBool>);
+pub(super) struct Prepared(Arc<AtomicBool>);
+
+impl Prepared {
+    pub fn now(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 fn report(prepared: Res<Prepared>, pipelines: Option<Res<PipelineCache>>) {
     let ready = pipelines.is_some_and(|p| p.waiting_pipelines().next().is_none());
     prepared.0.store(ready, Ordering::Relaxed);
 }
+
+/// Whether a picture is being made, for what is finer there than in the viewport.
+#[derive(Resource)]
+pub(super) struct Drawing;
 
 /// The picture being made.
 #[derive(Resource)]
@@ -65,6 +76,8 @@ struct Task {
     camera: Entity,
     target: Handle<Image>,
     since: Instant,
+    /// Whether the camera has the surroundings, which may still be on their way.
+    lit: bool,
     ready: u32,
     taken: bool,
     /// Grounds that are left out of a transparent picture.
@@ -157,14 +170,12 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
     type Main<'a> = (
         &'a Transform,
         &'a OrbitCamera,
-        Option<&'a EnvironmentMapLight>,
-        Option<&'a Skybox>,
         Option<&'a ScreenSpaceAmbientOcclusion>,
     );
     let mut cameras = world.query_filtered::<Main, With<MainCamera>>();
     let main = cameras.iter(world).next().ok_or("There is no camera.")?;
     let (place, around) = (*main.0, main.1.distance);
-    let (light, sky, shading) = (main.2.cloned(), main.3.cloned(), main.4.cloned());
+    let shading = main.2.cloned();
     let target = world
         .resource_mut::<Assets<Image>>()
         .add(target(width * scale, height * scale));
@@ -176,6 +187,8 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
         Camera3d::default(),
         Camera {
             order: -2,
+            // Without its light it would only make the engine prepare needless things.
+            is_active: false,
             clear_color: ClearColorConfig::Custom(clear),
             ..default()
         },
@@ -198,14 +211,6 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
             false => Msaa::default(),
         },
     ));
-    camera.insert(light.unwrap_or_default());
-    if look.surroundings.kind == SurroundingsKind::Sky {
-        // The air also colours the sun. What it draws behind the objects is
-        // transparent.
-        camera.insert(AtmosphereSettings::default());
-    } else if let Some(sky) = sky.filter(|_| !request.transparent) {
-        camera.insert(sky);
-    }
     if let Some(shading) = shading {
         camera.insert(shading);
     }
@@ -231,13 +236,36 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
         camera,
         target,
         since: Instant::now(),
+        lit: false,
         ready: 0,
         taken: false,
         hidden,
         sharpened,
     };
     world.insert_resource(task);
+    world.insert_resource(Drawing);
     Ok(())
+}
+
+/// Light the picture as the viewport is lit now.
+fn light(world: &mut World, camera: Entity, transparent: bool) {
+    type Main<'a> = (Option<&'a EnvironmentMapLight>, Option<&'a Skybox>);
+    let mut cameras = world.query_filtered::<Main, With<MainCamera>>();
+    let main = cameras.iter(world).next();
+    let (light, background) = main.map_or((None, None), |(a, b)| (a.cloned(), b.cloned()));
+    let sky = world.resource::<SceneLook>().surroundings.kind == SurroundingsKind::Sky;
+    let mut camera = world.entity_mut(camera);
+    camera.insert(light.unwrap_or_default());
+    if let Some(mut camera) = camera.get_mut::<Camera>() {
+        camera.is_active = true;
+    }
+    if sky {
+        // The air also colours the sun. What it draws behind the objects is
+        // transparent.
+        camera.insert(AtmosphereSettings::default());
+    } else if let Some(background) = background.filter(|_| !transparent) {
+        camera.insert(background);
+    }
 }
 
 fn hide_ground(world: &mut World) -> Vec<(Entity, Visibility)> {
@@ -259,8 +287,12 @@ fn show_lines(world: &mut World, shown: bool) -> bool {
 
 /// Take the picture as soon as everything is there.
 fn advance(world: &mut World) {
-    let prepared = world.resource::<Prepared>().0.load(Ordering::Relaxed)
-        && world.resource::<surroundings::Cubes>().ready();
+    let surrounded = world.resource::<surroundings::Cubes>().ready();
+    // An object that changes sides in the frame of the picture could be missing from it.
+    let prepared = world.resource::<Prepared>().now()
+        && surrounded
+        && area_shadows::ready_for_picture(world)
+        && !crate::edit_mode::is_between(world);
     let mut task = world.resource_mut::<Task>();
     if task.since.elapsed() > LONGEST_WAIT {
         end(world);
@@ -270,8 +302,19 @@ fn advance(world: &mut World) {
     if task.taken {
         return;
     }
+    if surrounded && !std::mem::replace(&mut task.lit, true) {
+        let (camera, transparent) = (task.camera, task.request.transparent);
+        return light(world, camera, transparent);
+    }
     task.ready = if prepared { task.ready + 1 } else { 0 };
     if task.ready < READY_FRAMES {
+        // The engine sorts lights with numbers that come back from the graphics card. A
+        // slow card is some frames behind, and the picture would lack the lights.
+        if let Some(device) = world.get_resource::<RenderDevice>()
+            && let Err(problem) = device.poll(PollType::wait_indefinitely())
+        {
+            warn!("The graphics card did not answer in time for the picture: {problem}");
+        }
         return;
     }
     task.taken = true;
@@ -287,6 +330,7 @@ fn advance(world: &mut World) {
 /// Put the scene back as it was before the picture.
 fn end(world: &mut World) -> Option<Task> {
     let task = world.remove_resource::<Task>()?;
+    world.remove_resource::<Drawing>();
     for (entity, visible) in &task.hidden {
         if let Some(mut now) = world.get_mut::<Visibility>(*entity) {
             *now = *visible;

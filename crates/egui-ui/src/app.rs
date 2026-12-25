@@ -9,7 +9,7 @@ use crate::{
     toolbar,
     widgets::hint,
 };
-use pentimento_ipc::{EditMode, LookCommand, ProjectCommand, UiToBevy};
+use pentimento_ipc::{EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, UiToBevy};
 
 const OPTIONS_HEIGHT: f32 = 40.0;
 const STRIP_WIDTH: f32 = 44.0;
@@ -43,7 +43,7 @@ pub fn show_root_ui(
     if state.edit_mode != EditMode::None {
         workspace(&mut ui, state, runtime, &mut asks);
     } else {
-        dock(&mut ui, runtime, |ui, runtime| {
+        dock(&mut ui, EditMode::None, runtime, |ui, runtime| {
             object::show(ui, state, runtime, &mut asks)
         });
     }
@@ -110,8 +110,10 @@ fn region(
     runtime.ui_regions.push(shown.response.rect);
 }
 
+/// Each mode keeps for itself how far it is scrolled and what is folded.
 fn dock(
     ui: &mut Ui,
+    mode: EditMode,
     runtime: &mut EguiUiRuntime,
     contents: impl FnOnce(&mut Ui, &mut EguiUiRuntime),
 ) {
@@ -121,6 +123,7 @@ fn dock(
         .frame(egui::Frame::NONE.fill(PANEL));
     region(panel, ui, runtime, |ui, runtime| {
         egui::ScrollArea::vertical()
+            .id_salt(format!("{mode:?}"))
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -168,7 +171,7 @@ fn workspace(ui: &mut Ui, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime, a
         EditMode::Sculpt => sculpt::strip(ui, state, asks),
         _ => modeling::strip(ui, state, asks),
     });
-    dock(ui, runtime, |ui, runtime| match mode {
+    dock(ui, mode, runtime, |ui, runtime| match mode {
         EditMode::Paint => paint::dock(ui, state, runtime, asks),
         EditMode::Sculpt => sculpt::dock(ui, state, runtime, asks),
         _ => modeling::dock(ui, state, asks),
@@ -280,6 +283,7 @@ impl EguiUiRuntime {
         }
         if self.last_mode != Some(snapshot.edit_mode) {
             asks.send(UiToBevy::RequestBrushState);
+            asks.height(PaintedHeightCommand::GetState);
         }
         self.sync_from_snapshot(ctx, snapshot);
         self.last_mode = Some(snapshot.edit_mode);

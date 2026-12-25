@@ -202,6 +202,15 @@ fn a_change_of_the_paint_while_the_object_is_written_is_not_lost() {
 
 /// An object in the middle of being written, with a stroke that made it higher.
 fn leaving(s: &mut Studio, gate: &std::sync::Arc<std::sync::Mutex<()>>) -> Vec<[Vec3; 3]> {
+    leaving_with(s, gate, |_| {})
+}
+
+/// The same with something that happens before the writing can end.
+fn leaving_with(
+    s: &mut Studio,
+    gate: &std::sync::Arc<std::sync::Mutex<()>>,
+    meanwhile: impl FnOnce(&mut Studio),
+) -> Vec<[Vec3; 3]> {
     send(s, view(PaintedHeightView::Displaced, 1.0));
     take_long(s, true);
     enter(s, EditMode::Sculpt);
@@ -214,6 +223,7 @@ fn leaving(s: &mut Studio, gate: &std::sync::Arc<std::sync::Mutex<()>>) -> Vec<[
     });
     s.settle();
     assert!(crate::sculpt_mode::is_leaving(s.app.world()));
+    meanwhile(s);
     shown
 }
 
@@ -296,6 +306,99 @@ fn what_is_asked_for_while_the_object_is_written_follows_in_order() {
     finish(&mut s);
     let now = settings(s.app.world(), s.cube);
     assert!(now == before && own(&s) == sculpted, "the file has both");
+}
+
+/// Much longer than a chosen mode waits for a session that does not end.
+const MANY_FRAMES: usize = 40;
+
+#[test]
+fn a_mode_chosen_while_the_object_is_written_begins_afterwards() {
+    for (at_once, wanted) in [
+        (true, EditMode::Paint),
+        (false, EditMode::Paint),
+        #[cfg(feature = "mesh_editing")]
+        (true, EditMode::MeshEdit),
+        #[cfg(feature = "mesh_editing")]
+        (false, EditMode::MeshEdit),
+    ] {
+        let mut s = painted(Some(ball(64)));
+        #[cfg(feature = "mesh_editing")]
+        s.app.add_message::<crate::MeshEditEvent>();
+        send(&mut s, view(PaintedHeightView::Displaced, 1.0));
+        take_long(&mut s, true);
+        enter(&mut s, EditMode::Sculpt);
+        finish(&mut s);
+        stroke(&mut s);
+        let before = own(&s);
+        let gate = s.app.world().resource::<Passage>().gate.clone();
+        let turn = gate.lock().unwrap();
+        if !at_once {
+            // Sculpting ends first, and the other mode is chosen right after that.
+            event(&mut s, SculptEvent::Exit);
+            s.app.update();
+        }
+        s.send(UiToBevy::SetEditMode { mode: wanted });
+        let begun = |s: &mut Studio| match wanted {
+            #[cfg(feature = "mesh_editing")]
+            EditMode::MeshEdit => {
+                let mut asked = s
+                    .app
+                    .world_mut()
+                    .resource_mut::<Messages<crate::MeshEditEvent>>();
+                let cube = s.cube;
+                asked
+                    .drain()
+                    .any(|e| matches!(e, crate::MeshEditEvent::Enter { entity } if entity == cube))
+            }
+            _ => mode(s) == wanted,
+        };
+        for _ in 0..MANY_FRAMES {
+            s.app.update();
+            assert!(!begun(&mut s), "{wanted:?} began too early");
+            assert_eq!(mode(&s), EditMode::Sculpt);
+        }
+        drop(turn);
+        let started = std::time::Instant::now();
+        while !begun(&mut s) {
+            assert!(started.elapsed().as_secs() < 60, "{wanted:?} got lost");
+            s.app.update();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            own(&s) != before,
+            "{wanted:?} works on the sculpted surface"
+        );
+        assert!(!crate::sculpt_mode::is_changing(s.app.world()));
+    }
+}
+
+#[test]
+fn files_of_the_object_wait_until_it_was_written() {
+    use crate::import::tests::{Folder, run};
+    let mut s = painted(Some(ball(64)));
+    let gate = s.app.world().resource::<Passage>().gate.clone();
+    let folder = Folder::new();
+    let path = folder.0.join("a.glb");
+    let export = || pentimento_ipc::ModelCommand::Export {
+        path: path.to_string_lossy().into_owned(),
+        selected_only: false,
+        replace: false,
+        own_geometry: true,
+    };
+    assert!(!crate::edit_mode::is_between(s.app.world()));
+    leaving_with(&mut s, &gate, |s| {
+        assert!(crate::edit_mode::is_between(s.app.world()));
+        let refused = run(&mut s.app, export()).unwrap_err();
+        assert!(
+            refused.contains("Wait until the sculpted object"),
+            "{refused}"
+        );
+        assert!(!path.exists());
+    });
+    finish(&mut s);
+    assert!(!crate::edit_mode::is_between(s.app.world()));
+    run(&mut s.app, export()).unwrap();
+    assert!(path.exists());
 }
 
 #[test]

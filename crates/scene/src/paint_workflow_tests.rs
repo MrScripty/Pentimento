@@ -575,6 +575,50 @@ fn paint_mode_opens_ready_to_use_every_time() {
 }
 
 #[test]
+fn paint_mode_starts_with_an_object_that_was_selected_since() {
+    let mut s = Studio::new();
+    let mode = |s: &mut Studio, mode| {
+        s.send(UiToBevy::SetEditMode { mode });
+        s.settle();
+    };
+    let target = |s: &Studio| s.app.world().resource::<PaintMode>().direct_target;
+    let cube = s.cube;
+    let copied = |s: &Studio| {
+        let object = s.app.world().entity(cube);
+        let mesh = object.get::<Mesh3d>().unwrap().clone();
+        (mesh, Selectable { id: "other".into() })
+    };
+    let (mesh, name) = copied(&s);
+    let material = s
+        .app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(StandardMaterial::default());
+    let world = s.app.world_mut();
+    let other = world
+        .spawn((
+            mesh,
+            name,
+            MeshMaterial3d(material),
+            Transform::from_xyz(3., 0., 0.),
+        ))
+        .id();
+    world.entity_mut(cube).insert(Selected);
+    mode(&mut s, EditMode::Paint);
+    assert_eq!(target(&s), Some(cube));
+    mode(&mut s, EditMode::None);
+    s.app.world_mut().entity_mut(cube).remove::<Selected>();
+    s.app.world_mut().entity_mut(other).insert(Selected);
+    mode(&mut s, EditMode::Paint);
+    assert_eq!(target(&s), Some(other));
+    // Painting something else needs no selection, and is where work goes on.
+    s.app.world_mut().resource_mut::<PaintMode>().direct_target = Some(cube);
+    mode(&mut s, EditMode::None);
+    mode(&mut s, EditMode::Paint);
+    assert_eq!(target(&s), Some(cube));
+}
+
+#[test]
 fn a_press_beside_an_object_paints_from_its_edge_as_one_stroke() {
     let mut s = Studio::new();
     s.send(UiToBevy::SetEditMode {

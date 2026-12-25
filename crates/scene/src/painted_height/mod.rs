@@ -20,7 +20,7 @@ pub(crate) use display::{
     Displaced, Editors, HeightPiece, raycast, seen, seen_above, show_displaced,
 };
 #[cfg(feature = "sculpting")]
-pub(crate) use display::{Made, show_made};
+pub(crate) use display::{Made, show_made, vertices};
 
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::MeshPaintingResource;

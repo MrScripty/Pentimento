@@ -1,10 +1,13 @@
-use crate::{files::FileOperation, live_layers::LiveLayers};
+use crate::{
+    files::{DisplacedObjects, FileOperation},
+    live_layers::LiveLayers,
+};
 use pentimento_ipc::{
     BevyToUi, BlendModeInfo, BrushPreview, ColorSampleSource, EditMode, FileChoice, LayerInfo,
     LookState, MeshEditTool, MeshSelectionMode, ModelToolInfo, ModelingState, PaintBrushPresetInfo,
     PaintBrushSettings, PaintFillAreaInfo, PaintTarget, PaintTargetState, PaintTipInfo,
-    PaintToolInfo, SculptAlphaInfo, SculptBrushSettings, SculptMeshInfo, SculptToolInfo,
-    SurfaceMaskInfo, UvLayerPaintTarget,
+    PaintToolInfo, PaintedHeightInfo, SculptAlphaInfo, SculptBrushSettings, SculptMeshInfo,
+    SculptToolInfo, SurfaceMaskInfo, UvLayerPaintTarget,
 };
 use std::{
     collections::HashMap,
@@ -161,6 +164,8 @@ pub struct NativeUiState {
     pub live: LiveLayers,
     /// Lights, surroundings, camera and materials; none until the renderer reports them.
     pub look: Option<LookState>,
+    /// How the current object shows its painted height; none without one that has paint.
+    pub painted_height: Option<PaintedHeightInfo>,
     pub saved_brushes: NativeSavedBrushState,
     pub color_sampling: NativeColorSampling,
     pub live_projection: bool,
@@ -170,6 +175,8 @@ pub struct NativeUiState {
     pub project_receipts: HashMap<FileOperation, NativeProjectReceipt>,
     /// The latest answer of the file chooser, and how many there were.
     pub file_choice: Option<(u64, FileChoice)>,
+    /// As reported when the export dialog opened.
+    pub displaced: DisplacedObjects,
     /// Frames per second and milliseconds of one.
     pub render_stats: Option<[f32; 2]>,
     pub error: Option<String>,
@@ -203,6 +210,7 @@ impl Default for NativeUiState {
             catalog: Arc::default(),
             live: LiveLayers::default(),
             look: None,
+            painted_height: None,
             saved_brushes: NativeSavedBrushState::default(),
             color_sampling: NativeColorSampling::default(),
             live_projection: false,
@@ -210,6 +218,7 @@ impl Default for NativeUiState {
             project_receipt: None,
             project_receipts: HashMap::new(),
             file_choice: None,
+            displaced: DisplacedObjects::default(),
             render_stats: None,
             error: None,
             modeling_error: None,
@@ -356,6 +365,13 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
                 model_tools: model_tools.clone(),
             });
         }
+        BevyToUi::DisplacedObjects { all, selected } => {
+            state.displaced = DisplacedObjects {
+                all: *all,
+                selected: *selected,
+            };
+        }
+        BevyToUi::PaintedHeightChanged { object } => state.painted_height = object.clone(),
         BevyToUi::LookStateChanged(look) => state.look = Some((**look).clone()),
         BevyToUi::FileChosen(choice) => {
             let before = state.file_choice.as_ref().map_or(0, |(count, _)| *count);

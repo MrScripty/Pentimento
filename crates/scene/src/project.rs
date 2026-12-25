@@ -1852,7 +1852,11 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
 }
 /// Save now, or in a later frame if commands sent before are still to be carried out.
 fn save_when_ready(world: &mut World, save: WaitingSave) {
-    if pending_document_commands(world) && save.since.elapsed() < LONGEST_SAVE_WAIT {
+    let pending = pending_document_commands(world);
+    // A file should hold the same numbers on every machine.
+    #[cfg(feature = "mesh_painting")]
+    let pending = pending || crate::live_layers::unconfirmed(world);
+    if pending && save.since.elapsed() < LONGEST_SAVE_WAIT {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;
     }

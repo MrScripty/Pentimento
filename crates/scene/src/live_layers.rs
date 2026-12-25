@@ -5,13 +5,20 @@
 //! below. [`Key`] names all of that. Whenever it differs from what the layer shows,
 //! the layer is worked out again on another thread, one at a time. A mask being
 //! painted is the exception: the few texels under the brush are followed at once.
+//!
+//! With a suitable graphics card, the first result comes from there and differs from
+//! the processor's by less than can be seen. Once the settings rest, the processor
+//! works the same layer out again and has the last word. Baking, merging and exporting
+//! wait for that, so that they give the same on every machine. Saving waits a few
+//! seconds at most; whatever a file holds is worked out again when it is opened.
 
 use bevy::ecs::change_detection::Tick;
 use bevy::prelude::*;
-use painting::live_layer::{LiveLayer, LivePlanes};
+use painting::live_layer::{Kept, LiveLayer, LivePlanes};
 use painting::procedural::{
-    Painted, Placement, Program, Region, SurfaceInputs, built_in_materials,
+    Filled, Has, Painted, Placement, Prints, Program, Region, SurfaceInputs, built_in_materials,
 };
+use painting::spare::Spare;
 use painting::uv_layers::{
     UvLayerDocument, UvLayerOp, UvLayers, UvLayersDocument, UvPaintTarget, uv_mask_coverage,
 };
@@ -24,7 +31,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::lighting::SunLight;
+use crate::live_gpu::Card;
 use crate::live_pictures::LivePictures;
+use crate::live_show::{Backdrop, Changes, Drawing, Layers, Prepared, Shown};
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::MeshPaintingResource;
 use crate::surface_cache::SurfaceCache;
@@ -38,6 +47,11 @@ const PATIENCE: f32 = 5.0;
 /// Time that one frame gives to what lies under the brush. The rest follows in the
 /// next frames.
 const FOLLOWING: Duration = Duration::from_millis(12);
+
+/// How long settings have to rest before the processor confirms the card's result.
+const REST: Duration = Duration::from_millis(400);
+/// Memory for the next result is given back after nothing was worked out for so long.
+const IDLE: Duration = Duration::from_secs(120);
 
 /// Everything that the look of a live layer follows from.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,19 +90,61 @@ impl Key {
 struct Layer {
     live: LiveLayer,
     program: Arc<Program>,
-    /// What it depends on now, and what was worked out last.
+    prints: Prints,
+    /// What it depends on now, since when, and what was worked out last.
     now: Option<Key>,
+    since: Instant,
     shown: Option<Key>,
+    /// Each channel as it was worked out last.
+    shown_prints: Option<Prints>,
+    /// The channels that the processor worked out, whose numbers are final.
+    exact: Kept,
     /// What could not be worked out, so that it is not tried over and over.
     failed: Option<Key>,
 }
 
 impl Layer {
-    fn is_working(&self) -> bool {
+    /// Whether the layer does not show its settings at all, not even roughly.
+    fn is_late(&self) -> bool {
         self.now.as_ref().is_none_or(|now| {
             let mut settled = self.shown.iter().chain(&self.failed);
             !settled.any(|known| now.matches(known))
         })
+    }
+    /// Whether the processor still has to confirm what the layer shows.
+    fn is_rough(&self) -> bool {
+        let failed = self.now.as_ref().zip(self.failed.as_ref());
+        self.exact != Kept::ALL && !failed.is_some_and(|(now, failed)| now.matches(failed))
+    }
+    fn is_working(&self) -> bool {
+        self.is_late() || self.is_rough()
+    }
+    /// The channels that the settings as they are now leave as they show.
+    fn unchanged(&self) -> Kept {
+        let (Some(now), Some(shown), Some(old)) = (&self.now, &self.shown, self.shown_prints)
+        else {
+            return Kept::default();
+        };
+        let same = now.matches(&Key {
+            live: now.live.clone(),
+            ..shown.clone()
+        });
+        let new = self.prints;
+        Kept {
+            color: same && new.color == old.color,
+            material: same && (new.roughness, new.metallic) == (old.roughness, old.metallic),
+            height: same && new.height == old.height,
+            mask: same && new.mask == old.mask,
+        }
+    }
+}
+
+fn both(a: Kept, b: Kept) -> Kept {
+    Kept {
+        color: a.color && b.color,
+        material: a.material && b.material,
+        height: a.height && b.height,
+        mask: a.mask && b.mask,
     }
 }
 
@@ -108,8 +164,11 @@ struct Object {
     /// The set of layers that was looked at last, and the contents of the mesh.
     loaded: u64,
     shape: Option<u64>,
+    /// Layers wait for the end of a sculpting session.
+    sculpted: bool,
     layers: HashMap<u32, Layer>,
     followed: Option<Followed>,
+    backdrop: Option<Arc<Backdrop>>,
 }
 
 /// Where a worker gets the surface from.
@@ -125,6 +184,9 @@ struct Made {
     inputs: Option<SurfaceInputs>,
     built: Option<(Arc<SurfaceMesh>, Arc<SurfaceAtlas>)>,
     planes: Option<LivePlanes>,
+    /// Whether the processor made the planes.
+    exact: bool,
+    prepared: Option<Prepared>,
 }
 
 struct Job {
@@ -132,6 +194,11 @@ struct Job {
     layer: u32,
     mesh: AssetId<Mesh>,
     key: Key,
+    prints: Prints,
+    /// Only confirms what shows already, so anything else goes first.
+    confirms: bool,
+    /// What the worker draws on, renewed as long as that is still right.
+    layers: Option<Arc<Layers>>,
     stop: Arc<AtomicBool>,
     result: Mutex<Receiver<Made>>,
     /// Finished, but not to be shown during a stroke.
@@ -147,6 +214,9 @@ impl Drop for Job {
 pub(crate) struct LiveLayers {
     objects: HashMap<u32, Object>,
     job: Option<Job>,
+    /// When something was worked out last, and memory for the next time.
+    worked: Option<Instant>,
+    spare: Arc<Spare>,
     uses: u64,
     /// The last change of any mesh, and when it was noticed.
     meshes: Option<(Tick, f32)>,
@@ -222,10 +292,22 @@ impl LiveLayers {
     }
 
     /// Lay the finished job into its layer, unless a stroke is in the way.
-    fn receive(&mut self, painting: &mut MeshPaintingResource, cache: &mut SurfaceCache) {
+    fn receive(
+        &mut self,
+        painting: &mut MeshPaintingResource,
+        cache: &mut SurfaceCache,
+        textures: &mut Shown,
+    ) {
+        let mut waiting = self.objects.values().flat_map(|o| o.layers.values());
+        if self.job.as_ref().is_some_and(|job| job.confirms) && waiting.any(Layer::is_late) {
+            self.job = None;
+        }
         let Some(job) = &mut self.job else {
             return;
         };
+        if let (Some(layers), Some(now)) = (&job.layers, painting.uv_layers(job.object)) {
+            layers.renew(now, job.layer);
+        }
         if job.made.is_none() {
             let received = job
                 .result
@@ -252,6 +334,8 @@ impl LiveLayers {
                         inputs: None,
                         built: None,
                         planes: None,
+                        exact: true,
+                        prepared: None,
                     });
                 }
             }
@@ -280,15 +364,41 @@ impl LiveLayers {
             // An old mask must not come back under the brush for a moment.
             k.loaded == job.key.loaded && k.size == job.key.size && k.mask == job.key.mask
         });
-        let laid = match made.planes {
-            Some(planes) => fits && painting.lay_live(job.object, job.layer, planes),
-            None => {
+        let laid = match (made.planes, made.prepared) {
+            (Some(planes), prepared) if fits => {
+                let kept = planes.kept;
+                let place = (job.object, job.layer);
+                let shown = match prepared {
+                    // Sculpting only learns of new heights from the marks of tiles.
+                    Some(prepared) if !object.sculpted => {
+                        let shape = job.key.shape;
+                        textures.exchange(painting, place, planes, prepared, shape, &self.spare)
+                    }
+                    _ => Err(planes),
+                };
+                shown
+                    .unwrap_or_else(|planes| painting.lay_live(place.0, place.1, planes))
+                    .then_some(kept)
+            }
+            (Some(planes), _) => {
+                planes.recycle(&self.spare);
+                None
+            }
+            (None, _) => {
                 layer.failed = Some(job.key.clone());
-                false
+                None
             }
         };
-        if laid {
+        if let Some(kept) = laid {
             layer.shown = Some(job.key.clone());
+            layer.shown_prints = Some(job.prints);
+            let exact = |kept: bool, before: bool| if kept { before } else { made.exact };
+            layer.exact = Kept {
+                color: exact(kept.color, layer.exact.color),
+                material: exact(kept.material, layer.exact.material),
+                height: exact(kept.height, layer.exact.height),
+                mask: exact(kept.mask, layer.exact.mask),
+            };
         }
         self.forget_oldest();
     }
@@ -305,12 +415,27 @@ impl LiveLayers {
         }
     }
 
-    /// The next layer to work out: from the bottom up, first those of `first`.
+    /// The next layer to work out, and whether that only confirms what it shows.
     fn next(
         &self,
         painting: &MeshPaintingResource,
         stances: &HashMap<u32, Stance>,
         first: Option<u32>,
+    ) -> Option<((u32, u32), bool)> {
+        let late = self.find(painting, stances, first, Layer::is_late);
+        let rough = |l: &Layer| l.is_rough() && l.since.elapsed() >= REST;
+        late.map(|found| (found, false))
+            .or_else(|| Some((self.find(painting, stances, first, rough)?, true)))
+    }
+
+    /// The first layer that `wanted` is true for: from the bottom up, first those of
+    /// `first`.
+    fn find(
+        &self,
+        painting: &MeshPaintingResource,
+        stances: &HashMap<u32, Stance>,
+        first: Option<u32>,
+        wanted: impl Fn(&Layer) -> bool,
     ) -> Option<(u32, u32)> {
         let ready = |id: &u32| stances.get(id).is_some_and(|stance| !stance.sculpted);
         let mut objects: Vec<u32> = self.objects.keys().copied().filter(ready).collect();
@@ -321,22 +446,26 @@ impl LiveLayers {
                 return None;
             }
             let layers = &painting.uv_layers(id)?.document().layers;
-            let late = layers
+            let found = layers
                 .iter()
-                .find(|l| object.layers.contains_key(&l.meta.id) && self.is_working(id, l.meta.id));
-            late.map(|l| (id, l.meta.id))
+                .find(|l| object.layers.get(&l.meta.id).is_some_and(&wanted));
+            found.map(|l| (id, l.meta.id))
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         (id, layer_id): (u32, u32),
+        confirms: bool,
+        textures: &mut Shown,
         painting: &MeshPaintingResource,
         stance: &Stance,
         cache: &mut SurfaceCache,
         meshes: &impl crate::surface_cache::MeshAssets,
     ) {
-        let (Some(object), Some(layers)) = (self.objects.get(&id), painting.uv_layers(id)) else {
+        let (Some(object), Some(layers)) = (self.objects.get_mut(&id), painting.uv_layers(id))
+        else {
             return;
         };
         let layer = &object.layers[&layer_id];
@@ -364,16 +493,52 @@ impl LiveLayers {
             .program
             .uses_color_below()
             .then(|| document.composite_below(layer_id));
-        let (live, program) = (layer.live.clone(), layer.program.clone());
+        let card = textures.card().filter(|_| !confirms);
+        // The processor also works out again what only the card did so far.
+        let kept = match card {
+            Some(_) => layer.unchanged(),
+            None => both(layer.unchanged(), layer.exact),
+        };
+        let (live, prints) = (layer.live.clone(), layer.prints);
+        let program = Arc::new(layer.program.only(Has {
+            color: !kept.color,
+            roughness: !kept.material,
+            metallic: !kept.material,
+            height: !kept.height,
+            mask: !kept.mask,
+        }));
         let (placement, size) = (stance.placement, key.size);
+        let known = object.backdrop.as_ref();
+        let mesh = meshes.get(stance.mesh);
+        object.backdrop = textures.backdrop(id, key.shape, size, known, mesh);
+        let lent = Arc::new(Layers::lend(layers, layer_id));
+        let active = layers.active();
+        let drawing = object.backdrop.clone().map(|backdrop| Drawing {
+            layer: layer_id,
+            layers: lent.clone(),
+            backdrop,
+            changes: Changes {
+                color: !(kept.color && kept.mask),
+                material: !(kept.material && kept.mask),
+                relief: !(kept.height && kept.mask),
+            },
+            active: active.meta.id == layer_id && active.meta.paint_target == UvPaintTarget::Color,
+            device: textures.device.as_deref().cloned(),
+        });
+        let spare = self.spare.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let (sender, result) = std::sync::mpsc::channel();
         let work = move || {
+            if confirms {
+                painting::threads::calmly();
+            }
             let mut made = Made {
                 inputs: None,
                 built: None,
                 planes: None,
+                exact: true,
+                prepared: None,
             };
             let inputs = match source {
                 Source::Known(mut inputs) => {
@@ -394,9 +559,29 @@ impl LiveLayers {
                     mask: mask.as_deref(),
                     below: below.as_deref(),
                 };
-                let whole = (0, 0, size.0, size.1);
-                made.planes =
-                    LivePlanes::evaluate(&live, &program, inputs, painted, whole, &stopped);
+                let work = Work {
+                    live: &live,
+                    program: &program,
+                    inputs,
+                    painted,
+                    kept,
+                    spare: &spare,
+                    stop: &stopped,
+                };
+                // Room for the textures is made while the card is at work.
+                std::thread::scope(|scope| {
+                    let stages = drawing.as_ref().filter(|_| card.is_some());
+                    let stages = stages.map(|d| scope.spawn(|| d.stages()));
+                    let quick = card.and_then(|card| work.on_card(&card));
+                    made.exact = quick.is_none();
+                    made.planes = quick.or_else(|| work.on_processor());
+                    let stages = stages.map(|s| s.join().ok().flatten());
+                    if let (Some(d), Some(planes)) = (&drawing, &made.planes) {
+                        let stages = stages.unwrap_or_else(|| d.stages());
+                        made.prepared =
+                            stages.and_then(|s| d.draw(&live, planes, s, &spare, &stopped));
+                    }
+                });
             }
             made.inputs = inputs;
             // Nobody listens any more if the layer went away meanwhile.
@@ -412,6 +597,9 @@ impl LiveLayers {
                     layer: layer_id,
                     mesh: stance.mesh,
                     key,
+                    prints,
+                    confirms,
+                    layers: Some(lent),
                     stop,
                     result: Mutex::new(result),
                     made: None,
@@ -424,6 +612,21 @@ impl LiveLayers {
                     layer.failed = Some(key);
                 }
             }
+        }
+    }
+
+    /// Give back memory that was kept for the next result, if none comes.
+    fn rest(&mut self, textures: &Shown) {
+        if self.job.is_some() {
+            self.worked = Some(Instant::now());
+        } else if let Some(worked) = self.worked
+            && (self.objects.is_empty() || worked.elapsed() > IDLE)
+        {
+            self.worked = None;
+            textures.rest_card();
+            let spare = std::mem::take(&mut self.spare);
+            // Returning so much to the system takes a while.
+            let _ = std::thread::Builder::new().spawn(move || drop(spare));
         }
     }
 
@@ -550,6 +753,7 @@ impl LiveLayers {
 impl Object {
     fn look(&mut self, layers: &UvLayers, stance: &Stance, sun: Vec3) {
         self.loaded = layers.loaded();
+        self.sculpted = stance.sculpted;
         let document = layers.document();
         let live = |id: &u32| {
             let layer = document.layers.iter().find(|l| l.meta.id == *id);
@@ -567,14 +771,19 @@ impl Object {
                 let Ok(program) = live.program() else {
                     continue;
                 };
-                let shown = self.layers.remove(&id).and_then(|l| l.shown);
+                let old = self.layers.remove(&id);
+                let prints = program.prints();
                 self.layers.insert(
                     id,
                     Layer {
                         live: live.clone(),
                         program: Arc::new(program),
+                        prints,
                         now: None,
-                        shown,
+                        since: Instant::now(),
+                        shown_prints: old.as_ref().and_then(|l| l.shown_prints),
+                        exact: old.as_ref().map(|l| l.exact).unwrap_or_default(),
+                        shown: old.and_then(|l| l.shown),
                         failed: None,
                     },
                 );
@@ -586,7 +795,7 @@ impl Object {
             let program = &entry.program;
             let linear = stance.placement.linear;
             let place = (linear, stance.placement.origin);
-            entry.now = self.shape.map(|shape| Key {
+            let now = self.shape.map(|shape| Key {
                 live: match &entry.now {
                     Some(now) if known => now.live.clone(),
                     _ => Arc::new(live.without_places()),
@@ -605,12 +814,56 @@ impl Object {
                         .collect()
                 }),
             });
+            if now != entry.now {
+                entry.now = now;
+                entry.since = Instant::now();
+            }
         }
     }
 }
 
 fn has_live(layers: &UvLayers) -> bool {
     layers.document().layers.iter().any(|l| l.live.is_some())
+}
+
+/// What a worker needs to fill a layer.
+struct Work<'a> {
+    live: &'a LiveLayer,
+    /// Without the channels that are kept.
+    program: &'a Program,
+    inputs: &'a SurfaceInputs,
+    painted: Painted<'a>,
+    kept: Kept,
+    spare: &'a Spare,
+    stop: &'a AtomicBool,
+}
+
+impl Work<'_> {
+    fn on_card(&self, card: &Card) -> Option<LivePlanes> {
+        if self.kept == Kept::ALL {
+            return None;
+        }
+        let sources = self.program.sources(self.inputs, self.painted, self.stop)?;
+        let plan = self.program.plan(self.inputs);
+        let count = self.inputs.texels().len();
+        let found = card.run(&plan, &sources, count, self.stop)?;
+        found.read(|texels| {
+            let (live, program) = (self.live, self.program);
+            LivePlanes::of_texels(live, program, texels, self.inputs, self.kept, self.spare)
+        })?
+    }
+
+    fn on_processor(&self) -> Option<LivePlanes> {
+        let (width, height) = self.inputs.texels().dimensions();
+        let filled = match self.kept == Kept::ALL {
+            true => Filled::default(),
+            false => self.program.run(self.inputs, self.painted, self.stop)?,
+        };
+        let whole = (0, 0, width, height);
+        let (live, inputs) = (self.live, self.inputs);
+        let made = LivePlanes::of_filled(live, &filled, inputs, whole, self.kept, self.spare);
+        Some(made)
+    }
 }
 
 /// The hand-painted mask of a layer, if it is in use.
@@ -641,6 +894,7 @@ pub(crate) fn update_live_layers(
     objects: Query<(Entity, &PaintableMesh, &Mesh3d, &GlobalTransform)>,
     suns: Query<&GlobalTransform, With<SunLight>>,
     #[cfg(feature = "sculpting")] sculpt: Option<Res<crate::sculpt_mode::SculptState>>,
+    mut textures: Shown,
     mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
 ) {
     #[cfg(feature = "sculpting")]
@@ -698,15 +952,24 @@ pub(crate) fn update_live_layers(
     let shape_of: &mut dyn FnMut(AssetId<Mesh>) -> Option<u64> = &mut shape_of;
     live.look(painting, &stances, sun, compare.then_some(shape_of));
     live.follow(painting);
-    live.receive(painting, &mut cache);
+    live.receive(painting, &mut cache, &mut textures);
     // Work on a shape that is already another would show nonsense for a moment.
     if live.job.is_none()
         && live.knows_shapes(tick)
-        && let Some(next) = live.next(painting, &stances, selected)
+        && let Some((next, confirms)) = live.next(painting, &stances, selected)
         && let Some(stance) = stances.get(&next.0)
     {
-        live.start(next, painting, stance, &mut cache, &meshes);
+        live.start(
+            next,
+            confirms,
+            &mut textures,
+            painting,
+            stance,
+            &mut cache,
+            &meshes,
+        );
     }
+    live.rest(&textures);
     if let Some(outbound) = outbound.as_mut() {
         if let Some(layer) = live.news(painting, selected) {
             outbound.send(BevyToUi::LiveLayerChanged { layer });
@@ -714,6 +977,17 @@ pub(crate) fn update_live_layers(
         let layers = selected.and_then(|id| painting.uv_layers(id));
         pictures.update(layers.map(|l| l.document()), outbound);
     }
+}
+
+/// Whether some layer shows a result of the graphics card that the processor is about
+/// to confirm.
+pub(crate) fn unconfirmed(world: &World) -> bool {
+    let live = world.get_resource::<LiveLayers>();
+    let mut objects = live.into_iter().flat_map(|l| l.objects.values());
+    objects.any(|o| {
+        let mut layers = o.layers.values();
+        !o.sculpted && layers.any(|l| l.shown.is_some() && l.is_rough())
+    })
 }
 
 /// Refuse work that would freeze a live layer in a state that is not its last one.

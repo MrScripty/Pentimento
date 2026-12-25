@@ -9,6 +9,7 @@ mod asks;
 mod brushes;
 mod file_dialog;
 mod graph;
+mod height;
 mod icons;
 mod modeling;
 mod notices;

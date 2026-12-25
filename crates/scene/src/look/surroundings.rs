@@ -1,11 +1,13 @@
 //! Brings the surroundings to the renderer: the sky, or a cube of light.
 //!
 //! Cubes are made on another thread, and the old surroundings stay until the new ones
-//! are ready. The renderer then works out the soft light and the blurred reflections.
+//! are ready to be drawn. Turning them and their brightness need no new cubes.
 
 use super::environment::Environment;
-use super::{Panorama, SceneLook, studio};
+use super::rehearsal::{self, Stage};
+use super::{Panorama, SceneLook, reflections, studio};
 use crate::{MainCamera, SunLight};
+use bevy::ecs::system::EntityCommands;
 use bevy::light::{
     AtmosphereEnvironmentMapLight, EnvironmentMapLight, GeneratedEnvironmentMapLight, Skybox,
 };
@@ -29,12 +31,13 @@ pub(super) struct SurroundingsPlugin;
 
 impl Plugin for SurroundingsPlugin {
     fn build(&self, app: &mut App) {
+        rehearsal::build(app);
         app.init_resource::<Cubes>()
-            .add_systems(PostUpdate, (make_cubes, show, settle).chain());
+            .add_systems(PostUpdate, (make_cubes, rehearsal::rehearse, show).chain());
     }
 }
 
-/// What a pair of cubes was made from.
+/// What cubes were made from.
 #[derive(Clone, PartialEq)]
 struct Source {
     kind: SurroundingsKind,
@@ -54,12 +57,17 @@ impl Source {
     }
 
     fn is(&self, other: &Self) -> bool {
+        self.lights_like(other) && self.blur == other.blur
+    }
+
+    /// The blur is only for what is seen behind the scene.
+    fn lights_like(&self, other: &Self) -> bool {
         self.kind == other.kind
-            && self.blur == other.blur
             && self.panorama.as_ref().map(Arc::as_ptr) == other.panorama.as_ref().map(Arc::as_ptr)
     }
 
-    fn cubes(&self) -> Option<Pair> {
+    /// The cubes, with those for the light only if there are none yet.
+    fn cubes(&self, lit: bool) -> Option<Drawn> {
         let drawn;
         let light: &Environment = match &self.panorama {
             Some(panorama) => &panorama.light,
@@ -68,23 +76,29 @@ impl Source {
                 &drawn
             }
         };
-        let blurred = (self.blur > 0.0).then(|| light.cube(self.blur * MOST_BLUR));
-        Some((light.cube(0.0), blurred))
+        Some(Drawn {
+            light: (!lit).then(|| reflections::lighting(light)),
+            background: light.cube(self.blur * MOST_BLUR),
+        })
     }
 }
 
-/// The cube of light, and that of the background if it differs.
-type Pair = (Image, Option<Image>);
+/// The cubes for the light and for what is seen behind the scene.
+struct Drawn {
+    light: Option<reflections::Lighting>,
+    background: Image,
+}
 
 struct Making {
     source: Source,
-    made: Mutex<Receiver<Option<Pair>>>,
+    made: Mutex<Receiver<Option<Drawn>>>,
 }
 
 #[derive(Clone)]
 struct Made {
     source: Source,
-    light: Handle<Image>,
+    diffuse: Handle<Image>,
+    specular: Handle<Image>,
     background: Handle<Image>,
 }
 
@@ -92,43 +106,55 @@ struct Made {
 pub(super) struct Cubes {
     making: Option<Making>,
     made: Option<Made>,
-    /// The cube that lights the scene at the moment.
+    /// Frames since the cubes were made. The graphics card gets them after the first.
+    age: u32,
+    /// The reflections that light the scene at the moment, unless it is the sky.
     lit: Option<Handle<Image>>,
-    /// Since when, until the renderer has surely worked it out.
-    since: Option<(std::time::Instant, u32)>,
+    /// Whether the scene still shows other surroundings.
+    waiting: bool,
 }
 
 impl Cubes {
-    /// Whether no cube is being made, with or without a renderer.
-    #[cfg(test)]
-    pub fn made(&self) -> bool {
-        self.making.is_none()
-    }
+    /// Frames after which the graphics card surely has new cubes. A camera whose cubes
+    /// are missing would show neither light from around nor what is behind the scene.
+    const ARRIVED: u32 = 3;
 
     /// Whether the scene shows its surroundings as they were asked for.
     pub fn ready(&self) -> bool {
-        self.making.is_none() && self.since.is_none()
+        self.making.is_none() && !self.waiting
     }
 }
 
 /// Keep the cubes in step with what was chosen.
 fn make_cubes(look: Res<SceneLook>, mut cubes: ResMut<Cubes>, mut images: ResMut<Assets<Image>>) {
+    if cubes.made.is_some() && cubes.age < Cubes::ARRIVED {
+        // Those that were just made are shown first, however fast others follow.
+        cubes.age += 1;
+        return;
+    }
     if let Some(making) = &cubes.making {
         let received = making.made.lock().unwrap().try_recv();
         if matches!(received, Err(TryRecvError::Empty)) {
             return;
         }
         let source = making.source.clone();
-        let made = received.ok().flatten().map(|(light, blurred)| {
-            let light = images.add(light);
-            Made {
-                background: blurred.map_or_else(|| light.clone(), |image| images.add(image)),
-                light,
+        let made = received.ok().flatten().and_then(|drawn| {
+            let (diffuse, specular) = match (drawn.light, &cubes.made) {
+                (Some(light), _) => (images.add(light.diffuse), images.add(light.specular)),
+                (None, Some(last)) => (last.diffuse.clone(), last.specular.clone()),
+                (None, None) => return None,
+            };
+            let background = images.add(drawn.background);
+            Some(Made {
                 source,
-            }
+                diffuse,
+                specular,
+                background,
+            })
         });
         cubes.making = None;
         cubes.made = made;
+        cubes.age = 0;
     }
     let Some(wanted) = Source::of(&look) else {
         if cubes.made.is_some() {
@@ -143,11 +169,13 @@ fn make_cubes(look: Res<SceneLook>, mut cubes: ResMut<Cubes>, mut images: ResMut
     {
         return;
     }
+    let last = cubes.made.as_ref();
+    let lit = last.is_some_and(|made| made.source.lights_like(&wanted));
     let (sender, receiver) = channel();
     let source = wanted.clone();
     let work = move || {
         // Without a receiver the editor is closing.
-        let _ = sender.send(source.cubes());
+        let _ = sender.send(source.cubes(lit));
     };
     let thread = std::thread::Builder::new().name("surroundings".into());
     if thread.spawn(work).is_ok() {
@@ -163,7 +191,6 @@ type Shown<'a> = (
     &'a mut Camera,
     Has<AtmosphereSettings>,
     Option<&'a mut EnvironmentMapLight>,
-    Option<&'a mut GeneratedEnvironmentMapLight>,
 );
 
 /// How far the turntable has turned the lights, in radians.
@@ -171,83 +198,125 @@ type Shown<'a> = (
 pub(super) struct Turned(pub f32);
 
 /// Put the surroundings on the camera.
+#[allow(clippy::too_many_arguments)]
 fn show(
     mut commands: Commands,
     look: Res<SceneLook>,
     turned: Res<Turned>,
     mut cubes: ResMut<Cubes>,
+    mut stage: ResMut<Stage>,
     mut cameras: Query<Shown, With<MainCamera>>,
     mut suns: Query<&mut Visibility, With<SunLight>>,
 ) {
-    if !look.is_changed() && !cubes.is_changed() && !turned.is_changed() {
+    let of = &look.surroundings;
+    let sky = of.kind == SurroundingsKind::Sky;
+    if !cubes.waiting && !look.is_changed() && !cubes.is_changed() && !turned.is_changed() {
         return;
     }
-    let sky = look.surroundings.kind == SurroundingsKind::Sky;
-    let made = cubes.made.clone();
-    if !sky && made.is_none() {
+    let cubes = cubes.bypass_change_detection();
+    if !sky && (cubes.made.is_none() || cubes.age < Cubes::ARRIVED) {
         // The old surroundings stay until the new ones are ready.
+        cubes.waiting = true;
         return;
     }
+    let scenery = match cubes.made.as_ref().filter(|_| !sky) {
+        Some(made) => Scenery::Cubes {
+            light: EnvironmentMapLight {
+                diffuse_map: made.diffuse.clone(),
+                specular_map: made.specular.clone(),
+                intensity: of.brightness * WHITE,
+                rotation: rotation(of, turned.0),
+                ..default()
+            },
+            background: made.background.clone(),
+        },
+        None => Scenery::Sky,
+    };
+    let lit = match &scenery {
+        Scenery::Cubes { light, .. } => Some(light.specular_map.clone()),
+        Scenery::Sky => None,
+    };
+    let switched = cameras.iter().any(|camera| camera.2 != sky);
+    cubes.waiting = switched && !stage.ask(scenery.clone());
+    if cubes.waiting {
+        return;
+    }
+    let changed = cubes.lit != lit;
+    cubes.lit = lit;
     for mut visibility in &mut suns {
         visibility.set_if_neq(match sky {
             true => Visibility::Inherited,
             false => Visibility::Hidden,
         });
     }
-    let light = made.as_ref().map(|made| made.light.clone());
-    let changed = cubes.bypass_change_detection().lit != light;
-    if changed {
-        cubes.since = light.is_some().then(|| (std::time::Instant::now(), 0));
-        cubes.lit = light;
-    }
-    let of = &look.surroundings;
-    let (intensity, rotation) = (of.brightness * WHITE, rotation(of, turned.0));
-    for (entity, mut camera, has_sky, light, source) in &mut cameras {
-        let clear = background_color(of);
+    for (entity, mut camera, has_sky, light) in &mut cameras {
         let mut entity = commands.entity(entity);
-        let Some(made) = &made else {
-            camera.clear_color = ClearColorConfig::Default;
-            if !has_sky {
-                entity
-                    .remove::<(GeneratedEnvironmentMapLight, EnvironmentMapLight, Skybox)>()
-                    .insert((
-                        AtmosphereSettings::default(),
-                        AtmosphereEnvironmentMapLight::default(),
-                    ));
+        match (&scenery, light) {
+            (Scenery::Cubes { light: new, .. }, Some(mut light)) if !changed && !has_sky => {
+                (light.intensity, light.rotation) = (new.intensity, new.rotation);
             }
-            continue;
+            _ if sky && has_sky => {}
+            _ => {
+                scenery.put_on(&mut entity, has_sky);
+                if let Some(light) = stage.sky_light() {
+                    // The engine writes the light of this camera into it from now on.
+                    entity.insert(light);
+                }
+            }
+        }
+        camera.clear_color = match sky || of.background {
+            true => ClearColorConfig::Default,
+            false => ClearColorConfig::Custom(background_color(of)),
         };
-        if has_sky {
-            entity.remove::<(AtmosphereSettings, AtmosphereEnvironmentMapLight)>();
+        match scenery.background() {
+            Some(background) if of.background => entity.insert(background),
+            _ => entity.remove::<Skybox>(),
+        };
+    }
+    stage.leave();
+}
+
+/// What a camera needs for the light from around, and for what is behind the scene.
+#[derive(Clone)]
+pub(super) enum Scenery {
+    Sky,
+    Cubes {
+        light: EnvironmentMapLight,
+        background: Handle<Image>,
+    },
+}
+
+impl Scenery {
+    pub fn is_sky(&self) -> bool {
+        matches!(self, Self::Sky)
+    }
+
+    pub fn background(&self) -> Option<Skybox> {
+        match self {
+            Self::Sky => None,
+            Self::Cubes { light, background } => Some(Skybox {
+                image: Some(background.clone()),
+                brightness: light.intensity,
+                rotation: light.rotation,
+            }),
         }
-        if changed {
-            entity
+    }
+
+    /// Light a camera with this, which may have had the sky before.
+    pub fn put_on(&self, camera: &mut EntityCommands, had_sky: bool) {
+        if had_sky {
+            // The engine takes its own light away with it.
+            camera.remove::<(AtmosphereSettings, AtmosphereEnvironmentMapLight)>();
+        }
+        match self {
+            Self::Sky => camera
                 .remove::<(GeneratedEnvironmentMapLight, EnvironmentMapLight)>()
-                .insert(GeneratedEnvironmentMapLight {
-                    environment_map: made.light.clone(),
-                    intensity,
-                    rotation,
-                    ..default()
-                });
-        } else {
-            if let Some(mut light) = light {
-                (light.intensity, light.rotation) = (intensity, rotation);
-            }
-            if let Some(mut source) = source {
-                (source.intensity, source.rotation) = (intensity, rotation);
-            }
-        }
-        if of.background {
-            camera.clear_color = ClearColorConfig::Default;
-            entity.insert(Skybox {
-                image: Some(made.background.clone()),
-                brightness: intensity,
-                rotation,
-            });
-        } else {
-            camera.clear_color = ClearColorConfig::Custom(clear);
-            entity.remove::<Skybox>();
-        }
+                .insert((
+                    AtmosphereSettings::default(),
+                    AtmosphereEnvironmentMapLight::default(),
+                )),
+            Self::Cubes { light, .. } => camera.insert(light.clone()),
+        };
     }
 }
 
@@ -258,36 +327,6 @@ pub(super) fn rotation(of: &Surroundings, turned: f32) -> Quat {
 pub(super) fn background_color(of: &Surroundings) -> Color {
     let [r, g, b] = of.background_color;
     Color::srgb(r, g, b)
-}
-
-/// The renderer works the light out again on every frame as long as it has the cube.
-/// It does not change, so once is enough.
-fn settle(
-    mut commands: Commands,
-    mut cubes: ResMut<Cubes>,
-    cameras: Query<
-        Entity,
-        (
-            With<GeneratedEnvironmentMapLight>,
-            With<EnvironmentMapLight>,
-        ),
-    >,
-) {
-    const FRAMES: u32 = 60;
-    const TIME: std::time::Duration = std::time::Duration::from_secs(2);
-    let Some((since, frames)) = cubes.bypass_change_detection().since.as_mut() else {
-        return;
-    };
-    *frames += 1;
-    if *frames < FRAMES || since.elapsed() < TIME {
-        return;
-    }
-    cubes.bypass_change_detection().since = None;
-    for camera in &cameras {
-        commands
-            .entity(camera)
-            .remove::<GeneratedEnvironmentMapLight>();
-    }
 }
 
 fn read(path: &Path) -> Result<Panorama, String> {

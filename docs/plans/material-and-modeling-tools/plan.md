@@ -42,14 +42,12 @@ million faces where the feature works on sculpts, and at 2048 texels a side for 
 
 ## Left out
 
-- The relief of painted height is not shown while sculpting, and cannot be turned into real
-  geometry yet.
+`../lifted-limits/plan.md` resolves what this plan first left out: painted height while
+sculpting and as geometry, shadows of area lights, the limit of mesh editing, the time that
+materials take, and the full workspace in egui. What remains:
+
 - Import leaves out vertex colors, skeletons, animation and shape keys.
-- Area lights cast no shadows, and pictures with a transparent background have no depth of
-  field.
+- Pictures with a transparent background have no depth of field.
 - Bevel refuses some corners and the knife refuses cuts that cross themselves; both say so.
-  Mesh editing takes objects of up to four million triangles.
-- The egui and Dioxus workspaces add materials, bake them and model, but have no graph editor
-  and no controls for lights, surroundings and import.
-- Marble and the graphs of more than about 20 nodes take 1 to 2 seconds for a texture of 2048
-  texels a side, more than the 0.7 seconds aimed for. The interface stays responsive.
+- The Dioxus workspace adds materials, bakes them and models, but has no graph editor and no
+  controls for lights, surroundings and import.

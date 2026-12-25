@@ -8,7 +8,7 @@ pub enum LightKind {
     Point,
     Spot,
     Directional,
-    /// A rectangle. It casts no shadows.
+    /// A rectangle.
     Area,
 }
 
@@ -49,7 +49,7 @@ impl LightSettings {
             cone: 50.0,
             blend: 0.2,
             size: [1.0, 1.0],
-            shadows: kind != LightKind::Area,
+            shadows: true,
         }
     }
 }

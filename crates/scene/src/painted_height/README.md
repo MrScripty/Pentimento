@@ -12,6 +12,7 @@ object's geometry.
 | `bake.rs` | Baking on a thread, installing the result, and the undo step. |
 | `tests.rs` | Everything through the real commands, with undo, save and open. |
 | `passage_tests.rs` | Entering and leaving sculpting with a large object, against the short way. |
+| `tests/export.rs` | Displaced objects in files of other programs, read again and compared. |
 
 ## Problem
 Height painted on layers is a length at each texel. A normal map shows its slopes but no
@@ -49,6 +50,8 @@ and `PutAway` follows the texture layouts of its history (`sculpt_mode/layout.rs
 ## Invariants
 - Pieces are `HeightPiece` entities, never scene objects: they are not selected or saved.
 - `show_displaced` runs before the marks of painted tiles are cleared.
+- A live layer exchanges whole textures without marking tiles, see `live_show.rs`. It
+  calls `Displaced::repaint` then, or the moved surface would keep the old height.
 - Nothing is sent to an interface before it asked, and nothing twice.
 - A refused bake changes nothing.
 

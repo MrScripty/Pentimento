@@ -68,7 +68,9 @@ pub(super) fn show(ui: &mut Ui, mesh: &SculptMeshInfo, free: bool, asks: &mut As
         }
         if !levels.can_add() {
             let most = grouped(levels.max_faces as u64);
-            let about = format!("This would be too fine. An object can have {most} faces at most.");
+            let about = format!(
+                "The free memory is enough for {most} faces at most. Close other programs or reduce the faces first."
+            );
             hint(ui, about);
         }
         if several {

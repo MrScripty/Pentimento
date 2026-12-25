@@ -29,6 +29,10 @@ fn capture_actual_egui_workspaces_when_requested() {
     let mut h = Harness::new();
     h.project();
     h.tell(BevyToUi::LookStateChanged(Box::new(object::look())));
+    height::report(&mut h, |object| {
+        object.settings.view = PaintedHeightView::Displaced;
+        object.shown_faces = Some(1_280_000);
+    });
     save(&mut h, "object-wide", WIDE);
     save(&mut h, "object-high", [1440.0, 1500.0]);
     h.snapshot.show_add_menu = true;
@@ -62,6 +66,7 @@ fn capture_actual_egui_workspaces_when_requested() {
             ..Default::default()
         }),
     });
+    height::report(&mut h, |_| {});
     save(&mut h, "sculpt-wide", WIDE);
     save(&mut h, "sculpt-narrow", NARROW);
     save(&mut h, "sculpt-high", [1440.0, 1800.0]);
@@ -82,6 +87,7 @@ fn capture_actual_egui_workspaces_when_requested() {
     object.layers[1].locked = true;
     h.add_mask("Edge wear");
     h.settle();
+    height::report(&mut h, |_| {});
     save(&mut h, "paint-high", [1440.0, 1500.0]);
     h.click("New material layer");
     save(&mut h, "paint-gallery", WIDE);

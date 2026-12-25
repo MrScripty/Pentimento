@@ -131,7 +131,8 @@ pub(crate) fn admitted(world: &mut World, entity: Entity) -> bool {
             .get_resource::<crate::MeshPaintingResource>()
             .is_some_and(|r| r.history_conflicted(id))
 }
-/// Object to start with: the last painted one, then the selection. `None` lets the
+/// Object to start with: the last painted one, then the selection. Entering the mode
+/// forgets the last one if another object was selected since. `None` lets the
 /// user simply paint on whatever they press.
 #[cfg(feature = "mesh_painting")]
 fn candidate(world: &mut World) -> Result<Option<Entity>, String> {

@@ -339,6 +339,31 @@ impl SurfaceMesh {
         best
     }
 
+    /// The boxes that rays pass through and the corners of the triangles in them, as
+    /// [`Tree`](crate::procedural::measure::Tree) describes them.
+    pub(crate) fn tree(&self) -> (Vec<[u32; 8]>, Vec<[f32; 4]>) {
+        let boxes = self.nodes.iter().map(|n| {
+            let ([a, b, c], [d, e, f]) = (n.min.to_array(), n.max.to_array());
+            let bits = f32::to_bits;
+            let (start, count) = (n.start, n.count);
+            [
+                bits(a),
+                bits(b),
+                bits(c),
+                start,
+                bits(d),
+                bits(e),
+                bits(f),
+                count,
+            ]
+        });
+        let corners = self.order.iter().flat_map(|face| {
+            let corners = self.face_positions(*face);
+            corners.map(|p| p.extend(0.0).to_array())
+        });
+        (boxes.collect(), corners.collect())
+    }
+
     /// Whether anything blocks the ray before `max_t`.
     pub fn occluded(&self, origin: Vec3, direction: Vec3, max_t: f32, sides: FaceSides) -> bool {
         self.raycast(origin, direction, max_t, sides).is_some()

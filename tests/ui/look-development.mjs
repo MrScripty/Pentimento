@@ -57,6 +57,17 @@ try {
     await type('Saturation', 1);
     assert.deepEqual((await command()).SetLight.light.color, [1, 0, 0]);
 
+    // Area lights have shadows too, for a limited number at once.
+    const area = { ...spot, kind: 'Area' };
+    const areas = count => Array.from({ length: count }, (_, i) => ({ id: i + 1, name: `Area ${i + 1}`, selected: i === 0, light: area }));
+    await report({ lights: areas(16), selected: 1 });
+    assert.equal(await page.getByText('area lights have shadows switched on').count(), 0);
+    await page.getByRole('checkbox', { name: 'Shadows' }).click();
+    assert.equal((await command()).SetLight.light.shadows, false);
+    await report({ lights: areas(17), selected: 1 });
+    await page.getByText('17 area lights have shadows switched on').waitFor();
+    await report({ lights, selected: 1, can_undo: true });
+
     await button('Edit').click();
     await page.getByRole('menuitem', { name: 'Undo' }).click();
     assert.deepEqual(await command(), { Object: 'Undo' });

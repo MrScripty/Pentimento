@@ -161,11 +161,7 @@ fn paint_state(ui: &Ui, response: &Response, on: bool) -> egui::Color32 {
     }
     focus_ring(ui, response);
     let color = if on { ON_ACCENT } else { TEXT };
-    if response.enabled() {
-        color
-    } else {
-        color.gamma_multiply(0.45)
-    }
+    theme::faded(ui, response.enabled(), color)
 }
 /// Shows which control has the keyboard.
 fn focus_ring(ui: &Ui, response: &Response) {
@@ -262,7 +258,7 @@ impl<'a> IconButton<'a> {
             let color = if self.enabled {
                 color
             } else {
-                TEXT.gamma_multiply(0.45)
+                theme::faded(ui, false, TEXT)
             };
             let place = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(self.icon));
             icons::draw(
@@ -410,11 +406,7 @@ pub(crate) fn choice<T: Copy + PartialEq>(
         } else {
             MUTED
         };
-        let color = if option.enabled {
-            color
-        } else {
-            color.gamma_multiply(0.45)
-        };
+        let color = theme::faded(ui, option.enabled, color);
         focus_ring(ui, &response);
         if option.path.is_empty() {
             let galley = galleys[i].clone();

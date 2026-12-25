@@ -116,6 +116,8 @@ pub(crate) struct Displaced {
     making: Option<Mutex<Receiver<Made>>>,
     /// Where heights changed since the work in progress began.
     late: Late,
+    /// All heights changed, without a mark on any tile.
+    repainted: bool,
     /// Layers of the object, which is hidden while its pieces are shown.
     layers: Option<RenderLayers>,
     /// Outline mirror of the object, and its counterparts for the pieces.
@@ -136,6 +138,7 @@ impl Displaced {
             shown: None,
             making: None,
             late: Late::default(),
+            repainted: false,
             layers,
             outline: None,
             revision: 0,
@@ -144,7 +147,11 @@ impl Displaced {
     /// The heights that it shows, unless they are still to be read.
     #[cfg(feature = "sculpting")]
     pub fn map(&self) -> Option<&Arc<HeightMap>> {
-        (self.splits != u32::MAX).then_some(&self.map)
+        (self.splits != u32::MAX && !self.repainted).then_some(&self.map)
+    }
+    /// Follow heights that were exchanged as a whole, without a mark on any tile.
+    pub fn repaint(&mut self) {
+        self.repainted = true;
     }
     pub fn is_making(&self) -> bool {
         self.making.is_some()
@@ -167,6 +174,10 @@ impl Displaced {
     pub fn surface(&self) -> Option<(&Arc<ShownSurface>, &SurfaceMesh)> {
         let shown = self.shown.as_ref()?;
         Some((&shown.surface, self.relief.atlas().mesh()))
+    }
+    /// The geometry it was made for, and what moves that.
+    pub fn moved_by(&self) -> (&Arc<Relief>, &HeightMap, f32) {
+        (&self.relief, &self.map, self.amount)
     }
     /// The shown surface as an ordinary one.
     pub fn whole(&self) -> Option<Arc<SurfaceMesh>> {
@@ -263,7 +274,7 @@ pub(crate) fn raycast(
 }
 
 /// Attributes of a mesh with tangents, which painted relief has seen to.
-fn vertices(mesh: &Mesh, surface: &SurfaceMesh) -> Option<Vertices> {
+pub(crate) fn vertices(mesh: &Mesh, surface: &SurfaceMesh) -> Option<Vertices> {
     let (
         Some(VertexAttributeValues::Float32x3(positions)),
         Some(VertexAttributeValues::Float32x3(normals)),
@@ -431,6 +442,7 @@ pub(crate) fn show_displaced(
                     shown: None,
                     making: None,
                     late: Late::default(),
+                    repainted: false,
                     layers: layers.cloned(),
                     outline: None,
                     revision: 0,
@@ -439,7 +451,8 @@ pub(crate) fn show_displaced(
             }
         };
         let displaced = &mut *displaced;
-        let repainted = texture.needs_full_upload;
+        let exchanged = std::mem::take(&mut displaced.repainted);
+        let repainted = texture.needs_full_upload || exchanged;
         let all = repainted || displaced.amount != settings.amount;
         let changed: Vec<Region> = match all {
             true => Vec::new(),

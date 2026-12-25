@@ -1,5 +1,7 @@
 //! Painted height through the commands that interfaces send.
 
+mod export;
+
 use super::*;
 use crate::paint_workflow_tests::Studio;
 use crate::sculpt_mode::SculptingData;
@@ -20,7 +22,7 @@ pub(super) const RAISED: f32 = 0.1;
 const RED: [u8; 4] = [255, 0, 0, 255];
 const WHITE: [u8; 4] = [255; 4];
 
-fn studio(mesh: Option<Mesh>) -> Studio {
+pub(super) fn studio(mesh: Option<Mesh>) -> Studio {
     let mut s = Studio::new();
     s.app.add_plugins(PaintedHeightPlugin);
     crate::sculpt_mode::headless(&mut s.app);

@@ -642,6 +642,12 @@ pub(crate) fn prepare_save(world: &mut World) -> Result<(), String> {
     publish(world)
 }
 
+/// A large object is being brought up to date, to save it or to leave the mode.
+pub(crate) fn is_writing(world: &World) -> bool {
+    let state = world.get_resource::<MeshEditState>();
+    state.is_some_and(|state| state.writing.is_some())
+}
+
 /// This mode is in the middle of a change.
 pub(crate) fn is_busy(world: &World) -> bool {
     world.get_resource::<MeshEditState>().is_some_and(|state| {

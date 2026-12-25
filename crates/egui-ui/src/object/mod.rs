@@ -1,7 +1,9 @@
-//! What object mode shows at the right: the selected material, lights and the view.
+//! What object mode shows at the right: the selected material and painted
+//! height, lights and the view.
 use crate::{
     asks::Asks,
     egui::Ui,
+    height,
     state::{EguiUiRuntime, EguiUiSnapshot},
     widgets::{Section, hint},
 };
@@ -37,11 +39,14 @@ pub(crate) fn show(
     runtime: &mut EguiUiRuntime,
     asks: &mut Asks,
 ) {
+    if let Some(look) = &state.look {
+        material::show(ui, look, asks);
+    }
+    height::show(ui, state, &mut runtime.height, true, asks);
     let Some(look) = &state.look else {
         Section::new("Surroundings").show(ui, |ui| hint(ui, "Waiting for the renderer."));
         return;
     };
-    material::show(ui, look, asks);
     lights::show(ui, look, &mut runtime.object, asks);
     surroundings::show(ui, state, look, runtime, asks);
     camera::show(ui, look, asks);

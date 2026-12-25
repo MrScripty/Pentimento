@@ -14,6 +14,7 @@ use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource, Region, copy_region};
 use crate::painted_relief::PaintedRelief;
 use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
+use crate::uv_layer_scene::rounded;
 
 /// The texture that carries an object's painted material, and what it had before.
 #[derive(Component, Clone, Debug)]
@@ -152,22 +153,71 @@ impl<'a> Below<'a> {
     }
 }
 
-/// Bytes of the texture for one rectangle of painted texels.
+/// What painted roughness and metalness lie on, for a thread of its own.
+pub(crate) struct Ground {
+    values: [f32; 2],
+    texture: Option<(Vec<u8>, u32, u32)>,
+}
+impl PaintedMaterial {
+    pub(crate) fn ground(&self, images: &Assets<Image>) -> Ground {
+        let below = Below::new(&self.original, images);
+        Ground {
+            values: below.values,
+            texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
+        }
+    }
+    /// The object's own values and texture, below the painted ones.
+    pub(crate) fn below(&self) -> ([f32; 2], Option<&Handle<Image>>) {
+        let own = &self.original;
+        ([own.roughness, own.metallic], own.texture.as_ref())
+    }
+}
+impl Ground {
+    /// Bytes of the texture for one rectangle of painted texels.
+    pub(crate) fn write(
+        &self,
+        painted: &[[f32; 4]],
+        region: Region,
+        size: (u32, u32),
+        out: &mut [u8],
+    ) {
+        let texture = self.texture.as_ref();
+        let below = Below {
+            values: self.values,
+            texture: texture.map(|(data, w, h)| (&data[..], *w, *h)),
+        };
+        write_material(painted, &below, region, size, out);
+    }
+}
+
 fn material_bytes(
+    painted: &[[f32; 4]],
+    below: &Below,
+    region: Region,
+    size: (u32, u32),
+) -> Vec<u8> {
+    let mut bytes = vec![0; painted.len() * 4];
+    write_material(painted, below, region, size, &mut bytes);
+    bytes
+}
+
+fn write_material(
     painted: &[[f32; 4]],
     below: &Below,
     (x, y, w, _): Region,
     (width, height): (u32, u32),
-) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(painted.len() * 4);
-    for (i, texel) in painted.iter().enumerate() {
-        let i = i as u32;
-        let below = below.at(x + i % w, y + i / w, width, height);
-        let [r, m] = painting::material::on_surface(*texel, below)
-            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        bytes.extend([0, r, m, 255]);
+    out: &mut [u8],
+) {
+    let across = (w as usize).max(1);
+    let out = out.as_chunks_mut::<4>().0.chunks_mut(across);
+    for ((painted, out), y) in painted.chunks(across).zip(out).zip(y..) {
+        for ((texel, out), x) in painted.iter().zip(out).zip(x..) {
+            let below = below.at(x, y, width, height);
+            let [r, m] = painting::material::on_surface(*texel, below)
+                .map(|v| rounded(v.clamp(0.0, 1.0) * 255.0) as u8);
+            *out = [0, r, m, 255];
+        }
     }
-    bytes
 }
 
 /// Rows worked out together when the whole texture is needed.

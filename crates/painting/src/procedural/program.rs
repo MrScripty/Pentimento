@@ -7,6 +7,7 @@
 
 use glam::{Mat3, Vec3};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
 use super::catalog::{Control, MASK_SHAPE, MaskKind, NodeKind, Setting, SocketType};
@@ -320,6 +321,27 @@ pub(super) struct Channels {
     pub mask: Option<Lane>,
 }
 
+/// The channels a program fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Has {
+    pub color: bool,
+    pub roughness: bool,
+    pub metallic: bool,
+    pub height: bool,
+    pub mask: bool,
+}
+
+/// Tells for each channel whether two programs fill it the same way. A channel that
+/// is left alone has a number of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prints {
+    pub color: u64,
+    pub roughness: u64,
+    pub metallic: u64,
+    pub height: u64,
+    pub mask: u64,
+}
+
 /// A compiled document, ready to run over any surface.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -374,6 +396,83 @@ impl Program {
             ..Channels::default()
         };
         Ok(b.finish(channels))
+    }
+
+    pub fn makes(&self) -> Has {
+        let c = &self.channels;
+        Has {
+            color: c.color.is_some(),
+            roughness: c.roughness.is_some(),
+            metallic: c.metallic.is_some(),
+            height: c.height.is_some(),
+            mask: c.mask.is_some(),
+        }
+    }
+
+    /// What each channel follows from, as far as the program decides it.
+    pub fn prints(&self) -> Prints {
+        fn print(parts: impl Hash) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            parts.hash(&mut hasher);
+            hasher.finish()
+        }
+        let mut lanes: Vec<u64> = vec![0; self.lanes];
+        for (lane, value) in lanes.iter_mut().zip(&self.constants) {
+            *lane = print(value.to_bits());
+        }
+        for op in &self.ops {
+            // Written out, settings tell every float from every other.
+            let code = match &op.code {
+                Code::Measured(at) => format!("{:?}", self.needs[*at]),
+                code => format!("{code:?}"),
+            };
+            let from: Vec<u64> = op.inputs.iter().map(|l| lanes[*l as usize]).collect();
+            let made = print((code, from));
+            for (i, lane) in op.outputs.clone().enumerate() {
+                lanes[lane as usize] = print((made, i));
+            }
+        }
+        let c = &self.channels;
+        let one = |lane: Option<Lane>| lane.map_or(0, |l| lanes[l as usize]);
+        Prints {
+            color: c.color.map_or(0, |c| print(c.map(|l| lanes[l as usize]))),
+            roughness: one(c.roughness),
+            metallic: one(c.metallic),
+            height: one(c.height),
+            mask: one(c.mask),
+        }
+    }
+
+    /// The same program without what only channels that are not wanted need.
+    pub fn only(&self, wanted: Has) -> Self {
+        let mut out = self.clone();
+        let c = &mut out.channels;
+        c.color = c.color.filter(|_| wanted.color);
+        c.roughness = c.roughness.filter(|_| wanted.roughness);
+        c.metallic = c.metallic.filter(|_| wanted.metallic);
+        c.height = c.height.filter(|_| wanted.height);
+        c.mask = c.mask.filter(|_| wanted.mask);
+        let single = [c.roughness, c.metallic, c.height, c.mask];
+        let ends = c
+            .color
+            .into_iter()
+            .flatten()
+            .chain(single.into_iter().flatten());
+        let mut used = vec![false; self.lanes];
+        ends.for_each(|lane| used[lane as usize] = true);
+        out.ops.clear();
+        for op in self.ops.iter().rev() {
+            if !op.outputs.clone().any(|lane| used[lane as usize]) {
+                continue;
+            }
+            // Before this step, its lanes may have held something else.
+            op.outputs.clone().for_each(|l| used[l as usize] = false);
+            op.inputs.iter().for_each(|l| used[*l as usize] = true);
+            out.ops.push(op.clone());
+        }
+        out.ops.reverse();
+        out.needs = needs_of(&mut out.ops, &self.needs);
+        out
     }
 
     fn reads(&self, any: &[Surface]) -> bool {
@@ -1199,17 +1298,7 @@ impl Builder {
             }
         }
         let find = |lane: Lane| place[lane as usize];
-        // Measurements nobody reads any more are not made.
-        let mut needs = Vec::new();
-        for op in &mut kept {
-            if let Code::Measured(at) = &mut op.code {
-                let need = self.needs[*at];
-                *at = needs.iter().position(|n| *n == need).unwrap_or_else(|| {
-                    needs.push(need);
-                    needs.len() - 1
-                });
-            }
-        }
+        let needs = needs_of(&mut kept, &self.needs);
         Program {
             ops: kept,
             constants,
@@ -1224,6 +1313,22 @@ impl Builder {
             },
         }
     }
+}
+
+/// The measurements that steps read, numbered anew. Those that nobody reads any more
+/// are not made.
+fn needs_of(ops: &mut [Op], all: &[Need]) -> Vec<Need> {
+    let mut needs = Vec::new();
+    for op in ops {
+        if let Code::Measured(at) = &mut op.code {
+            let need = all[*at];
+            *at = needs.iter().position(|n| *n == need).unwrap_or_else(|| {
+                needs.push(need);
+                needs.len() - 1
+            });
+        }
+    }
+    needs
 }
 
 fn light_from(set: &Settings) -> LightFrom {
@@ -1330,7 +1435,7 @@ impl<'a> Node<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::document::GraphLink;
+    use super::super::document::{GraphLink, ParamValue};
     use super::*;
 
     fn graph(nodes: &[NodeKind], links: &[(u32, &str, u32, &str)]) -> MaterialGraph {
@@ -1391,6 +1496,47 @@ mod tests {
             assert!(op.outputs.start as usize >= program.constants.len());
             assert!(op.outputs.end as usize <= program.lanes);
         }
+    }
+
+    #[test]
+    fn a_program_tells_which_channels_a_change_reaches() {
+        use NodeKind as N;
+        let made = |roughness: f32, size: f32| {
+            let kinds = [N::Material, N::Noise, N::Occlusion, N::Noise];
+            let links = [(1, "color", 0, "color"), (2, "open", 0, "metallic")];
+            let mut g = graph(&kinds, &links);
+            let value = |v| ParamValue::Number(v);
+            g.nodes[0]
+                .values
+                .insert("roughness".into(), value(roughness));
+            g.nodes[1].values.insert("size".into(), value(size));
+            Program::material(&g).unwrap()
+        };
+        let (before, rough, noise) = (made(0.5, 5.0), made(0.6, 5.0), made(0.5, 6.0));
+        let prints = before.prints();
+        assert_eq!(prints, made(0.5, 5.0).prints());
+        let other = rough.prints();
+        assert_ne!(prints.roughness, other.roughness);
+        assert_eq!(
+            (prints.color, prints.metallic),
+            (other.color, other.metallic)
+        );
+        let other = noise.prints();
+        assert_ne!(prints.color, other.color);
+        assert_eq!(
+            (prints.roughness, prints.mask),
+            (other.roughness, other.mask)
+        );
+
+        let wanted = Has {
+            color: false,
+            metallic: false,
+            ..before.makes()
+        };
+        let part = before.only(wanted);
+        assert_eq!(part.makes(), wanted);
+        assert_eq!(part.prints().roughness, prints.roughness);
+        assert!(part.needs.is_empty() && part.ops.len() < before.ops.len());
     }
 
     #[test]

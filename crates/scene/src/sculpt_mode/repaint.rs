@@ -9,10 +9,10 @@ use super::SculptingData;
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource};
 use crate::painted_height::{Made, PaintedHeight, show_made};
-use crate::painted_relief::{Ground, Look, PaintedRelief, WholeRelief, new_tangents};
+use crate::painted_relief::{Look, OwnRelief, PaintedRelief, WholeRelief, new_tangents};
 use crate::surface_cache::{self, SurfaceCache};
 use bevy::prelude::*;
-use painting::relief::{self, Relief};
+use painting::relief::{Ground, Relief};
 use painting::{HeightMap, SurfaceAtlas, SurfaceMesh};
 use pentimento_ipc::{PaintedHeightSettings, PaintedHeightView};
 use std::sync::Arc;
@@ -32,7 +32,7 @@ struct Height {
     /// The normal map stays as well.
     keeps_normals: bool,
     look: Look,
-    ground: Ground,
+    own: OwnRelief,
     seen: Seen,
 }
 
@@ -110,13 +110,13 @@ impl Height {
         let look = (
             seen.settings.amount,
             match is_displaced {
-                true => relief::Ground::Displaced,
-                false => relief::Ground::Flat,
+                true => Ground::Displaced,
+                false => Ground::Flat,
             },
         );
         let is_repainted = is_repainted(world, object);
         let keeps_normals =
-            !is_changed && !is_repainted && !painted.is_behind() && painted.look == look;
+            !is_changed && !is_repainted && !painted.is_behind() && painted.look() == look;
         if keeps_normals && !is_displaced {
             return None;
         }
@@ -132,7 +132,7 @@ impl Height {
             relief,
             keeps_normals,
             look,
-            ground: painted.ground(world.get_resource::<Assets<Image>>()?),
+            own: painted.own(world.get_resource::<Assets<Image>>()?),
             seen,
         })
     }
@@ -149,12 +149,12 @@ impl Height {
         };
         let (mesh, map, settings) = (&*mesh, &self.map, &self.seen.settings);
         let displace = || match self.look.1 {
-            relief::Ground::Displaced => Made::of(&relief, mesh, settings, map.clone()),
-            relief::Ground::Flat => None,
+            Ground::Displaced => Made::of(&relief, mesh, settings, map.clone()),
+            Ground::Flat => None,
         };
         let shade = || match self.keeps_normals {
             true => None,
-            false => WholeRelief::new(relief.clone(), mesh, map, self.look, &self.ground),
+            false => WholeRelief::new(relief.clone(), mesh, map, self.look, &self.own),
         };
         let (displaced, normals) = rayon::join(displace, shade);
         // One without the other would not fit together.

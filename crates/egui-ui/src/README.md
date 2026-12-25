@@ -14,6 +14,7 @@ experimental Bevy-integrated frontend path.
 | `toolbar.rs`, `add_menu.rs`, `file_dialog.rs`, `notices.rs` | Menus and modes, adding objects, all file work, errors and notices. |
 | `object/`, `paint/`, `sculpt/`, `modeling/` | One mode each. |
 | `graph/` | Editor for the graphs of materials and masks. |
+| `height.rs` | Showing and baking painted height, in three docks. |
 | `brushes.rs` | The brush shelf that painting and sculpting share. |
 | `widgets/`, `theme.rs`, `icons.rs`, `pictures.rs` | Controls, colors, icons, and pictures on the graphics card. |
 | `tests/` | The workspace driven by real input. |

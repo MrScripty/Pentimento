@@ -44,9 +44,17 @@ mod graphics_limits;
 mod import;
 mod lighting;
 #[cfg(feature = "mesh_painting")]
+mod live_gpu;
+#[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
+mod live_latency;
+#[cfg(feature = "mesh_painting")]
 mod live_layers;
 #[cfg(feature = "mesh_painting")]
 mod live_pictures;
+#[cfg(feature = "mesh_painting")]
+mod live_show;
+#[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
+mod live_show_tests;
 #[cfg(feature = "atmosphere")]
 mod look;
 #[cfg(feature = "mesh_painting")]
@@ -212,10 +220,7 @@ impl Plugin for ScenePlugin {
         app.add_plugins(RenderCameraPlugin);
         app.add_plugins(PixelCoveragePlugin);
 
-        app.add_systems(Startup, setup_scene);
-
-        #[cfg(feature = "atmosphere")]
-        app.add_systems(Startup, setup_atmosphere.after(setup_scene));
+        app.add_plugins(start);
 
         #[cfg(feature = "mesh_editing")]
         app.add_plugins(MeshEditModePlugin);
@@ -267,6 +272,20 @@ fn ground(
         Visibility::Visible,
         Ground,
     )
+}
+
+/// Fill the scene that the editor starts with.
+fn start(app: &mut App) {
+    app.add_systems(Startup, setup_scene);
+
+    // The sky belongs to the camera of the scene and needs the air of the lighting.
+    #[cfg(feature = "atmosphere")]
+    app.add_systems(
+        Startup,
+        setup_atmosphere
+            .after(setup_scene)
+            .after(lighting::setup_lighting),
+    );
 }
 
 /// Set up a basic PBR test scene
@@ -386,5 +405,29 @@ fn setup_atmosphere(
             Tonemapping::AcesFitted,
         ));
         info!("Atmosphere components added to main camera");
+    }
+}
+
+#[cfg(all(test, feature = "atmosphere"))]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn the_sky_finds_the_air_that_the_lighting_makes() {
+        // Without an order of their own, systems run in one that depends on this.
+        for lighting_first in [true, false] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .init_resource::<Assets<Mesh>>()
+                .init_resource::<Assets<StandardMaterial>>()
+                .init_resource::<Assets<bevy::light::atmosphere::ScatteringMedium>>();
+            match lighting_first {
+                true => app.add_plugins((LightingPlugin, start)),
+                false => app.add_plugins((start, LightingPlugin)),
+            };
+            app.update();
+            let mut skies = app.world_mut().query::<&Atmosphere>();
+            assert_eq!(skies.iter(app.world()).count(), 1);
+        }
     }
 }

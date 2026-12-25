@@ -3,6 +3,7 @@
 //! What the user sets is kept in [`SceneLook`] and in [`SceneLight`] components, which
 //! the project saves. Systems bring the renderer up to date when they change.
 
+mod area_shadows;
 mod commands;
 mod copies;
 mod document;
@@ -11,6 +12,8 @@ pub(crate) mod history;
 mod keys;
 mod lights;
 mod picture;
+mod reflections;
+mod rehearsal;
 mod studio;
 mod surroundings;
 #[cfg(test)]
@@ -46,6 +49,7 @@ impl Plugin for LookPlugin {
         app.init_resource::<SceneLook>()
             .init_resource::<history::SceneHistory>()
             .add_plugins((
+                area_shadows::AreaShadowsPlugin,
                 commands::StatePlugin,
                 keys::KeysPlugin,
                 lights::LightsPlugin,

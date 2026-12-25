@@ -149,6 +149,24 @@ pub(crate) fn current(world: &World) -> EditMode {
         .map_or(EditMode::None, |s| s.mode)
 }
 
+/// Whether a large object is on its way into a mode or out of it. It looks as before
+/// until it changes sides within a single frame.
+#[cfg_attr(
+    not(any(feature = "sculpting", feature = "mesh_editing")),
+    allow(unused)
+)]
+pub(crate) fn is_between(world: &World) -> bool {
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_changing(world) {
+        return true;
+    }
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::is_writing(world) {
+        return true;
+    }
+    false
+}
+
 /// Whether a mode was chosen that did not begin yet.
 #[cfg(feature = "sculpting")]
 pub(crate) fn is_requested(world: &World) -> bool {
@@ -198,6 +216,11 @@ fn apply_mode_request(world: &mut World) {
     #[cfg(feature = "sculpting")]
     if wanted != EditMode::Sculpt && crate::sculpt_mode::is_opening(world) {
         crate::sculpt_mode::stop_opening(world);
+    }
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::is_writing(world) {
+        // Leaving a large object takes as long as it takes.
+        return;
     }
     let now = current(world);
     let mut state = world.resource_mut::<ModeRequest>();
@@ -345,8 +368,13 @@ fn enter_mesh_mode(world: &mut World, mode: EditMode) -> Result<(), String> {
 }
 
 /// Paint mode opens ready to use: on the canvas when its view is open, otherwise
-/// directly on the objects in the scene.
-fn choose_initial_paint_target(world: &mut World, mut was_active: Local<bool>) {
+/// directly on the objects in the scene. An object selected since the last time comes
+/// before the one that was painted last.
+fn choose_initial_paint_target(
+    world: &mut World,
+    mut was_active: Local<bool>,
+    #[cfg(all(feature = "mesh_painting", feature = "selection"))] mut selected: Local<Vec<Entity>>,
+) {
     let active = world
         .get_resource::<crate::PaintMode>()
         .is_some_and(|p| p.active);
@@ -355,6 +383,19 @@ fn choose_initial_paint_target(world: &mut World, mut was_active: Local<bool>) {
     let has_canvas = world
         .get_resource::<crate::ActiveCanvasPlane>()
         .is_some_and(|a| a.entity.is_some());
+    #[cfg(all(feature = "mesh_painting", feature = "selection"))]
+    if entered {
+        let mut now: Vec<Entity> = world
+            .query_filtered::<Entity, With<crate::Selected>>()
+            .iter(world)
+            .collect();
+        now.sort_unstable();
+        let eligible = |e: &Entity| crate::paint_receivers::eligible(world, *e);
+        if now != *selected && now.iter().any(eligible) {
+            world.resource_mut::<crate::PaintMode>().direct_target = None;
+        }
+        *selected = now;
+    }
     #[cfg(feature = "mesh_painting")]
     if entered
         && !has_canvas

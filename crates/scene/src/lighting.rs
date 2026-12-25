@@ -235,7 +235,7 @@ impl Plugin for LightingPlugin {
 
 /// Spawn the sun light and ambient light
 #[cfg(feature = "atmosphere")]
-fn setup_lighting(
+pub(crate) fn setup_lighting(
     mut commands: Commands,
     lighting: Res<SceneLighting>,
     mut scattering_mediums: ResMut<Assets<ScatteringMedium>>,
@@ -264,7 +264,7 @@ fn setup_lighting(
 
 /// Spawn the sun light and ambient light (non-atmosphere version)
 #[cfg(not(feature = "atmosphere"))]
-fn setup_lighting(mut commands: Commands, lighting: Res<SceneLighting>) {
+pub(crate) fn setup_lighting(mut commands: Commands, lighting: Res<SceneLighting>) {
     let settings = &lighting.settings;
 
     // Calculate direction from the settings (the setting stores the "to light" direction,

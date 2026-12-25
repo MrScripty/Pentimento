@@ -14,6 +14,8 @@ patterns in space, and stacks of masks such as worn edges or dust that settled o
 | `inputs.rs` | What is known of each texel, and measurements that are kept. |
 | `bake.rs` | Slow measurements: occlusion, thickness, shadows. |
 | `noise.rs` | Noise, cells and patterns. |
+| `plan.rs` | The same steps as plain numbers, for an evaluator outside this crate. |
+| `measure.rs` | What such an evaluator needs to follow rays through the object. |
 | `preview.rs` | Pictures of materials and nodes on a sample object. |
 | `builtin.rs`, `materials/` | Materials to start from, as ordinary documents. |
 
@@ -26,6 +28,15 @@ patterns in space, and stacks of masks such as worn edges or dust that settled o
 A document is compiled for each change, which takes microseconds, and then run over
 all texels. Values travel as lanes of one number per point: a vector is three lanes,
 so conversions cost nothing and loops over a lane are easy for the compiler to widen.
+
+`run.rs` is the reference. `scene/src/live_gpu` runs the plans of `plan.rs` on the
+graphics card to show a change sooner. Its numbers differ by less than can be seen,
+and are replaced by those of the reference when the settings rest. When a step or a
+pattern changes here, its shader has to change with it, and the tests there compare
+both. `plan.rs` names no engine and no card.
+
+`Program::prints` tells which channels a change reaches, and `Program::only` leaves out
+what the other channels do not need.
 
 ## Invariants
 - A result depends on the place on the surface and never on the texture layout,
