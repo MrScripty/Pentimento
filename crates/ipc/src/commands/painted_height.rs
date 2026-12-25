@@ -59,9 +59,9 @@ pub enum PaintedHeightCommand {
         /// Times that every triangle is split in four before, so that the geometry can
         /// hold finer details: a place in [`PaintedHeightInfo::faces`].
         splits: u32,
-        /// Keep the height on its layers. It is hidden from then on, or it would show
-        /// twice. Otherwise it is cleared from every visible layer. Colour, roughness
-        /// and masks stay in both cases, and live materials stop giving height.
+        /// Keep the height on its layers and hide it, or it would show twice. Otherwise
+        /// it is cleared from every visible layer, and live materials there stop giving
+        /// height. Colour, roughness and masks stay in both cases.
         keep_height: bool,
     },
 }
@@ -71,7 +71,7 @@ pub enum PaintedHeightCommand {
 pub struct PaintedHeightInfo {
     pub object: String,
     pub settings: PaintedHeightSettings,
-    /// Whether any visible layer has height.
+    /// Whether any layer has height, also one that is hidden.
     pub painted: bool,
     /// Triangles the object has after splitting them no, one, two or more times.
     pub faces: Vec<usize>,
