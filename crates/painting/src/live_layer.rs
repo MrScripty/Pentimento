@@ -15,8 +15,10 @@ use crate::procedural::{
     SurfaceInputs,
 };
 use crate::relief::valid_height;
+use crate::shading::{Shading, Spread};
 use crate::spare::Spare;
 use crate::threads;
+use crate::uv_layers::MATERIAL;
 
 /// What fills a layer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -36,8 +38,14 @@ pub(crate) struct Laid {
     pub roughness: bool,
     pub metallic: bool,
     pub height: bool,
+    /// How many properties of the shading change from place to place.
+    pub shading: usize,
 }
 impl Laid {
+    /// Numbers for each texel besides those of the colour, which is always there.
+    pub fn channels(self) -> usize {
+        MATERIAL * usize::from(self.material()) + usize::from(self.height) + self.shading
+    }
     pub fn material(self) -> bool {
         self.roughness || self.metallic
     }
@@ -81,7 +89,10 @@ impl LiveLayer {
     }
 
     pub(crate) fn laid(&self) -> Laid {
-        let Some(node) = self.graph.as_ref().and_then(MaterialGraph::material) else {
+        let Some(graph) = &self.graph else {
+            return Laid::default();
+        };
+        let Some(node) = graph.material() else {
             return Laid::default();
         };
         let on = |key| match node.values.get(key) {
@@ -95,7 +106,16 @@ impl LiveLayer {
             roughness: on("lay_roughness"),
             metallic: on("lay_metallic"),
             height: on("lay_height"),
+            shading: match graph.has_surface() {
+                true => Program::material(graph).map_or(0, |p| p.varying().len()),
+                false => 0,
+            },
         }
+    }
+
+    /// Whether nothing holds the layer back anywhere on the surface.
+    pub(crate) fn shows_everywhere(&self) -> bool {
+        self.program().is_ok_and(|program| program.is_unmasked())
     }
 
     /// Let the material fill the height or not.
@@ -125,6 +145,7 @@ pub struct Kept {
     pub material: bool,
     pub height: bool,
     pub mask: bool,
+    pub shading: bool,
 }
 
 impl Kept {
@@ -133,6 +154,7 @@ impl Kept {
         material: true,
         height: true,
         mask: true,
+        shading: true,
     };
 }
 
@@ -148,6 +170,7 @@ pub struct LivePlanes {
     /// In the object's own units.
     pub(crate) height: Option<Vec<f32>>,
     pub(crate) mask: Vec<f32>,
+    pub(crate) shading: Option<Shading>,
 }
 
 /// What a program made for one texel.
@@ -173,7 +196,7 @@ impl LivePlanes {
     ) -> Option<Self> {
         let filled = program.run_region(inputs, painted, region, stop)?;
         let spare = Spare::default();
-        let made = Self::of_filled(live, &filled, inputs, region, Kept::default(), &spare);
+        let made = Self::of_filled(live, filled, inputs, region, Kept::default(), &spare);
         Some(made)
     }
 
@@ -181,12 +204,13 @@ impl LivePlanes {
     /// it was not asked for.
     pub fn of_filled(
         live: &LiveLayer,
-        filled: &Filled,
+        mut filled: Filled,
         inputs: &SurfaceInputs,
         region: Region,
         kept: Kept,
         spare: &Spare,
     ) -> Self {
+        let shading = filled.shading.take().filter(|_| !kept.shading);
         let single = |channel: &Option<Vec<f32>>, i: usize| channel.as_ref().map_or(0.0, |c| c[i]);
         let has = Has {
             color: filled.color.is_some(),
@@ -194,19 +218,36 @@ impl LivePlanes {
             metallic: filled.metallic.is_some(),
             height: filled.relief.is_some(),
             mask: filled.mask.is_some(),
+            shading: shading.is_some(),
         };
-        lay_out(live, has, inputs, region, kept, spare, |_, place| Point {
+        let made = lay_out(live, has, inputs, region, kept, spare, |_, place| Point {
             color: filled.color.as_ref().map_or([0.0; 3], |c| c[place]),
             roughness: single(&filled.roughness, place),
             metallic: single(&filled.metallic, place),
             relief: single(&filled.relief, place),
             mask: single(&filled.mask, place),
-        })
+        });
+        Self {
+            shading: shading.map(|channels| {
+                let mut shading = Shading {
+                    channels: *channels,
+                    coverage: Spread::Even(1.0),
+                };
+                for plane in shading.planes_mut() {
+                    let threads = threads::for_layers(plane.len(), 1 << 16);
+                    threads::in_bands(threads, plane, 1 << 15, |_, band| {
+                        band.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+                    });
+                }
+                shading
+            }),
+            ..made
+        }
     }
 
     /// The planes for the whole texture from finished points of a
     /// [`Plan`](crate::procedural::plan::Plan) of `program`. `None` if there is not
-    /// one for each texel on the surface.
+    /// one for each texel on the surface from each of its last steps.
     pub fn of_texels(
         live: &LiveLayer,
         program: &Program,
@@ -215,13 +256,16 @@ impl LivePlanes {
         kept: Kept,
         spare: &Spare,
     ) -> Option<Self> {
-        if found.len() != inputs.texels().len() {
+        let varying = program.varying();
+        let count = inputs.texels().len();
+        if found.len() != count * (1 + varying.len().div_ceil(plan::SHARES)) {
             return None;
         }
+        let (found, more) = found.split_at(count);
         let (width, height) = inputs.texels().dimensions();
         let has = program.makes();
         let whole = (0, 0, width, height);
-        Some(lay_out(live, has, inputs, whole, kept, spare, |i, _| {
+        let made = lay_out(live, has, inputs, whole, kept, spare, |i, _| {
             let [r, g, b, roughness, metallic, mask] = plan::shares(&found[i]);
             Point {
                 color: [r, g, b],
@@ -230,7 +274,26 @@ impl LivePlanes {
                 relief: f32::from_bits(found[i][3]),
                 mask,
             }
-        }))
+        });
+        let shading = program.even_shading().filter(|_| !kept.shading);
+        let plane = |at: usize| {
+            let (texels, share) = (&more[at / plan::SHARES * count..], at % plan::SHARES);
+            let value = |i: usize| plan::shares(&texels[i])[share];
+            spread_out(inputs, spare.value(width as usize * height as usize), value)
+        };
+        Some(Self {
+            shading: shading.map(|even| {
+                let mut planes = (0..varying.len()).map(plane);
+                Shading {
+                    channels: even.map(|v| match v {
+                        Some(v) => Spread::Even(v.clamp(0.0, 1.0)),
+                        None => Spread::Texels(planes.next().expect("one for each that varies")),
+                    }),
+                    coverage: Spread::Even(1.0),
+                }
+            }),
+            ..made
+        })
     }
 
     /// The colour of each texel, if the layer gets a new one.
@@ -238,15 +301,24 @@ impl LivePlanes {
         self.pixels.as_deref()
     }
 
-    /// All channels as plain numbers: colour, material, height and mask. Those that
-    /// are not there are empty.
-    pub fn channels(&self) -> [Vec<f32>; 4] {
+    /// All channels as plain numbers: colour, material, height, mask, and the planes of
+    /// the shading one behind the other. Those that are not there are empty.
+    pub fn channels(&self) -> [Vec<f32>; 5] {
         let color = |p: &Option<Vec<[f32; 4]>>| p.iter().flatten().flatten().copied().collect();
         [
             color(&self.pixels),
             color(&self.material),
             self.height.clone().unwrap_or_default(),
             self.mask.clone(),
+            self.shading
+                .iter()
+                .flat_map(|s| &s.channels)
+                .filter_map(|channel| match channel {
+                    Spread::Even(_) => None,
+                    Spread::Texels(plane) => Some(&plane[..]),
+                })
+                .collect::<Vec<_>>()
+                .concat(),
         ]
     }
 
@@ -256,7 +328,36 @@ impl LivePlanes {
         self.material.into_iter().for_each(|p| spare.keep_color(p));
         self.height.into_iter().for_each(|p| spare.keep_value(p));
         spare.keep_value(self.mask);
+        recycle_shading(self.shading, spare);
     }
+}
+
+/// Give the planes of a shading back.
+pub(crate) fn recycle_shading(shading: Option<Shading>, spare: &Spare) {
+    for channel in shading.into_iter().flat_map(|s| s.channels) {
+        if let Spread::Texels(plane) = channel {
+            spare.keep_value(plane);
+        }
+    }
+}
+
+/// Put one value for each point of the surface into a plane of the whole texture.
+fn spread_out(
+    inputs: &SurfaceInputs,
+    mut plane: Vec<f32>,
+    value: impl Fn(usize) -> f32 + Sync,
+) -> Vec<f32> {
+    let texels = inputs.texels();
+    let share = texels.dimensions().0.max(1) as usize * 32;
+    let threads = threads::for_layers(plane.len(), 1 << 15);
+    threads::in_bands(threads, &mut plane, share, |number, band| {
+        band.fill(0.0);
+        let start = number * share;
+        for i in texels.first_from(start)..texels.first_from(start + band.len()) {
+            band[texels.index(i) - start] = value(i);
+        }
+    });
+    plane
 }
 
 /// Rows of every plane that one thread fills.
@@ -369,6 +470,7 @@ fn lay_out(
         material,
         height,
         mask,
+        shading: None,
     }
 }
 
@@ -378,6 +480,8 @@ mod tests {
     use crate::procedural::{
         GraphLink, GraphNode, MaskKind, MaskLayer, NodeKind, Placement, Values,
     };
+    use crate::shading::{ORDINARY, Property, Shades};
+    use crate::stroke_paint::{BrushEffect, StrokeStyle};
     use crate::surface_brush::SurfaceAtlas;
     use crate::surface_mesh::fixtures;
     use crate::uv_layers::{UvLayerOp, UvLayers, UvLayersDocument, UvPaintTarget};
@@ -515,6 +619,125 @@ mod tests {
         assert!(layers.active().live_mask.is_none());
         settle(&mut layers, &inputs, WHOLE);
         assert_eq!(serde_json::to_string(layers.document()).unwrap(), text);
+    }
+
+    /// Skin whose amount is patterned, or the same everywhere.
+    fn skin(patterned: bool) -> LiveLayer {
+        let node = |id, kind| GraphNode {
+            id,
+            kind,
+            values: Values::new(),
+            at: [0.0; 2],
+        };
+        let link = |from, output: &str, to, input: &str| GraphLink {
+            from,
+            output: output.into(),
+            to,
+            input: input.into(),
+        };
+        let mut graph = MaterialGraph {
+            nodes: vec![node(0, NodeKind::Material), node(1, NodeKind::SkinSurface)],
+            links: vec![link(1, "surface", 0, "surface")],
+        };
+        if patterned {
+            graph.nodes.push(node(2, NodeKind::Noise));
+            graph.links.push(link(2, "value", 1, "amount"));
+        }
+        LiveLayer {
+            graph: Some(graph),
+            masks: MaskStack::default(),
+        }
+    }
+    fn shades(layers: &UvLayers) -> Vec<Shades> {
+        let mut out = vec![ORDINARY; COUNT];
+        let stack = layers.document().stack();
+        stack.lay_shading(None, None, WHOLE, &mut out);
+        out
+    }
+    fn near(a: &[Shades], b: &[Shades]) {
+        let mut pairs = a.iter().flatten().zip(b.iter().flatten());
+        assert!(pairs.all(|(a, b)| (a - b).abs() < 1.0e-5));
+    }
+
+    #[test]
+    fn even_skin_needs_no_plane_and_shows_over_everything_below() {
+        let inputs = surface(1.0);
+        let mut layers = UvLayers::new(SIZE, SIZE).unwrap();
+        let live = UvLayerOp::CreateLive("Skin".into(), skin(false));
+        layers.edit(live).unwrap();
+        settle(&mut layers, &inputs, WHOLE);
+        assert_eq!(layers.active().shading.as_ref().unwrap().planes(), 0);
+        let stack = layers.document().stack();
+        let sole = stack.sole_shading(None, ORDINARY).unwrap();
+        assert_eq!(sole[Property::Scatter as usize], 1.0);
+        assert_eq!(shades(&layers)[inside(&layers)], sole);
+        // Half of it is half skin, and a mask makes it differ from place to place.
+        layers.edit(UvLayerOp::Opacity(1, 0.5)).unwrap();
+        let stack = layers.document().stack();
+        let half = stack.sole_shading(None, ORDINARY).unwrap();
+        assert_eq!(half[Property::Scatter as usize], 0.5);
+        paint_mask(&mut layers, 0.5);
+        let stack = layers.document().stack();
+        assert!(stack.has_shading() && stack.sole_shading(None, ORDINARY).is_none());
+        layers.edit(UvLayerOp::Visible(1, false)).unwrap();
+        let stack = layers.document().stack();
+        assert!(!stack.has_shading());
+        assert_eq!(stack.sole_shading(None, ORDINARY), Some(ORDINARY));
+    }
+
+    #[test]
+    fn skin_is_saved_baked_erased_merged_and_undone_like_other_paint() {
+        let inputs = surface(1.0);
+        let mut layers = UvLayers::new(SIZE, SIZE).unwrap();
+        let live = UvLayerOp::CreateLive("Skin".into(), skin(true));
+        layers.edit(live).unwrap();
+        settle(&mut layers, &inputs, WHOLE);
+        let before = shades(&layers);
+        let i = inside(&layers);
+        let scatter = Property::Scatter as usize;
+        assert!(before[i][scatter] > 0.0 && before[i][scatter] < 1.0);
+
+        let text = serde_json::to_string(layers.document()).unwrap();
+        let read: UvLayersDocument = serde_json::from_str(&text).unwrap();
+        assert_eq!(&read, layers.document());
+        let mut broken = read.clone();
+        let own = broken.layers[1].shading.as_mut().unwrap();
+        own.channels[scatter] = Spread::Texels(vec![0.5; COUNT - 1]);
+        assert!(broken.validate().is_err());
+
+        layers.edit(UvLayerOp::Bake(1)).unwrap();
+        near(&shades(&layers), &before);
+        let baked = layers.document().clone();
+
+        // Erasing takes the skin away together with its colour.
+        let erase = StrokeStyle {
+            effect: BrushEffect::Erase,
+            ..StrokeStyle::default()
+        };
+        let half = |at: usize| if at == i { 0.5 } else { 0.0 };
+        let changed = layers.fill(&erase, half, |p, _, _| p[i] = p[i].map(|v| v * 0.5));
+        assert!(changed.unwrap());
+        layers.document().validate().unwrap();
+        let left = shades(&layers);
+        assert!((left[i][scatter] - before[i][scatter] * 0.5).abs() < 1.0e-5);
+        layers.exchange(false);
+        assert_eq!(layers.document(), &baked);
+        layers.exchange(true);
+        near(&shades(&layers), &left);
+
+        // Merging changes nothing that is seen, and undo brings both layers back.
+        layers.edit(UvLayerOp::Opacity(1, 0.7)).unwrap();
+        layers.edit(UvLayerOp::Duplicate(1)).unwrap();
+        let copy = layers.document().active_layer;
+        let (seen, document) = (shades(&layers), layers.document().clone());
+        layers.edit(UvLayerOp::MergeDown(copy)).unwrap();
+        layers.document().validate().unwrap();
+        near(&shades(&layers), &seen);
+        layers.exchange(false);
+        assert_eq!(layers.document().layers, document.layers);
+        while layers.exchange(false) {}
+        assert_eq!(layers.document().layers.len(), 1);
+        assert!(!layers.document().stack().has_shading());
     }
 
     #[test]

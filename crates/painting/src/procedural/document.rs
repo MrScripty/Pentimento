@@ -43,7 +43,7 @@ pub enum ParamValue {
 const MAX_SEED: f32 = 16_777_215.0;
 
 impl ParamValue {
-    /// What a control starts as. `None` for one that follows the surface.
+    /// What a control starts as. `None` for one that has no value of its own.
     pub fn start(control: &Control) -> Option<Self> {
         Some(match *control {
             Control::Number { start, .. } => Self::Number(start),
@@ -52,7 +52,7 @@ impl ParamValue {
             Control::Choice { start, .. } => Self::Choice(start.into()),
             Control::Ramp { start } => Self::Ramp(start.to_vec()),
             Control::Seed => Self::Number(0.0),
-            Control::Surface { .. } => return None,
+            Control::Surface { .. } | Control::Link { .. } => return None,
         })
     }
 
@@ -160,6 +160,8 @@ pub enum DocumentError {
     },
     #[error("A link leads to a node or socket that does not exist.")]
     Link(u32),
+    #[error("A Surface joins only an input for a Surface, and such an input takes nothing else.")]
+    SurfaceLink(u32),
     #[error("An input can take only one link.")]
     DoubleLink(u32),
     #[error("Links may not lead in a circle.")]
@@ -212,6 +214,13 @@ impl MaterialGraph {
         self.nodes.iter().find(|n| n.kind == NodeKind::Material)
     }
 
+    /// Whether nodes for shading give the material its look.
+    pub fn has_surface(&self) -> bool {
+        let end = self.material().map(|m| m.id);
+        let mut links = self.links.iter();
+        links.any(|l| Some(l.to) == end && l.input == "surface")
+    }
+
     /// Accept only a graph that can be compiled.
     pub fn check(&self) -> Result<(), DocumentError> {
         if self.nodes.len() > MAX_NODES || self.links.len() > MAX_LINKS {
@@ -239,12 +248,16 @@ impl MaterialGraph {
         let mut taken = HashSet::new();
         for l in &self.links {
             let ends = nodes.get(&l.from).zip(nodes.get(&l.to));
-            let fits = ends.is_some_and(|(from, to)| {
-                from.output(&l.output).is_some()
-                    && to.input(&l.input).is_some_and(|s| s.socket.is_some())
+            let sockets = ends.and_then(|(from, to)| {
+                let output = from.output(&l.output)?.socket;
+                Some((output, to.input(&l.input)?.socket?))
             });
-            if !fits {
-                return Err(DocumentError::Link(l.to));
+            match sockets {
+                None => return Err(DocumentError::Link(l.to)),
+                Some((output, input)) if !output.joins(input) => {
+                    return Err(DocumentError::SurfaceLink(l.to));
+                }
+                _ => {}
             }
             if !taken.insert((l.to, l.input.as_str())) {
                 return Err(DocumentError::DoubleLink(l.to));
@@ -581,6 +594,32 @@ mod tests {
             r#"{"nodes":[{"id":1,"kind":"Noise","code":"x"}]}"#,
         ] {
             assert!(graph(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn surfaces_join_only_surfaces() {
+        let nodes = r#"{"id":1,"kind":"Material"},{"id":2,"kind":"SkinSurface"},
+            {"id":3,"kind":"MixSurfaces"},{"id":4,"kind":"Noise"}"#;
+        let with = |links: &[String]| {
+            let links = links.join(",");
+            graph(&format!(r#"{{"nodes":[{nodes}],"links":[{links}]}}"#)).unwrap()
+        };
+        let good = with(&[
+            link(4, "value", 2, "amount"),
+            link(2, "surface", 3, "a"),
+            link(3, "surface", 1, "surface"),
+        ]);
+        good.check().unwrap();
+        assert!(good.has_surface() && !with(&[link(2, "surface", 3, "a")]).has_surface());
+        for bad in [
+            link(2, "surface", 1, "color"),
+            link(2, "surface", 3, "factor"),
+            link(4, "color", 1, "surface"),
+            link(4, "value", 3, "b"),
+        ] {
+            let found = with(std::slice::from_ref(&bad)).check();
+            assert!(matches!(found, Err(DocumentError::SurfaceLink(_))), "{bad}");
         }
     }
 

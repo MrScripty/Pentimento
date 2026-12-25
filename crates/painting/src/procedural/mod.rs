@@ -29,5 +29,5 @@ pub use document::{
 };
 pub use inputs::{Placement, SurfaceInputs, Texels};
 pub use preview::Preview;
-pub use program::{Has, Prints, Program};
+pub use program::{EvenLook, Has, Prints, Program};
 pub use run::{Filled, Painted, Region};

@@ -75,6 +75,17 @@ static MATERIALS: &[BuiltIn] = &[
         "Dusty plastic",
         "Glossy plastic under dust that has settled on top."
     ),
+    built_in!(
+        "skin",
+        "Skin",
+        "Light spreads below it and glows through thin parts."
+    ),
+    built_in!("wax", "Wax", "Light goes deep into it, as into a candle."),
+    built_in!(
+        "leaf",
+        "Leaf",
+        "A thin green leaf that light shines through."
+    ),
 ];
 
 pub fn built_in_materials() -> &'static [BuiltIn] {
