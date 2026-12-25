@@ -72,6 +72,8 @@
         if(!ready || operation==='New')return;
         choosing=true;error=null;
         bridge.chooseFile(fileUses[operation],path);
+        // The disabled button gives up the keyboard, and Escape has to reach the dialog.
+        void tick().then(()=>{if(choosing)dialog.focus();});
     }
     function send(){
         const file=path.trim();
