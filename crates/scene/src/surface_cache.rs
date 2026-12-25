@@ -2,8 +2,11 @@
 //!
 //! Entries follow mesh contents, not change ticks alone: Bevy marks the whole
 //! mesh collection changed when any mesh is touched, and rebuilding every
-//! object's hierarchy for that would stall unrelated tools.
+//! object's hierarchy for that would stall unrelated tools. Even comparing contents takes
+//! a while with millions of triangles, so messages that name what changed spare it where
+//! they can.
 
+use crate::asset_changes::{self, Changes};
 use bevy::ecs::change_detection::Tick;
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
@@ -19,6 +22,8 @@ impl<T: DetectChanges + std::ops::Deref<Target = Assets<Mesh>>> MeshAssets for T
 
 struct Entry {
     checked: Tick,
+    /// No message has named the mesh since it was last looked at.
+    is_quiet: bool,
     fingerprint: u64,
     /// Built on first use; sculpting changes contents far more often than
     /// anything here needs the hierarchy.
@@ -108,16 +113,19 @@ impl SurfaceCache {
         let mesh = meshes.get(id)?;
         let entry = self.entries.entry(id).or_insert_with(|| Entry {
             checked: tick,
+            is_quiet: true,
             fingerprint: fingerprint(mesh),
             surface: None,
             atlases: Vec::new(),
         });
         if entry.checked != tick {
             entry.checked = tick;
+            entry.is_quiet = true;
             let current = fingerprint(mesh);
             if entry.fingerprint != current {
                 *entry = Entry {
                     checked: tick,
+                    is_quiet: true,
                     fingerprint: current,
                     surface: None,
                     atlases: Vec::new(),
@@ -126,6 +134,42 @@ impl SurfaceCache {
         }
         Some(entry)
     }
+
+    /// Spare the meshes a look whose contents are known to be the same. `tick` is the
+    /// last change of the store.
+    fn settle(&mut self, changes: &mut Changes<Mesh>, tick: Tick) {
+        for (id, entry) in &mut self.entries {
+            entry.is_quiet &= !changes.contains(*id);
+            if entry.is_quiet && changes.are_told(tick) {
+                entry.checked = tick;
+            }
+        }
+        changes.forget();
+    }
+}
+
+/// Learn from the messages of each frame which meshes changed.
+pub(crate) fn follow_changes(app: &mut App) {
+    asset_changes::follow::<Mesh>(app);
+    let ready = resource_exists::<Assets<Mesh>>;
+    app.add_systems(
+        PreUpdate,
+        settle
+            .after(asset_changes::drop_unused::<Mesh>)
+            .run_if(ready),
+    )
+    .add_systems(
+        PostUpdate,
+        settle.after(asset_changes::listen::<Mesh>).run_if(ready),
+    );
+}
+
+fn settle(
+    meshes: Res<Assets<Mesh>>,
+    mut changes: ResMut<Changes<Mesh>>,
+    mut cache: ResMut<SurfaceCache>,
+) {
+    cache.settle(&mut changes, meshes.last_changed());
 }
 
 pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
