@@ -1,6 +1,6 @@
 //! Loop subdivision.
 
-use super::{MAX_FACES, OperationError};
+use super::{OperationError, room_for};
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
 use crate::levels::{Step, Topology, refine_diagonals, refine_uvs};
 use glam::Vec3;
@@ -8,9 +8,7 @@ use glam::Vec3;
 /// Split every triangle in four and round the result. Masked vertices stay, and the
 /// new ones between them lie on the old edges.
 pub(super) fn subdivide(mesh: &ChunkedMesh) -> Result<SurfaceMesh, OperationError> {
-    if mesh.total_face_count() * 4 > MAX_FACES {
-        return Err(OperationError::TooLarge);
-    }
+    room_for(mesh.total_face_count().checked_mul(4))?;
     let old = mesh.surface();
     let mesh = Topology::of(old.positions.len(), old.triangles)
         .map_err(|e| OperationError::Invalid(e.to_string()))?;

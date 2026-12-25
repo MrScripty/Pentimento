@@ -25,7 +25,7 @@
         <p class="hint">Levels let you change large forms later, while the fine detail moves along.</p>
     {/if}
     <button type="button" class="action" disabled={locked || !fits} onclick={() => change('Add')}>{several ? `Add level ${levels.total + 1}` : 'Add a level'} with {count.format(levels.next_faces)} faces</button>
-    {#if !fits}<p class="hint">This would be too fine. An object can have {count.format(levels.max_faces)} faces at most.</p>{/if}
+    {#if !fits}<p class="hint">The free memory is enough for {count.format(levels.max_faces)} faces at most. Close other programs or reduce the faces first.</p>{/if}
     {#if several}
         <div class="line">
             {#if levels.current > 1}<button type="button" class="action" disabled={locked} use:tooltip={{ title: 'Delete lower levels', hint: `Level ${levels.current} becomes the lowest. The surface stays as it is.` }} onclick={() => change('DeleteLower')}>Delete lower</button>{/if}

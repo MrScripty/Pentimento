@@ -6,7 +6,7 @@
 
 use super::{Base, Levels, Topology};
 use crate::chunking::ChunkedMesh;
-use crate::operations::MAX_FACES;
+use crate::operations::room_for;
 use crate::trimesh::NO_DIAGONAL;
 use glam::{Vec2, Vec3};
 use painting::pixel_codec;
@@ -93,7 +93,7 @@ impl Levels {
         let sound = highest > 0
             && highest < 16
             && data.current <= highest
-            && faces(highest).is_some_and(|faces| faces <= MAX_FACES)
+            && room_for(faces(highest)).is_ok()
             && faces(data.current) == Some(mesh.total_face_count())
             && data.normals.len() == vertices
             && optional(data.hard.len(), vertices)

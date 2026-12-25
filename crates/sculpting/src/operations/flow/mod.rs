@@ -17,7 +17,7 @@ mod polygons;
 mod prepare;
 mod specks;
 
-use super::{OperationError, rebuild};
+use super::{MOST_FACES, OperationError, rebuild};
 use crate::chunking::{ChunkedMesh, NO_DIAGONAL, SurfaceMesh};
 use crate::trimesh::NONE;
 use field::{Bend, Field};
@@ -28,8 +28,11 @@ use prepare::Work;
 use rayon::prelude::*;
 use std::collections::HashSet;
 
-/// Fewest and most four-sided faces that can be asked for.
-pub const FLOW_FACES: std::ops::RangeInclusive<usize> = 50..=500_000;
+/// Fewest and most four-sided faces that can be asked for. Of large numbers the memory
+/// decides.
+pub const FLOW_FACES: std::ops::RangeInclusive<usize> = 50..=MOST_FACES / 2;
+/// Memory for each of them while they are made, besides the surface itself.
+const WORK_BYTES: u64 = 2500;
 /// Largest difference between the wanted and the made number of faces that is good
 /// enough, as a share.
 const COUNT_TOLERANCE: f32 = 0.06;
@@ -92,6 +95,7 @@ pub fn flow(
         return Err(OperationError::Empty);
     }
     let faces = settings.faces.clamp(*FLOW_FACES.start(), *FLOW_FACES.end());
+    painting::memory::room_for(faces as u64 * WORK_BYTES).map_err(OperationError::Memory)?;
     // Everything below is measured in edge lengths of the result.
     let size = (area / faces as f64).sqrt() as f32;
     let center = (mesh.bounds.min + mesh.bounds.max) * 0.5;

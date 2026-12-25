@@ -19,7 +19,7 @@
     const remesh = () => flow({ Remesh: { settings: { faces: quads, curvature: curvature / 100, adapt: adapt / 100, sharp_edges: sharpEdges, finer_in_mask: finerInMask && !!mesh?.masked, reach } } });
 </script>
 <Section title="Quad remesh" note={count ? `${count} ${count === 1 ? 'guide' : 'guides'}` : undefined}>
-    <div class="line"><Slider label="Quads" value={quads} min={50} max={500_000} step={50} power={4} disabled={locked} hint="About this many four-sided faces, in rows that follow the shape." onchange={v => quads = v} /><button type="button" class="action" disabled={locked} onclick={remesh}>Remesh to quads</button></div>
+    <div class="line"><Slider label="Quads" value={quads} min={50} max={5_000_000} step={50} power={5} disabled={locked} hint="About this many four-sided faces, in rows that follow the shape." onchange={v => quads = v} /><button type="button" class="action" disabled={locked} onclick={remesh}>Remesh to quads</button></div>
     <Slider label="Follow curvature" value={curvature} min={0} max={100} unit="%" disabled={locked} hint="How much the edges turn into the directions in which the surface bends. Low values give calmer rows on rough sculpts." onchange={v => curvature = v} />
     <Slider label="Smaller on bends" value={adapt} min={0} max={100} unit="%" disabled={locked} hint="Uses smaller faces where the surface bends and larger ones where it is flat." onchange={v => adapt = v} />
     <Check label="Keep sharp edges" checked={sharpEdges} disabled={locked} hint="Rows of edges run along every sharp edge." onchange={v => sharpEdges = v} />
