@@ -1,6 +1,6 @@
 # Material, multiresolution, retopology and modeling tools
 
-- Status: Active.
+- Status: Complete. All six slices are integrated; what is left out is listed at the end.
 - Objective: an artist can paint relief, build materials from live procedural masks and
   node graphs, sculpt at several resolutions, guide a remesh with drawn lines, model with
   polygons, and light and import their own objects. Everything survives undo, Save and Open,
@@ -39,3 +39,17 @@ Per slice: focused tests at the owning crate, a scene test through the real comm
 undo and Save/Open, clippy without new errors, the Svelte checks, and a session in the
 running CEF application by the integration owner. Performance claims are measured at five
 million faces where the feature works on sculpts, and at 2048 texels a side for paint.
+
+## Left out
+
+- The relief of painted height is not shown while sculpting, and cannot be turned into real
+  geometry yet.
+- Import leaves out vertex colors, skeletons, animation and shape keys.
+- Area lights cast no shadows, and pictures with a transparent background have no depth of
+  field.
+- Bevel refuses some corners and the knife refuses cuts that cross themselves; both say so.
+  Mesh editing takes objects of up to four million triangles.
+- The egui and Dioxus workspaces add materials, bake them and model, but have no graph editor
+  and no controls for lights, surroundings and import.
+- Marble and the graphs of more than about 20 nodes take 1 to 2 seconds for a texture of 2048
+  texels a side, more than the 0.7 seconds aimed for. The interface stays responsive.
