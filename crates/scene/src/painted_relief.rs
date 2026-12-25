@@ -83,10 +83,12 @@ impl Ground {
             texture: texture.map(|(data, w, h)| (&data[..], *w, *h)),
             flipped: self.flipped,
         };
-        let texel = |i: u32| (region.0 + i % region.2, region.1 + i / region.2);
-        let texels = out.as_chunks_mut::<4>().0.iter_mut().zip(normals);
-        for (i, (out, n)) in texels.enumerate() {
-            *out = encoded(below.with(*n, texel(i as u32), size));
+        let across = (region.2 as usize).max(1);
+        let out = out.as_chunks_mut::<4>().0.chunks_mut(across);
+        for ((normals, out), y) in normals.chunks(across).zip(out).zip(region.1..) {
+            for ((n, out), x) in normals.iter().zip(out).zip(region.0..) {
+                *out = encoded(below.with(*n, (x, y), size));
+            }
         }
     }
 }
@@ -138,7 +140,7 @@ impl<'a> Below<'a> {
 
 /// Ten bits for each direction: eight show as steps on polished curves.
 fn encoded(normal: Vec3) -> [u8; 4] {
-    let bits = |v: f32| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0).round() as u32;
+    let bits = |v: f32| crate::uv_layer_scene::rounded((v * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0);
     (bits(normal.x) | bits(normal.y) << 10 | bits(normal.z) << 20 | 3 << 30).to_le_bytes()
 }
 

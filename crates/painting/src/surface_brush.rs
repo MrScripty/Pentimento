@@ -139,12 +139,9 @@ impl SurfaceAtlas {
         }
     }
 
-    /// Corner weights of a triangle at the centre of a texel.
-    pub(crate) fn weights(&self, face: u32, x: u32, y: u32) -> Vec3 {
-        TexelMap::new(&self.mesh, face, self.width, self.height).map_or(Vec3::ZERO, |map| {
-            map.weights(DVec2::new(x as f64 + 0.5, y as f64 + 0.5))
-                .as_vec3()
-        })
+    /// Corner weights of a triangle at the centres of texels.
+    pub(crate) fn weights(&self, face: u32) -> TexelWeights {
+        TexelWeights(TexelMap::new(&self.mesh, face, self.width, self.height))
     }
 
     /// Every texel whose centre lies in one triangle, with its corner weights.
@@ -180,6 +177,18 @@ pub(crate) fn is_chart_border(mesh: &SurfaceMesh, face: u32, edge: usize) -> boo
     [edge, (edge + 1) % 3].into_iter().any(|c| {
         !(0..3).any(|o| other_ids[o] == ids[c] && other[o].distance_squared(uv[c]) < 1e-12)
     })
+}
+
+/// Finds the corner weights of one triangle for one texel after the other.
+#[derive(Default)]
+pub(crate) struct TexelWeights(Option<TexelMap>);
+impl TexelWeights {
+    /// All zero for a triangle without a place in the texture.
+    pub(crate) fn at(&self, x: u32, y: u32) -> Vec3 {
+        let center = DVec2::new(x as f64 + 0.5, y as f64 + 0.5);
+        let map = self.0.as_ref();
+        map.map_or(Vec3::ZERO, |map| map.weights(center).as_vec3())
+    }
 }
 
 /// Affine relation between one triangle's texels and its corner weights.

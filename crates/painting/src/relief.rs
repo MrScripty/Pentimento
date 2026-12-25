@@ -8,7 +8,7 @@
 use glam::{Mat3, Vec2, Vec3};
 use std::sync::Arc;
 
-use crate::surface_brush::{SurfaceAtlas, is_chart_border};
+use crate::surface_brush::{SurfaceAtlas, TexelWeights, is_chart_border};
 use crate::surface_mesh::{NO_FACE, SurfaceMesh};
 use crate::threads;
 
@@ -207,8 +207,9 @@ impl Relief {
         }
         if face.id != Some(id) {
             *face = Face::new(self.atlas.mesh(), id, (across, down), vertices);
+            face.weights = self.atlas.weights(id);
         }
-        face.normal(self.atlas.weights(id, x, y), du, dv)
+        face.normal(face.weights.at(x, y), du, dv)
     }
 }
 
@@ -359,6 +360,7 @@ fn charts(mesh: &SurfaceMesh) -> Vec<u32> {
 #[derive(Default)]
 struct Face {
     id: Option<u32>,
+    weights: TexelWeights,
     /// Gradient on the surface of a value that grows by one each texel.
     along: Vec3,
     down: Vec3,

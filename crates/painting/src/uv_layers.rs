@@ -600,6 +600,17 @@ impl<'a> Stack<'a> {
         region: Region,
     ) -> Vec<[f32; 4]> {
         let mut output = vec![[0.; 4]; region.2 as usize * region.3 as usize];
+        self.lay_material(active, stroke, region, &mut output);
+        output
+    }
+    /// The same on top of `output`, which has one texel for each of `region`.
+    pub fn lay_material(
+        &self,
+        active: Option<&'a [[f32; 4]]>,
+        stroke: Option<&StrokePaint>,
+        region: Region,
+        output: &mut [[f32; 4]],
+    ) {
         for l in &self.layers {
             let stroke = stroke.filter(|s| {
                 self.is_active(l, UvPaintTarget::Color)
@@ -620,7 +631,6 @@ impl<'a> Stack<'a> {
                 *dst = material::over(own, cover.at(i) * l.meta.opacity, *dst);
             }
         }
-        output
     }
     /// The planes that a layer shows as its colour.
     fn colors(&self, l: &Shown<'a>, active: Option<&'a [[f32; 4]]>) -> &'a [[f32; 4]] {

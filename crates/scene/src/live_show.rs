@@ -11,10 +11,11 @@ use bevy::prelude::*;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use painting::lent::Loan;
 use painting::live_layer::{LiveLayer, LivePlanes};
-use painting::relief::{Relief, Vertices};
+use painting::relief::{Heights, Relief, Vertices};
 use painting::spare::Spare;
 use painting::threads;
-use painting::uv_layers::{Stack, UvLayerMeta, UvLayers, UvLayersDocument, UvPaintTarget};
+use painting::uv_layers::{UvLayerMeta, UvLayers, UvLayersDocument, UvPaintTarget};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,12 +23,13 @@ use std::time::{Duration, Instant};
 use crate::live_gpu::{Card, LiveCard};
 use crate::material_paint::{self, PaintedMaterial};
 use crate::mesh_paint_mode::PaintableMesh;
-use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource, Region};
+use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource};
 use crate::painted_relief::{self, PaintedRelief};
 use crate::painting_system::{DirtyTileUploadBuffer, WholeUpload};
 
-/// Texels that a thread draws at a time. Whoever changes the layers waits for that.
-const BAND: usize = 1 << 14;
+/// Texels that a thread draws at a time: few enough to stay in its cache, and as
+/// whoever changes the layers waits until they are read.
+const BAND: usize = 1 << 13;
 /// How long a worker waits for the layers after they changed.
 const PATIENCE: Duration = Duration::from_millis(250);
 
@@ -76,7 +78,11 @@ impl Layers {
             *lent = (self.basis == Basis::of(layers, layer)).then(|| layers.lend());
         }
     }
-    fn glance<T>(&self, stop: &AtomicBool, look: impl Fn(&UvLayersDocument) -> T) -> Option<T> {
+    fn glance<T>(
+        &self,
+        stop: &AtomicBool,
+        mut look: impl FnMut(&UvLayersDocument) -> T,
+    ) -> Option<T> {
         let started = Instant::now();
         loop {
             let loan = self
@@ -84,7 +90,7 @@ impl Layers {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()?;
-            if let Some(seen) = loan.glance(&look) {
+            if let Some(seen) = loan.glance(&mut look) {
                 return Some(seen);
             }
             if stop.load(Ordering::Relaxed) || started.elapsed() > PATIENCE {
@@ -158,176 +164,270 @@ pub(crate) struct Drawing {
     pub device: Option<RenderDevice>,
 }
 
+/// Memory that the card can read, for each texture that a drawing may change.
+pub(crate) struct Stages([Option<WholeUpload>; 3]);
+
+/// The rows of everything a drawing makes that one thread fills.
+#[derive(Default)]
+struct Band<'a> {
+    textures: [Option<&'a mut [u8]>; 3],
+    witness: Option<&'a mut [u8]>,
+    working: Option<&'a mut [[f32; 4]]>,
+}
+
+/// Texels of a band on their way into its textures, kept from band to band.
+#[derive(Default)]
+struct Texels {
+    color: Vec<[f32; 4]>,
+    material: Vec<[f32; 4]>,
+    height: Option<Heights>,
+}
+thread_local! {
+    static TEXELS: RefCell<Texels> = RefCell::default();
+}
+
+/// `count` empty texels.
+fn cleared(texels: &mut Vec<[f32; 4]>, count: usize) -> &mut [[f32; 4]] {
+    texels.clear();
+    texels.resize(count, [0.0; 4]);
+    texels
+}
+
 impl Drawing {
+    /// Make room for the textures. This takes a while and needs no layer, so that it
+    /// can be done meanwhile. `None` if there is no memory for them.
+    pub(crate) fn stages(&self) -> Option<Stages> {
+        let mut stages = [None, None, None];
+        let Some(device) = &self.device else {
+            return Some(Stages(stages));
+        };
+        let Changes {
+            color,
+            material,
+            relief,
+        } = self.changes;
+        let shown = self.backdrop.is.textures;
+        for (i, changes) in [color, material, relief].into_iter().enumerate() {
+            if changes && shown[i].is_some() {
+                stages[i] = Some(stage(device, self.backdrop.size)?);
+            }
+        }
+        Some(Stages(stages))
+    }
+
     /// Draw the textures with `planes` laid into the layer. `None` if the layers
     /// changed, or if the object does not show all of these textures yet.
     pub(crate) fn draw(
         &self,
         live: &LiveLayer,
         planes: &LivePlanes,
+        Stages(mut stages): Stages,
         spare: &Spare,
         stop: &AtomicBool,
     ) -> Option<Prepared> {
         let (width, height) = self.backdrop.size;
-        let count = width as usize * height as usize;
-        let rows = (BAND / width as usize).max(1) as u32;
+        let across = width as usize;
+        let count = across * height as usize;
         let back = &*self.backdrop;
-        let whole = planes.region == (0, 0, width, height);
-        let shown = |stack: Option<Stack>| {
+        if planes.region != (0, 0, width, height) {
+            return None;
+        }
+        let [material, relief] = self.layers.glance(stop, |document| {
+            let stack = document.stack_with(self.layer, live, planes);
             // A first texture has to be given to the object, which is not done here.
             let [material, relief] = stack?.surface();
             let bound = back.is.textures[0].is_some()
                 && (!material || back.material.is_some())
                 && (!relief || back.relief.is_some());
             bound.then_some([material, relief])
-        };
-        let [material, relief] = self.layers.glance(stop, |document| {
-            shown(document.stack_with(self.layer, live, planes))
         })??;
-        if !whole {
-            return None;
+        let changes = [
+            self.changes.color,
+            self.changes.material && material,
+            self.changes.relief && relief,
+        ];
+        let mut textures = changes.map(|on| on.then(|| spare.byte(count * 4)));
+        // By this, edits from outside are found out.
+        let mut witness = changes[0].then(|| spare.byte(count * 4));
+        let pixels = planes.pixels().filter(|_| self.active);
+        let mut working = pixels.map(|_| spare.color(count));
+
+        let rows = (BAND / across).max(1);
+        let size = rows * across;
+        let mut bands = Vec::new();
+        bands.resize_with(count.div_ceil(size), Band::default);
+        for (i, bytes) in textures.iter_mut().enumerate() {
+            let parts = bytes.iter_mut().flat_map(|b| b.chunks_mut(size * 4));
+            for (band, part) in bands.iter_mut().zip(parts) {
+                band.textures[i] = Some(part);
+            }
         }
-        let threads = threads::for_layers(count, BAND);
+        let parts = witness.iter_mut().flat_map(|b| b.chunks_mut(size * 4));
+        for (band, part) in bands.iter_mut().zip(parts) {
+            band.witness = Some(part);
+        }
+        let parts = working.iter_mut().flat_map(|p| p.chunks_mut(size));
+        for (band, part) in bands.iter_mut().zip(parts) {
+            band.working = Some(part);
+        }
+        let bands: Vec<_> = bands.into_iter().map(Mutex::new).collect();
+        let fill = |number: usize, texels: &mut Texels| {
+            let start = number * size;
+            let texel_count = size.min(count - start);
+            let top = (number * rows) as u32;
+            let region = (0, top, width, (texel_count / across) as u32);
+            // Each band belongs to the one thread that took its number.
+            let mut band = bands[number].lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(out), Some(pixels)) = (&mut band.working, pixels) {
+                out.copy_from_slice(&pixels[start..start + texel_count]);
+            }
+            // The layers are only read here, everything else may take its time.
+            self.layers.glance(stop, |document| {
+                let stack = document.stack_with(self.layer, live, planes)?;
+                if changes[0] {
+                    let color = cleared(&mut texels.color, texel_count);
+                    stack.composite_span(None, start, color);
+                }
+                if changes[1] {
+                    let material = cleared(&mut texels.material, texel_count);
+                    stack.lay_material(None, None, region, material);
+                }
+                texels.height = back.relief.as_ref().filter(|_| changes[2]).map(|r| {
+                    let reach = r.1.reach(region);
+                    stack.height_region(None, None, reach)
+                });
+                Some(())
+            })??;
+            let whole = (width, height);
+            let Band {
+                textures: [color, material, relief],
+                witness,
+                ..
+            } = &mut *band;
+            if let Some(out) = color {
+                let own = back.color.as_deref();
+                crate::uv_layer_scene::display_into(
+                    &texels.color,
+                    back.base,
+                    own,
+                    width,
+                    region,
+                    out,
+                );
+                if let Some(witness) = witness {
+                    witness.copy_from_slice(out);
+                }
+            }
+            if let (Some(out), Some(ground)) = (material, &back.material) {
+                ground.write(&texels.material, region, whole, out);
+            }
+            if let (Some(out), Some((ground, relief, own)), Some(heights)) =
+                (relief, &back.relief, &texels.height)
+            {
+                let vertices = Vertices {
+                    normals: &own.0,
+                    tangents: &own.1,
+                };
+                let normals = relief.normals(&vertices, heights, region);
+                ground.write(&normals, region, whole, out);
+            }
+            for (bytes, stage) in band.textures.iter().zip(&stages) {
+                if let (Some(bytes), Some(stage)) = (bytes, stage) {
+                    put(stage, top, bytes)?;
+                }
+            }
+            Some(())
+        };
         // Any band that cannot be drawn spoils all of them.
         let spoiled = AtomicBool::new(false);
-        let draw = |bytes: &mut Vec<u8>, band: &(dyn Fn(&Stack, Region, &mut [u8]) + Sync)| {
-            let size = rows as usize * width as usize * 4;
-            threads::in_bands(threads, bytes, size, |i, out| {
-                if spoiled.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let top = i as u32 * rows;
-                let region = (0, top, width, rows.min(height - top));
-                let out = Mutex::new(out);
-                let drawn = self.layers.glance(stop, |document| {
-                    let stack = document.stack_with(self.layer, live, planes)?;
-                    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
-                    band(&stack, region, &mut out);
-                    Some(())
-                });
-                if drawn.flatten().is_none() {
-                    spoiled.store(true, Ordering::Relaxed);
-                }
-            });
-        };
-        let mut textures = Vec::new();
-        let mut finish = |at: usize, bytes: Vec<u8>| {
-            let image = back.is.textures[at].expect("checked above");
-            textures.push(Texture {
-                image,
-                bytes,
-                upload: None,
-            });
-        };
-        let mut witness = None;
-        if self.changes.color {
-            let mut bytes = spare.byte(count * 4);
-            draw(&mut bytes, &|stack, region, out| {
-                let mut pixels = vec![[0.0; 4]; region.2 as usize * region.3 as usize];
-                let start = region.1 as usize * width as usize;
-                stack.composite_span(None, start, &mut pixels);
-                let own = back.color.as_deref();
-                out.copy_from_slice(&crate::uv_layer_scene::display_region(
-                    &pixels, back.base, own, width, region,
-                ));
-            });
-            let mut copy = spare.byte(count * 4);
-            threads::in_bands(threads, &mut copy, BAND * 4, |i, out| {
-                let start = i * BAND * 4;
-                out.copy_from_slice(&bytes[start..start + out.len()]);
-            });
-            witness = Some(copy);
-            finish(0, bytes);
-        }
-        if let (true, true, Some(ground)) = (self.changes.material, material, &back.material) {
-            let mut bytes = spare.byte(count * 4);
-            draw(&mut bytes, &|stack, region, out| {
-                let painted = stack.material_region(None, None, region);
-                out.copy_from_slice(&ground.bytes(&painted, region, (width, height)));
-            });
-            finish(1, bytes);
-        }
-        if let (true, true, Some((ground, relief, own))) =
-            (self.changes.relief, relief, &back.relief)
-        {
-            let vertices = Vertices {
-                normals: &own.0,
-                tangents: &own.1,
-            };
-            let mut bytes = spare.byte(count * 4);
-            draw(&mut bytes, &|stack, region, out| {
-                let heights = stack.height_region(None, None, relief.reach(region));
-                let normals = relief.normals(&vertices, &heights, region);
-                ground.write(&normals, region, (width, height), out);
-            });
-            finish(2, bytes);
-        }
-        let working = planes.pixels().filter(|_| self.active).map(|pixels| {
-            let mut copy = spare.color(count);
-            threads::in_bands(threads, &mut copy, BAND, |i, out| {
-                let start = i * BAND;
-                out.copy_from_slice(&pixels[start..start + out.len()]);
-            });
-            copy
+        let threads = threads::for_layers(count, size);
+        threads::in_order(threads, bands.len(), |number| {
+            if spoiled.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if TEXELS.with_borrow_mut(|t| fill(number, t)).is_none() {
+                spoiled.store(true, Ordering::Relaxed);
+            }
         });
+        drop(bands);
         if spoiled.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
             return None;
         }
-        if let Some(device) = &self.device {
-            let uploads = threads::in_order(textures.len(), textures.len(), |i| {
-                staged(device, &textures[i].bytes, (width, height)).map(Arc::new)
-            });
-            for (texture, upload) in textures.iter_mut().zip(uploads) {
-                // Without memory for it, the usual way has to do.
-                texture.upload = Some(upload?);
+        let mut finished = Vec::new();
+        for (i, bytes) in textures.into_iter().enumerate() {
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            let upload = stages[i].take().map(Arc::new);
+            if let Some(device) = &self.device {
+                let upload = upload.as_ref()?;
+                guarded(device, || Some(upload.buffer.unmap()))?;
             }
+            finished.push(Texture {
+                image: back.is.textures[i].expect("checked above"),
+                bytes,
+                upload,
+            });
         }
         Some(Prepared {
             basis: self.layers.basis.clone(),
             is: back.is.clone(),
             masks_by_paint: live.masks_by_paint(),
-            textures,
+            textures: finished,
             witness,
             working,
         })
     }
 }
 
-/// Put a picture where the card can read it. `None` if the device refuses.
-fn staged(device: &RenderDevice, bytes: &[u8], size: (u32, u32)) -> Option<WholeUpload> {
-    use wgpu::{BufferDescriptor, BufferUsages, ErrorFilter};
-    let row = size.0 as usize * 4;
-    let bytes_per_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+/// Do something with the device. `None` if it reports any error.
+fn guarded<T>(device: &RenderDevice, work: impl FnOnce() -> Option<T>) -> Option<T> {
+    use wgpu::ErrorFilter;
     let device = device.wgpu_device();
     let scopes = [ErrorFilter::OutOfMemory, ErrorFilter::Validation]
         .map(|filter| device.push_error_scope(filter));
-    let buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("live layer picture"),
-        size: (bytes_per_row * size.1 as usize) as u64,
-        usage: BufferUsages::COPY_SRC,
-        mapped_at_creation: true,
-    });
-    let mut written = false;
-    if let Ok(mut view) = buffer.get_mapped_range_mut(..) {
-        if bytes_per_row == row {
-            view.copy_from_slice(bytes);
-        } else {
-            for (i, line) in bytes.chunks_exact(row).enumerate() {
-                let start = i * bytes_per_row;
-                view.slice(start..start + row).copy_from_slice(line);
-            }
-        }
-        written = true;
-    }
-    buffer.unmap();
+    let done = work();
     // Every scope has to end, also after an error of the one before it.
     let scopes = scopes.into_iter().rev();
     let errors = scopes.filter_map(|s| bevy::tasks::block_on(s.pop()));
-    (written && errors.count() == 0).then_some(WholeUpload {
-        buffer,
-        bytes_per_row: bytes_per_row as u32,
-        size,
+    if errors.count() == 0 { done } else { None }
+}
+
+/// Memory for a picture that the card can read. `None` if the device refuses.
+fn stage(device: &RenderDevice, size: (u32, u32)) -> Option<WholeUpload> {
+    use wgpu::{BufferDescriptor, BufferUsages};
+    let bytes_per_row = (size.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    guarded(device, || {
+        let buffer = device.wgpu_device().create_buffer(&BufferDescriptor {
+            label: Some("live layer picture"),
+            size: bytes_per_row as u64 * size.1 as u64,
+            // Written in place, instead of by way of another buffer.
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        Some(WholeUpload {
+            buffer,
+            bytes_per_row,
+            size,
+        })
     })
+}
+
+/// Put rows of a picture into that memory, from the row `top` on.
+fn put(stage: &WholeUpload, top: u32, bytes: &[u8]) -> Option<()> {
+    let (row, gap) = (stage.size.0 as usize * 4, stage.bytes_per_row as usize);
+    let start = top as u64 * gap as u64;
+    let rows = bytes.len() / row;
+    let place = start..start + (rows * gap) as u64;
+    let mut view = stage.buffer.get_mapped_range_mut(place).ok()?;
+    if row == gap {
+        view.copy_from_slice(bytes);
+    } else {
+        for (i, line) in bytes.chunks_exact(row).enumerate() {
+            view.slice(i * gap..i * gap + row).copy_from_slice(line);
+        }
+    }
+    Some(())
 }
 
 /// The textures of all painted objects.

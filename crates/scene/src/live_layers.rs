@@ -529,6 +529,9 @@ impl LiveLayers {
         let stopped = stop.clone();
         let (sender, result) = std::sync::mpsc::channel();
         let work = move || {
+            if confirms {
+                painting::threads::calmly();
+            }
             let mut made = Made {
                 inputs: None,
                 built: None,
@@ -564,12 +567,20 @@ impl LiveLayers {
                     spare: &spare,
                     stop: &stopped,
                 };
-                let quick = card.and_then(|card| work.on_card(&card));
-                made.exact = quick.is_none();
-                made.planes = quick.or_else(|| work.on_processor());
-                made.prepared = drawing
-                    .zip(made.planes.as_ref())
-                    .and_then(|(d, planes)| d.draw(&live, planes, &spare, &stopped));
+                // Room for the textures is made while the card is at work.
+                std::thread::scope(|scope| {
+                    let stages = drawing.as_ref().filter(|_| card.is_some());
+                    let stages = stages.map(|d| scope.spawn(|| d.stages()));
+                    let quick = card.and_then(|card| work.on_card(&card));
+                    made.exact = quick.is_none();
+                    made.planes = quick.or_else(|| work.on_processor());
+                    let stages = stages.map(|s| s.join().ok().flatten());
+                    if let (Some(d), Some(planes)) = (&drawing, &made.planes) {
+                        let stages = stages.unwrap_or_else(|| d.stages());
+                        made.prepared =
+                            stages.and_then(|s| d.draw(&live, planes, s, &spare, &stopped));
+                    }
+                });
             }
             made.inputs = inputs;
             // Nobody listens any more if the layer went away meanwhile.
