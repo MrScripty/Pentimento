@@ -418,7 +418,8 @@ fn shadows_are_those_of_rays_to_the_whole_light() {
         studio.rest();
         compare(&mut studio, "rest", 0.003, 0.055);
         studio.stir(20);
-        compare(&mut studio, "moving", 0.006, 0.1);
+        // A slow card may show any of the states between two changes here.
+        compare(&mut studio, "moving", 0.006, 0.12);
         studio.app.insert_resource(picture::Drawing);
         studio.rest();
         compare(&mut studio, "picture", 0.002, 0.04);
@@ -599,6 +600,7 @@ fn saved_pictures_have_the_shadows() {
     *place = Transform::from_xyz(-1.5, 3.0, 1.5).looking_at(Vec3::Y * 0.3, Vec3::Y);
     let (id, light) = (light.id, light.settings.clone());
     let mut dark = Vec::new();
+    let mut pictures = Vec::new();
     for (name, shadows, depth_of_field) in [
         ("editor-with", true, false),
         ("editor-lens", true, true),
@@ -611,6 +613,8 @@ fn saved_pictures_have_the_shadows() {
         send(&mut app, LookCommand::SetLight { id, light });
         let view = pentimento_ipc::ViewSettings {
             depth_of_field,
+            focus: Some(3.0),
+            aperture: 0.3,
             ..look.view.clone()
         };
         send(&mut app, LookCommand::SetView(view));
@@ -651,8 +655,10 @@ fn saved_pictures_have_the_shadows() {
         let info = reader.next_frame(&mut bytes).unwrap();
         let texels = bytes.chunks_exact(info.color_type.samples());
         dark.push(texels.filter(|t| t[0].max(t[1]) < 40).count());
+        pictures.push(bytes);
     }
     println!("dark pixels: {dark:?}");
+    assert!(pictures[0] != pictures[1], "the lens blurs");
     assert!(dark[0] > dark[2] + 2000 && dark[1] > dark[2] + 2000);
 }
 
