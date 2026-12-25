@@ -113,30 +113,53 @@ The heights of the fifth level over the lowest take 454. The process never held 
       --features wireframe,sculpting,mesh_painting,mesh_editing,atmosphere \
       -- --ignored --nocapture benchmark_painted_height
 
-Measured on 2026-12-24 at load 15, with no compiler running, in the development profile, which
-optimizes the painting and sculpting crates fully and this one mostly. One run on a sphere of
-4,995,224 faces with a 4096 x 4096 texture. The whole editor runs without a window, so uploading
-and drawing are not included. "Longest" is the longest single frame, "All" the time until the
-result is there.
+Set `PENTIMENTO_BENCH_SIDE=1` to paint an ordinary place of the sphere. Without it the brush is
+at the pole, where the triangles are much smaller and one dab covers about 300,000 of them, five
+times as many as elsewhere.
 
-| Step | All | Longest |
+Measured on 2026-12-25 in the development profile, which optimizes the painting and sculpting
+crates fully and this one mostly, on a sphere of 4,995,224 faces with a 4096 x 4096 texture. The
+whole editor runs without a window, so uploading and drawing are not included. Old and new
+programs ran one after the other, while other programs used 27 to 38 % of the processor and the
+load was 10 to 25. One run each, so differences of a third mean nothing. Every pair is the time before and after pressing, entering and
+leaving were made faster. "Longest" is the longest single frame, "All" the time until the result
+is there.
+
+| Step | Side | Pole |
 | --- | --- | --- |
-| Displace the surface | 1,310 | 205 |
-| Change the amount | 303 | 264 |
-| A dab of height, as light and shade (median of 13) | 42 | 165 |
-| A dab of height, displaced (median of 20 and 17) | 33, 41 | 262, 267 |
-| Undo that stroke, displaced | 250 | 118 |
-| Enter Sculpt, displaced | 1,154 | 1,047 |
-| A dab of sculpting, with the height shown | 70 to 80 | 80 |
-| A dab of sculpting, without it | 68 to 73 | 73 |
-| Bake the height, as it is | 1,174 | 196 |
-| Undo the bake | 1,532 | 299 |
-| Bake it while sculpting | 509 | 329 |
-| Undo that bake | 500 | 499 |
+| Press the brush, height as light and shade | 593, now 40 | 404, now 211 |
+| Press the brush, displaced (two strokes) | 421 and 429, now 56 and 43 | 469 and 481, now 279 and 279 |
+| Longest frame of a stroke, light and shade | 72, now 60 | 152, now 304 |
+| Longest frame of a stroke, displaced | 49 and 58, now 47 and 45 | 242 and 244, now 294 and 293 |
+| Undo that stroke, displaced, longest | 201, now 28 | 108, now 119 |
+| Enter Sculpt, displaced, longest | 1,205, now 20 | 970, now 24 |
+| Enter Sculpt, displaced, all | 1,362, now 844 | 1,070, now 936 |
+| A dab of sculpting, with the height shown | 34 to 38, now 8 to 9 | 48 to 56, now 39 to 45 |
+| Leave Sculpt, longest | 3,098, now 84 | 2,620, now 71 |
+| Leave Sculpt, all | 4,312, now 3,800 | 3,668, now 4,216 |
 
-Frames of Sculpt in which nothing happens take 0.1. Pressing the brush takes 600 to 700 with this
-texture, whether displaced or not, and leaving Sculpt 4,303 with a longest frame of 3,094. The
-process never held more than 5.0 GB.
+The new numbers for leaving are from a later run of the finished state, while other programs
+used 49 and 39 % of the processor at a load of 19 to 27. That makes them look worse, not better.
+A second run at the side gave a longest frame of 82.
+
+During a stroke at the pole nothing became faster or slower. Four more pairs in alternation, at a
+load of 24 to 31, had longest frames of 235 to 414 before and 256 to 482 now as light and shade,
+and of 392 to 741 before and 377 to 698 now when displaced.
+
+Pressing the brush now costs as much as any other dab, because nothing is left to do for the
+press alone. At the pole that is most of 300 ms: the distances along the surface are worked out
+from triangle to triangle, each from the ones before it, so more threads do not help, and any
+shortcut would change the result.
+
+While an object of more than 20,000 faces enters or leaves Sculpt it stays as it was, and
+whatever is asked for meanwhile follows in order. Everything that needs the surface is made on a
+thread: its asset, the texture layout, the normal map and the displaced pieces.
+
+These still happen in one frame, with the longest frame in brackets: changing the amount (233 to
+365), baking while sculpting (277 to 388), undoing that (306 to 522), the first stroke with its
+storage (2,400 to 3,700) and changing the size of the texture (3,100 to 4,000). They were not
+part of this work, and old and new are equal within the noise. The process never held more than
+5.2 GB before and 4.6 GB now.
 
 ## Everything around a stroke
 
