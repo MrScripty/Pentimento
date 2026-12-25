@@ -1,5 +1,5 @@
 //! Words and numbers of lights, surroundings and the camera.
-use pentimento_ipc::{LightKind, SceneLightInfo, SurroundingsKind, ToneMapping};
+use pentimento_ipc::{LightKind, MediumKind, SceneLightInfo, SurroundingsKind, ToneMapping};
 
 /// Height in millimetres of a 35 mm film picture, which focal lengths refer to.
 const FILM: f32 = 24.0;
@@ -53,6 +53,14 @@ pub const SURROUNDINGS: [(SurroundingsKind, &str); 4] = [
     (SurroundingsKind::SoftBox, "Studio: soft box above"),
     (SurroundingsKind::Rim, "Studio: light from behind"),
 ];
+/// What can fill the scene, with none first.
+pub const MEDIUMS: [(Option<MediumKind>, &str); 5] = [
+    (None, "None"),
+    (Some(MediumKind::ClearWater), "Clear water"),
+    (Some(MediumKind::MurkyWater), "Murky water"),
+    (Some(MediumKind::Mist), "Mist"),
+    (Some(MediumKind::Dust), "Dust"),
+];
 pub const TONES: [(ToneMapping, &str); 6] = [
     (ToneMapping::Aces, "Colors: film (ACES)"),
     (ToneMapping::AgX, "Colors: soft film (AgX)"),
@@ -85,6 +93,7 @@ mod tests {
                 name,
                 selected: false,
                 light,
+                picture: None,
             }
         };
         let mut lights = vec![light(LightKind::Area, true, true); MOST_SHADOWED];

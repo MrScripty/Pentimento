@@ -1,5 +1,8 @@
 //! Lights and look through the commands of the interface, with save and open.
 
+mod light_patterns;
+mod medium;
+
 use super::*;
 use crate::import::tests::{Folder, material, named};
 use crate::project::tests::{editor, open, save};

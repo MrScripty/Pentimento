@@ -12,6 +12,7 @@ use pentimento_ipc::Turntable;
 mod camera;
 mod lights;
 mod material;
+mod medium;
 mod surroundings;
 
 /// What was chosen in this mode but has nothing to change yet.
@@ -50,8 +51,9 @@ pub(crate) fn show(
         Section::new("Surroundings").show(ui, |ui| hint(ui, "Waiting for the renderer."));
         return;
     };
-    lights::show(ui, look, &mut runtime.object, asks);
+    lights::show(ui, state, look, runtime, asks);
     surroundings::show(ui, state, look, runtime, asks);
+    medium::show(ui, look, asks);
     camera::show(ui, look, asks);
     camera::present(ui, state, look, runtime, asks);
 }

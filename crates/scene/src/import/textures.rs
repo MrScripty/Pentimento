@@ -160,6 +160,16 @@ fn decode(bytes: &[u8]) -> Option<RgbaImage> {
     Some(fit(pixels, reduced((width, height))))
 }
 
+/// Read an image that belongs to no model, with edges of at most this length.
+#[cfg(feature = "atmosphere")]
+pub(crate) fn read_picture(bytes: &[u8], most_edge: u32) -> Option<RgbaImage> {
+    let pixels = decode(bytes)?;
+    let (width, height) = pixels.dimensions();
+    let longest = width.max(height).max(most_edge);
+    let edge = |v: u32| (u64::from(v) * u64::from(most_edge) / u64::from(longest)).max(1) as u32;
+    Some(fit(pixels, (edge(width), edge(height))))
+}
+
 fn reduced((width, height): (u32, u32)) -> (u32, u32) {
     let longest = width.max(height);
     if longest <= MOST_EDGE {

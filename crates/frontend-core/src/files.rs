@@ -12,6 +12,7 @@ pub enum FileOperation {
     Export,
     Surroundings,
     Render,
+    LightPicture,
 }
 
 pub struct FileWords {
@@ -31,6 +32,8 @@ pub struct FileOptions {
     pub replace: bool,
     pub size: [u32; 2],
     pub transparent: bool,
+    /// The light that a picture is chosen for.
+    pub light: u32,
 }
 impl Default for FileOptions {
     fn default() -> Self {
@@ -40,6 +43,7 @@ impl Default for FileOptions {
             replace: false,
             size: [1920, 1080],
             transparent: false,
+            light: 0,
         }
     }
 }
@@ -87,7 +91,7 @@ impl DisplacedObjects {
 }
 
 impl FileOperation {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::New,
         Self::Save,
         Self::Open,
@@ -95,6 +99,7 @@ impl FileOperation {
         Self::Export,
         Self::Surroundings,
         Self::Render,
+        Self::LightPicture,
     ];
 
     /// The name that the renderer gives its receipt.
@@ -107,6 +112,7 @@ impl FileOperation {
             Self::Export => "Export",
             Self::Surroundings => "Surroundings",
             Self::Render => "Render",
+            Self::LightPicture => "LightPicture",
         }
     }
     pub fn named(name: &str) -> Option<Self> {
@@ -157,6 +163,12 @@ impl FileOperation {
                 "/home/me/studio.hdr",
                 "Light the scene with a picture of real surroundings. It is a .hdr or .exr file, twice as wide as it is high, and becomes part of the project.",
             ),
+            Self::LightPicture => words(
+                "Choose a picture for the light",
+                "Use",
+                "/home/me/leaves.png",
+                "The light shines through the picture, like a slide in a projector. It is a .png, .jpg, .webp, .tga or .bmp file and becomes part of the project.",
+            ),
             Self::Render => words(
                 "Save picture",
                 "Save",
@@ -176,6 +188,7 @@ impl FileOperation {
             Self::Export => Some(FileUse::ExportModel),
             Self::Surroundings => Some(FileUse::OpenPanorama),
             Self::Render => Some(FileUse::SavePicture),
+            Self::LightPicture => Some(FileUse::OpenLightPicture),
         }
     }
 
@@ -207,6 +220,10 @@ impl FileOperation {
                 replace,
             }),
             Self::Surroundings => UiToBevy::LookCommand(LookCommand::LoadSurroundings { path }),
+            Self::LightPicture => UiToBevy::LookCommand(LookCommand::LoadLightPicture {
+                id: options.light,
+                path,
+            }),
             Self::Render => UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
                 path,
                 width: options.size[0],

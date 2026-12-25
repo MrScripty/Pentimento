@@ -42,6 +42,14 @@ test('the tool catalog used by the browser tests matches the renderer', () => {
   assert.deepEqual(copy, sent, 'copy the ToolCatalog sample of contract_samples to tests/ui/fixtures/tool-catalog.json');
 });
 
+function assertMedium(medium, kind) {
+  assert.equal(medium.kind, kind);
+  if (kind === 'ClearWater') assertTuple(medium.color, 3, 'medium color');
+  else assert.equal(medium.color, null);
+  assertTuple(medium.tint, 3, 'medium tint');
+  for (const field of ['visibility', 'start', 'scattering', 'glow', 'shafts', 'specks', 'speck_size', 'drift']) assert.equal(typeof medium[field], 'number');
+}
+
 function assertBevyToUiMessage(message) {
   assert.equal(typeof message.type, 'string');
 
@@ -61,6 +69,11 @@ function assertBevyToUiMessage(message) {
       assert.equal(light.light.kind, 'Spot');
       assert.equal(light.light.temperature, null);
       assertTuple(light.light.color, 3, 'light color');
+      assert.equal(light.picture, 'leaves.png');
+      assert.equal(light.light.pattern.kind, 'Caustics');
+      for (const field of ['size', 'strength', 'sharpness', 'turn', 'drift']) assert.equal(typeof light.light.pattern[field], 'number');
+      assert.equal(light.light.pattern.repeat, false);
+      assertMedium(message.data.medium, 'ClearWater');
       assert.equal(message.data.surroundings.kind, 'Sky');
       assert.equal(message.data.view.tone, 'Aces');
       assert.equal(message.data.view.focus, null);
@@ -68,7 +81,7 @@ function assertBevyToUiMessage(message) {
       assert.equal(message.data.material.surface.edit, 7);
       assert.equal(message.data.material.surface.graph.links[0].input, 'surface');
       assert.deepEqual(message.data.turntable, { lights: false, seconds: 20 });
-      for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy']) assert.equal(typeof message.data[flag], 'boolean');
+      for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy', 'light_patterns']) assert.equal(typeof message.data[flag], 'boolean');
       return;
     }
     case 'DepthViewRejected':
@@ -243,7 +256,7 @@ function assertUiToBevyMessage(message) {
       return;
     case 'LookCommand':
       if (message.data === 'GetState') return;
-      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface)$/);
+      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
       if (message.data.SetSurface) {
         const { graph, edit } = message.data.SetSurface;
         assert.equal(typeof edit, 'number');
@@ -251,6 +264,9 @@ function assertUiToBevyMessage(message) {
       }
       if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
       if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
+      if (message.data.SetMedium) assertMedium(message.data.SetMedium, 'Mist');
+      if (message.data.StartMedium) assert.equal(message.data.StartMedium, 'Dust');
+      if (message.data.LoadLightPicture) assert.deepEqual(message.data.LoadLightPicture, { id: 1, path: '/tmp/leaves.png' });
       return;
     case 'ChooseFile':
       for (const field of ['purpose', 'current']) assert.equal(typeof message.data[field], 'string');

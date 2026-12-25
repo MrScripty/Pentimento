@@ -9,7 +9,7 @@
 //! 16-bit floating point, before the tone curve and without a limit at white, which is
 //! what a grade in another program starts from.
 
-use super::{Ground, SceneLook, area_shadows, surroundings, tell, view};
+use super::{Ground, SceneLook, area_shadows, light_pattern, medium, surroundings, tell, view};
 use crate::{MainCamera, OrbitCamera};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, RenderTarget};
@@ -206,6 +206,7 @@ fn start(
     };
     let look = world.resource::<SceneLook>().clone();
     let view = &look.view;
+    let medium = medium::Before::of(world);
     type Main<'a> = (
         &'a Transform,
         &'a OrbitCamera,
@@ -261,6 +262,9 @@ fn start(
     }
     if let Some(shading) = shading {
         camera.insert(shading);
+    }
+    if let Some(medium) = medium {
+        camera.insert(medium);
     }
     if let Some(bloom) = view::bloom(view) {
         camera.insert(bloom);
@@ -341,6 +345,7 @@ fn advance(world: &mut World) {
     let prepared = world.resource::<Prepared>().now()
         && surrounded
         && area_shadows::ready_for_picture(world)
+        && light_pattern::ready_for_picture(world)
         && !crate::edit_mode::is_between(world);
     let mut task = world.resource_mut::<Task>();
     if task.since.elapsed() > LONGEST_WAIT {

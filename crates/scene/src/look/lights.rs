@@ -1,11 +1,13 @@
 //! Lights that the user places, moves and changes like objects.
 
+use super::light_pattern::{self, Slide};
 use super::{SceneLook, object_mode};
 use crate::{GizmoState, MainCamera, Selected};
 use bevy::light::RectLight;
 use bevy::prelude::*;
 use pentimento_ipc::{LightKind, LightSettings};
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 /// Dimmest light in lux that still matters, which bounds how far a light reaches.
 const DIMMEST: f32 = 0.5;
@@ -17,6 +19,9 @@ const SIGN: f32 = 0.022;
 pub(crate) struct SceneLight {
     pub id: u32,
     pub settings: LightSettings,
+    /// The picture that was chosen for its pattern. It stays with the light while
+    /// another pattern is shown.
+    pub slide: Option<Arc<Slide>>,
 }
 
 impl SceneLight {
@@ -54,7 +59,8 @@ pub(super) fn validate(light: &LightSettings) -> Result<(), String> {
         && light.size.iter().all(|v| (0.01..=100.0).contains(v));
     valid
         .then_some(())
-        .ok_or("These light values are not possible.".into())
+        .ok_or("These light values are not possible.".to_owned())?;
+    light_pattern::validate(light)
 }
 
 pub(super) fn name(kind: LightKind) -> &'static str {
@@ -240,6 +246,7 @@ pub(super) fn beside_camera(orbit: &crate::OrbitCamera, camera: &Transform) -> T
 pub(super) fn spawn(
     world: &mut World,
     settings: LightSettings,
+    slide: Option<Arc<Slide>>,
     name: String,
     place: Transform,
 ) -> Entity {
@@ -249,7 +256,15 @@ pub(super) fn spawn(
     let id = 1 + lights.iter(world).map(|(l, _)| l.id).max().unwrap_or(0);
     let selectable = SceneLight::selection_id(id);
     let entity = world
-        .spawn((SceneLight { id, settings }, Name::new(name), place))
+        .spawn((
+            SceneLight {
+                id,
+                settings,
+                slide,
+            },
+            Name::new(name),
+            place,
+        ))
         .id();
     crate::selection::register(world, entity, selectable, false);
     entity

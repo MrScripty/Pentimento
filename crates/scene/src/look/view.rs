@@ -96,6 +96,11 @@ fn follow_focus(
     }
 }
 
+/// Whether a canvas is painted, on which paint has to match its swatch.
+pub(super) fn exact_colors(paint: Option<&PaintMode>) -> bool {
+    paint.is_some_and(|paint| paint.active && paint.target == pentimento_ipc::PaintTarget::Canvas)
+}
+
 /// Film-like tone mapping darkens and desaturates, so paint would not match its
 /// swatch. It is off while painting on a canvas, which shows colours unlit.
 fn show_tones(
@@ -103,9 +108,7 @@ fn show_tones(
     paint: Option<Res<PaintMode>>,
     mut cameras: Query<&mut Tonemapping, With<MainCamera>>,
 ) {
-    let exact = paint
-        .is_some_and(|paint| paint.active && paint.target == pentimento_ipc::PaintTarget::Canvas);
-    let wanted = match exact {
+    let wanted = match exact_colors(paint.as_deref()) {
         true => Tonemapping::None,
         false => tones(&look.view),
     };

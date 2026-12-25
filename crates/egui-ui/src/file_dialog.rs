@@ -60,6 +60,15 @@ impl FileDialog {
         });
     }
 
+    /// Opens the dialog for a picture that a light shines through.
+    pub(crate) fn ask_picture_of(light: u32, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime) {
+        let open = runtime.file_dialog.is_some();
+        Self::ask(FileOperation::LightPicture, state, runtime);
+        if let Some(dialog) = runtime.file_dialog.as_mut().filter(|_| !open) {
+            dialog.options.light = light;
+        }
+    }
+
     fn ready(&self, state: &EguiUiSnapshot) -> bool {
         let idle = self.pending.is_none() && self.choosing.is_none();
         idle && state.project.available && !state.project.active

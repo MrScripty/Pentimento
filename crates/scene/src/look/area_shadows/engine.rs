@@ -1,9 +1,10 @@
-//! Adds the shadows to the engine's own shaders.
+//! Adds shadows of area lights and patterns of other lights to the engine's shaders.
 //!
 //! The engine lights all materials with one library of shaders, in which area lights
 //! have no place for a shadow. It is changed here, when it was read and before anything
 //! is made of it. So neither the engine nor any material needs a version of its own.
 
+use crate::look::{light_pattern, medium};
 use bevy::prelude::*;
 use bevy::shader::{Shader, Source};
 
@@ -80,24 +81,99 @@ const CHANGES: [Change; 2] = [
         transmitted_light += transmitted_light_contrib * area_transmitted;
 ",
             ),
+            // Transparent objects go through water or air by themselves.
+            (
+                "    var output_color = input_color;\n",
+                "    var output_color = input_color;
+    @if(CLUSTERED_DECALS_ARE_USABLE) {
+        output_color = medium_over(
+            output_color,
+            pbr_input.material.flags,
+            pbr_input.world_position.xyz,
+        );
+    }
+",
+            ),
         ],
-        more: lookup,
+        more: || lookup() + &medium::over(),
     },
-    // Its tables may lie in the corner of a larger texture.
     Change {
         file: "bevy_pbr/render/pbr_lighting.wesl",
-        texts: &[(
-            "    let LUT_SCALE = 63.0 / 64.0;
+        texts: &[
+            // Its tables may lie in the corner of a larger texture.
+            (
+                "    let LUT_SCALE = 63.0 / 64.0;
     let LUT_BIAS  =  0.5 / 64.0;
 ",
-            "    let LUT_SIZE = f32(textureDimensions(view_bindings::area_light_luts).x);
+                "    let LUT_SIZE = f32(textureDimensions(view_bindings::area_light_luts).x);
     let LUT_SCALE = 63.0 / LUT_SIZE;
     let LUT_BIAS  =  0.5 / LUT_SIZE;
 ",
-        )],
-        more: String::new,
+            ),
+            // Spot and sun lights shine through patterns of our own.
+            (SPOT_TEXTURE, SPOT_PATTERN),
+            (SUN_TEXTURE, SUN_PATTERN),
+        ],
+        more: || light_pattern::shader() + &medium::sunlight(),
     },
 ];
+
+/// How the engine reads the texture of a spot light.
+const SPOT_TEXTURE: &str = "    var texture_sample = 1f;
+
+@if(LIGHT_TEXTURES)
+    if (*light).decal_index != 0xFFFFFFFFu {
+        let local_position = (view_bindings::clustered_decals.decals[(*light).decal_index].local_from_world *
+            vec4((*input).P, 1.0)).xyz;
+        if local_position.z < 0.0 {
+            let decal_uv = (local_position.xy / (local_position.z * (*light).spot_light_tan_angle)) * vec2(-0.5, 0.5) + 0.5;
+            let image_index = view_bindings::clustered_decals.decals[(*light).decal_index].base_color_texture_index;
+
+            texture_sample = textureSampleLevel(
+                view_bindings::clustered_decal_textures[image_index],
+                view_bindings::clustered_decal_sampler,
+                decal_uv,
+                0.0
+            ).r;
+        }
+    }
+";
+const SPOT_PATTERN: &str = "    var texture_sample = vec3<f32>(1.0);
+    @if(LIGHT_TEXTURES) {
+        texture_sample = light_pattern((*light).decal_index, (*input).P, (*input).layers[LAYER_BASE].N);
+    }
+";
+/// How the engine reads the texture of a directional light.
+const SUN_TEXTURE: &str = "    var texture_sample = 1f;
+
+@if(LIGHT_TEXTURES)
+    if (*light).decal_index != 0xFFFFFFFFu {
+        let local_position = (view_bindings::clustered_decals.decals[(*light).decal_index].local_from_world *
+            vec4((*input).P, 1.0)).xyz;
+        let decal_uv = local_position.xy * vec2(-0.5, 0.5) + 0.5;
+
+        // if tiled or within tile
+        if (view_bindings::clustered_decals.decals[(*light).decal_index].tag != 0u)
+                || all(clamp(decal_uv, vec2(0.0), vec2(1.0)) == decal_uv)
+        {
+            let image_index = view_bindings::clustered_decals.decals[(*light).decal_index].base_color_texture_index;
+
+            texture_sample = textureSampleLevel(
+                view_bindings::clustered_decal_textures[image_index],
+                view_bindings::clustered_decal_sampler,
+                decal_uv - floor(decal_uv),
+                0.0
+            ).r;
+        } else {
+            texture_sample = 0f;
+        }
+    }
+";
+const SUN_PATTERN: &str = "    var texture_sample = vec3<f32>(1.0);
+    @if(LIGHT_TEXTURES) {
+        texture_sample = light_pattern((*light).decal_index, (*input).P, N);
+    }
+";
 
 /// A file of this folder, which tests may read anew to try changes.
 fn text(name: &str, built_in: &str) -> String {
@@ -149,9 +225,9 @@ fn changed(change: &Change, source: &str) -> Option<String> {
     Some(source + &(change.more)())
 }
 
-/// Whether the engine's shaders know shadows of area lights.
+/// Whether the engine's shaders know shadows of area lights and patterns of others.
 #[derive(Resource, Default)]
-pub(super) struct Shaders {
+pub(crate) struct Shaders {
     ready: [bool; CHANGES.len()],
 }
 
@@ -167,7 +243,7 @@ pub(super) fn change_shaders(
     mut shaders: ResMut<Assets<Shader>>,
     mut done: ResMut<Shaders>,
 ) {
-    let missing = "Area lights have no shadows";
+    let missing = "Area lights have no shadows and lights no patterns";
     apply(
         &CHANGES,
         &mut arrived,

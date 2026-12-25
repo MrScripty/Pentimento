@@ -11,6 +11,7 @@
         Open: { title: 'Open project', action: 'Open', example: '/home/me/artwork.pentimento', about: 'Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.' },
         Import: { title: 'Import model', action: 'Import', example: '/home/me/chair.glb', about: 'Add the objects of a glTF, OBJ, STL or PLY file to the scene, with their materials and textures.' },
         Surroundings: { title: 'Choose a panorama', action: 'Use', example: '/home/me/studio.hdr', about: 'Light the scene with a picture of real surroundings. It is a .hdr or .exr file, twice as wide as it is high, and becomes part of the project.' },
+        LightPicture: { title: 'Choose a picture for the light', action: 'Use', example: '/home/me/leaves.png', about: 'The light shines through the picture, like a slide in a projector. It is a .png, .jpg, .webp, .tga or .bmp file and becomes part of the project.' },
         Render: { title: 'Save picture', action: 'Save', example: '/home/me/chair.png', about: 'Save what the camera sees, without handles and signs of lights. A .png file looks as it does here; an .exr file holds the light itself in 16-bit floating point, before the tone curve, for grading.' },
         Export: { title: 'Export model', action: 'Export', example: '/home/me/chair.glb', about: 'Write objects as they look now. A .glb file holds everything; .obj is written with a material file and images beside it.' },
     };
@@ -18,6 +19,7 @@
     let text = $derived(texts[operation]);
     // Freeze the owner at confirmation creation; later state receipts cannot retarget it.
     let generation="";
+    let light=0;
     let path=$state('');
     let selectedOnly=$state(false);
     /** Objects displaced by their painted height, among all that are exported and the selected ones. */
@@ -41,6 +43,7 @@
     onMount(()=>{
         const previous=document.activeElement;
         generation=project.generation;
+        light=files.light;
         if(operation==='Save'||operation==='Open')path=project.path ?? '';
         if(operation==='New')dialog.querySelector<HTMLButtonElement>('button')?.focus();else input?.focus();
         const unsubscribe=bridge.subscribe(message=>{
@@ -95,6 +98,7 @@
         else if(operation==='Save')bridge.projectCommand(over?{SaveOver:{path:file}}:{Save:{path:file}});
         else if(operation==='Import')bridge.modelCommand({Import:{path:file}});
         else if(operation==='Surroundings')bridge.lookCommand({LoadSurroundings:{path:file}});
+        else if(operation==='LightPicture')bridge.lookCommand({LoadLightPicture:{id:light,path:file}});
         else if(operation==='Render')bridge.lookCommand({SavePicture:{path:file,width,height,transparent,replace:replace||over}});
         else bridge.modelCommand({Export:{path:file,selected_only:selectedOnly,replace:replace||over,own_geometry:ownGeometry}});
     }

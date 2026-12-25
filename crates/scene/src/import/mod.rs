@@ -28,6 +28,10 @@ use surface::Surface;
 use textures::Texture;
 
 pub(crate) use place::import;
+#[cfg(feature = "atmosphere")]
+pub(crate) use textures::read_picture;
+#[cfg(all(test, feature = "atmosphere"))]
+pub(crate) use textures::tests::png;
 
 /// Most triangles, and most vertices, of a model. More could not be numbered with 32
 /// bits. Long before that the memory decides, see [`room_for`].
