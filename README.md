@@ -1,6 +1,6 @@
 # Pentimento
 
-**Sculpt it, paint it and light it in one place.** Pentimento is a free 3D art studio for Linux, open source under the permissive [MIT license](LICENSE): use it, change it and build on it, also in commercial work.
+**Sculpt it, paint it and light it in one place.** Pentimento is a free 3D art studio for Linux, open source under the permissive [Apache 2.0 license](LICENSE): use it, change it and build on it, also in commercial work.
 
 ![An octopus on a mossy rock in a reef, painting blue rings on its own skin, with a crab in front of it](docs/images/octopus.jpg)
 
@@ -85,4 +85,4 @@ Good places to start reading: [architecture](docs/adr/ADR-001-active-frontends-a
 
 ## License
 
-[MIT](LICENSE). Vendored libraries and fonts keep their [own licenses and notices](vendor/README.md).
+[Apache 2.0](LICENSE). Vendored libraries and fonts keep their [own licenses and notices](vendor/README.md).
