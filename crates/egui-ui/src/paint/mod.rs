@@ -21,7 +21,7 @@ mod material;
 mod operations;
 mod options;
 
-pub(crate) use options::{WIDE, current_tool, mirror_line, narrow, show as options};
+pub(crate) use options::{current_tool, mirror_line, narrow, show as options, wide};
 
 /// What is open or being typed while painting.
 #[derive(Default)]

@@ -15,7 +15,6 @@ use pentimento_ipc::{
     ColorSampleSource, PaintCommand, PaintFillArea, PaintFillSettings, PaintTarget, PaintTool,
 };
 
-pub(crate) const WIDE: f32 = 142.0;
 const NAME: f32 = 74.0;
 
 /// The mark and, on wide windows, the name of the current tool.
@@ -28,6 +27,11 @@ pub(crate) fn current_tool(ui: &mut Ui, icon: &str, label: &str) {
         title(ui, label);
         ui.add_space((start - ui.cursor().left()).max(0.0));
     }
+}
+/// The width of a slider among the options: smaller where the window has less room.
+pub(crate) fn wide(ui: &Ui) -> f32 {
+    let missing = 1440.0 - ui.ctx().content_rect().width();
+    142.0 - (missing / 5.0).clamp(0.0, 42.0)
 }
 pub(crate) fn narrow(ui: &Ui) -> bool {
     ui.ctx().content_rect().width() <= 1350.0
@@ -78,7 +82,7 @@ fn controls(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
 
     let percent = |ui: &mut Ui, label: &str, value: f32, least: f32, hint: &str| {
         let slider = Slider::new(label, value * 100.0, Range::new(least, 100.0, 1.0));
-        let asked = slider.unit("%").hint(hint).width(WIDE).show(ui);
+        let asked = slider.unit("%").hint(hint).width(wide(ui)).show(ui);
         asked.map(|v| v / 100.0)
     };
     let (strokes, lays) = (tool.is_brush(), tool.uses_color());
@@ -88,7 +92,7 @@ fn controls(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
         let slider = Slider::new("Size", brush.size, Range::new(1.0, 512.0, step).power(2.5))
             .unit(if on_object { "cm" } else { "px" })
             .hint("Width of the brush. [ and ] change it too.");
-        if let Some(size) = slider.width(WIDE).show(ui) {
+        if let Some(size) = slider.width(wide(ui)).show(ui) {
             asks.paint(PaintCommand::SetBrushSize { size });
         }
     }
@@ -133,7 +137,7 @@ fn controls(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
             .map(|m| Entry::new(m.mode, &*m.label))
             .collect();
         let blending = Dropdown::new("Brush blending")
-            .width(WIDE)
+            .width(wide(ui))
             .hint("How new paint mixes with what is there.");
         if let Some(mode) = blending.show(ui, Some(tools.blend), &modes) {
             asks.paint(PaintCommand::SetBrushBlend { mode });
@@ -174,7 +178,7 @@ fn fill(
         .filter(|a| on_object || a.on_canvas)
         .map(|a| Entry::new(a.area, &*a.label))
         .collect();
-    let menu = Dropdown::new("Fill area").width(WIDE);
+    let menu = Dropdown::new("Fill area").width(wide(ui));
     new.area = menu.show(ui, Some(old.area), &areas).unwrap_or(old.area);
     if old.area == PaintFillArea::Similar {
         let slider = Slider::new(
@@ -182,7 +186,7 @@ fn fill(
             old.tolerance * 100.0,
             Range::new(0.0, 100.0, 1.0),
         );
-        if let Some(tolerance) = slider.unit("%").width(WIDE).show(ui) {
+        if let Some(tolerance) = slider.unit("%").width(wide(ui)).show(ui) {
             new.tolerance = tolerance / 100.0;
         }
         let all = check(ui, "Judge all layers", old.sample_all, "");

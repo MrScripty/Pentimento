@@ -3674,6 +3674,7 @@ fn egui_snapshot(f: &mut Fixture) -> pentimento_egui_ui::EguiUiSnapshot {
     }
     snapshot
 }
+const EGUI_WINDOW: [f32; 2] = [1000., 1800.];
 fn egui_frame(
     context: &pentimento_egui_ui::egui::Context,
     snapshot: &mut pentimento_egui_ui::EguiUiSnapshot,
@@ -3686,7 +3687,7 @@ fn egui_frame(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1000., 1800.),
+                EGUI_WINDOW.into(),
             )),
             events,
             ..default()
@@ -3718,8 +3719,11 @@ fn egui_control(
         .nodes
         .iter()
         .map(|(_, node)| node)
-        .filter(|node| node.label() == Some(name) && node.role() != Role::Label);
-    let bounds = found.next().and_then(|node| node.bounds());
+        .filter(|node| node.label() == Some(name) && node.role() != Role::Label)
+        .filter_map(|node| node.bounds())
+        // The options along the top go on beyond a small window.
+        .filter(|bounds| bounds.x1 <= EGUI_WINDOW[0] as f64);
+    let bounds = found.next();
     let bounds = bounds.unwrap_or_else(|| panic!("missing egui widget: {name}"));
     let middle = [(bounds.x0 + bounds.x1) / 2., (bounds.y0 + bounds.y1) / 2.];
     egui::pos2(middle[0] as f32, middle[1] as f32)
@@ -3765,6 +3769,17 @@ fn egui_click(
     crate::render::dispatch_ui_commands(f.app.world_mut(), commands);
     f.settle();
 }
+/// Chooses an entry of the Edit menu.
+fn egui_menu(
+    f: &mut Fixture,
+    context: &pentimento_egui_ui::egui::Context,
+    snapshot: &mut pentimento_egui_ui::EguiUiSnapshot,
+    runtime: &mut pentimento_egui_ui::EguiUiRuntime,
+    entry: &str,
+) {
+    egui_click(f, context, snapshot, runtime, "Edit");
+    egui_click(f, context, snapshot, runtime, entry);
+}
 #[test]
 fn egui_widgets_restore_real_directuv_pixels_and_redo_via_shared_backend() {
     let mut f = Fixture::new();
@@ -3782,11 +3797,11 @@ fn egui_widgets_restore_real_directuv_pixels_and_redo_via_shared_backend() {
     ctx.all_styles_mut(|s| s.animation_time = 0.);
     let mut runtime = pentimento_egui_ui::EguiUiRuntime::default();
     let mut snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert!(same(&before, &f.raw()));
     assert_eq!(counts(&f), (0, 1));
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert!(same(&accepted, &f.raw()));
     assert_eq!(counts(&f), (1, 0));
 }
@@ -3848,10 +3863,10 @@ fn egui_hex_color_reaches_real_directuv_stroke_and_history_restores_pixels() {
     let painted = f.image();
     assert_ne!(painted, before, "must paint real mesh image pixels");
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert_eq!(f.image(), before);
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert_eq!(f.image(), painted);
     assert_eq!(counts(&f), (1, 0));
 }
@@ -3873,11 +3888,11 @@ fn egui_uv_mask_controls_roundtrip_actual_document_and_composited_image() {
     assert!(masked.layers[0].mask.is_some());
     let pixels_masked = f.image();
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     assert_eq!(f.layers(), before);
     assert_eq!(f.image(), pixels_before);
     snapshot = egui_snapshot(&mut f);
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Redo");
     assert_eq!(f.layers(), masked);
     assert_eq!(f.image(), pixels_masked);
     snapshot = egui_snapshot(&mut f);
@@ -3951,7 +3966,7 @@ fn egui_sculpt_settings_during_active_stroke_preserve_cancel_and_history_ownersh
     let mut snapshot = egui_snapshot(&mut f);
     assert!(snapshot.sculpt_history.active);
     // The panels lock during a stroke; commands from elsewhere still arrive.
-    egui_click(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
+    egui_menu(&mut f, &ctx, &mut snapshot, &mut runtime, "Undo");
     let sculpt = |f: &mut Fixture, command| {
         crate::render::dispatch_ui_commands(f.app.world_mut(), [UiToBevy::SculptCommand(command)]);
         f.settle();

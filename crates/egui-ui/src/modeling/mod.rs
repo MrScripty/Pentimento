@@ -4,7 +4,7 @@ use crate::{
     app::{Tool, spring, tool_strip},
     asks::Asks,
     egui::{self, Sense, Ui, WidgetInfo, WidgetType},
-    paint::{WIDE, current_tool},
+    paint::{current_tool, wide},
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::{EDGE, HOVER, MUTED, RAISED, TEXT, font},
     toolbar,
@@ -66,7 +66,7 @@ pub(crate) fn options(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
     let range = Range::new(0.0, 10.0, 0.01).power(3.0);
     let soft = Slider::new("Soft radius", modeling.soft_radius, range)
         .hint("How far around the selection the surface follows when you move, rotate or scale. O switches it, and scrolling changes it while you drag.");
-    if let Some(radius) = soft.width(WIDE).show(ui) {
+    if let Some(radius) = soft.width(wide(ui)).show(ui) {
         asks.modeling(ModelingCommand::SetSoftRadius(radius));
     }
     if let Some(running) = &modeling.running {

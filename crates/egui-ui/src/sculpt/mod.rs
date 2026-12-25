@@ -4,7 +4,7 @@ use crate::{
     asks::Asks,
     brushes,
     egui::{self, Ui},
-    paint::{WIDE, current_tool, mirror_line, narrow},
+    paint::{current_tool, mirror_line, narrow, wide},
     state::{EguiUiRuntime, EguiUiSnapshot},
     toolbar,
     widgets::{
@@ -96,12 +96,12 @@ pub(crate) fn options(
             let range = Range::new(0.01, 10.0, 0.01).power(3.0);
             let radius = Slider::new("Radius", brush.radius, range)
                 .hint("In the units of the mesh. F, then move, sets it on the surface.");
-            if let Some(radius) = radius.width(WIDE).show(ui) {
+            if let Some(radius) = radius.width(wide(ui)).show(ui) {
                 asks.sculpt(SculptCommand::SetRadius { radius });
             }
             let percent = |ui: &mut Ui, label: &str, value: f32, hint: &str| {
                 let slider = Slider::new(label, value * 100.0, Range::new(0.0, 100.0, 1.0));
-                let asked = slider.unit("%").hint(hint).width(WIDE).show(ui);
+                let asked = slider.unit("%").hint(hint).width(wide(ui)).show(ui);
                 asked.map(|v| v / 100.0)
             };
             let about = "Shift F, then move, sets it on the surface.";
