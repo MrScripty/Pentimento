@@ -1,6 +1,6 @@
 # Pentimento
 
-**Sculpt it, paint it and light it in one place.** Pentimento is an open-source 3D art studio for Linux, built in Rust on [Bevy](https://bevyengine.org).
+**Sculpt it, paint it and light it in one place.** Pentimento is a free 3D art studio for Linux, open source under the permissive [MIT license](LICENSE): use it, change it and build on it, also in commercial work.
 
 ![An octopus on a mossy rock in a reef, painting blue rings on its own skin, with a crab in front of it](docs/images/octopus.jpg)
 
@@ -76,7 +76,7 @@ The interface comes in four versions that share one engine:
 
 | Where | What |
 | --- | --- |
-| [`crates/scene`](crates/scene) | The Bevy scene: modes, tools, lights, files |
+| [`crates/scene`](crates/scene) | The scene, on the [Bevy](https://bevyengine.org) engine: modes, tools, lights, files |
 | [`crates/painting`](crates/painting), [`crates/sculpting`](crates/sculpting) | The paint, material and sculpt engines |
 | [`crates/ipc`](crates/ipc) | The messages between engine and interfaces |
 | [`ui`](ui) | The Svelte interface |
