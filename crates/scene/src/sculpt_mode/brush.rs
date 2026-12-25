@@ -389,6 +389,17 @@ fn update_pipeline(world: &mut World, configure: fn(&SculptState, &mut Sculpting
 }
 
 pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
+    let is_for_surface = matches!(
+        command,
+        SculptCommand::Undo
+            | SculptCommand::Redo
+            | SculptCommand::Operation { .. }
+            | SculptCommand::Flow { .. }
+            | SculptCommand::Level { .. }
+    );
+    if is_for_surface && super::passage::holds(world, command) {
+        return;
+    }
     let Some(mut state) = world.get_resource_mut::<SculptState>() else {
         return;
     };

@@ -5,6 +5,8 @@
 #[cfg(feature = "sculpting")]
 mod bake;
 mod display;
+#[cfg(all(test, feature = "sculpting", feature = "atmosphere"))]
+mod passage_tests;
 #[cfg(all(test, feature = "sculpting"))]
 mod picture_tests;
 #[cfg(all(test, feature = "sculpting", feature = "atmosphere"))]
@@ -14,7 +16,11 @@ mod tests;
 pub(crate) use bake::Baked;
 #[cfg(feature = "sculpting")]
 pub(crate) use bake::PutAway;
-pub(crate) use display::{Displaced, HeightPiece, raycast, seen, seen_above, show_displaced};
+pub(crate) use display::{
+    Displaced, Editors, HeightPiece, raycast, seen, seen_above, show_displaced,
+};
+#[cfg(feature = "sculpting")]
+pub(crate) use display::{Made, show_made};
 
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::MeshPaintingResource;

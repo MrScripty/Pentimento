@@ -45,9 +45,34 @@ impl HeightMap {
         let bands = threads::in_order(threads, jobs, |band| {
             let y = band as u32 * BAND;
             let region = (0, y, width, BAND.min(height - y));
-            document.height_region(active, stroke, region).values
+            let values = document.height_region(active, stroke, region).values;
+            let most = furthest(&values);
+            (values, most)
         });
-        Self::new((width, height), bands.concat())
+        let most = bands.iter().fold(0.0, |most: f32, band| most.max(band.1));
+        let bands: Vec<_> = bands.into_iter().map(|band| band.0).collect();
+        Self {
+            size: (width, height),
+            heights: Heights {
+                region: (0, 0, width, height),
+                values: bands.concat(),
+            },
+            most,
+        }
+    }
+
+    /// Heights of a rectangle inside the texture.
+    pub fn region(&self, region: Rectangle) -> Heights {
+        let (x, y, width, height) = region;
+        let across = self.size.0 as usize;
+        let rows = (y as usize..(y + height) as usize).flat_map(|row| {
+            let start = row * across + x as usize;
+            &self.heights.values[start..start + width as usize]
+        });
+        Heights {
+            region,
+            values: rows.copied().collect(),
+        }
     }
 
     pub fn size(&self) -> (u32, u32) {

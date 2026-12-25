@@ -15,8 +15,8 @@ use pentimento_ipc::{
 use std::collections::HashMap;
 
 /// Front of the object, and how far a stroke of these tests raises it.
-const FRONT: f32 = 0.75;
-const RAISED: f32 = 0.1;
+pub(super) const FRONT: f32 = 0.75;
+pub(super) const RAISED: f32 = 0.1;
 const RED: [u8; 4] = [255, 0, 0, 255];
 const WHITE: [u8; 4] = [255; 4];
 
@@ -33,7 +33,7 @@ fn studio(mesh: Option<Mesh>) -> Studio {
 }
 
 /// A ball that is closed to the last bit. Its seam and its poles are not as they come.
-fn ball(sectors: u32) -> Mesh {
+pub(super) fn ball(sectors: u32) -> Mesh {
     let mut mesh = Sphere::new(FRONT).mesh().uv(sectors, sectors / 2);
     let Some(VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute_mut(Mesh::ATTRIBUTE_POSITION)
@@ -49,7 +49,7 @@ fn ball(sectors: u32) -> Mesh {
 }
 
 /// A red stroke across the middle of the front, ten centimetres high.
-fn paint(s: &mut Studio) {
+pub(super) fn paint(s: &mut Studio) {
     enter(s, EditMode::Paint);
     s.paint(PaintCommand::SetBrushSize { size: 30. });
     s.paint(PaintCommand::SetBrushHardness { hardness: 1. });
@@ -65,19 +65,19 @@ fn paint(s: &mut Studio) {
     s.drag(500.);
 }
 
-fn painted(mesh: Option<Mesh>) -> Studio {
+pub(super) fn painted(mesh: Option<Mesh>) -> Studio {
     let mut s = studio(mesh);
     paint(&mut s);
     s
 }
 
-fn enter(s: &mut Studio, mode: EditMode) {
+pub(super) fn enter(s: &mut Studio, mode: EditMode) {
     s.send(UiToBevy::SetEditMode { mode });
     s.settle();
 }
 
 /// What the last command was refused with.
-fn refusal(s: &mut Studio, command: PaintedHeightCommand) -> Option<String> {
+pub(super) fn refusal(s: &mut Studio, command: PaintedHeightCommand) -> Option<String> {
     let outbound = |s: &mut Studio| {
         let mut outbound = s.app.world_mut().resource_mut::<OutboundUiMessages>();
         outbound.drain()
@@ -91,32 +91,33 @@ fn refusal(s: &mut Studio, command: PaintedHeightCommand) -> Option<String> {
     })
 }
 
-fn send(s: &mut Studio, command: PaintedHeightCommand) {
+pub(super) fn send(s: &mut Studio, command: PaintedHeightCommand) {
     assert_eq!(refusal(s, command), None, "{command:?}");
 }
 
 /// Run until nothing is being worked out, with a bound on the time.
-fn finish(s: &mut Studio) {
+pub(super) fn finish(s: &mut Studio) {
     let started = std::time::Instant::now();
-    s.settle();
-    while {
+    // The end of one work can begin another in the frames after it.
+    let mut quiet = 0;
+    while quiet < 4 {
         s.app.update();
         let world = s.app.world();
         let displaced = world.get::<Displaced>(s.cube);
         let data = world.resource::<SculptingData>();
         let id = world.get::<PaintableMesh>(s.cube).map(|p| p.mesh_id);
-        bake::busy(world, s.cube).is_some()
+        let busy = bake::busy(world, s.cube).is_some()
+            || crate::sculpt_mode::is_changing(world)
             || displaced.is_some_and(Displaced::is_making)
             || data.height.is_working()
-            || id.is_some_and(|id| crate::live_layers::settled(world, id, |_, _| true).is_err())
-    } {
+            || id.is_some_and(|id| crate::live_layers::settled(world, id, |_, _| true).is_err());
+        quiet = if busy { 0 } else { quiet + 1 };
         assert!(started.elapsed().as_secs() < 120, "it hangs");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(busy.into()));
     }
-    s.settle();
 }
 
-fn view(view: PaintedHeightView, amount: f32) -> PaintedHeightCommand {
+pub(super) fn view(view: PaintedHeightView, amount: f32) -> PaintedHeightCommand {
     PaintedHeightCommand::Set(PaintedHeightSettings {
         view,
         amount,
@@ -125,7 +126,7 @@ fn view(view: PaintedHeightView, amount: f32) -> PaintedHeightCommand {
 }
 
 /// Triangles on screen, whoever shows them.
-fn seen_triangles(s: &mut Studio) -> Vec<[Vec3; 3]> {
+pub(super) fn seen_triangles(s: &mut Studio) -> Vec<[Vec3; 3]> {
     let cube = s.cube;
     let world = s.app.world_mut();
     let mut pieces = world.query_filtered::<&Mesh3d, With<HeightPiece>>();
@@ -151,7 +152,7 @@ fn triangles_of(mesh: &Mesh) -> Vec<[Vec3; 3]> {
 }
 
 /// Every edge has a neighbour that runs the other way between exactly the same places.
-fn assert_closed(triangles: &[[Vec3; 3]]) {
+pub(super) fn assert_closed(triangles: &[[Vec3; 3]]) {
     let mut edges: HashMap<[[u32; 3]; 2], i32> = HashMap::new();
     // Zero has two signs.
     let key = |at: Vec3| (at + 0.0).to_array().map(|v| (v + 0.0).to_bits());
@@ -169,7 +170,7 @@ fn assert_closed(triangles: &[[Vec3; 3]]) {
 }
 
 /// How far the surface reaches to the front in the middle of the stroke.
-fn front(triangles: &[[Vec3; 3]]) -> f32 {
+pub(super) fn front(triangles: &[[Vec3; 3]]) -> f32 {
     depths(triangles).fold(f32::NEG_INFINITY, f32::max)
 }
 
@@ -191,17 +192,17 @@ fn seen_front(s: &mut Studio) -> f32 {
 }
 
 /// The object's own geometry, as files hold it.
-fn own(s: &Studio) -> Vec<[Vec3; 3]> {
+pub(super) fn own(s: &Studio) -> Vec<[Vec3; 3]> {
     let world = s.app.world();
     let mesh = &world.get::<Mesh3d>(s.cube).unwrap().0;
     triangles_of(world.resource::<Assets<Mesh>>().get(mesh).unwrap())
 }
 
-fn assert_near(value: f32, wanted: f32) {
+pub(super) fn assert_near(value: f32, wanted: f32) {
     assert!((value - wanted).abs() < 2e-3, "{value} instead of {wanted}");
 }
 
-fn height_left(s: &Studio) -> bool {
+pub(super) fn height_left(s: &Studio) -> bool {
     let world = s.app.world();
     let id = world.get::<PaintableMesh>(s.cube).unwrap().mesh_id;
     let painting = world.resource::<MeshPaintingResource>();
@@ -571,7 +572,7 @@ fn history(s: &mut Studio, event: SculptEvent) {
     s.app.world_mut().write_message(event);
     finish(s);
 }
-fn faces_in_sculpt(s: &Studio) -> usize {
+pub(super) fn faces_in_sculpt(s: &Studio) -> usize {
     let data = s.app.world().resource::<SculptingData>();
     data.chunked_mesh.as_ref().unwrap().total_face_count()
 }
@@ -741,6 +742,7 @@ fn timed(s: &mut Studio, name: &str, step: impl FnOnce(&mut Studio)) {
         let world = s.app.world();
         let displaced = world.get::<Displaced>(s.cube);
         let busy = bake::busy(world, s.cube).is_some()
+            || crate::sculpt_mode::is_changing(world)
             || displaced.is_some_and(Displaced::is_making)
             || world.resource::<SculptingData>().height.is_working();
         quiet = if busy { 0 } else { quiet + 1 };

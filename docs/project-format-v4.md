@@ -105,7 +105,8 @@ allocated. A damaged file is refused with a message and changes nothing.
 The document is captured on the main thread. If it is large, a thread of its own compresses
 and writes it, or reads and checks it, while the editor keeps running and
 `ProjectStateChanged` reports the operation. Only one runs at a time. Saving does not leave sculpt
-mode, but it waits for the end of a stroke.
+mode, but it waits for the end of a stroke, and while a large object is read or written for
+sculpting.
 
 The new contents go to a temporary file beside the project, which replaces the old one only
 when it is complete and synced. The editor remembers the length and hash of the file it last

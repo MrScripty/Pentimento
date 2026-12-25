@@ -414,6 +414,10 @@ fn idle(world: &World) -> Result<(), String> {
     if crate::mesh_edit::is_busy(world) {
         return Err("Apply or cancel the running tool first.".into());
     }
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_changing(world) {
+        return Err("Wait until the sculpted object is ready.".into());
+    }
     #[cfg(feature = "mesh_painting")]
     if world
         .get_resource::<crate::MeshPaintState>()
@@ -1328,6 +1332,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         // The entities that showed the surface went with the object.
         *s = Default::default();
     }
+    #[cfg(feature = "sculpting")]
+    crate::sculpt_mode::reset_passage(world);
     #[cfg(feature = "atmosphere")]
     crate::look::install(world, prepared.document.look);
     crate::add_object::restore_project_counter(world, prepared.document.object_counter);
@@ -1847,6 +1853,11 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
 /// Save now, or in a later frame if commands sent before are still to be carried out.
 fn save_when_ready(world: &mut World, save: WaitingSave) {
     if pending_document_commands(world) && save.since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(save);
+        return;
+    }
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_changing(world) {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;
     }

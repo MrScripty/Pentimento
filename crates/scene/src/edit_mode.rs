@@ -134,6 +134,7 @@ pub(crate) fn current(world: &World) -> EditMode {
     if world
         .get_resource::<crate::SculptState>()
         .is_some_and(|s| s.active)
+        || crate::sculpt_mode::is_opening(world)
     {
         return EditMode::Sculpt;
     }
@@ -146,6 +147,13 @@ pub(crate) fn current(world: &World) -> EditMode {
     world
         .get_resource::<EditModeState>()
         .map_or(EditMode::None, |s| s.mode)
+}
+
+/// Whether a mode was chosen that did not begin yet.
+#[cfg(feature = "sculpting")]
+pub(crate) fn is_requested(world: &World) -> bool {
+    let request = world.get_resource::<ModeRequest>();
+    request.is_some_and(|request| request.mode.is_some())
 }
 
 pub(crate) fn request(world: &mut World, mode: EditMode) {
@@ -182,6 +190,15 @@ fn apply_mode_request(world: &mut World) {
     let Some(wanted) = world.resource::<ModeRequest>().mode else {
         return;
     };
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_leaving(world) {
+        // A large object takes longer than a request may wait.
+        return;
+    }
+    #[cfg(feature = "sculpting")]
+    if wanted != EditMode::Sculpt && crate::sculpt_mode::is_opening(world) {
+        crate::sculpt_mode::stop_opening(world);
+    }
     let now = current(world);
     let mut state = world.resource_mut::<ModeRequest>();
     if now == wanted || state.waited > MODE_CHANGE_FRAMES {

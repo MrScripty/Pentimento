@@ -3,6 +3,8 @@
 //! - `input`: shortcuts and pointer input
 //! - `native`: ordering of native input between sculpting and painting
 //! - `session`: entering, leaving, strokes and history
+//! - `passage`: the same for large objects, without stopping the window
+//! - `repaint`: what the paint on such an object needs when sculpting ends
 //! - `display`: what the scene shows of the surface
 //! - `height`: height painted on the object, on the sculpted surface
 //! - `guides`: lines drawn on the object for a remesh to follow
@@ -21,6 +23,9 @@ mod input;
 mod layout;
 mod native;
 mod operations;
+mod passage;
+#[cfg(feature = "mesh_painting")]
+mod repaint;
 mod session;
 mod shading;
 mod view;
@@ -43,6 +48,11 @@ pub(crate) use layout::{finer_height, has_finer_levels, lay_out_levels};
 #[cfg(feature = "mesh_painting")]
 pub(crate) use operations::{at_highest_level, bake_painted_height, running};
 pub(crate) use operations::{face_count, mesh_message};
+#[cfg(all(test, feature = "mesh_painting"))]
+pub(crate) use passage::Passage;
+pub(crate) use passage::{
+    cancel as stop_opening, is_changing, is_leaving, is_opening, reset as reset_passage,
+};
 pub(crate) use session::SculptSurface;
 
 use bevy::ecs::message::Message;
@@ -199,6 +209,10 @@ pub struct SculptingData {
     pub(crate) display: display::ChunkDisplay,
     /// Operation on the whole object that runs in the background.
     pub(crate) running: Option<operations::Running>,
+    /// What the user reads while a large object is written and the session ends.
+    pub(crate) busy: Option<String>,
+    /// Meshes of the chunks before they are shown for the first time.
+    pub(crate) first: Option<passage::First>,
     /// Texture layouts of this session's surfaces.
     #[cfg(feature = "mesh_painting")]
     pub(crate) layouts: layout::Layouts,
@@ -215,6 +229,14 @@ pub struct SculptingData {
     pub(crate) published: Option<ChunkedMesh>,
     /// Counts published geometry changes, so derived values know when to refresh.
     pub(crate) geometry_revision: u64,
+}
+
+impl SculptingData {
+    /// The long work in progress, during which nothing else may change the surface.
+    pub(crate) fn busy(&self) -> Option<&str> {
+        let running = self.running.as_ref().map(|running| running.title);
+        self.busy.as_deref().or(running)
+    }
 }
 
 /// Message for sculpt mode events
@@ -307,6 +329,7 @@ impl Plugin for SculptModePlugin {
             .before(crate::mesh_painting_system::process_mesh_paint_events)
             .before(crate::mesh_painting_system::upload_mesh_dirty_tiles);
         app.init_resource::<native::NativeSculptFrame>()
+            .init_resource::<passage::Passage>()
             .init_resource::<crate::NativeSceneHistoryOwner>()
             .init_resource::<SculptState>()
             .init_resource::<SculptingData>()
@@ -346,6 +369,7 @@ impl Plugin for SculptModePlugin {
 #[cfg(all(test, feature = "mesh_painting"))]
 pub(crate) fn headless(app: &mut App) {
     app.init_resource::<native::NativeSculptFrame>()
+        .init_resource::<passage::Passage>()
         .init_resource::<crate::NativeSceneHistoryOwner>()
         .init_resource::<SculptState>()
         .init_resource::<SculptingData>()
