@@ -9,10 +9,12 @@
 //! vertex several texture coordinates, or a hard edge several normals.
 
 use crate::chunking::{ChunkId, ChunkedMesh, MeshChunk};
+use crate::displaced::{Displacement, Sides, around};
 use crate::trimesh::{NONE, TriMesh, shading_normal};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
 use glam::{Vec2, Vec3};
+use painting::displacement::Side;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,13 +25,26 @@ const MASK_SHADE: f32 = 0.65;
 type HardCorners = BTreeMap<ChunkId, Vec<(u32, u32)>>;
 
 /// The vertices of one chunk as they are shown.
-struct Shown {
+#[derive(Clone)]
+pub(crate) struct Shown {
     /// The chunk vertex behind each render vertex. The first ones follow the
     /// chunk's own numbering; copies with other attributes come after them.
-    sources: Vec<u32>,
+    pub sources: Vec<u32>,
     normals: Vec<Vec3>,
     uvs: Vec<Vec2>,
     corners: Vec<[u32; 3]>,
+}
+
+/// Some chunks and those whose faces take part in the normals at their hard vertices.
+fn with_hard_peers(mesh: &ChunkedMesh, chunks: &BTreeSet<ChunkId>) -> BTreeSet<ChunkId> {
+    let mut around = chunks.clone();
+    for id in chunks {
+        let chunk = &mesh.chunks[id];
+        let seams = chunk.seams().iter();
+        let hard = seams.filter(|seam| chunk.mesh.is_hard(seam.vertex));
+        around.extend(hard.map(|seam| seam.chunk));
+    }
+    around
 }
 
 fn hard_corners<'a>(chunks: impl Iterator<Item = &'a MeshChunk>) -> HardCorners {
@@ -78,6 +93,27 @@ fn hard_normals(mesh: &ChunkedMesh, chunk: &MeshChunk, hard: &HardCorners) -> Ve
 }
 
 impl Shown {
+    /// Some chunks as they are shown.
+    pub fn of(mesh: &ChunkedMesh, chunks: &BTreeSet<ChunkId>) -> BTreeMap<ChunkId, Self> {
+        let hard = hard_corners(
+            with_hard_peers(mesh, chunks)
+                .iter()
+                .map(|id| &*mesh.chunks[id]),
+        );
+        chunks
+            .par_iter()
+            .map(|id| (*id, Self::new(mesh, &mesh.chunks[id], &hard)))
+            .collect()
+    }
+
+    /// What the surface looks like at a render vertex.
+    pub fn side(&self, index: usize) -> Side {
+        Side {
+            normal: self.normals[index],
+            uv: self.uvs[index],
+        }
+    }
+
     fn new(mesh: &ChunkedMesh, chunk: &MeshChunk, hard: &HardCorners) -> Self {
         let surface = &chunk.mesh;
         let count = chunk.vertex_count();
@@ -222,33 +258,48 @@ impl ChunkedMesh {
     /// Render meshes of all chunks that changed since the last call. Masked areas
     /// are darkened through vertex colors.
     pub fn take_changed_meshes(&mut self) -> Vec<(ChunkId, Mesh)> {
-        let changed = self.dirty_chunks();
-        // Normals at a hard vertex depend on the faces in all its chunks.
-        let mut around: BTreeSet<ChunkId> = changed.iter().copied().collect();
-        for id in &changed {
-            let chunk = &self.chunks[id];
-            let seams = chunk.seams().iter();
-            let hard = seams.filter(|seam| chunk.mesh.is_hard(seam.vertex));
-            around.extend(hard.map(|seam| seam.chunk));
-        }
-        let hard = hard_corners(around.iter().map(|id| &*self.chunks[id]));
-        let meshes = changed
-            .par_iter()
-            .map(|id| (*id, self.chunk_mesh(&self.chunks[id], &hard)))
-            .collect();
+        self.take_changed_meshes_moved(None)
+    }
+
+    /// The same with the surface where painted height moves it, if any. The normals
+    /// stay those of the sculpted surface: the shading of the height is up to the
+    /// material, which knows more of it than the vertices.
+    pub fn take_changed_meshes_moved(
+        &mut self,
+        displacement: Option<&Displacement>,
+    ) -> Vec<(ChunkId, Mesh)> {
+        let changed: BTreeSet<ChunkId> = self.dirty_chunks().into_iter().collect();
+        let meshes = match displacement {
+            None => {
+                let shown: Vec<_> = Shown::of(self, &changed).into_iter().collect();
+                let meshes = shown.into_par_iter().map(|(id, shown)| {
+                    let chunk = &self.chunks[&id];
+                    (id, Self::chunk_mesh(chunk, shown, chunk.mesh.positions()))
+                });
+                meshes.collect()
+            }
+            Some(displacement) => {
+                let shown = Shown::of(self, &around(self, changed.iter().copied()));
+                let sides = Sides::of(self, &shown);
+                let meshes = changed.par_iter().map(|id| {
+                    let (chunk, shown) = (&self.chunks[id], &shown[id]);
+                    let places = sides.places(chunk, shown, displacement);
+                    (*id, Self::chunk_mesh(chunk, shown.clone(), &places))
+                });
+                meshes.collect()
+            }
+        };
         for chunk in self.chunks.values_mut() {
             chunk.clear_dirty();
         }
         meshes
     }
 
-    fn chunk_mesh(&self, chunk: &MeshChunk, hard: &HardCorners) -> Mesh {
-        let mut shown = Shown::new(self, chunk, hard);
+    fn chunk_mesh(chunk: &MeshChunk, mut shown: Shown, positions: &[Vec3]) -> Mesh {
         let quads = chunk.mesh.has_quads();
         if quads {
             shown.corners = in_quads(&chunk.mesh, &shown.corners);
         }
-        let positions = chunk.mesh.positions();
         let count = shown.sources.len();
         let indices = match u16::try_from(count) {
             // The wireframe of four-sided faces reads indices of 32 bits only.

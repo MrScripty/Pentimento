@@ -26,6 +26,7 @@
 //! - **Operations**: Subdivide, remesh, decimate, symmetrize, filters and masks
 //! - **Levels**: Detail levels that keep their relief while lower ones change
 //! - **Render**: Meshes to show each chunk, or all of them as one
+//! - **Displaced**: The surface moved out by painted height, as it is shown
 
 pub mod alpha;
 mod broad_normals;
@@ -33,6 +34,8 @@ pub mod brush;
 pub mod budget;
 pub mod chunking;
 pub mod deformation;
+#[cfg(feature = "bevy")]
+mod displaced;
 pub mod history;
 mod influence;
 pub mod levels;
@@ -60,6 +63,8 @@ pub use chunking::{
     SurfaceMesh, merge_two_chunks, rebalance_chunks, split_chunk,
 };
 pub use deformation::DabInfo;
+#[cfg(feature = "bevy")]
+pub use displaced::Displacement;
 pub use levels::LevelChange;
 pub use operations::flow::{FLOW_FACES, FlowSettings, GuideCurve, flow};
 pub use operations::{Filter, MaskOperation, Operation, OperationError};
