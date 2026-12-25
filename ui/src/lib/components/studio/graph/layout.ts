@@ -62,4 +62,4 @@ export function framed(box: Box | null, width: number, height: number): View {
     return { zoom, x: width / 2 - (box.left + box.right) / 2 * zoom, y: height / 2 - (box.top + box.bottom) / 2 * zoom };
 }
 
-export const socketColor = { Value: '#b4b4b4', Color: '#d9b44a', Vector: '#7f9fd6' } as const;
+export const socketColor = { Value: '#b4b4b4', Color: '#d9b44a', Vector: '#7f9fd6', Surface: '#6cc08b' } as const;

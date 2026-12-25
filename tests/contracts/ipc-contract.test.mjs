@@ -65,6 +65,8 @@ function assertBevyToUiMessage(message) {
       assert.equal(message.data.view.tone, 'Aces');
       assert.equal(message.data.view.focus, null);
       assert.equal(typeof message.data.material.material.roughness, 'number');
+      assert.equal(message.data.material.surface.edit, 7);
+      assert.equal(message.data.material.surface.graph.links[0].input, 'surface');
       assert.deepEqual(message.data.turntable, { lights: false, seconds: 20 });
       for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy']) assert.equal(typeof message.data[flag], 'boolean');
       return;
@@ -184,6 +186,9 @@ function assertBevyToUiMessage(message) {
       assert.equal(message.data.mask, null);
       assert.equal(typeof message.data.pictures[0].node, 'number');
       return;
+    case 'SurfacePictures':
+      assert.equal(typeof message.data.pictures[0].node, 'number');
+      return;
     case 'BrushPreviews':
       assert.equal(message.data.built_in[0].coverage.length, 2 * message.data.width * message.data.height);
       return;
@@ -238,7 +243,12 @@ function assertUiToBevyMessage(message) {
       return;
     case 'LookCommand':
       if (message.data === 'GetState') return;
-      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object)$/);
+      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface)$/);
+      if (message.data.SetSurface) {
+        const { graph, edit } = message.data.SetSurface;
+        assert.equal(typeof edit, 'number');
+        assert.ok(graph === null || graph.nodes.length === 2);
+      }
       if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
       if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
       return;

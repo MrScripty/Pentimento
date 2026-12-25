@@ -20,6 +20,8 @@ pub(crate) struct Object {
     renaming: Option<u32>,
     /// How the turntable will turn once it is on.
     turntable: Turntable,
+    /// The renderer was asked which nodes there are.
+    asked_nodes: bool,
 }
 impl Default for Object {
     fn default() -> Self {
@@ -29,6 +31,7 @@ impl Default for Object {
                 lights: false,
                 seconds: 20.0,
             },
+            asked_nodes: false,
         }
     }
 }
@@ -40,7 +43,7 @@ pub(crate) fn show(
     asks: &mut Asks,
 ) {
     if let Some(look) = &state.look {
-        material::show(ui, look, asks);
+        material::show(ui, state, look, &mut runtime.object, asks);
     }
     height::show(ui, state, &mut runtime.height, true, asks);
     let Some(look) = &state.look else {

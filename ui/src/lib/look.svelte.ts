@@ -3,6 +3,7 @@
  * Components read it and send commands; they never change it themselves.
  */
 import { bridge } from './bridge';
+import { surface } from './object-surface.svelte';
 import { studio } from './studio.svelte';
 import type { LookCommand, LookState, SceneObjectCommand } from './types';
 
@@ -12,6 +13,7 @@ class Look {
 
     connect(): () => void {
         const stop = bridge.subscribe(message => {
+            surface.receive(message);
             if (message.type !== 'LookStateChanged') return;
             this.state = message.data;
             // A refused value makes its control show the accepted one again.

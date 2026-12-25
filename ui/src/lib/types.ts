@@ -66,6 +66,7 @@ export type BevyToUi =
     | { type: 'MaterialPictures'; data: { pictures: { key: string; image: string }[] } }
     | { type: 'LiveLayerChanged'; data: { layer: LiveLayerState | null } }
     | { type: 'NodePictures'; data: { layer_id: number; mask: number | null; pictures: { node: number; image: string }[] } }
+    | { type: 'SurfacePictures'; data: { pictures: { node: number; image: string }[] } }
     | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
     | { type: 'ModelingStateChanged'; data: ModelingState }
     | { type: 'FileChosen'; data: FileChoice }
@@ -208,7 +209,16 @@ export type LookCommand =
     | { SetMaterial: ObjectMaterial }
     | { SetTurntable: Turntable | null }
     | { SavePicture: PictureRequest }
-    | { Object: SceneObjectCommand };
+    | { Object: SceneObjectCommand }
+    /** The nodes of the selected object's material. Null leaves its values as they are. */
+    | { SetSurface: { graph: MaterialGraph | null; edit: number } }
+    | { ShowSurface: { shown: boolean } };
+export interface SelectedMaterial {
+    name: string;
+    material: ObjectMaterial;
+    /** Nodes that decide about color, roughness, metal and reflections, with the last edit they include. */
+    surface: { graph: MaterialGraph; edit: number } | null;
+}
 export interface LookState {
     lights: { id: number; name: string; selected: boolean; light: LightSettings }[];
     surroundings: Surroundings;
@@ -219,7 +229,7 @@ export interface LookState {
     sky: LightingSettings;
     ambient_occlusion: AmbientOcclusionSettings;
     /** Of the selected object, if there is exactly one. */
-    material: { name: string; material: ObjectMaterial } | null;
+    material: SelectedMaterial | null;
     selected: number;
     can_undo: boolean;
     can_redo: boolean;

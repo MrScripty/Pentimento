@@ -1,6 +1,9 @@
 // Lights, surroundings, camera, material and undo of object mode.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { openWorkspace } from './workspace-fixture.mjs';
+
+const nodes = JSON.parse(readFileSync(new URL('./fixtures/material-catalog.json', import.meta.url), 'utf8')).catalog;
 
 const { browser, page, errors, receive, last, enter } = await openWorkspace();
 const spot = { kind: 'Spot', enabled: true, color: [1, 1, 1], temperature: null, intensity: 2000000, radius: 0.1, cone: 50, blend: 0.2, size: [1, 1], shadows: true };
@@ -92,10 +95,48 @@ try {
     assert.deepEqual(await command(), { LoadSurroundings: { path: '/tmp/room.hdr' } });
     await receive('ProjectOperationFinished', { operation: 'Surroundings', success: true, message: 'Lit.' });
 
-    await report({ material: { name: 'Chair', material }, selected: 1 });
+    const chair = (surface = null) => report({ material: { name: 'Chair', material, surface }, selected: 1 });
+    await chair();
     await type('Roughness', 0.1);
     assert.deepEqual(await command(), { SetMaterial: { ...material, roughness: 0.1 } });
     assert.equal(await button('Color: #ff0000').count(), 1);
+
+    // The same material made of nodes, edited below the object.
+    assert.deepEqual(await last('PaintCommand'), { UvLayers: { command: { Live: { command: 'ShowMaterials' } } } });
+    await receive('MaterialCatalog', { catalog: nodes, materials: [] });
+    await button('Make it of nodes').click();
+    await page.getByRole('menuitem', { name: 'Skin and wax' }).click();
+    const first = (await command()).SetSurface;
+    assert.equal(first.edit, 1);
+    assert.deepEqual(first.graph.nodes[1].values, { color: [1, 0, 0], roughness: 0.5 });
+    assert.equal(await page.locator('[data-ui-region="graph"]').count(), 0, 'nothing opens before the renderer has it');
+    await chair(first);
+    assert.deepEqual(await command(), { ShowSurface: { shown: true } });
+    const pane = page.getByRole('region', { name: 'Material of Chair' });
+    await pane.waitFor();
+    assert.equal(await slider('Metallic').count(), 0, 'the nodes decide about it');
+    await pane.locator('[data-node="2"] .name').press('Enter');
+    await type('Reach', 3);
+    const second = (await command()).SetSurface;
+    assert.deepEqual([second.edit, second.graph.nodes[1].values.reach], [2, 3]);
+    await chair(first);
+    assert.equal(await number('Reach').inputValue(), '3', 'a report from before the edit is left out');
+    if (process.env.PENTIMENTO_UI_SHOTS) await page.screenshot({ path: `${process.env.PENTIMENTO_UI_SHOTS}/object-surface.png` });
+    await chair({ graph: first.graph, edit: 2 });
+    assert.equal(await number('Reach').inputValue(), '1', 'the renderer refused it');
+    await pane.getByRole('button', { name: 'Undo' }).click();
+    assert.deepEqual(await command(), { Object: 'Undo' });
+    await enter('Paint');
+    assert.deepEqual(await command(), { ShowSurface: { shown: false } });
+    await enter('None');
+    assert.equal(await pane.count(), 0);
+    await button('Edit the nodes').click();
+    await pane.waitFor();
+    await button('Remove the nodes').click();
+    assert.deepEqual(await command(), { SetSurface: { graph: null, edit: 3 } });
+    await chair();
+    assert.equal(await pane.count(), 0);
+    await slider('Metallic').waitFor();
     await type('Focal length', 50);
     assert.ok(Math.abs((await command()).SetView.field_of_view - 26.99) < 0.01);
     await button('Colors: Colors: film (ACES)').click();

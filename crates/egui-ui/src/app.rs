@@ -1,7 +1,7 @@
 //! The arrangement: menus along the top, options below them, tools at the left, the
 //! dock at the right, a graph below the object, and what floats above all of that.
 use crate::{
-    asks::Asks,
+    asks::{Asks, SurfaceEdit},
     egui::{self, Panel, Ui},
     graph, modeling, notices, object, paint, sculpt,
     state::{EguiUiRuntime, EguiUiSnapshot},
@@ -46,6 +46,7 @@ pub fn show_root_ui(
         dock(&mut ui, EditMode::None, runtime, |ui, runtime| {
             object::show(ui, state, runtime, &mut asks)
         });
+        graph::object_pane(&mut ui, state, runtime, &mut asks);
     }
     // What is left shows the scene.
     let scene = ui.available_rect_before_wrap();
@@ -77,7 +78,8 @@ pub fn show_root_ui(
     if dismissed {
         snapshot.error = None;
     }
-    asks.finish(&mut snapshot.live, ctx.input(|i| i.time))
+    let now = ctx.input(|i| i.time);
+    asks.finish(&mut snapshot.live, &mut snapshot.surface, now)
 }
 
 /// Tab belongs to the scene as long as no control has the keyboard: the renderer enters
@@ -290,6 +292,9 @@ impl EguiUiRuntime {
         self.ui_regions.clear();
         if snapshot.live.editing().is_some() && snapshot.edit_mode != EditMode::Paint {
             asks.close_graph();
+        }
+        if snapshot.edit_mode != EditMode::None {
+            asks.surface(SurfaceEdit::Close);
         }
     }
 }

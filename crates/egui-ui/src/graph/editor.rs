@@ -2,7 +2,7 @@
 //! to the renderer: an edit is handed over as a whole new graph.
 use super::{add_node::AddNode, node::Socket, settings};
 use crate::{
-    asks::Asks,
+    asks::{Asks, SurfaceEdit},
     egui::{self, Rect, Ui},
     icons::Mark,
     pictures::Pictures,
@@ -15,13 +15,21 @@ use pentimento_frontend_core::{
     material_graph::{Catalog, GraphLink, MaterialGraph, NodeIds, ParamValue, Setting},
     pictures::Picture,
 };
-use pentimento_ipc::UvLayerCommand;
+use pentimento_ipc::{SceneObjectCommand, UvLayerCommand};
 use std::{collections::HashMap, sync::Arc};
+
+/// Whose graph it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Layer(EditedGraph),
+    /// The object of this name, as a whole.
+    Object(String),
+}
 
 /// What the editor shows besides the graph.
 pub(crate) struct Shown<'a> {
     pub(crate) catalog: &'a Catalog,
-    pub(crate) edited: EditedGraph,
+    pub(crate) subject: Subject,
     pub(crate) pictures: &'a HashMap<u32, Picture>,
     /// A stroke is under way, and nothing may change.
     pub(crate) locked: bool,
@@ -44,6 +52,14 @@ impl Edit {
             Self::Graph(graph, run) => asks.graph(graph, run),
             Self::Undo => asks.layers(UvLayerCommand::Undo),
             Self::Redo => asks.layers(UvLayerCommand::Redo),
+        }
+    }
+    /// The same for the graph of an object. The renderer undoes quick edits together.
+    pub(crate) fn send_for_object(self, asks: &mut Asks) {
+        match self {
+            Self::Graph(graph, _) => asks.surface(SurfaceEdit::Graph(graph)),
+            Self::Undo => asks.objects(SceneObjectCommand::Undo),
+            Self::Redo => asks.objects(SceneObjectCommand::Redo),
         }
     }
 }
@@ -97,7 +113,7 @@ pub(crate) struct Editor {
     /// it go on.
     pub(super) by_pointer: bool,
     /// The graph that the view and the choice belong to.
-    framed: Option<EditedGraph>,
+    framed: Option<Subject>,
     /// Copied nodes can be pasted into the graph of another layer.
     copied: Option<MaterialGraph>,
     pasted: u32,
@@ -180,10 +196,10 @@ impl Editor {
     /// Shows another graph from its beginning, and forgets numbers of nodes that an
     /// undo took away.
     fn follow(&mut self, shown: &Shown, graph: &MaterialGraph) {
-        let new = self.framed != Some(shown.edited);
+        let new = self.framed.as_ref() != Some(&shown.subject);
         if new {
             self.leave();
-            self.framed = Some(shown.edited);
+            self.framed = Some(shown.subject.clone());
             let end = graph.nodes.iter().find(|n| shown.catalog.is_end(n));
             self.chosen = end.map(|n| n.id).into_iter().collect();
         }

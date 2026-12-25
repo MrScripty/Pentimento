@@ -20,6 +20,7 @@ pub(super) fn socket_color(socket: SocketType) -> Color32 {
         SocketType::Value => Color32::from_rgb(0xb4, 0xb4, 0xb4),
         SocketType::Color => Color32::from_rgb(0xd9, 0xb4, 0x4a),
         SocketType::Vector => Color32::from_rgb(0x7f, 0x9f, 0xd6),
+        SocketType::Surface => Color32::from_rgb(0x6c, 0xc0, 0x8b),
     }
 }
 

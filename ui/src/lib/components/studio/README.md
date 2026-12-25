@@ -14,7 +14,7 @@ mesh and mask controls.
 | `PaintOperations.svelte`, `Card.svelte` | Whole-layer fills, adjustments, texture size and export. |
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
-| `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, the graph below the object. |
+| `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, and the pane below the object that holds any graph. |
 | `SculptLevels.svelte` | Detail levels of the sculpted object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
 | `graph/` | Node graphs of live materials and stacks of live masks. |
@@ -32,7 +32,8 @@ mesh and mask controls.
 
 ## Invariants
 - Components show `studio` and `look`, the renderer's last reports, and only send commands.
-  `$lib/live-layer.svelte.ts` alone shows edits before they are reported.
+  `$lib/live-layer.svelte.ts` and `$lib/object-surface.svelte.ts` alone show edits before
+  they are reported.
 - Keys of mesh edit mode belong to the renderer. Its menus show the letters and do
   not take the keyboard.
 - Tools, tips, blend modes and their names come from the catalog.
