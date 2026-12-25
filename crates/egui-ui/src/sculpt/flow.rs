@@ -25,7 +25,7 @@ pub(super) fn show(
     };
     let mut flow = |command| asks.sculpt(SculptCommand::Flow { command });
     let contents = |ui: &mut Ui| {
-        let range = Range::new(50.0, 500_000.0, 50.0).power(4.0);
+        let range = Range::new(50.0, 5_000_000.0, 50.0).power(5.0);
         let quads = Slider::new("Quads", settings.faces as f32, range)
             .hint("About this many four-sided faces, in rows that follow the shape.");
         let (asked, remesh) = with_action(ui, quads, "Remesh to quads");

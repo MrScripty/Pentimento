@@ -87,7 +87,7 @@ pub(crate) fn apply(ctx: &egui::Context) {
         visuals.error_fg_color = ERROR;
         visuals.selection.bg_fill = ACCENT;
         visuals.selection.stroke = Stroke::new(1.0, ON_ACCENT);
-        visuals.disabled_alpha = 0.45;
+        visuals.disabled_alpha = DISABLED;
         let widgets = &mut visuals.widgets;
         for (state, fill, text) in [
             (&mut widgets.noninteractive, PANEL, TEXT),
@@ -105,4 +105,33 @@ pub(crate) fn apply(ctx: &egui::Context) {
         }
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
     });
+}
+
+/// How much is left of what cannot be used now.
+const DISABLED: f32 = 0.45;
+
+/// The color of a part that may be disabled on its own. When everything around it is
+/// disabled, egui fades all that is drawn there, and twice would hide it.
+pub(crate) fn faded(ui: &egui::Ui, enabled: bool, color: Color32) -> Color32 {
+    if enabled || !ui.is_enabled() {
+        color
+    } else {
+        color.gamma_multiply(DISABLED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_disabled_is_faded_once() {
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            assert_eq!(faded(ui, true, TEXT), TEXT);
+            assert_eq!(faded(ui, false, TEXT), TEXT.gamma_multiply(DISABLED));
+            ui.disable();
+            assert_eq!(faded(ui, false, TEXT), TEXT, "the painter does it");
+        });
+        output.textures_delta.clear();
+    }
 }

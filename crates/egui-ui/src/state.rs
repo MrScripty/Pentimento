@@ -1,5 +1,5 @@
 use crate::{
-    add_menu::AddMenu, brushes::BrushNames, file_dialog::FileDialog, graph::Editor,
+    add_menu::AddMenu, brushes::BrushNames, file_dialog::FileDialog, graph::Editor, height::Height,
     modeling::OpenMenu, notices, object::Object, paint::Paint, pictures::Pictures, sculpt::Sculpt,
 };
 use pentimento_frontend_core::{NativeUiState, apply_native_ui_message};
@@ -22,6 +22,7 @@ pub struct EguiUiRuntime {
     pub(crate) brush_names: BrushNames,
     pub(crate) pictures: Pictures,
     pub(crate) object: Object,
+    pub(crate) height: Height,
     pub(crate) paint: Paint,
     pub(crate) sculpt: Sculpt,
     pub(crate) graph: Editor,
@@ -51,6 +52,7 @@ impl EguiUiRuntime {
             self.brush_names = Default::default();
             self.paint.leave();
             self.sculpt = Default::default();
+            self.height = Default::default();
             self.graph.leave();
         }
         self.pictures.next_pass();

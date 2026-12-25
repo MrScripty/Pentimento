@@ -65,8 +65,9 @@ it has. A row that is not `yes` says what is different.
 | Svelte workspace | Before | Now |
 | --- | --- | --- |
 | Material: color, metallic, roughness, reflections, opacity, coat, glow, both sides; hints for none or several objects | none | yes |
+| Painted height: off, shading or real shape, strength, more triangles; bake with detail, keep the height; what is being worked out | none | yes |
 | Lights: list with show, choose, rename; Point, Spot, Directional, Area | none | yes |
-| Light settings: color or temperature, intensity, size, cone, soft edge, width, height, shadows | none | yes |
+| Light settings: color or temperature, intensity, size, cone, soft edge, width, height, shadows; hint for more than 16 shadowed area lights | none | yes |
 | Surroundings: sky and sun with time, sun angle, clouds, haze | five sliders | yes |
 | Surroundings: studio kinds and panorama with rotation, brightness, show, blur, background | none | yes |
 | Ground | none | yes |
@@ -97,6 +98,7 @@ it has. A row that is not `yes` says what is different.
 | New material layer with pictures of the materials | names only | yes |
 | Edit material, Bake to paint, "Working it out..." | bake only | yes |
 | Masks of a layer: add, reorder, switch, blend, strength, settings, delete, paint where it shows, edit as graph | none | yes |
+| Painted height, as in object mode | none | yes |
 
 ### Material graph
 
@@ -120,12 +122,13 @@ it has. A row that is not `yes` says what is different.
 | Tools, radius, strength, smoothing, direction, steady, mirror | yes | yes |
 | Falloff as pictures, hardness, spacing, relief, facing side, pressure, reset | part | yes |
 | Brush shelf | yes | yes |
-| Levels of detail: add, higher, lower, notes | yes | yes |
-| Detail while sculpting, subdivide, remesh, reduce, mirror the mesh | yes | yes |
-| Quad remesh with options and guides | none | yes |
+| Levels of detail: add, higher, lower, notes, what the memory is enough for | yes | yes |
+| Detail while sculpting, subdivide, remesh to at most 100,000,000 faces, reduce, mirror the mesh | yes | yes |
+| Quad remesh to at most 5,000,000 faces, with options and guides | none | yes |
 | Mask: seven actions | six | yes |
 | Filters of the whole object | yes | yes |
 | Shading and wireframe | yes | yes |
+| Show painted height; its settings and baking, as in object mode | none | yes |
 
 ### Edit mesh
 

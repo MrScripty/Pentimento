@@ -6,7 +6,8 @@ use pentimento_frontend_core::{
 };
 use pentimento_ipc::{
     LiveLayerCommand, LookCommand, ModelingCommand, PaintCommand, PaintDynamics, PaintOperation,
-    SceneObjectCommand, SculptCommand, SculptOperation, UiToBevy, UvLayerCommand,
+    PaintedHeightCommand, SceneObjectCommand, SculptCommand, SculptOperation, UiToBevy,
+    UvLayerCommand,
 };
 
 /// Work on layers that fill themselves. It shows at once and is sent from there.
@@ -57,6 +58,9 @@ impl Asks {
     }
     pub(crate) fn look(&mut self, command: LookCommand) {
         self.send(UiToBevy::LookCommand(command));
+    }
+    pub(crate) fn height(&mut self, command: PaintedHeightCommand) {
+        self.send(UiToBevy::PaintedHeight(command));
     }
     pub(crate) fn objects(&mut self, command: SceneObjectCommand) {
         self.look(LookCommand::Object(command));

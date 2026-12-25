@@ -119,7 +119,7 @@ fn detail(ui: &mut Ui, brush: &SculptBrushSettings, layered: bool, asks: &mut As
 }
 
 fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, asks: &mut Asks) {
-    let range = Range::new(1000.0, 5_000_000.0, 1000.0).power(4.0);
+    let range = Range::new(1000.0, 100_000_000.0, 1000.0).power(5.0);
     let faces = Slider::new("Faces", sculpt.faces, range)
         .hint("Rebuilds the mesh evenly and joins parts that overlap.");
     let (asked, remesh) = with_action(ui, faces, "Remesh");
