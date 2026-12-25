@@ -158,6 +158,40 @@ fn nodes_are_added_by_name_and_linked_by_dragging() {
 }
 
 #[test]
+fn a_slow_frame_that_holds_press_and_movement_still_starts_where_it_was_pressed() {
+    let (mut h, _) = opened();
+    empty(&mut h);
+    added(&mut h, "bricks");
+    h.click("Show everything");
+    h.settle();
+    let output = h
+        .controls
+        .iter()
+        .find(|c| c.name.contains("output of Bricks"))
+        .unwrap()
+        .rect
+        .center();
+    let input = socket(&h, "Roughness, input of Material").rect.center();
+    let primary = egui::PointerButton::Primary;
+    h.frame(vec![egui::Event::PointerMoved(output)]);
+    let down = h.button(output, primary, true);
+    let away = egui::Event::PointerMoved(output.lerp(input, 0.5));
+    h.frame(vec![down, away]);
+    h.frame(vec![egui::Event::PointerMoved(input)]);
+    let up = h.button(input, primary, false);
+    assert_eq!(sent(h.frame(vec![up])).links.len(), 1);
+    h.settle();
+    // A click that is over within one frame chooses, too.
+    let at = node(&h, "Bricks");
+    h.press(nothing(&h));
+    assert_eq!(h.runtime.graph.chosen_count(), 0);
+    h.frame(vec![egui::Event::PointerMoved(at)]);
+    let click = [true, false].map(|pressed| h.button(at, primary, pressed));
+    h.frame(click.into());
+    assert_eq!(h.runtime.graph.chosen_count(), 1);
+}
+
+#[test]
 fn a_link_dropped_on_nothing_asks_what_should_be_there() {
     let (mut h, _) = opened();
     empty(&mut h);

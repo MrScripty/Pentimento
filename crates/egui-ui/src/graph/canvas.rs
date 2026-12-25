@@ -151,8 +151,11 @@ impl Editor {
         let Some(pointer) = input.at else {
             return;
         };
-        if input.pressed.is_some() && response.is_pointer_button_down_on() {
-            self.press(ui, response, &input, pointer, &place, graph, shapes);
+        // A slow frame holds the press together with movement, or even the release.
+        let short = input.pressed.is_some_and(|b| response.clicked_by(b));
+        if input.pressed.is_some() && (short || response.is_pointer_button_down_on()) {
+            let start = input.start.unwrap_or(pointer);
+            self.press(ui, response, &input, start, &place, graph, shapes);
         }
         let (at, local) = (place.canvas(pointer), place.local(pointer));
         let zoom = self.view.zoom;
@@ -562,6 +565,8 @@ impl Editor {
 
 struct CanvasInput {
     at: Option<Pos2>,
+    /// Where the button went down.
+    start: Option<Pos2>,
     pressed: Option<PointerButton>,
     /// Any button is held.
     down: bool,
@@ -580,6 +585,7 @@ impl ForCanvas for egui::InputState {
         let pressed = |b: &PointerButton| self.pointer.button_pressed(*b);
         CanvasInput {
             at: self.pointer.interact_pos(),
+            start: self.pointer.press_origin(),
             pressed: buttons.into_iter().find(pressed),
             down: self.pointer.any_down(),
             modifiers: self.modifiers,

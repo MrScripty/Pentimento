@@ -145,3 +145,6 @@ it has. A row that is not `yes` says what is different.
   get them yet.
 - A stroke ends with Escape in the scene, as in the Svelte workspace. The button for it
   that this crate had is gone.
+- `bevy_egui` looks at the modifier keys once in a frame. A chord such as Ctrl+A that is
+  pressed and let go within one frame arrives as the plain letter. Hands are slower than
+  this, scripts that press keys may not be.
