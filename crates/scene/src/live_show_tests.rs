@@ -125,6 +125,14 @@ fn exchanged_textures_are_those_that_painting_would_draw() {
             .entity_mut(bench.object)
             .insert(PaintedHeight(settings));
         bench.rest(10);
+        // The moved surface is made on another thread, and relief changes with it.
+        let started = Instant::now();
+        while view == PaintedHeightView::Displaced && !stands(&bench) {
+            bench.app.update();
+            assert!(started.elapsed() < Duration::from_secs(30), "no geometry");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        bench.rest(10);
         // One for the first look of the card, one for the word of the processor.
         let before = EXCHANGED.load(Ordering::Relaxed);
         let shape = displaced(&bench);
@@ -153,6 +161,12 @@ fn exchanged_textures_are_those_that_painting_would_draw() {
         assert_eq!(greatest_step(&textures(&bench), &exchanged), 0, "{view:?}");
         assert!(displaced(&bench) == moved, "{view:?}: the same geometry");
     }
+}
+
+/// Whether the geometry that painted height moves is there.
+fn stands(bench: &Bench) -> bool {
+    let displaced = bench.app.world().get::<Displaced>(bench.object);
+    displaced.is_some_and(|d| d.is_shown() && !d.is_making())
 }
 
 /// Corners of the geometry that painted height moves.
