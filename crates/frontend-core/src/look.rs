@@ -1,5 +1,5 @@
 //! Words and numbers of lights, surroundings and the camera.
-use pentimento_ipc::{LightKind, SurroundingsKind, ToneMapping};
+use pentimento_ipc::{LightKind, SceneLightInfo, SurroundingsKind, ToneMapping};
 
 /// Height in millimetres of a 35 mm film picture, which focal lengths refer to.
 const FILM: f32 = 24.0;
@@ -28,6 +28,24 @@ pub const LIGHTS: [(LightKind, &str); 4] = [
     ),
     (LightKind::Area, "Area: a soft rectangle"),
 ];
+/// Area lights that cast shadows at once; the renderer has the same number.
+pub const MOST_SHADOWED: usize = 16;
+
+/// What to tell when more area lights should cast shadows than can.
+pub fn too_many_shadows(lights: &[SceneLightInfo]) -> Option<String> {
+    let casts = |light: &&SceneLightInfo| {
+        let light = &light.light;
+        light.kind == LightKind::Area && light.enabled && light.shadows
+    };
+    let count = lights.iter().filter(casts).count();
+    (count > MOST_SHADOWED).then(|| {
+        format!(
+            "{count} area lights have shadows switched on, but only {MOST_SHADOWED} can cast \
+             them at once: those that light the middle of the view most. To choose yourself, \
+             switch off the shadows of others."
+        )
+    })
+}
 /// Surroundings that need no file.
 pub const SURROUNDINGS: [(SurroundingsKind, &str); 4] = [
     (SurroundingsKind::Sky, "Sky and sun"),
@@ -54,6 +72,30 @@ pub const SHADE_QUALITIES: [&str; 4] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pentimento_ipc::LightSettings;
+
+    #[test]
+    fn only_shining_area_lights_with_shadows_count_towards_their_limit() {
+        let light = |kind, enabled, shadows| {
+            let mut light = LightSettings::new(kind);
+            (light.enabled, light.shadows) = (enabled, shadows);
+            let name = String::new();
+            SceneLightInfo {
+                id: 0,
+                name,
+                selected: false,
+                light,
+            }
+        };
+        let mut lights = vec![light(LightKind::Area, true, true); MOST_SHADOWED];
+        lights.push(light(LightKind::Area, false, true));
+        lights.push(light(LightKind::Area, true, false));
+        lights.push(light(LightKind::Spot, true, true));
+        assert_eq!(too_many_shadows(&lights), None);
+        lights.push(light(LightKind::Area, true, true));
+        let told = too_many_shadows(&lights).unwrap();
+        assert!(told.starts_with("17 area lights have shadows switched on, but only 16 can"));
+    }
 
     #[test]
     fn a_normal_lens_sees_about_27_degrees_and_both_ways_agree() {

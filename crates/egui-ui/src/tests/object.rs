@@ -174,7 +174,7 @@ fn each_kind_of_light_has_its_own_settings() {
         names(LightKind::Directional),
         [false, false, false, false, true]
     );
-    assert!(names(LightKind::Area)[3], "the sides of the area");
+    assert_eq!(names(LightKind::Area), [false, false, false, true, true]);
     let mut h = with(|_| {});
     match asked(h.number("Intensity", "12.5")) {
         LookCommand::SetLight { id: 4, light } => assert_eq!(light.intensity, 12_500.0),
@@ -183,6 +183,39 @@ fn each_kind_of_light_has_its_own_settings() {
     match asked(h.click("Color by temperature")) {
         LookCommand::SetLight { light, .. } => assert_eq!(light.temperature, Some(5000.0)),
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn shadows_of_an_area_light_are_switched_and_too_many_are_told() {
+    let windows = |count: u32, shadows| {
+        with(move |look| {
+            let mut light = LightSettings::new(LightKind::Area);
+            light.shadows = shadows;
+            let lights = (0..count).map(|id| SceneLightInfo {
+                id,
+                name: format!("Window {id}"),
+                selected: id == 0,
+                light: light.clone(),
+            });
+            look.lights = lights.collect();
+        })
+    };
+    let told = "17 area lights have shadows switched on, but only 16 can cast them at once: those that light the middle of the view most. To choose yourself, switch off the shadows of others.";
+    assert!(windows(17, true).shows(told));
+    assert!(!windows(17, false).shows(told));
+    let sixteen = windows(16, true);
+    assert!(
+        !sixteen
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("at once"))
+    );
+    for on in [false, true] {
+        match asked(windows(1, !on).click("Shadows")) {
+            LookCommand::SetLight { id: 0, light } => assert_eq!(light.shadows, on),
+            other => panic!("{other:?}"),
+        }
     }
 }
 

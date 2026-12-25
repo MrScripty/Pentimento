@@ -10,7 +10,10 @@ use crate::{
         text_field,
     },
 };
-use pentimento_frontend_core::{look::LIGHTS, numbers::Range};
+use pentimento_frontend_core::{
+    look::{LIGHTS, too_many_shadows},
+    numbers::Range,
+};
 use pentimento_ipc::{LightKind, LightSettings, LookCommand, LookState, SceneLightInfo};
 
 pub(super) fn show(ui: &mut Ui, look: &LookState, object: &mut Object, asks: &mut Asks) {
@@ -44,7 +47,7 @@ pub(super) fn show(ui: &mut Ui, look: &LookState, object: &mut Object, asks: &mu
         if let Some(light) = one {
             let id = light.id;
             ui.push_id(("light", id), |ui| {
-                if let Some(light) = settings(ui, &light.light) {
+                if let Some(light) = settings(ui, &light.light, &look.lights) {
                     asks.look(LookCommand::SetLight { id, light });
                 }
             });
@@ -119,7 +122,7 @@ fn row(ui: &mut Ui, light: &SceneLightInfo, single: bool, object: &mut Object, a
 }
 
 /// Gives the changed settings.
-fn settings(ui: &mut Ui, light: &LightSettings) -> Option<LightSettings> {
+fn settings(ui: &mut Ui, light: &LightSettings, all: &[SceneLightInfo]) -> Option<LightSettings> {
     let mut next = light.clone();
     let set = |ui: &mut Ui, value: &mut f32, slider: Slider| {
         *value = slider.show(ui).unwrap_or(*value);
@@ -173,9 +176,15 @@ fn settings(ui: &mut Ui, light: &LightSettings) -> Option<LightSettings> {
             let slider = Slider::new(name, light.size[side], range).unit("m");
             set(ui, &mut next.size[side], slider);
         }
-        hint(ui, "Area lights cast no shadows.");
-    } else if let Some(on) = check(ui, "Shadows", light.shadows, "") {
+    }
+    if let Some(on) = check(ui, "Shadows", light.shadows, "") {
         next.shadows = on;
+    }
+    if light.kind == LightKind::Area
+        && light.shadows
+        && let Some(about) = too_many_shadows(all)
+    {
+        hint(ui, &about);
     }
     (next != *light).then_some(next)
 }
