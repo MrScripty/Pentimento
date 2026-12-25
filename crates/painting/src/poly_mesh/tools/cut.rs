@@ -1,7 +1,7 @@
 //! Cuts that follow the faces: loops, subdivision and connected vertices.
 
 use super::radial;
-use super::{MAX_ADDED, NO_EDGES, NOTHING, TOO_MANY, flagged};
+use super::{NO_EDGES, NOTHING, room_for};
 use crate::poly_mesh::links::Topology;
 use crate::poly_mesh::pieces::Pieces;
 use crate::poly_mesh::select::edge_ring;
@@ -44,9 +44,7 @@ pub fn loop_cut(topology: Topology, edge: u32, cuts: u32, slide: f32) -> Result<
             "A loop runs across four-sided faces. There is none beside this edge.",
         ));
     }
-    if ring.rails.len().saturating_mul(cuts as usize * 6) > MAX_ADDED {
-        return Err(TOO_MANY);
-    }
+    room_for(topology, ring.rails.len().saturating_mul(cuts as usize * 6))?;
     let shares = shares(cuts.max(1), slide);
     let mut pieces = Pieces::new(topology);
     let rails: Vec<Vec<u32>> = ring
@@ -75,19 +73,16 @@ pub fn loop_cut(topology: Topology, edge: u32, cuts: u32, slide: f32) -> Result<
 /// Cut every selected edge into `cuts + 1` parts and the faces between them.
 pub fn subdivide(topology: Topology, selection: &Selection, cuts: u32) -> Result<Patch, Refusal> {
     let edges = selection.edges(topology);
-    let split = flagged(&edges);
+    let split = edges.to_vec();
     if split.is_empty() {
         return Err(NO_EDGES);
     }
     let cuts = cuts.clamp(1, 100);
-    let whole = flagged(&selection.faces(topology));
+    let whole = selection.faces(topology).to_vec();
     let corners: usize = whole.iter().map(|f| topology.mesh.face(*f).len()).sum();
     let steps = cuts as usize + 1;
-    if (corners.saturating_mul(steps * steps)).max(split.len().saturating_mul(4 * steps))
-        > MAX_ADDED
-    {
-        return Err(TOO_MANY);
-    }
+    let inside = corners.saturating_mul(steps * steps);
+    room_for(topology, inside.max(split.len().saturating_mul(4 * steps)))?;
     let shares = shares(cuts, 0.0);
     let mut pieces = Pieces::new(topology);
     let mut on_edge: HashMap<u32, Vec<u32>> = HashMap::with_capacity(split.len());
@@ -346,7 +341,7 @@ pub fn connect(topology: Topology, selection: &Selection) -> Result<Patch, Refus
     if selection.is_empty() {
         return Err(NOTHING);
     }
-    let faces = super::faces_at(topology, flagged(&vertices));
+    let faces = super::faces_at(topology, vertices.to_vec());
     let mut pieces = Pieces::new(topology);
     let mut picked = Vec::new();
     for face in faces {
@@ -355,7 +350,7 @@ pub fn connect(topology: Topology, selection: &Selection) -> Result<Patch, Refus
             .face(face)
             .iter()
             .map(|c| c.vertex)
-            .filter(|v| vertices[*v as usize])
+            .filter(|v| vertices.has(*v))
             .collect();
         for (i, &from) in on.iter().enumerate() {
             let to = on[(i + 1) % on.len()];

@@ -21,7 +21,7 @@ pub(crate) use step::Step;
 pub(crate) use topology::{Topology, refine_diagonals, refine_uvs};
 
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
-use crate::operations::{MAX_FACES, OperationError, rebuild};
+use crate::operations::{OperationError, rebuild, room_for};
 use crate::trimesh::TriMesh;
 use glam::{Vec2, Vec3};
 use rayon::prelude::*;
@@ -146,10 +146,7 @@ pub(crate) fn spread_normals(step: &Step, normals: &[Vec3]) -> Vec<Vec3> {
 /// not matter.
 fn add(mesh: &ChunkedMesh, rounded: bool) -> Result<ChunkedMesh, OperationError> {
     let above = 2 * (mesh.level_count() - mesh.level()) as u32;
-    let faces = mesh.total_face_count().checked_mul(1 << above);
-    if faces.is_none_or(|faces| faces > MAX_FACES) {
-        return Err(OperationError::TooLarge);
-    }
+    room_for(mesh.total_face_count().checked_mul(1 << above))?;
     let (mut levels, shape) = match &mesh.levels {
         Some(levels) => ((**levels).clone(), levels.gather_shape(mesh)?),
         None => Levels::starting_with(mesh)?,

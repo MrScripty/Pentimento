@@ -1,6 +1,6 @@
 //! Taking elements away, with or without leaving a hole.
 
-use super::{NOTHING, faces_at, flagged};
+use super::{NOTHING, faces_at};
 use crate::poly_mesh::links::Topology;
 use crate::poly_mesh::{Corner, Element, NewFace, Patch, Refusal, Selection};
 use std::collections::{HashMap, HashSet};
@@ -8,15 +8,15 @@ use std::collections::{HashMap, HashSet};
 /// Remove the selected elements and every face that needs them.
 pub fn delete(topology: Topology, selection: &Selection, what: Element) -> Result<Patch, Refusal> {
     let faces = match what {
-        Element::Vertex => faces_at(topology, flagged(&selection.vertices(topology))),
+        Element::Vertex => faces_at(topology, selection.vertices(topology).to_vec()),
         Element::Edge => {
-            let edges = flagged(&selection.edges(topology));
+            let edges = selection.edges(topology).to_vec();
             let mut faces: Vec<u32> = edges.iter().flat_map(|e| topology.edge_faces(*e)).collect();
             faces.sort_unstable();
             faces.dedup();
             faces
         }
-        Element::Face => flagged(&selection.faces(topology)),
+        Element::Face => selection.faces(topology).to_vec(),
     };
     if faces.is_empty() {
         return Err(match what {
@@ -48,7 +48,7 @@ pub fn dissolve(
     let mut loose: HashSet<u32> = HashSet::new();
     match what {
         Element::Vertex => {
-            for vertex in flagged(&selection.vertices(topology)) {
+            for vertex in selection.vertices(topology).to_vec() {
                 loose.insert(vertex);
                 if topology.vertex_edges(vertex).len() == 2 {
                     continue;
@@ -60,7 +60,7 @@ pub fn dissolve(
             }
         }
         Element::Edge => {
-            for edge in flagged(&selection.edges(topology)) {
+            for edge in selection.edges(topology).to_vec() {
                 let faces: Vec<u32> = topology.edge_faces(edge).collect();
                 if let [a, b] = faces[..] {
                     groups.join(a, b);
@@ -70,12 +70,12 @@ pub fn dissolve(
         }
         Element::Face => {
             let on = selection.faces(topology);
-            for face in flagged(&on) {
+            for face in on.to_vec() {
                 for edge in topology.face_edges(face) {
                     let faces: Vec<u32> = topology.edge_faces(edge).collect();
                     if let [a, b] = faces[..]
-                        && on[a as usize]
-                        && on[b as usize]
+                        && on.has(a)
+                        && on.has(b)
                     {
                         groups.join(a, b);
                         loose.extend(topology.ends(edge));
@@ -131,7 +131,7 @@ pub fn dissolve(
     }
     let mut order: Vec<u32> = outlines.keys().copied().collect();
     order.sort_unstable();
-    let first = topology.mesh.face_count() as u32;
+    let first = topology.mesh.face_slots() as u32;
     let mut picked = Vec::new();
     for face in order {
         if merged.contains(&face) {

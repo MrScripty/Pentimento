@@ -150,7 +150,7 @@ fn damaged_containers_are_refused() {
         (8, u64::MAX, "stored size"),
         (8, 3, "stored size below the block lengths"),
         (16, u64::MAX, "size"),
-        (16, MAX_UNPACKED_BYTES - 16, "size far beyond the data"),
+        (16, (1 << 46) - 16, "size far beyond the data"),
         (16, 1_600_016, "one more element"),
         (24, 0, "stride 0"),
         (24, 7, "stride"),

@@ -1,5 +1,6 @@
 use super::super::tests::Folder;
 use super::super::textures::tests::png;
+use super::super::{MOST, too_large};
 use super::*;
 use serde_json::json;
 
@@ -360,7 +361,7 @@ fn a_node_that_contains_itself_is_read_once() {
 fn a_mesh_shown_too_often_is_refused_before_it_is_copied() {
     let mut json = scene();
     let node = json!({ "mesh": 0 });
-    let count = MOST_TRIANGLES / 200_000 + 1;
+    let count = MOST / 200_000 + 1;
     json["nodes"] = vec![node; count].into();
     json["scenes"][0]["nodes"] = (0..count).collect();
     json["accessors"][2]["count"] = 600_000.into();

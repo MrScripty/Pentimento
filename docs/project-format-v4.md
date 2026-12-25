@@ -92,10 +92,10 @@ older versions. An editor without this field refuses a project that has it.
 | | v1 to v3 | v4 |
 | --- | --- | --- |
 | File, or JSON part | 64 MiB | 64 MiB of JSON |
-| Vertices and triangles | 1,000,000 sculpt records, 250,000 render vertices | 268,435,456 together |
+| Vertices and triangles | 1,000,000 sculpt records, 250,000 render vertices | what fits into free memory |
 | Pixels | 16,777,216 | 268,435,456 |
 | Image bytes | 32 MiB | 2 GiB |
-| Unpacked arrays | | 16 GiB |
+| Unpacked arrays | | the free memory; 4,194,304 arrays |
 
 Every offset, length and count is checked against the file and these limits before memory is
 allocated. A damaged file is refused with a message and changes nothing.

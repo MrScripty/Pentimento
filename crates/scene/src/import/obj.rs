@@ -5,7 +5,7 @@ use super::polygon::triangulate;
 use super::source::Source;
 use super::surface::Surface;
 use super::text::{number, pieces, words};
-use super::{Draft, MOST_TRIANGLES, MOST_VERTICES, Part, too_large};
+use super::{Draft, Part};
 use bevy::prelude::*;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -201,9 +201,7 @@ fn number_corners(pieces: &mut [Piece]) -> Result<(), String> {
         total[2] += piece.normals.len();
         triangles += piece.corners.len().saturating_sub(piece.faces.len() * 2);
     }
-    if triangles > MOST_TRIANGLES || total.iter().any(|n| *n > MOST_VERTICES) {
-        return Err(too_large());
-    }
+    super::room_for(total.into_iter().max().unwrap_or(0), triangles)?;
     let sound = pieces.par_iter_mut().zip(starts).all(|(piece, start)| {
         for (corner, i) in &piece.relative {
             // Both numbers are below the limit on vertices, or fail the check.

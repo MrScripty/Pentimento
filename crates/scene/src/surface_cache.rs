@@ -9,6 +9,7 @@ use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Face, PrimitiveTopology};
 use painting::{FaceSides, MeshHit, SurfaceAtlas, SurfaceHit, SurfaceMesh, SurfacePoint};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -149,13 +150,31 @@ pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
     .map(Arc::new)
 }
 
-/// Hash of a mesh's geometry, normals and UVs.
+/// A copy of a list that may be long, made by all threads.
+pub(crate) fn copied<T: Copy + Send + Sync>(values: &[T]) -> Vec<T> {
+    values.par_iter().copied().collect()
+}
+
+/// Bytes that the data of a mesh takes.
+pub(crate) fn size(mesh: &Mesh) -> u64 {
+    let indices = match mesh.indices() {
+        Some(Indices::U16(indices)) => indices.len() * 2,
+        Some(Indices::U32(indices)) => indices.len() * 4,
+        None => 0,
+    };
+    mesh.count_vertices() as u64 * mesh.get_vertex_size() + indices as u64
+}
+
+/// Bytes that a thread hashes at a time.
+const HASH_BLOCK: usize = 1 << 20;
+
+/// Hash of a mesh's geometry, normals and UVs. It is only compared within a session.
 pub(crate) fn fingerprint(mesh: &Mesh) -> u64 {
     fn mix(hash: u64, word: u64) -> u64 {
         (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
-    fn bytes(mut hash: u64, data: &[u8]) -> u64 {
-        hash = mix(hash, data.len() as u64);
+    fn block(data: &[u8]) -> u64 {
+        let mut hash = 0;
         let mut chunks = data.chunks_exact(8);
         for chunk in &mut chunks {
             hash = mix(hash, u64::from_le_bytes(chunk.try_into().unwrap()));
@@ -164,6 +183,14 @@ pub(crate) fn fingerprint(mesh: &Mesh) -> u64 {
             hash = mix(hash, *byte as u64);
         }
         hash
+    }
+    fn bytes(hash: u64, data: &[u8]) -> u64 {
+        let hash = mix(hash, data.len() as u64);
+        if data.len() <= HASH_BLOCK {
+            return mix(hash, block(data));
+        }
+        let blocks: Vec<u64> = data.par_chunks(HASH_BLOCK).map(block).collect();
+        blocks.into_iter().fold(hash, mix)
     }
     let mut hash = mesh.primitive_topology() as u64;
     for attribute in [

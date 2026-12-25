@@ -48,6 +48,22 @@ pub(crate) fn layers_of(
     layers.cloned()
 }
 
+/// The layers in which an object is seen, for a mode that does not hide it yet.
+#[cfg(all(feature = "mesh_painting", feature = "selection"))]
+pub(crate) fn layers_seen(
+    layers: Option<&RenderLayers>,
+    height: Option<&crate::painted_height::Displaced>,
+) -> Option<RenderLayers> {
+    match height {
+        Some(height) => height.layers(),
+        None => layers.cloned(),
+    }
+}
+#[cfg(all(not(feature = "mesh_painting"), feature = "selection"))]
+pub(crate) fn layers_seen(layers: Option<&RenderLayers>, _: ()) -> Option<RenderLayers> {
+    layers.cloned()
+}
+
 /// Message for edit mode changes (internal)
 #[derive(Message, Debug, Clone)]
 pub enum EditModeEvent {

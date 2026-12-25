@@ -192,7 +192,7 @@ fn a_remesh_keeps_the_mask_and_refuses_too_much() {
             assert_eq!(*mask > 0.5, p.y > 0.0, "{p} {mask}");
         }
     }
-    let faces = MAX_FACES + 1;
+    let faces = MOST_FACES + 1;
     assert_eq!(
         Operation::Remesh { faces }.apply(&mesh).unwrap_err(),
         OperationError::TooLarge

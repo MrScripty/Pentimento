@@ -45,7 +45,8 @@ const TEXT_LIMITS: Limits = Limits {
 };
 const LIMITS: Limits = Limits {
     pixels: 1 << 28,
-    records: 1 << 28,
+    // Unpacking a file has made sure already that its geometry fits into memory.
+    records: usize::MAX,
     image_bytes: 2 << 30,
 };
 #[derive(Component, Clone, Copy, Debug)]
@@ -256,7 +257,7 @@ struct ObjectDocument {
     surface: Option<SurfaceDocument>,
     /// The polygons whose triangles are in `mesh`, if it was modeled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    polygons: Option<painting::poly_mesh::document::PolygonDocument>,
+    polygons: Option<painting::poly_mesh::document::Polygons>,
     /// Lines drawn on the object for remeshing.
     #[cfg(feature = "sculpting")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1288,6 +1289,11 @@ fn new_document(world: &mut World) -> ProjectDocument {
 }
 fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     idle(world)?;
+    let most = crate::graphics_limits::largest_buffer(world);
+    for object in &prepared.objects {
+        crate::graphics_limits::check(&object.mesh, most)
+            .map_err(|e| format!("An object of the project is too large. {e}"))?;
+    }
     if !world.contains_resource::<Assets<Mesh>>()
         || !world.contains_resource::<Assets<Image>>()
         || !world.contains_resource::<Assets<StandardMaterial>>()
@@ -1841,6 +1847,11 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
 /// Save now, or in a later frame if commands sent before are still to be carried out.
 fn save_when_ready(world: &mut World, save: WaitingSave) {
     if pending_document_commands(world) && save.since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(save);
+        return;
+    }
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::delays_save(world) {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;
     }

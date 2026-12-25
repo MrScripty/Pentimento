@@ -2,6 +2,7 @@
 
 use super::links::Topology;
 use super::patch::Picked;
+use super::store::{Marks, Seen};
 use glam::Vec3;
 use std::collections::{BinaryHeap, HashSet};
 
@@ -18,46 +19,58 @@ pub enum Element {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     kind: Element,
-    picked: Vec<bool>,
+    picked: Marks,
     count: usize,
     /// Elements in the order they were clicked.
     clicked: Vec<u32>,
 }
 
-fn count_of(topology: Topology, kind: Element) -> usize {
+/// All elements of a kind have lower numbers than this.
+fn slots(topology: Topology, kind: Element) -> usize {
     match kind {
-        Element::Vertex => topology.mesh.vertex_count(),
-        Element::Edge => topology.edge_count(),
-        Element::Face => topology.mesh.face_count(),
+        Element::Vertex => topology.mesh.vertex_slots(),
+        Element::Edge => topology.edge_slots(),
+        Element::Face => topology.mesh.face_slots(),
     }
+}
+
+fn exists(topology: Topology, kind: Element, item: u32) -> bool {
+    match kind {
+        Element::Vertex => topology.mesh.has_vertex(item),
+        Element::Edge => topology.has_edge(item),
+        Element::Face => topology.mesh.has_face(item),
+    }
+}
+
+/// The elements of a kind that `on` accepts.
+fn every(topology: Topology, kind: Element, on: impl Fn(u32) -> bool + Sync) -> Marks {
+    Marks::of(slots(topology, kind), |item| {
+        on(item) && exists(topology, kind, item)
+    })
 }
 
 impl Selection {
     pub fn none(topology: Topology, kind: Element) -> Self {
-        Self {
-            kind,
-            picked: vec![false; count_of(topology, kind)],
-            count: 0,
-            clicked: Vec::new(),
-        }
+        Self::from_marks(kind, Marks::new(slots(topology, kind)))
     }
     pub fn all(topology: Topology, kind: Element) -> Self {
-        Self::from_flags(kind, vec![true; count_of(topology, kind)])
+        Self::from_marks(kind, every(topology, kind, |_| true))
     }
-    fn from_flags(kind: Element, picked: Vec<bool>) -> Self {
+    fn from_marks(kind: Element, picked: Marks) -> Self {
         Self {
             kind,
-            count: picked.iter().filter(|p| **p).count(),
+            count: picked.count(),
             picked,
             clicked: Vec::new(),
         }
     }
     pub fn of(topology: Topology, kind: Element, items: impl IntoIterator<Item = u32>) -> Self {
-        let mut selection = Self::none(topology, kind);
+        let limit = slots(topology, kind);
+        let mut picked = Seen::new(limit);
         for item in items {
-            selection.set(item, true);
+            picked.insert(item);
         }
-        selection
+        Self::from_marks(kind, picked.into_marks(limit))
     }
     pub fn kind(&self) -> Element {
         self.kind
@@ -69,16 +82,17 @@ impl Selection {
         self.count == 0
     }
     pub fn has(&self, item: u32) -> bool {
-        self.picked[item as usize]
+        self.picked.has(item)
     }
+    pub fn marks(&self) -> &Marks {
+        &self.picked
+    }
+    /// The selected elements in ascending order.
     pub fn items(&self) -> impl Iterator<Item = u32> + '_ {
-        let picked = self.picked.iter().enumerate();
-        picked.filter(|(_, p)| **p).map(|(i, _)| i as u32)
+        self.picked.iter()
     }
     pub fn set(&mut self, item: u32, on: bool) {
-        let place = &mut self.picked[item as usize];
-        if *place != on {
-            *place = on;
+        if self.picked.set(item, on) {
             self.count = if on { self.count + 1 } else { self.count - 1 };
         }
         self.clicked.retain(|c| *c != item);
@@ -97,73 +111,104 @@ impl Selection {
     pub fn last(&self) -> Option<u32> {
         self.clicked.last().copied()
     }
-    pub fn invert(&self) -> Self {
-        Self::from_flags(self.kind, self.picked.iter().map(|p| !p).collect())
+    pub fn invert(&self, topology: Topology) -> Self {
+        let kind = self.kind;
+        Self::from_marks(kind, every(topology, kind, |item| !self.has(item)))
+    }
+    /// The same selection after faces changed, if no selected element is gone. New
+    /// elements are not selected.
+    pub fn kept(&self, topology: Topology) -> Option<Self> {
+        let limit = slots(topology, self.kind);
+        let fits = |item| (item as usize) < limit && exists(topology, self.kind, item);
+        self.items().all(fits).then(|| Self {
+            picked: self.picked.with_limit(limit),
+            ..self.clone()
+        })
     }
 
-    pub fn vertices(&self, topology: Topology) -> Vec<bool> {
+    pub fn vertices(&self, topology: Topology) -> Marks {
         let mesh = topology.mesh;
-        let mut out = vec![false; mesh.vertex_count()];
+        let mut out = Seen::new(mesh.vertex_slots());
         match self.kind {
             Element::Vertex => return self.picked.clone(),
             Element::Edge => {
-                for edge in self.items() {
-                    for vertex in topology.ends(edge) {
-                        out[vertex as usize] = true;
-                    }
+                for vertex in self.items().flat_map(|edge| topology.ends(edge)) {
+                    out.insert(vertex);
                 }
             }
             Element::Face => {
-                for face in self.items() {
-                    for corner in mesh.face(face) {
-                        out[corner.vertex as usize] = true;
-                    }
+                for corner in self.items().flat_map(|face| mesh.face(face)) {
+                    out.insert(corner.vertex);
                 }
             }
         }
-        out
+        out.into_marks(mesh.vertex_slots())
     }
-    pub fn edges(&self, topology: Topology) -> Vec<bool> {
+    pub fn edges(&self, topology: Topology) -> Marks {
+        let mut out = Seen::new(topology.edge_slots());
         match self.kind {
-            Element::Vertex => (0..topology.edge_count() as u32)
-                .map(|e| topology.ends(e).iter().all(|v| self.has(*v)))
-                .collect(),
-            Element::Edge => self.picked.clone(),
-            Element::Face => {
-                let mut out = vec![false; topology.edge_count()];
-                for face in self.items() {
-                    for edge in topology.face_edges(face) {
-                        out[edge as usize] = true;
+            Element::Vertex => {
+                for vertex in self.items() {
+                    for &edge in topology.vertex_edges(vertex) {
+                        // Once for both of its ends.
+                        let [low, high] = topology.ends(edge);
+                        if low == vertex && self.has(high) {
+                            out.insert(edge);
+                        }
                     }
                 }
-                out
+            }
+            Element::Edge => return self.picked.clone(),
+            Element::Face => {
+                for edge in self.items().flat_map(|face| topology.face_edges(face)) {
+                    out.insert(edge);
+                }
             }
         }
+        out.into_marks(topology.edge_slots())
     }
-    pub fn faces(&self, topology: Topology) -> Vec<bool> {
+    pub fn faces(&self, topology: Topology) -> Marks {
         let mesh = topology.mesh;
-        let faces = 0..mesh.face_count() as u32;
+        let mut out = Seen::new(mesh.face_slots());
+        // The first corner of a face speaks for all.
+        let mut look = |corner: u32, whole: &dyn Fn(u32) -> bool| {
+            let face = topology.face_of(corner);
+            if mesh.face_range(face).start == corner && whole(face) {
+                out.insert(face);
+            }
+        };
         match self.kind {
-            Element::Vertex => faces
-                .map(|f| mesh.face(f).iter().all(|c| self.has(c.vertex)))
-                .collect(),
-            Element::Edge => faces
-                .map(|f| topology.face_edges(f).all(|e| self.has(e)))
-                .collect(),
-            Element::Face => self.picked.clone(),
+            Element::Vertex => {
+                let whole = |face: u32| mesh.face(face).iter().all(|c| self.has(c.vertex));
+                for vertex in self.items() {
+                    for &corner in topology.vertex_corners(vertex) {
+                        look(corner, &whole);
+                    }
+                }
+            }
+            Element::Edge => {
+                let whole = |face: u32| topology.face_edges(face).all(|e| self.has(e));
+                for edge in self.items() {
+                    for &corner in topology.edge_corners(edge) {
+                        look(corner, &whole);
+                    }
+                }
+            }
+            Element::Face => return self.picked.clone(),
         }
+        out.into_marks(mesh.face_slots())
     }
     /// The same selection as elements of another kind.
     pub fn converted(&self, topology: Topology, kind: Element) -> Self {
         if kind == self.kind {
             return self.clone();
         }
-        let flags = match kind {
+        let marks = match kind {
             Element::Vertex => self.vertices(topology),
             Element::Edge => self.edges(topology),
             Element::Face => self.faces(topology),
         };
-        Self::from_flags(kind, flags)
+        Self::from_marks(kind, marks)
     }
     /// What a tool left selected, as elements of this kind.
     pub fn from_picked(topology: Topology, kind: Element, picked: &Picked) -> Self {
@@ -181,45 +226,80 @@ impl Selection {
     /// Add every element that touches the selection.
     pub fn grown(&self, topology: Topology) -> Self {
         let vertices = self.vertices(topology);
-        let on = |v: u32| vertices[v as usize];
-        let flags = match self.kind {
-            Element::Vertex => (0..vertices.len() as u32)
-                .map(|v| {
-                    on(v)
-                        || topology
-                            .vertex_edges(v)
-                            .iter()
-                            .any(|&e| on(topology.across(e, v)))
-                })
-                .collect(),
-            Element::Edge => (0..topology.edge_count() as u32)
-                .map(|e| topology.ends(e).into_iter().any(on))
-                .collect(),
-            Element::Face => (0..topology.mesh.face_count() as u32)
-                .map(|f| topology.mesh.face(f).iter().any(|c| on(c.vertex)))
-                .collect(),
-        };
-        Self::from_flags(self.kind, flags)
+        let limit = slots(topology, self.kind);
+        let mut out = Seen::new(limit);
+        for vertex in vertices.iter() {
+            match self.kind {
+                Element::Vertex => {
+                    out.insert(vertex);
+                    for &edge in topology.vertex_edges(vertex) {
+                        out.insert(topology.across(edge, vertex));
+                    }
+                }
+                Element::Edge => {
+                    for &edge in topology.vertex_edges(vertex) {
+                        out.insert(edge);
+                    }
+                }
+                Element::Face => {
+                    for &corner in topology.vertex_corners(vertex) {
+                        out.insert(topology.face_of(corner));
+                    }
+                }
+            }
+        }
+        Self::from_marks(self.kind, out.into_marks(limit))
     }
     /// Release every element that touches something not selected.
     pub fn shrunk(&self, topology: Topology) -> Self {
-        self.invert().grown(topology).invert()
+        // An element touches another one by a vertex.
+        let released = |vertex: u32| match self.kind {
+            Element::Vertex => !self.has(vertex),
+            Element::Edge => {
+                let mut edges = topology.vertex_edges(vertex).iter();
+                edges.any(|edge| !self.has(*edge))
+            }
+            Element::Face => {
+                let mut corners = topology.vertex_corners(vertex).iter();
+                corners.any(|corner| !self.has(topology.face_of(*corner)))
+            }
+        };
+        let mut out = self.picked.clone();
+        for item in self.items() {
+            let touches = match self.kind {
+                Element::Vertex => {
+                    let mut edges = topology.vertex_edges(item).iter();
+                    edges.any(|edge| released(topology.across(*edge, item)))
+                }
+                Element::Edge => topology.ends(item).into_iter().any(released),
+                Element::Face => {
+                    let mut corners = topology.mesh.face(item).iter();
+                    corners.any(|corner| released(corner.vertex))
+                }
+            };
+            if touches {
+                out.set(item, false);
+            }
+        }
+        Self::from_marks(self.kind, out)
     }
     /// Everything joined to the selection.
     pub fn linked(&self, topology: Topology) -> Self {
-        let mut reached = self.vertices(topology);
-        let mut open: Vec<u32> = (0..reached.len() as u32)
-            .filter(|v| reached[*v as usize])
-            .collect();
+        let limit = topology.mesh.vertex_slots();
+        let mut reached = Seen::new(limit);
+        let mut open: Vec<u32> = self.vertices(topology).to_vec();
+        for vertex in &open {
+            reached.insert(*vertex);
+        }
         while let Some(vertex) = open.pop() {
             for &edge in topology.vertex_edges(vertex) {
                 let next = topology.across(edge, vertex);
-                if !std::mem::replace(&mut reached[next as usize], true) {
+                if reached.insert(next) {
                     open.push(next);
                 }
             }
         }
-        Self::from_flags(Element::Vertex, reached).converted(topology, self.kind)
+        Self::from_marks(Element::Vertex, reached.into_marks(limit)).converted(topology, self.kind)
     }
 }
 
@@ -337,7 +417,7 @@ pub fn edge_ring(topology: Topology, edge: u32) -> EdgeRing {
 
 /// How much of a movement reaches each vertex: all for selected ones, and less with
 /// the distance along the surface up to `radius`.
-pub fn soft_weights(topology: Topology, selected: &[bool], radius: f32) -> Vec<(u32, f32)> {
+pub fn soft_weights(topology: Topology, selected: &Marks, radius: f32) -> Vec<(u32, f32)> {
     #[derive(PartialEq)]
     struct Reach(f32, u32, u32);
     impl Eq for Reach {}
@@ -351,23 +431,23 @@ pub fn soft_weights(topology: Topology, selected: &[bool], radius: f32) -> Vec<(
             Some(self.cmp(other))
         }
     }
-    let picked = (0..selected.len() as u32).filter(|v| selected[*v as usize]);
+    let picked = selected.iter();
     if radius.is_nan() || radius <= 0.0 {
         return picked.map(|v| (v, 1.0)).collect();
     }
     let mesh = topology.mesh;
     let mut open: BinaryHeap<Reach> = picked.map(|v| Reach(0.0, v, v)).collect();
-    let mut done = vec![false; selected.len()];
+    let mut done = Seen::new(selected.limit());
     let mut out = Vec::with_capacity(open.len());
     while let Some(Reach(distance, vertex, source)) = open.pop() {
-        if std::mem::replace(&mut done[vertex as usize], true) {
+        if !done.insert(vertex) {
             continue;
         }
         let near = 1.0 - distance / radius;
         out.push((vertex, near * near * (3.0 - 2.0 * near)));
         for &edge in topology.vertex_edges(vertex) {
             let next = topology.across(edge, vertex);
-            if !done[next as usize] {
+            if !done.has(next) {
                 // Straight to the selected vertex, not along the edges in between.
                 let distance: f32 = Vec3::distance(mesh.position(next), mesh.position(source));
                 if distance < radius {

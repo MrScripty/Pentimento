@@ -8,7 +8,7 @@ Brings models of other programs into the scene as objects that can be painted, s
 | ----------- | ----------- |
 | `mod.rs` | Chooses the reader, finishes what it found, stands the model on the ground at a workable size. |
 | `place.rs` | The import command: reads in the background, then adds everything in one step. |
-| `source.rs` | Opens the model and the files it names, within its folder and a budget. |
+| `source.rs` | Opens the model and the files it names, within its folder and the free memory. |
 | `gltf_file.rs`, `accessor.rs` | glTF 2.0, as text or binary, and the numbers in its buffers. |
 | `obj.rs`, `mtl.rs` | Wavefront OBJ and its materials. |
 | `stl.rs`, `ply.rs` | The two formats of 3D printing and scanning. |
@@ -38,6 +38,8 @@ Texture coordinates stay as the file has them. Overlapping ones are replaced whe
 
 ## Invariants
 - Nothing is allocated for a count that a file only claims.
+- The size of a model is limited by free memory, by the largest buffer of the graphics card
+  and by numbers of 32 bits, never by a fixed amount.
 - Only files inside the folder of the model are read.
 - A failed import leaves the scene as it was.
 - What could not be used is told to the user.

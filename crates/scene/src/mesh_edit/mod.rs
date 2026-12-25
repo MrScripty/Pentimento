@@ -4,17 +4,22 @@
 //! instead. [`session`] holds the polygons, the selection and the steps for undoing,
 //! [`control`] turns keys, pointer and commands into operations, and [`object`]
 //! writes the result back to the mesh asset when the mode ends or the project is
-//! saved.
+//! saved. What takes long is done by a [`work::Job`], and the window goes on.
 
 mod control;
+mod detail;
+mod dirty;
 mod display;
 mod drag;
+mod group_mesh;
+mod lines;
 mod object;
 mod overlay;
 mod session;
 #[cfg(all(test, feature = "sculpting"))]
 mod tests;
 mod view;
+mod work;
 
 pub use object::ModelPolygons;
 #[cfg(feature = "mesh_painting")]
@@ -30,18 +35,22 @@ use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
 use control::{Controls, Input, element, mode};
 use display::Display;
-use object::Published;
+use object::{Finished, Publication, Published, Source};
+use painting::poly_mesh::search::Finder;
 use pentimento_ipc::{
     BevyToUi, EditMode, MeshEditTool, MeshSelectionMode, ModelingCommand, ModelingState,
 };
-use session::{Session, Space};
+use session::{LARGE, Session, Space, Stage};
 use std::time::{Duration, Instant};
 use view::Sighting;
+use work::Job;
 
 /// Opening an object with more triangles takes long enough to say so first.
 const LONG_OPENING: usize = 500_000;
 /// Time for the interfaces to show that before the work begins.
 const NOTICE: Duration = Duration::from_millis(250);
+/// Seconds of work after which commands are refused instead of kept for later.
+const PATIENCE: f32 = 1.0;
 
 /// Shows a part of the edited object. Such entities are not scene objects.
 #[derive(Component)]
@@ -59,8 +68,56 @@ pub struct MeshEditState {
     display: Display,
     /// What the interfaces know.
     sent: Option<Report>,
-    /// A large object that is opened after the interfaces have said so, and since when.
-    opening: Option<(Entity, Instant)>,
+    /// A large object that is opened after the interfaces have said so.
+    opening: Option<Opening>,
+    /// The object is getting its new mesh.
+    writing: Option<Writing>,
+    /// Why that failed, for a save that waited for it.
+    not_written: Option<String>,
+    /// Commands for when the running work is done, oldest first.
+    waiting: Vec<MeshEditEvent>,
+}
+
+struct Opening {
+    entity: Entity,
+    triangles: usize,
+    since: Instant,
+    reading: Option<Reading>,
+    /// What the interfaces show.
+    said: String,
+}
+
+struct Reading {
+    job: Job<Result<Opened, String>>,
+    /// Identity of the asset that it began with.
+    contents: Option<[usize; 4]>,
+}
+
+/// An object as it is edited.
+struct Opened {
+    stage: Stage,
+    finder: Finder,
+}
+
+impl Opened {
+    fn new(source: Source, mode: MeshSelectionMode) -> Result<Self, String> {
+        let stage = Stage::new(source.polygons()?, element(mode));
+        stage.prepare();
+        let finder = Finder::new(stage.topology());
+        Ok(Self { stage, finder })
+    }
+}
+
+struct Writing {
+    job: Job<Result<Finished, String>>,
+    then: Then,
+}
+
+/// What follows when an object has its new mesh.
+enum Then {
+    Stay,
+    Leave,
+    Enter(Entity),
 }
 
 /// Everything about this mode that interfaces show.
@@ -115,9 +172,10 @@ impl Plugin for MeshEditModePlugin {
                     handle_tab_key,
                     handle_events,
                     open_announced.run_if(|state: Res<MeshEditState>| state.opening.is_some()),
+                    finish_writing.run_if(|state: Res<MeshEditState>| state.writing.is_some()),
                     handle_input,
                     display::show,
-                    display::draw_lines.run_if(resource_exists::<GizmoConfigStore>),
+                    lines::draw_lines.run_if(resource_exists::<GizmoConfigStore>),
                     report,
                 )
                     .chain(),
@@ -176,11 +234,14 @@ fn fail(world: &mut World, code: &str, message: impl Into<String>) {
 }
 
 fn handle_events(world: &mut World, mut cursor: Local<MessageCursor<MeshEditEvent>>) {
-    let events: Vec<MeshEditEvent> = {
-        let messages = world.resource::<Messages<MeshEditEvent>>();
-        cursor.read(messages).cloned().collect()
-    };
-    for event in events {
+    let mut events = std::mem::take(&mut world.resource_mut::<MeshEditState>().waiting);
+    let kept = events.len();
+    let messages = world.resource::<Messages<MeshEditEvent>>();
+    events.extend(cursor.read(messages).cloned());
+    for (i, event) in events.into_iter().enumerate() {
+        let Some(event) = unless_it_waits(world, event, i < kept) else {
+            continue;
+        };
         match event {
             MeshEditEvent::Enter { entity } => enter(world, entity),
             MeshEditEvent::Exit => leave(world),
@@ -195,6 +256,53 @@ fn handle_events(world: &mut World, mut cursor: Local<MessageCursor<MeshEditEven
             }),
         }
     }
+}
+
+/// Keep an event for later while something else is worked out. If that has taken long
+/// already when the event comes, say so instead.
+fn unless_it_waits(
+    world: &mut World,
+    event: MeshEditEvent,
+    is_kept: bool,
+) -> Option<MeshEditEvent> {
+    use ModelingCommand::{Adjust, Cancel};
+    let state = &mut *world.resource_mut::<MeshEditState>();
+    if let Some(writing) = &mut state.writing {
+        match event {
+            MeshEditEvent::Exit => writing.then = Then::Leave,
+            MeshEditEvent::Enter { entity } => writing.then = Then::Enter(entity),
+            event => state.waiting.push(event),
+        }
+        return None;
+    }
+    let working = state
+        .session
+        .as_ref()
+        .filter(|session| session.is_working());
+    let Some(session) = working else {
+        return Some(event);
+    };
+    match event {
+        MeshEditEvent::Command(Cancel) => {
+            state.waiting.clear();
+            state.controls.forget_waiting();
+            return Some(event);
+        }
+        // Of several numbers for the same operation only the last one counts.
+        MeshEditEvent::Command(Adjust(_)) => {
+            let is_adjust = |e: &MeshEditEvent| matches!(e, MeshEditEvent::Command(Adjust(_)));
+            if state.waiting.last().is_some_and(is_adjust) {
+                state.waiting.pop();
+            }
+            state.waiting.push(event);
+        }
+        event if is_kept || session.waited() < PATIENCE => state.waiting.push(event),
+        _ => {
+            let message = session.is_running();
+            fail(world, "mesh_edit", message);
+        }
+    }
+    None
 }
 
 /// Work on the open session, if there is one.
@@ -242,64 +350,143 @@ fn enter(world: &mut World, entity: Entity) {
     }
     if open.is_some() {
         leave(world);
-        if world.resource::<MeshEditState>().target_entity.is_some() {
+        let mut state = world.resource_mut::<MeshEditState>();
+        if let Some(writing) = &mut state.writing {
+            writing.then = Then::Enter(entity);
+            return;
+        }
+        if state.target_entity.is_some() {
             return;
         }
     }
-    let waiting = world.resource::<MeshEditState>().opening;
-    if waiting.is_some_and(|(waiting, _)| waiting == entity) {
+    let waiting = world.resource::<MeshEditState>().opening.as_ref();
+    if waiting.is_some_and(|waiting| waiting.entity == entity) {
         return;
     }
     let triangles = object::triangles(world, entity);
-    if triangles > LONG_OPENING && triangles <= object::MOST_TRIANGLES {
+    if triangles > LONG_OPENING {
         announce(world, entity, triangles);
-    } else {
-        world.resource_mut::<MeshEditState>().opening = None;
-        begin(world, entity);
+        return;
+    }
+    let mode = {
+        let mut state = world.resource_mut::<MeshEditState>();
+        state.opening = None;
+        state.selection_mode
+    };
+    let opened = Source::read(world, entity).and_then(|source| Opened::new(source, mode));
+    match opened {
+        Ok(opened) => begin(world, entity, opened),
+        Err(message) => fail(world, "mesh_edit", message),
     }
 }
 
 /// Say that an object is being opened. [`open_announced`] does it.
 fn announce(world: &mut World, entity: Entity, triangles: usize) {
     let mut state = world.resource_mut::<MeshEditState>();
-    state.opening = Some((entity, Instant::now()));
+    state.opening = Some(Opening {
+        entity,
+        triangles,
+        since: Instant::now(),
+        reading: None,
+        said: String::new(),
+    });
     let selection_mode = state.selection_mode;
     let tool = state.controls.tool;
-    let running = format!(
-        "Opening {:.1} million triangles. This takes a few seconds.",
-        triangles as f64 / 1.0e6
-    );
-    let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() else {
+    if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+        outbound.send(BevyToUi::EditModeChanged {
+            mode: EditMode::MeshEdit,
+        });
+        outbound.send(BevyToUi::MeshEditModeChanged {
+            active: true,
+            selection_mode,
+            tool,
+        });
+    }
+    tell_opening(world);
+}
+
+/// Say how long the opening object has taken already.
+fn tell_opening(world: &mut World) {
+    let mut state = world.resource_mut::<MeshEditState>();
+    let Some(opening) = &mut state.opening else {
         return;
     };
-    outbound.send(BevyToUi::EditModeChanged {
-        mode: EditMode::MeshEdit,
-    });
-    outbound.send(BevyToUi::MeshEditModeChanged {
-        active: true,
-        selection_mode,
-        tool,
-    });
-    outbound.send(BevyToUi::ModelingStateChanged(ModelingState {
-        running: Some(running),
-        ..default()
-    }));
+    let millions = opening.triangles as f64 / 1.0e6;
+    let said = match opening.since.elapsed().as_secs() {
+        0 => format!("Opening {millions:.1} million triangles..."),
+        seconds => {
+            format!("Opening {millions:.1} million triangles... {seconds} s. Esc to cancel.")
+        }
+    };
+    if opening.said == said {
+        return;
+    }
+    opening.said.clone_from(&said);
+    if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+        outbound.send(BevyToUi::ModelingStateChanged(ModelingState {
+            running: Some(said),
+            ..default()
+        }));
+    }
 }
 
 /// Open the announced object once the interfaces had time to say so.
 fn open_announced(world: &mut World) {
-    let mut state = world.resource_mut::<MeshEditState>();
-    let Some((entity, _)) = state.opening.filter(|(_, since)| since.elapsed() >= NOTICE) else {
-        return;
-    };
-    state.opening = None;
-    // Another mode may have begun in the meantime.
-    if world.get_entity(entity).is_ok() && may_enter(world) {
-        begin(world, entity);
+    match go_on_opening(world) {
+        Ok(true) => {
+            tell_opening(world);
+            return;
+        }
+        Ok(false) => {}
+        Err(message) => fail(world, "mesh_edit", message),
     }
-    if world.resource::<MeshEditState>().session.is_none() {
+    let mut state = world.resource_mut::<MeshEditState>();
+    state.opening = None;
+    if state.session.is_none() {
         withdraw(world);
     }
+}
+
+/// Take the next step of opening an object. Returns whether there is more to do.
+fn go_on_opening(world: &mut World) -> Result<bool, String> {
+    let no_keys = world
+        .get_resource::<FrontendInputBlockState>()
+        .is_some_and(|blocks| blocks.blocks_keyboard());
+    let keys = world.get_resource::<ButtonInput<KeyCode>>();
+    let is_cancelled = keys.is_some_and(|keys| !no_keys && keys.just_pressed(KeyCode::Escape));
+    let mut state = world.resource_mut::<MeshEditState>();
+    let mode = state.selection_mode;
+    let Some(opening) = &mut state.opening else {
+        return Ok(false);
+    };
+    let entity = opening.entity;
+    let result = match &opening.reading {
+        None if opening.since.elapsed() < NOTICE => return Ok(!is_cancelled),
+        None => None,
+        Some(Reading { job, contents }) => match job.poll() {
+            Ok(None) => return Ok(!is_cancelled && world.get_entity(entity).is_ok()),
+            Ok(Some(opened)) => Some((opened?, *contents)),
+            Err(stopped) => return Err(stopped.to_string()),
+        },
+    };
+    // Another mode may have begun in the meantime.
+    if is_cancelled || world.get_entity(entity).is_err() || !may_enter(world) {
+        return Ok(false);
+    }
+    let contents = object::identity(world, entity);
+    if let Some((opened, before)) = result
+        && before == contents
+    {
+        begin(world, entity, opened);
+        return Ok(false);
+    }
+    // Begin, or begin again if the object was changed meanwhile.
+    let source = Source::read(world, entity)?;
+    let job = Job::start("Opening", move || Opened::new(source, mode));
+    if let Some(opening) = &mut world.resource_mut::<MeshEditState>().opening {
+        opening.reading = Some(Reading { job, contents });
+    }
+    Ok(true)
 }
 
 /// Tell the interfaces that the announced object is not open after all.
@@ -318,27 +505,18 @@ fn withdraw(world: &mut World) {
 }
 
 /// Begin to edit an object.
-fn begin(world: &mut World, entity: Entity) {
-    let mesh = match object::open(world, entity) {
-        Ok(mesh) => mesh,
-        Err(message) => return fail(world, "mesh_edit", message),
-    };
+fn begin(world: &mut World, entity: Entity, opened: Opened) {
     crate::edit_mode::stop_painting(world);
     let transform = world.get::<GlobalTransform>(entity);
     let space = Space::new(transform.unwrap_or(&GlobalTransform::IDENTITY));
     let history = world.entity_mut(entity).take::<session::History>();
     let mut state = world.resource_mut::<MeshEditState>();
-    let mut session = Session::new(entity, space, mesh, element(state.selection_mode));
+    let mut session = Session::open(entity, space, opened.stage, opened.finder);
     if let Some(history) = history {
         session.resume(history);
     }
-    let counts = session.now().topology();
-    info!(
-        "Mesh edit mode: {} vertices, {} edges, {} faces",
-        counts.mesh.vertex_count(),
-        counts.edge_count(),
-        counts.mesh.face_count()
-    );
+    let [vertices, edges, faces] = session.now().totals();
+    info!("Mesh edit mode: {vertices} vertices, {edges} edges, {faces} faces");
     state.session = Some(session);
     state.target_entity = Some(entity);
     let mut mode = world.resource_mut::<EditModeState>();
@@ -351,25 +529,23 @@ fn begin(world: &mut World, entity: Entity) {
     }
 }
 
-/// Give the edited polygons to their object. The mode stays as it is.
-fn publish(world: &mut World) -> Result<(), String> {
-    let mut state = world.resource_mut::<MeshEditState>();
-    let state = &mut *state;
+/// The edited polygons, if their object does not have them yet. Ends the running tool.
+fn unpublished(world: &mut World) -> Result<Option<Publication>, String> {
+    let state = &mut *world.resource_mut::<MeshEditState>();
     let Some(session) = &mut state.session else {
-        return Ok(());
+        return Ok(None);
     };
     state.controls.cancel(session);
     if !session.edited {
-        return Ok(());
+        return Ok(None);
     }
-    let (entity, mesh) = (session.entity, session.now().mesh.clone());
-    let started = std::time::Instant::now();
-    let published = object::publish(world, entity, &mesh)?;
-    info!(
-        "Mesh edit wrote {} faces in {} ms",
-        mesh.face_count(),
-        started.elapsed().as_millis()
-    );
+    let (entity, stage) = (session.entity, session.now().clone());
+    Publication::read(world, entity, stage.mesh, stage.links).map(Some)
+}
+
+/// Give the finished asset to the object and tell the session about it.
+fn install(world: &mut World, finished: Finished) -> Result<(), String> {
+    let published = finished.install(world)?;
     if let Some(session) = &mut world.resource_mut::<MeshEditState>().session {
         match published {
             Published::Kept(mesh) => session.published(mesh, false),
@@ -379,10 +555,86 @@ fn publish(world: &mut World) -> Result<(), String> {
     Ok(())
 }
 
+/// Give the edited polygons to their object now. The mode stays as it is.
+fn publish(world: &mut World) -> Result<(), String> {
+    match unpublished(world)? {
+        Some(publication) => install(world, publication.work()?),
+        None => Ok(()),
+    }
+}
+
+/// Give the edited polygons to their object in the background.
+fn publish_later(world: &mut World, then: Then) -> Result<(), String> {
+    if let Some(publication) = unpublished(world)? {
+        let job = Job::start("Writing the object", move || publication.work());
+        world.resource_mut::<MeshEditState>().writing = Some(Writing { job, then });
+    }
+    Ok(())
+}
+
+/// Take over the object that [`publish_later`] made.
+fn finish_writing(world: &mut World) {
+    let mut state = world.resource_mut::<MeshEditState>();
+    let Some(writing) = state.writing.take() else {
+        return;
+    };
+    let result = match writing.job.poll() {
+        Ok(None) => {
+            state.writing = Some(writing);
+            return;
+        }
+        Ok(Some(finished)) => finished,
+        Err(stopped) => Err(stopped.to_string()),
+    };
+    let result = result.and_then(|finished| install(world, finished));
+    match (result, writing.then) {
+        (Ok(()), Then::Stay) => {}
+        (Ok(()), Then::Leave) => close(world),
+        (Ok(()), Then::Enter(entity)) => {
+            close(world);
+            enter(world, entity);
+        }
+        (Err(message), Then::Stay) => {
+            world.resource_mut::<MeshEditState>().not_written = Some(message);
+        }
+        (Err(message), _) => fail(world, "mesh_edit", message),
+    }
+}
+
+/// Writing the edited object takes so long that it should not stop the window.
+fn is_long_to_write(state: &MeshEditState) -> bool {
+    let session = state.session.as_ref();
+    session.is_some_and(|session| session.edited && session.now().mesh.face_count() > LARGE)
+}
+
+/// Whether a save has to wait for a large object to be brought up to date. Begins with
+/// that if need be.
+pub(crate) fn delays_save(world: &mut World) -> bool {
+    let Some(state) = world.get_resource::<MeshEditState>() else {
+        return false;
+    };
+    if state.writing.is_some() {
+        return true;
+    }
+    if state.not_written.is_some() || !is_long_to_write(state) || is_busy(world) {
+        return false;
+    }
+    if let Err(message) = publish_later(world, Then::Stay) {
+        world.resource_mut::<MeshEditState>().not_written = Some(message);
+        return false;
+    }
+    true
+}
+
 /// Bring the object up to date before it is saved.
 pub(crate) fn prepare_save(world: &mut World) -> Result<(), String> {
-    let state = world.get_resource::<MeshEditState>();
-    if state.is_none_or(|state| state.session.is_none()) {
+    let Some(mut state) = world.get_resource_mut::<MeshEditState>() else {
+        return Ok(());
+    };
+    if let Some(message) = state.not_written.take() {
+        return Err(message);
+    }
+    if state.session.is_none() {
         return Ok(());
     }
     if is_busy(world) {
@@ -391,29 +643,33 @@ pub(crate) fn prepare_save(world: &mut World) -> Result<(), String> {
     publish(world)
 }
 
-/// A tool of this mode is in the middle of a change.
+/// This mode is in the middle of a change.
 pub(crate) fn is_busy(world: &World) -> bool {
-    world
-        .get_resource::<MeshEditState>()
-        .is_some_and(|state| state.controls.is_busy())
+    world.get_resource::<MeshEditState>().is_some_and(|state| {
+        let working = state.session.as_ref().is_some_and(Session::is_working);
+        state.controls.is_busy() || working || state.writing.is_some()
+    })
 }
 
 fn leave(world: &mut World) {
-    if world
-        .resource_mut::<MeshEditState>()
-        .opening
-        .take()
-        .is_some()
-    {
+    let mut state = world.resource_mut::<MeshEditState>();
+    if state.opening.take().is_some() {
         withdraw(world);
     }
-    if world.resource::<MeshEditState>().target_entity.is_none() {
+    let state = world.resource::<MeshEditState>();
+    if state.target_entity.is_none() {
         return;
     }
-    if let Err(message) = publish(world) {
+    let result = match is_long_to_write(state) {
+        true => publish_later(world, Then::Leave),
+        false => publish(world),
+    };
+    if let Err(message) = result {
         return fail(world, "mesh_edit", message);
     }
-    close(world);
+    if world.resource::<MeshEditState>().writing.is_none() {
+        close(world);
+    }
 }
 
 /// End the mode without looking at the mesh again.
@@ -425,6 +681,10 @@ fn close(world: &mut World) {
     state.sent = None;
     state.controls.running = None;
     state.controls.menu = None;
+    state.controls.forget_waiting();
+    state.waiting.clear();
+    state.writing = None;
+    state.not_written = None;
     let selection_mode = state.selection_mode;
     let tool = state.controls.tool;
     display.close(world, target);
@@ -503,12 +763,20 @@ fn handle_input(world: &mut World, mut wheel: Local<MessageCursor<MouseWheel>>) 
     let space = Space::new(transform.unwrap_or(&GlobalTransform::IDENTITY));
     let sighting = Sighting::of(world);
     let mut hold = ViewHold::default();
+    let state = &mut *world.resource_mut::<MeshEditState>();
+    let is_writing = state.writing.is_some();
+    // Giving up the running work also gives up what was to follow it.
+    let working = state.session.as_ref().is_some_and(Session::is_working);
+    if working && input.keys.contains(&KeyCode::Escape) {
+        state.waiting.clear();
+    }
     with_session(world, |controls, session| {
+        controls.poll(session);
         if session.space != space {
             session.space = space;
             controls.place_handles(session);
         }
-        if let Some(view) = &sighting {
+        if let Some(view) = sighting.as_ref().filter(|_| !is_writing) {
             controls.step(session, &input, view);
         }
         let (view, wheel) = controls.holds();
@@ -529,6 +797,12 @@ fn report(world: &mut World) {
     };
     let controls = &state.controls;
     let shown = state.display.counts();
+    let writing = state.writing.as_ref();
+    let running = writing
+        .and_then(|writing| writing.job.describe())
+        .or_else(|| session.progress())
+        .or_else(|| state.display.progress())
+        .or_else(|| controls.describe());
     let report = Report {
         mode: state.selection_mode,
         tool: controls.tool,
@@ -539,7 +813,7 @@ fn report(world: &mut World) {
             can_redo: session.can_redo(),
             see_through: controls.see_through,
             soft_radius: controls.soft_radius,
-            running: controls.describe(),
+            running,
             last: session.last(),
             menu: controls.menu,
         },

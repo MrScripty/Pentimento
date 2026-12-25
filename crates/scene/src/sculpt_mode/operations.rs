@@ -8,7 +8,7 @@ use pentimento_ipc::{
     BevyToUi, SculptAxis, SculptCommand, SculptFilter, SculptFlowCommand, SculptFlowSettings,
     SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation as Request,
 };
-use sculpting::operations::MAX_FACES;
+use sculpting::operations::most_faces;
 use sculpting::{
     ChunkedMesh, FLOW_FACES, Filter, FlowSettings, GuideCurve, LevelChange, MaskOperation,
     Operation, OperationError,
@@ -230,6 +230,12 @@ fn faces_of_a_new_level(mesh: &ChunkedMesh) -> usize {
     mesh.total_face_count() << (2 * (mesh.level_count() - mesh.level()))
 }
 
+/// A number for people, of which only the first two digits count.
+fn rounded(number: usize) -> usize {
+    let unit = 10usize.pow(number.max(1).ilog10().saturating_sub(1));
+    number / unit * unit
+}
+
 /// Go back to a level through the history if the last step only left it.
 fn step_to_level(data: &mut SculptingData, level: usize) -> bool {
     let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
@@ -447,7 +453,7 @@ fn describe_mesh(
             current: mesh.level() as u32 + 1,
             total: mesh.level_count() as u32,
             next_faces: faces_of_a_new_level(mesh),
-            max_faces: MAX_FACES,
+            max_faces: rounded(most_faces()),
         },
     })
 }

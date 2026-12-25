@@ -1,6 +1,6 @@
 use super::*;
 use crate::normals::face_shares;
-use crate::operations::{Filter, MaskOperation, Operation};
+use crate::operations::{FACE_BYTES, FREE, Filter, MaskOperation, Operation};
 use crate::{BrushInput, BrushPreset, ChunkConfig, SculptingPipeline, validate_sculpt_surface};
 use bevy::prelude::{Cuboid, Mesh, Meshable, Plane3d, Sphere, Torus};
 use glam::{DVec3, Quat};
@@ -354,12 +354,15 @@ fn a_surface_too_large_gets_no_level_and_unknown_levels_are_refused() {
     assert_eq!(relief(&mesh, 3, 0).err(), unknown);
     assert_eq!(relief(&mesh, 1, 2).err(), unknown);
     let large = import(Sphere::new(1.0).mesh().uv(1500, 750));
-    assert!(large.total_face_count() * 4 < MAX_FACES);
-    assert!(large.total_face_count() * 16 > MAX_FACES);
+    // Room for one more level but not for two.
+    let free = large.total_face_count() as u64 * 8 * FACE_BYTES;
+    FREE.set(Some(free));
     let low = go(&level(&large, LevelChange::Add), 0);
-    assert_eq!(
-        refused(&low, LevelChange::Add),
-        Some(OperationError::TooLarge)
+    let refusal = refused(&low, LevelChange::Add);
+    assert!(
+        matches!(refusal, Some(OperationError::Memory(shortage))
+            if shortage.free == free && shortage.needed == 2 * free),
+        "{refusal:?}"
     );
 }
 

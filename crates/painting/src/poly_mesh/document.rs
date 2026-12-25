@@ -2,7 +2,7 @@
 
 use super::shading::RenderMesh;
 use super::triangulate::triangulate;
-use super::{Corner, NewFace, PolyMesh};
+use super::{Builder, Corner, PolyMesh};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -31,16 +31,17 @@ pub struct PolygonDocument {
 
 impl PolygonDocument {
     pub fn new(mesh: &PolyMesh) -> Self {
-        let corners = mesh.corners();
-        let faces = 0..mesh.face_count() as u32;
+        let mesh = &*mesh.compact();
+        let faces = mesh.faces();
+        let corners = || faces.clone().flat_map(|f| mesh.face(f));
         Self {
             positions: mesh.positions().iter().map(|p| p.to_array()).collect(),
             sizes: faces.clone().map(|f| mesh.face(f).len() as u32).collect(),
-            smooth: faces.map(|f| mesh.smooth(f).into()).collect(),
-            vertices: corners.iter().map(|c| c.vertex).collect(),
-            hard: corners.iter().map(|c| c.hard.into()).collect(),
+            smooth: faces.clone().map(|f| mesh.smooth(f).into()).collect(),
+            vertices: corners().map(|c| c.vertex).collect(),
+            hard: corners().map(|c| c.hard.into()).collect(),
             uvs: if mesh.has_uvs() {
-                corners.iter().map(|c| c.uv.to_array()).collect()
+                corners().map(|c| c.uv.to_array()).collect()
             } else {
                 Vec::new()
             },
@@ -60,27 +61,58 @@ impl PolygonDocument {
         {
             return Err("polygons with missing or surplus data".into());
         }
-        let mut at = 0;
-        let faces = self.sizes.iter().zip(&self.smooth).map(|(size, smooth)| {
+        let mut builder = Builder::new(self.sizes.len());
+        let (mut at, mut face) = (0, Vec::new());
+        for (size, smooth) in self.sizes.iter().zip(&self.smooth) {
             let range = at..at + *size as usize;
             at = range.end;
-            let corner = |i: usize| Corner {
+            face.clear();
+            face.extend(range.map(|i| Corner {
                 vertex: self.vertices[i],
                 uv: self.uvs.get(i).map_or(Vec2::ZERO, |uv| Vec2::from(*uv)),
                 hard: self.hard[i] == 1,
-            };
-            NewFace {
-                corners: range.map(corner).collect(),
-                smooth: *smooth == 1,
-            }
-        });
+            }));
+            builder.face(&face, *smooth == 1);
+        }
         let positions: Vec<Vec3> = self.positions.iter().map(|p| Vec3::from(*p)).collect();
-        let mesh =
-            PolyMesh::from_faces(positions, faces, mapped).map_err(|error| error.to_string())?;
+        let mesh = builder.checked(&positions, mapped);
+        let mesh = mesh.map_err(|error| error.to_string())?;
         if mesh.vertex_count() != self.positions.len() {
             return Err("polygons with unused vertices".into());
         }
         Ok(mesh)
+    }
+}
+
+/// The polygons in a project: a mesh to be saved, which is put into its saved form only
+/// while the file is written, or that form as it was read.
+#[derive(Clone, Debug)]
+pub enum Polygons {
+    Mesh(PolyMesh),
+    Saved(PolygonDocument),
+}
+
+impl Polygons {
+    pub fn restore(&self) -> Result<PolyMesh, String> {
+        match self {
+            Self::Mesh(mesh) => Ok(mesh.compact().into_owned()),
+            Self::Saved(document) => document.restore(),
+        }
+    }
+}
+
+impl Serialize for Polygons {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Mesh(mesh) => PolygonDocument::new(mesh).serialize(serializer),
+            Self::Saved(document) => document.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Polygons {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        PolygonDocument::deserialize(deserializer).map(Self::Saved)
     }
 }
 
@@ -91,7 +123,7 @@ pub fn is_shown_by(mesh: &PolyMesh, shown: &RenderMesh) -> bool {
     }
     let mut next = shown.indices.iter();
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
-    (0..mesh.face_count() as u32).all(|face| {
+    mesh.faces().all(|face| {
         points.clear();
         triangles.clear();
         points.extend(mesh.points(face));

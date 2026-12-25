@@ -20,8 +20,9 @@ pub struct SculptLevels {
     pub current: u32,
     /// 1 for an object without further levels.
     pub total: u32,
-    /// Faces that one more level would have, and the most an object can have.
+    /// Faces that one more level would have.
     pub next_faces: usize,
+    /// Faces for which there is memory now, roughly.
     pub max_faces: usize,
 }
 

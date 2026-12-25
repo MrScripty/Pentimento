@@ -1,8 +1,8 @@
 //! Merging vertices.
 
-use super::{NOTHING, faces_at, flagged};
+use super::{NOTHING, faces_at};
 use crate::poly_mesh::links::Topology;
-use crate::poly_mesh::{Corner, NewFace, Patch, Picked, Refusal, Selection};
+use crate::poly_mesh::{Corner, NewFace, Patch, Picked, PolyMesh, Refusal, Selection};
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -21,7 +21,7 @@ pub enum MergeAt {
 /// Merge the selected vertices. Edges and faces that shrink to nothing disappear.
 pub fn merge(topology: Topology, selection: &Selection, at: MergeAt) -> Result<Patch, Refusal> {
     let mesh = topology.mesh;
-    let vertices = flagged(&selection.vertices(topology));
+    let vertices = selection.vertices(topology).to_vec();
     if vertices.is_empty() {
         return Err(NOTHING);
     }
@@ -63,7 +63,7 @@ pub fn merge(topology: Topology, selection: &Selection, at: MergeAt) -> Result<P
             }
         }
         MergeAt::Distance(distance) => {
-            for group in near(mesh.positions(), &vertices, distance) {
+            for group in near(mesh, &vertices, distance) {
                 gather(&group, group[0], mean(&group));
             }
         }
@@ -89,7 +89,7 @@ fn connected(topology: Topology, selection: &Selection) -> Vec<Vec<u32>> {
     let edges = selection.edges(topology);
     let mut seen = std::collections::HashSet::new();
     let mut groups = Vec::new();
-    for edge in flagged(&edges) {
+    for edge in edges.to_vec() {
         let start = topology.ends(edge)[0];
         if !seen.insert(start) {
             continue;
@@ -100,7 +100,7 @@ fn connected(topology: Topology, selection: &Selection) -> Vec<Vec<u32>> {
             next += 1;
             for &edge in topology.vertex_edges(vertex) {
                 let other = topology.across(edge, vertex);
-                if edges[edge as usize] && seen.insert(other) {
+                if edges.has(edge) && seen.insert(other) {
                     group.push(other);
                 }
             }
@@ -111,7 +111,7 @@ fn connected(topology: Topology, selection: &Selection) -> Vec<Vec<u32>> {
 }
 
 /// Groups of vertices within a distance of their first one.
-fn near(positions: &[Vec3], vertices: &[u32], distance: f32) -> Vec<Vec<u32>> {
+fn near(mesh: &PolyMesh, vertices: &[u32], distance: f32) -> Vec<Vec<u32>> {
     // Cells a little larger than the distance, so rounding never skips a neighbour.
     let size = (distance * 1.001).max(f32::MIN_POSITIVE * 1.0e6);
     let cell = |p: Vec3| {
@@ -123,7 +123,7 @@ fn near(positions: &[Vec3], vertices: &[u32], distance: f32) -> Vec<Vec<u32>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut cells: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
     for &vertex in vertices {
-        let p = positions[vertex as usize];
+        let p = mesh.position(vertex);
         let [x, y, z] = cell(p);
         let found = (0..27).find_map(|i| {
             let near = [x + i % 3 - 1, y + i / 3 % 3 - 1, z + i / 9 - 1];
@@ -131,7 +131,7 @@ fn near(positions: &[Vec3], vertices: &[u32], distance: f32) -> Vec<Vec<u32>> {
                 .get(&near)?
                 .iter()
                 .copied()
-                .find(|group| positions[groups[*group][0] as usize].distance(p) <= distance)
+                .find(|group| mesh.position(groups[*group][0]).distance(p) <= distance)
         });
         match found {
             Some(group) => groups[group].push(vertex),
