@@ -9,8 +9,9 @@ use crate::commands::{
     MeshSelectionMode, ModelCommand, ModelToolInfo, ModelingCommand, ModelingState, NodePicture,
     ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool,
-    PaintToolInfo, SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand,
-    SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
+    PaintToolInfo, PaintedHeightCommand, PaintedHeightInfo, SculptAlpha, SculptAlphaInfo,
+    SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo,
+    SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -224,6 +225,9 @@ pub enum BevyToUi {
         mask: Option<u32>,
         pictures: Vec<NodePicture>,
     },
+
+    /// The height painted on the current object. None without a single painted one.
+    PaintedHeightChanged { object: Option<PaintedHeightInfo> },
 }
 
 impl BevyToUi {
@@ -369,6 +373,9 @@ pub enum UiToBevy {
 
     /// Lights, surroundings, camera, materials, and undo in object mode.
     LookCommand(LookCommand),
+
+    /// How the height painted on an object is shown, and baking it into geometry.
+    PaintedHeight(PaintedHeightCommand),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

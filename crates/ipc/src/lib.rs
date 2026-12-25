@@ -46,6 +46,9 @@ pub use commands::{
     SceneLightInfo, SceneObjectCommand, SelectedMaterial, Surroundings, SurroundingsKind,
     ToneMapping, Turntable, ViewSettings,
 };
+pub use commands::{
+    PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
+};
 
 // Input types
 pub use input::{KeyboardEvent, Modifiers, MouseButton, MouseEvent};

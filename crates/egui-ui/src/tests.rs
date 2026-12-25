@@ -174,6 +174,7 @@ impl Harness {
                     detail: SculptDetail::default(),
                     shading: SculptShading::Object,
                     wireframe: false,
+                    painted_height: true,
                 }),
             },
         );
