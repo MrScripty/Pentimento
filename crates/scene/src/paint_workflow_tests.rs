@@ -1079,6 +1079,13 @@ mod with_sculpting {
     fn enter(s: &mut Studio, mode: EditMode) {
         s.send(UiToBevy::SetEditMode { mode });
         s.settle();
+        // Large objects take longer than those frames.
+        let started = std::time::Instant::now();
+        while crate::sculpt_mode::is_changing(s.app.world()) {
+            assert!(started.elapsed().as_secs() < 60, "the mode change hangs");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            s.settle();
+        }
     }
     fn operate(s: &mut Studio, operation: SculptOperation) {
         let command = SculptCommand::Operation { operation };

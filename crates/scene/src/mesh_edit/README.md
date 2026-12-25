@@ -9,7 +9,6 @@ Edit mesh mode in the scene: keys, pointer and commands become modeling operatio
 |-------------|-------------|
 | `mod.rs` | The mode: entering, leaving, commands and what interfaces are told. |
 | `session.rs` | Polygons, selection, running preview and steps for undoing. Decides what is done at once and what in the background. |
-| `work.rs` | Work on a thread of its own. |
 | `control.rs` | What each key, click and tool does. |
 | `drag.rs` | Numbers from dragging, typing, snapping and axis locks. |
 | `view.rs` | The camera as seen from the object. |

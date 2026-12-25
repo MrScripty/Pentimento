@@ -11,6 +11,7 @@ object's geometry.
 | `display.rs` | Pieces that show a displaced object, and rays against them. |
 | `bake.rs` | Baking on a thread, installing the result, and the undo step. |
 | `tests.rs` | Everything through the real commands, with undo, save and open. |
+| `passage_tests.rs` | Entering and leaving sculpting with a large object, against the short way. |
 | `tests/export.rs` | Displaced objects in files of other programs, read again and compared. |
 
 ## Problem
@@ -27,6 +28,8 @@ A displaced object is hidden through its render layers, and entities below it sh
 of the moved surface (`painting::displacement`). Transform, visibility and material stay
 those of the object. Modes that hide the object themselves take over through
 `Displaced::give_way`; sculpting moves its own chunks instead (`sculpt_mode/height.rs`).
+When a large object leaves sculpting, its pieces and normal map are made on a thread before
+that (`sculpt_mode/repaint.rs`) and `show_made` puts them in place in the same frame.
 
 Brushes, picking and outlines use what is seen: `raycast` finds the shown point and the
 point of the real surface below it.

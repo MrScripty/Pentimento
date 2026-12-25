@@ -288,8 +288,11 @@ fn show_lines(world: &mut World, shown: bool) -> bool {
 /// Take the picture as soon as everything is there.
 fn advance(world: &mut World) {
     let surrounded = world.resource::<surroundings::Cubes>().ready();
-    let prepared =
-        world.resource::<Prepared>().now() && surrounded && area_shadows::ready_for_picture(world);
+    // An object that changes sides in the frame of the picture could be missing from it.
+    let prepared = world.resource::<Prepared>().now()
+        && surrounded
+        && area_shadows::ready_for_picture(world)
+        && !crate::edit_mode::is_between(world);
     let mut task = world.resource_mut::<Task>();
     if task.since.elapsed() > LONGEST_WAIT {
         end(world);

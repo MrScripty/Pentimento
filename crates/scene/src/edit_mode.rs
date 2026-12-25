@@ -134,6 +134,7 @@ pub(crate) fn current(world: &World) -> EditMode {
     if world
         .get_resource::<crate::SculptState>()
         .is_some_and(|s| s.active)
+        || crate::sculpt_mode::is_opening(world)
     {
         return EditMode::Sculpt;
     }
@@ -146,6 +147,31 @@ pub(crate) fn current(world: &World) -> EditMode {
     world
         .get_resource::<EditModeState>()
         .map_or(EditMode::None, |s| s.mode)
+}
+
+/// Whether a large object is on its way into a mode or out of it. It looks as before
+/// until it changes sides within a single frame.
+#[cfg_attr(
+    not(any(feature = "sculpting", feature = "mesh_editing")),
+    allow(unused)
+)]
+pub(crate) fn is_between(world: &World) -> bool {
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_changing(world) {
+        return true;
+    }
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::is_writing(world) {
+        return true;
+    }
+    false
+}
+
+/// Whether a mode was chosen that did not begin yet.
+#[cfg(feature = "sculpting")]
+pub(crate) fn is_requested(world: &World) -> bool {
+    let request = world.get_resource::<ModeRequest>();
+    request.is_some_and(|request| request.mode.is_some())
 }
 
 pub(crate) fn request(world: &mut World, mode: EditMode) {
@@ -182,6 +208,15 @@ fn apply_mode_request(world: &mut World) {
     let Some(wanted) = world.resource::<ModeRequest>().mode else {
         return;
     };
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_leaving(world) {
+        // A large object takes longer than a request may wait.
+        return;
+    }
+    #[cfg(feature = "sculpting")]
+    if wanted != EditMode::Sculpt && crate::sculpt_mode::is_opening(world) {
+        crate::sculpt_mode::stop_opening(world);
+    }
     #[cfg(feature = "mesh_editing")]
     if crate::mesh_edit::is_writing(world) {
         // Leaving a large object takes as long as it takes.

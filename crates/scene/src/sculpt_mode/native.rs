@@ -4,6 +4,7 @@
 //! before it left behind.
 
 use super::SculptEvent;
+use super::passage::{self, Asked};
 use super::session::apply_sculpt_event;
 use crate::edit_mode::EditModeState;
 use bevy::input::mouse::MouseButton;
@@ -249,6 +250,212 @@ fn detach_public_paint_ownership(
     }
 }
 
+/// The pointer as the native events of a frame leave it.
+struct Pointer {
+    focused: bool,
+    left_down: bool,
+    cursor: Option<Vec2>,
+}
+
+impl Pointer {
+    fn follow(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved(event) => self.cursor = Some(event.position),
+            WindowEvent::MouseButtonInput(event) if event.button == MouseButton::Left => {
+                self.left_down = event.state.is_pressed()
+            }
+            WindowEvent::WindowFocused(event) => {
+                self.focused = event.focused;
+                if !self.focused {
+                    self.cursor = None;
+                    self.left_down = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn paint(
+        &self,
+        world: &mut World,
+        ownership: &mut NativePaintOwnership,
+        events: Vec<WindowEvent>,
+        finish: bool,
+    ) {
+        dispatch_native_paint(
+            world,
+            ownership,
+            events,
+            self.focused,
+            self.left_down,
+            self.cursor,
+            finish,
+        );
+    }
+}
+
+/// Carry out one event, or begin with it if that takes long.
+fn perform(world: &mut World, event: SculptEvent) {
+    if passage::begin(world, &event) {
+        return;
+    }
+    world
+        .run_system_cached_with(apply_sculpt_event, event)
+        .expect("Sculpt event owner resources available");
+}
+
+/// Undo or redo a paint stroke, or without a brush what was done to the scene.
+fn restore_outside(world: &mut World, redo: bool, was_held: bool) {
+    if !world.resource::<crate::PaintMode>().active {
+        // Otherwise the keys of object mode have seen the shortcut themselves.
+        #[cfg(feature = "atmosphere")]
+        if was_held && crate::edit_mode::current(world) == EditMode::None {
+            match redo {
+                true => crate::look::redo(world),
+                false => crate::look::undo(world),
+            };
+        }
+        let _ = was_held;
+        return;
+    }
+    match world.resource::<crate::PaintMode>().target {
+        pentimento_ipc::PaintTarget::Canvas => {
+            if let Some(id) = world
+                .resource::<crate::ActiveCanvasPlane>()
+                .entity
+                .and_then(|entity| world.get::<crate::CanvasPlane>(entity))
+                .map(|canvas| canvas.plane_id)
+                && let Some(mut paint) = world.get_resource_mut::<crate::PaintingResource>()
+            {
+                if redo {
+                    paint.redo(id);
+                } else {
+                    paint.undo(id);
+                }
+            }
+        }
+        #[cfg(feature = "mesh_painting")]
+        pentimento_ipc::PaintTarget::DirectUv => {
+            if let Some(entity) = world.resource::<crate::PaintMode>().direct_target {
+                if redo {
+                    crate::redo_mesh_paint(world, entity);
+                } else {
+                    crate::undo_mesh_paint(world, entity);
+                }
+            }
+        }
+        #[cfg(not(feature = "mesh_painting"))]
+        pentimento_ipc::PaintTarget::DirectUv => {}
+    }
+}
+
+/// Shift+Tab begins or ends painting.
+fn toggle_paint(world: &mut World, ownership: &mut NativePaintOwnership, pointer: &Pointer) {
+    if matches!(
+        world.resource::<EditModeState>().mode,
+        EditMode::Sculpt | EditMode::MeshEdit
+    ) {
+        return;
+    }
+    let active = !world.resource::<crate::PaintMode>().active;
+    world.resource_mut::<crate::PaintMode>().active = active;
+    world
+        .resource_mut::<crate::OutboundUiMessages>()
+        .send(BevyToUi::EditModeChanged {
+            mode: if active {
+                EditMode::Paint
+            } else {
+                EditMode::None
+            },
+        });
+    if !active {
+        if ownership.canvas.is_some() {
+            world.resource_mut::<crate::PaintMode>().current_stroke = None;
+            world.write_message(crate::PaintEvent::StrokeCancel);
+        }
+        world.resource_mut::<crate::PaintMode>().sample_color = false;
+        pointer.paint(world, ownership, Vec::new(), false);
+    }
+}
+
+/// Resolve one event of the native frame, or one that had to wait.
+fn handle_event(
+    world: &mut World,
+    ownership: &mut NativePaintOwnership,
+    pointer: &mut Pointer,
+    event: SculptEvent,
+    was_held: bool,
+) {
+    if matches!(event, SculptEvent::NativeFrameBegin { .. }) {
+        ownership.canvas_sampled = false;
+    }
+    if let SculptEvent::NativeFrameEnd { left_down } = event {
+        pointer.left_down &= left_down;
+        // This reconciliation only touches strokes claimed by native admission.
+        pointer.paint(world, ownership, Vec::new(), true);
+    }
+    let mode = world.resource::<EditModeState>().mode;
+    match event {
+        SculptEvent::KeyboardPaintToggle | SculptEvent::KeyboardToggle { .. }
+            if mode != EditMode::Sculpt && native_has_public_paint_stroke(world, ownership) =>
+        {
+            world
+                .resource_mut::<crate::OutboundUiMessages>()
+                .send(BevyToUi::Error {
+                    code: "native_mode_change_rejected".into(),
+                    message:
+                        "Finish or cancel the programmatic paint stroke before changing modes."
+                            .into(),
+                });
+            return;
+        }
+        SculptEvent::KeyboardPaintToggle => return toggle_paint(world, ownership, pointer),
+        SculptEvent::KeyboardUndo | SculptEvent::KeyboardRedo if mode != EditMode::Sculpt => {
+            let redo = matches!(event, SculptEvent::KeyboardRedo);
+            return restore_outside(world, redo, was_held);
+        }
+        _ => {}
+    }
+    perform(world, event);
+    entered(world, ownership, pointer, mode);
+    flush_native_paint(world);
+}
+
+/// Hand the pointer over if sculpting began since `before`.
+fn entered(
+    world: &mut World,
+    ownership: &mut NativePaintOwnership,
+    pointer: &Pointer,
+    before: EditMode,
+) {
+    if before != EditMode::Sculpt && world.resource::<EditModeState>().mode == EditMode::Sculpt {
+        // A successful Enter closes an interrupted native paint gesture through
+        // its existing cancellation route. Rejected Enter preserves that owner.
+        pointer.paint(world, ownership, Vec::new(), false);
+        world
+            .resource_mut::<crate::ActiveCanvasPlane>()
+            .camera_locked = false;
+    }
+}
+
+/// Finish entering or leaving with a large object, and then do what was asked for since.
+fn follow_passage(world: &mut World, ownership: &mut NativePaintOwnership, pointer: &mut Pointer) {
+    let (completed, held) = passage::advance(world);
+    if let Some(event) = completed {
+        let before = world.resource::<EditModeState>().mode;
+        passage::complete(world, event);
+        entered(world, ownership, pointer, before);
+        flush_native_paint(world);
+    }
+    for asked in held {
+        match passage::admit(world, asked) {
+            Some(Asked::Event(event)) => handle_event(world, ownership, pointer, event, true),
+            Some(Asked::Command(command)) => super::apply_sculpt_command(world, &command),
+            None => {}
+        }
+    }
+}
+
 /// Handle sculpt mode events
 pub(super) fn handle_sculpt_events(
     world: &mut World,
@@ -273,182 +480,43 @@ pub(super) fn handle_sculpt_events(
         },
     );
     detach_public_paint_ownership(world, &mut ownership, &mut paint_cursor);
-    // Public paint/sculpt commands remain owned by their original processors.
-    // Settle them before admitting a native press; never steal a public stroke.
-    flush_native_paint(world);
-    for event in public {
-        world
-            .run_system_cached_with(apply_sculpt_event, event)
-            .expect("Sculpt event owner resources available");
-        flush_native_paint(world);
-    }
     if ownership.generation != generation {
         *ownership = NativePaintOwnership {
             generation,
             ..default()
         };
     }
-    let (mut focused, mut left_down, mut cursor) = origin;
-    for item in &native {
-        if let Some(raw) = &item.raw {
-            match raw {
-                WindowEvent::CursorMoved(event) => cursor = Some(event.position),
-                WindowEvent::MouseButtonInput(event) if event.button == MouseButton::Left => {
-                    left_down = event.state.is_pressed()
-                }
-                WindowEvent::WindowFocused(event) => {
-                    focused = event.focused;
-                    if !focused {
-                        cursor = None;
-                        left_down = false;
-                    }
-                }
-                _ => {}
-            }
-            if world.resource::<EditModeState>().mode != EditMode::Sculpt {
-                dispatch_native_paint(
-                    world,
-                    &mut ownership,
-                    vec![raw.clone()],
-                    focused,
-                    left_down,
-                    cursor,
-                    false,
-                );
-            }
-        }
-        let Some(event) = item.sculpt.as_ref() else {
-            continue;
-        };
-        if matches!(event, SculptEvent::NativeFrameBegin { .. }) {
-            ownership.canvas_sampled = false;
-        }
-        if let SculptEvent::NativeFrameEnd {
-            left_down: final_down,
-        } = event
-        {
-            left_down &= final_down;
-            // This reconciliation only touches strokes claimed by native admission.
-            dispatch_native_paint(
-                world,
-                &mut ownership,
-                Vec::new(),
-                focused,
-                left_down,
-                cursor,
-                true,
-            );
-        }
-        if matches!(
-            event,
-            SculptEvent::KeyboardPaintToggle | SculptEvent::KeyboardToggle { .. }
-        ) && world.resource::<EditModeState>().mode != EditMode::Sculpt
-            && native_has_public_paint_stroke(world, &ownership)
-        {
-            world
-                .resource_mut::<crate::OutboundUiMessages>()
-                .send(BevyToUi::Error {
-                    code: "native_mode_change_rejected".into(),
-                    message:
-                        "Finish or cancel the programmatic paint stroke before changing modes."
-                            .into(),
-                });
-            continue;
-        }
-        if matches!(event, SculptEvent::KeyboardPaintToggle) {
-            if !matches!(
-                world.resource::<EditModeState>().mode,
-                EditMode::Sculpt | EditMode::MeshEdit
-            ) {
-                let active = !world.resource::<crate::PaintMode>().active;
-                world.resource_mut::<crate::PaintMode>().active = active;
-                world
-                    .resource_mut::<crate::OutboundUiMessages>()
-                    .send(BevyToUi::EditModeChanged {
-                        mode: if active {
-                            EditMode::Paint
-                        } else {
-                            EditMode::None
-                        },
-                    });
-                if !active {
-                    if ownership.canvas.is_some() {
-                        world.resource_mut::<crate::PaintMode>().current_stroke = None;
-                        world.write_message(crate::PaintEvent::StrokeCancel);
-                    }
-                    world.resource_mut::<crate::PaintMode>().sample_color = false;
-                    dispatch_native_paint(
-                        world,
-                        &mut ownership,
-                        Vec::new(),
-                        focused,
-                        left_down,
-                        cursor,
-                        false,
-                    );
-                }
-            }
-            continue;
-        }
-        if matches!(event, SculptEvent::KeyboardUndo | SculptEvent::KeyboardRedo)
-            && world.resource::<EditModeState>().mode != EditMode::Sculpt
-        {
-            if world.resource::<crate::PaintMode>().active {
-                let redo = matches!(event, SculptEvent::KeyboardRedo);
-                match world.resource::<crate::PaintMode>().target {
-                    pentimento_ipc::PaintTarget::Canvas => {
-                        if let Some(id) = world
-                            .resource::<crate::ActiveCanvasPlane>()
-                            .entity
-                            .and_then(|entity| world.get::<crate::CanvasPlane>(entity))
-                            .map(|canvas| canvas.plane_id)
-                            && let Some(mut paint) =
-                                world.get_resource_mut::<crate::PaintingResource>()
-                        {
-                            if redo {
-                                paint.redo(id);
-                            } else {
-                                paint.undo(id);
-                            }
-                        }
-                    }
-                    #[cfg(feature = "mesh_painting")]
-                    pentimento_ipc::PaintTarget::DirectUv => {
-                        if let Some(entity) = world.resource::<crate::PaintMode>().direct_target {
-                            if redo {
-                                crate::redo_mesh_paint(world, entity);
-                            } else {
-                                crate::undo_mesh_paint(world, entity);
-                            }
-                        }
-                    }
-                    #[cfg(not(feature = "mesh_painting"))]
-                    pentimento_ipc::PaintTarget::DirectUv => {}
-                }
-            }
-            continue;
-        }
-        let was_sculpt = world.resource::<EditModeState>().mode == EditMode::Sculpt;
-        world
-            .run_system_cached_with(apply_sculpt_event, event.clone())
-            .expect("Sculpt event owner resources available");
-        if !was_sculpt && world.resource::<EditModeState>().mode == EditMode::Sculpt {
-            // A successful Enter closes an interrupted native paint gesture through
-            // its existing cancellation route. Rejected Enter preserves that owner.
-            dispatch_native_paint(
-                world,
-                &mut ownership,
-                Vec::new(),
-                focused,
-                left_down,
-                cursor,
-                false,
-            );
-            world
-                .resource_mut::<crate::ActiveCanvasPlane>()
-                .camera_locked = false;
+    // Public paint/sculpt commands remain owned by their original processors.
+    // Settle them before admitting a native press; never steal a public stroke.
+    flush_native_paint(world);
+    let (focused, left_down, cursor) = origin;
+    let mut pointer = Pointer {
+        focused,
+        left_down,
+        cursor,
+    };
+    follow_passage(world, &mut ownership, &mut pointer);
+    for event in public {
+        if let Some(Asked::Event(event)) = passage::admit(world, Asked::Event(event)) {
+            perform(world, event);
         }
         flush_native_paint(world);
+    }
+    for item in native.drain(..) {
+        if let Some(raw) = item.raw {
+            pointer.follow(&raw);
+            // Strokes wait until the object that is being opened belongs to sculpting.
+            if world.resource::<EditModeState>().mode != EditMode::Sculpt
+                && !passage::is_opening(world)
+            {
+                pointer.paint(world, &mut ownership, vec![raw], false);
+            }
+        }
+        if let Some(event) = item.sculpt
+            && let Some(Asked::Event(event)) = passage::admit(world, Asked::Event(event))
+        {
+            handle_event(world, &mut ownership, &mut pointer, event, false);
+        }
     }
     // Everything appended during this exclusive dispatcher is its own output.
     // Advance the observer so native Starts cannot masquerade as public next frame.
@@ -459,7 +527,6 @@ pub(super) fn handle_sculpt_events(
     if let Some(messages) = world.get_resource::<Messages<crate::MeshPaintEvent>>() {
         paint_cursor.direct.read(messages).for_each(drop);
     }
-    native.clear();
     if let Some(mut frame) = world.get_resource_mut::<NativeSculptFrame>() {
         frame.events = native;
     }

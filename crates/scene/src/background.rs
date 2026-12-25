@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// Work in the background and the way its result comes back. Dropping it means that
 /// nobody waits for the result any more.
-pub(super) struct Job<T> {
+pub(crate) struct Job<T> {
     /// What the user reads, such as "Subdividing".
     pub title: &'static str,
     started: Instant,
@@ -20,7 +20,7 @@ impl<T: Send + 'static> Job<T> {
             let _ = sender.send(work());
         };
         if let Err(error) = std::thread::Builder::new()
-            .name("mesh edit".into())
+            .name("large object".into())
             .spawn(work)
         {
             // The closed channel tells whoever waits that there is no result.
@@ -62,12 +62,20 @@ impl<T: Send + 'static> Job<T> {
 
 /// A thread ended without a result, which only a mistake in this program does.
 #[derive(Debug)]
-pub(super) struct Stopped;
+pub(crate) struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("This operation stopped unexpectedly. The object is unchanged.")
     }
+}
+
+/// Free something large without making the frame wait.
+#[cfg(feature = "sculpting")]
+pub(crate) fn discard<T: Send + 'static>(value: T) {
+    let free = std::thread::Builder::new().name("discard".into());
+    // Without a thread it is freed here, together with the closure.
+    let _ = free.spawn(move || drop(value));
 }
 
 #[cfg(test)]

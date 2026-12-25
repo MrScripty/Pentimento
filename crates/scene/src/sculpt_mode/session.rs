@@ -3,8 +3,10 @@
 use super::brush::{configure_brush, configure_detail, configured_sculpt_preset};
 use super::guides::{GuideSession, SculptGuides};
 use super::input::{sampled_radius, stroke_modifiers};
+use super::passage::{Opened, Passage, Written};
 use super::{BrushAdjustMode, SculptEvent, SculptState, SculptingData};
 use crate::OutboundUiMessages;
+use crate::background::discard;
 use crate::camera::MainCamera;
 use crate::edit_mode::EditModeState;
 use crate::sculpt_picking::{PointerView, StrokeTrace};
@@ -27,6 +29,15 @@ pub(crate) struct SculptSurface {
 }
 
 impl SculptSurface {
+    /// `asset` is what identifies the joined mesh of `mesh`, which is written now.
+    fn written(mesh: ChunkedMesh, asset: u64) -> Self {
+        Self {
+            mesh,
+            asset,
+            announced: false,
+        }
+    }
+
     /// `asset` must be the joined mesh of `mesh`.
     pub fn new(mesh: ChunkedMesh, asset: &Mesh) -> Self {
         let asset = crate::surface_cache::fingerprint(asset);
@@ -79,10 +90,30 @@ pub(super) fn drop_outdated_surfaces(
     }
 }
 
+/// Faces from which on it takes long to free the memory of a mesh.
+const LARGE: usize = 200_000;
+
 /// How close the pointer has to come to a guide to remove it.
 const ERASER_PIXELS: f32 = 12.0;
 
-/// Prepare sculpting of an object without changing anything.
+/// The surface of a mesh that was not sculpted before.
+pub(super) fn read(asset: &Mesh) -> Result<ChunkedMesh, String> {
+    ChunkedMesh::from_bevy_mesh(asset).map_err(|error| format!("Cannot sculpt this mesh: {error}"))
+}
+
+/// Tell the user that an object cannot be sculpted.
+pub(super) fn refuse_target(world: &mut World, message: String) {
+    warn!("{message}");
+    if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {
+        outbound.send(BevyToUi::Error {
+            code: "sculpt_target_unavailable".into(),
+            message,
+        });
+    }
+}
+
+/// Prepare sculpting of an object without changing anything. `opened` is what was read
+/// of it already.
 fn open_session(
     entity: Entity,
     handle: &Mesh3d,
@@ -90,6 +121,7 @@ fn open_session(
     saved: Option<&SculptSurface>,
     meshes: &Assets<Mesh>,
     state: &SculptState,
+    opened: Option<Opened>,
 ) -> Result<SculptingData, String> {
     let started = Instant::now();
     let asset = meshes
@@ -99,19 +131,33 @@ fn open_session(
     if !affine.is_finite() || affine.matrix3.determinant().abs() < 1e-10 {
         return Err("The sculpt target has a non-invertible transform.".into());
     }
-    let published = saved.and_then(|saved| saved.current(asset)).cloned();
-    let mut mesh = match &published {
-        Some(mesh) => mesh.clone(),
-        None => ChunkedMesh::from_bevy_mesh(asset)
-            .map_err(|error| format!("Cannot sculpt this mesh: {error}"))?,
-    };
     let mesh_id = entity.index().index();
+    let (mesh, mut pipeline, published, first) = match opened {
+        Some(opened) => {
+            let Opened {
+                mesh,
+                pipeline,
+                published,
+                first,
+                ..
+            } = opened;
+            (mesh, pipeline, published, Some(first))
+        }
+        None => {
+            let published = saved.and_then(|saved| saved.current(asset)).cloned();
+            let mut mesh = match &published {
+                Some(mesh) => mesh.clone(),
+                None => read(asset)?,
+            };
+            let mut pipeline = SculptingPipeline::new(configured_sculpt_preset(state));
+            // Both sources above validated the surface.
+            pipeline.start_history(mesh_id, &mut mesh, None);
+            (mesh, pipeline, published, None)
+        }
+    };
     // The selected tool and its settings survive leaving sculpt mode.
-    let mut pipeline = SculptingPipeline::new(configured_sculpt_preset(state));
     configure_brush(state, &mut pipeline);
     configure_detail(state, &mut pipeline);
-    // Both sources above validated the surface.
-    pipeline.start_history(mesh_id, &mut mesh, None);
     info!(
         "Sculpt session opened: faces={}, chunks={}, reused={}, elapsed_ms={}",
         mesh.total_face_count(),
@@ -122,6 +168,13 @@ fn open_session(
     Ok(SculptingData {
         #[cfg(feature = "mesh_painting")]
         layouts: super::layout::Layouts::starting_with(mesh.uv_layout),
+        #[cfg(feature = "mesh_painting")]
+        height: super::height::SculptHeight::starting_with(
+            mesh.uv_layout,
+            first.as_ref().and_then(|first| first.moving.clone()),
+        ),
+        displacement: first.as_ref().and_then(|first| first.displacement.clone()),
+        first,
         chunked_mesh: Some(mesh),
         pipeline: Some(pipeline),
         original_mesh_handle: Some(handle.0.clone()),
@@ -133,25 +186,43 @@ fn open_session(
     })
 }
 
-/// Write the surface of a finished session to the mesh asset of its object.
+/// Write the surface of a finished session to the mesh asset of its object. `written`
+/// holds what was made for that already.
 fn publish_session(
-    session: SculptingData,
+    mut session: SculptingData,
     target: Option<Entity>,
+    written: Option<Written>,
     meshes: &mut Assets<Mesh>,
     commands: &mut Commands,
 ) {
-    let (Some(mesh), Some(handle)) = (session.chunked_mesh, session.original_mesh_handle) else {
+    let mesh = session.chunked_mesh.take();
+    let (Some(mesh), Some(handle)) = (mesh, session.original_mesh_handle.take()) else {
         return;
     };
-    let unchanged = session.published;
-    if unchanged.is_some_and(|published| published.same_authoritative_state(&mesh)) {
+    let unchanged = session.published.as_ref();
+    let unchanged = unchanged.is_some_and(|known| known.same_authoritative_state(&mesh));
+    if written.is_some() {
+        // The history of a large object takes long to free.
+        discard(session);
+    }
+    if unchanged {
         return;
     }
     let started = Instant::now();
     let Some(mut asset) = meshes.get_mut(&handle) else {
         return;
     };
-    *asset = mesh.to_bevy_mesh();
+    let (joined, contents) = written
+        .and_then(|written| written.of(&mesh))
+        .unwrap_or_else(|| {
+            let joined = mesh.to_bevy_mesh();
+            let contents = crate::surface_cache::fingerprint(&joined);
+            (joined, contents)
+        });
+    let before = std::mem::replace(&mut *asset, joined);
+    if mesh.total_face_count() > LARGE {
+        discard(before);
+    }
     info!(
         "Joined {} sculpted chunks with {} faces, elapsed_ms={}",
         mesh.chunk_count(),
@@ -159,8 +230,7 @@ fn publish_session(
         started.elapsed().as_millis()
     );
     if let Some(target) = target {
-        let mut surface = SculptSurface::new(mesh, &asset);
-        surface.announced = false;
+        let surface = SculptSurface::written(mesh, contents);
         commands.entity(target).try_insert(surface);
     }
 }
@@ -208,6 +278,18 @@ fn finish_stroke(
             "Rebalanced: {} chunks split, {} chunks merged",
             result.chunks_split, result.chunks_merged
         );
+    }
+}
+
+/// The same for a mode that is about to end.
+pub(super) fn finish_last_stroke(world: &mut World) {
+    let finish = |mut state: ResMut<SculptState>,
+                  mut data: ResMut<SculptingData>,
+                  mut outbound: ResMut<OutboundUiMessages>| {
+        finish_stroke(&mut state, &mut data, &mut outbound);
+    };
+    if let Err(error) = world.run_system_cached(finish) {
+        warn!("The last stroke could not be finished: {error}");
     }
 }
 
@@ -304,9 +386,10 @@ pub(super) fn apply_sculpt_event(
         Query<(&Camera, &GlobalTransform), With<MainCamera>>,
         Local<(u64, Option<u64>)>,
         Option<Res<ButtonInput<KeyCode>>>,
+        Option<ResMut<Passage>>,
     ),
 ) {
-    let (native_camera, mut native_stroke, keys) = native_params;
+    let (native_camera, mut native_stroke, keys, mut passage) = native_params;
     let mut entry = None;
     match &event {
         SculptEvent::NativePointerMove { position, pressure } => {
@@ -359,7 +442,7 @@ pub(super) fn apply_sculpt_event(
                 }
                 if sculpt_state.suppress_left_until_release
                     || sculpt_state.current_stroke_id.is_some()
-                    || sculpting_data.running.is_some()
+                    || sculpting_data.busy().is_some()
                 {
                     continue;
                 }
@@ -567,6 +650,7 @@ pub(super) fn apply_sculpt_event(
                         .get(*entity)
                         .map_err(|_| "The sculpt target has no available mesh transform.".into())
                         .and_then(|(handle, transform, saved, guides)| {
+                            let opened = passage.as_mut().and_then(|p| p.take_opened(*entity));
                             let session = open_session(
                                 *entity,
                                 handle,
@@ -574,6 +658,7 @@ pub(super) fn apply_sculpt_event(
                                 saved,
                                 &meshes,
                                 &sculpt_state,
+                                opened,
                             );
                             session.map(|session| SculptingData {
                                 guides: GuideSession::starting_with(guides),
@@ -630,6 +715,7 @@ pub(super) fn apply_sculpt_event(
                 publish_session(
                     session,
                     sculpt_state.target_entity,
+                    passage.as_mut().and_then(|passage| passage.take_written()),
                     &mut meshes,
                     &mut commands,
                 );
@@ -655,7 +741,7 @@ pub(super) fn apply_sculpt_event(
                 stroke_id,
             } => {
                 // An operation in progress replaces the surface when it ends.
-                if sculpting_data.running.is_some() {
+                if sculpting_data.busy().is_some() {
                     continue;
                 }
                 sculpt_state.current_stroke_id = Some(*stroke_id);
@@ -754,7 +840,7 @@ pub(super) fn apply_sculpt_event(
                 unreachable!("keyboard intents are resolved before dispatch")
             }
             SculptEvent::Undo | SculptEvent::Redo => {
-                if !sculpt_state.active || sculpting_data.running.is_some() {
+                if !sculpt_state.active || sculpting_data.busy().is_some() {
                     continue;
                 }
                 if sculpting_data.guides.is_drawing() {

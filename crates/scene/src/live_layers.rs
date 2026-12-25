@@ -369,11 +369,12 @@ impl LiveLayers {
                 let kept = planes.kept;
                 let place = (job.object, job.layer);
                 let shown = match prepared {
-                    Some(prepared) => {
+                    // Sculpting only learns of new heights from the marks of tiles.
+                    Some(prepared) if !object.sculpted => {
                         let shape = job.key.shape;
                         textures.exchange(painting, place, planes, prepared, shape, &self.spare)
                     }
-                    None => Err(planes),
+                    _ => Err(planes),
                 };
                 shown
                     .unwrap_or_else(|planes| painting.lay_live(place.0, place.1, planes))
