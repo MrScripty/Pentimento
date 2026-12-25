@@ -126,6 +126,8 @@ impl Bench {
             .spawn((
                 Name::new("Ball"),
                 Selectable { id: "ball".into() },
+                // Paint mode makes the selected object ready.
+                Selected,
                 Mesh3d(mesh),
                 MeshMaterial3d(material),
                 Transform::default(),
