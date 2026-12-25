@@ -952,6 +952,11 @@ pub(crate) fn update_live_layers(
     live.look(painting, &stances, sun, compare.then_some(shape_of));
     live.follow(painting);
     live.receive(painting, &mut cache, &mut textures);
+    if mode.is_some_and(|mode| mode.direct_target.is_some()) {
+        // The first use on a computer compiles shaders for seconds; begin before a
+        // layer waits for them.
+        textures.card();
+    }
     // Work on a shape that is already another would show nonsense for a moment.
     if live.job.is_none()
         && live.knows_shapes(tick)
