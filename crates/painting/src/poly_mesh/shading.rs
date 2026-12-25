@@ -183,7 +183,10 @@ pub fn corner_normals(topology: Topology) -> Vec<Vec3> {
             let end = corners.min((part + 1) * PART);
             let normals = &mut Normals::new(topology);
             (part * PART..end)
-                .map(|corner| corner_normal(topology, normals, corner as u32))
+                .map(|corner| match topology.is_used(corner as u32) {
+                    true => corner_normal(topology, normals, corner as u32),
+                    false => Vec3::ZERO,
+                })
                 .collect::<Vec<_>>()
         },
     );
