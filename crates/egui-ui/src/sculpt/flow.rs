@@ -46,7 +46,7 @@ pub(super) fn show(
             switch(ui, &mut settings.finer_in_mask, "Smaller on the mask", "");
         }
         if remesh {
-            let mut settings = settings.clone();
+            let mut settings = *settings;
             settings.finer_in_mask &= masked;
             flow(SculptFlowCommand::Remesh { settings });
         }

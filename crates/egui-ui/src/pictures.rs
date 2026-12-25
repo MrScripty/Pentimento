@@ -54,7 +54,7 @@ impl Pictures {
     /// Counts a frame and frees what has not been shown for a while.
     pub(crate) fn next_pass(&mut self) {
         self.pass += 1;
-        if self.pass % KEPT == 0 {
+        if self.pass.is_multiple_of(KEPT) {
             let pass = self.pass;
             self.kept.retain(|_, kept| pass - kept.shown < KEPT);
         }

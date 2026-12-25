@@ -19,10 +19,11 @@ pub(super) fn show(ui: &mut Ui, paint: &NativePaintState, asks: &mut Asks) {
             if let Some(on) = check(ui, name, on, "") {
                 *value = on.then_some(start);
             }
-            if on && value.is_some() {
-                if let Some(asked) = slider.show(ui) {
-                    *value = Some(asked / scale);
-                }
+            if on
+                && value.is_some()
+                && let Some(asked) = slider.show(ui)
+            {
+                *value = Some(asked / scale);
             }
         };
     let whole = Range::new(0.0, 100.0, 1.0);

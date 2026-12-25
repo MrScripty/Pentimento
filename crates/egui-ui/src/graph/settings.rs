@@ -65,10 +65,10 @@ pub(super) fn show<'a>(
                     ui.add(egui::Label::new(from).truncate());
                 });
             });
-        } else if setting.applies(&info.inputs, &node.values) {
-            if let Some(value) = field::show(ui, setting, setting.value(&node.values)) {
-                asked = Some(Asked::Set(setting, value));
-            }
+        } else if setting.applies(&info.inputs, &node.values)
+            && let Some(value) = field::show(ui, setting, setting.value(&node.values))
+        {
+            asked = Some(Asked::Set(setting, value));
         }
     }
     if info.inputs.is_empty() {

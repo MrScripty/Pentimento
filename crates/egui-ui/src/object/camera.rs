@@ -120,15 +120,12 @@ pub(super) fn present(
     asks: &mut Asks,
 ) {
     Section::new("Present").closed().show(ui, |ui| {
-        let table = look
-            .turntable
-            .clone()
-            .unwrap_or_else(|| runtime.object.turntable.clone());
-        let mut next = table.clone();
+        let table = look.turntable.unwrap_or(runtime.object.turntable);
+        let mut next = table;
         let about = "Turns slowly to show all sides. Nothing in the project changes.";
         let on = look.turntable.is_some();
         if let Some(on) = check(ui, "Turntable", on, about) {
-            asks.look(LookCommand::SetTurntable(on.then(|| table.clone())));
+            asks.look(LookCommand::SetTurntable(on.then_some(table)));
         }
         let what = [
             Alternative::new(false, "Camera"),
@@ -141,7 +138,7 @@ pub(super) fn present(
         let slider = Slider::new("One turn takes", table.seconds, range).unit("s");
         next.seconds = slider.show(ui).unwrap_or(next.seconds);
         if next != table {
-            runtime.object.turntable = next.clone();
+            runtime.object.turntable = next;
             if on {
                 asks.look(LookCommand::SetTurntable(Some(next)));
             }

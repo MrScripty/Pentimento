@@ -280,7 +280,7 @@ fn sample_strokes_are_uploaded_once_and_replaced_with_new_ones() {
     h.tell(previews("00ff"));
     h.settle();
     let first = [0, 255].map(egui::Color32::from_white_alpha).to_vec();
-    assert_eq!(samples(&h), [first.clone()]);
+    assert_eq!(samples(&h), std::slice::from_ref(&first));
     h.tell(previews("ff00"));
     h.settle();
     let second = [255, 0].map(egui::Color32::from_white_alpha).to_vec();

@@ -142,6 +142,10 @@ impl Editor {
         };
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "what an editor shows and changes"
+    )]
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,

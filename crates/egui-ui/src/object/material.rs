@@ -44,10 +44,10 @@ pub(super) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
         let glow = Slider::new("Glow", next.emissive_strength, glow)
             .hint("Light the object gives off. 1 is white on the screen; more blooms.");
         next.emissive_strength = glow.show(ui).unwrap_or(next.emissive_strength);
-        if shown.material.emissive_strength > 0.0 {
-            if let Some(color) = Swatch::new("Glow color", next.emissive).show(ui) {
-                next.emissive = color;
-            }
+        if shown.material.emissive_strength > 0.0
+            && let Some(color) = Swatch::new("Glow color", next.emissive).show(ui)
+        {
+            next.emissive = color;
         }
         if let Some(on) = check(ui, "Visible from both sides", next.double_sided, "") {
             next.double_sided = on;

@@ -75,11 +75,12 @@ pub(super) fn show(ui: &mut Ui, label: &str, stops: &[RampStop]) -> Option<Vec<R
     let id = ui.make_persistent_id("bar");
     // Adding by keyboard is what the button above does.
     let response = ui.interact(bar, id, Sense::CLICK);
-    if response.clicked() && stops.len() < MOST {
-        if let Some(pointer) = response.interact_pointer_pos() {
-            let (next, index) = added(stops, place(pointer.x));
-            (asked, chosen) = (Some(next), index);
-        }
+    if response.clicked()
+        && stops.len() < MOST
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let (next, index) = added(stops, place(pointer.x));
+        (asked, chosen) = (Some(next), index);
     }
     // Colors mix as light, so each part is worked out.
     let parts = 32;
@@ -104,10 +105,10 @@ pub(super) fn show(ui: &mut Ui, label: &str, stops: &[RampStop]) -> Option<Vec<R
         if response.is_pointer_button_down_on() || response.gained_focus() {
             chosen = index;
         }
-        if response.dragged() {
-            if let Some(pointer) = response.interact_pointer_pos() {
-                asked = Some(moved(stops, index, place(pointer.x)));
-            }
+        if response.dragged()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            asked = Some(moved(stops, index, place(pointer.x)));
         }
         if response.has_focus() {
             let (by, delete) = keys(ui, id);

@@ -11,7 +11,6 @@ use pentimento_frontend_core::{
     LayerEdit, LayerRow, NativePaintState, layer_command, live_layers::EditedGraph,
 };
 use pentimento_ipc::LiveLayerCommand;
-use std::sync::Arc;
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -27,7 +26,7 @@ pub(super) fn show(
     };
     let layer = row.id;
     let known = state.live.layer(mesh, layer);
-    let masks = known.map(|l| l.masks.clone()).unwrap_or_else(Arc::default);
+    let masks = known.map(|l| l.masks.clone()).unwrap_or_default();
     let filled = row.live.is_some_and(|l| l.filled);
     let editing = state.live.editing();
     let graph = |mask| EditedGraph { mesh, layer, mask };

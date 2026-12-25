@@ -81,29 +81,29 @@ impl FileDialog {
 
     /// Takes the answers of the renderer. Gives whether the work is done.
     fn answers(&mut self, state: &EguiUiSnapshot, no_chooser: &mut bool, asks: &mut Asks) -> bool {
-        if let Some(before) = self.pending {
-            if let Some(receipt) = state.project_receipts.get(&self.operation) {
-                if receipt.sequence > before {
-                    if receipt.success {
-                        return true;
-                    }
-                    self.pending = None;
-                    self.error = Some(receipt.message.clone());
-                }
+        if let Some(before) = self.pending
+            && let Some(receipt) = state.project_receipts.get(&self.operation)
+            && receipt.sequence > before
+        {
+            if receipt.success {
+                return true;
             }
+            self.pending = None;
+            self.error = Some(receipt.message.clone());
         }
-        if let (Some(before), Some((number, choice))) = (self.choosing, &state.file_choice) {
-            if *number > before && Some(choice.purpose) == self.operation.chooser() {
-                self.choosing = None;
-                if !choice.available {
-                    *no_chooser = true;
-                    self.error = Some(NO_CHOOSER.into());
-                    self.start = true;
-                } else if let Some(path) = &choice.path {
-                    self.path = path.clone();
-                    self.agreed = choice.replace.then(|| path.clone());
-                    self.send(state, asks);
-                }
+        if let (Some(before), Some((number, choice))) = (self.choosing, &state.file_choice)
+            && *number > before
+            && Some(choice.purpose) == self.operation.chooser()
+        {
+            self.choosing = None;
+            if !choice.available {
+                *no_chooser = true;
+                self.error = Some(NO_CHOOSER.into());
+                self.start = true;
+            } else if let Some(path) = &choice.path {
+                self.path = path.clone();
+                self.agreed = choice.replace.then(|| path.clone());
+                self.send(state, asks);
             }
         }
         false
