@@ -723,17 +723,23 @@ fn baking_into_an_object_with_levels_adds_one() {
     assert_eq!(levels(&s), Some((1, 2)));
 }
 
+/// Frames that can be felt, with their places.
+fn long_ones(frames: &[f64]) -> String {
+    let long = frames.iter().enumerate().filter(|(_, time)| **time > 30.0);
+    long.map(|(i, time)| format!("[{i}] {time:.0} ")).collect()
+}
+
 /// Time a step until nothing is being worked out, and its longest frame.
 fn timed(s: &mut Studio, name: &str, step: impl FnOnce(&mut Studio)) {
     let started = std::time::Instant::now();
     step(s);
     let sent = started.elapsed();
-    let mut longest = sent;
+    let mut frames = vec![sent.as_secs_f64() * 1e3];
     let mut quiet = 0;
     while quiet < 4 {
         let frame = std::time::Instant::now();
         s.app.update();
-        longest = longest.max(frame.elapsed());
+        frames.push(frame.elapsed().as_secs_f64() * 1e3);
         let world = s.app.world();
         let displaced = world.get::<Displaced>(s.cube);
         let busy = bake::busy(world, s.cube).is_some()
@@ -745,9 +751,10 @@ fn timed(s: &mut Studio, name: &str, step: impl FnOnce(&mut Studio)) {
         }
     }
     println!(
-        "{name}: done after {:.0} ms, longest frame {:.1} ms",
+        "{name}: done after {:.0} ms, longest frame {:.1} ms, all over 30: {}",
         started.elapsed().as_secs_f64() * 1e3,
-        longest.as_secs_f64() * 1e3
+        frames.iter().copied().fold(0.0, f64::max),
+        long_ones(&frames)
     );
 }
 
@@ -780,6 +787,7 @@ fn timed_stroke(s: &mut Studio, name: &str, y: f32) {
         .collect();
     let release = frame(s, button(ButtonState::Released));
     // Not every step is long enough for another dab.
+    println!("{name}: over 30: {}", long_ones(&frames));
     frames.retain(|time| *time > 1.0);
     frames.sort_unstable_by(f64::total_cmp);
     println!(
@@ -797,8 +805,16 @@ fn benchmark_painted_height_at_five_million_faces() {
     let number = |name: &str, usual| std::env::var(name).map_or(usual, |v| v.parse().unwrap());
     let size: u32 = number("PENTIMENTO_BENCH_TEXTURE", 4096);
     let sectors = number("PENTIMENTO_BENCH_SECTORS", 2236);
-    let mut s = studio(Some(ball(sectors)));
-    println!("faces: {}, texture: {size}", own(&s).len());
+    // A pole faces the camera, where all columns of the texture and all of its thin
+    // triangles meet under the brush. The side is an ordinary place.
+    let side = std::env::var_os("PENTIMENTO_BENCH_SIDE").is_some();
+    let turn = Quat::from_rotation_x(if side {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    });
+    let mut s = studio(Some(ball(sectors).rotated_by(turn)));
+    println!("faces: {}, texture: {size}, side: {side}", own(&s).len());
     timed(&mut s, "first stroke, with storage", paint);
     let operation = pentimento_ipc::PaintOperation::Resize { size };
     timed(&mut s, "resize the texture", |s| {

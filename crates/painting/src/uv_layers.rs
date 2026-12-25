@@ -262,11 +262,19 @@ impl UvLayerDocument {
     }
 }
 pub fn same_uv_pixels(a: &[[f32; 4]], b: &[[f32; 4]]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .flatten()
-            .zip(b.iter().flatten())
-            .all(|(a, b)| a.to_bits() == b.to_bits())
+    /// Texels that a thread compares at a time.
+    const SHARE: usize = 1 << 16;
+    let same = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+        bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
+    };
+    if a.len() != b.len() || a.len() <= SHARE {
+        return same(a, b);
+    }
+    let shares: Vec<_> = a.chunks(SHARE).zip(b.chunks(SHARE)).collect();
+    let threads = crate::threads::for_work(a.len(), SHARE);
+    crate::threads::in_order(threads, shares.len(), |i| same(shares[i].0, shares[i].1))
+        .into_iter()
+        .all(|same| same)
 }
 pub fn valid_uv_pixels(pixels: &[[f32; 4]], count: usize) -> bool {
     pixels.len() == count

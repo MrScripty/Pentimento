@@ -10,6 +10,7 @@ use pentimento_ipc::{
     PaintCommand, UvLayerCommand as Command, UvLayerInfo, UvLayerPaintTarget as WireTarget,
     UvLayerState, UvReceiverInfo,
 };
+use rayon::prelude::*;
 
 pub(crate) fn composite_display(
     document: &UvLayersDocument,
@@ -221,6 +222,21 @@ mod blend_display_tests {
     }
 }
 
+/// Whether two pictures are the same, found out by all threads.
+fn same_bytes(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> bool {
+    const SHARE: usize = 1 << 20;
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.par_chunks(SHARE)
+                    .zip(b.par_chunks(SHARE))
+                    .all(|(a, b)| a == b)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_display(
     world: &World,
     entity: Entity,
@@ -244,9 +260,12 @@ pub(crate) fn validate_display(
     let display = images
         .get(&t.image_handle)
         .ok_or("Missing shared UV display")?;
-    crate::project_assets::ImageDocument::capture(display)?
-        .validate_direct_uv(layers.document().width, layers.document().height)?;
-    if display.data.as_ref() != r.shared_display_bytes.get(&p.mesh_id) {
+    let (width, height) = (layers.document().width, layers.document().height);
+    crate::project_assets::ImageDocument::check_direct_uv(display, width, height)?;
+    if !same_bytes(
+        display.data.as_ref(),
+        r.shared_display_bytes.get(&p.mesh_id),
+    ) {
         return Err("Shared UV display bytes changed outside its owner".into());
     }
     if t.has_paint {
@@ -269,14 +288,14 @@ pub(crate) fn validate_display(
         .map(|h| images.get(h).ok_or("Missing original UV image"))
         .transpose()?;
     if let Some(image) = original {
-        crate::project_assets::ImageDocument::capture(image)?
-            .validate_direct_uv(layers.document().width, layers.document().height)?;
+        crate::project_assets::ImageDocument::check_direct_uv(image, width, height)?;
     }
-    if original.and_then(|i| i.data.as_ref())
-        != r.shared_original_bytes
+    if !same_bytes(
+        original.and_then(|i| i.data.as_ref()),
+        r.shared_original_bytes
             .get(&p.mesh_id)
-            .and_then(|v| v.as_ref())
-    {
+            .and_then(|v| v.as_ref()),
+    ) {
         return Err("Original UV image bytes changed outside its owner".into());
     }
     if !r.has_active_stroke()
