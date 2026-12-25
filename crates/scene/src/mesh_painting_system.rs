@@ -18,6 +18,7 @@ use painting::{
 };
 use std::sync::Arc;
 
+use crate::asset_changes::Changes;
 use crate::mesh_paint_mode::{MeshPaintEvent, PaintableMesh};
 use crate::mesh_uv_history::{UvEntry, UvHistory};
 use crate::paint_tools::PressAction;
@@ -105,6 +106,12 @@ struct MeshOwner {
     image: bevy::asset::AssetId<Image>,
 }
 
+/// The picture that an object shows its paint with, and its own one below the paint.
+type PicturesOf = (
+    bevy::asset::AssetId<Image>,
+    Option<bevy::asset::AssetId<Image>>,
+);
+
 /// Resource holding painting surfaces for each paintable mesh
 #[derive(Resource)]
 pub struct MeshPaintingResource {
@@ -129,6 +136,8 @@ pub struct MeshPaintingResource {
     blocked: HashSet<u32>,
     mesh_tick: Option<bevy::ecs::change_detection::Tick>,
     image_tick: Option<bevy::ecs::change_detection::Tick>,
+    /// The pictures of each object that were last compared.
+    compared: HashMap<u32, PicturesOf>,
     image_conflicts: HashSet<u32>,
     display_bound: HashMap<u32, bool>,
     /// Mesh contents that each object's undo history was painted on.
@@ -167,6 +176,7 @@ impl MeshPaintingResource {
             blocked: HashSet::new(),
             mesh_tick: None,
             image_tick: None,
+            compared: HashMap::new(),
             image_conflicts: HashSet::new(),
             display_bound: HashMap::new(),
             painted_geometry: HashMap::new(),
@@ -422,6 +432,47 @@ impl MeshPaintingResource {
             }
         }
         laid
+    }
+    /// Whether an object shows everything that it is painted with, and nothing is
+    /// under way on it.
+    pub(crate) fn is_at_rest(&self, id: u32) -> bool {
+        let shown = self
+            .uv_surfaces
+            .get(&id)
+            .is_some_and(|s| !s.has_dirty_tiles());
+        shown
+            && self.stroke_on(id).is_none()
+            && !self.preview_owned(id)
+            && !self.blocked.contains(&id)
+    }
+    /// Lay a result into a live layer whose look was prepared elsewhere. `working` is
+    /// its colour for the surface that brushes work on, if they do.
+    pub(crate) fn lay_shown(
+        &mut self,
+        id: u32,
+        layer: u32,
+        planes: painting::LivePlanes,
+        witness: Option<Vec<u8>>,
+        working: Option<Vec<[f32; 4]>>,
+        spare: &painting::spare::Spare,
+    ) -> bool {
+        let laid = self
+            .uv_layers
+            .get_mut(&id)
+            .is_some_and(|layers| layers.lay_from(layer, planes, spare));
+        if !laid {
+            return false;
+        }
+        if let Some(witness) = witness
+            && let Some(old) = self.shared_display_bytes.insert(id, witness)
+        {
+            spare.keep_byte(old);
+        }
+        if let (Some(working), Some(surface)) = (working, self.uv_surfaces.get_mut(&id)) {
+            let work = surface.atlas.surface_mut();
+            spare.keep_color(work.swap_pixels(working));
+        }
+        true
     }
     fn show_region(&mut self, id: u32, (x, y, width, height): Region) {
         if let Some(surface) = self.uv_surfaces.get_mut(&id) {
@@ -1017,9 +1068,12 @@ pub struct MeshPaintingSystemPlugin;
 
 impl Plugin for MeshPaintingSystemPlugin {
     fn build(&self, app: &mut App) {
+        crate::asset_changes::follow::<Image>(app);
+        crate::surface_cache::follow_changes(app);
         app.init_resource::<MeshPaintingResource>()
             .init_resource::<SurfaceCache>()
             .init_resource::<crate::live_layers::LiveLayers>()
+            .init_resource::<crate::live_gpu::LiveCard>()
             .init_resource::<crate::live_pictures::LivePictures>()
             .add_systems(
                 Update,
@@ -1120,6 +1174,13 @@ fn reshaped_meshes(world: &mut World, owners: &HashMap<u32, MeshOwner>) -> Vec<u
 /// Conservative conflict admission: a changed mesh invalidates that object's local
 /// history. Entity/storage/texture replacement and duplicate IDs also invalidate it.
 pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
+    let mut objects = world.query::<(
+        Entity,
+        &PaintableMesh,
+        &Mesh3d,
+        &MeshPaintTexture,
+        Option<&MeshMaterial3d<StandardMaterial>>,
+    )>();
     let tick = world
         .get_resource_ref::<Assets<Mesh>>()
         .map(|r| r.last_changed());
@@ -1130,18 +1191,26 @@ pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
         let r = world.resource::<MeshPaintingResource>();
         r.image_tick.is_some() && image_tick != r.image_tick
     };
+    // Comparing takes a while with large pictures, and something else than an object's
+    // paint changes in most frames.
+    let changes = world.get_resource::<Changes<Image>>();
+    let changes = changes.filter(|c| image_tick.is_some_and(|tick| c.are_told(tick)));
+    let is_unchanged = |id: u32, pictures: &PicturesOf| {
+        let r = world.resource::<MeshPaintingResource>();
+        changes.is_some_and(|c| {
+            r.compared.get(&id) == Some(pictures)
+                && !c.contains(pictures.0)
+                && !pictures.1.is_some_and(|original| c.contains(original))
+        })
+    };
+    let mut compared = HashMap::new();
     let mut owners = HashMap::new();
     let mut blocked = HashSet::new();
-    for (entity, p, mesh, texture, handle) in world
-        .query::<(
-            Entity,
-            &PaintableMesh,
-            &Mesh3d,
-            &MeshPaintTexture,
-            Option<&MeshMaterial3d<StandardMaterial>>,
-        )>()
-        .iter(world)
-    {
+    for (entity, p, mesh, texture, handle) in objects.iter(world) {
+        let pictures = (
+            texture.image_handle.id(),
+            texture.original_texture.as_ref().map(|h| h.id()),
+        );
         let valid = handle
             .and_then(|h| world.get_resource::<Assets<StandardMaterial>>()?.get(&h.0))
             .is_some_and(|m| {
@@ -1169,13 +1238,16 @@ pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
                 .is_some_and(|s| s.has_dirty_tiles());
             let material =
                 handle.and_then(|h| world.get_resource::<Assets<StandardMaterial>>()?.get(&h.0));
+            let is_known = !pending && is_unchanged(p.mesh_id, &pictures);
             if (pending && !r.uv_layers.contains_key(&p.mesh_id))
-                || material.is_none_or(|m| {
-                    crate::uv_layer_scene::validate_display(world, entity, m).is_err()
+                || material.is_none_or(|m| match is_known {
+                    true => !crate::material_paint::owns(world, entity, m),
+                    false => crate::uv_layer_scene::validate_display(world, entity, m).is_err(),
                 })
             {
                 blocked.insert(p.mesh_id);
             }
+            compared.insert(p.mesh_id, pictures);
         }
         if owners
             .insert(
@@ -1200,6 +1272,7 @@ pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
     let mut r = world.resource_mut::<MeshPaintingResource>();
     if external_images {
         r.image_conflicts.extend(blocked.iter().copied());
+        r.compared = compared;
     }
     blocked.extend(r.image_conflicts.iter().copied());
     for id in reshaped {
@@ -1220,6 +1293,9 @@ pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
     r.blocked = blocked;
     r.mesh_tick = tick;
     r.image_tick = image_tick;
+    if external_images && let Some(mut changes) = world.get_resource_mut::<Changes<Image>>() {
+        changes.forget();
+    }
     // Keep edits following a synchronous history call observable even when
     // several world operations occur without an intervening App::update.
     world.increment_change_tick();
@@ -1870,6 +1946,7 @@ pub(crate) fn upload_mesh_dirty_tiles(
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut uploads: Option<ResMut<DirtyTileUploadBuffer>>,
+    mut changes: Option<ResMut<Changes<Image>>>,
     mut query: Query<(
         &PaintableMesh,
         &mut MeshPaintTexture,
@@ -1911,6 +1988,9 @@ pub(crate) fn upload_mesh_dirty_tiles(
         let Some(image) = image else {
             continue;
         };
+        if !incremental && let Some(changes) = changes.as_mut() {
+            changes.is_own(image_id);
+        }
         let bytes = image.data.get_or_insert_with(Vec::new);
         bytes.resize(display.byte_count, 0);
         // The witness is patched alongside so outside edits are still detected.

@@ -18,6 +18,9 @@ use bevy::pbr::AtmosphereSettings;
 
 mod add_object;
 mod ambient_occlusion;
+mod asset_changes;
+#[cfg(all(test, feature = "mesh_painting"))]
+mod asset_changes_tests;
 mod brush_presets;
 mod brush_ui;
 mod camera;
@@ -39,9 +42,17 @@ mod graphics_limits;
 mod import;
 mod lighting;
 #[cfg(feature = "mesh_painting")]
+mod live_gpu;
+#[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
+mod live_latency;
+#[cfg(feature = "mesh_painting")]
 mod live_layers;
 #[cfg(feature = "mesh_painting")]
 mod live_pictures;
+#[cfg(feature = "mesh_painting")]
+mod live_show;
+#[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
+mod live_show_tests;
 #[cfg(feature = "atmosphere")]
 mod look;
 #[cfg(feature = "mesh_painting")]

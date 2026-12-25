@@ -233,7 +233,7 @@ pub(crate) fn repeating() -> ImageSampler {
         ..ImageSamplerDescriptor::linear()
     })
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum ImageFormat {
     Rgba8Srgb,
     Rgba8,
@@ -242,15 +242,31 @@ enum ImageFormat {
 }
 impl ImageDocument {
     pub(crate) fn validate_direct_uv(&self, width: u32, height: u32) -> Result<(), String> {
-        if self.width != width
-            || self.height != height
-            || !matches!(self.format, ImageFormat::Rgba8Srgb)
-        {
-            return Err("DirectUV requires a same-size RGBA8 sRGB original image".into());
-        }
+        Self::check_shared((self.width, self.height), self.format, (width, height))?;
         self.validate()
     }
-    pub fn capture(image: &Image) -> Result<Self, String> {
+    fn check_shared(
+        size: (u32, u32),
+        format: ImageFormat,
+        wanted: (u32, u32),
+    ) -> Result<(), String> {
+        if size != wanted || !matches!(format, ImageFormat::Rgba8Srgb) {
+            return Err("DirectUV requires a same-size RGBA8 sRGB original image".into());
+        }
+        Ok(())
+    }
+    /// Refuse an image that [`ImageDocument::capture`] and
+    /// [`ImageDocument::validate_direct_uv`] would refuse, without copying it.
+    pub(crate) fn check_direct_uv(image: &Image, width: u32, height: u32) -> Result<(), String> {
+        let (format, _) = Self::format_of(image)?;
+        let data = image.data.as_ref();
+        let data = data.ok_or("Missing CPU-readable project image asset")?;
+        let size = (image.width(), image.height());
+        Self::check_size(size, data.len())?;
+        Self::check_shared(size, format, (width, height))
+    }
+    /// How an image is stored, and whether it repeats.
+    fn format_of(image: &Image) -> Result<(ImageFormat, bool), String> {
         let repeats = image.sampler == repeating();
         if image.texture_descriptor.dimension != TextureDimension::D2
             || image.texture_descriptor.size.depth_or_array_layers != 1
@@ -267,6 +283,10 @@ impl ImageDocument {
             TextureFormat::Bgra8Unorm => ImageFormat::Bgra8,
             _ => return Err("Unsupported project image format".into()),
         };
+        Ok((format, repeats))
+    }
+    pub fn capture(image: &Image) -> Result<Self, String> {
+        let (format, repeats) = Self::format_of(image)?;
         let out = Self {
             width: image.width(),
             height: image.height(),
@@ -284,14 +304,17 @@ impl ImageDocument {
         self.data.len()
     }
     pub fn validate(&self) -> Result<(), String> {
-        if self.width == 0
-            || self.height == 0
-            || self.width > 4096
-            || self.height > 4096
-            || (self.width as usize)
-                .checked_mul(self.height as usize)
+        Self::check_size((self.width, self.height), self.data.len())
+    }
+    fn check_size((width, height): (u32, u32), bytes: usize) -> Result<(), String> {
+        if width == 0
+            || height == 0
+            || width > 4096
+            || height > 4096
+            || (width as usize)
+                .checked_mul(height as usize)
                 .and_then(|v| v.checked_mul(4))
-                != Some(self.data.len())
+                != Some(bytes)
         {
             return Err("Invalid or over-limit project image".into());
         }

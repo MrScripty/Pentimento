@@ -44,7 +44,7 @@ it has. A row that is not `yes` says what is different.
 | Browse... opens the chooser of the desktop and sends at once; typed path where there is none | none | yes |
 | Replacing a file that the chooser already asked about | none | yes |
 | Import a model | none | yes |
-| Export a model: only selected objects, replace existing files | none | yes |
+| Export a model: only selected objects, replace existing files, and the shape of displaced objects if there are any | none | yes |
 | Choose a panorama | none | yes |
 | Save a picture: width, height, usual sizes, transparent background, replace | none | yes |
 | Progress, refusal and end of each operation from its own receipt | New, Save, Open | yes |

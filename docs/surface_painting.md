@@ -170,6 +170,8 @@ resamples along the surface, so charts do not bleed into each other.
 - crates/painting/src/procedural/, live_layer.rs: materials and automatic masks
 - crates/painting/src/unwrap.rs: UV charts for meshes that need them
 - crates/scene/src/surface_cache.rs: per-mesh surfaces shared by the tools
+- crates/scene/src/asset_changes.rs: which pictures and meshes changed, so that
+  only those are compared
 - crates/scene/src/paint_receivers.rs: which objects can be painted, and storage
 - crates/scene/src/mesh_painting_system.rs: strokes, history, texture updates
 - crates/scene/src/live_layers.rs, live_pictures.rs: keeping live layers up to date,

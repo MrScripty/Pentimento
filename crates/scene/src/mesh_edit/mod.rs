@@ -527,8 +527,6 @@ fn withdraw(world: &mut World) {
 /// Begin to edit an object.
 fn begin(world: &mut World, entity: Entity, opened: Opened) {
     crate::edit_mode::stop_painting(world);
-    // Its asset stays as it is until the mode writes it.
-    object::with_surfaces(world, entity, |cache, meshes, id| cache.hold(meshes, id));
     let transform = world.get::<GlobalTransform>(entity);
     let space = Space::new(transform.unwrap_or(&GlobalTransform::IDENTITY));
     let history = world.entity_mut(entity).take::<session::History>();
@@ -717,9 +715,6 @@ fn close(world: &mut World) {
     let selection_mode = state.selection_mode;
     let tool = state.controls.tool;
     display.close(world, target);
-    if let Some(mut surfaces) = world.get_resource_mut::<crate::SurfaceCache>() {
-        surfaces.release();
-    }
     if let Some(target) = target
         && let Ok(mut object) = world.get_entity_mut(target)
         && let Some(session) = session

@@ -20,6 +20,13 @@
     let generation="";
     let path=$state('');
     let selectedOnly=$state(false);
+    /** Objects displaced by their painted height, among all that are exported and the selected ones. */
+    let displaced=$state({all:0,selected:0});
+    let ownGeometry=$state(false);
+    const shapes=[
+        {own:false,label:'As displayed',about:'Painted height becomes triangles. Details finer than those stay in the normal map.'},
+        {own:true,label:'Own geometry',about:'Objects keep the triangles they have. All painted height stays in the normal map.'},
+    ];
     let replace=$state(false);
     let width=$state(1920);
     let height=$state(1080);
@@ -37,6 +44,7 @@
         if(operation==='Save'||operation==='Open')path=project.path ?? '';
         if(operation==='New')dialog.querySelector<HTMLButtonElement>('button')?.focus();else input?.focus();
         const unsubscribe=bridge.subscribe(message=>{
+            if(message.type==='DisplacedObjects')displaced=message.data;
             if(message.type==='ProjectOperationFinished' && message.data.operation===operation){
                 pending=false;
                 if(message.data.success) onclose(); else error=message.data.message;
@@ -54,6 +62,7 @@
                 }
             }
         });
+        if(operation==='Export')bridge.modelCommand('GetDisplaced');
         return ()=>{unsubscribe();if(previous instanceof HTMLElement && previous.isConnected && previous!==document.body && previous!==document.documentElement)previous.focus();else document.querySelector<HTMLButtonElement>('.toolbar .nav-button')?.focus();};
     });
     function keyboard(event:KeyboardEvent){
@@ -72,6 +81,8 @@
         if(!ready || operation==='New')return;
         choosing=true;error=null;
         bridge.chooseFile(fileUses[operation],path);
+        // The disabled button gives up the keyboard, and Escape has to reach the dialog.
+        void tick().then(()=>{if(choosing)dialog.focus();});
     }
     function send(){
         const file=path.trim();
@@ -85,7 +96,7 @@
         else if(operation==='Import')bridge.modelCommand({Import:{path:file}});
         else if(operation==='Surroundings')bridge.lookCommand({LoadSurroundings:{path:file}});
         else if(operation==='Render')bridge.lookCommand({SavePicture:{path:file,width,height,transparent,replace:replace||over}});
-        else bridge.modelCommand({Export:{path:file,selected_only:selectedOnly,replace:replace||over}});
+        else bridge.modelCommand({Export:{path:file,selected_only:selectedOnly,replace:replace||over,own_geometry:ownGeometry}});
     }
 </script>
 <div class="project-backdrop" data-ui-region="project-dialog">
@@ -98,6 +109,11 @@
             {#if files.chooser}<button type="button" title="Choose the file in a window of the desktop" onclick={browse} disabled={!ready}>{choosing?'Choosing…':'Browse…'}</button>{/if}</div>{/if}
             {#if operation==='Export'}
                 <label class="option"><input type="checkbox" bind:checked={selectedOnly} disabled={pending} />Only selected objects</label>
+                {#if (selectedOnly?displaced.selected:displaced.all)>0}
+                    <p class="heading">Shape of displaced objects</p>
+                    <div class="sizes" role="group" aria-label="Shape of displaced objects">{#each shapes as shape}<button type="button" aria-pressed={ownGeometry===shape.own} disabled={pending} onclick={()=>ownGeometry=shape.own}>{shape.label}</button>{/each}</div>
+                    <p class="hint">{shapes[ownGeometry?1:0].about}</p>
+                {/if}
                 <label class="option"><input type="checkbox" bind:checked={replace} disabled={pending} />Replace existing files</label>
             {/if}
             {#if operation==='Render'}
@@ -122,6 +138,7 @@
     label{display:block;font-size:13px;margin-bottom:6px}input{box-sizing:border-box;width:100%;padding:10px;border:1px solid #666;border-radius:4px;background:#16171a;color:#fff}
     .actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}button{padding:8px 16px;border:1px solid #666;border-radius:4px;background:#383b43;color:#fff}button:disabled{opacity:.5}.error{color:#ffb0a8;margin-top:14px}.progress{margin:14px 0 0}
     .size{display:flex;gap:12px;margin-top:14px}.size label{flex:1;margin:0}.sizes{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}.sizes button{padding:4px 8px;font-size:12px}.sizes button[aria-pressed='true']{border-color:var(--accent)}
+    .heading{margin:14px 0 0;color:#eee}.hint{margin:6px 0 0;font-size:12px}
     .path{display:flex;gap:8px}.path button{flex-shrink:0}.option{display:flex;align-items:center;gap:8px;margin:12px 0 0}.option input{width:auto}
     input:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 </style>

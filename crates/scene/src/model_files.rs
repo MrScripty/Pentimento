@@ -11,7 +11,16 @@ pub(crate) fn dispatch(world: &mut World, command: &ModelCommand) {
             path,
             selected_only,
             replace,
-        } => crate::export::export(world, path, *selected_only, *replace),
+            own_geometry,
+        } => {
+            let choice = crate::export::Choice {
+                selected_only: *selected_only,
+                own_geometry: *own_geometry,
+                replace: *replace,
+            };
+            crate::export::export(world, path, choice);
+        }
+        ModelCommand::GetDisplaced => crate::export::report_displaced(world),
     }
 }
 

@@ -10,6 +10,7 @@ use pentimento_ipc::{
     PaintCommand, UvLayerCommand as Command, UvLayerInfo, UvLayerPaintTarget as WireTarget,
     UvLayerState, UvReceiverInfo,
 };
+use rayon::prelude::*;
 
 pub(crate) fn composite_display(
     document: &UvLayersDocument,
@@ -46,33 +47,52 @@ pub(crate) fn display_region(
     surface_width: u32,
     region: (u32, u32, u32, u32),
 ) -> Vec<u8> {
-    let (x, y, width, _) = region;
+    let mut bytes = vec![0; pixels.len() * 4];
+    display_into(pixels, color, original, surface_width, region, &mut bytes);
+    bytes
+}
+
+/// The same into bytes that are there already.
+pub(crate) fn display_into(
+    pixels: &[[f32; 4]],
+    color: [f32; 4],
+    original: Option<&[u8]>,
+    surface_width: u32,
+    (x, y, width, _): (u32, u32, u32, u32),
+    out: &mut [u8],
+) {
+    let (width, across) = (width as usize, surface_width as usize);
     if width == 0 {
-        return Vec::new();
+        return;
     }
     // Unpainted and flat areas repeat one input; the color conversion is the slow part.
     let mut last = None;
-    pixels
-        .iter()
-        .enumerate()
-        .flat_map(|(i, pixel)| {
-            let index = ((y as usize + i / width as usize) * surface_width as usize
-                + x as usize
-                + i % width as usize)
-                * 4;
-            let input = (*pixel, original.and_then(|v| v.get(index..index + 4)));
-            match last {
+    let rows = pixels
+        .chunks(width)
+        .zip(out.as_chunks_mut::<4>().0.chunks_mut(width));
+    for (row, (pixels, out)) in rows.enumerate() {
+        let start = (y as usize + row) * across + x as usize;
+        for (i, (pixel, out)) in pixels.iter().zip(out).enumerate() {
+            let at = (start + i) * 4;
+            let input = (*pixel, original.and_then(|v| v.get(at..at + 4)));
+            *out = match last {
                 Some((previous, bytes)) if previous == input => bytes,
-                _ => {
-                    let bytes = display_pixel(input.0, color, input.1);
-                    last = Some((input, bytes));
-                    bytes
-                }
-            }
-        })
-        .collect()
+                _ => display_pixel(input.0, color, input.1),
+            };
+            last = Some((input, *out));
+        }
+    }
 }
 
+/// What `round` gives for a value that is not negative, without a call for each texel
+/// on processors whose oldest relatives cannot round.
+#[inline]
+pub(crate) fn rounded(v: f32) -> u32 {
+    let whole = v as u32;
+    whole + u32::from(v - whole as f32 >= 0.5)
+}
+
+#[inline]
 fn display_pixel(pixel: [f32; 4], mut base: [f32; 4], raw: Option<&[u8]>) -> [u8; 4] {
     if let Some(raw) = raw {
         for c in 0..3 {
@@ -93,7 +113,7 @@ fn display_pixel(pixel: [f32; 4], mut base: [f32; 4], raw: Option<&[u8]>) -> [u8
         [0.; 3]
     };
     let [r, g, b] = rgb.map(linear_to_srgb);
-    [r, g, b, (out[3].clamp(0., 1.) * 255.).round() as u8]
+    [r, g, b, rounded(out[3].clamp(0., 1.) * 255.) as u8]
 }
 /// Colour conversion by table. Every changed texel passes through here on the way
 /// to the screen, and the powers of the exact curve were most of that time.
@@ -152,6 +172,7 @@ impl SrgbTables {
             start,
         }
     }
+    #[inline]
     fn encode(&self, v: f32) -> u8 {
         let bits = v.to_bits();
         if !(v > 0.) || bits < Self::DARKEST {
@@ -169,9 +190,11 @@ impl SrgbTables {
     }
 }
 static SRGB: std::sync::LazyLock<SrgbTables> = std::sync::LazyLock::new(SrgbTables::new);
+#[inline]
 fn srgb_to_linear(v: u8) -> f32 {
     SRGB.linear[v as usize]
 }
+#[inline]
 fn linear_to_srgb(v: f32) -> u8 {
     SRGB.encode(v)
 }
@@ -179,6 +202,17 @@ fn linear_to_srgb(v: f32) -> u8 {
 #[cfg(test)]
 mod blend_display_tests {
     use super::*;
+    #[test]
+    fn values_round_as_they_always_did() {
+        let same = |v: f32| assert_eq!(rounded(v), v.round() as u32, "{v}");
+        for i in 0..=2048 {
+            let half = i as f32 * 0.5;
+            for v in [half.next_down(), half, half.next_up()] {
+                same(v.max(0.0));
+            }
+        }
+        same(f32::NAN);
+    }
     #[test]
     fn color_tables_follow_the_exact_curve() {
         for i in 0..=1_000_000 {
@@ -221,6 +255,21 @@ mod blend_display_tests {
     }
 }
 
+/// Whether two pictures are the same, found out by all threads.
+fn same_bytes(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> bool {
+    const SHARE: usize = 1 << 20;
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.par_chunks(SHARE)
+                    .zip(b.par_chunks(SHARE))
+                    .all(|(a, b)| a == b)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_display(
     world: &World,
     entity: Entity,
@@ -244,9 +293,12 @@ pub(crate) fn validate_display(
     let display = images
         .get(&t.image_handle)
         .ok_or("Missing shared UV display")?;
-    crate::project_assets::ImageDocument::capture(display)?
-        .validate_direct_uv(layers.document().width, layers.document().height)?;
-    if display.data.as_ref() != r.shared_display_bytes.get(&p.mesh_id) {
+    let (width, height) = (layers.document().width, layers.document().height);
+    crate::project_assets::ImageDocument::check_direct_uv(display, width, height)?;
+    if !same_bytes(
+        display.data.as_ref(),
+        r.shared_display_bytes.get(&p.mesh_id),
+    ) {
         return Err("Shared UV display bytes changed outside its owner".into());
     }
     if t.has_paint {
@@ -269,14 +321,14 @@ pub(crate) fn validate_display(
         .map(|h| images.get(h).ok_or("Missing original UV image"))
         .transpose()?;
     if let Some(image) = original {
-        crate::project_assets::ImageDocument::capture(image)?
-            .validate_direct_uv(layers.document().width, layers.document().height)?;
+        crate::project_assets::ImageDocument::check_direct_uv(image, width, height)?;
     }
-    if original.and_then(|i| i.data.as_ref())
-        != r.shared_original_bytes
+    if !same_bytes(
+        original.and_then(|i| i.data.as_ref()),
+        r.shared_original_bytes
             .get(&p.mesh_id)
-            .and_then(|v| v.as_ref())
-    {
+            .and_then(|v| v.as_ref()),
+    ) {
         return Err("Original UV image bytes changed outside its owner".into());
     }
     if !r.has_active_stroke()

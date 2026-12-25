@@ -568,29 +568,18 @@ impl Finished {
         let surface = self.surface;
         #[cfg(not(feature = "mesh_painting"))]
         let surface = None;
-        with_surfaces(world, entity, |cache, meshes, id| {
-            cache.changed(meshes, id, contents, surface);
-        });
+        if let Some(id) = world.get::<Mesh3d>(entity).map(|shown| shown.0.id()) {
+            world.init_resource::<SurfaceCache>();
+            world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+                let meshes = world.resource_ref::<Assets<Mesh>>();
+                cache.changed(&meshes, id, contents, surface);
+            });
+        }
         Ok(match whole {
             true => Published::LaidOut(mesh),
             false => Published::Kept(mesh),
         })
     }
-}
-
-/// Tell what paint tools know about surfaces something about that of an object.
-pub(super) fn with_surfaces(
-    world: &mut World,
-    entity: Entity,
-    tell: impl FnOnce(&mut SurfaceCache, &Ref<Assets<Mesh>>, AssetId<Mesh>),
-) {
-    let Some(id) = world.get::<Mesh3d>(entity).map(|shown| shown.0.id()) else {
-        return;
-    };
-    world.init_resource::<SurfaceCache>();
-    world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
-        tell(&mut cache, &world.resource_ref::<Assets<Mesh>>(), id);
-    });
 }
 
 /// Write edited polygons to the asset of their object. Its texture follows if faces

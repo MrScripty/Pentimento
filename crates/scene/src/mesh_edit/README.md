@@ -45,8 +45,7 @@ Writing looks at every face once to see which texels are taken. Only faces witho
 a place, and only their texels are copied; all other paint stays to the last bit. Triangles
 are drawn again only in parts whose faces or neighbours changed, if the asset is the one that
 this mode wrote before. What paint tools need of a large mesh is made by a thread afterwards,
-so live materials follow it a few seconds later. While the mode is on, `SurfaceCache` does
-not read the hidden mesh again; it is told when the mode writes it.
+so live materials follow it a few seconds later.
 
 Copies of a mesh share memory, so a thread gets a copy of all it needs, and an undo step
 costs what it changed. Previews in the background skip orders that newer ones replaced. Keys,

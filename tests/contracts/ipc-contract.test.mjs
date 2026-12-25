@@ -193,6 +193,9 @@ function assertBevyToUiMessage(message) {
       assert.equal(typeof message.data.object.painted, 'boolean');
       assert.ok(message.data.object.detailed < message.data.object.faces.length);
       return;
+    case 'DisplacedObjects':
+      for (const field of ['all', 'selected']) assert.equal(typeof message.data[field], 'number');
+      return;
     case 'SculptHistoryChanged':
       for (const field of ['undo_strokes', 'redo_strokes']) assert.equal(typeof message.data[field], 'number');
       assert.equal(typeof message.data.active, 'boolean');
@@ -224,8 +227,9 @@ function assertUiToBevyMessage(message) {
       if(message.data.New){assert.equal(typeof message.data.New.confirm_discard,'boolean');assert.match(message.data.New.expected_generation,/^(0|[1-9][0-9]*)$/);return;}
       assert.equal(typeof (message.data.Save??message.data.Open??message.data.SaveOver)?.path,'string');return;
     case 'ModelCommand':
+      if (message.data === 'GetDisplaced') return;
       assert.equal(typeof (message.data.Import ?? message.data.Export).path, 'string');
-      if (message.data.Export) for (const flag of ['selected_only', 'replace']) assert.equal(typeof message.data.Export[flag], 'boolean');
+      if (message.data.Export) for (const flag of ['selected_only', 'replace', 'own_geometry']) assert.equal(typeof message.data.Export[flag], 'boolean');
       return;
     case 'PaintedHeight':
       if (message.data === 'GetState') return;

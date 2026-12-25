@@ -26,7 +26,7 @@ const PART: usize = 256;
 
 /// Values for numbered points, in parallel. Unfinished once `stop` is raised.
 fn follow(count: usize, stop: &AtomicBool, value: impl Fn(usize) -> f32 + Sync) -> Vec<f32> {
-    let threads = threads::for_work(count, PART * 4);
+    let threads = threads::for_layers(count, PART * 4);
     let parts = threads::in_order(threads, count.div_ceil(PART), |part| {
         if stop.load(Ordering::Relaxed) {
             return Vec::new();
@@ -42,9 +42,9 @@ fn follow(count: usize, stop: &AtomicBool, value: impl Fn(usize) -> f32 + Sync) 
 
 #[derive(Clone, Copy)]
 pub(super) struct Probe {
-    texel: u32,
-    at: Vec3,
-    normal: Vec3,
+    pub texel: u32,
+    pub at: Vec3,
+    pub normal: Vec3,
 }
 
 /// Points spread over the surface, each at the middle of some texel.
@@ -88,7 +88,7 @@ impl Probes {
         // Of each small cube and side of space, the texel nearest to its middle.
         type Chosen = HashMap<(IVec3, i32), (f32, Probe)>;
         const SHARE: usize = 1 << 15;
-        let threads = threads::for_work(count, SHARE);
+        let threads = threads::for_layers(count, SHARE);
         let choose = |chosen: &mut Chosen, key, distance: f32, probe: Probe| {
             let best = chosen.entry(key).or_insert((distance, probe));
             if (distance, probe.texel) < (best.0, best.1.texel) {
@@ -164,7 +164,7 @@ impl Probes {
             return found.to_vec();
         };
         let count = inputs.texels().len();
-        let threads = threads::for_work(count, 1 << 14);
+        let threads = threads::for_layers(count, 1 << 14);
         const SHARE: usize = 1 << 13;
         let parts = threads::in_order(threads, count.div_ceil(SHARE), |part| {
             if stop.load(Ordering::Relaxed) {
@@ -297,6 +297,11 @@ pub(super) fn thickness(
     })
 }
 
+/// Tangent of half the angle under which a light is seen, which is in degrees.
+pub(super) fn width_of(softness: f32) -> f32 {
+    (softness.clamp(0.0, 90.0) * 0.5).to_radians().tan()
+}
+
 /// Share of a light that is not blocked, for every texel. `softness` is the width
 /// of the light as seen from the surface, in degrees.
 pub(super) fn shadow(
@@ -309,7 +314,7 @@ pub(super) fn shadow(
     const FEW: u32 = 5;
     const MANY: u32 = 24;
     let clearance = inputs.clearance() * 2.0;
-    let wide = (softness.clamp(0.0, 90.0) * 0.5).to_radians().tan();
+    let wide = width_of(softness);
     follow(inputs.texels().len(), stop, |i| {
         let (at, flat) = (inputs.position(i), inputs.flat_normal(i));
         let (to, distance) = light.from(at);

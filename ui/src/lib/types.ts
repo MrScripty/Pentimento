@@ -70,7 +70,8 @@ export type BevyToUi =
     | { type: 'ModelingStateChanged'; data: ModelingState }
     | { type: 'FileChosen'; data: FileChoice }
     | { type: 'LookStateChanged'; data: LookState }
-    | { type: 'PaintedHeightChanged'; data: { object: PaintedHeightInfo | null } };
+    | { type: 'PaintedHeightChanged'; data: { object: PaintedHeightInfo | null } }
+    | { type: 'DisplacedObjects'; data: { all: number; selected: number } };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];
@@ -122,7 +123,14 @@ export interface ProjectState {generation:string;path:string|null;available:bool
 // Models of other programs, and the file chooser of the desktop
 export type ModelCommand =
     | { Import: { path: string } }
-    | { Export: { path: string; selected_only: boolean; replace: boolean } };
+    | {
+        Export: {
+            path: string; selected_only: boolean; replace: boolean;
+            /** Leave out the shape that painted height gives objects on screen. */
+            own_geometry: boolean;
+        };
+    }
+    | 'GetDisplaced';
 export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel' | 'OpenPanorama' | 'SavePicture';
 export interface FileChoice {
     purpose: FileUse;

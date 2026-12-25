@@ -2,8 +2,11 @@
 //!
 //! Entries follow mesh contents, not change ticks alone: Bevy marks the whole
 //! mesh collection changed when any mesh is touched, and rebuilding every
-//! object's hierarchy for that would stall unrelated tools.
+//! object's hierarchy for that would stall unrelated tools. Even comparing contents takes
+//! a while with millions of triangles, so messages that name what changed spare it where
+//! they can.
 
+use crate::asset_changes::{self, Changes};
 use bevy::ecs::change_detection::Tick;
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
@@ -20,6 +23,8 @@ impl<T: DetectChanges + std::ops::Deref<Target = Assets<Mesh>>> MeshAssets for T
 
 struct Entry {
     checked: Tick,
+    /// No message has named the mesh since it was last looked at.
+    is_quiet: bool,
     fingerprint: u64,
     /// Built on first use; sculpting changes contents far more often than
     /// anything here needs the hierarchy.
@@ -40,6 +45,7 @@ impl Entry {
     fn new(checked: Tick, fingerprint: u64) -> Self {
         Self {
             checked,
+            is_quiet: true,
             fingerprint,
             surface: None,
             atlases: Vec::new(),
@@ -72,8 +78,6 @@ impl Entry {
 pub struct SurfaceCache {
     entries: HashMap<AssetId<Mesh>, Entry>,
     pruned: Option<Tick>,
-    /// The mesh that stays as it is, whatever happens to others.
-    held: Option<AssetId<Mesh>>,
 }
 
 impl SurfaceCache {
@@ -157,20 +161,6 @@ impl SurfaceCache {
         atlases.iter().find(|a| a.dimensions() == size).cloned()
     }
 
-    /// Nothing changes this mesh until [`Self::release`] but who tells it to
-    /// [`Self::changed`]. A mode that shows an object in its own way adds and changes
-    /// other meshes all the time, and must not make a large one be read again each time.
-    #[cfg(feature = "mesh_editing")]
-    pub(crate) fn hold(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) {
-        if self.entries.contains_key(&id) {
-            self.entry(meshes, id);
-        }
-        self.held = Some(id);
-    }
-    #[cfg(feature = "mesh_editing")]
-    pub(crate) fn release(&mut self) {
-        self.held = None;
-    }
     /// A mesh was just changed and has these contents now. A thread may make its surface.
     #[cfg(feature = "mesh_editing")]
     pub(crate) fn changed(
@@ -183,9 +173,6 @@ impl SurfaceCache {
         let mut entry = Entry::new(meshes.last_changed(), contents);
         entry.making = making;
         self.entries.insert(id, entry);
-        if self.held.is_some() {
-            self.held = Some(id);
-        }
     }
 
     /// Keep a surface and layout that were built elsewhere, if the mesh still has
@@ -213,8 +200,9 @@ impl SurfaceCache {
         let mesh = meshes.get(id)?;
         let new = || Entry::new(tick, fingerprint(mesh));
         let entry = self.entries.entry(id).or_insert_with(new);
-        if entry.checked != tick && self.held != Some(id) {
+        if entry.checked != tick {
             entry.checked = tick;
+            entry.is_quiet = true;
             let current = fingerprint(mesh);
             if entry.fingerprint != current {
                 *entry = Entry::new(tick, current);
@@ -222,6 +210,42 @@ impl SurfaceCache {
         }
         Some(entry)
     }
+
+    /// Spare the meshes a look whose contents are known to be the same. `tick` is the
+    /// last change of the store.
+    fn settle(&mut self, changes: &mut Changes<Mesh>, tick: Tick) {
+        for (id, entry) in &mut self.entries {
+            entry.is_quiet &= !changes.contains(*id);
+            if entry.is_quiet && changes.are_told(tick) {
+                entry.checked = tick;
+            }
+        }
+        changes.forget();
+    }
+}
+
+/// Learn from the messages of each frame which meshes changed.
+pub(crate) fn follow_changes(app: &mut App) {
+    asset_changes::follow::<Mesh>(app);
+    let ready = resource_exists::<Assets<Mesh>>;
+    app.add_systems(
+        PreUpdate,
+        settle
+            .after(asset_changes::drop_unused::<Mesh>)
+            .run_if(ready),
+    )
+    .add_systems(
+        PostUpdate,
+        settle.after(asset_changes::listen::<Mesh>).run_if(ready),
+    );
+}
+
+fn settle(
+    meshes: Res<Assets<Mesh>>,
+    mut changes: ResMut<Changes<Mesh>>,
+    mut cache: ResMut<SurfaceCache>,
+) {
+    cache.settle(&mut changes, meshes.last_changed());
 }
 
 /// Whether the surface of this mesh takes too long to be made within a frame.
@@ -431,30 +455,6 @@ mod tests {
                 .surface(&world.resource_ref::<Assets<Mesh>>(), handle.id())
                 .unwrap()
         })
-    }
-
-    #[cfg(feature = "mesh_editing")]
-    #[test]
-    fn a_held_mesh_is_read_again_only_after_its_release() {
-        let (mut world, handle) = world();
-        let id = handle.id();
-        let mut cache = SurfaceCache::default();
-        cache.hold(&world.resource_ref::<Assets<Mesh>>(), id);
-        let first = cache.contents(&world.resource_ref::<Assets<Mesh>>(), id);
-        world.increment_change_tick();
-        let mut meshes = world.resource_mut::<Assets<Mesh>>();
-        meshes.insert(id, Sphere::new(1.0).mesh().build()).unwrap();
-        let meshes = world.resource_ref::<Assets<Mesh>>();
-        assert_eq!(cache.contents(&meshes, id), first);
-        cache.changed(&meshes, id, 5, None);
-        assert_eq!(cache.contents(&meshes, id), Some(5));
-        world.increment_change_tick();
-        world.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
-        let meshes = world.resource_ref::<Assets<Mesh>>();
-        assert_eq!(cache.contents(&meshes, id), Some(5));
-        cache.release();
-        let own = fingerprint(meshes.get(id).unwrap());
-        assert_eq!(cache.contents(&meshes, id), Some(own));
     }
 
     #[test]

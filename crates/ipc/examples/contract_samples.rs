@@ -292,6 +292,10 @@ fn main() {
                 }),
             },
             BevyToUi::PaintedHeightChanged { object: None },
+            BevyToUi::DisplacedObjects {
+                all: 3,
+                selected: 1,
+            },
             BevyToUi::SculptMeshChanged {
                 mesh: Some(SculptMeshInfo {
                     name: Some("Bust".into()),
@@ -554,7 +558,9 @@ fn main() {
                 path: "/tmp/scene.obj".into(),
                 selected_only: true,
                 replace: false,
+                own_geometry: true,
             }),
+            UiToBevy::ModelCommand(ModelCommand::GetDisplaced),
             UiToBevy::ChooseFile {
                 purpose: FileUse::ImportModel,
                 current: String::new(),

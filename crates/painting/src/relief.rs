@@ -9,7 +9,7 @@ use glam::{Mat3, Vec2, Vec3};
 use std::sync::Arc;
 
 use crate::slopes::Slopes;
-use crate::surface_brush::{SurfaceAtlas, is_chart_border};
+use crate::surface_brush::{SurfaceAtlas, TexelWeights, is_chart_border};
 use crate::surface_mesh::{NO_FACE, SurfaceMesh};
 use crate::threads;
 
@@ -54,6 +54,7 @@ pub struct Heights {
     pub values: Vec<f32>,
 }
 impl Heights {
+    #[inline]
     pub(crate) fn at(&self, x: u32, y: u32) -> f32 {
         let (left, top, width, height) = self.region;
         match (x.checked_sub(left), y.checked_sub(top)) {
@@ -171,6 +172,17 @@ impl Relief {
             .all(|face| mesh.render_corners(face).into_iter().all(|c| c < count))
     }
 
+    /// The triangle at every texel of a rectangle, with the weights of its corners, or
+    /// that of the texel inside which it repeats.
+    pub(crate) fn places(&self, region: Rectangle, mut visit: impl FnMut(Option<(u32, Vec3)>)) {
+        let across = self.atlas.dimensions().0;
+        self.slopes.visit(region, |texel| {
+            let face = self.owner[texel as usize];
+            let weights = || self.atlas.weights(face).at(texel % across, texel / across);
+            visit((face != NO_FACE).then(|| (face, weights())));
+        });
+    }
+
     /// Normals in tangent space for a rectangle of texels: straight up is
     /// `(0, 0, 1)` and the second value points up the texture. `heights` covers at
     /// least [`Self::reach`] of the rectangle.
@@ -181,18 +193,29 @@ impl Relief {
         region: Rectangle,
         ground: Ground,
     ) -> Vec<Vec3> {
-        let mut face = Face {
+        let count = region.2 as usize * region.3 as usize;
+        // Rows cross the same triangles again and again, so the last ones are kept.
+        let kept = (count / 16).clamp(1, KEPT_FACES).next_power_of_two();
+        let mut faces = Vec::new();
+        faces.resize_with(kept, || Face {
             ground,
             ..Face::default()
-        };
-        let mut out = Vec::with_capacity(region.2 as usize * region.3 as usize);
+        });
+        let mut out = Vec::with_capacity(count);
         self.slopes.visit(region, |texel| {
-            out.push(self.normal(vertices, heights, texel, &mut face));
+            out.push(self.normal(vertices, heights, texel, &mut faces));
         });
         out
     }
 
-    fn normal(&self, vertices: &Vertices, heights: &Heights, texel: u32, face: &mut Face) -> Vec3 {
+    /// `faces` keeps triangles at hand, a power of two of them.
+    fn normal(
+        &self,
+        vertices: &Vertices,
+        heights: &Heights,
+        texel: u32,
+        faces: &mut [Face],
+    ) -> Vec3 {
         let id = self.owner[texel as usize];
         if id == NO_FACE {
             return Vec3::Z;
@@ -203,10 +226,12 @@ impl Relief {
         if du == 0.0 && dv == 0.0 {
             return Vec3::Z;
         }
+        let face = &mut faces[id as usize & (faces.len() - 1)];
         if face.id != Some(id) {
             *face = Face::new(self.atlas.mesh(), id, (across, down), vertices, face.ground);
+            face.weights = self.atlas.weights(id);
         }
-        face.normal(self.atlas.weights(id, x, y), heights.at(x, y), du, dv)
+        face.normal(face.weights.at(x, y), heights.at(x, y), du, dv)
     }
 }
 
@@ -353,11 +378,15 @@ fn charts(mesh: &SurfaceMesh) -> Vec<u32> {
     chart
 }
 
+/// Triangles kept at hand for the rows to come. A few hundred bytes each.
+const KEPT_FACES: usize = 1024;
+
 /// What one triangle needs to turn a change of height into a normal.
 #[derive(Default)]
 struct Face {
     ground: Ground,
     id: Option<u32>,
+    weights: TexelWeights,
     /// Corners of the triangle, and their places in texels.
     corners: Option<([Vec3; 3], [Vec2; 3])>,
     /// Gradient on the surface of a value that grows by one each texel.
