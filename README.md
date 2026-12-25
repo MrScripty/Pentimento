@@ -39,5 +39,5 @@ Use `./launcher.sh --help` for release builds and other actions. Keep the commit
 
 ## License
 
-[MIT](LICENSE). Vendored libraries and fonts retain their [own licenses and notices](vendor/README.md).
+[Apache 2.0](LICENSE). Vendored libraries and fonts, and [code from other projects](THIRD_PARTY_NOTICES.md), retain their [own licenses and notices](vendor/README.md).
 
