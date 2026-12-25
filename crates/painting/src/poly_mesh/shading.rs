@@ -172,6 +172,24 @@ fn shared_normal(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3
     normal
 }
 
+/// Normals shown at all corners of a mesh whose numbers leave nothing out.
+pub fn corner_normals(topology: Topology) -> Vec<Vec3> {
+    let corners = topology.mesh.corner_slots();
+    const PART: usize = 1 << 15;
+    let parts = threads::in_order(
+        threads::for_work(corners, PART),
+        corners.div_ceil(PART),
+        |part| {
+            let end = corners.min((part + 1) * PART);
+            let normals = &mut Normals::new(topology);
+            (part * PART..end)
+                .map(|corner| corner_normal(topology, normals, corner as u32))
+                .collect::<Vec<_>>()
+        },
+    );
+    parts.concat()
+}
+
 /// Triangles of some faces in their order. Corners that look the same share a vertex.
 pub fn render_faces(topology: Topology, faces: impl Iterator<Item = u32>) -> RenderMesh {
     let mesh = topology.mesh;

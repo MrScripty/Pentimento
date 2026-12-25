@@ -1,7 +1,7 @@
 //! Polygons whose painted height becomes geometry.
 
 use super::{HeightMap, Side, offset, settle};
-use crate::poly_mesh::shading::{corner_normal, face_normals};
+use crate::poly_mesh::shading::corner_normals;
 use crate::poly_mesh::triangulate::triangulate;
 use crate::poly_mesh::{Corner, Links, NewFace, PolyMesh, Refusal, Topology};
 use crate::threads;
@@ -19,14 +19,10 @@ pub fn displaced_polygons(
     map: &HeightMap,
     amount: f32,
 ) -> Result<PolyMesh, Refusal> {
-    let links = Links::new(mesh);
-    let topology = Topology::new(mesh, &links);
-    let flat = face_normals(topology);
-    let normals = in_parts(mesh.corner_count(), |c| {
-        corner_normal(topology, &flat, c as u32)
-    });
-    drop((links, flat));
-    let mut shape = (mesh.clone(), normals);
+    // Local edits leave out numbers, and everything here is by number.
+    let mesh = mesh.compact().into_owned();
+    let normals = corner_normals(Topology::new(&mesh, &Links::new(&mesh)));
+    let mut shape = (mesh, normals);
     for _ in 0..splits {
         shape = divided(&shape.0, &shape.1)?;
     }
@@ -45,19 +41,20 @@ pub fn displaced_polygons(
         mesh.position(vertex as u32) + offset(&sides, map, amount)
     });
     drop(links);
-    *mesh.positions_mut() = places;
+    for (vertex, place) in places.into_iter().enumerate() {
+        mesh.place_vertex(vertex as u32, place);
+    }
     Ok(mesh)
 }
 
 /// Triangles that draw the polygons after dividing them once. Dividing them again makes
 /// four times as many.
 pub fn triangles_when_divided(mesh: &PolyMesh) -> usize {
-    let faces = 0..mesh.face_count() as u32;
     let of_face = |face| match mesh.face(face).len() {
         4 => 8,
         corners => 6 * (corners - 2),
     };
-    faces.map(of_face).sum()
+    mesh.faces().map(of_face).sum()
 }
 
 fn in_parts<T: Send>(count: usize, value: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -90,7 +87,7 @@ fn between(a: Shown, b: Shown, vertex: u32) -> Shown {
 fn divided(mesh: &PolyMesh, normals: &[Vec3]) -> Result<(PolyMesh, Vec<Vec3>), Refusal> {
     let links = Links::new(mesh);
     let topology = Topology::new(mesh, &links);
-    let mut positions = mesh.positions().to_vec();
+    let mut positions = mesh.positions();
     let middles = positions.len() as u32;
     positions.extend((0..topology.edge_count() as u32).map(|edge| {
         let [a, b] = topology.edge_points(edge);
