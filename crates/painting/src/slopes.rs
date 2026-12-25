@@ -91,6 +91,7 @@ impl Slopes {
 
     /// Change of height for one texel along u and v. `heights` covers the texels
     /// around it.
+    #[inline]
     pub(crate) fn at(&self, heights: &Heights, texel: u32) -> [f32; 2] {
         let joined = self.joined[texel as usize];
         let (x, y) = (texel % self.size.0, texel / self.size.0);

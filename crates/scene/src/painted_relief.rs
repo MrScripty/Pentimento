@@ -62,6 +62,46 @@ impl PaintedRelief {
     }
 }
 
+/// The object's own normal map below painted relief, for a thread of its own.
+pub(crate) struct OwnRelief {
+    texture: Option<(Vec<u8>, u32, u32)>,
+    flipped: bool,
+}
+impl PaintedRelief {
+    pub(crate) fn own(&self, images: &Assets<Image>) -> OwnRelief {
+        let below = Below::new(&self.original, images);
+        OwnRelief {
+            texture: below.texture.map(|(data, w, h)| (data.to_vec(), w, h)),
+            flipped: below.flipped,
+        }
+    }
+    /// Shown height for each unit of the painted one, and what it lies on.
+    pub(crate) fn look(&self) -> (f32, Ground) {
+        self.look
+    }
+    /// The object's own normal map, below the painted one.
+    pub(crate) fn below(&self) -> Option<&Handle<Image>> {
+        self.original.texture.as_ref()
+    }
+}
+impl OwnRelief {
+    /// Bytes of the texture for one rectangle of painted normals.
+    pub(crate) fn write(&self, normals: &[Vec3], region: Region, size: (u32, u32), out: &mut [u8]) {
+        let texture = self.texture.as_ref();
+        let below = Below {
+            texture: texture.map(|(data, w, h)| (&data[..], *w, *h)),
+            flipped: self.flipped,
+        };
+        let across = (region.2 as usize).max(1);
+        let out = out.as_chunks_mut::<4>().0.chunks_mut(across);
+        for ((normals, out), y) in normals.chunks(across).zip(out).zip(region.1..) {
+            for ((n, out), x) in normals.iter().zip(out).zip(region.0..) {
+                *out = encoded(below.with(*n, (x, y), size));
+            }
+        }
+    }
+}
+
 /// Slopes of an object's own normal map, if it has one.
 struct Below<'a> {
     texture: Option<(&'a [u8], u32, u32)>,
@@ -85,6 +125,7 @@ impl<'a> Below<'a> {
         }
     }
     /// Painted relief on top of the object's own at a texel.
+    #[inline]
     fn with(&self, painted: Vec3, (x, y): (u32, u32), (width, height): (u32, u32)) -> Vec3 {
         let Some((data, w, h)) = self.texture else {
             return painted;
@@ -108,8 +149,9 @@ impl<'a> Below<'a> {
 }
 
 /// Ten bits for each direction: eight show as steps on polished curves.
+#[inline]
 fn encoded(normal: Vec3) -> [u8; 4] {
-    let bits = |v: f32| ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0).round() as u32;
+    let bits = |v: f32| crate::uv_layer_scene::rounded((v * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0);
     (bits(normal.x) | bits(normal.y) << 10 | bits(normal.z) << 20 | 3 << 30).to_le_bytes()
 }
 

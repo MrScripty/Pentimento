@@ -34,6 +34,7 @@ impl MaterialPaint {
 }
 
 /// One layer's material over what lies below it, weakened by `scale`.
+#[inline]
 pub fn over(above: [f32; 4], scale: f32, below: [f32; 4]) -> [f32; 4] {
     let above = above.map(|v| v * scale);
     let (r, m) = (1.0 - above[1], 1.0 - above[3]);
@@ -48,6 +49,7 @@ pub fn over(above: [f32; 4], scale: f32, below: [f32; 4]) -> [f32; 4] {
 }
 
 /// Roughness and metalness of a surface under a painted texel.
+#[inline]
 pub fn on_surface(painted: [f32; 4], [roughness, metallic]: [f32; 2]) -> [f32; 2] {
     [
         painted[0] + roughness * (1.0 - painted[1]),

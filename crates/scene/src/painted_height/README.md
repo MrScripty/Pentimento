@@ -46,6 +46,8 @@ and `PutAway` follows the texture layouts of its history (`sculpt_mode/layout.rs
 ## Invariants
 - Pieces are `HeightPiece` entities, never scene objects: they are not selected or saved.
 - `show_displaced` runs before the marks of painted tiles are cleared.
+- A live layer exchanges whole textures without marking tiles, see `live_show.rs`. It
+  calls `Displaced::repaint` then, or the moved surface would keep the old height.
 - Nothing is sent to an interface before it asked, and nothing twice.
 - A refused bake changes nothing.
 
