@@ -111,7 +111,8 @@ fn differences(
                 let (v, w) = (at.perp_dot(c - a) / area, (b - a).perp_dot(at) / area);
                 let weights = Vec3::new(1.0 - v - w, v, w);
                 // A texel on an edge belongs to only one of the triangles there.
-                if !(weights.min_element() > 1.0e-3) {
+                let inside = weights.min_element() > 1.0e-3;
+                if !inside {
                     continue;
                 }
                 let texel = (y as u32 * size.x + x as u32) as usize;
