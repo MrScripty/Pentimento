@@ -1,6 +1,6 @@
 # Surfaces as nodes
 
-- Status: Active.
+- Status: Active. Stage 1 is written; its checks are listed under Progress.
 - Objective: how an object takes light is made of nodes in the same graphs as its patterns:
   a surface can be skin, a leaf, glass or plain, mixed by any mask, layered, painted and live.
 - Base: `b4e7157` on `work/integration`. Integration owner: the main session.
@@ -35,6 +35,10 @@ without patterns needs no texture.
   textures exist only for properties that are used.
 - The processor's evaluator stays the reference, and the graphics card's agrees with it.
 - All interfaces keep building; Svelte and egui show the new nodes from the catalog.
+
+- In Object mode only a graph that is the same everywhere is accepted. Another is refused
+  with a sentence that points to Paint. Making a layer there silently would give an object a
+  texture, a UV layout and a history that nobody asked for.
 
 ## Acceptance
 

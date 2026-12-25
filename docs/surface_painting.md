@@ -152,11 +152,39 @@ last state until the new one is ready. Settings are what is saved and undone.
 Lengths are centimetres in the scene, so an object that is scaled gets more of a
 pattern and not a larger one.
 
+## Surfaces
+
+A graph can also say how a material takes light. A node from **Shading** gives a surface,
+which goes into the input **Surface** of the material and then stands for its color,
+roughness and metal:
+
+- **Standard** is an ordinary surface, with the strength of its reflections.
+- **Skin and wax** lets light in, which spreads below the surface and comes out nearby.
+  **Reach** is how far it goes, in centimetres in the scene, and each color goes as far as
+  its share in the color of the spread light. Thin parts glow when light is behind them.
+- **Thin leaf** is a sheet that light goes through. A leaf modeled with two sides needs its
+  thickness, so that light reaches the other one.
+- **Mix surfaces** goes from one to another by an amount or a mask.
+
+Every setting takes a pattern. Such a layer can be masked, faded, painted over and merged
+like any other. Paint without a word about shading leaves the shading below it as it is, so
+a tattoo does not turn skin into plaster. **Bake to paint** keeps the shading, too.
+
+An object can be made of the same nodes without entering Paint: **Make it of nodes** in the
+section Material. They hold for the whole object, need no texture and lie below all layers.
+For anything that differs from place to place, add a material layer.
+
+Light spreads by what the camera sees, and needs a graphics card that lets a material read
+32 textures. Without that, only the reflections of a surface are shown. Transparent
+materials do not scatter. glTF files get the thin sheets that are the same everywhere; the
+format has no words for light that spreads.
+
 ## Layers and size
 
 An object starts with one layer at the texture size its material suggests, 1024 by
 1024 without a texture. The layers of an object hold 4 GiB together. For each texel,
-colour takes 16 bytes, roughness and metal together 16, and height and each mask 4. At
+colour takes 16 bytes, roughness and metal together 16, and height, each mask and each
+property of shading that differs from place to place 4. At
 4096 texels a side that is room for 16 layers of plain colour, or for five that have all
 of it. A smaller texture has room for more, up to 64 layers. Changing the size resamples
 along the surface, so charts do not bleed into each other.
@@ -181,6 +209,9 @@ along the surface, so charts do not bleed into each other.
 - crates/painting/src/displacement/, crates/scene/src/painted_height/: moving the shown
   surface by the height, and baking it
 - crates/scene/src/material_paint.rs: showing painted roughness and metalness
+- crates/painting/src/shading.rs, crates/scene/src/surface_shading.rs: how layers and objects
+  take light, and what the renderer gets of it
+- crates/scene/src/look/scattering/: light that spreads below a surface
 
 History keeps only the atlas tiles or spans a stroke changed. Texture updates copy
 only changed rectangles into the image.
