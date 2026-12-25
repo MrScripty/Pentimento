@@ -31,6 +31,8 @@ bytemuck = { workspace = true }
 blake3 = { version = "1.8", features = ["rayon"] }
 rayon = "1.12"
 wgpu = "=30.0.1"
+# Pictures in 16-bit floating point; the image crate writes only 32-bit.
+exr = { version = "1.74", default-features = false }
 png = "0.18"
 
 bevy = { workspace = true, default-features = false, features = [

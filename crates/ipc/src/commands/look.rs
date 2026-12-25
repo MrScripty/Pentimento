@@ -172,7 +172,8 @@ pub struct Turntable {
     pub seconds: f32,
 }
 
-/// A picture of the present view. It ends with a `ProjectOperationFinished` for
+/// A picture of the present view. A path that ends in .exr gets linear light in half
+/// floats, before the tone curve, and one in .png what is seen. It ends with a `ProjectOperationFinished` for
 /// `Render`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PictureRequest {
