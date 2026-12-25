@@ -308,11 +308,7 @@ pub(super) fn list<T: Copy + PartialEq>(
                     (_, true) => (HOVER, TEXT),
                     _ => (egui::Color32::TRANSPARENT, TEXT),
                 };
-                let color = if entry.enabled {
-                    color
-                } else {
-                    color.gamma_multiply(0.45)
-                };
+                let color = theme::faded(ui, entry.enabled, color);
                 let painter = ui.painter();
                 painter.rect_filled(rect, 2.0, fill);
                 let left = egui::pos2(rect.left() + 8.0, rect.center().y);

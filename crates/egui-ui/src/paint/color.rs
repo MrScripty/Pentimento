@@ -119,11 +119,6 @@ fn swatches<'a>(ui: &mut Ui, colors: &[(&'a str, String)]) -> Option<&'a str> {
         let response = ui.interact(rect, id, Sense::click());
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
         let color = parse_hex(hex).map_or(Color32::BLACK, shown);
-        let color = if ui.is_enabled() {
-            color
-        } else {
-            color.gamma_multiply(0.45)
-        };
         ui.painter().rect_filled(rect, 2.0, color);
         if response.hovered() || response.has_focus() {
             let stroke = egui::Stroke::new(1.0, Color32::WHITE);

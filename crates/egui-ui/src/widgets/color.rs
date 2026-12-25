@@ -185,23 +185,15 @@ pub(crate) fn hue_field(ui: &mut Ui, hsv: Hsv) -> (Option<Hsv>, bool) {
         next[0] = (next[0] + x + y).rem_euclid(360.0);
     }
 
-    let strength = if ui.is_enabled() { 1.0 } else { 0.5 };
-    let dim = |color: Color32| color.gamma_multiply(strength);
     let painter = ui.painter();
     let pure = shown(from_hsv([next[0], 1.0, 1.0]));
-    let white = dim(Color32::WHITE);
-    gradient(painter, field, [white, dim(pure)], false);
-    gradient(
-        painter,
-        field,
-        [Color32::TRANSPARENT, dim(Color32::BLACK)],
-        true,
-    );
+    gradient(painter, field, [Color32::WHITE, pure], false);
+    gradient(painter, field, [Color32::TRANSPARENT, Color32::BLACK], true);
     let steps = 6;
     for step in 0..steps {
         let side = |s: usize| {
             let x = bar.left() + bar.width() * s as f32 / steps as f32;
-            (x, dim(shown(from_hsv([60.0 * s as f32 % 360.0, 1.0, 1.0]))))
+            (x, shown(from_hsv([60.0 * s as f32 % 360.0, 1.0, 1.0])))
         };
         let ((left, from), (right, to)) = (side(step), side(step + 1));
         let part = Rect::from_x_y_ranges(left..=right, bar.y_range());

@@ -6,7 +6,7 @@ use crate::{
     icons::Mark,
     pictures::{self, Pictures},
     state::{EguiUiRuntime, EguiUiSnapshot},
-    theme::{ACCENT, EDGE, MUTED, ROUND, ROW, TEXT, WELL},
+    theme::{self, ACCENT, EDGE, MUTED, ROUND, ROW, TEXT, WELL},
     widgets::{IconButton, Tip, name_field, notice, wide_button},
 };
 use pentimento_ipc::{PaintBrushPresetInfo, PaintCommand, SculptCommand};
@@ -205,11 +205,7 @@ fn tile(
     }
     let lit = enabled && (response.hovered() || response.has_focus());
     let color = if on || lit { TEXT } else { MUTED };
-    let color = if enabled {
-        color
-    } else {
-        color.gamma_multiply(0.45)
-    };
+    let color = theme::faded(ui, enabled, color);
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, ROUND, WELL);
     let inside = egui::StrokeKind::Inside;
@@ -221,7 +217,7 @@ fn tile(
     let area = rect.shrink2(egui::vec2(4.0, 3.0));
     if let Some(sample) = sample {
         let area = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), SAMPLE));
-        let tint = SAMPLE_COLOR.gamma_multiply(if enabled { 1.0 } else { 0.45 });
+        let tint = theme::faded(ui, enabled, SAMPLE_COLOR);
         pictures::draw(&painter, sample, area, tint);
     }
     let words = egui::WidgetText::from(&preset.name).into_galley(

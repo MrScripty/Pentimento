@@ -140,22 +140,18 @@ impl<'a> Slider<'a> {
 
         let shown = dragged.map_or(self.value, |drag| drag.to);
         if ui.is_rect_visible(rect) {
-            let strength = |color: egui::Color32| {
-                let grey = if enabled { 1.0 } else { 0.45 };
-                color.gamma_multiply(grey)
-            };
             let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
             painter.rect_filled(rect, ROUND, WELL);
             let mut filled = rect;
             filled.set_width(rect.width() * range.travel(shown));
-            painter.rect_filled(filled, ROUND, strength(FILL));
+            painter.rect_filled(filled, ROUND, FILL);
             if response.hovered() && enabled {
                 let stroke = egui::Stroke::new(1.0, theme::EDGE);
                 painter.rect_stroke(rect, ROUND, stroke, egui::StrokeKind::Inside);
                 ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             let middle = |galley: &egui::Galley| rect.center().y - galley.size().y / 2.0;
-            let text = measure(range.text(shown), strength(TEXT));
+            let text = measure(range.text(shown), TEXT);
             let text_left = number.right() - text.size().x;
             let mut label = self.label.to_owned();
             if !self.detail.is_empty() {
@@ -168,9 +164,9 @@ impl<'a> Slider<'a> {
                 font.clone(),
             );
             let at = egui::pos2(rect.left() + 8.0, middle(&name));
-            painter.galley_with_override_text_color(at, name, strength(TEXT));
+            painter.galley_with_override_text_color(at, name, TEXT);
             let at = egui::pos2(number.right() + 3.0, middle(&unit));
-            painter.galley_with_override_text_color(at, unit, strength(MUTED));
+            painter.galley_with_override_text_color(at, unit, MUTED);
             if typing.is_none() {
                 let at = egui::pos2(text_left, middle(&text));
                 painter.galley(at, text, TEXT);
