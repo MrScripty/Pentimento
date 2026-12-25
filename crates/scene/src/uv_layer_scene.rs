@@ -84,12 +84,12 @@ pub(crate) fn display_into(
     }
 }
 
-/// What `round` gives for a value that is not negative, without a call for each texel
-/// on processors whose oldest relatives cannot round.
+/// What `round` gives for a value from zero to 2³¹, without a call for each texel on
+/// processors whose oldest relatives cannot round. A signed number is one instruction.
 #[inline]
 pub(crate) fn rounded(v: f32) -> u32 {
-    let whole = v as u32;
-    whole + u32::from(v - whole as f32 >= 0.5)
+    let whole = v as i32;
+    whole as u32 + u32::from(v - whole as f32 >= 0.5)
 }
 
 #[inline]
@@ -182,11 +182,10 @@ impl SrgbTables {
             return 255;
         }
         let step = (bits >> Self::STEP) - (Self::DARKEST >> Self::STEP);
-        let mut byte = self.start[step as usize] as usize;
-        while v >= self.from[byte + 1] {
-            byte += 1;
-        }
-        byte as u8
+        // A step is narrower than any byte, so that at most one more begins in it. Which
+        // it is cannot be guessed, so there is no branch.
+        let byte = self.start[step as usize];
+        byte + u8::from(v >= self.from[byte as usize + 1])
     }
 }
 static SRGB: std::sync::LazyLock<SrgbTables> = std::sync::LazyLock::new(SrgbTables::new);
@@ -220,6 +219,14 @@ mod blend_display_tests {
             assert_eq!(linear_to_srgb(v), SrgbTables::exact(v), "{v}");
         }
         assert_eq!([-1., f32::NAN, 2.].map(linear_to_srgb), [0, 0, 255]);
+        // The first value of every byte, the last one before it, and every step's ends.
+        let steps = SrgbTables::DARKEST >> SrgbTables::STEP..=SrgbTables::ONE >> SrgbTables::STEP;
+        let steps = steps.map(|step| f32::from_bits(step << SrgbTables::STEP));
+        for v in SRGB.from[1..256].iter().copied().chain(steps) {
+            for v in [v.next_down(), v] {
+                assert_eq!(linear_to_srgb(v), SrgbTables::exact(v), "{v}");
+            }
+        }
         for byte in 0..=255 {
             assert_eq!(linear_to_srgb(srgb_to_linear(byte)), byte);
         }
