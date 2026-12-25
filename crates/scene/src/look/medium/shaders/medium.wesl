@@ -17,7 +17,7 @@ struct Medium {
     scattering: f32,
     // Asymmetry of the scattering of lights, from zero to one.
     glow: f32,
-    // Whether `color` stands for itself (1) or the surroundings light it (0).
+    // Brightness of a colour that stands for itself. With zero the surroundings light it.
     own: f32,
     shafts: f32,
 };
@@ -43,8 +43,8 @@ fn medium_phase(medium: Medium, toward_light: f32) -> f32 {
 // Light from all around that endless water or air shows in a direction.
 fn medium_ambient(medium: Medium, way: vec3<f32>) -> vec3<f32> {
     let exposure = view_bindings::view.exposure;
-    if medium.own > 0.5 {
-        return medium.color * MEDIUM_WHITE * exposure;
+    if medium.own > 0.0 {
+        return medium.color * medium.own * MEDIUM_WHITE * exposure;
     }
     return medium.color * medium_around(way) * exposure;
 }

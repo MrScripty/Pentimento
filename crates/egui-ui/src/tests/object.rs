@@ -201,6 +201,7 @@ fn shadows_of_an_area_light_are_switched_and_too_many_are_told() {
                 name: format!("Window {id}"),
                 selected: id == 0,
                 light: light.clone(),
+                picture: None,
             });
             look.lights = lights.collect();
         })

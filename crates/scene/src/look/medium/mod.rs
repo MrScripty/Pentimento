@@ -34,16 +34,19 @@ pub(super) struct MediumPlugin;
 
 impl Plugin for MediumPlugin {
     fn build(&self, app: &mut App) {
+        // Tests of the logic run without a renderer.
+        if app.get_sub_app(RenderApp).is_none() {
+            return;
+        }
         app.init_resource::<Drifted>()
             .add_plugins((
                 ExtractComponentPlugin::<Before>::default(),
                 pass::PassPlugin,
             ))
             .add_systems(PostUpdate, (drift, show).chain());
-        if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            let place = extract.after(extract_decals).before(light_pattern::extract);
-            render.add_systems(ExtractSchedule, place);
-        }
+        let place = extract.after(extract_decals).before(light_pattern::extract);
+        app.sub_app_mut(RenderApp)
+            .add_systems(ExtractSchedule, place);
     }
 }
 
@@ -148,14 +151,18 @@ impl Numbers {
         let tint = linear(medium.tint);
         // A colour that is held back stays visible for a while, as red does under water.
         let held = tint.map(|part| 1.0 - 0.5 * part.clamp(0.02, 1.0).ln());
+        // Light of lamps takes on the hue of a chosen colour, however dark that is.
+        // Otherwise no shaft would be seen in dark water.
+        let chosen = medium.color.map(linear);
+        let own = chosen.map_or(0.0, |color| color.max_element().max(1.0e-6));
         Self {
             extinction: held / held.min_element() * UNSEEN / medium.visibility,
             start: medium.start,
-            color: medium.color.map_or(tint, linear),
+            color: chosen.map_or(tint, |color| color / own),
             soft: medium.visibility * 0.1,
             scattering: medium.scattering,
             glow: medium.glow * 0.85,
-            own: f32::from(medium.color.is_some()),
+            own,
             shafts: medium.shafts,
         }
     }

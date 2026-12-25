@@ -93,6 +93,7 @@ mod tests {
                 name,
                 selected: false,
                 light,
+                picture: None,
             }
         };
         let mut lights = vec![light(LightKind::Area, true, true); MOST_SHADOWED];

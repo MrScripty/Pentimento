@@ -35,6 +35,8 @@ The order within a frame is:
 
 Where nothing is, the medium is endless. A floor far away and the background then have the same colour, which is that of the surroundings, blurred and tinted, in the direction of the view.
 
+Light of the surroundings takes on the colour that remains. A colour of its own is what the water shows far away without lamps, and lamps take on its hue only, so that shafts are seen in dark water too.
+
 A light turns toward the camera by the Henyey-Greenstein function. Steps on the way are close together where light still comes through, at another part of a step for each of sixteen neighbours. Shadow maps and `light_pattern` tell what arrives at each step.
 
 The engine has no name for the places before transparent objects and before tone mapping that is after the sky and the lens. `take_places` exchanges the two systems for the same with ours in front, joined into one. Orders that others gave relative to the engine's systems still hold.

@@ -72,15 +72,19 @@ impl Studio {
         self.light()
     }
 
+    /// Save a picture to look at, if pictures are kept.
     pub(super) fn save(&mut self, name: &str) {
-        let Some(folder) = std::env::var_os("PENTIMENTO_SHADOW_PICTURES") else {
-            return;
-        };
-        let path = std::path::Path::new(&folder).join(format!("{name}.png"));
+        if let Some(folder) = std::env::var_os("PENTIMENTO_SHADOW_PICTURES") {
+            let path = std::path::Path::new(&folder).join(format!("{name}.png"));
+            self.save_to(&path, UVec2::new(960, 540));
+        }
+    }
+
+    pub(super) fn save_to(&mut self, path: &std::path::Path, size: UVec2) {
         let request = PictureRequest {
             path: path.to_string_lossy().into_owned(),
-            width: 960,
-            height: 540,
+            width: size.x,
+            height: size.y,
             transparent: false,
             replace: true,
         };
@@ -89,6 +93,7 @@ impl Studio {
             self.app.update();
         }
         crate::project::wait_for_project_operation(self.app.world_mut());
+        assert!(path.exists(), "no picture was saved");
     }
 }
 
@@ -210,7 +215,7 @@ fn a_spot_light_shows_its_picture_upright_and_only_once() {
             _ => [0, 0, 0, 255],
         }),
     );
-    let size = UVec2::new(400, 400);
+    let size = UVec2::new(384, 384);
     let mut studio = Studio::editor(&yard(Vec3::new(0.0, 14.0, 0.01)), size);
     // Seen from above, up in the picture is up on the screen.
     let lamp = Transform::from_xyz(-2.0, 4.0, 0.0).looking_to(Vec3::NEG_Y, Vec3::NEG_Z);

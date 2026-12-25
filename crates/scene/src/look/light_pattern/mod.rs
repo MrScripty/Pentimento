@@ -135,7 +135,7 @@ impl Patterns {
 /// What a light shines through at the moment. It keeps its last pattern until the
 /// next one is made.
 #[derive(Component)]
-struct Held {
+pub(super) struct Held {
     image: Handle<Image>,
     /// Seconds that the pattern has moved, by its own speed.
     moved: f64,

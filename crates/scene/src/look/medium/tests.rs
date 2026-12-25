@@ -12,6 +12,9 @@ fn water_takes_red_away_first_and_is_opaque_at_its_visibility() {
         (shares.y - 0.5).abs() < 0.01 && (shares.z - 0.42).abs() < 0.01,
         "{shares}"
     );
+    let far = numbers.color * numbers.own;
+    let wanted = Vec3::new(0.014, 0.19, 0.295);
+    assert!((far - wanted).abs().max_element() < 0.002, "{far}");
     let left = (-lost.min_element() * water.visibility).exp();
     assert!((left - 0.02).abs() < 1.0e-3, "{left}");
     let mist = Numbers::of(&Medium::new(MediumKind::Mist)).extinction;

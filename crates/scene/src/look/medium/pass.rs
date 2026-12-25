@@ -32,6 +32,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery
 use bevy::render::texture::TextureCache;
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
+use bevy::shader::ShaderDefVal;
 
 const SHADER: Handle<Shader> = uuid_handle!("5a0f2f35-0d8c-4d0b-9d0f-0c8f5b8f6a37");
 /// Gathered light and the distance up to which it was gathered.
@@ -41,9 +42,6 @@ pub(super) struct PassPlugin;
 
 impl Plugin for PassPlugin {
     fn build(&self, app: &mut App) {
-        if app.get_sub_app(RenderApp).is_none() {
-            return;
-        }
         app.world_mut()
             .resource_mut::<Assets<Shader>>()
             .insert(&SHADER, shader())
@@ -82,7 +80,7 @@ fn take_places(render: &mut SubApp) -> Result<(), String> {
     render
         .world_mut()
         .schedule_scope(Core3d, |world, schedule| {
-            let mut remove = |found: Result<usize, _>, what: &str| match found {
+            let remove = |found: Result<usize, _>, what: &str| match found {
                 Ok(1) => Ok(()),
                 other => Err(format!("{what} is not where it was: {other:?}")),
             };
@@ -256,7 +254,7 @@ impl SpecializedRenderPipeline for Pipelines {
         let of_view = self.views.get_view_layout(key.view);
         let multisampled = key.view.contains(MeshPipelineViewLayoutKey::MULTISAMPLED);
         let mut defs: Vec<ShaderDefVal> = vec!["SHADOW_FILTER_METHOD_HARDWARE_2X2".into()];
-        let mut define = |wanted: bool, name: &str| {
+        let mut define = |wanted: bool, name: &'static str| {
             if wanted {
                 defs.push(name.into());
             }

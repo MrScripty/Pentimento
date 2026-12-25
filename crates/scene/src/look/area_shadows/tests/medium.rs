@@ -41,7 +41,7 @@ impl Studio {
     }
 
     /// Light the scene with a dim studio, as under water.
-    fn surround(&mut self, brightness: f32) {
+    fn dim_studio(&mut self, brightness: f32) {
         let around = Surroundings {
             kind: SurroundingsKind::SoftBox,
             brightness,
@@ -230,21 +230,77 @@ fn specks_hang_in_the_scene_and_hide_behind_things() {
     keep("medium-specks-lens", size, &[&blurred]);
 }
 
+/// An .exr file is drawn without a tone curve, which is where particles have their place.
+#[test]
+#[ignore = "needs a graphics adapter"]
+fn pictures_of_light_have_the_water_and_its_specks() {
+    let folder = crate::import::tests::Folder::new();
+    let size = UVec2::new(640, 360);
+    let mut studio = Studio::editor(&yard(Vec3::new(0.0, 1.5, 6.0)), size);
+    // Light above white, which must not be cut off.
+    studio.sun(20_000.0);
+    let water = |specks| Medium {
+        specks,
+        speck_size: 8.0,
+        drift: 0.0,
+        shafts: 0.7,
+        color: Some([0.1, 0.4, 0.5]),
+        ..plain()
+    };
+    let saved = |studio: &mut Studio, name: &str| {
+        studio.view(|view| view.tone = pentimento_ipc::ToneMapping::Aces);
+        let path = folder.0.join(format!("{name}.exr"));
+        studio.save_to(&path, size);
+        studio.view(|view| view.tone = pentimento_ipc::ToneMapping::None);
+        let light = image::open(&path).unwrap().into_rgba32f();
+        let red: Vec<f32> = light.pixels().map(|p| p.0[0]).collect();
+        keep(&format!("medium-exr-{name}"), size, &[&red]);
+        (red, light)
+    };
+    let dry = studio.fill(None);
+    let (dry_file, _) = saved(&mut studio, "dry");
+    let wet = studio.fill(Some(water(0.0)));
+    let (wet_file, colors) = saved(&mut studio, "water");
+    let specked = studio.fill(Some(water(1.0)));
+    let (specked_file, _) = saved(&mut studio, "specks");
+    let average = |picture: &[f32]| mean(picture.iter().copied());
+    for (name, seen, file) in [
+        ("dry", &dry, &dry_file),
+        ("water", &wet, &wet_file),
+        ("specks", &specked, &specked_file),
+    ] {
+        let (seen, file) = (average(seen), average(file));
+        println!("{name}: {seen} in the view, {file} in the file");
+        assert!((file / seen - 1.0).abs() < 0.02, "{name}");
+    }
+    assert!((average(&wet_file) / average(&dry_file) - 1.0).abs() > 0.1);
+    let more = specked_file.iter().zip(&wet_file);
+    let count = more.filter(|(a, b)| **a > **b * 1.02).count();
+    println!("{count} pixels of the file are brighter with particles");
+    assert!(count > 500);
+    let brightest = dry_file.iter().copied().fold(0.0, f32::max);
+    assert!(brightest > 1.0, "light above white is kept: {brightest}");
+    // Far away only the colour of the water is left, which has the least red.
+    let far = colors.get_pixel(5, 5).0;
+    println!("far water {far:?}");
+    assert!(far[0] < far[1] && far[1] < far[2]);
+}
+
 /// Pictures to look at, as large as they are saved.
 #[test]
 #[ignore = "needs a graphics adapter"]
 fn water_haze_and_the_sky_in_saved_pictures() {
     let size = UVec2::new(960, 540);
     let mut studio = Studio::editor(&yard(Vec3::new(2.0, 1.7, 11.0)), size);
-    let sun = studio.sun(6000.0);
+    let sun = studio.sun(12_000.0);
     let net = LightPattern {
         size: 2.0,
         ..LightPattern::new(LightPatternKind::Caustics, LightKind::Directional)
     };
     studio.set(&sun, Some(net));
-    studio.surround(0.15);
+    studio.dim_studio(0.3);
     studio.view(|view| {
-        view.exposure = 10.5;
+        view.exposure = 13.0;
         view.tone = pentimento_ipc::ToneMapping::Aces;
     });
     studio.patterns();
@@ -264,7 +320,13 @@ fn water_haze_and_the_sky_in_saved_pictures() {
         &mut studio.app,
         LookCommand::SetSurroundings(Surroundings::default()),
     );
-    studio.view(|view| view.exposure = 13.0);
+    // The sky has a sun of its own.
+    let light = LightSettings {
+        enabled: false,
+        ..sun.light.clone()
+    };
+    look(&mut studio.app, LookCommand::SetLight { id: sun.id, light });
+    studio.view(|view| view.exposure = 14.5);
     studio.frames(300);
     studio.save("medium-sky");
 }
