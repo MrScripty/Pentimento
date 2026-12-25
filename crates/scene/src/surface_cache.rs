@@ -26,6 +26,8 @@ struct Entry {
     /// No message has named the mesh since it was last looked at.
     is_quiet: bool,
     fingerprint: u64,
+    /// Whether paint can be stored and saved with the mesh, once somebody asked.
+    takes_paint: Option<bool>,
     /// Built on first use; sculpting changes contents far more often than
     /// anything here needs the hierarchy.
     surface: Option<Option<Arc<SurfaceMesh>>>,
@@ -47,6 +49,7 @@ impl Entry {
             checked,
             is_quiet: true,
             fingerprint,
+            takes_paint: None,
             surface: None,
             atlases: Vec::new(),
             making: None,
@@ -98,6 +101,17 @@ impl SurfaceCache {
     /// Identity of a mesh's current geometry and UVs.
     pub fn contents(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<u64> {
         Some(self.entry(meshes, id)?.fingerprint)
+    }
+
+    /// Whether a mesh has texture coordinates and can be saved in a project.
+    pub(crate) fn takes_paint(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> bool {
+        let Some(entry) = self.entry(meshes, id) else {
+            return false;
+        };
+        *entry.takes_paint.get_or_insert_with(|| {
+            let mesh = meshes.get(id).expect("checked mesh asset");
+            crate::project_assets::MeshDocument::check(mesh) == Ok(true)
+        })
     }
 
     /// Texel layout for painting this mesh into an atlas of the given size.
@@ -172,7 +186,8 @@ impl SurfaceCache {
     ) {
         let mut entry = Entry::new(meshes.last_changed(), contents);
         entry.making = making;
-        self.entries.insert(id, entry);
+        let before = self.entries.insert(id, entry);
+        crate::background::discard(before);
     }
 
     /// Keep a surface and layout that were built elsewhere, if the mesh still has
@@ -191,6 +206,24 @@ impl SurfaceCache {
         }
     }
 
+    /// Take a surface and layout that were built elsewhere for contents that a mesh has
+    /// just got.
+    #[cfg(feature = "sculpting")]
+    pub fn replace(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+        contents: u64,
+        surface: Arc<SurfaceMesh>,
+        atlas: Arc<SurfaceAtlas>,
+    ) {
+        let mut entry = Entry::new(meshes.last_changed(), contents);
+        entry.surface = Some(Some(surface));
+        entry.atlases.push(atlas);
+        let before = self.entries.insert(id, entry);
+        crate::background::discard(before);
+    }
+
     fn entry(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<&mut Entry> {
         let tick = meshes.last_changed();
         if self.pruned != Some(tick) {
@@ -203,6 +236,8 @@ impl SurfaceCache {
         if entry.checked != tick {
             entry.checked = tick;
             entry.is_quiet = true;
+            // The fingerprint leaves out some lists that matter for this.
+            entry.takes_paint = None;
             let current = fingerprint(mesh);
             if entry.fingerprint != current {
                 *entry = Entry::new(tick, current);
@@ -311,6 +346,42 @@ pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
 /// A copy of a list that may be long, made by all threads.
 pub(crate) fn copied<T: Copy + Send + Sync>(values: &[T]) -> Vec<T> {
     values.par_iter().copied().collect()
+}
+
+/// What sculpting reads of a mesh.
+#[cfg(feature = "sculpting")]
+pub(crate) fn copy_of(mesh: &Mesh) -> Mesh {
+    let mut copy = Mesh::new(mesh.primitive_topology(), mesh.asset_usage);
+    for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_NORMAL] {
+        if let Some(VertexAttributeValues::Float32x3(values)) = mesh.attribute(attribute) {
+            copy.insert_attribute(attribute, copied(values));
+        }
+    }
+    if let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
+        copy.insert_attribute(Mesh::ATTRIBUTE_UV_0, copied(uvs));
+    }
+    match mesh.indices() {
+        Some(Indices::U16(indices)) => copy.insert_indices(Indices::U16(indices.clone())),
+        Some(Indices::U32(indices)) => copy.insert_indices(Indices::U32(copied(indices))),
+        None => {}
+    }
+    copy
+}
+
+/// Where the contents of a mesh lie in memory, and how many triangles they have.
+/// Contents that are made anew lie elsewhere, so this tells them apart at once.
+pub(crate) fn place_of(mesh: &Mesh) -> [usize; 4] {
+    let place = |attribute| {
+        let values = mesh.attribute(attribute);
+        values.map_or(0, |values| values.get_bytes().as_ptr() as usize)
+    };
+    let corners = mesh.indices().map_or(mesh.count_vertices(), Indices::len);
+    [
+        place(Mesh::ATTRIBUTE_POSITION),
+        place(Mesh::ATTRIBUTE_NORMAL),
+        place(Mesh::ATTRIBUTE_UV_0),
+        corners / 3,
+    ]
 }
 
 /// Bytes that the data of a mesh takes.

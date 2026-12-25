@@ -16,7 +16,7 @@ use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
 use pentimento_ipc::SculptShading;
 use sculpting::{ChunkId, Displacement};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Shows a part of the sculpted surface. Such entities are not scene objects.
@@ -240,18 +240,34 @@ pub(super) fn show_sculpted_surface(
     let edited = edited
         .iter()
         .any(|event| event.is_modified(material.0.id()));
-    let sculpted = mesh.chunks.values().any(|chunk| chunk.dirty);
+    let mut sculpted = mesh.chunks.values().any(|chunk| chunk.dirty);
+    let mut changed = Vec::new();
+    if let Some(first) = data.first.take() {
+        sculpted = true;
+        display.displacement = first.displacement;
+        changed = first.meshes;
+        // Something may have changed the surface before its first frame.
+        changed.retain(|(id, _)| mesh.chunks.contains_key(id));
+    }
     let displacement = &data.displacement;
     if display.displacement.as_ref().map(Arc::as_ptr) != displacement.as_ref().map(Arc::as_ptr) {
         display.displacement.clone_from(displacement);
         mesh.chunks.values_mut().for_each(|c| c.mark_moved());
     }
     if mesh.chunks.values().any(|chunk| chunk.dirty) {
+        let newer = mesh.take_changed_meshes_moved(displacement.as_deref());
+        let ids: BTreeSet<ChunkId> = newer.iter().map(|(id, _)| *id).collect();
+        changed.retain(|(id, _)| !ids.contains(id));
+        changed.extend(newer);
+    }
+    if !changed.is_empty() || sculpted {
         if display.chunks.is_empty() {
             display.layers = layers_of(target, layers, height, &mut commands);
             commands.entity(target).insert(RenderLayers::none());
         }
-        for (id, changed) in mesh.take_changed_meshes_moved(displacement.as_deref()) {
+        // No tool reads these meshes, and marking them would let every tool look at its own.
+        let meshes = meshes.bypass_change_detection();
+        for (id, changed) in changed {
             let quads = mesh.chunks[&id].mesh.has_quads();
             if let Some(shown) = display.chunks.get_mut(&id) {
                 if shown.quads != quads {

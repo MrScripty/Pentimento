@@ -2,8 +2,7 @@
 
 use super::ModelDisplay;
 use super::session::{History, Stage};
-use crate::surface_cache::SurfaceCache;
-use crate::surface_cache::copied;
+use crate::surface_cache::{SurfaceCache, copied, place_of};
 #[cfg(feature = "mesh_painting")]
 use crate::uv_layer_scene::PlacedPaint;
 use bevy::asset::RenderAssetUsages;
@@ -217,16 +216,7 @@ fn count(asset: &Mesh) -> usize {
 pub(super) fn identity(world: &World, entity: Entity) -> Option<[usize; 4]> {
     let handle = world.get::<Mesh3d>(entity)?;
     let asset = world.resource::<Assets<Mesh>>().get(&handle.0)?;
-    let place = |attribute| {
-        let values = asset.attribute(attribute);
-        values.map_or(0, |values| values.get_bytes().as_ptr() as usize)
-    };
-    Some([
-        place(Mesh::ATTRIBUTE_POSITION),
-        place(Mesh::ATTRIBUTE_NORMAL),
-        place(Mesh::ATTRIBUTE_UV_0),
-        count(asset),
-    ])
+    Some(place_of(asset))
 }
 
 /// What an object is made of, for finding its polygons away from the scene.

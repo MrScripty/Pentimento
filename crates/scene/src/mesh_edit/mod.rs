@@ -4,7 +4,7 @@
 //! instead. [`session`] holds the polygons, the selection and the steps for undoing,
 //! [`control`] turns keys, pointer and commands into operations, and [`object`]
 //! writes the result back to the mesh asset when the mode ends or the project is
-//! saved. What takes long is done by a [`work::Job`], and the window goes on.
+//! saved. What takes long is done by a [`Job`], and the window goes on.
 
 mod control;
 mod detail;
@@ -19,12 +19,12 @@ mod session;
 #[cfg(all(test, feature = "sculpting"))]
 mod tests;
 mod view;
-mod work;
 
 pub use object::ModelPolygons;
 #[cfg(feature = "mesh_painting")]
 pub(crate) use object::lay_out;
 
+use crate::background::Job;
 use crate::canvas_plane::ActiveCanvasPlane;
 use crate::edit_mode::EditModeState;
 use crate::frontend_input::FrontendInputBlockState;
@@ -44,7 +44,6 @@ use pentimento_ipc::{
 use session::{LARGE, Session, Space, Stage};
 use std::time::{Duration, Instant};
 use view::Sighting;
-use work::Job;
 
 /// Opening an object with more triangles takes long enough to say so first.
 const LONG_OPENING: usize = 500_000;

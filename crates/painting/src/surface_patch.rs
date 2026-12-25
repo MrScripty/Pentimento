@@ -161,13 +161,24 @@ struct Window {
     layout: PatchFace,
 }
 
+/// What is known of a vertex, kept together because it is used together. Everything
+/// holds only for the epoch in which it was written.
+#[derive(Clone, Copy, bytemuck::Zeroable)]
+struct Reached {
+    epoch: u32,
+    /// The epoch of `place`.
+    placed: u32,
+    distance: f64,
+    angle: f64,
+    /// Position in the frame of the dab.
+    place: [f64; 3],
+}
+
 /// Reusable solver. Per-mesh arrays are epoch-stamped so a dab never clears them.
 #[derive(Default)]
 pub(crate) struct PatchSolver {
     epoch: u32,
-    vertex_epoch: Vec<u32>,
-    distance: Vec<f64>,
-    angle: Vec<f64>,
+    vertices: Vec<Reached>,
     face_epoch: Vec<u32>,
     face_head: Vec<u32>,
     near: Vec<u32>,
@@ -255,15 +266,15 @@ impl PatchSolver {
     }
 
     fn begin(&mut self, mesh: &SurfaceMesh) {
-        if self.vertex_epoch.len() != mesh.vertex_count()
+        if self.vertices.len() != mesh.vertex_count()
             || self.face_epoch.len() != mesh.face_count()
             || self.epoch >= u32::MAX - 2
         {
-            self.vertex_epoch = vec![0; mesh.vertex_count()];
-            self.distance = vec![0.0; mesh.vertex_count()];
-            self.angle = vec![0.0; mesh.vertex_count()];
+            // Zeroed memory costs nothing before it is used, and a dab uses little of it.
+            self.vertices = bytemuck::zeroed_vec(mesh.vertex_count());
             self.face_epoch = vec![0; mesh.face_count()];
-            self.face_head = vec![NONE; mesh.face_count()];
+            // Only read for triangles of the present epoch.
+            self.face_head = vec![0; mesh.face_count()];
             self.epoch = 0;
         }
         self.restart();
@@ -277,7 +288,8 @@ impl PatchSolver {
         self.shadows.clear();
     }
     fn known(&self, v: u32) -> Option<f64> {
-        (self.vertex_epoch[v as usize] == self.epoch).then(|| self.distance[v as usize])
+        let vertex = &self.vertices[v as usize];
+        (vertex.epoch == self.epoch).then_some(vertex.distance)
     }
     fn improve(&mut self, v: u32, distance: f64) -> bool {
         if self
@@ -286,8 +298,8 @@ impl PatchSolver {
         {
             return false;
         }
-        self.vertex_epoch[v as usize] = self.epoch;
-        self.distance[v as usize] = distance;
+        let vertex = &mut self.vertices[v as usize];
+        (vertex.epoch, vertex.distance) = (self.epoch, distance);
         true
     }
     fn record(&mut self, mut view: PatchFace) {
@@ -612,12 +624,16 @@ impl PatchSolver {
                 if x == v || y == v || x == y {
                     continue;
                 }
-                for (other, target) in [(x, y), (y, x)] {
+                if self.known(x).is_none() && self.known(y).is_none() {
+                    continue;
+                }
+                let [pv, px, py] = [v, x, y].map(|v| self.place(frame, v));
+                for ((other, po), (target, pt)) in [((x, px), (y, py)), ((y, py), (x, px))] {
                     let limit = self
                         .known(target)
                         .map_or(f64::INFINITY, |old| old - self.tolerance);
                     if self.known(other).is_some()
-                        && let Some((d, angle)) = self.advance(frame, v, other, target, limit)
+                        && let Some((d, angle)) = self.advance((v, pv), (other, po), pt, limit)
                     {
                         self.set_polar(target, d, angle);
                     }
@@ -629,9 +645,9 @@ impl PatchSolver {
             if ids.iter().any(|v| self.known(*v).is_none()) {
                 return None;
             }
-            let distances = ids.map(|v| self.distance[v as usize]);
-            let positions =
-                ids.map(|v| DVec2::from_angle(self.angle[v as usize]) * self.distance[v as usize]);
+            let reached = ids.map(|v| &self.vertices[v as usize]);
+            let distances = reached.map(|v| v.distance);
+            let positions = reached.map(|v| DVec2::from_angle(v.angle) * v.distance);
             let world = ids.map(|v| frame.vertex(v));
             let coherent = f == face
                 || (0..3).all(|e| {
@@ -668,19 +684,33 @@ impl PatchSolver {
     }
 
     fn set_polar(&mut self, v: u32, distance: f64, angle: f64) {
-        self.vertex_epoch[v as usize] = self.epoch;
-        self.distance[v as usize] = distance;
-        self.angle[v as usize] = angle;
+        let vertex = &mut self.vertices[v as usize];
+        (vertex.epoch, vertex.distance, vertex.angle) = (self.epoch, distance, angle);
         self.heap.push(Pending { distance, index: v });
+    }
+
+    /// Position of a vertex, worked out once for each dab.
+    fn place(&mut self, frame: &Frame, v: u32) -> DVec3 {
+        let vertex = &mut self.vertices[v as usize];
+        if vertex.placed != self.epoch {
+            (vertex.placed, vertex.place) = (self.epoch, frame.vertex(v).to_array());
+        }
+        vertex.place.into()
     }
 
     /// Polar coordinates of `c` from known `a` and `b` in the same triangle, by
     /// placing the brush centre in that triangle's plane. None unless `c` comes
     /// out nearer than `limit`, which is known before the costly angles are.
-    fn advance(&self, frame: &Frame, a: u32, b: u32, c: u32, limit: f64) -> Option<(f64, f64)> {
-        let (pa, pb, pc) = (frame.vertex(a), frame.vertex(b), frame.vertex(c));
-        let (ra, rb) = (self.distance[a as usize], self.distance[b as usize]);
-        let (ta, tb) = (self.angle[a as usize], self.angle[b as usize]);
+    fn advance(
+        &self,
+        (a, pa): (u32, DVec3),
+        (b, pb): (u32, DVec3),
+        pc: DVec3,
+        limit: f64,
+    ) -> Option<(f64, f64)> {
+        let (a, b) = (&self.vertices[a as usize], &self.vertices[b as usize]);
+        let (ra, rb) = (a.distance, b.distance);
+        let (ta, tb) = (a.angle, b.angle);
         let ab = pb - pa;
         let e = ab.length();
         if e <= 0.0 {

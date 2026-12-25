@@ -9,7 +9,7 @@ use super::shading::{HeightUniform, ShownRelief};
 use super::{SculptState, SculptingData};
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource};
-use crate::painted_height::PaintedHeight;
+use crate::painted_height::{Displaced, PaintedHeight};
 use crate::painted_relief::PaintedRelief;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
@@ -46,6 +46,20 @@ enum Found {
     Picture(u32, Picture),
 }
 
+/// The height map that moves a surface, and by how much of it.
+pub(crate) type Moving = (Arc<HeightMap>, f32);
+
+/// What moves the surface that an object shows now, if that was worked out already.
+pub(super) fn moving(world: &World, object: Entity) -> Option<Moving> {
+    if !world.resource::<SculptState>().painted_height {
+        return None;
+    }
+    let settings = world.get::<PaintedHeight>(object)?.0;
+    let displaced = world.get::<Displaced>(object)?;
+    let map = displaced.map().filter(|_| displaced.is_shown())?;
+    (settings.view == PaintedHeightView::Displaced).then(|| (map.clone(), settings.amount))
+}
+
 /// Painted height of the current session.
 #[derive(Default)]
 pub(crate) struct SculptHeight {
@@ -58,10 +72,32 @@ pub(crate) struct SculptHeight {
     /// The paint changed while the picture in progress was made.
     late: bool,
     /// What moves the surface at present: height map and amount.
-    moving: Option<(Arc<HeightMap>, f32)>,
+    moving: Option<Moving>,
+    /// Counts the changes of the paint.
+    repaints: u64,
 }
 
 impl SculptHeight {
+    /// `moving` is what moves the first shown surface, with this layout.
+    pub fn starting_with(layout: u32, moving: Option<Moving>) -> Self {
+        let field = moving.as_ref().map(|(map, _)| Field {
+            layout,
+            map: map.clone(),
+            slopes: None,
+        });
+        Self {
+            field,
+            moving,
+            ..default()
+        }
+    }
+    /// The height of the shown layout, if something shows it.
+    pub fn map(&self) -> Option<&Arc<HeightMap>> {
+        self.field.as_ref().map(|field| &field.map)
+    }
+    pub fn repaints(&self) -> u64 {
+        self.repaints
+    }
     pub fn borders(&mut self, layout: u32, slopes: Arc<Slopes>) {
         self.borders.insert(layout, slopes);
     }
@@ -206,6 +242,12 @@ pub(super) fn prepare(
             painting.get_uv_surface(id)?,
         ))
     });
+    let repainted = paint
+        .as_ref()
+        .is_some_and(|((_, texture, ..), _, surface)| {
+            texture.is_some_and(|t| t.needs_full_upload) || surface.has_dirty_tiles()
+        });
+    height.repaints += u64::from(repainted);
     let settings = paint.as_ref().and_then(|(object, ..)| object.3.copied());
     let settings = settings.unwrap_or_default().0;
     let paint = paint.filter(|_| {
@@ -215,7 +257,7 @@ pub(super) fn prepare(
             && data.layouts.shown() == layout
     });
     let paint = paint.filter(|(_, layers, _)| layers.document().has_height());
-    let Some(((_, texture, relief, _), layers, surface)) = paint else {
+    let Some(((_, _, relief, _), layers, surface)) = paint else {
         if data.displacement.is_some() || data.relief != ShownRelief::default() {
             data.displacement = None;
             data.relief = ShownRelief::default();
@@ -235,7 +277,6 @@ pub(super) fn prepare(
         // Sculpting began with the surface that was painted.
         height.borders(layout, known.clone());
     }
-    let repainted = texture.is_some_and(|t| t.needs_full_upload) || surface.has_dirty_tiles();
     let known = height.field.as_ref();
     if repainted || known.is_none_or(|f| f.layout != layout || f.map.size() != size) {
         height.late = height.working.is_some();

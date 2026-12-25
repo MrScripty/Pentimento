@@ -369,11 +369,12 @@ impl LiveLayers {
                 let kept = planes.kept;
                 let place = (job.object, job.layer);
                 let shown = match prepared {
-                    Some(prepared) => {
+                    // Sculpting only learns of new heights from the marks of tiles.
+                    Some(prepared) if !object.sculpted => {
                         let shape = job.key.shape;
                         textures.exchange(painting, place, planes, prepared, shape, &self.spare)
                     }
-                    None => Err(planes),
+                    _ => Err(planes),
                 };
                 shown
                     .unwrap_or_else(|planes| painting.lay_live(place.0, place.1, planes))
@@ -960,6 +961,11 @@ pub(crate) fn update_live_layers(
     live.look(painting, &stances, sun, compare.then_some(shape_of));
     live.follow(painting);
     live.receive(painting, &mut cache, &mut textures);
+    if mode.is_some_and(|mode| mode.direct_target.is_some()) {
+        // The first use on a computer compiles shaders for seconds; begin before a
+        // layer waits for them.
+        textures.card();
+    }
     // Work on a shape that is already another would show nonsense for a moment.
     if live.job.is_none()
         && live.knows_shapes(tick)

@@ -5,7 +5,7 @@
 //! at. It is done at once if it reaches few elements, and on a thread of its own
 //! otherwise.
 
-use super::work::Job;
+use crate::background::Job;
 use bevy::math::{Affine3A, DVec3, Vec3A};
 use bevy::prelude::*;
 use painting::poly_mesh::search::{self, Finder};
