@@ -5,6 +5,7 @@ use super::tests::*;
 use super::*;
 use crate::SculptEvent;
 use crate::paint_workflow_tests::Studio;
+use crate::painted_relief::PaintedRelief;
 use crate::sculpt_mode::{Passage, SculptSurface, SculptingData, apply_sculpt_command};
 use pentimento_ipc::{
     EditMode, PaintedHeightView, ProjectCommand, SculptCommand, SculptOperation, UiToBevy,
@@ -197,6 +198,65 @@ fn a_change_of_the_paint_while_the_object_is_written_is_not_lost() {
             &results[1],
             &format!("{before:?} to {after:?}"),
         );
+    }
+}
+
+#[test]
+fn height_that_is_shown_only_during_sculpting_is_ready_afterwards() {
+    use PaintedHeightView::{Displaced, Hidden, Relief};
+    // Hidden from the start, hidden later, or baked for a moment.
+    for how in 0..3 {
+        for (after, strokes) in [(Relief, false), (Displaced, false), (Displaced, true)] {
+            let results = [false, true].map(|long| {
+                let mut s = studio(Some(ball(64)));
+                if how == 0 {
+                    send(&mut s, view(Hidden, 0.7));
+                }
+                paint(&mut s);
+                match how {
+                    1 => send(&mut s, view(Hidden, 0.7)),
+                    2 => send(&mut s, view(after, 0.7)),
+                    _ => {}
+                }
+                take_long(&mut s, long);
+                enter(&mut s, EditMode::Sculpt);
+                finish(&mut s);
+                if strokes {
+                    stroke(&mut s);
+                    finish(&mut s);
+                }
+                if how == 2 {
+                    let bake = PaintedHeightCommand::Bake {
+                        splits: 0,
+                        keep_height: false,
+                    };
+                    send(&mut s, bake);
+                    event(&mut s, SculptEvent::Undo);
+                    finish(&mut s);
+                } else {
+                    send(&mut s, view(after, 0.7));
+                }
+                s.send(UiToBevy::SetEditMode {
+                    mode: EditMode::Paint,
+                });
+                while mode(&s) == EditMode::Sculpt {
+                    s.app.update();
+                }
+                if long {
+                    let shown = s.app.world().get::<PaintedRelief>(s.cube);
+                    let is_shown = shown.is_some_and(|painted| painted.bound);
+                    assert!(is_shown, "{how} {after:?}: the normal map is made too late");
+                    let displaced = s.app.world().get::<super::Displaced>(s.cube);
+                    let is_shown = displaced.is_some_and(|displaced| displaced.is_shown());
+                    assert_eq!(is_shown, after == Displaced, "{how}: the shape");
+                }
+                finish(&mut s);
+                looks(&mut s)
+            });
+            let name = format!("{how} {after:?}, strokes: {strokes}");
+            assert!(results[0].normals.is_some(), "{name}");
+            assert_same(&results[0], &results[1], &name);
+        }
     }
 }
 

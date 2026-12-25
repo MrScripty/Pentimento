@@ -9,7 +9,7 @@ use super::SculptingData;
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource};
 use crate::painted_height::{Made, PaintedHeight, show_made};
-use crate::painted_relief::{Look, OwnRelief, PaintedRelief, WholeRelief, new_tangents};
+use crate::painted_relief::{Look, Original, OwnRelief, PaintedRelief, WholeRelief, new_tangents};
 use crate::surface_cache::{self, SurfaceCache};
 use bevy::prelude::*;
 use painting::relief::{Ground, Relief};
@@ -29,6 +29,8 @@ struct Height {
     map: Arc<HeightMap>,
     /// The layout, if it stays the same.
     relief: Option<Arc<Relief>>,
+    /// The object gets a new mesh.
+    is_changed: bool,
     /// The normal map stays as well.
     keeps_normals: bool,
     look: Look,
@@ -43,8 +45,7 @@ struct Seen {
     /// Number of the last change of the paint.
     repaints: u64,
     settings: PaintedHeightSettings,
-    /// The object's own normal map.
-    below: Option<Handle<Image>>,
+    below: Original,
 }
 
 /// Everything about the paint that follows from the surface.
@@ -57,6 +58,8 @@ pub(super) struct Repaint {
 
 struct Shown {
     relief: Arc<Relief>,
+    /// For a mesh that stays and has none yet.
+    tangents: Option<Vec<[f32; 4]>>,
     normals: Option<WholeRelief>,
     displaced: Option<Made>,
     seen: Seen,
@@ -64,13 +67,20 @@ struct Shown {
     is_current: bool,
 }
 
+/// The material of an object, which may show painted height already.
+fn material(world: &World, object: Entity) -> Option<&StandardMaterial> {
+    let handle = world.get::<MeshMaterial3d<StandardMaterial>>(object)?;
+    let materials = world.get_resource::<Assets<StandardMaterial>>()?;
+    materials.get(&handle.0)
+}
+
 impl Seen {
     fn now(world: &World, object: Entity) -> Option<Self> {
         let id = world.get::<PaintableMesh>(object)?.mesh_id;
         let painting = world.get_resource::<MeshPaintingResource>()?;
-        let painted = world.get::<PaintedRelief>(object).filter(|p| p.bound)?;
         let settings = world.get::<PaintedHeight>(object).copied();
         let settings = settings.unwrap_or_default().0;
+        let below = Original::below(world.get(object), material(world, object)?);
         let shows_height = settings.view != PaintedHeightView::Hidden
             && painting.uv_layers(id)?.document().has_height()
             && painting.stroke_on(id).is_none()
@@ -81,7 +91,7 @@ impl Seen {
                 .map_or((0, 0), |s| s.dimensions()),
             repaints: world.resource::<SculptingData>().height.repaints(),
             settings,
-            below: painted.below().cloned(),
+            below,
         })
     }
 }
@@ -100,8 +110,11 @@ impl Height {
         let seen = Seen::now(world, object)?;
         let id = world.get::<PaintableMesh>(object)?.mesh_id;
         let painting = world.get_resource::<MeshPaintingResource>()?;
-        let painted = world.get::<PaintedRelief>(object)?;
-        let relief = (!is_changed).then(|| painted.relief.clone());
+        let painted = world.get::<PaintedRelief>(object);
+        // One that is not shown may be left from an earlier surface.
+        let bound = painted.filter(|painted| painted.bound);
+        let kept = bound.filter(|_| !is_changed);
+        let relief = kept.map(|painted| painted.relief.clone());
         let known = relief.as_ref().map(|relief| relief.atlas().dimensions());
         if known.is_some_and(|size| size != seen.size) {
             return None;
@@ -115,8 +128,8 @@ impl Height {
             },
         );
         let is_repainted = is_repainted(world, object);
-        let keeps_normals =
-            !is_changed && !is_repainted && !painted.is_behind() && painted.look() == look;
+        let keeps_normals = !is_repainted
+            && kept.is_some_and(|painted| !painted.is_behind() && painted.look() == look);
         if keeps_normals && !is_displaced {
             return None;
         }
@@ -130,17 +143,20 @@ impl Height {
         Some(Self {
             map,
             relief,
+            is_changed,
             keeps_normals,
             look,
-            own: painted.own(world.get_resource::<Assets<Image>>()?),
+            own: OwnRelief::of(painted, material(world, object)?, world.get_resource()?),
             seen,
         })
     }
 
     fn make(self, mesh: &mut Mesh, atlas: Option<&Arc<SurfaceAtlas>>) -> Option<Shown> {
+        let mut missing = None;
         if !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
             // The normal map needs them, and nothing that identifies the mesh does.
             let tangents = new_tangents(mesh)?;
+            missing = (!self.is_changed).then(|| tangents.clone());
             mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
         }
         let relief = match self.relief {
@@ -161,6 +177,7 @@ impl Height {
         let displaced = displaced.filter(|_| self.keeps_normals || normals.is_some());
         Some(Shown {
             relief,
+            tangents: missing,
             normals,
             displaced,
             seen: self.seen,
@@ -231,6 +248,12 @@ impl Repaint {
                 painted.follow(height.relief);
             }
             return;
+        }
+        if let Some(tangents) = height.tangents
+            && let Some(mut mesh) = world.resource_mut::<Assets<Mesh>>().get_mut(id)
+            && !mesh.contains_attribute(Mesh::ATTRIBUTE_TANGENT)
+        {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
         }
         if let Some(normals) = height.normals {
             normals.show(world, object);
