@@ -414,6 +414,7 @@ fn resizing_and_exporting_keep_color_and_material() {
 }
 
 /// The square fills its whole texture, so new faces need another layout.
+#[cfg(feature = "mesh_editing")]
 #[test]
 fn paint_follows_the_surface_when_the_object_is_modeled() {
     use pentimento_ipc::{ExtrudeAlong, ModelOperation, ModelingCommand};
