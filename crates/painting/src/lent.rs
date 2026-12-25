@@ -5,24 +5,45 @@
 //! loans end: the owner waits for the glances of that moment, never longer.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+
+/// All loans between two changes of the value.
+#[derive(Default)]
+struct Loans {
+    over: AtomicBool,
+    glances: AtomicUsize,
+}
+
+/// Counted before anything is looked at, so that the owner knows when all are done.
+struct Glance<'a>(&'a AtomicUsize);
+impl<'a> Glance<'a> {
+    fn new(glances: &'a AtomicUsize) -> Self {
+        glances.fetch_add(1, Ordering::SeqCst);
+        Self(glances)
+    }
+}
+impl Drop for Glance<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub struct Lent<T> {
     value: Arc<T>,
-    over: Arc<AtomicBool>,
+    loans: Arc<Loans>,
 }
 
 pub struct Loan<T> {
     value: Weak<T>,
-    over: Arc<AtomicBool>,
+    loans: Arc<Loans>,
 }
 
 impl<T> Clone for Loan<T> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
-            over: self.over.clone(),
+            loans: self.loans.clone(),
         }
     }
 }
@@ -31,13 +52,13 @@ impl<T> Lent<T> {
     pub fn new(value: T) -> Self {
         Self {
             value: Arc::new(value),
-            over: Arc::default(),
+            loans: Arc::default(),
         }
     }
     pub fn lend(&self) -> Loan<T> {
         Loan {
             value: Arc::downgrade(&self.value),
-            over: self.over.clone(),
+            loans: self.loans.clone(),
         }
     }
 }
@@ -52,14 +73,15 @@ impl<T> Deref for Lent<T> {
 /// Ends all loans. Work that changes a lot takes one reference and keeps it.
 impl<T: Clone> DerefMut for Lent<T> {
     fn deref_mut(&mut self) -> &mut T {
-        if Arc::weak_count(&self.value) > 0 || Arc::strong_count(&self.value) > 1 {
-            self.over.store(true, Ordering::SeqCst);
-            while Arc::strong_count(&self.value) > 1 {
+        if Arc::weak_count(&self.value) > 0 {
+            self.loans.over.store(true, Ordering::SeqCst);
+            while self.loans.glances.load(Ordering::SeqCst) > 0 {
                 std::thread::yield_now();
             }
-            self.over = Arc::default();
+            self.loans = Arc::default();
         }
-        // With all loans over, this copies nothing.
+        // A glance that begins now finds its loan over before it touches the value.
+        // So this is the only reference, and nothing is copied.
         Arc::make_mut(&mut self.value)
     }
 }
@@ -67,9 +89,20 @@ impl<T: Clone> DerefMut for Lent<T> {
 impl<T> Loan<T> {
     /// Look at the value for a moment. `None` once it has changed.
     pub fn glance<R>(&self, look: impl FnOnce(&T) -> R) -> Option<R> {
+        let over = || self.loans.over.load(Ordering::SeqCst);
+        // Whoever comes after the end must not keep the owner waiting.
+        if over() {
+            return None;
+        }
+        let _glance = Glance::new(&self.loans.glances);
+        // Without this second look, the owner could have counted before.
+        if over() {
+            return None;
+        }
         let value = self.value.upgrade()?;
-        // Whoever comes after this flag must not keep the owner waiting.
-        (!self.over.load(Ordering::SeqCst)).then(|| look(&value))
+        let seen = look(&value);
+        drop(value);
+        Some(seen)
     }
 }
 
@@ -94,6 +127,46 @@ mod tests {
         let (place, _loan) = (own.as_ptr(), own.lend());
         own[1] = 5;
         assert_eq!(own.as_ptr(), place);
+    }
+
+    /// A value that must stay where it is.
+    struct Single(usize);
+    impl Clone for Single {
+        fn clone(&self) -> Self {
+            panic!("the value was copied");
+        }
+    }
+
+    #[test]
+    fn readers_that_keep_asking_never_make_the_owner_copy() {
+        let mut own = Lent::new(Single(0));
+        let newest = std::sync::Mutex::new(own.lend());
+        let finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut last = 0;
+                    while !finished.load(Ordering::Relaxed) {
+                        let loan = newest.lock().unwrap().clone();
+                        for _ in 0..50 {
+                            if let Some(seen) = loan.glance(|v| v.0) {
+                                assert!(seen >= last);
+                                last = seen;
+                            }
+                        }
+                    }
+                });
+            }
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for turn in 1..20_000 {
+                    own.0 = turn;
+                    *newest.lock().unwrap() = own.lend();
+                }
+            }));
+            finished.store(true, Ordering::Relaxed);
+            assert!(ended.is_ok());
+        });
+        assert_eq!(own.0, 19_999);
     }
 
     #[test]
