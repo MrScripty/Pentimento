@@ -12,6 +12,8 @@ pub(crate) mod history;
 mod keys;
 mod lights;
 mod picture;
+mod reflections;
+mod rehearsal;
 mod studio;
 mod surroundings;
 #[cfg(test)]

@@ -1,7 +1,8 @@
 //! A panorama of light from all directions.
 //!
 //! It is kept as a small image in the project. The renderer needs the six faces of a
-//! cube, which are made from it whenever the surroundings change.
+//! cube, which are made from it whenever the surroundings change. This makes the one
+//! that is seen behind the scene, and `reflections/` those that light it.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
@@ -17,7 +18,7 @@ use std::io::Cursor;
 pub(super) const MOST_WIDTH: u32 = 4096;
 /// Widest panorama that is read at all.
 const MOST_READ_WIDTH: u32 = 16384;
-/// Largest edge of the cube that lights the scene.
+/// Largest edge of the cube behind the scene.
 const MOST_EDGE: u32 = 1024;
 /// Brightest value a pixel can hold.
 const BRIGHTEST: f32 = 65408.0;
@@ -34,7 +35,7 @@ pub(crate) struct Environment {
     pixels: Vec<u32>,
 }
 
-fn pack(color: Vec3) -> u32 {
+pub(super) fn pack(color: Vec3) -> u32 {
     let color = color.max(Vec3::ZERO).min(Vec3::splat(BRIGHTEST));
     let largest = color.max_element();
     if largest < 1.0e-6 {
@@ -50,13 +51,13 @@ fn pack(color: Vec3) -> u32 {
     (r as u32) | (g as u32) << 9 | (b as u32) << 18 | ((exponent + 15) as u32) << 27
 }
 
-fn unpack(value: u32) -> Vec3 {
+pub(super) fn unpack(value: u32) -> Vec3 {
     let part = |shift: u32| (value >> shift & 511) as f32;
     Vec3::new(part(0), part(9), part(18)) * 2.0f32.powi((value >> 27) as i32 - 24)
 }
 
 /// Pixels of a panorama at some size.
-struct Level {
+pub(super) struct Level {
     width: usize,
     height: usize,
     pixels: Vec<Vec3>,
@@ -86,7 +87,7 @@ impl Level {
         }
     }
 
-    fn at(&self, direction: Vec3) -> Vec3 {
+    pub fn at(&self, direction: Vec3) -> Vec3 {
         let u = 0.5 + direction.x.atan2(-direction.z) / TAU;
         let v = direction.y.clamp(-1.0, 1.0).acos() / PI;
         let (x, y) = (u * self.width as f32 - 0.5, v * self.height as f32 - 0.5);
@@ -103,18 +104,53 @@ impl Level {
     }
 }
 
-/// The direction in the world that a texel of a cube texture shows. Cube textures are
-/// left-handed, so the renderer looks them up with Z turned around.
-fn cube_direction(face: u32, s: f32, t: f32) -> Vec3 {
-    let direction = match face {
+/// Where a texel of a cube texture is on its cube.
+#[inline(always)]
+pub(super) fn cube_side(face: u32, s: f32, t: f32) -> Vec3 {
+    match face {
         0 => Vec3::new(1.0, -t, -s),
         1 => Vec3::new(-1.0, -t, s),
         2 => Vec3::new(s, 1.0, t),
         3 => Vec3::new(s, -1.0, -t),
         4 => Vec3::new(s, -t, 1.0),
         _ => Vec3::new(-s, -t, -1.0),
+    }
+}
+
+/// The direction in the world that a texel of a cube texture shows. Cube textures are
+/// left-handed, so the renderer looks them up with Z turned around.
+fn cube_direction(face: u32, s: f32, t: f32) -> Vec3 {
+    (cube_side(face, s, t) * Vec3::new(1.0, 1.0, -1.0)).normalize()
+}
+
+/// A cube texture with its smaller levels. Each has the rows of all faces.
+pub(super) fn cube_image(edge: u32, levels: &[Vec<u32>]) -> Image {
+    let size = Extent3d {
+        width: edge,
+        height: edge,
+        depth_or_array_layers: 6,
     };
-    (direction * Vec3::new(1.0, 1.0, -1.0)).normalize()
+    // All levels of a face come before the next face.
+    let faces = (0..6).flat_map(|face| levels.iter().map(move |level| (face, level)));
+    let parts = faces.map(|(face, level)| {
+        let texels = level.len() / 6;
+        bytemuck::cast_slice::<u32, u8>(&level[face * texels..][..texels])
+    });
+    let data = parts.collect::<Vec<_>>().concat();
+    let mut image = Image::new_uninit(
+        size,
+        TextureDimension::D2,
+        TextureFormat::Rgb9e5Ufloat,
+        // Only the graphics card reads it, and it is large.
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    image.texture_descriptor.mip_level_count = levels.len() as u32;
+    image.data = Some(data);
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    image
 }
 
 impl Environment {
@@ -201,7 +237,7 @@ impl Environment {
         self.pixels.len() * 4
     }
 
-    fn level(&self) -> Level {
+    pub(super) fn level(&self) -> Level {
         Level {
             width: self.width as usize,
             height: self.height as usize,
@@ -249,24 +285,7 @@ impl Environment {
                 pack(sample(cube_direction(i / (edge * edge), s, t)))
             })
             .collect();
-        let size = Extent3d {
-            width: edge,
-            height: edge,
-            depth_or_array_layers: 6,
-        };
-        let data = pixels.into_par_iter().flat_map_iter(u32::to_le_bytes);
-        let mut image = Image::new(
-            size,
-            TextureDimension::D2,
-            data.collect(),
-            TextureFormat::Rgb9e5Ufloat,
-            RenderAssetUsages::default(),
-        );
-        image.texture_view_descriptor = Some(TextureViewDescriptor {
-            dimension: Some(TextureViewDimension::Cube),
-            ..default()
-        });
-        image
+        cube_image(edge, &[pixels])
     }
 }
 
