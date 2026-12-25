@@ -11,11 +11,11 @@ use bevy::shader::{Shader, Source};
 const TEXTURE: &str = "view_bindings::area_light_luts";
 
 /// A file of the engine, and what is replaced in it. Each text is there exactly once.
-struct Change {
-    file: &'static str,
-    texts: &'static [(&'static str, &'static str)],
+pub(in crate::look) struct Change {
+    pub file: &'static str,
+    pub texts: &'static [(&'static str, &'static str)],
     /// What is added at the end.
-    more: fn() -> String,
+    pub more: fn() -> String,
 }
 
 const CHANGES: [Change; 2] = [
@@ -167,6 +167,24 @@ pub(super) fn change_shaders(
     mut shaders: ResMut<Assets<Shader>>,
     mut done: ResMut<Shaders>,
 ) {
+    let missing = "Area lights have no shadows";
+    apply(
+        &CHANGES,
+        &mut arrived,
+        &mut shaders,
+        &mut done.ready,
+        missing,
+    );
+}
+
+/// Make changes to the shaders that arrived. `missing` is what does not work without.
+pub(in crate::look) fn apply(
+    changes: &[Change],
+    arrived: &mut MessageReader<AssetEvent<Shader>>,
+    shaders: &mut Assets<Shader>,
+    ready: &mut [bool],
+    missing: &str,
+) {
     for event in arrived.read() {
         let AssetEvent::Added { id } = event else {
             continue;
@@ -174,19 +192,19 @@ pub(super) fn change_shaders(
         let Some(shader) = shaders.get(*id) else {
             continue;
         };
-        let known = CHANGES.iter().position(|c| shader.path.ends_with(c.file));
+        let known = changes.iter().position(|c| shader.path.ends_with(c.file));
         let (Some(index), Source::Wesl(source)) = (known, &shader.source) else {
             continue;
         };
-        let Some(source) = changed(&CHANGES[index], source) else {
-            error!("Area lights have no shadows: {} is unknown", shader.path);
+        let Some(source) = changed(&changes[index], source) else {
+            error!("{missing}: {} is unknown", shader.path);
             continue;
         };
         let shader = Shader::from_wesl(source, shader.path.clone());
         // The renderer has not heard of this shader yet, so there is no change to tell.
         if let Some(now) = shaders.get_mut_untracked(*id) {
             *now = shader;
-            done.ready[index] = true;
+            ready[index] = true;
         }
     }
 }

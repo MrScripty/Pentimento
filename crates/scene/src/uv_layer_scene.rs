@@ -693,6 +693,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         height: None,
         live: None,
         live_mask: None,
+        shading: None,
         pixels,
     };
     // A canvas projected over direct paint used that paint's texture as its base.
@@ -1164,11 +1165,11 @@ fn move_planes(
     if let Some(height) = &mut layer.height {
         *height = moved(height).map(|[v]| v).collect();
     }
-    for mask in [&mut layer.mask, &mut layer.live_mask]
-        .into_iter()
-        .flatten()
-    {
-        *mask = moved(mask).map(|[v]| v.clamp(0.0, 1.0)).collect();
+    let shares = [&mut layer.mask, &mut layer.live_mask];
+    let shares = shares.into_iter().flatten();
+    let shading = layer.shading.iter_mut().flat_map(|s| s.planes_mut());
+    for plane in shares.chain(shading) {
+        *plane = moved(plane).map(|[v]| v.clamp(0.0, 1.0)).collect();
     }
 }
 

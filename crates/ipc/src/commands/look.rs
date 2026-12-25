@@ -2,6 +2,7 @@
 
 use crate::types::{AmbientOcclusionSettings, LightingSettings};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightKind {
@@ -229,6 +230,18 @@ pub enum LookCommand {
     SetTurntable(Option<Turntable>),
     SavePicture(PictureRequest),
     Object(SceneObjectCommand),
+    /// Make the material of the selected object of nodes, as in
+    /// [`super::LiveLayerCommand::SetGraph`], but the same everywhere on the object.
+    /// Without a graph it keeps the values that it has. `edit` counts up with every
+    /// change of the sender and comes back in [`SurfaceState`].
+    SetSurface {
+        graph: Option<Value>,
+        edit: u32,
+    },
+    /// Whether an editor shows those nodes and wants pictures of them.
+    ShowSurface {
+        shown: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -243,6 +256,18 @@ pub struct SceneLightInfo {
 pub struct SelectedMaterial {
     pub name: String,
     pub material: ObjectMaterial,
+    /// The nodes that decide about colour, roughness, metalness and reflections, and
+    /// about light below the surface.
+    #[serde(default)]
+    pub surface: Option<SurfaceState>,
+}
+
+/// The nodes of an object's own material.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceState {
+    pub graph: Value,
+    /// The last `edit` that this state includes.
+    pub edit: u32,
 }
 
 /// Everything about lights and look, sent whenever some of it changed.

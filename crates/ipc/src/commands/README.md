@@ -14,6 +14,7 @@ This directory groups the command enums that carry frontend intent back into Bev
 | `paint.rs` | Paint canvas, brush, and layer-stack commands. |
 | `sculpt_flow.rs` | Remeshing to four-sided faces and the guides for it. |
 | `model.rs` | Importing and exporting models, and choosing files. |
+| `look.rs` | Lights, surroundings, camera, the material of the selected object with its nodes, and undo of objects. |
 | `live_layers.rs` | Materials and masks that fill a layer by themselves. |
 
 ## Problem

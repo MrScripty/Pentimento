@@ -74,6 +74,8 @@ struct Object {
     paint: Paint,
     #[cfg(feature = "mesh_painting")]
     height: Option<crate::painted_height::PaintedHeight>,
+    #[cfg(feature = "mesh_painting")]
+    shading: Option<crate::surface_shading::OwnSurface>,
     #[cfg(feature = "sculpting")]
     surface: Option<sculpting::ChunkedMesh>,
     #[cfg(feature = "sculpting")]
@@ -164,6 +166,8 @@ impl Object {
             paint,
             #[cfg(feature = "mesh_painting")]
             height: world.get(entity).copied(),
+            #[cfg(feature = "mesh_painting")]
+            shading: world.get(entity).cloned(),
             #[cfg(feature = "sculpting")]
             surface,
             #[cfg(feature = "sculpting")]
@@ -230,6 +234,10 @@ impl Object {
         #[cfg(feature = "mesh_painting")]
         if let Some(height) = self.height {
             world.entity_mut(entity).insert(height);
+        }
+        #[cfg(feature = "mesh_painting")]
+        if let Some(shading) = self.shading {
+            world.entity_mut(entity).insert(shading);
         }
         #[cfg(feature = "mesh_painting")]
         if let Some(storage_mode) = self.storage {

@@ -7,7 +7,7 @@
 //! each frame. As soon as nothing moves, more points are added, one step per frame.
 //! After that nothing is drawn any more until something changes.
 
-mod engine;
+pub(super) mod engine;
 mod maps;
 mod net;
 #[cfg(test)]

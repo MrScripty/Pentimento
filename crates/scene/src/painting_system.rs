@@ -721,6 +721,7 @@ pub(crate) fn extract_dirty_tiles(
         &crate::MeshPaintTexture,
         Option<&crate::material_paint::PaintedMaterial>,
         Option<&crate::painted_relief::PaintedRelief>,
+        Option<&crate::surface_shading::ShownShading>,
     )>,
 ) {
     let canvas_images: HashSet<_> = canvas_query
@@ -730,14 +731,19 @@ pub(crate) fn extract_dirty_tiles(
     let live_images = canvas_images.iter().copied();
     // Objects painted directly share this uploader, for each texture they show.
     #[cfg(feature = "mesh_painting")]
-    let live_images =
-        live_images.chain(painted_meshes.iter().flat_map(|(color, material, relief)| {
-            let others = [material.map(|m| m.image.id()), relief.map(|r| r.image.id())];
+    let live_images = live_images.chain(painted_meshes.iter().flat_map(
+        |(color, material, relief, shading)| {
+            let others = [
+                material.map(|m| m.image.id()),
+                relief.map(|r| r.image.id()),
+                shading.and_then(|s| Some(s.image()?.id())),
+            ];
             others
                 .into_iter()
                 .flatten()
                 .chain([color.image_handle.id()])
-        }));
+        },
+    ));
     let live_images = live_images.collect();
     buffer.settle(&live_images);
 

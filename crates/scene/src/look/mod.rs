@@ -14,6 +14,8 @@ mod lights;
 mod picture;
 mod reflections;
 mod rehearsal;
+#[cfg(feature = "mesh_painting")]
+mod scattering;
 mod studio;
 mod surroundings;
 #[cfg(test)]
@@ -64,6 +66,8 @@ impl Plugin for LookPlugin {
                     .run_if(resource_exists::<crate::GizmoState>)
                     .before(TransformSystems::Propagate),
             );
+        #[cfg(feature = "mesh_painting")]
+        app.add_plugins(scattering::ScatteringPlugin);
     }
 }
 

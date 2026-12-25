@@ -232,6 +232,9 @@ pub enum BevyToUi {
     /// their own, because their painted height displaces them: of all, and of the
     /// selected ones. Answers `ModelCommand::GetDisplaced`.
     DisplacedObjects { all: usize, selected: usize },
+    /// New pictures for nodes that make the material of the selected object, after
+    /// `LookCommand::ShowSurface`; other nodes keep theirs.
+    SurfacePictures { pictures: Vec<NodePicture> },
 }
 
 impl BevyToUi {

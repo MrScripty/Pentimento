@@ -6629,6 +6629,7 @@ dependencies = [
  "bytemuck",
  "gltf",
  "image",
+ "indexmap",
  "painting",
  "pentimento-ipc",
  "png 0.18.1",

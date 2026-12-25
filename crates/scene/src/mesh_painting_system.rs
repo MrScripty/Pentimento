@@ -1085,6 +1085,8 @@ impl Plugin for MeshPaintingSystemPlugin {
             .init_resource::<crate::live_layers::LiveLayers>()
             .init_resource::<crate::live_gpu::LiveCard>()
             .init_resource::<crate::live_pictures::LivePictures>()
+            .init_resource::<crate::surface_shading::Abilities>()
+            .init_resource::<crate::surface_shading::MadeShading>()
             .add_systems(
                 Update,
                 (
@@ -1095,6 +1097,7 @@ impl Plugin for MeshPaintingSystemPlugin {
                     // Reads the same changed tiles, which the next one clears.
                     crate::material_paint::upload_painted_material,
                     crate::painted_relief::upload_painted_relief,
+                    crate::surface_shading::show_shading,
                     crate::painted_height::show_displaced,
                     upload_mesh_dirty_tiles,
                 )

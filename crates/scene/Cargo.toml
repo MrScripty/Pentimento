@@ -30,6 +30,8 @@ sculpting = { path = "../sculpting", features = ["bevy"], optional = true }
 bytemuck = { workspace = true }
 blake3 = { version = "1.8", features = ["rayon"] }
 rayon = "1.12"
+# The engine's lists of what to draw are of its type.
+indexmap = "2.14"
 wgpu = "=30.0.1"
 png = "0.18"
 

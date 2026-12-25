@@ -104,7 +104,8 @@ pub(crate) struct Card {
     failed: AtomicBool,
 }
 
-/// Finished texels in the card's memory that the processor can read.
+/// Finished texels in the card's memory that the processor can read: those of all points
+/// from the first last step of the plan, then those of the next.
 pub(crate) struct Found {
     buffer: Buffer,
     count: usize,
@@ -378,7 +379,8 @@ impl Card {
         let stride = (room as usize & !63)
             .min(LARGEST_PIECE)
             .min(count.next_multiple_of(64));
-        let all = count as u64 * TEXEL;
+        let rounds = plan.finish.len();
+        let all = (count * rounds) as u64 * TEXEL;
         if stride == 0 && count > 0 || all > limits.max_buffer_size {
             return None;
         }
@@ -397,7 +399,7 @@ impl Card {
             known.push(values);
         }
         let gap = limits.min_uniform_buffer_offset_alignment.max(32) as usize;
-        let steps = plan.work.len() + 1;
+        let steps = plan.work.len() + rounds;
         let uniform = self.buffer((steps * gap) as u64, Use::UNIFORM | Use::COPY_DST);
         let lists = [&words, &constants, &lanes, &made];
         let group = self.group(kernels, &uniform, size_of::<[u32; 8]>() as u64, &lists);
@@ -470,20 +472,21 @@ impl Card {
                     pass.dispatch_workgroups(groups, 1, 1);
                 }
             }
-            {
+            for (round, first) in plan.finish.iter().enumerate() {
                 let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
                 pass.set_pipeline(kernels.all.last().expect("the last one finishes"));
-                let job = jobs.add(plan.finish, 1, texels, stride, base);
+                let job = jobs.add(*first, 1, texels, stride, base);
                 pass.set_bind_group(0, &group, &[job]);
                 pass.dispatch_workgroups(groups, 1, 1);
+                drop(pass);
+                encoder.copy_buffer_to_buffer(
+                    &made,
+                    0,
+                    &found,
+                    (round * count + start) as u64 * TEXEL,
+                    texels as u64 * TEXEL,
+                );
             }
-            encoder.copy_buffer_to_buffer(
-                &made,
-                0,
-                &found,
-                start as u64 * TEXEL,
-                texels as u64 * TEXEL,
-            );
             self.queue.write_buffer(&uniform, 0, &jobs.bytes);
             pace.send(self, encoder, texels, stop)?;
             start += texels;
@@ -500,7 +503,7 @@ impl Card {
         }
         Some(Found {
             buffer: found,
-            count,
+            count: count * rounds,
         })
     }
 

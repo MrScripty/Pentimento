@@ -15,6 +15,7 @@ Lights that the user places, the surroundings, the look of the camera, and undo 
 | `area_shadows/` | Soft shadows of area lights. |
 | `environment.rs` | Panoramas: reading, packing, and the cube that is seen behind the scene. |
 | `reflections/` | Soft light and blurred reflections of a panorama. |
+| `scattering/` | Light that spreads below surfaces and shines through thin parts. |
 | `studio.rs` | Built-in studios, drawn as panoramas. |
 | `surroundings.rs` | Brings sky, studio or panorama to the camera. |
 | `rehearsal.rs` | Has other surroundings drawn out of sight first, so that no object is left out. |

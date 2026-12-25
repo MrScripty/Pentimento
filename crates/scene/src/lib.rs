@@ -107,6 +107,8 @@ mod sculpt_picking;
 mod selection;
 mod surface_cache;
 #[cfg(feature = "mesh_painting")]
+mod surface_shading;
+#[cfg(feature = "mesh_painting")]
 mod uv_layer_scene;
 mod uv_layout;
 mod uv_textures;

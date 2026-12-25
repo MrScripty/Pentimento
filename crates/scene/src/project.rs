@@ -267,6 +267,9 @@ struct ObjectDocument {
     /// How painted height is shown, unless it is as relief.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     painted_height: Option<pentimento_ipc::PaintedHeightSettings>,
+    /// The nodes that the material is made of, if it was made of some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    material_graph: Option<painting::procedural::MaterialGraph>,
 }
 /// A sculpted surface, which is saved as flat arrays.
 #[cfg(feature = "sculpting")]
@@ -647,6 +650,10 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         let mesh_uv = None;
         #[cfg(not(feature = "mesh_painting"))]
         let uv_layers = None;
+        #[cfg(feature = "mesh_painting")]
+        if let Some(shown) = world.get::<crate::surface_shading::ShownShading>(entity) {
+            shown.unpainted(&mut material);
+        }
         if canvas.is_some() {
             if material.base_color != Color::WHITE {
                 return Err("Canvas base color was externally edited; restore its white display material before saving.".into());
@@ -700,6 +707,12 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             painted_height: crate::painted_height::saved(world, entity),
             #[cfg(not(feature = "mesh_painting"))]
             painted_height: None,
+            #[cfg(feature = "mesh_painting")]
+            material_graph: world
+                .get::<crate::surface_shading::OwnSurface>(entity)
+                .map(|own| (*own.graph).clone()),
+            #[cfg(not(feature = "mesh_painting"))]
+            material_graph: None,
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -987,6 +1000,10 @@ impl ProjectDocument {
                 return Err("Project polygons belong to no mesh".into());
             }
             o.material.validate()?;
+            #[cfg(feature = "mesh_painting")]
+            if let Some(graph) = &o.material_graph {
+                crate::surface_shading::OwnSurface::of(graph.clone())?;
+            }
             if !o.material.has_textures(&self.textures) || text && !o.material.is_plain() {
                 return Err("Invalid project material textures".into());
             }
@@ -1521,6 +1538,12 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         #[cfg(feature = "mesh_painting")]
         if let Some(height) = o.painted_height {
             entity.insert(crate::painted_height::PaintedHeight(height));
+        }
+        #[cfg(feature = "mesh_painting")]
+        if let Some(graph) = o.material_graph
+            && let Ok((own, _)) = crate::surface_shading::OwnSurface::of(graph)
+        {
+            entity.insert(own);
         }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(

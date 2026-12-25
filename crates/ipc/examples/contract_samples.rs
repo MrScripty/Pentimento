@@ -11,8 +11,8 @@ use pentimento_ipc::{
     SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
     SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
     SculptLevels, SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SelectedMaterial,
-    SurfaceMaskSettings, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
-    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    SurfaceMaskSettings, SurfaceState, Surroundings, Transform3D, Turntable, UiToBevy,
+    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -38,6 +38,16 @@ fn material() -> ObjectMaterial {
     }
 }
 
+/// Skin on the whole object.
+fn surface_graph() -> serde_json::Value {
+    serde_json::json!({
+        "nodes": [
+            { "id": 1, "kind": "Material", "at": [0, 0] },
+            { "id": 2, "kind": "SkinSurface", "values": { "reach": 2.5 }, "at": [-240, 0] },
+        ],
+        "links": [{ "from": 2, "output": "surface", "to": 1, "input": "surface" }],
+    })
+}
 fn look_state() -> LookState {
     LookState {
         lights: vec![SceneLightInfo {
@@ -55,6 +65,10 @@ fn look_state() -> LookState {
         material: Some(SelectedMaterial {
             name: "Chair".into(),
             material: material(),
+            surface: Some(SurfaceState {
+                graph: surface_graph(),
+                edit: 7,
+            }),
         }),
         selected: 2,
         can_undo: true,
@@ -349,6 +363,12 @@ fn main() {
                     image: "data:image/png;base64,AA==".into(),
                 }],
             },
+            BevyToUi::SurfacePictures {
+                pictures: vec![pentimento_ipc::NodePicture {
+                    node: 2,
+                    image: "data:image/png;base64,AA==".into(),
+                }],
+            },
             BevyToUi::BrushPreviews {
                 width: 2,
                 height: 1,
@@ -582,6 +602,15 @@ fn main() {
             UiToBevy::LookCommand(LookCommand::SetSurroundings(Surroundings::default())),
             UiToBevy::LookCommand(LookCommand::SetView(ViewSettings::default())),
             UiToBevy::LookCommand(LookCommand::SetMaterial(material())),
+            UiToBevy::LookCommand(LookCommand::SetSurface {
+                graph: Some(surface_graph()),
+                edit: 8,
+            }),
+            UiToBevy::LookCommand(LookCommand::SetSurface {
+                graph: None,
+                edit: 9,
+            }),
+            UiToBevy::LookCommand(LookCommand::ShowSurface { shown: true }),
             UiToBevy::LookCommand(LookCommand::SetTurntable(None)),
             UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
                 path: "/tmp/chair.png".into(),

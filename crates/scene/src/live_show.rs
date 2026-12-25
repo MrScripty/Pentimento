@@ -1,6 +1,6 @@
 //! Prepares what a live layer changes on its object, away from the main thread.
 //!
-//! A finished layer changes every texel of up to three textures. The worker that made
+//! A finished layer changes every texel of up to four textures. The worker that made
 //! it lays it among the other layers and draws those textures whole, while the main
 //! thread goes on. All that is left to do then is to exchange them, provided that
 //! nothing else changed meanwhile. [`Basis`] tells that. If something did, the layer
@@ -12,6 +12,7 @@ use bevy::render::renderer::{RenderDevice, RenderQueue};
 use painting::lent::Loan;
 use painting::live_layer::{LiveLayer, LivePlanes};
 use painting::relief::{Ground, Heights, Relief, Vertices};
+use painting::shading::{Packing, Shades};
 use painting::spare::Spare;
 use painting::threads;
 use painting::uv_layers::{UvLayerMeta, UvLayers, UvLayersDocument, UvPaintTarget};
@@ -28,6 +29,7 @@ use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource};
 use crate::painted_height::{Displaced, PaintedHeight};
 use crate::painted_relief::{self, OwnRelief, PaintedRelief};
 use crate::painting_system::{DirtyTileUploadBuffer, WholeUpload};
+use crate::surface_shading::{self, Abilities, Made, MadeShading, OwnSurface, ShownShading};
 
 /// Texels that a thread draws at a time: few enough to stay in its cache, and as
 /// whoever changes the layers waits until they are read.
@@ -114,6 +116,7 @@ pub(crate) struct Changes {
     pub color: bool,
     pub material: bool,
     pub relief: bool,
+    pub shading: bool,
 }
 
 /// The object's own look, and the textures that show its paint.
@@ -124,6 +127,10 @@ pub(crate) struct Backdrop {
     color: Option<Vec<u8>>,
     material: Option<material_paint::Ground>,
     relief: Option<(OwnRelief, Arc<Relief>, Normals)>,
+    /// How the texture of the shading was packed when this was made.
+    packing: Option<Packing>,
+    /// Most texels along a side of a texture.
+    largest: u32,
 }
 
 /// Normals and tangents of the object's vertices.
@@ -142,6 +149,8 @@ struct Look {
     /// height is hidden.
     height: Option<(f32, Ground)>,
     shape: u64,
+    /// How the object takes light below its layers, if the renderer shows that.
+    shading: Option<Shades>,
 }
 
 /// A finished texture: for the asset, and for the card.
@@ -161,6 +170,8 @@ pub(crate) struct Prepared {
     witness: Option<Vec<u8>>,
     /// The layer's colour again, for the surface that brushes work on.
     working: Option<Vec<[f32; 4]>>,
+    /// How the object takes light. The next system gives it to the object.
+    shading: Option<Made>,
 }
 
 /// What a worker needs to draw an object.
@@ -215,6 +226,7 @@ impl Drawing {
             color,
             material,
             relief,
+            ..
         } = self.changes;
         let shown = self.backdrop.is.textures;
         for (i, changes) in [color, material, relief].into_iter().enumerate() {
@@ -387,6 +399,10 @@ impl Drawing {
                 upload,
             });
         }
+        let shading = match back.is.shading.filter(|_| self.changes.shading) {
+            Some(ground) => self.draw_shading(live, planes, ground, spare, stop)?,
+            None => None,
+        };
         Some(Prepared {
             basis: self.layers.basis.clone(),
             is: back.is.clone(),
@@ -394,7 +410,65 @@ impl Drawing {
             textures: finished,
             witness,
             working,
+            shading,
         })
+    }
+
+    /// How the object takes light with this layer. Nothing inside if no layer says
+    /// anything about that.
+    fn draw_shading(
+        &self,
+        live: &LiveLayer,
+        planes: &LivePlanes,
+        ground: Shades,
+        spare: &Spare,
+        stop: &AtomicBool,
+    ) -> Option<Option<Made>> {
+        let sole = self.layers.glance(stop, |document| {
+            let stack = document.stack_with(self.layer, live, planes)?;
+            Some((stack.has_shading(), stack.sole_shading(None, ground)))
+        })??;
+        match sole {
+            (false, _) => return Some(None),
+            (true, Some(sole)) => return Some(Some(Made::Even(sole))),
+            (true, None) => {}
+        }
+        let lay = |region, texels: &mut [Shades]| {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.layers.glance(stop, |document| {
+                texels.fill(ground);
+                let stack = document.stack_with(self.layer, live, planes)?;
+                stack.lay_shading(None, None, region, texels);
+                Some(())
+            })?
+        };
+        let Backdrop {
+            size,
+            packing,
+            largest,
+            ..
+        } = *self.backdrop;
+        let sheet = surface_shading::draw(size, packing, largest, spare, &lay)?;
+        let upload = match &self.device {
+            Some(device) => {
+                let whole = (size.0, size.1 * sheet.packing.tiles() as u32);
+                let stage = stage(device, whole)?;
+                put(&stage, 0, &sheet.bytes)?;
+                guarded(device, || {
+                    stage.buffer.unmap();
+                    Some(())
+                })?;
+                Some(Arc::new(stage))
+            }
+            None => None,
+        };
+        Some(Some(Made::Sheet {
+            sheet,
+            ground,
+            upload,
+        }))
     }
 }
 
@@ -456,6 +530,9 @@ type Object = (
     Option<&'static PaintedRelief>,
     Option<&'static PaintedHeight>,
     Option<&'static mut Displaced>,
+    Option<&'static OwnSurface>,
+    Option<&'static ShownShading>,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
 );
 
 /// The textures of all painted objects.
@@ -466,6 +543,9 @@ pub(crate) struct Shown<'w, 's> {
     pub(crate) device: Option<Res<'w, RenderDevice>>,
     queue: Option<Res<'w, RenderQueue>>,
     card: ResMut<'w, LiveCard>,
+    abilities: Res<'w, Abilities>,
+    shading: ResMut<'w, MadeShading>,
+    materials: Option<Res<'w, Assets<StandardMaterial>>>,
     objects: Query<'w, 's, Object>,
 }
 
@@ -481,13 +561,19 @@ impl Shown<'_, '_> {
 
     fn look(&self, id: u32, shape: u64) -> Option<Look> {
         let mut all = self.objects.iter();
-        let (_, texture, material, relief, height, _) = all.find(|(p, ..)| p.mesh_id == id)?;
+        let found = all.find(|(p, ..)| p.mesh_id == id)?;
+        let (_, texture, material, relief, height, _, surface, shading, handle) = found;
         let hidden = height.is_some_and(|h| h.0.view == PaintedHeightView::Hidden);
         let (material, relief) = (material.filter(|m| m.bound), relief.filter(|r| r.bound));
         let painted = texture.has_paint && !texture.needs_full_upload;
         let below = material.map(PaintedMaterial::below);
         let ([a, b], own) = below.unwrap_or_default();
         let [r, g, bl, al] = texture.original_base_color;
+        let reflectance = || match shading {
+            Some(shown) => Some(shown.below().0),
+            None => Some(self.materials.as_ref()?.get(&handle?.0)?.reflectance),
+        };
+        let scatters = self.abilities.scatters;
         Some(Look {
             textures: [
                 painted.then_some(texture.image_handle.id()),
@@ -503,6 +589,10 @@ impl Shown<'_, '_> {
             relief: relief.map(|r| Arc::as_ptr(&r.relief) as usize),
             height: (!hidden).then(|| relief.map_or((1.0, Ground::Flat), PaintedRelief::look)),
             shape,
+            shading: scatters
+                .then(reflectance)
+                .flatten()
+                .map(|r| surface_shading::ground(surface, r)),
         })
     }
 
@@ -520,7 +610,8 @@ impl Shown<'_, '_> {
             return Some(known.clone());
         }
         let mut all = self.objects.iter();
-        let (_, texture, material, relief, ..) = all.find(|(p, ..)| p.mesh_id == id)?;
+        let found = all.find(|(p, ..)| p.mesh_id == id)?;
+        let (_, texture, material, relief, _, _, _, shading, _) = found;
         let own = texture.original_texture.as_ref();
         let own = own.and_then(|handle| self.images.get(handle)?.data.clone());
         let material = material.filter(|m| m.bound);
@@ -538,6 +629,8 @@ impl Shown<'_, '_> {
             color: own,
             material: material.map(|m| m.ground(&self.images)),
             relief,
+            packing: shading.and_then(|s| s.below().1),
+            largest: self.abilities.largest,
         }))
     }
 
@@ -582,9 +675,12 @@ impl Shown<'_, '_> {
         if !painting.lay_shown(id, layer, planes, witness, working, spare) {
             return Ok(false);
         }
+        if let Some(shading) = prepared.shading {
+            self.shading.0.insert(id, shading);
+        }
         // Geometry that height moves watches the marks of tiles, and there are none.
         let mut all = self.objects.iter_mut();
-        if let Some((.., Some(mut displaced))) = all.find(|(p, ..)| p.mesh_id == id)
+        if let Some((_, _, _, _, _, Some(mut displaced), ..)) = all.find(|(p, ..)| p.mesh_id == id)
             && raised
         {
             displaced.repaint();
