@@ -1,5 +1,7 @@
 //! Painted height through the commands that interfaces send.
 
+mod export;
+
 use super::*;
 use crate::paint_workflow_tests::Studio;
 use crate::sculpt_mode::SculptingData;

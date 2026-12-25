@@ -228,6 +228,10 @@ pub enum BevyToUi {
 
     /// The height painted on the current object. None without a single painted one.
     PaintedHeightChanged { object: Option<PaintedHeightInfo> },
+    /// How many of the objects that an export writes are displayed in another shape than
+    /// their own, because their painted height displaces them: of all, and of the
+    /// selected ones. Answers `ModelCommand::GetDisplaced`.
+    DisplacedObjects { all: usize, selected: usize },
 }
 
 impl BevyToUi {

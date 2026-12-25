@@ -367,6 +367,7 @@ fn benchmark_large_models() {
         path: path.to_string_lossy().into_owned(),
         selected_only: true,
         replace: false,
+        own_geometry: false,
     };
     let started = std::time::Instant::now();
     run(&mut app, export).unwrap();

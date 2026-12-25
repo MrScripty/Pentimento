@@ -55,6 +55,10 @@ impl Data {
             "POSITION": position,
             "NORMAL": self.accessor(floats(&piece.normals), FLOAT, "VEC3", count),
         });
+        if !piece.tangents.is_empty() {
+            let tangents = bytemuck::cast_slice(&piece.tangents);
+            attributes["TANGENT"] = self.accessor(tangents, FLOAT, "VEC4", count).into();
+        }
         if !piece.uvs.is_empty() {
             let uvs = bytemuck::cast_slice(&piece.uvs);
             attributes["TEXCOORD_0"] = self.accessor(uvs, FLOAT, "VEC2", count).into();

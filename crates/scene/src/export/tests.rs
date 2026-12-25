@@ -79,6 +79,7 @@ fn export(
         path,
         selected_only,
         replace,
+        own_geometry: false,
     };
     run(app, command)
 }

@@ -347,7 +347,12 @@ fn time_of_files_with_large_objects() {
         for name in ["large.glb", "large.obj"] {
             let path = place(name);
             time(&format!("export {name}"), &mut editor, &mut |world| {
-                crate::export::export(world, &path, false, true)
+                let choice = crate::export::Choice {
+                    selected_only: false,
+                    own_geometry: false,
+                    replace: true,
+                };
+                crate::export::export(world, &path, choice)
             });
         }
         let open = ProjectCommand::Open {
