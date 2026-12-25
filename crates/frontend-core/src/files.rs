@@ -161,7 +161,7 @@ impl FileOperation {
                 "Save picture",
                 "Save",
                 "/home/me/chair.png",
-                "Save what the camera sees as a .png file, without handles and signs of lights.",
+                "Save what the camera sees, without handles and signs of lights. A .png file looks as it does here; an .exr file holds the light itself in 16-bit floating point, before the tone curve, for grading.",
             ),
         }
     }

@@ -461,30 +461,7 @@ fn saved_pictures_have_the_shadows() {
         };
         look(&mut app, LookCommand::SetView(view));
         let path = folder.0.join(format!("{name}.png"));
-        let request = PictureRequest {
-            path: path.to_string_lossy().into_owned(),
-            width: 640,
-            height: 360,
-            transparent: false,
-            replace: false,
-        };
-        look(&mut app, LookCommand::SavePicture(request));
-        let started = std::time::Instant::now();
-        let message = loop {
-            app.update();
-            let mut sent = app.world_mut().resource_mut::<crate::OutboundUiMessages>();
-            let done = sent.drain().into_iter().find_map(|m| match m {
-                BevyToUi::ProjectOperationFinished {
-                    success, message, ..
-                } => Some((success, message)),
-                _ => None,
-            });
-            if let Some(done) = done {
-                break done;
-            }
-            assert!(started.elapsed().as_secs() < 90, "no picture was made");
-        };
-        assert!(message.0, "{}", message.1);
+        save_picture(&mut app, &path);
         assert!(!app.world().contains_resource::<picture::Drawing>());
         if let Some(kept) = std::env::var_os("PENTIMENTO_SHADOW_PICTURES") {
             let kept = std::path::Path::new(&kept).join(format!("{name}.png"));
@@ -499,7 +476,43 @@ fn saved_pictures_have_the_shadows() {
         dark.push(texels.filter(|t| t[0].max(t[1]) < 40).count());
         pictures.push(bytes);
     }
+    // The same view as light, which a tone curve has not pressed below white.
+    let path = folder.0.join("editor-light.exr");
+    save_picture(&mut app, &path);
+    let light = image::open(&path).unwrap().into_rgba32f();
+    assert_eq!(light.dimensions(), (640, 360));
+    let brightest = light.pixels().map(|p| p.0[0]).fold(0.0, f32::max);
+    let mean = light.pixels().map(|p| p.0[1]).sum::<f32>() / (640.0 * 360.0);
+    println!("light: {mean} on average, {brightest} at most");
+    assert!(mean > 0.0 && brightest.is_finite());
     println!("dark pixels: {dark:?}");
     assert!(pictures[0] != pictures[1], "the lens blurs");
     assert!(dark[0] > dark[2] + 2000 && dark[1] > dark[2] + 2000);
+}
+
+fn save_picture(app: &mut App, path: &std::path::Path) {
+    let request = PictureRequest {
+        path: path.to_string_lossy().into_owned(),
+        width: 640,
+        height: 360,
+        transparent: false,
+        replace: false,
+    };
+    look(app, LookCommand::SavePicture(request));
+    let started = std::time::Instant::now();
+    let message = loop {
+        app.update();
+        let mut sent = app.world_mut().resource_mut::<crate::OutboundUiMessages>();
+        let done = sent.drain().into_iter().find_map(|m| match m {
+            BevyToUi::ProjectOperationFinished {
+                success, message, ..
+            } => Some((success, message)),
+            _ => None,
+        });
+        if let Some(done) = done {
+            break done;
+        }
+        assert!(started.elapsed().as_secs() < 90, "no picture was made");
+    };
+    assert!(message.0, "{}", message.1);
 }
