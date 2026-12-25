@@ -55,6 +55,7 @@ pub mod types;
 pub mod unwrap;
 pub mod uv_layers;
 pub mod validation;
+mod weld;
 
 pub use blend::LayerBlend;
 pub use brush::*;

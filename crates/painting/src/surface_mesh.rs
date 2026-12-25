@@ -5,16 +5,12 @@
 //! query is in mesh-local space; callers supply the object's linear transform
 //! where a real-world distance matters.
 
+use crate::weld::weld;
 use glam::{Mat3, Vec2, Vec3};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 
 /// Marks an edge without a neighbouring triangle.
 pub const NO_FACE: u32 = u32::MAX;
 const LEAF_TRIANGLES: usize = 4;
-/// Vertices closer than this fraction of the mesh extent are one vertex.
-/// Generated primitives do not close their seams bit-exactly.
-const WELD_FRACTION: f32 = 1.0e-5;
 
 /// Which triangle sides a query accepts, matching the material's culling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -444,82 +440,6 @@ fn smallest_scale(m: Mat3) -> f32 {
     }
 }
 
-/// Hashing for grid cells. Their coordinates come from the mesh, not from outside
-/// the program, and the standard hasher would take most of the time.
-#[derive(Default)]
-struct CellHasher(u64);
-
-impl Hasher for CellHasher {
-    fn finish(&self) -> u64 {
-        self.0 ^ (self.0 >> 29)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.write_i64(i64::from(*byte));
-        }
-    }
-    fn write_i64(&mut self, value: i64) {
-        self.0 = (self.0.rotate_left(23) ^ value as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-}
-
-pub(crate) fn weld(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for p in input {
-        min = min.min(Vec3::from(*p));
-        max = max.max(Vec3::from(*p));
-    }
-    let tolerance = ((max - min).max_element() * WELD_FRACTION).max(f32::MIN_POSITIVE);
-    let cell = tolerance * 4.0;
-    let key = |p: Vec3| ((p - min) / cell).floor().as_i64vec3();
-    // The first point of every cell, and for every point the next one in its cell.
-    let mut cells: HashMap<glam::I64Vec3, u32, BuildHasherDefault<CellHasher>> =
-        HashMap::with_capacity_and_hasher(input.len() / 2, BuildHasherDefault::default());
-    let mut next: Vec<u32> = Vec::with_capacity(input.len() / 2);
-    let mut positions: Vec<Vec3> = Vec::with_capacity(input.len());
-    let mut remap = Vec::with_capacity(input.len());
-    for p in input {
-        let p = Vec3::from(*p);
-        let (low, high) = (
-            key(p - Vec3::splat(tolerance)),
-            key(p + Vec3::splat(tolerance)),
-        );
-        let mut found = None;
-        'search: for x in low.x..=high.x {
-            for y in low.y..=high.y {
-                for z in low.z..=high.z {
-                    let mut id = cells.get(&glam::I64Vec3::new(x, y, z)).copied();
-                    while let Some(i) = id {
-                        if positions[i as usize].distance_squared(p) <= tolerance * tolerance {
-                            found = id;
-                            break;
-                        }
-                        id = Some(next[i as usize]).filter(|&i| i != NO_FACE);
-                    }
-                    if found.is_some() {
-                        break 'search;
-                    }
-                }
-            }
-        }
-        remap.push(found.unwrap_or_else(|| {
-            let id = positions.len() as u32;
-            positions.push(p);
-            next.push(NO_FACE);
-            let mut last = *cells.entry(key(p)).or_insert(id);
-            while last != id {
-                match next[last as usize] {
-                    NO_FACE => next[last as usize] = id,
-                    other => last = other,
-                }
-            }
-            id
-        }));
-    }
-    (positions, remap)
-}
-
 fn adjacency(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
     // All edges by their lower vertex.
     let edges = || {
@@ -841,6 +761,7 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::weld::tests::weld_reference;
 
     #[test]
     fn a_ray_in_the_plane_of_a_side_meets_the_box() {
@@ -981,52 +902,7 @@ mod tests {
         );
     }
 
-    /// The plain versions that the fast ones must agree with.
-    fn weld_reference(input: &[[f32; 3]]) -> (Vec<Vec3>, Vec<u32>) {
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for p in input {
-            min = min.min(Vec3::from(*p));
-            max = max.max(Vec3::from(*p));
-        }
-        let tolerance = ((max - min).max_element() * WELD_FRACTION).max(f32::MIN_POSITIVE);
-        let cell = tolerance * 4.0;
-        let key = |p: Vec3| ((p - min) / cell).floor().as_i64vec3();
-        let mut cells: HashMap<glam::I64Vec3, Vec<u32>> = HashMap::with_capacity(input.len());
-        let mut positions: Vec<Vec3> = Vec::with_capacity(input.len());
-        let mut remap = Vec::with_capacity(input.len());
-        for p in input {
-            let p = Vec3::from(*p);
-            let (low, high) = (
-                key(p - Vec3::splat(tolerance)),
-                key(p + Vec3::splat(tolerance)),
-            );
-            let mut found = None;
-            'search: for x in low.x..=high.x {
-                for y in low.y..=high.y {
-                    for z in low.z..=high.z {
-                        let Some(ids) = cells.get(&glam::I64Vec3::new(x, y, z)) else {
-                            continue;
-                        };
-                        found = ids.iter().copied().find(|&i| {
-                            positions[i as usize].distance_squared(p) <= tolerance * tolerance
-                        });
-                        if found.is_some() {
-                            break 'search;
-                        }
-                    }
-                }
-            }
-            remap.push(found.unwrap_or_else(|| {
-                let id = positions.len() as u32;
-                positions.push(p);
-                cells.entry(key(p)).or_default().push(id);
-                id
-            }));
-        }
-        (positions, remap)
-    }
-
+    /// The plain version that the fast one must agree with.
     fn adjacency_reference(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
         let mut edges = Vec::with_capacity(triangles.len() * 3);
         for (f, t) in triangles.iter().enumerate() {
