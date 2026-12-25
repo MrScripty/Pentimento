@@ -4,8 +4,8 @@
 
 | File | What it is |
 | --- | --- |
-| `octopus.jpg` | Concept art at the top of the README. The colors and textures come from Pentimento material graphs. The light, caustics, blur and particles were drawn by a separate preview renderer, not by Pentimento, and the picture was graded in Crispen. |
-| `painting.jpg` | An unretouched screenshot of the native CEF editor in the Paint workspace, 1920 × 1080, taken on 2026-12-25 with the same scene: 30 objects and 6.4 million triangles. |
+| `octopus.jpg` | Concept art in the Materials part of the README. The colors and textures come from Pentimento material graphs. The light, caustics, blur and particles were drawn by a separate preview renderer, not by Pentimento, and the picture was graded in Crispen. |
+| `painting.jpg` | The picture at the top of the README: an unretouched screenshot of the native CEF editor in the Paint workspace, 1920 × 1080, taken on 2026-12-25 with the same scene: 30 objects and 6.4 million triangles. |
 | `social.jpg` | The link preview of the repository, 1280 × 640, made from `octopus.jpg`. It is set by hand under Settings, General, Social preview. |
 
 ## Continuous integration capture

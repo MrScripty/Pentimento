@@ -1,45 +1,78 @@
 # Pentimento
 
-**Sculpt it, paint it and light it in one place.** Pentimento is a free 3D art studio for Linux, open source under the permissive [Apache 2.0 license](LICENSE): use it, change it and build on it, also in commercial work.
+**Sculpt, texture, light and render 3D art in one place.** Pentimento is a desktop app for Linux, free and open source under the permissive [Apache 2.0 license](LICENSE).
 
-![An octopus on a mossy rock in a reef, painting blue rings on its own skin, with a crab in front of it](docs/images/octopus.jpg)
+![The Paint workspace with a lit reef scene: an octopus on a mossy rock, with corals, kelp and a crab around it, and brushes, colors and layers in the dock](docs/images/painting.jpg)
 
-*Concept art of our reef scene. Its colors and textures are Pentimento material graphs; the light was drawn in a separate preview renderer and graded afterwards. The same scene in the editor is below.*
+*The reef in the Paint workspace: 30 objects and 6.4 million triangles, textured with procedural materials on layers.*
 
-A *pentimento* is an earlier idea that shows through the finished painting. That is how this editor works: clay, height, materials and paint stay in layers, so you can go back to an earlier decision without starting over.
+The usual route goes through several programs: one to sculpt, one to texture, one to render, with an export at every step. Pentimento keeps it in one scene, where you switch between four modes and nothing has to be exported or baked in between. Sculpt an object that is already painted and its paint and materials come along.
 
-## What you can do
+A *pentimento* is an earlier idea that shows through a finished painting. Here too, earlier decisions stay within reach: paint sits on layers, materials stay editable, and height stays separate from the shape until you bake it in.
 
-### Paint directly on the model
+## Four modes, one scene
 
-![The Paint workspace with the lit reef scene, and brushes, colors and layers around it](docs/images/painting.jpg)
+| Mode | What you do there |
+| --- | --- |
+| **Object** | Arrange the scene, place lights, set up the camera and render |
+| **Paint** | Paint on the model or on a flat canvas, and build materials |
+| **Sculpt** | Shape the surface with brushes, like clay |
+| **Edit mesh** | Model with vertices, edges and faces |
 
-*The reef in the Paint workspace: 30 objects, 6.4 million triangles, procedural materials on layers.*
+### Paint
 
-The brush lies on the surface and follows its curves, so strokes are not stretched on sides that face away from you. Paint color, roughness, metal and height, on layers with masks and 18 blend modes. Smudge, blur, clone, dodge and burn work across texture seams. You can also draw on a flat canvas and project it onto the model.
+The brush lies on the surface and follows its curves, so strokes don't stretch on sides that face away from you and don't break at texture seams.
 
-[How surface painting works](docs/surface_painting.md)
+- Brush, eraser, smudge, blur, sharpen, clone, dodge, burn, fill and gradient, with nine brush tips, pen pressure, a stabilizer and mirroring
+- Color, roughness, metal and height, painted together or one at a time
+- Layers with masks and 18 blend modes, and adjustments such as levels, hue and blur
+- Projection: draw on a flat canvas in front of the model and project it onto the surface
+- No unwrapping needed first: objects without usable texture coordinates get them when you start to paint
 
-### Sculpt with millions of faces
+[How painting works](docs/surface_painting.md)
 
-Clay, crease, grab, snake hook, pinch and more, with masks, symmetry, surface reliefs and pressure. Work on several detail levels, add detail only where the brush goes, or rebuild the surface in even quads that follow guides you draw. The tools are built and measured for objects of five million faces; there is no fixed limit beyond your memory.
+### Materials
 
-[Sculpting tools](docs/sculpt-tools.md)
+Fill a layer with one of twelve built-in materials, such as marble, mossy rock or old copper, then open it as a node graph and change it. 40 kinds of node cover patterns, colors, math and the shape itself: worn edges, dirty creases, hidden corners and thin parts are found on the object rather than painted by hand. Materials follow the shape when you sculpt, and you can turn them into ordinary paint whenever you like.
 
-### Build materials that know the shape
+![An octopus with orange skin and blue rings holds a paintbrush, with a crab and corals around it](docs/images/octopus.jpg)
 
-Start from marble, mossy rock, old copper or one of the other built-in materials, then change it in a node graph. Masks find worn edges, creases, hidden corners and sides that face up. Materials stay live: they follow when you sculpt, and can be turned into ordinary paint at any time. Painted height can shade the surface, move it, or become real geometry.
+*Concept art of the same reef. Its colors and textures are Pentimento material graphs. The light, water and particles were drawn in a separate preview renderer, and the picture was graded afterwards.*
 
-### Model, light and render
+### Sculpt
 
-- **Model** with extrude, inset, bevel, loop cut and knife.
-- **Light** with point, spot, sun and area lights, built-in studios, a sky, or your own HDR panorama.
-- **Render** pictures at any size, with depth of field, bloom or a transparent background.
-- **Import** glTF, OBJ, STL and PLY. **Export** glTF and OBJ, and textures as PNG.
+Twenty brushes, among them clay, crease, grab, snake hook, pinch, scrape and twist, plus a mask brush that protects what you want to keep.
+
+- **Detail where you need it:** let the brush add triangles as you go, or work on several levels and return to the large forms later
+- **Rebuild the surface:** remesh, reduce, mirror, or remesh to quads that follow guide lines you draw on the model
+- **Painted height becomes shape:** show it as shading, move the surface with it, or bake it into the geometry
+- **Large models:** built and measured for objects of five million faces, with no fixed limit beyond your computer's memory
+
+[Sculpting tools](docs/sculpt-tools.md) and [sculpting performance](docs/sculpt-performance.md)
+
+### Model
+
+Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selection. Operations stay adjustable after you apply them, until you start the next one.
+
+### Light and render
+
+- Point, spot, sun and area lights with shadows, soft ones from area lights
+- A sky, built-in studio setups, or your own HDR panorama
+- Exposure, five kinds of tone mapping, depth of field, bloom and ambient occlusion
+- Pictures of up to 8192 pixels a side, with a transparent background if you want one
+
+### Files
+
+| | Formats |
+| --- | --- |
+| Import | glTF, GLB, OBJ, STL, PLY |
+| Export models | GLB, OBJ |
+| Export textures and pictures | PNG |
+| Projects | One `.pentimento` file, in a [documented format](docs/project-format-v4.md) |
 
 ## Try it
 
-You need Linux on x86-64 with a Vulkan-capable graphics card, Rust stable, Node.js 22.12 or newer, and a few [system packages](docs/getting-started.md#prerequisites).
+There are no ready-made downloads yet, so you build it yourself. You need Linux on x86-64, a graphics card with Vulkan, Rust stable, Node.js 22.12 or newer, and a few [system packages](docs/getting-started.md#prerequisites).
 
 ```sh
 git clone https://github.com/MrScripty/Pentimento.git
@@ -49,40 +82,36 @@ cd Pentimento
 ./launcher.sh --run-release --frontend cef
 ```
 
-The first build takes a while: it compiles the engine and fetches the matching browser runtime. [Setup, other builds and troubleshooting](docs/getting-started.md).
+The first build takes a while, because it compiles the engine and fetches the matching browser runtime. [Setup, other builds and troubleshooting](docs/getting-started.md).
 
 ## Where it stands
 
 Pentimento is in active development. Expect rough edges, and keep backups of work you care about.
 
-- Linux x86-64 is the only supported platform. Windows and macOS do not run yet.
-- Imports leave out vertex colors, skeletons, animation and shape keys.
-- Projects are saved as local `.pentimento` files, in a [documented format](docs/project-format-v4.md).
+- Linux on x86-64 is the only supported platform. Windows and macOS don't run yet.
+- There is no animation. Imports leave out skeletons, animation, shape keys and vertex colors.
+- Pictures come from the same real-time renderer as the viewport. There is no path tracer.
 
-The interface comes in four versions that share one engine:
+## Work on the code
+
+The engine is written in Rust on [Bevy](https://bevyengine.org). Four interfaces share it:
 
 | `--frontend` | What it is |
 | --- | --- |
 | `cef` | The main desktop app, with a Svelte interface |
-| `electron` | The same interface with the engine compiled to WebAssembly |
+| `electron` | The same interface, with the engine compiled to WebAssembly |
 | `egui` | An all-Rust interface with the full set of tools. Experimental |
 | `dioxus` | A lighter Rust interface, without the node editor, lights and import |
 
-## Work on the code
-
-```sh
-./launcher.sh --test
-```
-
 | Where | What |
 | --- | --- |
-| [`crates/scene`](crates/scene) | The scene, on the [Bevy](https://bevyengine.org) engine: modes, tools, lights, files |
+| [`crates/scene`](crates/scene) | The scene: modes, tools, lights, files |
 | [`crates/painting`](crates/painting), [`crates/sculpting`](crates/sculpting) | The paint, material and sculpt engines |
-| [`crates/ipc`](crates/ipc) | The messages between engine and interfaces |
+| [`crates/ipc`](crates/ipc) | The messages between the engine and the interfaces |
 | [`ui`](ui) | The Svelte interface |
 
-Good places to start reading: [architecture](docs/adr/ADR-001-active-frontends-and-contract-ownership.md), [workspaces and shortcuts](docs/brush_panels.md), [sculpting performance](docs/sculpt-performance.md) and [live materials](docs/performance/live-materials.md). Keep the committed Cargo and npm lockfiles; the launcher installs from them. Discontinued interfaces live on in [`legacy`](legacy/README.md).
+Run the checks with `./launcher.sh --test`. Good places to start reading are the [architecture](docs/adr/ADR-001-active-frontends-and-contract-ownership.md), [workspaces and shortcuts](docs/brush_panels.md) and [how materials are computed](docs/performance/live-materials.md). Keep the committed Cargo and npm lockfiles; the launcher installs from them. Interfaces that are no longer developed are in [`legacy`](legacy/README.md).
 
 ## License
 
-[Apache 2.0](LICENSE). Vendored libraries and fonts, and [code from other projects](THIRD_PARTY_NOTICES.md), retain their [own licenses and notices](vendor/README.md).
+[Apache 2.0](LICENSE). Vendored libraries and fonts, and [code from other projects](THIRD_PARTY_NOTICES.md), keep their [own licenses and notices](vendor/README.md).
