@@ -286,6 +286,8 @@ struct Casters<'w, 's> {
     materials: Res<'w, Assets<StandardMaterial>>,
     meshes: MessageReader<'w, 's, AssetEvent<Mesh>>,
     images: MessageReader<'w, 's, AssetEvent<Image>>,
+    /// Paint reaches the graphics card without an event.
+    painted: Option<Res<'w, crate::painting_system::DirtyTileUploadBuffer>>,
     /// Counts changes inside of meshes and pictures.
     changes: Local<'s, u64>,
 }
@@ -294,7 +296,10 @@ impl Casters<'_, '_> {
     /// A number that is another one as soon as a shadow can be another one.
     fn sum(&mut self) -> u64 {
         let changed_meshes: Vec<AssetId<Mesh>> = self.meshes.read().filter_map(changed).collect();
-        let changed_images: Vec<AssetId<Image>> = self.images.read().filter_map(changed).collect();
+        let painted = self.painted.iter().flat_map(|p| &p.canvases);
+        let painted = painted.map(|canvas| canvas.image_id);
+        let changed_images = self.images.read().filter_map(changed);
+        let changed_images: Vec<AssetId<Image>> = changed_images.chain(painted).collect();
         let mut sum = 0u64;
         for (entity, mesh, place, visible, layers, material) in &self.objects {
             if !visible.get() || !RenderLayers::default().intersects(layers.unwrap_or_default()) {
@@ -311,10 +316,18 @@ impl Casters<'_, '_> {
                     }
                     let cutoff = match m.alpha_mode {
                         AlphaMode::Mask(cutoff) => cutoff,
-                        _ => -1.0,
+                        _ => 0.0,
                     };
-                    let opacity = m.base_color.alpha();
-                    (picture, cutoff.to_bits(), opacity.to_bits())
+                    let color = m.base_color.to_linear().to_f32_array();
+                    // Where on the surface the holes of the picture are.
+                    let laid = m.uv_transform.to_cols_array();
+                    (
+                        picture,
+                        std::mem::discriminant(&m.alpha_mode),
+                        cutoff.to_bits(),
+                        color.map(f32::to_bits),
+                        laid.map(f32::to_bits),
+                    )
                 });
             let sides = material.map(|m| m.cull_mode.map(|side| side as u32));
             if changed_meshes.contains(&mesh.0.id()) {

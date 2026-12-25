@@ -32,6 +32,8 @@ The rays are the costly part, so their result is kept too: for all that the firs
 
 On a machine that takes more than a twentieth of a second for a frame, some frames leave the shadows as they are while something moves.
 
+What a shadow depends on is summed up in one number: place, shape and visibility of each object, and what its material lets through. Meshes and pictures that change where they are count by the engine's events, and paint by the texels that wait for the graphics card, for which there is no event.
+
 Sources of light that give no light stand at the points, and the engine draws their depth as for every light. Materials get the maps through the binding of the engine's tables for area lights, in a texture that also holds those tables. The shaders of the engine are changed when they are loaded.
 
 ## Alternatives Rejected
