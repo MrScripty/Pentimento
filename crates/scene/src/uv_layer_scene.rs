@@ -85,11 +85,13 @@ pub(crate) fn display_into(
 
 /// What `round` gives for a value that is not negative, without a call for each texel
 /// on processors whose oldest relatives cannot round.
+#[inline]
 pub(crate) fn rounded(v: f32) -> u32 {
     let whole = v as u32;
     whole + u32::from(v - whole as f32 >= 0.5)
 }
 
+#[inline]
 fn display_pixel(pixel: [f32; 4], mut base: [f32; 4], raw: Option<&[u8]>) -> [u8; 4] {
     if let Some(raw) = raw {
         for c in 0..3 {
@@ -169,6 +171,7 @@ impl SrgbTables {
             start,
         }
     }
+    #[inline]
     fn encode(&self, v: f32) -> u8 {
         let bits = v.to_bits();
         if !(v > 0.) || bits < Self::DARKEST {
@@ -186,9 +189,11 @@ impl SrgbTables {
     }
 }
 static SRGB: std::sync::LazyLock<SrgbTables> = std::sync::LazyLock::new(SrgbTables::new);
+#[inline]
 fn srgb_to_linear(v: u8) -> f32 {
     SRGB.linear[v as usize]
 }
+#[inline]
 fn linear_to_srgb(v: f32) -> u8 {
     SRGB.encode(v)
 }

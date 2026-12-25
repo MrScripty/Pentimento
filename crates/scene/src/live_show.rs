@@ -31,7 +31,7 @@ use crate::painting_system::{DirtyTileUploadBuffer, WholeUpload};
 
 /// Texels that a thread draws at a time: few enough to stay in its cache, and as
 /// whoever changes the layers waits until they are read.
-const BAND: usize = 1 << 13;
+const BAND: usize = 1 << 14;
 /// How long a worker waits for the layers after they changed.
 const PATIENCE: Duration = Duration::from_millis(250);
 

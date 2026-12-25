@@ -125,6 +125,7 @@ impl<'a> Below<'a> {
         }
     }
     /// Painted relief on top of the object's own at a texel.
+    #[inline]
     fn with(&self, painted: Vec3, (x, y): (u32, u32), (width, height): (u32, u32)) -> Vec3 {
         let Some((data, w, h)) = self.texture else {
             return painted;
@@ -148,6 +149,7 @@ impl<'a> Below<'a> {
 }
 
 /// Ten bits for each direction: eight show as steps on polished curves.
+#[inline]
 fn encoded(normal: Vec3) -> [u8; 4] {
     let bits = |v: f32| crate::uv_layer_scene::rounded((v * 0.5 + 0.5).clamp(0.0, 1.0) * 1023.0);
     (bits(normal.x) | bits(normal.y) << 10 | bits(normal.z) << 20 | 3 << 30).to_le_bytes()
