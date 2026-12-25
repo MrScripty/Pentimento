@@ -539,15 +539,19 @@ impl Marks {
         all.extend(self.iter());
         all
     }
-    /// Numbers in only one of two sets.
-    pub fn differing(&self, other: &Self) -> Vec<u32> {
+    /// Numbers in only one of two sets, unless there are more than `most`.
+    pub fn differing(&self, other: &Self, most: usize) -> Option<Vec<u32>> {
         if self.limit != other.limit {
             let limit = self.limit.max(other.limit);
-            return self.with_limit(limit).differing(&other.with_limit(limit));
+            return self
+                .with_limit(limit)
+                .differing(&other.with_limit(limit), most);
         }
         let words = self.words.apart(&other.words).flatten();
         let words = words.map(|i| i as u32);
-        ones(words.map(|i| (i, self.words[i] ^ other.words[i]))).collect()
+        let numbers = ones(words.map(|i| (i, self.words[i] ^ other.words[i])));
+        let numbers: Vec<u32> = numbers.take(most.saturating_add(1)).collect();
+        (numbers.len() <= most).then_some(numbers)
     }
     /// The same numbers with another limit above all of them.
     pub fn with_limit(&self, limit: usize) -> Self {
@@ -670,7 +674,8 @@ mod tests {
         let mut other = marks.clone();
         other.set(64, false);
         other.set(65, true);
-        assert_eq!(marks.differing(&other), [64, 65]);
+        assert_eq!(marks.differing(&other, 2).unwrap(), [64, 65]);
+        assert!(marks.differing(&other, 1).is_none());
         assert_eq!(Marks::all(70).count(), 70);
         assert_eq!(Marks::of(130, |i| i % 2 == 0).count(), 65);
         assert_eq!(marks.with_limit(400_000).count(), 5);

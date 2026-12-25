@@ -10,6 +10,7 @@ use crate::surface_mesh::weld;
 use crate::threads;
 use glam::{DVec2, DVec3, Vec2, Vec3};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Attributes of a triangle list. `normals` and `uvs` may be empty.
 #[derive(Clone, Copy)]
@@ -108,6 +109,10 @@ struct Soup<'a> {
     tolerance: Vec<f64>,
     hard: Vec<bool>,
     flat_shaded: Vec<bool>,
+    /// The edge after a corner shows nothing: no bend, crease or seam.
+    hidden: Vec<bool>,
+    /// Triangles that are part of a pair. Threads never ask for the same one.
+    paired: Vec<AtomicBool>,
 }
 
 impl<'a> Soup<'a> {
@@ -150,13 +155,17 @@ impl<'a> Soup<'a> {
             mesh.face_range(face)
                 .all(|c| shown(c).is_some_and(|n| n.distance(normal) < SAME_NORMAL))
         });
-        Self {
+        let mut soup = Self {
             topology,
             normals,
             tolerance,
             hard,
             flat_shaded,
-        }
+            hidden: Vec::new(),
+            paired: (0..faces).map(|_| AtomicBool::new(false)).collect(),
+        };
+        soup.hidden = each(mesh.corner_slots(), |corner| soup.is_hidden(corner));
+        soup
     }
 
     fn is_flat_between(&self, a: u32, b: u32) -> bool {
@@ -165,37 +174,48 @@ impl<'a> Soup<'a> {
             && self.normals[a as usize] != DVec3::ZERO
     }
 
-    /// The corner across an edge that shows nothing: no bend, crease or seam.
-    fn beyond(&self, corner: u32) -> Option<u32> {
+    fn is_hidden(&self, corner: u32) -> bool {
         let topology = self.topology;
-        let twin = topology.twin(corner)?;
-        let same_uv = |a: u32, b: u32| {
-            topology
-                .corner(a)
-                .uv
-                .distance_squared(topology.corner(b).uv)
-                <= 1.0e-12
+        // Some numbers belong to no corner.
+        let twin = topology.is_used(corner).then(|| topology.twin(corner));
+        let Some(twin) = twin.flatten() else {
+            return false;
         };
-        (!self.hard[topology.edge_of(corner) as usize]
+        let same_uv = |a: u32, b: u32| {
+            let [a, b] = [a, b].map(|corner| topology.corner(corner).uv);
+            a.distance_squared(b) <= 1.0e-12
+        };
+        !self.hard[topology.edge_of(corner) as usize]
             && self.is_flat_between(topology.face_of(corner), topology.face_of(twin))
             && same_uv(corner, topology.next(twin))
-            && same_uv(topology.next(corner), twin))
-        .then_some(twin)
+            && same_uv(topology.next(corner), twin)
+    }
+
+    /// The corner across an edge that shows nothing.
+    fn beyond(&self, corner: u32) -> Option<u32> {
+        let twin = self.hidden[corner as usize].then(|| self.topology.twin(corner));
+        twin.flatten()
     }
 
     fn join(&self) -> Builder {
+        /// Triangles of the regions that a thread works on at a time.
+        const SHARE: usize = 1 << 16;
         let faces = self.topology.mesh.face_count();
         let mut region = vec![u32::MAX; faces];
-        let mut out = Found::default();
-        let mut members = Vec::new();
+        // The triangles of all regions, one region after the other, and where a thread
+        // begins.
+        let mut members: Vec<u32> = Vec::with_capacity(faces);
+        let mut shares = vec![0];
         for seed in 0..faces as u32 {
             if region[seed as usize] != u32::MAX {
                 continue;
             }
-            members.clear();
+            let mut next = members.len();
+            if next >= shares.last().expect("the first share") + SHARE {
+                shares.push(next);
+            }
             members.push(seed);
             region[seed as usize] = seed;
-            let mut next = 0;
             while let Some(&face) = members.get(next) {
                 next += 1;
                 for corner in self.topology.mesh.face_range(face) {
@@ -210,16 +230,34 @@ impl<'a> Soup<'a> {
                     }
                 }
             }
-            if !self.outline(&members, &region, &mut out) {
-                self.pair(&members, &region, &mut out);
-            }
         }
-        // Faces stay near the triangles they came from, which keeps them together
-        // in memory.
-        let Found { mut faces, corners } = out;
-        faces.sort_by_key(|(first, ..)| *first);
+        shares.push(faces);
+        let threads = threads::for_work(faces, SHARE);
+        let parts = threads::in_order(threads, shares.len() - 1, |share| {
+            let mut out = Found::default();
+            let members = &members[shares[share]..shares[share + 1]];
+            let of = |face: &u32| region[*face as usize];
+            for members in members.chunk_by(|a, b| of(a) == of(b)) {
+                if !self.outline(members, &region, &mut out) {
+                    self.pair(members, &region, &mut out);
+                }
+            }
+            // Faces stay near the triangles they came from, which keeps them together
+            // in memory.
+            out.faces.sort_unstable_by_key(|(first, ..)| *first);
+            out
+        });
+        let mut faces: Vec<(u32, u32, u32)> = Vec::new();
+        for (part, found) in parts.iter().enumerate() {
+            let all = found.faces.iter().enumerate();
+            faces.extend(all.map(|(i, (first, ..))| (*first, part as u32, i as u32)));
+        }
+        // The parts are sorted already, which this makes use of.
+        faces.sort();
         let mut builder = Builder::new(faces.len());
-        for (_, start, end, smooth) in faces {
+        for (_, part, i) in faces {
+            let Found { faces, corners } = &parts[part as usize];
+            let (_, start, end, smooth) = faces[i as usize];
             builder.face(&corners[start as usize..end as usize], smooth);
         }
         builder
@@ -360,18 +398,20 @@ impl<'a> Soup<'a> {
                 .total_cmp(&rough(b.0))
                 .then_with(|| near(a).cmp(&near(b)))
         });
-        let mut used = std::collections::HashSet::new();
+        let is_paired = |face: u32| self.paired[face as usize].load(Ordering::Relaxed);
         for (_, corner, twin) in choices {
             let (a, b) = (topology.face_of(corner), topology.face_of(twin));
-            if used.contains(&a) || used.contains(&b) {
+            if is_paired(a) || is_paired(b) {
                 continue;
             }
-            used.extend([a, b]);
+            for face in [a, b] {
+                self.paired[face as usize].store(true, Ordering::Relaxed);
+            }
             let corners = self.around(corner, twin);
             let corners = corners.iter().map(|c| self.corner_out(*c));
             out.face(a.min(b), corners, self.smooth(a) || self.smooth(b));
         }
-        for &face in members.iter().filter(|f| !used.contains(*f)) {
+        for &face in members.iter().filter(|face| !is_paired(**face)) {
             let corners = topology.mesh.face_range(face);
             let corners = corners.map(|c| self.corner_out(c));
             out.face(face, corners, self.smooth(face));

@@ -478,6 +478,11 @@ impl PolyMesh {
     pub fn is_far_from(&self, other: &Self) -> bool {
         self.face_slots() > 4096 && self.pages_apart(other) * 3 > self.pages()
     }
+    /// A good part of all vertices has another place than in `other`.
+    pub fn is_mostly_moved_from(&self, other: &Self) -> bool {
+        self.face_slots() > 4096
+            && self.positions.apart(&other.positions).count() * 4 > self.positions.page_count()
+    }
     fn pages(&self) -> usize {
         self.positions.page_count() + self.heads.page_count() + self.corners.page_count()
     }

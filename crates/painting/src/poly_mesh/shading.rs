@@ -6,6 +6,7 @@ use super::triangulate::triangulate;
 use crate::threads;
 use glam::{Vec2, Vec3};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// Triangles for a part of a mesh.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,29 +17,69 @@ pub struct RenderMesh {
     pub indices: Vec<u32>,
 }
 
-/// Area normals of the faces that were asked for last. Neighbours ask for the same
-/// ones again and again.
+/// A small table of what was worked out last, by number.
+struct Recent(Vec<(u32, Vec3)>);
+
+impl Recent {
+    const BITS: u32 = 14;
+
+    fn new() -> Self {
+        Self(vec![(u32::MAX, Vec3::ZERO); 1 << Self::BITS])
+    }
+    fn place(&mut self, number: u32) -> &mut (u32, Vec3) {
+        &mut self.0[(number.wrapping_mul(0x9e37_79b9) >> (32 - Self::BITS)) as usize]
+    }
+}
+
+/// Normals that neighbours ask for again and again.
 struct Normals<'a> {
     topology: Topology<'a>,
-    known: Vec<(u32, Vec3)>,
+    /// Unit normals of faces, or zero without an area.
+    faces: Recent,
+    /// Normals at corners of smooth faces, or zero if they cancel out.
+    corners: Recent,
+    fan: Vec<u32>,
 }
 
 impl<'a> Normals<'a> {
-    const BITS: u32 = 13;
-
     fn new(topology: Topology<'a>) -> Self {
         Self {
             topology,
-            known: vec![(u32::MAX, Vec3::ZERO); 1 << Self::BITS],
+            faces: Recent::new(),
+            corners: Recent::new(),
+            fan: Vec::new(),
         }
     }
     fn of(&mut self, face: u32) -> Vec3 {
-        let place = face.wrapping_mul(0x9e37_79b9) >> (32 - Self::BITS);
-        let place = &mut self.known[place as usize];
+        let place = self.faces.place(face);
         if place.0 != face {
-            *place = (face, self.topology.mesh.area_normal(face));
+            let normal = self.topology.mesh.area_normal(face);
+            *place = (face, normal.normalize_or_zero());
         }
         place.1
+    }
+}
+
+/// Quick hashing of a few numbers. Nobody chooses them to collide.
+#[derive(Default)]
+struct Mix(u64);
+
+impl Hasher for Mix {
+    fn write(&mut self, bytes: &[u8]) {
+        for bytes in bytes.chunks(4) {
+            let mut word = [0; 4];
+            word[..bytes.len()].copy_from_slice(bytes);
+            self.write_u32(u32::from_le_bytes(word));
+        }
+    }
+    fn write_u32(&mut self, word: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(word)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_usize(&mut self, _: usize) {
+        // Lengths, which are always the same here.
+    }
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
     }
 }
 
@@ -50,17 +91,34 @@ fn weighted(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3 {
     let from = topology.point(topology.previous(corner)) - at;
     let angle = to.angle_between(from);
     let weight = if angle.is_finite() { angle } else { 0.0 };
-    normals.of(topology.face_of(corner)).normalize_or_zero() * weight
+    normals.of(topology.face_of(corner)) * weight
 }
 
 /// Normal shown at a corner. It is shared by the faces around the vertex up to the
 /// nearest crease.
 fn corner_normal(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3 {
     let face = topology.face_of(corner);
-    let own = normals.of(face).normalize_or(Vec3::Y);
+    let own = match normals.of(face) {
+        Vec3::ZERO => Vec3::Y,
+        normal => normal,
+    };
     if !topology.mesh.smooth(face) {
         return own;
     }
+    let known = *normals.corners.place(corner);
+    let shared = match known.0 == corner {
+        true => known.1,
+        false => shared_normal(topology, normals, corner),
+    };
+    match shared {
+        Vec3::ZERO => own,
+        shared => shared,
+    }
+}
+
+/// The normal that a corner shares with those around it, or zero if there is none.
+/// It is noted for all of them.
+fn shared_normal(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3 {
     let limit = topology.vertex_corners(topology.vertex(corner)).len();
     // Every corner of the group must add up in the same order to get the same bits,
     // or the renderer could not share the vertex. Begin at the most clockwise one.
@@ -90,6 +148,9 @@ fn corner_normal(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3
             first = first.min(at);
         }
     }
+    let mut fan = std::mem::take(&mut normals.fan);
+    fan.clear();
+    fan.push(first);
     let mut sum = weighted(topology, normals, first);
     let mut at = first;
     for _ in 1..limit {
@@ -100,9 +161,15 @@ fn corner_normal(topology: Topology, normals: &mut Normals, corner: u32) -> Vec3
             break;
         };
         at = left;
+        fan.push(at);
         sum += weighted(topology, normals, at);
     }
-    sum.try_normalize().unwrap_or(own)
+    let normal = sum.normalize_or_zero();
+    for corner in &fan {
+        *normals.corners.place(*corner) = (*corner, normal);
+    }
+    normals.fan = fan;
+    normal
 }
 
 /// Triangles of some faces in their order. Corners that look the same share a vertex.
@@ -110,7 +177,8 @@ pub fn render_faces(topology: Topology, faces: impl Iterator<Item = u32>) -> Ren
     let mesh = topology.mesh;
     let normals = &mut Normals::new(topology);
     let mut out = RenderMesh::default();
-    let mut shared: HashMap<(u32, [u32; 2], [u32; 3]), u32> = HashMap::new();
+    type Look = (u32, [u32; 2], [u32; 3]);
+    let mut shared: HashMap<Look, u32, BuildHasherDefault<Mix>> = HashMap::default();
     let (mut points, mut triangles, mut corners) = (Vec::new(), Vec::new(), Vec::new());
     for face in faces {
         points.clear();
