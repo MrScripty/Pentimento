@@ -58,6 +58,9 @@ The engine has no name for the places before transparent objects and before tone
 - Transparent objects show the glow of lights in the medium before them, but no shafts.
 - Point and spot lights light the medium only while it shows shafts, and area lights never do.
 
+## Measured
+At 1920 by 1080 on a GeForce RTX 5090 for laptops, with one directional light, caustics and 24,000 particles: 0.04 ms without shafts and 0.16 ms with them, 0.20 ms and 0.30 ms with four samples for each pixel, and 0.02 ms for the particles. Nothing is drawn while it is off. `the_time_that_water_takes` prints these.
+
 ## Revisit Triggers
 - Bevy's volumetric fog reads patterns of lights and has a density for each colour.
 - Bevy names the places before transparent objects and after the lens.
