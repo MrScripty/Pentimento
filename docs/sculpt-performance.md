@@ -107,6 +107,37 @@ The heights of the fifth level over the lowest take 454. The process never held 
 2.2 GB, of which the history had up to 1.9 GB. A changed surface of this size takes up to
 590 MB there, so its limit of 2 GB keeps only a few such steps.
 
+## Painted height
+
+    cargo test -p pentimento-scene --lib \
+      --features wireframe,sculpting,mesh_painting,mesh_editing,atmosphere \
+      -- --ignored --nocapture benchmark_painted_height
+
+Measured on 2026-12-24 at load 15, with no compiler running, in the development profile, which
+optimizes the painting and sculpting crates fully and this one mostly. One run on a sphere of
+4,995,224 faces with a 4096 x 4096 texture. The whole editor runs without a window, so uploading
+and drawing are not included. "Longest" is the longest single frame, "All" the time until the
+result is there.
+
+| Step | All | Longest |
+| --- | --- | --- |
+| Displace the surface | 1,310 | 205 |
+| Change the amount | 303 | 264 |
+| A dab of height, as light and shade (median of 13) | 42 | 165 |
+| A dab of height, displaced (median of 20 and 17) | 33, 41 | 262, 267 |
+| Undo that stroke, displaced | 250 | 118 |
+| Enter Sculpt, displaced | 1,154 | 1,047 |
+| A dab of sculpting, with the height shown | 70 to 80 | 80 |
+| A dab of sculpting, without it | 68 to 73 | 73 |
+| Bake the height, as it is | 1,174 | 196 |
+| Undo the bake | 1,532 | 299 |
+| Bake it while sculpting | 509 | 329 |
+| Undo that bake | 500 | 499 |
+
+Frames of Sculpt in which nothing happens take 0.1. Pressing the brush takes 600 to 700 with this
+texture, whether displaced or not, and leaving Sculpt 4,303 with a longest frame of 3,094. The
+process never held more than 5.0 GB.
+
 ## Everything around a stroke
 
 | Step | Time |

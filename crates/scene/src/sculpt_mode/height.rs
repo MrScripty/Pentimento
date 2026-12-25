@@ -94,7 +94,9 @@ impl SculptHeight {
         self.working = Some(Mutex::new(receiver));
     }
 
-    fn receive(&mut self, images: &mut Assets<Image>) {
+    /// `images` is only touched when there is a new one. Otherwise the paint would be
+    /// compared with what is shown in every frame.
+    fn receive(&mut self, images: &mut ResMut<Assets<Image>>) {
         let Some(working) = &self.working else {
             return;
         };
