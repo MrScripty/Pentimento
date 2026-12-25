@@ -3,6 +3,7 @@ use crate::{
     egui,
     state::{EguiUiRuntime, EguiUiSnapshot},
 };
+use pentimento_frontend_core::files::FileOperation;
 use pentimento_ipc::{ProjectCommand, UiToBevy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,11 +13,11 @@ pub(crate) enum Operation {
     Open,
 }
 impl Operation {
-    fn receipt_slot(self) -> usize {
+    fn shared(self) -> FileOperation {
         match self {
-            Self::New => 0,
-            Self::Save => 1,
-            Self::Open => 2,
+            Self::New => FileOperation::New,
+            Self::Save => FileOperation::Save,
+            Self::Open => FileOperation::Open,
         }
     }
 
@@ -114,7 +115,7 @@ pub(crate) fn show(
         return;
     };
     if dialog.pending {
-        if let Some(receipt) = &snapshot.project_receipts[dialog.operation.receipt_slot()] {
+        if let Some(receipt) = snapshot.project_receipts.get(&dialog.operation.shared()) {
             if receipt.sequence > dialog.receipt_sequence
                 && receipt.operation == dialog.operation.label()
             {

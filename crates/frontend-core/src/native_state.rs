@@ -1,9 +1,34 @@
+use crate::{files::FileOperation, live_layers::LiveLayers};
 use pentimento_ipc::{
-    BevyToUi, BrushPreview, ColorSampleSource, EditMode, LayerInfo, MaterialInfo, MeshEditTool,
-    MeshSelectionMode, ModelingState, PaintBrushPresetInfo, PaintBrushSettings, PaintTarget,
-    PaintTargetState, SculptBrushSettings, SculptMeshInfo, UvLayerPaintTarget,
+    BevyToUi, BlendModeInfo, BrushPreview, ColorSampleSource, EditMode, FileChoice, LayerInfo,
+    LookState, MeshEditTool, MeshSelectionMode, ModelToolInfo, ModelingState, PaintBrushPresetInfo,
+    PaintBrushSettings, PaintFillAreaInfo, PaintTarget, PaintTargetState, PaintTipInfo,
+    PaintToolInfo, SculptAlphaInfo, SculptBrushSettings, SculptMeshInfo, SculptToolInfo,
+    SurfaceMaskInfo, UvLayerPaintTarget,
 };
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// A refusal in mesh edit mode comes with a report of its own; only a later one says
+/// that work went on.
+const MODELING_REFUSAL: Duration = Duration::from_millis(500);
+
+/// Every tool and choice that this build of the renderer has.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NativeToolCatalog {
+    pub sculpt_tools: Vec<SculptToolInfo>,
+    pub sculpt_alphas: Vec<SculptAlphaInfo>,
+    pub paint_tools: Vec<PaintToolInfo>,
+    pub paint_tips: Vec<PaintTipInfo>,
+    pub blend_modes: Vec<BlendModeInfo>,
+    pub fill_areas: Vec<PaintFillAreaInfo>,
+    pub surface_masks: Vec<SurfaceMaskInfo>,
+    pub texture_sizes: Vec<u32>,
+    pub model_tools: Vec<ModelToolInfo>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NativePaintState {
@@ -131,16 +156,25 @@ pub struct NativeUiState {
     pub sculpt_history: NativeSculptHistory,
     pub sculpt_mesh: Option<SculptMeshInfo>,
     pub brush_previews: NativeBrushPreviews,
-    /// What a new layer can be filled with.
-    pub materials: Vec<MaterialInfo>,
+    pub catalog: Arc<NativeToolCatalog>,
+    /// Layers that fill themselves, their graphs and masks.
+    pub live: LiveLayers,
+    /// Lights, surroundings, camera and materials; none until the renderer reports them.
+    pub look: Option<LookState>,
     pub saved_brushes: NativeSavedBrushState,
     pub color_sampling: NativeColorSampling,
     pub live_projection: bool,
     pub project: NativeProjectState,
     pub project_receipt: Option<NativeProjectReceipt>,
-    /// One latest receipt per supported operation; a different operation cannot hide completion.
-    pub project_receipts: [Option<NativeProjectReceipt>; 3],
+    /// The latest receipt of each operation; another one cannot hide its end.
+    pub project_receipts: HashMap<FileOperation, NativeProjectReceipt>,
+    /// The latest answer of the file chooser, and how many there were.
+    pub file_choice: Option<(u64, FileChoice)>,
+    /// Frames per second and milliseconds of one.
+    pub render_stats: Option<[f32; 2]>,
     pub error: Option<String>,
+    /// When the error is a refusal in mesh edit mode.
+    modeling_error: Option<Instant>,
 }
 
 impl Default for NativeUiState {
@@ -166,14 +200,19 @@ impl Default for NativeUiState {
             sculpt_history: NativeSculptHistory::default(),
             sculpt_mesh: None,
             brush_previews: NativeBrushPreviews::default(),
-            materials: Vec::new(),
+            catalog: Arc::default(),
+            live: LiveLayers::default(),
+            look: None,
             saved_brushes: NativeSavedBrushState::default(),
             color_sampling: NativeColorSampling::default(),
             live_projection: false,
             project: NativeProjectState::default(),
             project_receipt: None,
-            project_receipts: [None, None, None],
+            project_receipts: HashMap::new(),
+            file_choice: None,
+            render_stats: None,
             error: None,
+            modeling_error: None,
         }
     }
 }
@@ -187,6 +226,9 @@ impl NativeUiState {
 
 /// Apply a backend-originated message to the shared native frontend snapshot.
 pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
+    if state.live.receive(message) {
+        return;
+    }
     match message {
         BevyToUi::DepthViewState {
             available,
@@ -221,6 +263,9 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             state.mesh_edit_active = *active;
             state.mesh_selection_mode = *selection_mode;
             state.mesh_edit_tool = *tool;
+            if !active {
+                state.modeling = ModelingState::default();
+            }
         }
         BevyToUi::MeshEditSelectionChanged {
             vertex_count,
@@ -233,6 +278,11 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
         }
         BevyToUi::ModelingStateChanged(modeling) => {
             state.modeling = modeling.clone();
+            let over = |since: Instant| since.elapsed() > MODELING_REFUSAL;
+            if state.modeling_error.is_some_and(over) {
+                state.modeling_error = None;
+                state.error = None;
+            }
         }
         BevyToUi::CloseMenus => {
             state.show_add_menu = false;
@@ -283,7 +333,37 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
                 saved: NativeBrushPreviews::decode(size, saved),
             };
         }
-        BevyToUi::MaterialCatalog { materials, .. } => state.materials = materials.clone(),
+        BevyToUi::ToolCatalog {
+            sculpt_tools,
+            sculpt_alphas,
+            paint_tools,
+            paint_tips,
+            blend_modes,
+            fill_areas,
+            surface_masks,
+            texture_sizes,
+            model_tools,
+        } => {
+            state.catalog = Arc::new(NativeToolCatalog {
+                sculpt_tools: sculpt_tools.clone(),
+                sculpt_alphas: sculpt_alphas.clone(),
+                paint_tools: paint_tools.clone(),
+                paint_tips: paint_tips.clone(),
+                blend_modes: blend_modes.clone(),
+                fill_areas: fill_areas.clone(),
+                surface_masks: surface_masks.clone(),
+                texture_sizes: texture_sizes.clone(),
+                model_tools: model_tools.clone(),
+            });
+        }
+        BevyToUi::LookStateChanged(look) => state.look = Some((**look).clone()),
+        BevyToUi::FileChosen(choice) => {
+            let before = state.file_choice.as_ref().map_or(0, |(count, _)| *count);
+            state.file_choice = Some((before + 1, choice.clone()));
+        }
+        BevyToUi::RenderStats {
+            fps, frame_time_ms, ..
+        } => state.render_stats = Some([*fps, *frame_time_ms]),
         BevyToUi::SculptHistoryChanged {
             undo_strokes,
             redo_strokes,
@@ -356,23 +436,24 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
                 .project_receipt
                 .as_ref()
                 .map_or(1, |r| r.sequence.saturating_add(1));
-            state.project_receipt = Some(NativeProjectReceipt {
+            let receipt = NativeProjectReceipt {
                 sequence,
                 operation: operation.clone(),
                 success: *success,
                 message: message.clone(),
-            });
-            let slot = match operation.as_str() {
-                "New" => Some(0),
-                "Save" => Some(1),
-                "Open" => Some(2),
-                _ => None,
             };
-            if let Some(slot) = slot {
-                state.project_receipts[slot] = state.project_receipt.clone();
+            if let Some(operation) = FileOperation::named(operation) {
+                state.project_receipts.insert(operation, receipt.clone());
+            }
+            state.project_receipt = Some(receipt);
+            if *success {
+                state.error = None;
             }
         }
-        BevyToUi::Error { message, .. } => state.error = Some(message.clone()),
+        BevyToUi::Error { message, code } => {
+            state.error = Some(message.clone());
+            state.modeling_error = (code == "mesh_edit").then(Instant::now);
+        }
         _ => {}
     }
 }
@@ -458,6 +539,44 @@ mod error_tests {
         refuse(&mut state, "could not save");
         apply_native_ui_message(&mut state, &paint_state(None));
         assert_eq!(state.error.as_deref(), Some("could not save"));
+    }
+
+    #[test]
+    fn a_modeling_refusal_outlives_its_own_report_but_not_the_next_step() {
+        let mut state = NativeUiState::default();
+        apply_native_ui_message(
+            &mut state,
+            &BevyToUi::Error {
+                code: "mesh_edit".into(),
+                message: "nothing to bridge".into(),
+            },
+        );
+        let report = BevyToUi::ModelingStateChanged(ModelingState::default());
+        apply_native_ui_message(&mut state, &report);
+        assert!(state.error.is_some(), "the report that comes with it");
+        state.modeling_error = Instant::now().checked_sub(MODELING_REFUSAL * 2);
+        apply_native_ui_message(&mut state, &report);
+        assert_eq!(state.error, None);
+    }
+
+    #[test]
+    fn each_file_operation_keeps_its_own_end() {
+        let mut state = NativeUiState::default();
+        refuse(&mut state, "could not save");
+        for (operation, success) in [("Import", false), ("Render", true), ("Bake", true)] {
+            apply_native_ui_message(
+                &mut state,
+                &BevyToUi::ProjectOperationFinished {
+                    operation: operation.into(),
+                    success,
+                    message: "done".into(),
+                },
+            );
+        }
+        assert_eq!(state.error, None, "something worked since");
+        assert_eq!(state.project_receipts.len(), 2);
+        assert_eq!(state.project_receipts[&FileOperation::Import].sequence, 1);
+        assert_eq!(state.project_receipt.unwrap().sequence, 3);
     }
 
     #[test]

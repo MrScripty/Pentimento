@@ -62,11 +62,11 @@ pub(crate) fn show(
         if ui.button("New layer").clicked() {
             paint(commands, add_layer(on_object));
         }
-        if on_object && !snapshot.materials.is_empty() {
+        if on_object && !snapshot.live.materials.is_empty() {
             egui::ComboBox::from_id_salt("new material layer")
                 .selected_text("New material layer")
                 .show_ui(ui, |ui| {
-                    for material in &snapshot.materials {
+                    for material in &snapshot.live.materials {
                         let entry = ui.selectable_label(false, &material.label);
                         if entry.on_hover_text(&material.hint).clicked() {
                             paint(commands, add_material(&material.key));

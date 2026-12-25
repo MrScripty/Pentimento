@@ -2,10 +2,20 @@
 //!
 //! Defines the `CompositeBackend` trait that abstracts over different UI rendering backends.
 
+pub mod adjustments;
 pub mod cef_keyboard;
 pub mod cef_mouse;
+pub mod colors;
+pub mod files;
+pub mod graph_layout;
 mod layers;
+pub mod live_layers;
+pub mod look;
+pub mod material_graph;
+pub mod modeling;
 mod native_state;
+pub mod numbers;
+pub mod pictures;
 
 use std::sync::Arc;
 
@@ -17,7 +27,7 @@ pub use layers::{
 pub use native_state::{
     apply_native_ui_message, NativeBrushPreviews, NativeColorSampling, NativePaintState,
     NativeProjectReceipt, NativeProjectState, NativeSavedBrushState, NativeSculptHistory,
-    NativeUiState,
+    NativeToolCatalog, NativeUiState,
 };
 
 /// Result of capturing the UI framebuffer
