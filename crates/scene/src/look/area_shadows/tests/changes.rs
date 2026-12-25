@@ -8,6 +8,8 @@ impl Studio {
     pub(super) fn compare(&mut self, scene: &Scene, name: &str, mean: f32, most: f32) {
         let rays = by_rays(scene, self.size);
         let drawn = self.arriving();
+        // Whatever changes next must find the shadows at rest.
+        self.rest();
         let found = differences(&drawn, &rays);
         println!("{name}: {found:?}");
         let apart = drawn.iter().zip(&rays).map(|(a, b)| (a - b).abs() * 4.0);

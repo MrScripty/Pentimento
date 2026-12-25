@@ -681,6 +681,58 @@ mod plan_tests {
     }
 
     #[test]
+    fn paint_counts_only_where_it_can_close_a_hole() {
+        use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
+        let mut world = World::new();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Messages<AssetEvent<Mesh>>>();
+        world.init_resource::<Messages<AssetEvent<Image>>>();
+        world.init_resource::<DirtyTileUploadBuffer>();
+        let picture = world.resource_mut::<Assets<Image>>().add(Image::default());
+        let paint = StandardMaterial {
+            base_color_texture: Some(picture.clone()),
+            alpha_mode: AlphaMode::Mask(0.5),
+            ..default()
+        };
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let paint = materials.add(paint);
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::default());
+        world.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(paint.clone()),
+            InheritedVisibility::VISIBLE,
+        ));
+        let mut casters = bevy::ecs::system::SystemState::<Casters>::new(&mut world);
+        let mut sum = |world: &mut World| casters.get_mut(world).unwrap().sum();
+        let stroke = |world: &mut World| {
+            let tile = DirtyTileUpload {
+                offset: (0, 0),
+                size: (1, 1),
+                data: [255; 4].into(),
+            };
+            let mut uploads = world.resource_mut::<DirtyTileUploadBuffer>();
+            uploads.merge(picture.id(), vec![tile]);
+        };
+        let before = sum(&mut world);
+        assert_eq!(sum(&mut world), before);
+        stroke(&mut world);
+        let after = sum(&mut world);
+        assert_ne!(after, before);
+        world
+            .resource_mut::<DirtyTileUploadBuffer>()
+            .canvases
+            .clear();
+        assert_eq!(sum(&mut world), after, "it is on the graphics card");
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        materials.get_mut(&paint).unwrap().alpha_mode = AlphaMode::Opaque;
+        let solid = sum(&mut world);
+        stroke(&mut world);
+        assert_eq!(sum(&mut world), solid);
+    }
+
+    #[test]
     fn a_picture_waits_for_shadows_of_its_own() {
         let mut planner = Planner::default();
         planner.follow(&lights(1), 1, false);

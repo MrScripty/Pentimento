@@ -168,7 +168,8 @@ fn sculpted_objects_cast_the_shadow_of_what_was_sculpted() {
     ] {
         send(&mut studio.app, UiToBevy::SculptCommand(command));
     }
-    let out = Vec3::new(1.0, 1.0, 0.3).normalize();
+    // Across the way of the light, so that the shadow gets longer.
+    let out = Vec3::new(-0.7, 0.1, 0.9).normalize();
     let start = Vec3::new(0.7, 0.5, 0.2) + out * 0.5;
     let stroke = |studio: &mut Studio, event: SculptEvent| {
         studio.app.world_mut().write_message(event);
@@ -183,7 +184,7 @@ fn sculpted_objects_cast_the_shadow_of_what_was_sculpted() {
     };
     stroke(&mut studio, begin);
     for step in 1..=8 {
-        let world_pos = start + Vec3::new(0.5, 0.6, 0.2) * step as f32 / 8.0;
+        let world_pos = start + Vec3::new(-0.3, 0.1, 0.6) * step as f32 / 8.0;
         let next = SculptEvent::StrokeMove {
             world_pos,
             normal,
@@ -199,7 +200,9 @@ fn sculpted_objects_cast_the_shadow_of_what_was_sculpted() {
     let same = after.iter().filter(|chunk| before.contains(chunk)).count();
     println!("{same} of {} chunks are the same", after.len());
     assert!(same > 0 && same < after.len());
-    assert!(changes::differing(&whole, &pulled) > 1000);
+    let changed = changes::differing(&whole, &pulled);
+    println!("sculpt-stroke: {changed} pixels are others");
+    assert!(changed > 1000);
     scene.shapes[BALL] = faces(&after);
     studio.compare(&scene, "sculpt-stroke", 0.003, 0.055);
 
