@@ -5,10 +5,12 @@
 //! installs the result as one undo step.
 
 mod decimate;
+mod deviation;
 mod filter;
 pub(crate) mod flow;
 #[cfg(feature = "bevy")]
 mod height;
+mod nearest;
 mod remesh;
 mod subdivide;
 mod symmetrize;
@@ -24,6 +26,29 @@ use crate::trimesh::{NONE, TriMesh};
 use crate::types::ChunkConfig;
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Tells a running operation that nobody wants its result any more.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), OperationError> {
+        match self.is_cancelled() {
+            true => Err(OperationError::Cancelled),
+            false => Ok(()),
+        }
+    }
+}
 
 /// Most faces of a surface. The corners of more could not be numbered with 32 bits.
 /// Long before that the memory decides, see [`room_for`].
@@ -129,6 +154,8 @@ pub enum OperationError {
     NotHighest,
     #[error("The surface could not be rebuilt: {0}.")]
     Invalid(String),
+    #[error("The operation was stopped.")]
+    Cancelled,
 }
 
 impl Operation {

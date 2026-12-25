@@ -176,9 +176,15 @@ impl Merging {
                     place.position
                 };
                 match self.lines.around(vertex).first() {
-                    Some((_, kind)) => work.on_line(at, *kind).unwrap_or(at),
+                    Some((_, kind)) => work
+                        .ground
+                        .on_line(at, *kind, 2.0 * place.size)
+                        .unwrap_or(at),
                     None => {
-                        let found = work.original.facing(at, place.normal, 3.0);
+                        let found = work
+                            .ground
+                            .source
+                            .facing(at, place.normal, 3.0 * place.size);
                         found.map_or(at, |found| found.point)
                     }
                 }

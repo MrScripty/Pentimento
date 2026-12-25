@@ -18,6 +18,8 @@ pub(super) enum Kind {
     Sharp,
     /// Drawn line, by number.
     Guide(u32),
+    /// Border between two charts of the texture.
+    Seam,
 }
 
 impl Kind {
@@ -64,12 +66,18 @@ impl Lines {
         self.links.get(&vertex).map_or(&[], |links| links)
     }
 
+    /// Whether a vertex lies on a line or has to keep its place.
     pub fn contains(&self, vertex: u32) -> bool {
-        self.links.contains_key(&vertex)
+        self.links.contains_key(&vertex) || self.is_corner(vertex)
     }
 
     pub fn is_corner(&self, vertex: u32) -> bool {
         self.corners.contains(&vertex)
+    }
+
+    pub fn has_sharp(&self) -> bool {
+        let mut links = self.links.values().flatten();
+        links.any(|(_, kind)| *kind == Kind::Sharp)
     }
 
     /// Every vertex on a line, in ascending order.
@@ -154,6 +162,11 @@ impl Lines {
             sharp.then_some(vertex)
         };
         self.corners = self.links.iter().filter_map(turns).collect();
+    }
+
+    /// Let a vertex keep its place, whether it is on a line or not.
+    pub fn fix(&mut self, vertex: u32) {
+        self.corners.insert(vertex);
     }
 
     /// Direction of the line at a vertex.

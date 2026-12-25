@@ -66,8 +66,11 @@ pub use deformation::DabInfo;
 #[cfg(feature = "bevy")]
 pub use displaced::Displacement;
 pub use levels::LevelChange;
-pub use operations::flow::{FLOW_FACES, FlowSettings, GuideCurve, flow};
-pub use operations::{Filter, MaskOperation, Operation, OperationError};
+pub use operations::flow::{
+    FLOW_FACES, FlowSettings, GuideCurve, Original, Rebuilt, ReduceSettings, flow, flow_from,
+    reduce_from,
+};
+pub use operations::{Cancel, Filter, MaskOperation, Operation, OperationError};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};
 pub use safety::{SafetyError, validate_sculpt_surface};
 pub use tessellation::{Refinement, ScreenSpaceConfig, TessellationStats, refine_region};

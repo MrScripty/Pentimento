@@ -2,7 +2,9 @@
 //!
 //! `cargo run -p sculpting --features bevy --release --example flow_profile --
 //! <shape> <faces before> <faces after> [picture.ppm]`, with a shape from `shape()`
-//! below. The picture shows the new faces.
+//! below. The picture shows the new faces. The settings are read from the environment:
+//! `CURVATURE`, `ADAPT`, `LARGEST`, `EDGES`, `SHARP` and `DEVIATION`. With `KEEP`, a share, or
+//! `TO`, a distance, the result is reduced again; with 0 faces wanted the shape itself is.
 #[cfg(not(feature = "bevy"))]
 fn main() {
     eprintln!("Run with --features bevy");
@@ -16,7 +18,10 @@ fn main() {
 #[cfg(feature = "bevy")]
 mod bench {
     use bevy::prelude::*;
-    use sculpting::{ChunkedMesh, FlowSettings, GuideCurve, Operation, SurfaceMesh, flow};
+    use sculpting::{
+        Cancel, ChunkedMesh, FlowSettings, GuideCurve, Operation, Original, ReduceSettings,
+        SurfaceMesh, flow_from, reduce_from,
+    };
     use std::collections::HashMap;
     use std::time::Instant;
 
@@ -29,6 +34,48 @@ mod bench {
     fn wave(p: Vec3, scale: f32) -> f32 {
         let q = p * scale;
         (q.x + 1.3 * q.y).sin() * (q.y - 0.7 * q.z + 1.0).sin() + (q.z + q.x * 0.6).cos() * 0.5
+    }
+
+    /// The sides of a cube from -1 to 1, moved by a function.
+    fn boxed(faces: usize, change: impl Fn(Vec3) -> Vec3) -> ChunkedMesh {
+        let steps = ((faces as f32 / 12.0).sqrt() as u32).max(2);
+        let mut places = HashMap::new();
+        let mut surface = SurfaceMesh::default();
+        for (normal, along, across) in [
+            (Vec3::X, Vec3::Y, Vec3::Z),
+            (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+            (Vec3::Y, Vec3::Z, Vec3::X),
+            (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::Y, Vec3::X),
+        ] {
+            let mut vertex = |i: u32, j: u32| {
+                let share = |i: u32| i as f32 * 2.0 / steps as f32 - 1.0;
+                let at = normal + along * share(i) + across * share(j);
+                let key = at.to_array().map(|x| (x * 1e5).round() as i32);
+                *places.entry(key).or_insert_with(|| {
+                    surface.positions.push(change(at));
+                    surface.normals.push(normal);
+                    surface.positions.len() as u32 - 1
+                })
+            };
+            for i in 0..steps {
+                for j in 0..steps {
+                    let [a, b, c, d] =
+                        [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(x, y)| vertex(i + x, j + y));
+                    surface.triangles.extend([[a, b, c], [a, c, d]]);
+                }
+            }
+        }
+        let config = sculpting::ChunkConfig::for_faces(surface.triangles.len());
+        surface.into_chunks(config).unwrap()
+    }
+
+    /// Edges of a cube that are rounded at the top and sharp at the bottom.
+    fn partly_round(p: Vec3) -> Vec3 {
+        let radius = 0.5 * ((p.y + 0.3) / 1.3).clamp(0.0, 1.0);
+        let inner = p.clamp(Vec3::splat(radius - 1.0), Vec3::splat(1.0 - radius));
+        inner + (p - inner).normalize_or_zero() * radius
     }
 
     fn shape(name: &str, faces: usize) -> (ChunkedMesh, Vec<GuideCurve>) {
@@ -47,6 +94,22 @@ mod bench {
             mesh
         };
         match name {
+            "box" => (boxed(faces, partly_round), Vec::new()),
+            // A flat box with a detailed place on top.
+            "relief" => {
+                let change = |p: Vec3| {
+                    let from_middle = Vec2::new(p.x - 0.2, p.z - 0.2).length() / 0.6;
+                    let share = (1.0 - from_middle * from_middle).max(0.0);
+                    let height = 0.25 + 0.08 * wave(p, 9.0) + 0.025 * wave(p, 31.0);
+                    p + Vec3::Y
+                        * if p.y > 0.999 {
+                            share * share * height
+                        } else {
+                            0.0
+                        }
+                };
+                (boxed(faces, change), Vec::new())
+            }
             "sphere" => (bent(&|p| p), Vec::new()),
             "cube" => (import(Cuboid::new(1.0, 1.0, 1.0).into()), Vec::new()),
             "torus" => {
@@ -132,15 +195,41 @@ mod bench {
             faces: number(2).unwrap_or(20_000),
             curvature: value("CURVATURE", 0.5),
             adapt: value("ADAPT", 0.0),
+            largest: value("LARGEST", 8.0),
             sharp_edges: value("SHARP", 1.0) > 0.0,
+            finer_at_edges: value("EDGES", 0.0) > 0.0,
+            deviation: Some(value("DEVIATION", 0.0)).filter(|share| *share > 0.0),
             ..Default::default()
         };
         let before = mesh.total_face_count();
         let start = Instant::now();
-        let result = flow(&mesh, &settings, &guides);
-        let time = start.elapsed().as_millis();
-        let result = match result {
-            Ok(result) => result.surface(),
+        let original = Original::of(&mesh).unwrap();
+        let ready = start.elapsed().as_millis();
+        let keep = value("KEEP", 0.0);
+        let cancel = Cancel::default();
+        let result = match keep > 0.0 || value("TO", 0.0) > 0.0 {
+            false => flow_from(&original, &settings, &guides, &cancel),
+            // From a remesh, if asked for, or from the triangles as they are.
+            true => {
+                let first = match number(2).unwrap_or(0) {
+                    0 => Ok(original),
+                    _ => flow_from(&original, &settings, &guides, &cancel)
+                        .and_then(|made| Original::of(&made.mesh)),
+                };
+                let start = Instant::now();
+                let reduce = ReduceSettings {
+                    keep,
+                    deviation: Some(value("TO", 0.0)).filter(|share| *share > 0.0),
+                    quads: value("TRIANGLES", 0.0) == 0.0,
+                };
+                let made = first.and_then(|first| reduce_from(&first, &reduce, &cancel));
+                println!("  reduced in {} ms", start.elapsed().as_millis());
+                made
+            }
+        };
+        let time = start.elapsed().as_millis() - ready;
+        let (result, deviation) = match result {
+            Ok(result) => (result.mesh.surface(), result.deviation),
             Err(error) => return println!("{name}: {error}"),
         };
         let polygons = result.polygons();
@@ -162,7 +251,7 @@ mod bench {
         let mut wrong: Vec<_> = wrong.into_iter().collect();
         wrong.sort();
         println!(
-            "{name}: {before} triangles to {count} faces of {}, {:.1}% four-sided, {:.1}% of vertices regular, {time} ms, other vertices {wrong:?}",
+            "{name}: {before} triangles to {count} faces of {}, {:.1}% four-sided, {:.1}% of vertices regular, {ready} + {time} ms, other vertices {wrong:?}",
             settings.faces,
             quads as f32 * 100.0 / count as f32,
             four as f32 * 100.0 / around.len() as f32,
@@ -176,9 +265,24 @@ mod bench {
                 square += usize::from((angle.to_degrees() - 90.0).abs() < 30.0);
             }
         }
+        let mut sides: Vec<f32> = polygons
+            .faces
+            .iter()
+            .flat_map(|face| {
+                let count = if face[3] == u32::MAX { 3 } else { 4 };
+                let at = |i: usize| result.positions[face[i % count] as usize];
+                (0..count)
+                    .map(move |i| at(i).distance(at(i + 1)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        sides.sort_by(f32::total_cmp);
+        let side = |share: usize| sides[(sides.len() - 1) * share / 100];
         println!(
-            "  {:.1}% of corners nearly square",
-            square as f32 * 100.0 / corners as f32
+            "  {:.1}% of corners nearly square, long edges (99%) {:.1} times as long as short ones (1%), {:.4}% away",
+            square as f32 * 100.0 / corners as f32,
+            side(99) / side(1),
+            deviation * 100.0,
         );
         if let Some(path) = arguments.get(3) {
             picture(path, &result, &polygons.faces);

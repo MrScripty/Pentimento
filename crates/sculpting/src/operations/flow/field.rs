@@ -7,7 +7,9 @@
 //! cross. Vertices repeatedly take the mean of what their neighbors propose. Doing so
 //! on ever finer versions of the surface spreads agreement over long distances.
 
+use super::lines::Lines;
 use super::prepare::Work;
+use crate::operations::{Cancel, OperationError};
 use crate::trimesh::TriMesh;
 use glam::Vec3;
 use rayon::prelude::*;
@@ -241,7 +243,7 @@ impl Level {
         self.groups = groups;
     }
 
-    fn finest(work: &Work, sizes: &[f32], directions: &[(Vec3, f32)]) -> Self {
+    fn finest(work: &Work, directions: &[(Vec3, f32)]) -> Self {
         let mesh = &work.mesh;
         let count = mesh.vertex_count();
         let mut level = Self {
@@ -270,7 +272,7 @@ impl Level {
             level.places.push(Place {
                 position,
                 normal: mesh.normals[i],
-                size: sizes[i],
+                size: work.sizes[i],
                 ridge: around.iter().any(|(_, kind)| kind.is_ridge()),
                 undirected: corner,
             });
@@ -504,14 +506,15 @@ pub(super) struct Field {
     pub origins: Vec<Vec3>,
     /// The present length of edges against the wanted sizes.
     scale: f32,
+    cancel: Cancel,
 }
 
 impl Field {
-    /// `sizes` are the wanted edge lengths by vertex, `directions` the preferred
-    /// directions and how much they count.
-    pub fn new(work: &Work, sizes: &[f32], directions: &[(Vec3, f32)]) -> Self {
-        let mut levels = vec![Level::finest(work, sizes, directions)];
+    /// `directions` are the preferred directions by vertex and how much they count.
+    pub fn new(work: &Work, directions: &[(Vec3, f32)]) -> Result<Self, OperationError> {
+        let mut levels = vec![Level::finest(work, directions)];
         while levels.len() < 40 {
+            work.ground.cancel.check()?;
             let last = levels.last_mut().expect("never empty");
             let count = last.places.len();
             let next = last.coarser();
@@ -525,9 +528,10 @@ impl Field {
             directions: Vec::new(),
             origins: Vec::new(),
             scale: 1.0,
+            cancel: work.ground.cancel.clone(),
         };
-        field.direct();
-        field
+        field.direct()?;
+        Ok(field)
     }
 
     pub fn places(&self) -> &[Place] {
@@ -535,7 +539,7 @@ impl Field {
     }
 
     /// Find the directions, coarsest version first.
-    fn direct(&mut self) {
+    fn direct(&mut self) -> Result<(), OperationError> {
         let mut directions: Vec<Vec3> = Vec::new();
         for (index, level) in self.levels.iter().enumerate().rev() {
             directions = level
@@ -551,14 +555,16 @@ impl Field {
                     flat.unwrap_or_else(|| place.normal.any_orthonormal_vector())
                 })
                 .collect();
+            self.cancel.check()?;
             level.smooth_directions(&mut directions);
         }
         self.directions = directions;
+        Ok(())
     }
 
     /// Find the grids for edges `scale` times as long as the wanted sizes. Returns
     /// how the vertices then see themselves.
-    pub fn arrange(&mut self, scale: f32) {
+    pub fn arrange(&mut self, scale: f32) -> Result<(), OperationError> {
         let change = scale / self.scale;
         self.scale = scale;
         for level in &mut self.levels {
@@ -608,9 +614,11 @@ impl Field {
                     level.admitted(v, grid.nearest(place.position))
                 })
                 .collect();
+            self.cancel.check()?;
             level.smooth_origins(&all[index], &mut origins);
         }
         self.origins = origins;
+        Ok(())
     }
 }
 
@@ -626,14 +634,13 @@ pub(super) struct Bend {
 
 /// Bends averaged over about one face of the result, by the normal cycle of
 /// Cohen-Steiner and Morvan (2003). Sharp edges do not count.
-pub(super) fn bends(work: &Work) -> Vec<Bend> {
-    let mesh = &work.mesh;
-    let mut sums = edge_bends(work);
+pub(super) fn bends(mesh: &TriMesh, lines: &Lines, closing: &[bool]) -> Vec<Bend> {
+    let mut sums = edge_bends(mesh, lines, closing);
     let around = |v: usize, sums: &[[f32; 7]]| {
         let mut sum = sums[v];
         mesh.for_each_outgoing(v as u32, |edge| {
             let other = mesh.dest(edge) as usize;
-            if !work.closing[other] {
+            if !closing[other] {
                 sum.iter_mut()
                     .zip(sums[other])
                     .for_each(|(a, b)| *a += b * 0.5);
@@ -678,15 +685,15 @@ pub(super) fn bends(work: &Work) -> Vec<Bend> {
 
 /// Sum over the edges at each vertex of their bend times their direction squared, and
 /// the area around the vertex.
-fn edge_bends(work: &Work) -> Vec<[f32; 7]> {
-    let mesh: &TriMesh = &work.mesh;
+fn edge_bends(mesh: &TriMesh, lines: &Lines, closing: &[bool]) -> Vec<[f32; 7]> {
+    let is_surface = |corners: [u32; 3]| corners.iter().all(|&v| !closing[v as usize]);
     let mut sums = vec![[0.0f32; 7]; mesh.vertex_count()];
     let normals: Vec<Vec3> = (0..mesh.face_count() as u32)
         .into_par_iter()
         .map(|face| mesh.face_normal(face))
         .collect();
     for (face, corners) in mesh.triangles.iter().enumerate() {
-        if !work.is_surface(*corners) {
+        if !is_surface(*corners) {
             continue;
         }
         let [a, b, c] = corners.map(|v| mesh.positions[v as usize]);
@@ -698,9 +705,9 @@ fn edge_bends(work: &Work) -> Vec<[f32; 7]> {
                 continue;
             };
             let ends = [mesh.origin(edge), mesh.dest(edge)];
-            let kind = work.lines.joined(ends[0], ends[1]);
+            let kind = lines.joined(ends[0], ends[1]);
             let other = mesh.triangles[twin as usize / 3];
-            if kind.is_some_and(|kind| kind.is_ridge()) || !work.is_surface(other) {
+            if kind.is_some_and(|kind| kind.is_ridge()) || !is_surface(other) {
                 continue;
             }
             let [from, to] = ends.map(|v| mesh.positions[v as usize]);

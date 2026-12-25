@@ -2,20 +2,24 @@
 
 ## Purpose
 Rebuilds a surface from even, mostly four-sided faces whose edges follow the way the surface
-bends, its sharp edges and borders, and the guides drawn on it.
+bends, its sharp edges and borders, and the guides drawn on it. Reduces the four-sided faces of
+a surface that has them already.
 
 ## Contents
 | File | Description |
 |------|-------------|
-| `mod.rs` | `flow()`, its settings, wanted face sizes and directions, checks of the result. |
+| `mod.rs` | `flow_from()`, its settings, wanted directions, tries for a distance, checks of the result. |
+| `original.rs` | The surface that all is made from, prepared once for any number of results. |
 | `prepare.rs` | The working surface: triangles of a suitable size, closed, with all lines along its edges. |
-| `lines.rs` | Borders, sharp edges and guides as edges of a surface. |
+| `lines.rs` | Borders, sharp edges, texture seams and guides as edges of a surface. |
+| `sizes.rs` | How long edges shall be at every place, for a number of faces or a distance. |
 | `field.rs` | A direction and a grid corner for each vertex, found on ever finer versions of the surface. |
 | `extract.rs` | Merging the working surface to the vertices of the result. |
 | `polygons.rs` | Pairing triangles into four-sided faces and making them regular. |
 | `specks.rs` | Parts too small for faces of the wanted size: they stay as a few triangles. |
-| `nearest.rs` | Nearest points of the original surface and its lines. |
-| `tests.rs` | Quality and correctness on simple shapes and a rough sculpt. |
+| `coarsen.rs` | `reduce_from()`: taking faces out of a surface where the shape needs them least. |
+| `chords.rs` | Rows of four-sided faces, from edge to opposite edge. |
+| `tests.rs`, `coarsen_tests.rs` | Quality and correctness on simple shapes and a rough sculpt. |
 
 ## How it works
 All lengths inside are measured in edge lengths of the result.
@@ -33,7 +37,30 @@ as the object and cannot tear. Lines are rows of edges of the working surface an
 along themselves, so a row of edges of the result lies on every line. Openings are closed
 during the work and opened again at the end.
 
+### Sizes
+The wanted length of an edge is `strongest bend / bend here` to the power of the strength, but
+at most `FlowSettings::largest`, and grows by at most `sizes::GRADE` for each unit of way. Where
+faces grow some rows have to end, and each end leaves one vertex with three and one with five
+faces. That is not a flaw of the method: `n` rows cannot become `n / 2` otherwise. The working
+surface gets triangles that fit these sizes. In the change between sizes the edges turn along
+the way in which they grow, so that only one of both sets of rows ends.
+
+For a wanted distance the first sizes come from the height of an arc over its chord. The
+distance that this gives is measured in both directions, and the sizes are corrected where it
+was too large or needlessly small.
+
+### Reducing
+`coarsen.rs` starts from the faces that are there. Triangles are paired first. A whole row of
+faces is taken out, or two opposite corners of one face are joined, whichever changes the shape
+least by the quadrics of Garland and Heckbert (1997). Rows are the polychords of "Quadrilateral
+mesh simplification" (Daniels, Silva, Shepherd, Cohen, 2008); joining corners and mending the
+connections after it follows "Practical quad mesh simplification" (Tarini, Pietroni, Cignoni,
+Panozzo, Puppo, 2010). Borders, sharp edges and texture seams only lose vertices along
+themselves, and masked vertices stay. The texture is read from the original at the end.
+
 ## Rules
+- Everything is made from an `Original`, never from an earlier result.
+- Long loops ask the `Cancel` they were given, so that a result nobody wants any more ends soon.
 - The result is checked at the end. If a face is turned over, sharp edges near it are given up
   and the grid is laid again. Anything that still is not a whole surface is an error, never a
   result.

@@ -3,14 +3,14 @@
 use super::extract::Coarse;
 use super::field::Place;
 use super::lines::Lines;
-use super::prepare::Work;
+use super::prepare::Ground;
 use crate::trimesh::{NONE, TriMesh};
 use glam::Vec3;
 use rayon::prelude::*;
 
 /// A triangle, whose last corner is [`NONE`], or a four-sided face.
 pub(super) type Face = [u32; 4];
-const DEAD: Face = [NONE; 4];
+pub(super) const DEAD: Face = [NONE; 4];
 /// Longest way over which two triangles are brought together, in faces.
 const REACH: usize = 20;
 
@@ -18,14 +18,14 @@ pub(super) fn corners(face: &Face) -> &[u32] {
     if face[3] == NONE { &face[..3] } else { face }
 }
 
-fn face(corners: &[u32]) -> Face {
+pub(super) fn face(corners: &[u32]) -> Face {
     let mut face = [NONE; 4];
     face[..corners.len()].copy_from_slice(corners);
     face
 }
 
 /// The corner after a vertex.
-fn after(face: &Face, vertex: u32) -> u32 {
+pub(super) fn after(face: &Face, vertex: u32) -> u32 {
     let corners = corners(face);
     let at = corners.iter().position(|v| *v == vertex);
     corners[(at.expect("corner of the face") + 1) % corners.len()]
@@ -37,15 +37,24 @@ fn before(face: &Face, vertex: u32) -> u32 {
     corners[(at.expect("corner of the face") + corners.len() - 1) % corners.len()]
 }
 
+#[derive(Clone)]
 pub(super) struct Polygons {
     pub positions: Vec<Vec3>,
     pub places: Vec<Place>,
     pub lines: Lines,
     pub faces: Vec<Face>,
     /// Faces at each vertex.
-    around: Vec<Vec<u32>>,
+    pub around: Vec<Vec<u32>>,
     /// The number of faces that makes each vertex regular.
     regular: Vec<u8>,
+    /// Vertices that relaxing leaves where they are. Empty if all may move.
+    pub still: Vec<bool>,
+}
+
+/// Keep the values of vertices that have a new number.
+pub(super) fn retain<T>(values: &mut Vec<T>, new: &[u32]) {
+    let mut kept = new.iter().map(|new| *new != NONE);
+    values.retain(|_| kept.next() == Some(true));
 }
 
 /// How far the angles of a face are from those of a square or an even triangle. More
@@ -80,6 +89,37 @@ fn unevenness(at: &[Vec3], normal: Vec3) -> f32 {
     sum + 0.25 * (most / least.max(1e-6)).ln().powi(2)
 }
 
+/// An edge between two triangles that could be one face, with the edge the other way, and
+/// how uneven the face would be.
+pub(super) type Pair = (f32, u32, u32);
+
+/// All pairs of triangles that a test admits.
+pub(super) fn pairs(
+    mesh: &TriMesh,
+    normals: &[Vec3],
+    test: impl Fn(&Face) -> bool + Sync,
+) -> Vec<Pair> {
+    (0..mesh.face_count() as u32 * 3)
+        .into_par_iter()
+        .filter_map(|edge| {
+            let twin = mesh.twin(edge).filter(|twin| edge < *twin)?;
+            let quad = quad_at(mesh, edge, twin);
+            if !test(&quad) {
+                return None;
+            }
+            let at = quad.map(|v| mesh.positions[v as usize]);
+            let normal: Vec3 = quad.iter().map(|&v| normals[v as usize]).sum();
+            let cost = unevenness(&at, normal.normalize_or_zero());
+            (cost < 6.0).then_some((cost, edge, twin))
+        })
+        .collect()
+}
+
+/// The best pairs first.
+pub(super) fn sort(pairs: &mut [Pair]) {
+    pairs.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+}
+
 impl Polygons {
     /// Pair triangles to four-sided faces, the best pairs first.
     pub fn pair(coarse: Coarse) -> Self {
@@ -90,24 +130,15 @@ impl Polygons {
             places,
             directions,
         } = coarse;
-        let mut pairs: Vec<(f32, u32, u32)> = (0..mesh.face_count() as u32 * 3)
-            .into_par_iter()
-            .filter_map(|edge| {
-                let twin = mesh.twin(edge).filter(|twin| edge < *twin)?;
-                let quad = quad_at(&mesh, edge, twin);
-                if quad.iter().any(|&v| closing[v as usize])
-                    || lines.joined(quad[0], quad[2]).is_some()
-                {
-                    return None;
-                }
-                let at = quad.map(|v| mesh.positions[v as usize]);
-                let normal: Vec3 = quad.iter().map(|&v| mesh.normals[v as usize]).sum();
-                let cost = unevenness(&at, normal.normalize_or_zero());
-                let off = astray(&quad, &at, &directions, &places);
-                (cost < 6.0).then_some((cost + off, edge, twin))
-            })
-            .collect();
-        pairs.par_sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut pairs = pairs(&mesh, &mesh.normals, |quad| {
+            !quad.iter().any(|&v| closing[v as usize]) && lines.joined(quad[0], quad[2]).is_none()
+        });
+        pairs.par_iter_mut().for_each(|(cost, edge, twin)| {
+            let quad = quad_at(&mesh, *edge, *twin);
+            let at = quad.map(|v| mesh.positions[v as usize]);
+            *cost += astray(&quad, &at, &directions, &places);
+        });
+        sort(&mut pairs);
         let mut used: Vec<bool> = mesh
             .triangles
             .par_iter()
@@ -126,19 +157,24 @@ impl Polygons {
                 faces.push(face(corners));
             }
         }
-        let mut around = vec![Vec::new(); mesh.vertex_count()];
+        Self::new(mesh.positions, places, lines, faces)
+    }
+
+    pub fn new(positions: Vec<Vec3>, places: Vec<Place>, lines: Lines, faces: Vec<Face>) -> Self {
+        let mut around = vec![Vec::new(); positions.len()];
         for (index, face) in faces.iter().enumerate() {
             for &v in corners(face) {
                 around[v as usize].push(index as u32);
             }
         }
         let mut polygons = Self {
-            positions: mesh.positions,
+            positions,
             places,
             lines,
             faces,
             around,
             regular: Vec::new(),
+            still: Vec::new(),
         };
         polygons.regular = (0..polygons.positions.len() as u32)
             .map(|v| polygons.regular_count(v))
@@ -146,7 +182,37 @@ impl Polygons {
         polygons
     }
 
-    fn is_border(&self, vertex: u32) -> bool {
+    /// Forget faces and vertices that are gone. Tells the new number of each vertex, or
+    /// [`NONE`].
+    pub fn compact(&mut self) -> Vec<u32> {
+        let mut new = vec![NONE; self.positions.len()];
+        let mut count = 0;
+        for (v, new) in new.iter_mut().enumerate() {
+            if !self.around[v].is_empty() {
+                *new = count;
+                count += 1;
+            }
+        }
+        self.faces.retain(|face| face[0] != NONE);
+        for v in self.faces.iter_mut().flatten().filter(|v| **v != NONE) {
+            *v = new[*v as usize];
+        }
+        retain(&mut self.positions, &new);
+        retain(&mut self.places, &new);
+        retain(&mut self.regular, &new);
+        retain(&mut self.still, &new);
+        self.lines.renumber(&new);
+        self.around.clear();
+        self.around.resize(count as usize, Vec::new());
+        for (index, face) in (0..).zip(&self.faces) {
+            for &v in corners(face) {
+                self.around[v as usize].push(index);
+            }
+        }
+        new
+    }
+
+    pub fn is_border(&self, vertex: u32) -> bool {
         let mut links = self.lines.around(vertex).iter();
         links.any(|(_, kind)| *kind == super::lines::Kind::Border)
     }
@@ -174,7 +240,7 @@ impl Polygons {
         self.faces.iter().filter(|face| face[0] != NONE)
     }
 
-    fn at(&self, vertex: u32) -> Vec3 {
+    pub fn at(&self, vertex: u32) -> Vec3 {
         self.positions[vertex as usize]
     }
 
@@ -197,15 +263,20 @@ impl Polygons {
         })
     }
 
-    fn cost(&self, corners: &[u32]) -> f32 {
+    pub fn cost(&self, corners: &[u32]) -> f32 {
         let mut at = [Vec3::ZERO; 4];
         for (at, &v) in at.iter_mut().zip(corners) {
             *at = self.at(v);
         }
-        unevenness(&at[..corners.len()], self.normal_of(corners))
+        self.cost_at(corners, &at[..corners.len()])
     }
 
-    fn excess(&self, vertex: u32, change: i32) -> f32 {
+    /// How uneven a face is with its corners at other places.
+    pub fn cost_at(&self, corners: &[u32], at: &[Vec3]) -> f32 {
+        unevenness(at, self.normal_of(corners))
+    }
+
+    pub fn excess(&self, vertex: u32, change: i32) -> f32 {
         let regular = i32::from(self.regular[vertex as usize]);
         let count = self.around[vertex as usize].len() as i32 + change;
         let off = (count - regular) as f32;
@@ -214,24 +285,24 @@ impl Polygons {
     }
 
     /// How much worse the numbers of faces get if they change like this.
-    fn penalty(&self, changes: &[(u32, i32)]) -> f32 {
+    pub fn penalty(&self, changes: &[(u32, i32)]) -> f32 {
         let change = |&(v, change): &(u32, i32)| self.excess(v, change) - self.excess(v, 0);
         changes.iter().map(change).sum::<f32>()
     }
 
     /// The face that has an edge from `a` to `b`.
-    fn face_at(&self, a: u32, b: u32) -> Option<u32> {
+    pub fn face_at(&self, a: u32, b: u32) -> Option<u32> {
         let faces = self.around[a as usize].iter();
         faces
             .copied()
             .find(|&f| after(&self.faces[f as usize], a) == b)
     }
 
-    fn connected(&self, a: u32, b: u32) -> bool {
+    pub fn connected(&self, a: u32, b: u32) -> bool {
         self.face_at(a, b).is_some() || self.face_at(b, a).is_some()
     }
 
-    fn set(&mut self, index: u32, new: Face) {
+    pub fn set(&mut self, index: u32, new: Face) {
         let old = std::mem::replace(&mut self.faces[index as usize], new);
         if old[0] != NONE {
             for &v in corners(&old) {
@@ -246,7 +317,7 @@ impl Polygons {
     }
 
     /// The outline of two faces that share the edge from `a` to `b`, starting at `a`.
-    fn outline(&self, left: u32, right: u32, a: u32, b: u32) -> Vec<u32> {
+    pub fn outline(&self, left: u32, right: u32, a: u32, b: u32) -> Vec<u32> {
         let mut outline = Vec::with_capacity(6);
         let mut walk = |face: &Face, from: u32, to: u32| {
             let mut at = from;
@@ -263,7 +334,7 @@ impl Polygons {
     /// Divide the outline of two faces in the best way. A triangle beside a
     /// four-sided face must touch `beside` afterward, if given. Returns whether that
     /// changed anything, and by how much it got worse.
-    fn redivide(&mut self, a: u32, b: u32, beside: Option<(u32, u32)>) -> Option<f32> {
+    pub fn redivide(&mut self, a: u32, b: u32, beside: Option<(u32, u32)>) -> Option<f32> {
         if self.lines.joined(a, b).is_some() {
             return None;
         }
@@ -326,7 +397,7 @@ impl Polygons {
     }
 
     /// Make one face of two triangles.
-    fn join_triangles(&mut self, a: u32, b: u32) -> bool {
+    pub fn join_triangles(&mut self, a: u32, b: u32) -> bool {
         if self.lines.joined(a, b).is_some() {
             return false;
         }
@@ -343,7 +414,7 @@ impl Polygons {
     }
 
     /// Remove a vertex between two faces only.
-    fn drop_vertex(&mut self, vertex: u32) -> bool {
+    pub fn drop_vertex(&mut self, vertex: u32) -> bool {
         let around = &self.around[vertex as usize];
         if around.len() != 2 || self.lines.contains(vertex) {
             return false;
@@ -532,16 +603,18 @@ impl Polygons {
     }
 
     /// Whether a face is folded or has no area, however it is divided.
-    fn is_broken(&self, index: u32) -> bool {
+    pub fn is_broken(&self, index: u32) -> bool {
         let face = &self.faces[index as usize];
         if face[0] == NONE {
             return false;
         }
         let own = corners(face);
         let normal = self.normal_of(own);
+        let sizes = own.iter().map(|&v| self.places[v as usize].size);
+        let least = 1e-3 * sizes.fold(f32::MAX, f32::min).powi(2);
         let good = |a: usize, b: usize, c: usize| {
             let [a, b, c] = [a, b, c].map(|i| self.at(own[i]));
-            (b - a).cross(c - a).dot(normal) > 1e-3
+            (b - a).cross(c - a).dot(normal) > least
         };
         match own.len() {
             3 => !good(0, 1, 2),
@@ -555,13 +628,13 @@ impl Polygons {
     }
 
     /// Unfold broken faces by moving or joining their vertices.
-    fn mend(&mut self, work: &Work) {
+    pub fn mend(&mut self, ground: &Ground) {
         for _ in 0..10 {
             let broken = self.broken();
             let mut mended = 0;
             for &index in &broken {
                 let still = self.is_broken(index);
-                mended += usize::from(!still || self.mend_face(work, index));
+                mended += usize::from(!still || self.mend_face(ground, index));
             }
             if mended == 0 {
                 return;
@@ -569,7 +642,7 @@ impl Polygons {
         }
     }
 
-    fn mend_face(&mut self, work: &Work, index: u32) -> bool {
+    fn mend_face(&mut self, ground: &Ground, index: u32) -> bool {
         let count = |faces: Vec<u32>| {
             move |polygons: &Self| faces.iter().filter(|f| polygons.is_broken(**f)).count()
         };
@@ -581,7 +654,7 @@ impl Polygons {
             let before = measure(self);
             for share in [1.0, 0.5] {
                 let wanted = self.at(v).lerp(middle, share);
-                let (at, normal) = self.placed(work, v, wanted);
+                let (at, normal) = self.placed(ground, v, wanted);
                 if self.with_moved([v], at, &measure) < before {
                     self.positions[v as usize] = at;
                     self.places[v as usize].normal = normal;
@@ -607,7 +680,7 @@ impl Polygons {
         own.iter().any(|&a| self.join_ends(a, after(&face, a)))
     }
 
-    fn neighbors(&self, vertex: u32) -> Vec<u32> {
+    pub fn neighbors(&self, vertex: u32) -> Vec<u32> {
         let mut neighbors = Vec::with_capacity(8);
         for &f in &self.around[vertex as usize] {
             let face = &self.faces[f as usize];
@@ -620,14 +693,14 @@ impl Polygons {
         neighbors
     }
 
-    fn is_triangle(&self, index: u32) -> bool {
+    pub fn is_triangle(&self, index: u32) -> bool {
         let face = &self.faces[index as usize];
         face[0] != NONE && face[3] == NONE
     }
 
     /// Bring a triangle to the nearest other one and make one face of both. What got
     /// worse on the way is undone.
-    fn gather(&mut self, start: u32) -> bool {
+    pub fn gather(&mut self, start: u32) -> bool {
         // Faces reached, each with the edge to it from the face before.
         let mut reached: Vec<(u32, usize, (u32, u32))> = vec![(start, 0, (NONE, NONE))];
         let mut from = 0;
@@ -736,23 +809,26 @@ impl Polygons {
     }
 
     /// Alternate between better connections and better places for the vertices.
-    pub fn improve(&mut self, work: &Work) {
-        self.relax(work, 4);
+    pub fn improve(&mut self, ground: &Ground) {
+        self.relax(ground, 4);
         for _ in 0..8 {
+            if ground.cancel.is_cancelled() {
+                return;
+            }
             let changes = self.regularize();
-            self.relax(work, 3);
+            self.relax(ground, 3);
             if changes * 1000 < self.faces.len().max(1000) {
                 break;
             }
         }
-        self.relax(work, 12);
-        self.mend(work);
-        self.relax(work, 2);
+        self.relax(ground, 12);
+        self.mend(ground);
+        self.relax(ground, 2);
     }
 
     /// Move vertices along the surface and along their lines so that every face comes
     /// close to a square of the wanted size.
-    fn relax(&mut self, work: &Work, rounds: usize) {
+    pub fn relax(&mut self, ground: &Ground, rounds: usize) {
         for _ in 0..rounds {
             let targets: Vec<[Vec3; 4]> = self
                 .faces
@@ -761,7 +837,7 @@ impl Polygons {
                 .collect();
             let moved: Vec<(Vec3, Vec3)> = (0..self.positions.len())
                 .into_par_iter()
-                .map(|v| self.settled(work, v as u32, &targets))
+                .map(|v| self.settled(ground, v as u32, &targets))
                 .collect();
             let broken = self.broken();
             let mut old: Vec<(Vec3, Vec3)> = Vec::with_capacity(moved.len());
@@ -831,9 +907,9 @@ impl Polygons {
         result
     }
 
-    fn settled(&self, work: &Work, vertex: u32, targets: &[[Vec3; 4]]) -> (Vec3, Vec3) {
+    fn settled(&self, ground: &Ground, vertex: u32, targets: &[[Vec3; 4]]) -> (Vec3, Vec3) {
         let v = vertex as usize;
-        if self.around[v].is_empty() {
+        if self.around[v].is_empty() || self.still.get(v) == Some(&true) {
             return (self.positions[v], self.places[v].normal);
         }
         let mut sum = Vec3::ZERO;
@@ -843,12 +919,12 @@ impl Polygons {
             sum += targets[f as usize][at];
         }
         let mean = sum / self.around[v].len() as f32;
-        self.placed(work, vertex, self.at(vertex).lerp(mean, 0.8))
+        self.placed(ground, vertex, self.at(vertex).lerp(mean, 0.8))
     }
 
     /// Where a vertex comes to lie on the surface or on its line if it is wanted at a
     /// place, and its normal there.
-    fn placed(&self, work: &Work, vertex: u32, wanted: Vec3) -> (Vec3, Vec3) {
+    fn placed(&self, ground: &Ground, vertex: u32, wanted: Vec3) -> (Vec3, Vec3) {
         let v = vertex as usize;
         let (old, normal) = (self.positions[v], self.places[v].normal);
         if self.lines.is_corner(vertex) {
@@ -856,15 +932,15 @@ impl Polygons {
         }
         if let Some((_, kind)) = self.lines.around(vertex).first() {
             // Another line of the kind may be nearer than its own.
-            let reach = 2.0 * wanted.distance(old) + 0.1;
-            let at = work.on_line(wanted, *kind);
+            let size = self.places[v].size;
+            let reach = 2.0 * wanted.distance(old) + 0.1 * size;
+            let at = ground.on_line(wanted, *kind, 2.0 * size);
             let at = at.filter(|at| at.distance(old) < reach);
             return (at.unwrap_or(old), normal);
         }
-        let found = work.original.facing(wanted, normal, 2.0).map(|found| {
-            let [a, b, c] = work.original.corners(found.triangle);
-            (found.point, (b - a).cross(c - a).normalize_or_zero())
-        });
+        let reach = 2.0 * self.places[v].size;
+        let found = ground.source.facing(wanted, normal, reach);
+        let found = found.map(|found| (found.point, ground.source.normal(found.triangle)));
         match found {
             // Never onto the other side of something thin.
             Some((point, own)) if own.dot(normal) > 0.0 => {
@@ -878,7 +954,7 @@ impl Polygons {
 
 /// The four corners around the edge between two triangles, starting at the edge's
 /// origin.
-fn quad_at(mesh: &TriMesh, edge: u32, twin: u32) -> Face {
+pub(super) fn quad_at(mesh: &TriMesh, edge: u32, twin: u32) -> Face {
     let apex = |edge| mesh.origin(crate::trimesh::prev(edge));
     [mesh.origin(edge), apex(twin), mesh.dest(edge), apex(edge)]
 }
