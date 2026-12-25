@@ -418,6 +418,10 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
             super::operations::apply_flow_command(world, command);
             return;
         }
+        SculptCommand::Preview { command } => {
+            super::preview::apply_preview_command(world, command);
+            return;
+        }
         SculptCommand::Level { change } => {
             super::operations::change_level(world, change);
             return;

@@ -68,6 +68,8 @@ pub(crate) struct ChunkDisplay {
     displacement: Option<Arc<Displacement>>,
     /// Layers of the target, which is hidden while its chunks are shown.
     layers: Option<RenderLayers>,
+    /// A preview is shown in place of the chunks.
+    covered: bool,
     /// Outline mirror of the target, and its counterparts for the chunks.
     outline: Option<(Entity, BTreeMap<ChunkId, Entity>)>,
 }
@@ -94,6 +96,20 @@ impl ChunkDisplay {
                 Some(layers) => target.try_insert(layers),
                 None => target.try_remove::<RenderLayers>(),
             };
+        }
+    }
+
+    /// Hide the surface while a preview is shown in its place, or show it again.
+    pub fn cover(&mut self, covered: bool, commands: &mut Commands) {
+        if std::mem::replace(&mut self.covered, covered) == covered {
+            return;
+        }
+        let visibility = match covered {
+            true => Visibility::Hidden,
+            false => Visibility::Inherited,
+        };
+        for shown in self.chunks.values() {
+            commands.entity(shown.entity).try_insert(visibility);
         }
     }
 

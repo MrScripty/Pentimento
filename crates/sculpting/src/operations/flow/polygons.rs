@@ -826,6 +826,14 @@ impl Polygons {
         self.relax(ground, 2);
     }
 
+    /// Less than [`Self::improve`] in much less time.
+    pub fn sketch(&mut self, ground: &Ground) {
+        self.relax(ground, 2);
+        self.regularize();
+        self.relax(ground, 3);
+        self.mend(ground);
+    }
+
     /// Move vertices along the surface and along their lines so that every face comes
     /// close to a square of the wanted size.
     pub fn relax(&mut self, ground: &Ground, rounds: usize) {

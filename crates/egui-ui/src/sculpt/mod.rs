@@ -22,6 +22,7 @@ use pentimento_ipc::{
 mod flow;
 mod levels;
 mod mesh;
+mod preview;
 
 /// Numbers of operations that were not sent yet.
 pub(crate) struct Sculpt {
@@ -35,6 +36,8 @@ pub(crate) struct Sculpt {
     /// Quads or triangles, if the user chose. Quads stay quads otherwise.
     into_quads: Option<bool>,
     reduce_goal: Goal,
+    /// The rebuild that was sent to be tried last, for each kind.
+    tried: [Option<SculptRebuild>; 2],
 }
 
 /// Whether the distance from the shape decides how many faces are made.
@@ -69,6 +72,7 @@ impl Default for Sculpt {
             flow_goal: Goal::default(),
             into_quads: None,
             reduce_goal: Goal::default(),
+            tried: [None; 2],
         }
     }
 }
@@ -198,6 +202,7 @@ pub(crate) fn dock(
         free,
         &mut sculpt.flow,
         &mut sculpt.flow_goal,
+        &mut sculpt.tried[0],
         asks,
     );
 
@@ -350,6 +355,18 @@ fn brush_settings(
 /// A number and the button that uses it, on one line.
 fn with_action(ui: &mut Ui, slider: Slider, label: &str) -> (Option<f32>, bool) {
     beside(ui, label, |ui, width| slider.width(width).show(ui))
+}
+/// A bar with its button, or alone while a preview shows what the button would do.
+fn with_action_unless(
+    ui: &mut Ui,
+    slider: Slider,
+    label: &str,
+    previewed: bool,
+) -> (Option<f32>, bool) {
+    match previewed {
+        true => (slider.show(ui), false),
+        false => with_action(ui, slider, label),
+    }
 }
 /// A control and the button that uses it. The control gets the width that is left.
 fn beside<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui, f32) -> R) -> (R, bool) {

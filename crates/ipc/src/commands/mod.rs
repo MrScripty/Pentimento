@@ -12,6 +12,7 @@ mod painted_height;
 mod sculpt;
 mod sculpt_flow;
 mod sculpt_levels;
+mod sculpt_preview;
 mod tool_icons;
 
 pub use gizmo::*;
@@ -26,6 +27,7 @@ pub use painted_height::*;
 pub use sculpt::*;
 pub use sculpt_flow::*;
 pub use sculpt_levels::*;
+pub use sculpt_preview::*;
 
 use crate::types::Transform3D;
 use serde::{Deserialize, Serialize};

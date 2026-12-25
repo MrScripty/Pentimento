@@ -410,6 +410,10 @@ pub enum SculptCommand {
     Level {
         change: SculptLevelChange,
     },
+    /// Try a remesh to quads or a reduction before the object changes.
+    Preview {
+        command: SculptPreviewCommand,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -475,4 +479,7 @@ pub struct SculptMeshInfo {
     /// What the last remesh to quads or reduction reached, until the object changes.
     #[serde(default)]
     pub outcome: Option<String>,
+    /// The rebuild that is being tried, if there is one.
+    #[serde(default)]
+    pub preview: Option<SculptPreviewInfo>,
 }

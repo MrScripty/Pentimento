@@ -1,12 +1,14 @@
 //! Rebuilding the object from four-sided faces, and the guides their edges follow.
-use super::{Goal, distance_slider, with_action};
+use super::{Goal, distance_slider, preview, with_action_unless};
 use crate::{
     asks::Asks,
     egui::Ui,
     widgets::{Alternative, Section, Slider, action_grid, check, choice, hint},
 };
 use pentimento_frontend_core::numbers::Range;
-use pentimento_ipc::{SculptCommand, SculptFlowCommand, SculptFlowSettings, SculptMeshInfo};
+use pentimento_ipc::{
+    SculptCommand, SculptFlowCommand, SculptFlowSettings, SculptMeshInfo, SculptRebuild,
+};
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -14,6 +16,7 @@ pub(super) fn show(
     free: bool,
     settings: &mut SculptFlowSettings,
     goal: &mut Goal,
+    tried: &mut Option<SculptRebuild>,
     asks: &mut Asks,
 ) {
     let count = mesh.map_or(0, |m| m.guides.count);
@@ -24,7 +27,7 @@ pub(super) fn show(
         1 => "1 guide".into(),
         _ => format!("{count} guides"),
     };
-    let mut flow = |command| asks.sculpt(SculptCommand::Flow { command });
+    let previewed = preview::of(mesh, false);
     let contents = |ui: &mut Ui| {
         let about =
             "Finds the number and the sizes of the quads that stay this close to the shape.";
@@ -38,14 +41,14 @@ pub(super) fn show(
         let action = "Remesh to quads";
         let remesh = if by_distance {
             let slider = distance_slider("Distance", goal.distance);
-            let (asked, remesh) = with_action(ui, slider, action);
+            let (asked, remesh) = with_action_unless(ui, slider, action, previewed.is_some());
             goal.distance = asked.unwrap_or(goal.distance);
             remesh
         } else {
             let range = Range::new(50.0, 5_000_000.0, 50.0).power(5.0);
             let quads = Slider::new("Quads", settings.faces as f32, range)
                 .hint("About this many four-sided faces, in rows that follow the shape.");
-            let (asked, remesh) = with_action(ui, quads, action);
+            let (asked, remesh) = with_action_unless(ui, quads, action, previewed.is_some());
             settings.faces = asked.map_or(settings.faces, |v| v as u32);
             remesh
         };
@@ -83,12 +86,22 @@ pub(super) fn show(
         if masked {
             switch(ui, &mut settings.finer_in_mask, "Smaller on the mask", "");
         }
-        if remesh {
+        let asked_for = {
             let mut settings = *settings;
             settings.finer_in_mask &= masked;
             settings.finer_at_edges &= settings.sharp_edges;
             settings.deviation = by_distance.then_some(goal.distance / 100.0);
-            flow(SculptFlowCommand::Remesh { settings });
+            settings
+        };
+        let rebuild = SculptRebuild::Flow {
+            settings: asked_for,
+        };
+        preview::show(ui, previewed, rebuild, tried, asks);
+        let mut flow = |command| asks.sculpt(SculptCommand::Flow { command });
+        if remesh {
+            flow(SculptFlowCommand::Remesh {
+                settings: asked_for,
+            });
         }
         let about = "Strokes draw lines on the object that the edges will run along. Ctrl-drag over a line removes it. Undo takes back guides while this is on.";
         if let Some(enabled) = check(ui, "Draw guides", drawing, about) {

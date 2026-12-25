@@ -1,6 +1,6 @@
 //! What a rebuild of the object reached, in words.
 
-use sculpting::{ChunkedMesh, Rebuilt, SculptingPipeline};
+use sculpting::{ChunkedMesh, Rebuild, Rebuilt, SculptingPipeline};
 
 /// Tells whether an object changed: steps that can be undone and redone, and faces.
 pub(crate) type State = [usize; 3];
@@ -13,10 +13,6 @@ pub(super) fn state(pipeline: &SculptingPipeline, mesh: &ChunkedMesh) -> State {
         mesh.total_face_count(),
     ]
 }
-
-/// Why a reduction stopped early.
-pub(super) const KEPT_MORE: &str = " More faces were left than asked for: borders, sharp edges, \
-                                    texture seams or the mask need them.";
 
 /// A number with a comma after every three digits.
 fn grouped(number: usize) -> String {
@@ -40,19 +36,22 @@ fn percent(share: f32) -> String {
     format!("{percent:.*}%", places as usize)
 }
 
-/// What came out of a rebuild. `quads` says that four-sided faces were asked for, and
-/// `wanted` is the largest distance asked for, if any.
-pub(super) fn describe(made: &Rebuilt, quads: bool, wanted: Option<f32>) -> String {
+/// What came out of a rebuild of an object with `before` triangles.
+pub(super) fn describe(made: &Rebuilt, asked: &Rebuild, before: usize) -> String {
+    let (quads, wanted) = match asked {
+        Rebuild::Flow(settings, _) => (true, settings.deviation),
+        Rebuild::Reduce(settings) => (settings.quads, settings.deviation),
+    };
+    let triangles = made.mesh.total_face_count();
     let four_sided = made.mesh.quad_count();
-    let faces = made.mesh.total_face_count() - four_sided;
+    let faces = triangles - four_sided;
     let mut text = match quads {
         true if four_sided == faces => format!("{} quads", grouped(four_sided)),
-        true => format!(
-            "{} faces, {} of them quads",
-            grouped(faces),
-            grouped(four_sided)
-        ),
-        false => format!("{} faces", grouped(made.mesh.total_face_count())),
+        true => {
+            let [faces, four_sided] = [faces, four_sided].map(grouped);
+            format!("{faces} faces, {four_sided} of them quads")
+        }
+        false => format!("{} faces", grouped(triangles)),
     };
     let away = percent(made.deviation);
     match wanted.filter(|wanted| made.deviation > *wanted) {
@@ -64,6 +63,13 @@ pub(super) fn describe(made: &Rebuilt, quads: bool, wanted: Option<f32>) -> Stri
                 percent(wanted)
             );
         }
+    }
+    if let Rebuild::Reduce(settings) = asked
+        && wanted.is_none()
+        && triangles as f32 > before as f32 * settings.keep * 1.15
+    {
+        text += " More faces were left than asked for: borders, sharp edges, texture seams or \
+                 the mask need them.";
     }
     if quads && (four_sided as f32) < faces as f32 * 0.85 {
         text += " Its triangles did not fit into quads well. Remesh to quads gives cleaner rows.";

@@ -13,7 +13,7 @@ use super::lines::{Kind, Lines};
 use super::original::{Original, Source};
 use super::polygons::{self, DEAD, Face, Polygons, corners, face};
 use super::prepare::{Drawn, Ground, creases};
-use super::{Made, Rebuilt, surface_of};
+use super::{Effort, Made, Rebuilt, surface_of};
 use crate::chunking::SurfaceMesh;
 use crate::operations::decimate::{self, Quadric};
 use crate::operations::{Cancel, OperationError, remesh};
@@ -112,7 +112,7 @@ impl Reducer {
         let new = coarsening.reduce(goal)?;
         self.states.extend(new);
         self.states.sort_by_key(|(largest, _)| Reverse(*largest));
-        coarsening.made()?.finish(&self.original)
+        coarsening.made()?.finish(&self.original, Effort::Full)
     }
 
     /// Keep as few faces as a distance allows.

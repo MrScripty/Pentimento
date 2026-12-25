@@ -67,8 +67,8 @@ pub use deformation::DabInfo;
 pub use displaced::Displacement;
 pub use levels::LevelChange;
 pub use operations::flow::{
-    FLOW_FACES, FlowSettings, GuideCurve, Original, Rebuilt, ReduceSettings, flow, flow_from,
-    reduce_from,
+    FLOW_FACES, FlowSettings, GuideCurve, Original, Planner, Rebuild, Rebuilt, ReduceSettings,
+    flow, flow_from, reduce_from,
 };
 pub use operations::{Cancel, Filter, MaskOperation, Operation, OperationError};
 pub use pipeline::{DabProcessResult, PipelineConfig, SculptingPipeline, StrokeEndResult};

@@ -9,7 +9,7 @@ try {
     const type = async (label, value) => { const input = page.getByRole('spinbutton', { name: `${label} value`, exact: true }); await input.fill(String(value)); await input.press('Enter'); };
     const choose = async (menu, option) => { await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).click(); await page.getByRole('option', { name: option, exact: true }).click(); };
     const history = (undo, redo, active = false) => receive('SculptHistoryChanged', { undo_strokes: undo, redo_strokes: redo, active, notice: null });
-    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, levels: levels(1, 1), quads: 0, guides: { count: 0, drawing: false }, outcome: null, ...change } });
+    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, levels: levels(1, 1), quads: 0, guides: { count: 0, drawing: false }, outcome: null, preview: null, ...change } });
     const levels = (current, total, next_faces = 20049920) => ({ current, total, next_faces, max_faces: 24000000 });
 
     await receive('SculptBrushStateChanged', { settings: null }); await enter('Sculpt');
@@ -74,6 +74,23 @@ try {
     await page.getByText('4,001 quads, at most 0.12%').waitFor();
     await button('Remove last guide').click(); assert.equal(await flow(), 'RemoveLast');
     await button('Remove all guides').click(); assert.equal(await flow(), 'ClearGuides');
+
+    // A preview follows the settings of its own section and ends with one of two buttons.
+    const preview = async () => (await sent()).Preview.command;
+    const shown = (change = {}) => mesh({ quads: 4001, preview: { reduces: true, stage: 'Preparing', text: null, again: false, ...change } });
+    const live = page.getByRole('checkbox', { name: 'Live preview' });
+    await mesh({ quads: 4001 }); await live.first().click();
+    assert.deepEqual(await preview(), { Show: { rebuild: { Reduce: { ratio: 0.25, quads: false, deviation: 0.01 } } } });
+    await shown(); await page.getByText('Preparing the object…').waitFor();
+    assert.equal(await button('Reduce').count(), 0); assert.equal(await button('Remesh to quads').count(), 1);
+    await type('Stay within', 2); assert.deepEqual(await preview(), { Show: { rebuild: { Reduce: { ratio: 0.25, quads: false, deviation: 0.02 } } } });
+    await shown({ stage: 'Ready', text: '900 faces, at most 2.0% of the object\'s size from the original.', again: true });
+    await page.getByText('900 faces, at most 2.0%').waitFor(); await page.getByText('Made from the shape before the last rebuild').waitFor();
+    const before = (await page.evaluate(() => window.commands.length));
+    await type('Distance', 0.5); assert.equal(await page.evaluate(() => window.commands.length), before, 'the other section is not previewed');
+    await button('Apply this result').click(); assert.equal(await preview(), 'Apply');
+    await shown({ stage: 'Ready' }); await button('Back to the original').click(); assert.equal(await preview(), 'Cancel');
+    await mesh({ quads: 4001 }); await live.nth(1).click(); assert.equal((await preview()).Show.rebuild.Flow.settings.deviation, 0.005);
 
     // Detail levels: only what applies is offered, and what cannot be done says why.
     const section = page.getByRole('region', { name: 'Levels', exact: true });

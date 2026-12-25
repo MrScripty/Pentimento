@@ -310,3 +310,45 @@ fn a_distance_can_decide_the_number_of_faces() {
     assert!(h.click("Triangles").is_empty());
     assert_eq!(ask(&mut h), (false, Some(0.01)));
 }
+
+#[test]
+fn a_preview_follows_its_settings_until_it_is_applied() {
+    let asked = |commands| match asked(commands) {
+        SculptCommand::Preview { command } => command,
+        other => panic!("{other:?}"),
+    };
+    let mut h = with_mesh(SculptMeshInfo {
+        faces: 80_000,
+        quads: 40_000,
+        preview: Some(SculptPreviewInfo::default()),
+        ..Default::default()
+    });
+    assert!(h.shows("Preparing the object…"));
+    assert!(!h.has("Remesh to quads") && h.has("Reduce"));
+    let SculptPreviewCommand::Show {
+        rebuild: SculptRebuild::Flow { settings },
+    } = asked(h.number("Quads", "4000"))
+    else {
+        panic!("the new number is tried");
+    };
+    assert_eq!(settings.faces, 4000);
+    assert!(h.number("Keep", "20").is_empty(), "this is not previewed");
+    let mesh = h.snapshot.sculpt_mesh.as_mut().unwrap();
+    mesh.preview = Some(SculptPreviewInfo {
+        stage: SculptPreviewStage::Ready,
+        text: Some("3,990 quads".into()),
+        again: true,
+        ..Default::default()
+    });
+    h.settle();
+    assert!(h.shows("3,990 quads"));
+    assert!(h.shows("Made from the shape before the last rebuild, which this replaces."));
+    assert_eq!(
+        asked(h.click("Apply this result")),
+        SculptPreviewCommand::Apply
+    );
+    assert_eq!(
+        asked(h.click("Back to the original")),
+        SculptPreviewCommand::Cancel
+    );
+}

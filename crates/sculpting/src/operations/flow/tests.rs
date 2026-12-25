@@ -592,3 +592,41 @@ fn a_cancelled_remesh_stops() {
     let error = reduce_from(&original, &settings, &cancel).unwrap_err();
     assert_eq!(error, OperationError::Cancelled);
 }
+
+#[test]
+fn results_do_not_depend_on_what_was_tried_before() {
+    let mesh = rough(120);
+    let guide = GuideCurve {
+        points: vec![Vec3::new(-0.6, 0.8, 0.0), Vec3::Y, Vec3::new(0.6, 0.8, 0.0)],
+        radius: 4.0,
+        strength: 1.0,
+    };
+    let flow = |faces: usize, adapt: f32, guides: &[GuideCurve]| {
+        let settings = FlowSettings {
+            faces,
+            adapt,
+            ..Default::default()
+        };
+        Rebuild::Flow(settings, guides.to_vec())
+    };
+    let guides = std::slice::from_ref(&guide);
+    let tried = [
+        flow(1500, 0.0, &[]),
+        flow(3000, 0.7, &[]),
+        flow(3000, 0.7, guides),
+        flow(1500, 0.0, guides),
+    ];
+    let cancel = Cancel::default();
+    let mut planner = Planner::new(&mesh, &cancel).unwrap();
+    for rebuild in tried.iter().chain(&tried) {
+        planner.draft(rebuild, &cancel).unwrap().unwrap();
+        let made = planner.finished(rebuild, &cancel).unwrap();
+        let Rebuild::Flow(settings, guides) = rebuild else {
+            unreachable!();
+        };
+        let original = Original::of(&mesh).unwrap();
+        let single = flow_from(&original, settings, guides, &cancel).unwrap();
+        assert_eq!(made.mesh.surface(), single.mesh.surface());
+        assert_eq!(made.deviation, single.deviation);
+    }
+}
