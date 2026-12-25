@@ -6627,6 +6627,7 @@ dependencies = [
  "bevy",
  "blake3",
  "bytemuck",
+ "exr",
  "gltf",
  "image",
  "indexmap",

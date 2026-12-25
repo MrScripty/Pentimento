@@ -11,7 +11,7 @@
         Open: { title: 'Open project', action: 'Open', example: '/home/me/artwork.pentimento', about: 'Open a local .pentimento file and replace this document. Undo history starts fresh; live projection opens paused.' },
         Import: { title: 'Import model', action: 'Import', example: '/home/me/chair.glb', about: 'Add the objects of a glTF, OBJ, STL or PLY file to the scene, with their materials and textures.' },
         Surroundings: { title: 'Choose a panorama', action: 'Use', example: '/home/me/studio.hdr', about: 'Light the scene with a picture of real surroundings. It is a .hdr or .exr file, twice as wide as it is high, and becomes part of the project.' },
-        Render: { title: 'Save picture', action: 'Save', example: '/home/me/chair.png', about: 'Save what the camera sees as a .png file, without handles and signs of lights.' },
+        Render: { title: 'Save picture', action: 'Save', example: '/home/me/chair.png', about: 'Save what the camera sees, without handles and signs of lights. A .png file looks as it does here; an .exr file holds the light itself in 16-bit floating point, before the tone curve, for grading.' },
         Export: { title: 'Export model', action: 'Export', example: '/home/me/chair.glb', about: 'Write objects as they look now. A .glb file holds everything; .obj is written with a material file and images beside it.' },
     };
     const sizes = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160], [2048, 2048], [1080, 1350]];
