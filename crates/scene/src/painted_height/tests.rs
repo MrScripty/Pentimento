@@ -483,7 +483,7 @@ fn baking_is_refused_with_a_reason_and_changes_nothing() {
     assert!(
         refusal(&mut s, huge)
             .unwrap()
-            .contains("Choose less detail")
+            .contains("most that can be numbered")
     );
     send(&mut s, view(PaintedHeightView::Displaced, 0.0));
     assert!(refusal(&mut s, bake).unwrap().contains("amount of zero"));

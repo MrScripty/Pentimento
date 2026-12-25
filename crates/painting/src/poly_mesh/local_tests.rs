@@ -137,6 +137,28 @@ fn local_changes_equal_a_whole_rebuild() {
 }
 
 #[test]
+fn painted_height_moves_a_mesh_with_gaps_like_one_without() {
+    use crate::displacement::{HeightMap, displaced_polygons, triangles_when_divided};
+    let map = HeightMap::new((4, 4), (0..16).map(|i| i as f32 * 0.01).collect());
+    let mut gaps = 0;
+    work_locally(|shape, _| {
+        let mesh = &shape.mesh;
+        if mesh.face_slots() == mesh.face_count() || mesh.face_count() > 200 {
+            return None;
+        }
+        gaps += 1;
+        let compact = mesh.compact();
+        if triangles_when_divided(mesh) != triangles_when_divided(&compact) {
+            return Some("other triangles are counted".into());
+        }
+        let moved =
+            |mesh| displaced_polygons(mesh, 1, &map, 0.5).map(|m| faces_seen(&m, m.faces()));
+        (moved(mesh) != moved(&compact)).then(|| "the height moves it elsewhere".into())
+    });
+    assert!(gaps > 100, "{gaps}");
+}
+
+#[test]
 fn selections_skip_numbers_without_an_element() {
     work_locally(|shape, dice| {
         let topology = shape.topology();
