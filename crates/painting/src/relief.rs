@@ -176,10 +176,16 @@ impl Relief {
     /// that of the texel inside which it repeats.
     pub(crate) fn places(&self, region: Rectangle, mut visit: impl FnMut(Option<(u32, Vec3)>)) {
         let across = self.atlas.dimensions().0;
+        let mut last = (NO_FACE, TexelWeights::default());
         self.slopes.visit(region, |texel| {
             let face = self.owner[texel as usize];
-            let weights = || self.atlas.weights(face, texel % across, texel / across);
-            visit((face != NO_FACE).then(|| (face, weights())));
+            if face == NO_FACE {
+                return visit(None);
+            }
+            if last.0 != face {
+                last = (face, self.atlas.weights(face));
+            }
+            visit(Some((face, last.1.at(texel % across, texel / across))));
         });
     }
 
