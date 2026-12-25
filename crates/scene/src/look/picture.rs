@@ -5,7 +5,7 @@
 //! at twice its size where that is possible, which smooths edges, also against a
 //! transparent background.
 
-use super::{Ground, SceneLook, surroundings, tell, view};
+use super::{Ground, SceneLook, area_shadows, surroundings, tell, view};
 use crate::{MainCamera, OrbitCamera};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, RenderTarget};
@@ -54,6 +54,10 @@ fn report(prepared: Res<Prepared>, pipelines: Option<Res<PipelineCache>>) {
     let ready = pipelines.is_some_and(|p| p.waiting_pipelines().next().is_none());
     prepared.0.store(ready, Ordering::Relaxed);
 }
+
+/// Whether a picture is being made, for what is finer there than in the viewport.
+#[derive(Resource)]
+pub(super) struct Drawing;
 
 /// The picture being made.
 #[derive(Resource)]
@@ -237,6 +241,7 @@ fn start(world: &mut World, request: PictureRequest, path: PathBuf) -> Result<()
         sharpened,
     };
     world.insert_resource(task);
+    world.insert_resource(Drawing);
     Ok(())
 }
 
@@ -260,7 +265,8 @@ fn show_lines(world: &mut World, shown: bool) -> bool {
 /// Take the picture as soon as everything is there.
 fn advance(world: &mut World) {
     let prepared = world.resource::<Prepared>().0.load(Ordering::Relaxed)
-        && world.resource::<surroundings::Cubes>().ready();
+        && world.resource::<surroundings::Cubes>().ready()
+        && area_shadows::ready_for_picture(world);
     let mut task = world.resource_mut::<Task>();
     if task.since.elapsed() > LONGEST_WAIT {
         end(world);
@@ -287,6 +293,7 @@ fn advance(world: &mut World) {
 /// Put the scene back as it was before the picture.
 fn end(world: &mut World) -> Option<Task> {
     let task = world.remove_resource::<Task>()?;
+    world.remove_resource::<Drawing>();
     for (entity, visible) in &task.hidden {
         if let Some(mut now) = world.get_mut::<Visibility>(*entity) {
             *now = *visible;

@@ -18,7 +18,8 @@ mesh_editing = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "sele
 # 3D sculpting with dynamic tessellation
 sculpting = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "dep:sculpting", "selection"]
 # The sky, lights and look of the scene - requires HDR (native only, not WASM/WebGL)
-atmosphere = ["selection"]
+# Area lights need tables, which the engine keeps compressed.
+atmosphere = ["selection", "bevy/area_light_luts", "bevy/zstd_rust"]
 
 [dependencies]
 serde = { workspace = true }

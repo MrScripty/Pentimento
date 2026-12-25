@@ -174,6 +174,34 @@ fn lights_are_changed_undone_saved_and_opened() {
 }
 
 #[test]
+fn shadows_of_area_lights_are_a_setting_like_others() {
+    let folder = Folder::new();
+    let path = folder.0.join("area.pentimento");
+    let mut app = studio();
+    let kind = LightKind::Area;
+    send(&mut app, LookCommand::AddLight { kind });
+    let new = state(&mut app).lights[0].clone();
+    assert!(new.light.shadows, "a new light has shadows");
+    let light = pentimento_ipc::LightSettings {
+        shadows: false,
+        ..new.light.clone()
+    };
+    send(&mut app, LookCommand::SetLight { id: new.id, light });
+    assert!(!state(&mut app).lights[0].light.shadows);
+    assert!(save(&mut app, &path));
+    object(&mut app, SceneObjectCommand::Undo);
+    assert!(state(&mut app).lights[0].light.shadows);
+
+    // Projects from before area lights had shadows say that they have none.
+    let mut other = studio();
+    assert!(open(&mut other, &path));
+    assert!(!state(&mut other).lights[0].light.shadows);
+    assert!(save(&mut app, &path));
+    assert!(open(&mut other, &path));
+    assert!(state(&mut other).lights[0].light.shadows);
+}
+
+#[test]
 fn one_movement_of_a_slider_is_one_step() {
     let mut app = studio();
     let first = state(&mut app).view;
