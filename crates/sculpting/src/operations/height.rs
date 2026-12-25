@@ -1,6 +1,6 @@
 //! Painted height that becomes real geometry.
 
-use super::{MAX_FACES, OperationError, rebuild};
+use super::{OperationError, rebuild, room_for};
 use crate::chunking::{ChunkId, ChunkedMesh};
 use crate::displaced::{Displacement, Sides};
 use crate::levels::{Step, Topology, add_flat, refine_diagonals, refine_uvs, spread_normals};
@@ -24,9 +24,7 @@ pub fn bake_height(
 ) -> Result<ChunkedMesh, OperationError> {
     let faces = 1usize.checked_shl(2 * splits);
     let faces = faces.and_then(|times| mesh.total_face_count().checked_mul(times));
-    if splits > 0 && faces.is_none_or(|faces| faces > MAX_FACES) {
-        return Err(OperationError::TooLarge);
-    }
+    room_for(faces)?;
     let mut fine = mesh.clone();
     if mesh.level_count() > 1 {
         if splits > 0 && mesh.level() + 1 < mesh.level_count() {

@@ -55,7 +55,7 @@ pub(crate) fn layers_seen(
     height: Option<&crate::painted_height::Displaced>,
 ) -> Option<RenderLayers> {
     match height {
-        Some(height) => height.layers(),
+        Some(height) => height.layers().cloned(),
         None => layers.cloned(),
     }
 }

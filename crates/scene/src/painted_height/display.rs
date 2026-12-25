@@ -103,11 +103,6 @@ impl Displaced {
         }
     }
 
-    /// The layers in which the object is seen.
-    pub fn layers(&self) -> Option<RenderLayers> {
-        self.layers.clone()
-    }
-
     /// Remove the pieces, for a mode that hides the object to show its geometry in its
     /// own way. Returns the layers in which the object is seen.
     pub fn give_way(&self, object: Entity, commands: &mut Commands) -> Option<RenderLayers> {

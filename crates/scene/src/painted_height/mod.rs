@@ -28,11 +28,15 @@ use pentimento_ipc::{BevyToUi, PaintedHeightCommand, PaintedHeightInfo, PaintedH
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PaintedHeight(pub PaintedHeightSettings);
 
-/// Most triangles that baking offers, and most splits.
+/// Triangles that baking offers whatever the texture holds. The amount is not limited
+/// otherwise: baking is refused only when there is no memory for the result.
 #[cfg(feature = "sculpting")]
-const MOST_OFFERED: usize = sculpting::operations::MAX_FACES;
+const ALWAYS_OFFERED: usize = 24_000_000;
 #[cfg(not(feature = "sculpting"))]
-const MOST_OFFERED: usize = 0;
+const ALWAYS_OFFERED: usize = 0;
+/// Triangles for each texel beyond which finer geometry cannot show more.
+const OFFERED_PER_TEXEL: usize = 4;
+/// Most splits offered.
 const MOST_SPLITS: u32 = 12;
 
 /// What interfaces were told last. Nothing before one asks.
@@ -212,10 +216,11 @@ fn info(world: &mut World) -> Option<PaintedHeightInfo> {
     let texels = world
         .get::<PaintedRelief>(object)
         .map_or(0, |painted| painted.relief.texels());
+    let most = ALWAYS_OFFERED.max(texels.saturating_mul(OFFERED_PER_TEXEL));
     let faces: Vec<usize> = (0..MOST_SPLITS)
         .map_while(|splits| known.after(splits))
         .enumerate()
-        .take_while(|(splits, faces)| *splits == 0 || *faces <= MOST_OFFERED)
+        .take_while(|(splits, faces)| *splits == 0 || *faces <= most)
         .map(|(_, faces)| faces)
         .collect();
     let detailed = faces.iter().position(|faces| *faces >= texels);

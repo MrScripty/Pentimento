@@ -15,7 +15,7 @@ use bevy::prelude::*;
 use painting::HeightMap;
 use painting::uv_layers::{LayerHeight, Stamps};
 use pentimento_ipc::{PaintedHeightSettings, PaintedHeightView};
-use sculpting::operations::{MAX_FACES, bake_height};
+use sculpting::operations::{bake_height, room_for};
 use sculpting::{ChunkedMesh, Displacement};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -320,13 +320,8 @@ pub(super) fn start(
             "Show the highest level of detail first, or bake with the detail as it is.".into(),
         );
     }
-    let wanted = faces.after(splits).unwrap_or(usize::MAX);
-    if splits > 0 && wanted > MAX_FACES {
-        let most = MAX_FACES / 1_000_000;
-        return Err(format!(
-            "That would make more than {most} million triangles. Choose less detail."
-        ));
-    }
+    let wanted = faces.after(splits);
+    room_for(wanted).map_err(|refused| refused.to_string())?;
     let map = Arc::new(map);
     if sculpting {
         let displacement = Displacement::new(map, amount);
@@ -355,7 +350,7 @@ pub(super) fn start(
         result: Mutex::new(result),
         made: None,
     };
-    if wanted <= QUICK {
+    if wanted.is_some_and(|faces| faces <= QUICK) {
         work();
     } else {
         let thread = std::thread::Builder::new().name("height bake".into());
