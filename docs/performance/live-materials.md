@@ -72,7 +72,7 @@ After these runs, colours came to be converted for display without branches. Tha
 **not measured**: in the half hour set aside for it, the processor was never free enough.
 
 The time now depends on the load. In runs of Wood that do not count, with other programs
-at 36 to 46 %, it was 93 and 121 ms, and 714 to 996 ms with the old version.
+at 36 to 48 %, all settings took 93, 121 and 139 ms, and 714 to 996 ms with the old version.
 
 ### The first version: two pairs each
 
