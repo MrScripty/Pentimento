@@ -38,6 +38,25 @@ neither materials of objects nor their paint.
 - Shafts of light are gathered at half the size by a pass of our own. The engine's fog does
   not read patterns of lights and has one density for all colours.
 
+## Bounced light, before it is written
+
+From reading the engine and our own code; none of it is measured yet.
+
+- Points lie in a grid around the objects. Rays from each go through the triangle trees of
+  `painting::SurfaceMesh`, on other threads, once changes have settled. What a ray meets is
+  lit by the scene's lights with a ray to each, and a ray that meets nothing brings light
+  of the surroundings. A pattern of a light counts as its average, which is one for a net.
+- The volume then holds the surroundings too, so it takes the place of their soft light and
+  nothing is counted twice. Reflections stay as they are.
+- `pbr_functions.wesl` leaves the soft light of the surroundings out wherever a camera has
+  any volume, also outside of it. Things beyond the grid would turn black, so that line has
+  to ask whether a volume was found.
+- A point inside an object sees faces from behind. It takes its light from its neighbours.
+- A first volume gives every object another program. The camera out of sight in
+  `rehearsal.rs` has to draw with one before the scene does.
+- Open: time and memory for the trees of scenes with millions of triangles, and leaks
+  through thin walls. If either cannot be made right, the stage ends with a report.
+
 ## Acceptance
 
 Tests through the real commands with undo and Save/Open, pictures from the renderer that show
