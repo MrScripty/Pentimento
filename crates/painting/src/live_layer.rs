@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicBool;
 
 use crate::procedural::{
-    Filled, MaskStack, MaterialGraph, Painted, ParamValue, Program, Region, SurfaceInputs,
+    Filled, MaskStack, MaterialGraph, NodeKind, Painted, ParamValue, Program, Region, SurfaceInputs,
 };
 use crate::relief::valid_height;
 
@@ -90,6 +90,15 @@ impl LiveLayer {
             roughness: on("lay_roughness"),
             metallic: on("lay_metallic"),
             height: on("lay_height"),
+        }
+    }
+
+    /// Let the material fill the height or not.
+    pub(crate) fn set_lays_height(&mut self, lays: bool) {
+        let nodes = self.graph.iter_mut().flat_map(|graph| &mut graph.nodes);
+        for node in nodes.filter(|node| node.kind == NodeKind::Material) {
+            let value = ParamValue::Toggle(lays);
+            node.values.insert("lay_height".into(), value);
         }
     }
 
