@@ -320,10 +320,10 @@ fn staged(device: &RenderDevice, bytes: &[u8], size: (u32, u32)) -> Option<Whole
         written = true;
     }
     buffer.unmap();
-    let failed = scopes.into_iter().rev().fold(false, |failed, s| {
-        bevy::tasks::block_on(s.pop()).is_some() || failed
-    });
-    (written && !failed).then_some(WholeUpload {
+    // Every scope has to end, also after an error of the one before it.
+    let scopes = scopes.into_iter().rev();
+    let errors = scopes.filter_map(|s| bevy::tasks::block_on(s.pop()));
+    (written && errors.count() == 0).then_some(WholeUpload {
         buffer,
         bytes_per_row: bytes_per_row as u32,
         size,

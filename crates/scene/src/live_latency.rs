@@ -223,7 +223,7 @@ impl Bench {
             let texels = image.data.as_ref().unwrap().as_chunks::<4>().0;
             let packed = image.texture_descriptor.format == TextureFormat::Rgb10a2Unorm;
             // An odd step visits every column.
-            let step = texels.len() / LOOKS | 1;
+            let step = (texels.len() / LOOKS) | 1;
             looks.extend(texels.iter().step_by(step).take(LOOKS).map(|t| {
                 let bits = u32::from_le_bytes(*t);
                 match packed {

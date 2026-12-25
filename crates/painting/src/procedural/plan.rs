@@ -212,7 +212,7 @@ impl Program {
         }
         let c = &self.channels;
         let lane = |lane: Option<u32>| lane.unwrap_or(NO_LANE);
-        let [r, g, b] = c.color.map_or([NO_LANE; 3], |c| c);
+        let [r, g, b] = c.color.unwrap_or([NO_LANE; 3]);
         let single = [c.roughness, c.metallic, c.height, c.mask].map(lane);
         writer.plan.finish = writer.plan.words.len() as u32;
         let ends = [r, g, b, single[0], single[1], single[2], single[3]];
