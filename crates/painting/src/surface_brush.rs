@@ -38,64 +38,118 @@ pub struct SurfaceAtlas {
     gutter: Vec<GutterTexel>,
 }
 
+/// Triangles that a thread looks at in one go.
+const PART: usize = 4096;
+
+/// Nearest charted point for each empty texel close to a border: distance in texels,
+/// triangle and place on it.
+type Nearest = std::collections::HashMap<u32, (f64, u32, Vec3)>;
+
+/// Find the empty texels close to the chart borders of one triangle.
+fn border_texels(
+    mesh: &SurfaceMesh,
+    face: u32,
+    (width, height): (u32, u32),
+    inside: &[bool],
+    nearest: &mut Nearest,
+) {
+    let borders = [0, 1, 2].map(|edge| is_chart_border(mesh, face, edge));
+    if borders == [false; 3] {
+        return;
+    }
+    let Some(map) = TexelMap::new(mesh, face, width, height) else {
+        return;
+    };
+    for edge in (0..3).filter(|edge| borders[*edge]) {
+        let (a, b) = (map.corners[edge], map.corners[(edge + 1) % 3]);
+        let pad = DVec2::splat(GUTTER);
+        for_texels(
+            a.min(b) - pad,
+            a.max(b) + pad,
+            width,
+            height,
+            |x, y, center| {
+                let texel = y * width + x;
+                if inside[texel as usize] {
+                    return;
+                }
+                let ab = b - a;
+                let length = ab.length_squared();
+                let t = if length > 0.0 {
+                    ((center - a).dot(ab) / length).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let distance = center.distance(a + ab * t);
+                if distance > GUTTER || nearest.get(&texel).is_some_and(|n| n.0 <= distance) {
+                    return;
+                }
+                let mut weights = Vec3::ZERO;
+                weights[edge] = 1.0 - t as f32;
+                weights[(edge + 1) % 3] = t as f32;
+                nearest.insert(texel, (distance, face, weights));
+            },
+        );
+    }
+}
+
 impl SurfaceAtlas {
     /// Returns `None` when the mesh has no UVs or the atlas is empty.
     pub fn new(mesh: Arc<SurfaceMesh>, width: u32, height: u32) -> Option<Self> {
         if !mesh.has_uvs() || width == 0 || height == 0 {
             return None;
         }
-        let mut inside = vec![false; width as usize * height as usize];
-        for face in 0..mesh.face_count() as u32 {
-            let Some(map) = TexelMap::new(&mesh, face, width, height) else {
-                continue;
-            };
-            let (min, max) = map.bounds();
-            for_texels(min, max, width, height, |x, y, center| {
-                if map.contains(map.weights(center)) {
-                    inside[y as usize * width as usize + x as usize] = true;
-                }
-            });
-        }
-        // Nearest charted point for each empty texel close to a border.
-        let mut nearest: std::collections::HashMap<u32, (f64, u32, Vec3)> = Default::default();
-        for face in 0..mesh.face_count() as u32 {
-            let Some(map) = TexelMap::new(&mesh, face, width, height) else {
-                continue;
-            };
-            for edge in 0..3 {
-                if !is_chart_border(&mesh, face, edge) {
+        let work = width as usize * height as usize + mesh.face_count();
+        Some(Self::laid_out(
+            mesh,
+            (width, height),
+            threads::for_work(work, 1 << 16),
+            PART,
+        ))
+    }
+
+    /// The same, with `per_part` triangles in each job of the threads.
+    fn laid_out(
+        mesh: Arc<SurfaceMesh>,
+        (width, height): (u32, u32),
+        threads: usize,
+        per_part: usize,
+    ) -> Self {
+        let faces = mesh.face_count();
+        let part = |part: usize| (part * per_part) as u32..faces.min((part + 1) * per_part) as u32;
+        let covered = threads::in_order(threads, faces.div_ceil(per_part), |i| {
+            let mut texels = Vec::new();
+            for face in part(i) {
+                let Some(map) = TexelMap::new(&mesh, face, width, height) else {
                     continue;
-                }
-                let (a, b) = (map.corners[edge], map.corners[(edge + 1) % 3]);
-                let pad = DVec2::splat(GUTTER);
-                for_texels(
-                    a.min(b) - pad,
-                    a.max(b) + pad,
-                    width,
-                    height,
-                    |x, y, center| {
-                        let texel = y * width + x;
-                        if inside[texel as usize] {
-                            return;
-                        }
-                        let ab = b - a;
-                        let length = ab.length_squared();
-                        let t = if length > 0.0 {
-                            ((center - a).dot(ab) / length).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let distance = center.distance(a + ab * t);
-                        if distance > GUTTER || nearest.get(&texel).is_some_and(|n| n.0 <= distance)
-                        {
-                            return;
-                        }
-                        let mut weights = Vec3::ZERO;
-                        weights[edge] = 1.0 - t as f32;
-                        weights[(edge + 1) % 3] = t as f32;
-                        nearest.insert(texel, (distance, face, weights));
-                    },
-                );
+                };
+                let (min, max) = map.bounds();
+                for_texels(min, max, width, height, |x, y, center| {
+                    if map.contains(map.weights(center)) {
+                        texels.push(y * width + x);
+                    }
+                });
+            }
+            texels
+        });
+        let mut inside = vec![false; width as usize * height as usize];
+        for texel in covered.into_iter().flatten() {
+            inside[texel as usize] = true;
+        }
+        let found = threads::in_order(threads, faces.div_ceil(per_part), |i| {
+            let mut nearest = Nearest::new();
+            for face in part(i) {
+                border_texels(&mesh, face, (width, height), &inside, &mut nearest);
+            }
+            nearest
+        });
+        let mut found = found.into_iter();
+        let mut nearest = found.next().unwrap_or_default();
+        for (texel, point) in found.flatten() {
+            // Of two equally near points the one of the first triangle stays.
+            let known = nearest.entry(texel).or_insert(point);
+            if point.0 < known.0 {
+                *known = point;
             }
         }
         let mut gutter: Vec<_> = nearest
@@ -110,13 +164,13 @@ impl SurfaceAtlas {
         for i in 1..gutter_start.len() {
             gutter_start[i] += gutter_start[i - 1];
         }
-        Some(Self {
+        Self {
             mesh,
             width,
             height,
             gutter_start,
             gutter: gutter.into_iter().map(|(_, g)| g).collect(),
-        })
+        }
     }
 
     pub fn mesh(&self) -> &Arc<SurfaceMesh> {
@@ -275,8 +329,11 @@ impl SurfaceBrush {
         if !(dab.radius > 0.0) {
             return &self.texels;
         }
-        self.slots
-            .resize(atlas.width as usize * atlas.height as usize, 0);
+        let slots = atlas.width as usize * atlas.height as usize;
+        if self.slots.len() != slots {
+            // Zeroed memory costs nothing before it is used, and a dab uses little of it.
+            self.slots = vec![0; slots];
+        }
         // The antialiased rim reaches slightly past the radius.
         let reach = dab.radius * dab.shape.reach() * 1.05;
         self.solver
@@ -947,6 +1004,25 @@ mod tests {
         assert!(together.iter().all(|t| alone[&t.index] == t.coverage));
     }
 
+    #[test]
+    fn many_threads_lay_out_an_atlas_as_one_does() {
+        for mesh in [fixtures::sphere(0.5, 40, 30), fixtures::sphere(0.5, 7, 90)] {
+            let mesh = Arc::new(mesh);
+            for size in [(64, 64), (300, 50)] {
+                let layout = |threads, per_part| {
+                    let atlas = SurfaceAtlas::laid_out(mesh.clone(), size, threads, per_part);
+                    let gutter: Vec<_> =
+                        atlas.gutter.iter().map(|g| (g.texel, g.weights)).collect();
+                    (atlas.gutter_start, gutter)
+                };
+                // One part is the plain way.
+                let plain = layout(1, usize::MAX / 2);
+                assert!(!plain.1.is_empty());
+                assert_eq!(layout(4, 17), plain);
+                assert_eq!(layout(1, 100), plain);
+            }
+        }
+    }
     #[test]
     fn mirrored_dabs_land_opposite_and_face_the_other_way() {
         let mesh = fixtures::sphere(0.5, 64, 32);
