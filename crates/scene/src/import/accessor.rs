@@ -1,6 +1,5 @@
 //! Reads the numbers of a glTF file. Nothing is taken from outside its buffers.
 
-use super::MOST_VERTICES;
 use gltf::accessor::{Accessor, DataType};
 use gltf::buffer::View;
 use rayon::prelude::*;
@@ -138,8 +137,12 @@ impl Buffers<'_> {
             return Err("This glTF file has vertex data of the wrong kind.".into());
         }
         let count = accessor.count();
-        if count > MOST_VERTICES {
-            return Err(super::too_large());
+        super::room_for(count, 0)?;
+        // Zeros without any data. Something else has data for each vertex, so there are
+        // not more of them than bytes.
+        let bytes: usize = self.0.iter().map(|buffer| buffer.len()).sum();
+        if accessor.view().is_none() && count > bytes {
+            return Err(DAMAGED.into());
         }
         let size = bytes_of(accessor.data_type()) * width;
         let mut values: Vec<T> = match accessor.view() {

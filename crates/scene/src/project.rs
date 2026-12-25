@@ -45,7 +45,8 @@ const TEXT_LIMITS: Limits = Limits {
 };
 const LIMITS: Limits = Limits {
     pixels: 1 << 28,
-    records: 1 << 28,
+    // Unpacking a file has made sure already that its geometry fits into memory.
+    records: usize::MAX,
     image_bytes: 2 << 30,
 };
 #[derive(Component, Clone, Copy, Debug)]
@@ -1271,6 +1272,11 @@ fn new_document(world: &mut World) -> ProjectDocument {
 }
 fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     idle(world)?;
+    let most = crate::graphics_limits::largest_buffer(world);
+    for object in &prepared.objects {
+        crate::graphics_limits::check(&object.mesh, most)
+            .map_err(|e| format!("An object of the project is too large. {e}"))?;
+    }
     if !world.contains_resource::<Assets<Mesh>>()
         || !world.contains_resource::<Assets<Image>>()
         || !world.contains_resource::<Assets<StandardMaterial>>()

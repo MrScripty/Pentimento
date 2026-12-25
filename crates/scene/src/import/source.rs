@@ -5,13 +5,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-/// Everything read for one model together.
-const MOST_BYTES: u64 = 4 << 30;
-
 pub(super) struct Source {
     /// The model's folder, with all links followed.
     folder: PathBuf,
-    /// Bytes that may still be read.
+    /// Bytes that may still be read for the model: what is free in memory.
     budget: Cell<u64>,
 }
 
@@ -25,7 +22,7 @@ impl Source {
         let folder = path.parent().unwrap_or(path);
         let source = Self {
             folder: folder.canonicalize().map_err(missing)?,
-            budget: Cell::new(MOST_BYTES),
+            budget: Cell::new(painting::memory::room().unwrap_or(1 << 36)),
         };
         let bytes = source.load(&path.canonicalize().map_err(missing)?)?;
         Ok((source, bytes))
@@ -76,9 +73,12 @@ impl Source {
         let file = File::open(path).map_err(failed)?;
         let length = file.metadata().map_err(failed)?.len();
         if length > self.budget.get() {
+            let shortage = painting::memory::Shortage {
+                needed: length,
+                free: self.budget.get(),
+            };
             return Err(format!(
-                "The model's files are larger than {} GB together.",
-                MOST_BYTES >> 30
+                "The model's files are too large for now. {shortage}"
             ));
         }
         let mut bytes = Vec::with_capacity(length as usize);

@@ -29,9 +29,12 @@ use textures::Texture;
 
 pub(crate) use place::import;
 
-/// What is read from one file at most, before anything is allocated for it.
-const MOST_TRIANGLES: usize = 50_000_000;
-const MOST_VERTICES: usize = 100_000_000;
+/// Most triangles, and most vertices, of a model. More could not be numbered with 32
+/// bits. Long before that the memory decides, see [`room_for`].
+const MOST: usize = 1 << 30;
+/// Memory for each vertex and triangle of a model until it is in the scene.
+const VERTEX_BYTES: usize = 130;
+const TRIANGLE_BYTES: usize = 100;
 /// Models with a longest side outside these limits are hard to see and to paint.
 const SENSIBLE_SIZES: std::ops::RangeInclusive<f32> = 0.05..=50.0;
 /// The longest side that other models are brought near to.
@@ -41,9 +44,20 @@ const VERTEX_COLORS: &str = "Colours stored in vertices were left out.";
 
 fn too_large() -> String {
     format!(
-        "The model has more than {} million triangles. Reduce it and import it again.",
-        MOST_TRIANGLES / 1_000_000
+        "The model has more than {} million triangles, which is the most that can be numbered. Reduce it and import it again.",
+        MOST / 1_000_000
     )
+}
+
+/// Refuse a model for which there is not enough memory, before anything is allocated
+/// for it. The numbers come from the file and may be wrong.
+fn room_for(vertices: usize, triangles: usize) -> Result<(), String> {
+    if vertices > MOST || triangles > MOST {
+        return Err(too_large());
+    }
+    let bytes = vertices * VERTEX_BYTES + triangles * TRIANGLE_BYTES;
+    painting::memory::room_for(bytes as u64)
+        .map_err(|shortage| format!("The model is too large for now. {shortage}"))
 }
 
 /// Turns models of formats whose upward axis is Z.

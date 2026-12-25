@@ -20,8 +20,13 @@ type Solid = (With<Mesh3d>, Without<crate::CanvasPlane>);
 pub(crate) fn import(world: &mut World, path: &str) {
     let path = PathBuf::from(path.trim());
     let room = crate::project::object_room(world);
+    let most = crate::graphics_limits::largest_buffer(world);
     crate::project::run_file_work(world, "Import", "Importing the model.", move || {
         let model = super::read(&path, room)?;
+        for object in &model.objects {
+            crate::graphics_limits::check(&object.mesh, most)
+                .map_err(|e| format!("{:?} is too large. {e}", object.name))?;
+        }
         Ok(Box::new(move |world: &mut World| add(world, model)))
     });
 }

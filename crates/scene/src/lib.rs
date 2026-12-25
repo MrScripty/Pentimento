@@ -34,6 +34,7 @@ mod frontend_input;
 mod gizmo;
 #[cfg(feature = "selection")]
 mod gizmo_raycast;
+mod graphics_limits;
 #[cfg(not(target_arch = "wasm32"))]
 mod import;
 mod lighting;
