@@ -1383,6 +1383,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     {
         world.insert_resource(crate::MeshEditState::default());
         clear_messages::<crate::MeshEditEvent>(world);
+        // It may still hold on to a mesh of the project before.
+        world.insert_resource(crate::SurfaceCache::default());
         world.insert_resource(crate::camera::ViewHold::default());
     }
     #[cfg(feature = "mesh_painting")]

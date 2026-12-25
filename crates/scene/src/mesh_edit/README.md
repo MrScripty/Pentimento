@@ -18,7 +18,7 @@ Edit mesh mode in the scene: keys, pointer and commands become modeling operatio
 | `lines.rs` | Handles and the lines of running tools. |
 | `overlay.rs`, `shaders/` | The material of wires, points and tinted faces. |
 | `object.rs` | Reading and writing the mesh asset, its texture layout and its paint. |
-| `tests.rs` | The mode through its real commands, keys and pointer. |
+| `tests.rs`, `tests/` | The mode through its real commands, keys and pointer, and times for large and painted objects. |
 
 ## Problem
 Modeling needs polygons, while painting, sculpting and rendering use the triangles of
@@ -37,7 +37,16 @@ the mesh asset. Both have to stay the same object.
 ## Decision
 The object is hidden during the mode and its polygons are shown instead. The mesh asset
 is written once, when the mode ends or the project is saved. `ModelPolygons` on the
-object remembers the polygons, and counts only as long as the asset still matches.
+object remembers the polygons, and counts only as long as the asset still matches. The steps
+for undoing stay with the object, and with them the neighbours and the search tree, so an
+object that is opened again without other changes is there at once.
+
+Writing looks at every face once to see which texels are taken. Only faces without some get
+a place, and only their texels are copied; all other paint stays to the last bit. Triangles
+are drawn again only in parts whose faces or neighbours changed, if the asset is the one that
+this mode wrote before. What paint tools need of a large mesh is made by a thread afterwards,
+so live materials follow it a few seconds later. While the mode is on, `SurfaceCache` does
+not read the hidden mesh again; it is told when the mode writes it.
 
 Copies of a mesh share memory, so a thread gets a copy of all it needs, and an undo step
 costs what it changed. Previews in the background skip orders that newer ones replaced. Keys,

@@ -213,7 +213,7 @@ pub(crate) fn upload_painted_relief(
             continue;
         }
         let size = surface.dimensions();
-        let Some(atlas) = cache.atlas(&meshes, mesh.0.id(), size) else {
+        let Some(atlas) = cache.atlas_soon(&meshes, mesh.0.id(), size) else {
             continue;
         };
         let known = painted

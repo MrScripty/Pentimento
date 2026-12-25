@@ -1,5 +1,7 @@
 //! Objects so large that work on them goes to the background.
 use super::*;
+#[cfg(feature = "mesh_painting")]
+mod painted;
 use std::time::{Duration, Instant};
 
 /// A wavy grid of squares between -1 and 1.
@@ -208,12 +210,16 @@ fn measure(what: &str, editor: &mut Editor, step: impl FnOnce(&mut Editor)) {
     step(editor);
     let first = start.elapsed();
     let mut longest = first;
+    let mut opened = editor.state().opening.is_none().then_some(first);
     loop {
         let frame = Instant::now();
         editor.app.update();
         longest = longest.max(frame.elapsed());
         let state = editor.state();
         let session = state.session.as_ref();
+        if opened.is_none() && state.opening.is_none() {
+            opened = Some(start.elapsed());
+        }
         let working = state.opening.is_some()
             || state.writing.is_some()
             || !state.waiting.is_empty()
@@ -226,7 +232,12 @@ fn measure(what: &str, editor: &mut Editor, step: impl FnOnce(&mut Editor)) {
     }
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     let [first, longest, shown] = [first, longest, start.elapsed()].map(ms);
-    println!("{what}: first frame {first:.1}, longest {longest:.1}, shown after {shown:.1} ms");
+    print!("{what}: first frame {first:.1}, longest {longest:.1}, ");
+    if let Some(opened) = opened.map(ms).filter(|opened| *opened > first) {
+        // Elements can be selected, while groups of faces are still being drawn.
+        print!("opened after {opened:.1}, ");
+    }
+    println!("shown after {shown:.1} ms");
 }
 
 /// Memory of this program now and at most since the start, in megabytes.

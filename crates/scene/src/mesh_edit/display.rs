@@ -402,11 +402,18 @@ fn tasks(groups: Groups, known: &[(Extent, Detail)]) -> Vec<Task> {
 
 impl Display {
     /// Begin to show another state, and finish if that is quick.
-    fn turn_to(&mut self, stage: Stage, lens: Option<&Lens>, hand: &mut Stagehand) {
+    /// `order` is one that is known already.
+    fn turn_to(
+        &mut self,
+        stage: Stage,
+        order: Option<Arc<Order>>,
+        lens: Option<&Lens>,
+        hand: &mut Stagehand,
+    ) {
         self.counts = Counts::of(&stage);
         let Some(shown) = &self.shown else {
             if stage.mesh.face_slots() > SMALL * GROUP {
-                return self.begin(stage, None, lens);
+                return self.begin(stage, None, order, lens);
             }
             let picture = Picture::new(stage);
             return self.show_all(picture, lens, hand);
@@ -421,13 +428,13 @@ impl Display {
             }
             Dirty::Everything | Dirty::Unknown => {
                 let shown = shown.clone();
-                return self.begin(stage, Some(shown), lens);
+                return self.begin(stage, Some(shown), None, lens);
             }
         };
         let few = groups.surfaces.len() <= SOON && groups.overlays.len() <= 4 * SOON;
         if !few {
             let shown = shown.clone();
-            return self.begin(stage, Some(shown), lens);
+            return self.begin(stage, Some(shown), None, lens);
         }
         let order = shown.order.clone();
         let tasks = tasks(groups, &self.known());
@@ -477,7 +484,13 @@ impl Display {
     }
 
     /// Let a thread find out what is different, and draw it.
-    fn begin(&mut self, stage: Stage, shown: Option<Picture>, lens: Option<&Lens>) {
+    fn begin(
+        &mut self,
+        stage: Stage,
+        shown: Option<Picture>,
+        order: Option<Arc<Order>>,
+        lens: Option<&Lens>,
+    ) {
         let (known, lens) = (self.known(), lens.copied());
         let now = stage.clone();
         let parts = spawn(move |sender| {
@@ -498,7 +511,13 @@ impl Display {
                     (picture, known)
                 }
                 // Groups with other faces have nothing in common with those before.
-                _ => (Picture::new(now), Vec::new()),
+                _ => {
+                    let picture = match order {
+                        Some(order) => Picture { stage: now, order },
+                        None => Picture::new(now),
+                    };
+                    (picture, Vec::new())
+                }
             };
             let tasks = (0..picture.group_count()).map(|group| Task {
                 extent: None,
@@ -667,7 +686,7 @@ pub(super) fn show(
             display.refine(lens, &mut hand);
         } else {
             display.lens = None;
-            display.turn_to(stage.clone(), lens, &mut hand);
+            display.turn_to(stage.clone(), session.order(), lens, &mut hand);
         }
     }
     if !display.hidden && !display.groups.is_empty() {

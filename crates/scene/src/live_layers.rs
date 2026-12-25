@@ -349,6 +349,14 @@ impl LiveLayers {
             None => match cache.known_atlas(meshes, stance.mesh, key.size) {
                 Some(atlas) => Source::Atlas(atlas),
                 None => match meshes.get(stance.mesh) {
+                    // Others need the surface, too, so it is made once for all.
+                    Some(mesh) if crate::surface_cache::is_large(mesh) => {
+                        match cache.atlas_soon(meshes, stance.mesh, key.size) {
+                            Some(atlas) => Source::Atlas(atlas),
+                            None if cache.is_making(stance.mesh) => return,
+                            None => Source::Mesh(Box::new(mesh.clone())),
+                        }
+                    }
                     Some(mesh) => Source::Mesh(Box::new(mesh.clone())),
                     None => return,
                 },
