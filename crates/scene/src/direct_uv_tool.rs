@@ -89,7 +89,7 @@ pub(crate) fn error(world: &mut World, message: impl Into<String>) {
     }
 }
 #[cfg(feature = "mesh_painting")]
-pub(crate) fn admitted(world: &World, entity: Entity) -> bool {
+pub(crate) fn admitted(world: &mut World, entity: Entity) -> bool {
     let Some(p) = world.get::<crate::PaintableMesh>(entity) else {
         return false;
     };
@@ -98,40 +98,38 @@ pub(crate) fn admitted(world: &World, entity: Entity) -> bool {
     {
         return false;
     }
-    let Some(h) = world.get::<Mesh3d>(entity) else {
+    let id = p.mesh_id;
+    let Some(mesh) = world.get::<Mesh3d>(entity).map(|m| m.0.id()) else {
         return false;
     };
-    let valid_mesh = world
-        .get_resource::<Assets<Mesh>>()
-        .and_then(|m| m.get(&h.0))
-        .and_then(|m| crate::project_assets::MeshDocument::capture(m).ok())
-        .is_some_and(|m| m.has_uv0() && m.validate().is_ok());
+    world.init_resource::<crate::surface_cache::SurfaceCache>();
+    let takes_paint = world.resource_scope(
+        |world, mut cache: Mut<crate::surface_cache::SurfaceCache>| {
+            let meshes = world.get_resource_ref::<Assets<Mesh>>();
+            meshes.is_some_and(|meshes| cache.takes_paint(&meshes, mesh))
+        },
+    );
+    if world
+        .get_resource::<crate::MeshPaintingResource>()
+        .is_some_and(|r| r.uv_layers(id).is_some())
+    {
+        return takes_paint
+            && crate::uv_layer_scene::shows_its_layers(world, entity)
+            && !world
+                .resource::<crate::MeshPaintingResource>()
+                .history_conflicted(id);
+    }
     let Some(h) = world.get::<MeshMaterial3d<StandardMaterial>>(entity) else {
         return false;
     };
-    if world
-        .get_resource::<crate::MeshPaintingResource>()
-        .is_some_and(|r| r.uv_layers(p.mesh_id).is_some())
-    {
-        return valid_mesh
-            && world
-                .get_resource::<Assets<StandardMaterial>>()
-                .and_then(|m| m.get(&h.0))
-                .is_some_and(|m| {
-                    crate::uv_layer_scene::validate_display(world, entity, m).is_ok()
-                })
-            && !world
-                .resource::<crate::MeshPaintingResource>()
-                .history_conflicted(p.mesh_id);
-    }
-    valid_mesh
+    takes_paint
         && world
             .get_resource::<Assets<StandardMaterial>>()
             .and_then(|m| m.get(&h.0))
             .is_some_and(|m| crate::project_uv::capture(world, entity, m).is_ok())
         && !world
             .get_resource::<crate::MeshPaintingResource>()
-            .is_some_and(|r| r.history_conflicted(p.mesh_id))
+            .is_some_and(|r| r.history_conflicted(id))
 }
 /// Object to start with: the last painted one, then the selection. `None` lets the
 /// user simply paint on whatever they press.

@@ -331,7 +331,7 @@ mod tests {
         assert_eq!(texture.width(), 2048);
         let covered = texture.data.as_ref().unwrap().chunks(4);
         assert!(covered.filter(|p| p[0] == 255).count() > 2048 * 1024);
-        assert!(crate::direct_uv_tool::admitted(&world, entity));
+        assert!(crate::direct_uv_tool::admitted(&mut world, entity));
         assert!(world.get::<crate::MeshPaintTexture>(entity).is_some());
     }
 }

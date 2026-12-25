@@ -25,6 +25,8 @@ struct Entry {
     /// No message has named the mesh since it was last looked at.
     is_quiet: bool,
     fingerprint: u64,
+    /// Whether paint can be stored and saved with the mesh, once somebody asked.
+    takes_paint: Option<bool>,
     /// Built on first use; sculpting changes contents far more often than
     /// anything here needs the hierarchy.
     surface: Option<Option<Arc<SurfaceMesh>>>,
@@ -54,6 +56,17 @@ impl SurfaceCache {
     /// Identity of a mesh's current geometry and UVs.
     pub fn contents(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> Option<u64> {
         Some(self.entry(meshes, id)?.fingerprint)
+    }
+
+    /// Whether a mesh has texture coordinates and can be saved in a project.
+    pub(crate) fn takes_paint(&mut self, meshes: &impl MeshAssets, id: AssetId<Mesh>) -> bool {
+        let Some(entry) = self.entry(meshes, id) else {
+            return false;
+        };
+        *entry.takes_paint.get_or_insert_with(|| {
+            let mesh = meshes.get(id).expect("checked mesh asset");
+            crate::project_assets::MeshDocument::check(mesh) == Ok(true)
+        })
     }
 
     /// Texel layout for painting this mesh into an atlas of the given size.
@@ -115,18 +128,22 @@ impl SurfaceCache {
             checked: tick,
             is_quiet: true,
             fingerprint: fingerprint(mesh),
+            takes_paint: None,
             surface: None,
             atlases: Vec::new(),
         });
         if entry.checked != tick {
             entry.checked = tick;
             entry.is_quiet = true;
+            // The fingerprint leaves out some lists that matter for this.
+            entry.takes_paint = None;
             let current = fingerprint(mesh);
             if entry.fingerprint != current {
                 *entry = Entry {
                     checked: tick,
                     is_quiet: true,
                     fingerprint: current,
+                    takes_paint: None,
                     surface: None,
                     atlases: Vec::new(),
                 };

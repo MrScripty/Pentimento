@@ -530,9 +530,21 @@ impl UvLayersDocument {
     /// Whether any visible composite alpha is positive, without materializing
     /// an atlas. All supported blends share the same source-over alpha rule.
     pub fn has_visible_paint(&self, active: Option<&[[f32; 4]]>) -> bool {
-        self.layers.iter().any(|layer| {
-            if !layer.meta.visible || layer.meta.opacity == 0. {
-                return false;
+        self.painted_texel(active, None).is_some()
+    }
+
+    /// A texel with paint, as [`UvLayersDocument::has_visible_paint`] means it. Finding one
+    /// can mean to look at the whole atlas, so a place where there was some is tried first.
+    pub fn painted_texel(
+        &self,
+        active: Option<&[[f32; 4]]>,
+        before: Option<usize>,
+    ) -> Option<usize> {
+        let count = self.width as usize * self.height as usize;
+        let layers = || self.layers.iter().filter(|l| l.meta.visible);
+        let find = |layer: &UvLayerDocument, texels: std::ops::Range<usize>| {
+            if layer.meta.opacity == 0. {
+                return None;
             }
             let pixels = if layer.meta.id == self.active_layer
                 && layer.meta.paint_target == UvPaintTarget::Color
@@ -542,12 +554,17 @@ impl UvLayersDocument {
                 &layer.pixels
             };
             let cover = self.cover(layer, active);
-            pixels
-                .iter()
-                .take(self.width as usize * self.height as usize)
-                .enumerate()
-                .any(|(i, p)| p[3] * cover.at(i) * layer.meta.opacity > 0.)
-        })
+            let texels = texels.start..texels.end.min(pixels.len());
+            let known = pixels.get(texels.clone()).unwrap_or_default();
+            let mut painted = known.iter().zip(texels);
+            painted
+                .find(|(p, i)| p[3] * cover.at(*i) * layer.meta.opacity > 0.)
+                .map(|(_, i)| i)
+        };
+        let before = before.filter(|texel| *texel < count);
+        before
+            .filter(|&texel| layers().any(|l| find(l, texel..texel + 1).is_some()))
+            .or_else(|| layers().find_map(|l| find(l, 0..count)))
     }
 
     #[inline]
@@ -2403,6 +2420,30 @@ mod tests {
         assert_eq!(l.document.composite()[0], [0.5, 0., 0.125, 0.625]);
         l.edit(UvLayerOp::Visible(0, false)).unwrap();
         assert_eq!(l.document.composite()[0], [0., 0., 0.25, 0.25]);
+    }
+    #[test]
+    fn paint_is_found_wherever_it_was_before() {
+        let mut l = layer();
+        let places = || [None, Some(0), Some(2), Some(3), Some(4), Some(usize::MAX)];
+        for before in places() {
+            assert_eq!(l.document.painted_texel(None, before), None);
+        }
+        let mut pixels = vec![[0.; 4]; 4];
+        pixels[2] = [0., 0.5, 0., 0.5];
+        l.paint(0, pixels).unwrap();
+        for before in places() {
+            assert_eq!(l.document.painted_texel(None, before), Some(2));
+        }
+        // What is painted now counts instead of what the layer holds.
+        let mut now = vec![[0.; 4]; 4];
+        for before in places() {
+            assert_eq!(l.document.painted_texel(Some(&now), before), None);
+        }
+        (now[1], now[3]) = ([0.1; 4], [0.1; 4]);
+        assert_eq!(l.document.painted_texel(Some(&now), Some(3)), Some(3));
+        assert_eq!(l.document.painted_texel(Some(&now), Some(2)), Some(1));
+        l.edit(UvLayerOp::Visible(0, false)).unwrap();
+        assert_eq!(l.document.painted_texel(Some(&now), Some(3)), None);
     }
     #[test]
     fn lock_hidden_noop_and_rejected_changes_preserve_redo_and_raw_bits() {

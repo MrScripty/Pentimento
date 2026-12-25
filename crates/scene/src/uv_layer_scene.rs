@@ -237,10 +237,39 @@ fn same_bytes(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> bool {
     }
 }
 
+/// Whether an object's own picture still shows its layers, so that painting can go on.
+/// Large pictures are only compared if something may have changed them.
+pub(crate) fn shows_its_layers(world: &mut World, entity: Entity) -> bool {
+    let Some(id) = world.get::<PaintableMesh>(entity).map(|p| p.mesh_id) else {
+        return false;
+    };
+    let is_known = crate::mesh_painting_system::is_known(world, entity, id);
+    let materials = world.get_resource::<Assets<StandardMaterial>>();
+    let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+    let is_shown = handle
+        .and_then(|h| materials?.get(&h.0))
+        .is_some_and(|m| check_display(world, entity, m, is_known).is_ok());
+    if is_shown && !is_known {
+        crate::mesh_painting_system::is_compared(world, entity, id);
+    }
+    is_shown
+}
+
 pub(crate) fn validate_display(
     world: &World,
     entity: Entity,
     current: &StandardMaterial,
+) -> Result<(), String> {
+    check_display(world, entity, current, false)
+}
+
+/// Check who shows the paint of an object, and compare its pictures unless they are known
+/// to be the same as when they were last compared.
+fn check_display(
+    world: &World,
+    entity: Entity,
+    current: &StandardMaterial,
+    is_known: bool,
 ) -> Result<(), String> {
     let Some(p) = world.get::<PaintableMesh>(entity) else {
         return Ok(());
@@ -262,10 +291,12 @@ pub(crate) fn validate_display(
         .ok_or("Missing shared UV display")?;
     let (width, height) = (layers.document().width, layers.document().height);
     crate::project_assets::ImageDocument::check_direct_uv(display, width, height)?;
-    if !same_bytes(
-        display.data.as_ref(),
-        r.shared_display_bytes.get(&p.mesh_id),
-    ) {
+    if !is_known
+        && !same_bytes(
+            display.data.as_ref(),
+            r.shared_display_bytes.get(&p.mesh_id),
+        )
+    {
         return Err("Shared UV display bytes changed outside its owner".into());
     }
     if t.has_paint {
@@ -289,6 +320,9 @@ pub(crate) fn validate_display(
         .transpose()?;
     if let Some(image) = original {
         crate::project_assets::ImageDocument::check_direct_uv(image, width, height)?;
+    }
+    if is_known {
+        return Ok(());
     }
     if !same_bytes(
         original.and_then(|i| i.data.as_ref()),
