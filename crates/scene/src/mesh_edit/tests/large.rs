@@ -155,7 +155,7 @@ fn escape_ends_the_opening_of_a_large_object() {
     editor.send(MeshEditEvent::Enter { entity });
     let is_working = |editor: &Editor| {
         let opening = editor.state().opening.as_ref();
-        opening.is_some_and(|opening| opening.job.is_some())
+        opening.is_some_and(|opening| opening.reading.is_some())
     };
     while !is_working(&editor) {
         assert!(editor.state().opening.is_some(), "{:?}", editor.errors());
@@ -273,6 +273,9 @@ fn time_of_files_with_large_objects() {
     let sides = std::env::var("PENTIMENTO_SIDES").unwrap_or("1000".into());
     for side in sides.split_whitespace().map(|s| s.parse::<u32>().unwrap()) {
         let mut editor = Editor::new(grid(side));
+        let object = editor.object;
+        let mut object = editor.app.world_mut().entity_mut(object);
+        object.insert(crate::Selectable { id: "grid".into() });
         editor.enter();
         editor.settle();
         editor.faces_mode();

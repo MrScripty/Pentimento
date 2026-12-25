@@ -82,10 +82,15 @@ struct Opening {
     entity: Entity,
     triangles: usize,
     since: Instant,
-    /// The work, and the contents of the asset that it began with.
-    job: Option<(Job<Result<Opened, String>>, Option<[usize; 4]>)>,
+    reading: Option<Reading>,
     /// What the interfaces show.
     said: String,
+}
+
+struct Reading {
+    job: Job<Result<Opened, String>>,
+    /// Identity of the asset that it began with.
+    contents: Option<[usize; 4]>,
 }
 
 /// An object as it is edited.
@@ -382,7 +387,7 @@ fn announce(world: &mut World, entity: Entity, triangles: usize) {
         entity,
         triangles,
         since: Instant::now(),
-        job: None,
+        reading: None,
         said: String::new(),
     });
     let selection_mode = state.selection_mode;
@@ -455,10 +460,10 @@ fn go_on_opening(world: &mut World) -> Result<bool, String> {
         return Ok(false);
     };
     let entity = opening.entity;
-    let result = match &opening.job {
+    let result = match &opening.reading {
         None if opening.since.elapsed() < NOTICE => return Ok(!is_cancelled),
         None => None,
-        Some((job, contents)) => match job.poll() {
+        Some(Reading { job, contents }) => match job.poll() {
             Ok(None) => return Ok(!is_cancelled && world.get_entity(entity).is_ok()),
             Ok(Some(opened)) => Some((opened?, *contents)),
             Err(stopped) => return Err(stopped.to_string()),
@@ -479,7 +484,7 @@ fn go_on_opening(world: &mut World) -> Result<bool, String> {
     let source = Source::read(world, entity)?;
     let job = Job::start("Opening", move || Opened::new(source, mode));
     if let Some(opening) = &mut world.resource_mut::<MeshEditState>().opening {
-        opening.job = Some((job, contents));
+        opening.reading = Some(Reading { job, contents });
     }
     Ok(true)
 }

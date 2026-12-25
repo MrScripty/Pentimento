@@ -29,8 +29,9 @@ the mesh asset. Both have to stay the same object.
   groups of faces it touches.
 - Other modes must never see a half-finished operation.
 - The amount of geometry has no fixed limit. Small changes of large objects fit into a
-  frame. What takes longer runs in the background, shows its progress and can be cancelled
-  with Esc. Work that needs more memory than is free is refused before it begins.
+  frame. What takes longer runs in the background and shows its progress. Esc cancels
+  opening and operations, but not writing the object back when the mode ends. Work that
+  needs more memory than is free is refused before it begins.
 - Opening more than half a million triangles takes a while, so it is announced first.
 
 ## Decision
@@ -43,10 +44,11 @@ costs what it changed. Previews in the background skip orders that newer ones re
 clicks and commands that come during such work are kept for a second and then follow in order.
 
 The display compares the state it shows with the one of the session. A few changed groups are
-replaced in the same frame. Larger changes are drawn by a thread into hidden groups, which
-then take the place of the others together. Wires and points of large objects are drawn only
-where they are a few pixels apart. A project that is saved during this mode waits until the
-object has its new mesh.
+replaced in the same frame. After a larger change a thread finds the groups that differ and
+draws them, and they are replaced together. If that is a third of the object or more, all
+groups are made anew and hidden until the last one is there. Wires and points of large
+objects are drawn only where they are a few pixels apart. A project that is saved during this
+mode waits until the object has its new mesh.
 
 ## Alternatives Rejected
 - Writing the asset after every step: painted textures would be laid out again each time.

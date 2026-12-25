@@ -238,7 +238,7 @@ struct Input {
 /// Why a request led to nothing, and the preview that it was to change.
 struct Failed {
     refusal: Refusal,
-    shown: Option<Preview>,
+    shown: Option<Box<Preview>>,
 }
 
 impl From<Refusal> for Failed {
@@ -451,7 +451,7 @@ impl Session {
     fn fall_back(&mut self, failed: Failed, is_preview: bool) -> Refusal {
         self.viewed = None;
         if is_preview {
-            self.preview = failed.shown;
+            self.preview = failed.shown.map(|shown| *shown);
         }
         failed.refusal
     }
@@ -908,7 +908,10 @@ fn make(
 ) -> Result<Preview, Failed> {
     let mut patch = match patch(base, space, order) {
         Ok(patch) => patch,
-        Err(refusal) => return Err(Failed { refusal, shown }),
+        Err(refusal) => {
+            let shown = shown.map(Box::new);
+            return Err(Failed { refusal, shown });
+        }
     };
     if let Some(mut shown) = shown {
         match shown.patched.follow(&base.mesh, patch) {

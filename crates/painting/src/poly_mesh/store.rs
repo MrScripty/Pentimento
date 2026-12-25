@@ -198,7 +198,7 @@ impl<T: Blank> Paged<T> {
             return;
         }
         // Growing by half each time keeps many small additions cheap.
-        let size = size.max(last.block.len() * 3 / 2).max(16).min(PAGE);
+        let size = size.max(last.block.len() * 3 / 2).clamp(16, PAGE);
         let mut block = Vec::with_capacity(size);
         block.extend_from_slice(&last.block);
         block.resize(size, T::BLANK);

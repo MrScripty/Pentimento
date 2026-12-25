@@ -606,7 +606,6 @@ impl Display {
 }
 
 /// Bring the entities in line with the session.
-#[expect(clippy::too_many_arguments, reason = "parameters of a system")]
 pub(super) fn show(
     mut state: ResMut<MeshEditState>,
     meshes: ResMut<Assets<Mesh>>,
