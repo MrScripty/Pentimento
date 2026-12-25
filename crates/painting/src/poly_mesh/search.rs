@@ -75,8 +75,8 @@ impl Order {
             faces.map(key).collect::<Vec<_>>()
         })
         .concat();
-        keys.sort_unstable();
-        let faces: Vec<u32> = keys.iter().map(|key| *key as u32).collect();
+        keys = threads::sort(keys);
+        let faces = threads::each(slots, |i| keys[i as usize] as u32);
         drop(keys);
         let mut place = vec![0; slots];
         for (i, face) in faces.iter().enumerate() {
@@ -141,6 +141,37 @@ pub struct Finder {
     added: Vec<Bounds>,
 }
 
+/// The part of a [`Finder`] that needs no links, so it can be made at the same time.
+pub struct Tree {
+    order: Arc<Order>,
+    leaves: usize,
+    nodes: Vec<Bounds>,
+}
+
+impl Tree {
+    pub fn new(mesh: &PolyMesh) -> Self {
+        let order = Order::new(mesh);
+        let leaves = order.known().div_ceil(LEAF);
+        let width = leaves.next_power_of_two();
+        let mut nodes = vec![Bounds::NONE; 2 * width];
+        let found = threads::parts(leaves, PART / LEAF, |leaves| {
+            let bounds = |leaf| Bounds::of(mesh, order.group(leaf as usize, LEAF, mesh));
+            leaves.map(bounds).collect::<Vec<_>>()
+        });
+        for (i, bounds) in found.into_iter().flatten().enumerate() {
+            nodes[width + i] = bounds;
+        }
+        for node in (1..width).rev() {
+            nodes[node] = nodes[2 * node].with(nodes[2 * node + 1]);
+        }
+        Self {
+            order: Arc::new(order),
+            leaves,
+            nodes,
+        }
+    }
+}
+
 /// Something to look at, nearest first.
 struct Open {
     distance: f32,
@@ -175,34 +206,25 @@ fn spread(value: f32) -> u32 {
 
 impl Finder {
     pub fn new(topology: Topology) -> Self {
-        let mesh = topology.mesh;
-        let order = Arc::new(Order::new(mesh));
-        let leaves = order.known().div_ceil(LEAF);
-        let width = leaves.next_power_of_two();
-        let mut out = Self {
-            mesh: mesh.clone(),
+        Self::with(topology, Tree::new(topology.mesh))
+    }
+    /// `tree` was made for the same mesh.
+    pub fn with(topology: Topology, tree: Tree) -> Self {
+        Self {
+            mesh: topology.mesh.clone(),
             links: topology.links.clone(),
-            order,
-            leaves,
-            width,
-            tree: vec![Bounds::NONE; 2 * width],
+            leaves: tree.leaves,
+            width: tree.nodes.len() / 2,
+            order: tree.order,
+            tree: tree.nodes,
             added: Vec::new(),
-        };
-        let threads = threads::for_work(mesh.face_slots(), PART);
-        let share = PART / LEAF;
-        let found = threads::in_order(threads, leaves.div_ceil(share), |part| {
-            let leaves = part * share..leaves.min((part + 1) * share);
-            leaves.map(|leaf| out.bounds_of(leaf)).collect::<Vec<_>>()
-        });
-        for (i, bounds) in found.into_iter().flatten().enumerate() {
-            out.tree[width + i] = bounds;
         }
-        for node in (1..width).rev() {
-            out.tree[node] = out.tree[2 * node].with(out.tree[2 * node + 1]);
-        }
-        out
     }
 
+    /// The order in which the faces lie near each other.
+    pub fn order(&self) -> &Arc<Order> {
+        &self.order
+    }
     pub fn topology(&self) -> Topology<'_> {
         Topology::new(&self.mesh, &self.links)
     }
