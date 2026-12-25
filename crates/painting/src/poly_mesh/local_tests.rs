@@ -75,7 +75,7 @@ fn difference(local: &Patched, whole: &Patched) -> Option<String> {
 }
 
 /// Random work on a mesh that is never made again as a whole.
-fn work_locally(mut visit: impl FnMut(&Shape, &mut Dice) -> Option<String>) {
+pub(super) fn work_locally(mut visit: impl FnMut(&Shape, &mut Dice) -> Option<String>) {
     let mut failures = Vec::new();
     let mut applied = 0;
     for seed in 1..=60u64 {
@@ -352,5 +352,30 @@ fn many_threads_link_a_mesh_like_one() {
     let (one, many) = (Topology::new(&sheet, &one), Topology::new(&sheet, &many));
     for corner in 0..sheet.corner_slots() as u32 {
         assert_eq!(one.edge_of(corner), many.edge_of(corner));
+    }
+}
+
+#[test]
+fn numbers_are_found_by_their_owner() {
+    use super::links::{GONE, Owned};
+    // Near numbers have near owners at first, then any.
+    let owner = |i: u32| match i {
+        _ if i.is_multiple_of(7) => GONE,
+        0..70_000 => i / 100,
+        _ => i.wrapping_mul(0x9e37_79b9) % 1000,
+    };
+    let owned = Owned::new(150_000, owner);
+    for owners in [0..1000, 300..301, 690..800, 5000..5001] {
+        let (starts, items) = owned.of(owners.clone());
+        assert_eq!(starts.len(), owners.len() + 1);
+        for (place, own) in owners.enumerate() {
+            let found = &items[starts[place] as usize..starts[place + 1] as usize];
+            assert!(
+                found
+                    .iter()
+                    .copied()
+                    .eq((0..150_000).filter(|i| owner(*i) == own))
+            );
+        }
     }
 }

@@ -624,11 +624,24 @@ fn a_large_object_is_announced_before_it_is_opened() {
     let entity = editor.object;
     editor.heard();
     announce(editor.app.world_mut(), entity, 2_000_000);
-    let said = editor.heard().into_iter().any(|message| {
+    let heard = editor.heard();
+    let said = heard.iter().any(|message| {
         matches!(message, BevyToUi::ModelingStateChanged(state)
             if state.running.as_deref().is_some_and(|text| text.contains("2.0 million")))
     });
     assert!(said);
+    // Nothing is selected of it, whatever was of an earlier object.
+    let none = |message: &BevyToUi| {
+        matches!(
+            message,
+            BevyToUi::MeshEditSelectionChanged {
+                vertex_count: 0,
+                edge_count: 0,
+                face_count: 0,
+            }
+        )
+    };
+    assert!(heard.iter().any(none));
     // It is not open yet, and asking again changes nothing.
     editor.send(MeshEditEvent::Enter { entity });
     assert!(editor.state().target_entity.is_none());

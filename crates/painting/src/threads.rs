@@ -1,6 +1,8 @@
 //! Splitting one large computation over the processor's cores.
 
 use std::cell::Cell;
+use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The most threads for work that nobody waits for.
@@ -89,6 +91,119 @@ pub fn in_order<T: Send>(threads: usize, jobs: usize, work: impl Fn(usize) -> T 
     done.into_iter().map(|(_, result)| result).collect()
 }
 
+/// What `work` makes of each part of the numbers below `count`, in their order. `share`
+/// numbers are worth a thread.
+pub(crate) fn parts<T: Send>(
+    count: usize,
+    share: usize,
+    work: impl Fn(Range<u32>) -> T + Sync,
+) -> Vec<T> {
+    in_order(for_work(count, share), count.div_ceil(share), |part| {
+        let range = part * share..((part + 1) * share).min(count);
+        work(range.start as u32..range.end as u32)
+    })
+}
+
+/// A value for each number below `count`. Threads write them where they stay, so that
+/// each also takes the memory for its own.
+pub(crate) fn each<T: Copy + Default + Send>(
+    count: usize,
+    work: impl Fn(u32) -> T + Sync,
+) -> Vec<T> {
+    const SHARE: usize = 1 << 16;
+    let mut all = vec![T::default(); count];
+    let fill = |(part, values): (usize, &mut [T])| {
+        for (i, value) in (part * SHARE..).zip(values) {
+            *value = work(i as u32);
+        }
+    };
+    let jobs = all.chunks_mut(SHARE).enumerate();
+    let threads = for_work(count, SHARE);
+    if threads == 1 {
+        jobs.for_each(fill);
+        return all;
+    }
+    let jobs = Mutex::new(jobs);
+    let next = || {
+        jobs.lock()
+            .expect("nothing panics while it is locked")
+            .next()
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while let Some(job) = next() {
+                    fill(job);
+                }
+            });
+        }
+    });
+    all
+}
+
+/// All parts in one list. Threads copy them, and take the memory for it.
+pub(crate) fn joined<T, P>(parts: &[P]) -> Vec<T>
+where
+    T: Copy + Default + Send + Sync,
+    P: AsRef<[T]> + Sync,
+{
+    let count = parts.iter().map(|part| part.as_ref().len()).sum();
+    let mut all = vec![T::default(); count];
+    let threads = for_work(count, 1 << 18);
+    std::thread::scope(|scope| {
+        let mut rest = &mut all[..];
+        for parts in parts.chunks(parts.len().div_ceil(threads).max(1)) {
+            let (own, others) =
+                rest.split_at_mut(parts.iter().map(|part| part.as_ref().len()).sum());
+            rest = others;
+            let copy = move || {
+                let mut rest = own;
+                for part in parts.iter().map(AsRef::as_ref) {
+                    let (own, others) = rest.split_at_mut(part.len());
+                    own.copy_from_slice(part);
+                    rest = others;
+                }
+            };
+            match threads {
+                1 => copy(),
+                _ => drop(scope.spawn(copy)),
+            }
+        }
+    });
+    all
+}
+
+/// Whether all numbers below `count` pass.
+pub(crate) fn all(count: usize, test: impl Fn(u32) -> bool + Sync) -> bool {
+    let parts = parts(count, 1 << 18, |mut range| range.all(&test));
+    parts.into_iter().all(|passed| passed)
+}
+
+/// Sort numbers. Each thread takes those between two of them.
+pub(crate) fn sort(mut numbers: Vec<u64>) -> Vec<u64> {
+    const SHARE: usize = 1 << 17;
+    let threads = for_work(numbers.len(), SHARE);
+    if threads == 1 {
+        numbers.sort_unstable();
+        return numbers;
+    }
+    // Every so-many-th number shows how they are spread.
+    let step = numbers.len() / (threads * 64);
+    let mut sample: Vec<u64> = numbers.iter().step_by(step).copied().collect();
+    sample.sort_unstable();
+    let limit = |part: usize| sample[part * sample.len() / threads];
+    let sorted = in_order(threads, threads, |part| {
+        let low = if part == 0 { 0 } else { limit(part) };
+        let high = (part + 1 < threads).then(|| limit(part + 1));
+        let own = numbers.iter().copied();
+        let own = own.filter(|n| *n >= low && high.is_none_or(|high| *n < high));
+        let mut own: Vec<u64> = own.collect();
+        own.sort_unstable();
+        own
+    });
+    sorted.concat()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +227,23 @@ mod tests {
         assert_eq!(in_order(1, 100, |i| i * i), expected);
         assert!(in_order(4, 0, |i| i).is_empty());
         assert_eq!(for_work(10, 100), 1);
+        assert_eq!(each(100, |i| i as usize * i as usize), expected);
+        assert_eq!(parts(10, 4, |range| range.len()), [4, 4, 2]);
+        let many = parts(1_000_000, 70_000, |range| range.collect::<Vec<u32>>());
+        assert!(joined(&many).into_iter().eq(0..1_000_000));
+        assert_eq!(joined(&[vec![1], vec![], vec![2, 3]]), [1, 2, 3]);
+        assert!(joined::<u8, Vec<u8>>(&[]).is_empty());
+        assert!(all(1 << 19, |i| i < 1 << 19) && !all(1 << 19, |i| i != 400_000));
+    }
+
+    #[test]
+    fn threads_sort_like_one() {
+        let mix = |i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for wrap in [u64::MAX, 3] {
+            let numbers: Vec<u64> = (0..600_000).map(|i| mix(i) % wrap).collect();
+            let mut expected = numbers.clone();
+            expected.sort_unstable();
+            assert!(sort(numbers) == expected);
+        }
     }
 }

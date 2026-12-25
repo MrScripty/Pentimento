@@ -14,7 +14,8 @@ use bevy::render::render_resource::{Face, PrimitiveTopology};
 use painting::{FaceSides, MeshHit, SurfaceAtlas, SurfaceHit, SurfaceMesh, SurfacePoint};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 
 /// Mesh assets borrowed from a system parameter or directly from the world.
 pub trait MeshAssets: DetectChanges + std::ops::Deref<Target = Assets<Mesh>> {}
@@ -31,6 +32,49 @@ struct Entry {
     /// anything here needs the hierarchy.
     surface: Option<Option<Arc<SurfaceMesh>>>,
     atlases: Vec<Arc<SurfaceAtlas>>,
+    /// A thread that makes the surface and a layout.
+    making: Option<Making>,
+}
+
+/// A surface and a layout for painting it, as far as the mesh allows them.
+type Made = (Option<Arc<SurfaceMesh>>, Option<Arc<SurfaceAtlas>>);
+pub(crate) type Making = Mutex<Receiver<Made>>;
+
+/// Corners of triangles from which on a surface is made on a thread of its own.
+const LARGE: usize = 600_000;
+
+impl Entry {
+    fn new(checked: Tick, fingerprint: u64) -> Self {
+        Self {
+            checked,
+            is_quiet: true,
+            fingerprint,
+            takes_paint: None,
+            surface: None,
+            atlases: Vec::new(),
+            making: None,
+        }
+    }
+    /// Take what a thread has made, if it is done or `wait` is true.
+    fn receive(&mut self, wait: bool) {
+        let Some(making) = &mut self.making else {
+            return;
+        };
+        let result = making.get_mut().unwrap_or_else(|e| e.into_inner());
+        let made = match wait {
+            true => result.recv().ok(),
+            false => match result.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                made => made.ok(),
+            },
+        };
+        self.making = None;
+        if self.surface.is_none() {
+            let (surface, atlas) = made.unwrap_or_default();
+            self.surface = Some(surface);
+            self.atlases.extend(atlas);
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -47,6 +91,7 @@ impl SurfaceCache {
         id: AssetId<Mesh>,
     ) -> Option<Arc<SurfaceMesh>> {
         let entry = self.entry(meshes, id)?;
+        entry.receive(true);
         entry
             .surface
             .get_or_insert_with(|| build(meshes.get(id).expect("checked mesh asset")))
@@ -90,6 +135,33 @@ impl SurfaceCache {
         Some(atlas)
     }
 
+    /// The layout for a texture size. For a large mesh a thread makes it, and until then
+    /// there is none.
+    pub fn atlas_soon(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+        size: (u32, u32),
+    ) -> Option<Arc<SurfaceAtlas>> {
+        let mesh = meshes.get(id)?;
+        let entry = self.entry(meshes, id)?;
+        entry.receive(false);
+        if entry.surface.is_none() && is_large(mesh) {
+            if entry.making.is_none() {
+                entry.making = make(mesh, size);
+            }
+            if entry.making.is_some() {
+                return None;
+            }
+        }
+        self.atlas(meshes, id, size)
+    }
+
+    /// Whether a thread makes the surface of this mesh.
+    pub fn is_making(&self, id: AssetId<Mesh>) -> bool {
+        self.entries.get(&id).is_some_and(|e| e.making.is_some())
+    }
+
     /// The layout for a texture size, if nothing has to be built for it.
     pub fn known_atlas(
         &mut self,
@@ -97,8 +169,25 @@ impl SurfaceCache {
         id: AssetId<Mesh>,
         size: (u32, u32),
     ) -> Option<Arc<SurfaceAtlas>> {
-        let atlases = &self.entry(meshes, id)?.atlases;
+        let entry = self.entry(meshes, id)?;
+        entry.receive(false);
+        let atlases = &entry.atlases;
         atlases.iter().find(|a| a.dimensions() == size).cloned()
+    }
+
+    /// A mesh was just changed and has these contents now. A thread may make its surface.
+    #[cfg(feature = "mesh_editing")]
+    pub(crate) fn changed(
+        &mut self,
+        meshes: &impl MeshAssets,
+        id: AssetId<Mesh>,
+        contents: u64,
+        making: Option<Making>,
+    ) {
+        let mut entry = Entry::new(meshes.last_changed(), contents);
+        entry.making = making;
+        let before = self.entries.insert(id, entry);
+        crate::background::discard(before);
     }
 
     /// Keep a surface and layout that were built elsewhere, if the mesh still has
@@ -128,14 +217,9 @@ impl SurfaceCache {
         surface: Arc<SurfaceMesh>,
         atlas: Arc<SurfaceAtlas>,
     ) {
-        let entry = Entry {
-            checked: meshes.last_changed(),
-            is_quiet: true,
-            fingerprint: contents,
-            takes_paint: None,
-            surface: Some(Some(surface)),
-            atlases: vec![atlas],
-        };
+        let mut entry = Entry::new(meshes.last_changed(), contents);
+        entry.surface = Some(Some(surface));
+        entry.atlases.push(atlas);
         let before = self.entries.insert(id, entry);
         crate::background::discard(before);
     }
@@ -147,14 +231,8 @@ impl SurfaceCache {
             self.pruned = Some(tick);
         }
         let mesh = meshes.get(id)?;
-        let entry = self.entries.entry(id).or_insert_with(|| Entry {
-            checked: tick,
-            is_quiet: true,
-            fingerprint: fingerprint(mesh),
-            takes_paint: None,
-            surface: None,
-            atlases: Vec::new(),
-        });
+        let new = || Entry::new(tick, fingerprint(mesh));
+        let entry = self.entries.entry(id).or_insert_with(new);
         if entry.checked != tick {
             entry.checked = tick;
             entry.is_quiet = true;
@@ -162,14 +240,7 @@ impl SurfaceCache {
             entry.takes_paint = None;
             let current = fingerprint(mesh);
             if entry.fingerprint != current {
-                *entry = Entry {
-                    checked: tick,
-                    is_quiet: true,
-                    fingerprint: current,
-                    takes_paint: None,
-                    surface: None,
-                    atlases: Vec::new(),
-                };
+                *entry = Entry::new(tick, current);
             }
         }
         Some(entry)
@@ -210,6 +281,44 @@ fn settle(
     mut cache: ResMut<SurfaceCache>,
 ) {
     cache.settle(&mut changes, meshes.last_changed());
+}
+
+/// Whether the surface of this mesh takes too long to be made within a frame.
+pub(crate) fn is_large(mesh: &Mesh) -> bool {
+    mesh.indices().map_or(mesh.count_vertices(), Indices::len) > LARGE
+}
+
+/// Let a thread make the surface of a mesh and its layout. `None` if there is no thread.
+pub(crate) fn make(mesh: &Mesh, (width, height): (u32, u32)) -> Option<Making> {
+    // Only what the surface is made from, because this copy costs a part of a frame.
+    let mut copy = Mesh::new(mesh.primitive_topology(), mesh.asset_usage);
+    for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_UV_0] {
+        match mesh.attribute(attribute) {
+            Some(VertexAttributeValues::Float32x3(values)) => {
+                copy.insert_attribute(attribute, copied(values));
+            }
+            Some(VertexAttributeValues::Float32x2(values)) => {
+                copy.insert_attribute(attribute, copied(values));
+            }
+            _ => {}
+        }
+    }
+    match mesh.indices() {
+        Some(Indices::U32(indices)) => copy.insert_indices(Indices::U32(copied(indices))),
+        Some(indices) => copy.insert_indices(indices.clone()),
+        None => {}
+    }
+    let (sender, result) = channel();
+    let work = move || {
+        let surface = build(&copy);
+        drop(copy);
+        let atlas = surface.clone();
+        let atlas = atlas.and_then(|surface| SurfaceAtlas::new(surface, width, height));
+        // Nobody listens any more if the mesh changed meanwhile.
+        let _ = sender.send((surface, atlas.map(Arc::new)));
+    };
+    let thread = std::thread::Builder::new().name("painted surface".into());
+    thread.spawn(work).ok().map(|_| Mutex::new(result))
 }
 
 pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {
@@ -417,6 +526,26 @@ mod tests {
                 .surface(&world.resource_ref::<Assets<Mesh>>(), handle.id())
                 .unwrap()
         })
+    }
+
+    #[test]
+    fn a_thread_makes_the_surface_of_a_large_mesh() {
+        let (mut world, _) = world();
+        let mesh = Plane3d::default().mesh().subdivisions(400).build();
+        assert!(is_large(&mesh));
+        let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        let soon = |world: &mut World| {
+            world.resource_scope(|world, mut cache: Mut<SurfaceCache>| {
+                let meshes = world.resource_ref::<Assets<Mesh>>();
+                cache.atlas_soon(&meshes, handle.id(), (64, 64))
+            })
+        };
+        assert!(soon(&mut world).is_none());
+        // Whoever cannot wait gets the same one.
+        let now = surface(&mut world, &handle);
+        assert_eq!(now.face_count(), 2 * 401 * 401);
+        let atlas = soon(&mut world).unwrap();
+        assert!(Arc::ptr_eq(atlas.mesh(), &now));
     }
 
     #[test]

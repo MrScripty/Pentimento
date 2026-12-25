@@ -71,7 +71,7 @@ impl std::fmt::Display for Stopped {
 }
 
 /// Free something large without making the frame wait.
-#[cfg(feature = "sculpting")]
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
 pub(crate) fn discard<T: Send + 'static>(value: T) {
     let free = std::thread::Builder::new().name("discard".into());
     // Without a thread it is freed here, together with the closure.

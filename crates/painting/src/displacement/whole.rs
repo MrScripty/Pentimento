@@ -6,7 +6,7 @@
 use super::ShownSurface;
 use super::finer::in_part;
 use crate::relief::{Rectangle, Relief, tangents};
-use crate::surface_mesh::weld;
+use crate::weld::weld;
 use glam::{Mat3, Vec3};
 
 /// Vertices at one place belong to one smooth surface if their normals are this close.

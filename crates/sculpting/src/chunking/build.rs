@@ -181,35 +181,59 @@ impl SurfaceMesh {
 
     /// The faces as they are meant, for tools that work with polygons.
     pub fn polygons(&self) -> Polygons {
+        const PART: usize = 1 << 15;
         let halves = self.other_halves();
-        let mut polygons = Polygons {
-            faces: Vec::with_capacity(self.triangles.len()),
-            of_triangle: vec![NONE; self.triangles.len()],
-        };
-        for (face, &[a, b, c]) in self.triangles.iter().enumerate() {
-            let number = polygons.faces.len() as u32;
-            let half = halves.get(face).copied().unwrap_or(NONE);
-            if half < face as u32 {
-                polygons.of_triangle[face] = polygons.of_triangle[half as usize];
-                continue;
+        let half_of = |face: usize| halves.get(face).copied().unwrap_or(NONE);
+        // The first half of a face gives it its number.
+        let is_first = |face: usize| half_of(face) >= face as u32;
+        let count = self.triangles.len();
+        let mut next = 0;
+        let starts: Vec<u32> = (0..count.div_ceil(PART))
+            .into_par_iter()
+            .map(|part| part * PART..count.min((part + 1) * PART))
+            .map(|faces| faces.filter(|face| is_first(*face)).count() as u32)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|faces| {
+                next += faces;
+                next - faces
+            })
+            .collect();
+        let mut numbers = vec![0; count];
+        let parts = numbers.par_chunks_mut(PART).enumerate();
+        parts.zip(starts).for_each(|((part, numbers), start)| {
+            let firsts = numbers.iter_mut().enumerate();
+            let firsts = firsts.filter(|(i, _)| is_first(part * PART + i));
+            for (number, (_, place)) in (start..).zip(firsts) {
+                *place = number;
             }
-            polygons.of_triangle[face] = number;
+        });
+        let of_triangle = (0..count).into_par_iter().map(|face| match is_first(face) {
+            true => numbers[face],
+            false => numbers[half_of(face) as usize],
+        });
+        let faces = (0..count).into_par_iter().filter(|face| is_first(*face));
+        let faces = faces.map(|face| {
+            let [a, b, c] = self.triangles[face];
+            let half = half_of(face);
             if half == NONE {
-                polygons.faces.push([a, b, c, NONE]);
-                continue;
+                return [a, b, c, NONE];
             }
             // Insert the corner of the other half into the edge between them.
             let edge = self.diagonals[face] as usize;
             let ends = [[a, b, c][edge], [a, b, c][(edge + 1) % 3]];
             let far = self.triangles[half as usize];
             let far = far.into_iter().find(|v| !ends.contains(v)).unwrap_or(NONE);
-            polygons.faces.push(match edge {
+            match edge {
                 0 => [a, far, b, c],
                 1 => [a, b, far, c],
                 _ => [a, b, c, far],
-            });
+            }
+        });
+        Polygons {
+            faces: faces.collect(),
+            of_triangle: of_triangle.collect(),
         }
-        polygons
     }
 
     /// The surface of some faces, with the source of each of its vertices.

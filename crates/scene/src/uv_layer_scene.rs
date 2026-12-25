@@ -1340,6 +1340,86 @@ impl PlacedPaint {
     }
 }
 
+/// Bring the paint of an object along to some texels of its texture, each with the place
+/// where it lies now. All others keep theirs to the last bit.
+#[cfg(feature = "mesh_editing")]
+pub(crate) fn move_texels(
+    world: &mut World,
+    entity: Entity,
+    moves: &[(u32, Vec2)],
+) -> Result<(), String> {
+    let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+    let handle = handle.ok_or("Missing material")?.0.clone();
+    let painted = world.get::<MeshPaintTexture>(entity);
+    let texture = match painted {
+        Some(painted) => painted.original_texture.clone(),
+        None => {
+            let materials = world.resource::<Assets<StandardMaterial>>();
+            let material = materials.get(&handle).ok_or("Missing material")?;
+            material.base_color_texture.clone()
+        }
+    };
+    if painted.is_some() {
+        enable(world, entity)?;
+    }
+    let moved = texture.map(|handle| moved_image(world, &handle, moves));
+    let moved = moved.transpose()?;
+    // Paint that is shown covers the object's own texture.
+    let mut is_bound = true;
+    if let Some(paintable) = world.get::<PaintableMesh>(entity)
+        && world.get::<MeshPaintTexture>(entity).is_some()
+    {
+        let id = paintable.mesh_id;
+        let original = moved.as_ref().map(|image| {
+            let data = world.resource::<Assets<Image>>().get(image);
+            let data = data.and_then(|image| image.data.clone());
+            (image.id(), data.unwrap_or_default())
+        });
+        world
+            .resource_mut::<MeshPaintingResource>()
+            .move_texels(id, moves, original);
+        if let Some(mut texture) = world.get_mut::<MeshPaintTexture>(entity) {
+            is_bound = !texture.has_paint;
+            if moved.is_some() {
+                texture.original_texture = moved.clone();
+            }
+        }
+    }
+    if let Some(image) = moved.filter(|_| is_bound) {
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut material = materials.get_mut(&handle).ok_or("Missing material")?;
+        material.base_color_texture = Some(image);
+    }
+    Ok(())
+}
+
+/// A copy of a texture with some texels from elsewhere. Another object may show the
+/// texture itself.
+#[cfg(feature = "mesh_editing")]
+fn moved_image(
+    world: &mut World,
+    handle: &Handle<Image>,
+    moves: &[(u32, Vec2)],
+) -> Result<Handle<Image>, String> {
+    let mut images = world.resource_mut::<Assets<Image>>();
+    let mut image = images
+        .get(handle)
+        .ok_or("Missing original texture")?
+        .clone();
+    let (width, height) = (image.width(), image.height());
+    let count = width as usize * height as usize * 4;
+    let data = image.data.as_mut().filter(|data| data.len() == count);
+    let data = data.ok_or("This object's own texture cannot be moved.")?;
+    let mut texels: Vec<[f32; 4]> = Vec::with_capacity(count / 4);
+    texels.extend(data.as_chunks::<4>().0.iter().map(|p| p.map(f32::from)));
+    painting::surface_fill::carry_some(moves, &mut texels, width, |p| p.map(f32::round));
+    for (texel, _) in moves {
+        let texel = *texel as usize;
+        data[texel * 4..][..4].copy_from_slice(&texels[texel].map(|v| v as u8));
+    }
+    Ok(images.add(image))
+}
+
 /// A copy of an sRGB image at another size.
 fn resized_image(image: &Image, width: u32, height: u32) -> Option<Image> {
     let size = image.texture_descriptor.size;

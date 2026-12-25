@@ -12,7 +12,7 @@
 //! - [`select`]: selections and what follows from them
 //! - [`pick`], [`search`]: finding elements under the pointer
 //! - [`shading`], [`triangulate`]: the mesh as the renderer needs it
-//! - [`layout`]: texture space for faces that have none of their own
+//! - [`layout`], [`room`]: texture space for faces that have none of their own
 //! - [`document`]: the saved form
 
 pub mod document;
@@ -24,12 +24,15 @@ mod local_tests;
 pub mod patch;
 pub mod pick;
 mod pieces;
+pub mod room;
 pub mod search;
 pub mod select;
 pub mod shading;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod texture_tests;
 pub mod tools;
 pub mod triangulate;
 
@@ -42,7 +45,8 @@ use crate::threads;
 use glam::{Vec2, Vec3};
 use std::borrow::Cow;
 use std::ops::Range;
-use store::{Blank, PAGE, Paged, Seen, Writer};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use store::{Blank, PAGE, Paged, Writer};
 
 /// Why an operation is not possible, as a sentence for the user.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -170,6 +174,19 @@ impl Builder {
             count: 0,
         }
     }
+    /// Parts that follow each other, each made by a thread of its own.
+    pub fn joined(parts: Vec<Self>) -> Self {
+        let mut out = Self::new(parts.iter().map(|part| part.heads.len()).sum());
+        for part in parts {
+            let shift = out.corners.join(part.corners) as u32;
+            out.heads.extend(part.heads.into_iter().map(|head| Head {
+                start: head.start + shift,
+                ..head
+            }));
+            out.count += part.count;
+        }
+        out
+    }
     pub fn face(&mut self, corners: &[Corner], smooth: bool) {
         self.heads.push(Head {
             start: self.corners.run(corners) as u32,
@@ -224,6 +241,24 @@ impl PolyMesh {
         builder.checked(&positions, mapped)
     }
 
+    /// Build from the faces that `faces` tells for every number below `count`. Several
+    /// threads ask for them.
+    pub fn from_numbered(
+        positions: &[Vec3],
+        count: usize,
+        faces: impl Fn(u32, &mut dyn FnMut(&[Corner], bool)) + Sync,
+        mapped: bool,
+    ) -> Result<Self, Refusal> {
+        let parts = threads::parts(count, 1 << 16, |range| {
+            let mut builder = Builder::new(range.len());
+            for number in range {
+                faces(number, &mut |corners, smooth| builder.face(corners, smooth));
+            }
+            builder
+        });
+        Builder::joined(parts).checked(positions, mapped)
+    }
+
     /// Build from plain polygons, such as the result of a remesh, without texture
     /// coordinates or creases.
     pub fn from_polygons<'a>(
@@ -244,18 +279,23 @@ impl PolyMesh {
     }
 
     fn drop_unused_vertices(&mut self) {
-        let mut used = Seen::new(self.positions.len());
-        for face in self.faces() {
-            for corner in self.face(face) {
-                used.insert(corner.vertex);
+        let count = self.positions.len();
+        let used: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
+        let is_used = |vertex: u32| used[vertex as usize].load(Relaxed);
+        threads::parts(self.face_slots(), 1 << 15, |faces| {
+            for corner in faces.flat_map(|face| self.face(face)) {
+                // Others look at the same memory, so it is only written to if need be.
+                if !is_used(corner.vertex) {
+                    used[corner.vertex as usize].store(true, Relaxed);
+                }
             }
-        }
-        let used = used.into_marks(self.positions.len());
-        self.vertex_count = used.count();
-        if self.vertex_count == self.positions.len() {
+        });
+        if threads::all(count, is_used) {
+            self.vertex_count = count;
             return;
         }
-        let kept = used.to_vec();
+        let kept: Vec<u32> = (0..count as u32).filter(|v| is_used(*v)).collect();
+        self.vertex_count = kept.len();
         let mut place = vec![0; self.positions.len()];
         for (new, old) in kept.iter().enumerate() {
             place[*old as usize] = new as u32;
@@ -415,13 +455,6 @@ impl PolyMesh {
     pub fn corner(&self, corner: u32) -> &Corner {
         &self.corners[corner]
     }
-    /// Every corner of a face with its vertex.
-    pub(crate) fn corner_vertices(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        self.faces().flat_map(|face| {
-            let vertices = self.face(face).iter().map(|c| c.vertex);
-            self.face_range(face).zip(vertices)
-        })
-    }
     pub fn smooth(&self, face: u32) -> bool {
         self.heads[face].smooth
     }
@@ -467,6 +500,16 @@ impl PolyMesh {
             let old = std::mem::replace(&mut corner.uv, uv);
             old.to_array().map(f32::to_bits) != uv.to_array().map(f32::to_bits)
         });
+        out
+    }
+
+    /// The same polygons, some corners of which have other texture coordinates.
+    pub fn with_some_uvs(&self, uvs: &[(u32, Vec2)]) -> Self {
+        let mut out = self.clone();
+        for &(corner, uv) in uvs {
+            let old = *self.corner(corner);
+            out.corners.set(corner, Corner { uv, ..old });
+        }
         out
     }
 

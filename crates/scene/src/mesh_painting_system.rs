@@ -380,6 +380,34 @@ impl MeshPaintingResource {
         }
         true
     }
+    /// Bring an object's paint along to some texels, and show only these again.
+    /// `original` is the object's own texture below it, if that was moved, too.
+    #[cfg(feature = "mesh_editing")]
+    pub(crate) fn move_texels(
+        &mut self,
+        id: u32,
+        moves: &[(u32, Vec2)],
+        original: Option<(bevy::asset::AssetId<Image>, Vec<u8>)>,
+    ) {
+        self.invalidate_mesh(id);
+        let layers = self.uv_layers.get_mut(&id);
+        let (Some(layers), Some(surface)) = (layers, self.uv_surfaces.get_mut(&id)) else {
+            return;
+        };
+        layers.move_texels(moves);
+        let (active, width) = (layers.active(), surface.dimensions().0);
+        for (texel, _) in moves {
+            let pixels = surface.atlas.surface_mut().pixels_mut();
+            pixels[*texel as usize] = active.working_pixel(*texel as usize);
+            surface.atlas.mark_dirty(texel % width, texel / width);
+        }
+        if let Some((image, bytes)) = original {
+            if let Some((_, own)) = self.installed_owners.get_mut(&id) {
+                *own = Some(image);
+            }
+            self.shared_original_bytes.insert(id, Some(bytes));
+        }
+    }
     /// Whether a live layer must wait before it changes under the user's hand.
     pub(crate) fn is_busy_with(&self, id: u32, layer: u32) -> bool {
         let active = self

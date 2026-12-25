@@ -327,6 +327,14 @@ impl<T: Blank> Writer<T> {
             self.pages.push(Page::new(block.into()));
         }
     }
+    /// Add all that another writer has. Returns what its numbers grow by.
+    pub fn join(&mut self, other: Self) -> usize {
+        self.close();
+        let shift = self.len();
+        self.pages.extend(other.pages);
+        self.open = other.open;
+        shift
+    }
     /// Add a run and return the number of its first element.
     pub fn run(&mut self, values: &[T]) -> usize {
         if self.open.len() + values.len() > PAGE {

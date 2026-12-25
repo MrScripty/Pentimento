@@ -202,6 +202,24 @@ pub fn carry<const N: usize>(places: &[Vec2], old: &[[f32; N]], width: u32) -> V
     moved.collect()
 }
 
+/// The same for a few texels, each with the place that its paint comes from. The others
+/// stay as they are. `clean` makes a valid value of a mixed one.
+pub fn carry_some<const N: usize>(
+    moves: &[(u32, Vec2)],
+    plane: &mut [[f32; N]],
+    width: u32,
+    clean: impl Fn([f32; N]) -> [f32; N],
+) {
+    let height = (plane.len() / width.max(1) as usize) as u32;
+    let found = moves
+        .iter()
+        .map(|(_, uv)| clean(between(plane, (width, height), *uv)));
+    let found: Vec<[f32; N]> = found.collect();
+    for ((texel, _), value) in moves.iter().zip(found) {
+        plane[*texel as usize] = value;
+    }
+}
+
 /// Transfer a texture of the same object to an atlas of another size. `width` is
 /// that of `old`.
 pub fn resample<const N: usize>(

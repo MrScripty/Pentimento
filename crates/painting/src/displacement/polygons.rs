@@ -240,6 +240,35 @@ mod tests {
     }
 
     #[test]
+    fn many_triangles_move_like_a_few() {
+        // More corners than fit into a page, whose last places stay empty.
+        let side = 40;
+        let place = |i: u32| Vec3::new((i % side) as f32, (i / side) as f32, 0.0) / side as f32;
+        let points: Vec<Vec3> = (0..side * side).map(place).collect();
+        let cells = (0..side * (side - 1)).filter(|i| i % side != side - 1);
+        let triangles = cells.flat_map(|a| [[a, a + 1, a + side], [a + 1, a + side + 1, a + side]]);
+        let faces: Vec<NewFace> = triangles
+            .map(|triangle| NewFace {
+                corners: triangle
+                    .map(|vertex| Corner {
+                        vertex,
+                        uv: points[vertex as usize].truncate(),
+                        hard: false,
+                    })
+                    .to_vec(),
+                smooth: true,
+            })
+            .collect();
+        let mesh = PolyMesh::from_faces(points, faces, true).unwrap();
+        assert!(mesh.corner_slots() > mesh.corner_count());
+        for splits in 0..2 {
+            let moved = displaced_polygons(&mesh, splits, &flat(0.5), 1.0).unwrap();
+            let is_up = |p: &Vec3| (p.z - 0.5).abs() < 1e-5;
+            assert!(moved.positions().iter().all(is_up), "{splits}");
+        }
+    }
+
+    #[test]
     fn dividing_keeps_the_drawn_surface_the_texture_and_hard_edges() {
         let mesh = sheet();
         for splits in 0..4 {

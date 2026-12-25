@@ -1283,6 +1283,37 @@ impl UvLayers {
         self.clear_history();
         Ok(())
     }
+    /// Bring paint along to some texels, each with the place where it lies now. All
+    /// others keep theirs to the last bit. This ends the history of the paint, because
+    /// its steps know only the places from before.
+    pub fn move_texels(&mut self, moves: &[(u32, glam::Vec2)]) {
+        use crate::surface_fill::carry_some;
+        let width = self.document.width;
+        for layer in &mut self.document.layers {
+            carry_some(moves, &mut layer.pixels, width, |texel| {
+                let mut texel = [texel];
+                crate::pixel_filter::keep_valid(&mut texel, None);
+                texel[0]
+            });
+            if let Some(material) = &mut layer.material {
+                let valid = |texel| crate::material::over(texel, 1.0, [0.0; 4]);
+                carry_some(moves, material, width, valid);
+            }
+            if let Some(height) = &mut layer.height {
+                carry_some(moves, height.as_chunks_mut::<1>().0, width, |height| height);
+            }
+            let masks = [&mut layer.mask, &mut layer.live_mask];
+            for mask in masks.into_iter().flatten() {
+                let valid = |[value]: [f32; 1]| [value.clamp(0.0, 1.0)];
+                carry_some(moves, mask.as_chunks_mut::<1>().0, width, valid);
+            }
+        }
+        let ids: Vec<u32> = self.document.layers.iter().map(|l| l.meta.id).collect();
+        for id in ids {
+            self.touch(id, true);
+        }
+        self.clear_history();
+    }
     pub fn paintable(&self) -> Result<(), String> {
         if self.active().is_filled() && self.active().meta.paint_target == UvPaintTarget::Color {
             Err("A material fills this layer. Paint its mask, or bake it to paint on it.".into())
