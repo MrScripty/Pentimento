@@ -5,7 +5,7 @@
 
 use glam::{Mat3, Vec2, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::bake;
 use super::noise::hash;
@@ -212,7 +212,7 @@ pub struct SurfaceInputs {
 
 /// Learned from the shape at its size alone.
 #[derive(Default)]
-struct Shape {
+pub(super) struct Shape {
     normals: OnceLock<Vec<Vec3>>,
     bends: OnceLock<Bends>,
     directions: OnceLock<Vec<[f32; 6]>>,
@@ -220,6 +220,22 @@ struct Shape {
     parts: OnceLock<Vec<u32>>,
     islands: OnceLock<Vec<u32>>,
     probes: OnceLock<bake::Probes>,
+}
+
+/// Tells one shape at one size and in one layout from all others.
+#[derive(Clone, Debug)]
+pub(super) struct Identity(Weak<Shape>);
+
+impl PartialEq for Identity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Identity {
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
 }
 
 impl SurfaceInputs {
@@ -275,6 +291,10 @@ impl SurfaceInputs {
     }
     pub fn placement(&self) -> &Placement {
         &self.placement
+    }
+    /// Everything that does not depend on the placement is the same for equal ones.
+    pub(super) fn identity(&self) -> Identity {
+        Identity(Arc::downgrade(&self.shape))
     }
     pub(super) fn sizes(&self) -> Mat3 {
         Mat3::from_diagonal(self.scale)
@@ -375,7 +395,7 @@ impl SurfaceInputs {
         let make = || Bends::new(&self.mesh, self.sizes());
         self.shape.bends.get_or_init(make)
     }
-    fn probes(&self) -> &bake::Probes {
+    pub(super) fn probes(&self) -> &bake::Probes {
         let make = || bake::Probes::new(self);
         self.shape.probes.get_or_init(make)
     }

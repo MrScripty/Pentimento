@@ -12,7 +12,9 @@ mod builtin;
 pub mod catalog;
 pub mod document;
 mod inputs;
+pub mod measure;
 mod noise;
+pub mod plan;
 mod preview;
 mod program;
 mod run;
@@ -27,5 +29,5 @@ pub use document::{
 };
 pub use inputs::{Placement, SurfaceInputs, Texels};
 pub use preview::Preview;
-pub use program::Program;
+pub use program::{Has, Prints, Program};
 pub use run::{Filled, Painted, Region};

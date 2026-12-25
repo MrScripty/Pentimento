@@ -66,9 +66,9 @@ struct Part<'a> {
 }
 
 /// Everything a step may look at besides lanes.
-struct Scene<'a> {
-    inputs: &'a SurfaceInputs,
-    measured: Vec<Arc<Vec<f32>>>,
+pub(super) struct Scene<'a> {
+    pub inputs: &'a SurfaceInputs,
+    pub measured: Vec<Arc<Vec<f32>>>,
     painted: Painted<'a>,
     /// The object's box in its own axes and in the scene's.
     boxes: [(Vec3, Vec3); 2],
@@ -103,18 +103,54 @@ impl Program {
         stop: &AtomicBool,
     ) -> Option<Filled> {
         let (width, height) = inputs.texels().dimensions();
-        let count = width as usize * height as usize;
         let (x, y, w, h) = region;
         let fits = x.checked_add(w).is_some_and(|end| end <= width)
-            && y.checked_add(h).is_some_and(|end| end <= height)
-            && painted.mask.is_none_or(|m| m.len() == count)
-            && painted.below.is_none_or(|c| c.len() == count);
+            && y.checked_add(h).is_some_and(|end| end <= height);
         if !fits {
             return None;
         }
+        let scene = self.scene(inputs, painted, stop)?;
+        let mut out = self.empty(w, h);
+        let parts = self.split(inputs, region, &mut out);
+        let texels: usize = parts.iter().flat_map(|p| &p.runs).map(Range::len).sum();
+        let threads = threads::for_layers(texels * self.ops.len().max(8), 1 << 14);
+        let parts: Vec<Mutex<Part>> = parts.into_iter().map(Mutex::new).collect();
+        threads::in_order(threads, parts.len(), |i| {
+            // Each part belongs to the one thread that took its number.
+            let mut part = parts[i].lock().unwrap_or_else(|e| e.into_inner());
+            if !stop.load(Ordering::Relaxed) {
+                self.fill(&scene, region, &mut part);
+            }
+        });
+        drop(parts);
+        (!stop.load(Ordering::Relaxed)).then_some(out)
+    }
+
+    /// Learn what the steps need to know about the surface. `None` if the paint is of
+    /// another size, or if `stop` was raised meanwhile.
+    pub(super) fn scene<'a>(
+        &self,
+        inputs: &'a SurfaceInputs,
+        painted: Painted<'a>,
+        stop: &AtomicBool,
+    ) -> Option<Scene<'a>> {
         let bakes: Vec<Bake> = self.needs.iter().map(|n| bake_of(n, inputs)).collect();
         let measured = inputs.prepare(&bakes, stop)?;
-        let scene = Scene {
+        self.scene_with(inputs, painted, measured)
+    }
+
+    /// The same with measurements that were already made.
+    pub(super) fn scene_with<'a>(
+        &self,
+        inputs: &'a SurfaceInputs,
+        painted: Painted<'a>,
+        measured: Vec<Arc<Vec<f32>>>,
+    ) -> Option<Scene<'a>> {
+        let (width, height) = inputs.texels().dimensions();
+        let count = width as usize * height as usize;
+        let fits = painted.mask.is_none_or(|m| m.len() == count)
+            && painted.below.is_none_or(|c| c.len() == count);
+        fits.then(|| Scene {
             inputs,
             measured,
             painted,
@@ -131,21 +167,7 @@ impl Program {
                     (Vec3::ZERO, Vec3::ONE)
                 }
             }),
-        };
-        let mut out = self.empty(w, h);
-        let parts = self.split(inputs, region, &mut out);
-        let texels: usize = parts.iter().flat_map(|p| &p.runs).map(Range::len).sum();
-        let threads = threads::for_work(texels * self.ops.len().max(8), 1 << 14);
-        let parts: Vec<Mutex<Part>> = parts.into_iter().map(Mutex::new).collect();
-        threads::in_order(threads, parts.len(), |i| {
-            // Each part belongs to the one thread that took its number.
-            let mut part = parts[i].lock().unwrap_or_else(|e| e.into_inner());
-            if !stop.load(Ordering::Relaxed) {
-                self.fill(&scene, region, &mut part);
-            }
-        });
-        drop(parts);
-        (!stop.load(Ordering::Relaxed)).then_some(out)
+        })
     }
 
     /// Room for the channels this program makes.
@@ -260,7 +282,7 @@ impl Program {
     }
 }
 
-fn lamp(from: LightFrom, inputs: &SurfaceInputs) -> Lamp {
+pub(super) fn lamp(from: LightFrom, inputs: &SurfaceInputs) -> Lamp {
     match from {
         LightFrom::Sun => Lamp::Far(inputs.direction_from_scene(inputs.placement().sun)),
         LightFrom::Direction { to, scene: true } => Lamp::Far(inputs.direction_from_scene(to)),
@@ -270,7 +292,7 @@ fn lamp(from: LightFrom, inputs: &SurfaceInputs) -> Lamp {
     }
 }
 
-fn bake_of(need: &Need, inputs: &SurfaceInputs) -> Bake {
+pub(super) fn bake_of(need: &Need, inputs: &SurfaceInputs) -> Bake {
     match *need {
         Need::Edges { size } => Bake::Edges { size },
         Need::Cavities { size } => Bake::Cavities { size },
@@ -513,7 +535,7 @@ fn step(
 }
 
 /// Read a property of the surface for a batch.
-fn surface(s: Surface, scene: &Scene, texels: Range<usize>, out: &mut [Vec<f32>; 4]) {
+pub(super) fn surface(s: Surface, scene: &Scene, texels: Range<usize>, out: &mut [Vec<f32>; 4]) {
     let inputs = scene.inputs;
     let placement = inputs.placement();
     let [first, second, third, _] = out;

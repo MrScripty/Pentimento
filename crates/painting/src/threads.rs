@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Threads worth starting for this many steps of `share` or more work each.
-pub(crate) fn for_work(work: usize, share: usize) -> usize {
+pub fn for_work(work: usize, share: usize) -> usize {
     if work < share {
         return 1;
     }
@@ -13,12 +13,38 @@ pub(crate) fn for_work(work: usize, share: usize) -> usize {
         .min(8)
 }
 
-/// The results of numbered jobs, in their order whatever the threads do.
-pub(crate) fn in_order<T: Send>(
+/// Threads for a whole layer that someone waits for, away from the main thread. What
+/// draws the interface keeps a few cores.
+pub fn for_layers(work: usize, share: usize) -> usize {
+    if work < share {
+        return 1;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores.saturating_sub(4))
+        .clamp(cores.min(8), 24)
+        .min(work / share + 1)
+}
+
+/// Fill long rows of values band by band, several bands at a time. Every band gets
+/// its number and `size` values, the last one what is left.
+pub fn in_bands<T: Send>(
     threads: usize,
-    jobs: usize,
-    work: impl Fn(usize) -> T + Sync,
-) -> Vec<T> {
+    values: &mut [T],
+    size: usize,
+    fill: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let bands: Vec<_> = values
+        .chunks_mut(size.max(1))
+        .map(std::sync::Mutex::new)
+        .collect();
+    in_order(threads, bands.len(), |i| {
+        // Each band belongs to the one thread that took its number.
+        fill(i, &mut bands[i].lock().unwrap_or_else(|e| e.into_inner()));
+    });
+}
+
+/// The results of numbered jobs, in their order whatever the threads do.
+pub fn in_order<T: Send>(threads: usize, jobs: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if threads <= 1 || jobs <= 1 {
         return (0..jobs).map(work).collect();
     }
