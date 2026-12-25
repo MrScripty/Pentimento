@@ -376,7 +376,10 @@ impl Drawing {
             let upload = stages[i].take().map(Arc::new);
             if let Some(device) = &self.device {
                 let upload = upload.as_ref()?;
-                guarded(device, || Some(upload.buffer.unmap()))?;
+                guarded(device, || {
+                    upload.buffer.unmap();
+                    Some(())
+                })?;
             }
             finished.push(Texture {
                 image: back.is.textures[i].expect("checked above"),
@@ -445,6 +448,16 @@ fn put(stage: &WholeUpload, top: u32, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// A painted object with everything its layers show on.
+type Object = (
+    &'static PaintableMesh,
+    &'static MeshPaintTexture,
+    Option<&'static PaintedMaterial>,
+    Option<&'static PaintedRelief>,
+    Option<&'static PaintedHeight>,
+    Option<&'static mut Displaced>,
+);
+
 /// The textures of all painted objects.
 #[derive(SystemParam)]
 pub(crate) struct Shown<'w, 's> {
@@ -453,18 +466,7 @@ pub(crate) struct Shown<'w, 's> {
     pub(crate) device: Option<Res<'w, RenderDevice>>,
     queue: Option<Res<'w, RenderQueue>>,
     card: ResMut<'w, LiveCard>,
-    objects: Query<
-        'w,
-        's,
-        (
-            &'static PaintableMesh,
-            &'static MeshPaintTexture,
-            Option<&'static PaintedMaterial>,
-            Option<&'static PaintedRelief>,
-            Option<&'static PaintedHeight>,
-            Option<&'static mut Displaced>,
-        ),
-    >,
+    objects: Query<'w, 's, Object>,
 }
 
 impl Shown<'_, '_> {
