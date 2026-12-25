@@ -1,8 +1,8 @@
-# Patterned light, translucent materials and bounced light
+# Patterned light and bounced light
 
 - Status: Active.
-- Objective: a lit scene can show light through water, leaves and skin that let light
-  through, and light that one object throws onto another.
+- Objective: a lit scene can show light through water, and light that one object throws
+  onto another.
 - Base: `b4e7157` on `work/integration`. Integration owner: the main session.
 
 ## Stages
@@ -10,15 +10,19 @@
 | Stage | Outcome |
 | --- | --- |
 | 1. Light pattern | Spot and sun lights shine through a pattern: built-in caustics, or an image file. Size, sharpness, strength, turn and drift |
-| 1. Translucency | An object's material lets light through: amount, colour and depth, so leaves glow against the light and thin parts of a body do |
 | 2. Bounced light | The scene's own light is gathered at points in space and lights the objects again |
+
+Light that shines through leaves and skin was part of the first stage. It is left to shader
+nodes in the material graphs, which are planned and built elsewhere. This plan changes
+neither materials of objects nor their paint.
 
 ## Decisions
 
-- Patterns use the engine's `SpotLightTexture` and `DirectionalLightTexture`. Area lights
-  have a shader of their own and point lights need a cube; both show no control for it.
-- Translucency uses the engine's `diffuse_transmission` with received transmitted shadows. It
-  is not a blur of light below the skin, and the interface does not call it that.
+- Patterns use the engine's textures of lights (`pbr_light_textures`), with an entry of our
+  own for each light. Area lights have a shader of their own and point lights need a cube;
+  both show no control for it.
+- What patterns add to the evaluation of lights are functions of their own in the engine's
+  shaders, so that other shading of objects can call them too.
 - Bounced light uses the engine's `IrradianceVolume`, which every graphics card can show.
   Ray tracing hardware is not required. It is worked out beside the work and is off at first.
 - New project data are optional fields with a default. All interfaces keep building; Svelte
