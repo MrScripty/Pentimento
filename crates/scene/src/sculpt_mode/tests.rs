@@ -1997,7 +1997,14 @@ fn rebuilding_an_object_with_levels_says_so_and_can_be_undone() {
     use pentimento_ipc::SculptLevelChange;
     let mut app = operation_app();
     change_level(&mut app, SculptLevelChange::Add);
-    operate(&mut app, SculptOperation::Decimate { ratio: 0.5 });
+    operate(
+        &mut app,
+        SculptOperation::Decimate {
+            ratio: 0.5,
+            quads: false,
+            deviation: None,
+        },
+    );
     finish_operation(&mut app);
     app.update();
     assert_eq!(reported(&mut app).unwrap().levels.total, 1);

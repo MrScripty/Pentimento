@@ -8,6 +8,7 @@
 //! - `guides`: lines drawn on the object for a remesh to follow
 //! - `brush`: tool settings shared with the user interface
 //! - `operations`: changes of the whole object
+//! - `outcome`: what a rebuild reached, in words
 //! - `shading`: looks of the surface that replace its material on screen
 //! - `view`: camera dependent detail and the brush cursor
 
@@ -21,6 +22,7 @@ mod input;
 mod layout;
 mod native;
 mod operations;
+mod outcome;
 mod session;
 mod shading;
 mod view;
@@ -199,6 +201,8 @@ pub struct SculptingData {
     pub(crate) display: display::ChunkDisplay,
     /// Operation on the whole object that runs in the background.
     pub(crate) running: Option<operations::Running>,
+    /// What the last rebuild reached, and the state of the object it is true for.
+    pub(crate) outcome: Option<(String, outcome::State)>,
     /// Texture layouts of this session's surfaces.
     #[cfg(feature = "mesh_painting")]
     pub(crate) layouts: layout::Layouts,

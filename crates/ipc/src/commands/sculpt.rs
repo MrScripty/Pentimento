@@ -309,6 +309,13 @@ pub enum SculptOperation {
     /// Reduce to this share of the faces, keeping the shape.
     Decimate {
         ratio: f32,
+        /// Join the four-sided faces that are there instead of making triangles.
+        #[serde(default)]
+        quads: bool,
+        /// Largest distance from the original, as a share of the longest side of the
+        /// object. If given, `ratio` does not count.
+        #[serde(default)]
+        deviation: Option<f32>,
     },
     /// Copy one side over the other. `positive` keeps the side of the axis arrow.
     Symmetrize {
@@ -465,4 +472,7 @@ pub struct SculptMeshInfo {
     pub guides: SculptGuideInfo,
     #[serde(default)]
     pub levels: SculptLevels,
+    /// What the last remesh to quads or reduction reached, until the object changes.
+    #[serde(default)]
+    pub outcome: Option<String>,
 }

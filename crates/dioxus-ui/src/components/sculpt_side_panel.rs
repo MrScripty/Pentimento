@@ -32,7 +32,7 @@ const DETAILS: [(SculptDetail, &str); 5] = [
     (SculptDetail::Screen { pixels: 12.0 }, "Coarse, by view"),
     (SculptDetail::Constant { size: 0.02 }, "Even"),
 ];
-static MESH: [(SculptOperation, &str); 6] = [
+static MESH: [(SculptOperation, &str); 7] = [
     (SculptOperation::Subdivide, "Subdivide"),
     (
         SculptOperation::Remesh { faces: 100_000 },
@@ -46,7 +46,22 @@ static MESH: [(SculptOperation, &str); 6] = [
         SculptOperation::Remesh { faces: 5_000_000 },
         "Remesh to 5,000,000 faces",
     ),
-    (SculptOperation::Decimate { ratio: 0.5 }, "Halve the faces"),
+    (
+        SculptOperation::Decimate {
+            ratio: 0.5,
+            quads: false,
+            deviation: None,
+        },
+        "Halve the faces, triangles",
+    ),
+    (
+        SculptOperation::Decimate {
+            ratio: 0.5,
+            quads: true,
+            deviation: None,
+        },
+        "Halve the faces, quads",
+    ),
     (
         SculptOperation::Symmetrize {
             axis: SculptAxis::X,
@@ -217,6 +232,9 @@ pub fn SculptSidePanel(props: SculptSidePanelProps) -> Element {
                     p { class: "swatches-label", "{mesh.faces} faces" }
                     if let Some(busy) = mesh.busy {
                         p { class: "swatches-label", "{busy}" }
+                    }
+                    if let Some(outcome) = mesh.outcome {
+                        p { class: "swatches-label", "{outcome}" }
                     }
                 }
                 if state.sculpt_mesh.is_some() {

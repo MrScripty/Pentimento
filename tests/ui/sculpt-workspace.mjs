@@ -9,7 +9,7 @@ try {
     const type = async (label, value) => { const input = page.getByRole('spinbutton', { name: `${label} value`, exact: true }); await input.fill(String(value)); await input.press('Enter'); };
     const choose = async (menu, option) => { await page.getByRole('button', { name: new RegExp(`^${menu}: `) }).click(); await page.getByRole('option', { name: option, exact: true }).click(); };
     const history = (undo, redo, active = false) => receive('SculptHistoryChanged', { undo_strokes: undo, redo_strokes: redo, active, notice: null });
-    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, levels: levels(1, 1), quads: 0, guides: { count: 0, drawing: false }, ...change } });
+    const mesh = (change = {}) => receive('SculptMeshChanged', { mesh: { name: 'Bust', faces: 5012480, vertices: 2506242, masked: false, busy: null, levels: levels(1, 1), quads: 0, guides: { count: 0, drawing: false }, outcome: null, ...change } });
     const levels = (current, total, next_faces = 20049920) => ({ current, total, next_faces, max_faces: 24000000 });
 
     await receive('SculptBrushStateChanged', { settings: null }); await enter('Sculpt');
@@ -40,7 +40,7 @@ try {
     await button('None').click(); assert.deepEqual(await sent(), { SetDetail: { detail: 'Fixed' } });
     const operation = async () => (await sent()).Operation.operation;
     await type('Faces', 200000); await button('Remesh').click(); assert.deepEqual(await operation(), { Remesh: { faces: 200000 } });
-    await type('Keep', 25); await button('Reduce').click(); assert.deepEqual(await operation(), { Decimate: { ratio: 0.25 } });
+    await type('Keep', 25); await button('Reduce').click(); assert.deepEqual(await operation(), { Decimate: { ratio: 0.25, quads: false, deviation: null } });
     await choose('Side to copy', 'Copy Z− side over'); await button('Mirror').click(); assert.deepEqual(await operation(), { Symmetrize: { axis: 'Z', positive: false } });
     assert.equal(await button('Clear').isDisabled(), true, 'nothing is masked yet');
     await button('Mask all').click(); assert.equal(await operation(), 'FillMask');
@@ -53,14 +53,25 @@ try {
     const flow = async () => (await sent()).Flow.command;
     await type('Quads', 4000); await type('Follow curvature', 80); await page.getByRole('checkbox', { name: 'Keep sharp edges' }).click();
     await button('Remesh to quads').click();
-    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, curvature: 0.8, adapt: 0, sharp_edges: false, finer_in_mask: false, reach: 6 } } });
+    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, deviation: null, curvature: 0.8, adapt: 0, largest: 8, sharp_edges: false, finer_at_edges: false, finer_in_mask: false, reach: 6 } } });
     assert.equal(await button('Remove all guides').count(), 0);
     await page.getByRole('checkbox', { name: 'Draw guides' }).click(); assert.deepEqual(await flow(), { SetDrawing: { enabled: true } });
     await mesh({ masked: true, faces: 8010, quads: 4001, guides: { count: 2, drawing: true } });
     await page.getByText('8,010 faces, 4,001 quads').waitFor(); await page.getByText('2 guides').waitFor();
     assert.equal(await page.getByRole('checkbox', { name: 'Draw guides' }).getAttribute('aria-checked'), 'true');
     await type('Guide reach', 9); await type('Smaller on bends', 30); await page.getByRole('checkbox', { name: 'Smaller on the mask' }).click(); await button('Remesh to quads').click();
-    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, curvature: 0.8, adapt: 0.3, sharp_edges: false, finer_in_mask: true, reach: 9 } } });
+    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, deviation: null, curvature: 0.8, adapt: 0.3, largest: 8, sharp_edges: false, finer_at_edges: false, finer_in_mask: true, reach: 9 } } });
+    // A distance may decide instead. What was reached is told, and quads stay quads.
+    await type('Flat faces up to', 12); await page.getByRole('checkbox', { name: 'Keep sharp edges' }).click(); await page.getByRole('checkbox', { name: 'Smaller at sharp edges' }).click();
+    await button('Largest distance').click(); await type('Distance', 0.25);
+    assert.equal(await page.getByRole('slider', { name: 'Smaller on bends' }).count(), 0);
+    await button('Remesh to quads').click();
+    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, deviation: 0.0025, curvature: 0.8, adapt: 0.3, largest: 12, sharp_edges: true, finer_at_edges: true, finer_in_mask: true, reach: 9 } } });
+    await button('Reduce').click(); assert.deepEqual(await operation(), { Decimate: { ratio: 0.25, quads: true, deviation: null } });
+    await button('Distance limit').click(); await type('Stay within', 1); await button('Triangles').click();
+    await button('Reduce').click(); assert.deepEqual(await operation(), { Decimate: { ratio: 0.25, quads: false, deviation: 0.01 } });
+    await mesh({ masked: true, guides: { count: 2, drawing: true }, outcome: '4,001 quads, at most 0.12% of the object\'s size from the original.' });
+    await page.getByText('4,001 quads, at most 0.12%').waitFor();
     await button('Remove last guide').click(); assert.equal(await flow(), 'RemoveLast');
     await button('Remove all guides').click(); assert.equal(await flow(), 'ClearGuides');
 

@@ -31,6 +31,31 @@ pub(crate) struct Sculpt {
     filter: SculptFilter,
     amount: f32,
     flow: SculptFlowSettings,
+    flow_goal: Goal,
+    /// Quads or triangles, if the user chose. Quads stay quads otherwise.
+    into_quads: Option<bool>,
+    reduce_goal: Goal,
+}
+
+/// Whether the distance from the shape decides how many faces are made.
+struct Goal {
+    by_distance: bool,
+    /// In percent of the longest side of the object.
+    distance: f32,
+}
+impl Default for Goal {
+    fn default() -> Self {
+        Self {
+            by_distance: false,
+            distance: 0.1,
+        }
+    }
+}
+fn distance_slider(label: &str, distance: f32) -> Slider<'_> {
+    let range = Range::new(0.001, 5.0, 0.001).power(3.0);
+    Slider::new(label, distance, range).unit("%").hint(
+        "How far the new surface may be from the old one anywhere, as a part of the object’s longest side.",
+    )
 }
 impl Default for Sculpt {
     fn default() -> Self {
@@ -41,6 +66,9 @@ impl Default for Sculpt {
             filter: SculptFilter::Smooth,
             amount: 0.5,
             flow: SculptFlowSettings::default(),
+            flow_goal: Goal::default(),
+            into_quads: None,
+            reduce_goal: Goal::default(),
         }
     }
 }
@@ -164,7 +192,14 @@ pub(crate) fn dock(
     }
     let sculpt = &mut runtime.sculpt;
     mesh::show(ui, state, brush, sculpt, asks);
-    flow::show(ui, mesh, free, &mut sculpt.flow, asks);
+    flow::show(
+        ui,
+        mesh,
+        free,
+        &mut sculpt.flow,
+        &mut sculpt.flow_goal,
+        asks,
+    );
 
     let masked = mesh.is_some_and(|m| m.masked);
     let note = if masked {

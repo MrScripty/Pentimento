@@ -1,5 +1,5 @@
 //! The mesh that is sculpted: detail that strokes add, and rebuilding it.
-use super::{Sculpt, beside, with_action};
+use super::{Sculpt, beside, distance_slider, with_action};
 use crate::{
     asks::Asks,
     egui::Ui,
@@ -73,7 +73,11 @@ pub(super) fn show(
                 asks.sculpt_operation(SculptOperation::Subdivide);
             }
         }
-        ui.add_enabled_ui(free, |ui| rebuild(ui, sculpt, asks));
+        let quads = mesh.is_some_and(|m| m.quads > 0);
+        ui.add_enabled_ui(free, |ui| rebuild(ui, sculpt, quads, asks));
+        if let Some(outcome) = mesh.and_then(|m| m.outcome.as_ref()) {
+            notice(ui, outcome);
+        }
     });
 }
 
@@ -118,7 +122,7 @@ fn detail(ui: &mut Ui, brush: &SculptBrushSettings, layered: bool, asks: &mut As
     }
 }
 
-fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, asks: &mut Asks) {
+fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
     let range = Range::new(1000.0, 100_000_000.0, 1000.0).power(5.0);
     let faces = Slider::new("Faces", sculpt.faces, range)
         .hint("Rebuilds the mesh evenly and joins parts that overlap.");
@@ -128,16 +132,7 @@ fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, asks: &mut Asks) {
         let faces = sculpt.faces as u32;
         asks.sculpt_operation(SculptOperation::Remesh { faces });
     }
-    let range = Range::new(1.0, 99.0, 1.0);
-    let keep = Slider::new("Keep", sculpt.keep * 100.0, range)
-        .unit("%")
-        .hint("Removes faces where the shape needs them least.");
-    let (asked, reduce) = with_action(ui, keep, "Reduce");
-    sculpt.keep = asked.map_or(sculpt.keep, |v| v / 100.0);
-    if reduce {
-        let ratio = sculpt.keep;
-        asks.sculpt_operation(SculptOperation::Decimate { ratio });
-    }
+    reduce(ui, sculpt, has_quads, asks);
     let sides = SIDES.map(|(side, label)| Entry::new(side, label));
     let side = sculpt.side;
     let (asked, mirror) = beside(ui, "Mirror", |ui, width| {
@@ -148,5 +143,45 @@ fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, asks: &mut Asks) {
     if mirror {
         let (axis, positive) = sculpt.side;
         asks.sculpt_operation(SculptOperation::Symmetrize { axis, positive });
+    }
+}
+
+fn reduce(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
+    let quads = sculpt.into_quads.unwrap_or(has_quads);
+    let about = "Joins the quads that are there. Edge loops and sharp edges stay, and flat areas lose most faces. An object of triangles is paired to quads first.";
+    let kinds = [
+        Alternative::new(true, "Quads").hint(about),
+        Alternative::new(false, "Triangles").hint("Needs the fewest faces for a shape."),
+    ];
+    let chosen = choice(ui, "Reduce to", Some(quads), &kinds);
+    sculpt.into_quads = chosen.or(sculpt.into_quads);
+    let goal = &mut sculpt.reduce_goal;
+    let limits = [
+        Alternative::new(false, "Share of faces"),
+        Alternative::new(true, "Distance limit")
+            .hint("Removes as many faces as this distance allows."),
+    ];
+    let chosen = choice(ui, "Reduce until", Some(goal.by_distance), &limits);
+    goal.by_distance = chosen.unwrap_or(goal.by_distance);
+    let reduce = if goal.by_distance {
+        let slider = distance_slider("Stay within", goal.distance);
+        let (asked, reduce) = with_action(ui, slider, "Reduce");
+        goal.distance = asked.unwrap_or(goal.distance);
+        reduce
+    } else {
+        let range = Range::new(1.0, 99.0, 1.0);
+        let keep = Slider::new("Keep", sculpt.keep * 100.0, range)
+            .unit("%")
+            .hint("Removes faces where the shape needs them least.");
+        let (asked, reduce) = with_action(ui, keep, "Reduce");
+        sculpt.keep = asked.map_or(sculpt.keep, |v| v / 100.0);
+        reduce
+    };
+    if reduce {
+        asks.sculpt_operation(SculptOperation::Decimate {
+            ratio: sculpt.keep,
+            quads,
+            deviation: goal.by_distance.then_some(goal.distance / 100.0),
+        });
     }
 }

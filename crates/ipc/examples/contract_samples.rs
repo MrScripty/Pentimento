@@ -314,6 +314,7 @@ fn main() {
                         next_faces: 80_000_000,
                         max_faces: 24_000_000,
                     },
+                    outcome: Some("5,120 quads".into()),
                 }),
             },
             BevyToUi::tool_catalog(true),
@@ -528,6 +529,13 @@ fn main() {
             }),
             UiToBevy::SculptCommand(SculptCommand::Operation {
                 operation: SculptOperation::Remesh { faces: 200_000 },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Operation {
+                operation: SculptOperation::Decimate {
+                    ratio: 0.5,
+                    quads: true,
+                    deviation: Some(0.001),
+                },
             }),
             UiToBevy::SculptCommand(SculptCommand::Level {
                 change: SculptLevelChange::Show { level: 1 },
