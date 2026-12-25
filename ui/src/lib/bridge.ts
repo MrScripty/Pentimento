@@ -6,7 +6,7 @@
  * - WASM modes (Tauri/Electron): Uses CustomEvents for WASM <-> JS communication
  */
 
-import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, MeshEditCommand, ModelingCommand, PaintCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse, LookCommand, LightingSettings, AmbientOcclusionSettings } from './types';
+import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, MeshEditCommand, ModelingCommand, PaintCommand, PaintedHeightCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse, LookCommand, LightingSettings, AmbientOcclusionSettings } from './types';
 
 // Declare the IPC interface injected by Rust (native modes)
 declare global {
@@ -149,7 +149,7 @@ class BevyBridge {
                 // A fresh direct state supersedes any older startup snapshot.
                 this.pendingNativeState.delete(msg.type);
                 ipc.postMessage(JSON.stringify(msg));
-            } else if (['RequestBrushState', 'GetDepthViewState', 'LayoutUpdate', 'SetUiInputCapture', 'UiDirty'].includes(msg.type) || (msg.type === 'LookCommand' && msg.data === 'GetState')) {
+            } else if (['RequestBrushState', 'GetDepthViewState', 'LayoutUpdate', 'SetUiInputCapture', 'UiDirty'].includes(msg.type) || ((msg.type === 'LookCommand' || msg.type === 'PaintedHeight') && msg.data === 'GetState')) {
                 this.pendingNativeState.set(msg.type, msg);
             } else {
                 console.warn('IPC not available; mutation command was not queued.');
@@ -315,6 +315,10 @@ class BevyBridge {
 
     lookCommand(command: LookCommand): void {
         this.send({ type: 'LookCommand', data: command });
+    }
+
+    paintedHeightCommand(command: PaintedHeightCommand): void {
+        this.send({ type: 'PaintedHeight', data: command });
     }
 
     // Add object to scene

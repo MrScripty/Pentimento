@@ -12,6 +12,7 @@
     import CanvasPanel from './CanvasPanel.svelte';
     import ColorPicker from './ColorPicker.svelte';
     import GraphPane from './GraphPane.svelte';
+    import HeightSection from './HeightSection.svelte';
     import LayerPanel from './LayerPanel.svelte';
     import LiveLayer from './LiveLayer.svelte';
     import MaskShade from './MaskShade.svelte';
@@ -78,6 +79,7 @@
                         <!-- A layer that fills itself unfolds when it is chosen. -->
                         {#key `${object.receiver}:${row.id}`}<Section title={row.live?.filled ? 'Layer material' : 'Automatic masks'} open={!!row.live}><LiveLayer mesh={object.receiver} {row} {held} /></Section>{/key}
                     {/if}
+                    {#if studio.onObject}<HeightSection disabled={held} />{/if}
                 {:else}<SculptPanel />{/if}
             </aside>
             {#if painting}<GraphPane {row} />{/if}
