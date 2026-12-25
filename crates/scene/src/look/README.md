@@ -20,7 +20,7 @@ Lights that the user places, the surroundings, the look of the camera, and undo 
 | `rehearsal.rs` | Has other surroundings drawn out of sight first, so that no object is left out. |
 | `view.rs` | Exposure, tone mapping, lens and bloom. |
 | `turntable.rs` | Turns the view or the lights. |
-| `picture.rs` | Renders a picture of its own size to a file. |
+| `picture.rs` | Renders a picture of its own size to a file: .png as it is seen, .exr as linear light for grading. |
 | `document.rs` | Lights and look in a project file. |
 | `tests.rs` | Everything through the real commands, with save and open. |
 
