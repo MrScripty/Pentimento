@@ -5,14 +5,20 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 cargo test --locked -p painting --features bevy --lib --tests
 cargo test --locked -p sculpting --features bevy --lib --tests
 # Explicit discovery guards prevent feature/filter changes from silently running zero tests.
-geometry_tests="$(cargo test --locked -p sculpting --features bevy --test geometry_regressions -- --list)"
-for test in \
-    partition_and_merge_preserve_uv_sphere_corners \
-    collapse_prediction_checks_destination_only_faces_and_zero_area \
-    repeated_split_collapse_compaction_keeps_a_closed_surface \
-    real_sculpt_pipeline_deforms_tessellates_and_exports_without_seam_loss; do
-    grep -Fxq "${test}: test" <<< "$geometry_tests"
-done
-scene_tests="$(cargo test --locked -p pentimento-scene --features sculpting --lib sculpt_geometry_sync_tests -- --list)"
-grep -Fq 'sculpt_geometry_sync_tests::gpu_sync_keeps_uv_corners_and_patches_every_render_copy: test' <<< "$scene_tests"
-cargo test --locked -p pentimento-scene --features sculpting --lib sculpt_geometry_sync_tests
+require() { # require <list of tests> <test>...
+    local tests="$1" name
+    shift
+    for name in "$@"; do
+        grep -Fxq "${name}: test" <<< "$tests" || { echo "Missing test: $name" >&2; exit 1; }
+    done
+}
+require "$(cargo test --locked -p sculpting --features bevy --test geometry_regressions -- --list)" \
+    dividing_and_joining_preserve_uv_sphere_corners \
+    real_sculpt_pipeline_deforms_tessellates_and_exports_without_seam_loss
+require "$(cargo test --locked -p sculpting --features bevy --lib trimesh:: -- --list)" \
+    trimesh::tests::a_merge_that_turns_or_flattens_a_remaining_face_is_found \
+    trimesh::tests::repeated_edits_keep_a_closed_consistent_surface
+require "$(cargo test --locked -p pentimento-scene --features sculpting --lib sculpt_mode::tests:: -- --list)" \
+    sculpt_mode::tests::chunks_replace_the_target_and_its_outline_until_the_session_ends \
+    sculpt_mode::tests::only_changed_chunks_are_shown_again
+cargo test --locked -p pentimento-scene --features sculpting --lib sculpt_mode::tests::

@@ -214,7 +214,6 @@ impl MeshDocument {
     }
     /// Refuse a mesh that [`MeshDocument::capture`] would refuse, without copying it.
     /// Tells whether it has texture coordinates.
-    #[cfg(feature = "mesh_painting")]
     pub fn check(mesh: &Mesh) -> Result<bool, String> {
         let lists = Lists::of(mesh)?;
         lists.validate()?;

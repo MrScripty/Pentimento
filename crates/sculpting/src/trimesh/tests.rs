@@ -118,3 +118,16 @@ fn a_tetrahedron_does_not_collapse() {
         assert_eq!(mesh.check_collapse(edge), CollapseCheck::Rejected);
     }
 }
+
+#[test]
+fn a_merge_that_turns_or_flattens_a_remaining_face_is_found() {
+    let points = [[0., 0.], [1., 0.], [0., 1.], [1., 1.], [2., 0.]];
+    let points = points.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec();
+    let faces = vec![[0, 1, 2], [1, 3, 2], [1, 4, 3]];
+    let mesh = TriMesh::new(points.clone(), points, faces, Vec::new()).unwrap();
+    let folds = |x, y| mesh.would_fold(0, 1, Vec3::new(x, y, 0.0));
+    assert!(!folds(0.5, 0.0), "both faces that remain keep their side");
+    assert!(folds(-2.0, 2.0), "a face turns over");
+    assert!(folds(-1.0, 1.0), "a face loses its area");
+    assert!(folds(f32::NAN, 0.0) && folds(f32::INFINITY, 0.0));
+}
