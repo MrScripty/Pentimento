@@ -25,6 +25,7 @@ const MOST_OBJECTS: usize = 256;
 
 /// What a project may hold in total.
 struct Limits {
+    /// Texels of four channels, which numbers of other planes count towards.
     pixels: usize,
     /// Mesh vertices and sculpt topology records.
     records: usize,
@@ -44,7 +45,8 @@ const TEXT_LIMITS: Limits = Limits {
     image_bytes: 32 * 1024 * 1024,
 };
 const LIMITS: Limits = Limits {
-    pixels: 1 << 28,
+    // As much as the layers of four objects can hold.
+    pixels: 1 << 30,
     // Unpacking a file has made sure already that its geometry fits into memory.
     records: usize::MAX,
     image_bytes: 2 << 30,
@@ -1041,7 +1043,7 @@ impl ProjectDocument {
                 }) {
                     return Err("UV layer receiver has a competing projection owner".into());
                 }
-                pixels = pixels.saturating_add(layers.sample_count());
+                pixels = pixels.saturating_add(layers.value_count().div_ceil(4));
             }
             match (&o.paintable, &o.mesh_uv) {
                 (Some((_, StorageDocument::Uv(w, h))), Some(uv)) if self.version >= 2 => {
@@ -1125,8 +1127,18 @@ impl ProjectDocument {
         }) {
             return Err("Missing/version-incompatible active UV receiver".into());
         }
-        if pixels > limits.pixels || records > limits.records || image_bytes > limits.image_bytes {
-            return Err("Project decoded pixel/topology/image budget exceeded".into());
+        if pixels > limits.pixels {
+            return Err("This project has too much paint to save or open. \
+                Merge layers or choose smaller texture sizes."
+                .into());
+        }
+        if records > limits.records {
+            return Err("This project has too much geometry for its file version".into());
+        }
+        if image_bytes > limits.image_bytes {
+            return Err("This project has too many or too large pictures. \
+                Use smaller ones."
+                .into());
         }
         Ok(())
     }
@@ -1660,7 +1672,9 @@ impl ProjectDocument {
                 + canvas
                 + projection
                 + o.mesh_uv.as_ref().map_or(0, |uv| uv.pixels.len())
-                + o.uv_layers.as_ref().map_or(0, |uv| uv.sample_count())
+                + o.uv_layers
+                    .as_ref()
+                    .map_or(0, |uv| uv.value_count().div_ceil(4))
         });
         let textures = self.textures.iter().map(|t| t.byte_count() / 4);
         #[cfg(feature = "atmosphere")]

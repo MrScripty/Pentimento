@@ -155,9 +155,11 @@ pattern and not a larger one.
 ## Layers and size
 
 An object starts with one layer at the texture size its material suggests, 1024 by
-1024 without a texture. The layers of an object hold 67 million texels together,
-masks, material and height included: 64 layers at 1K, 16 at 2K or 4 at 4K. Changing the size
-resamples along the surface, so charts do not bleed into each other.
+1024 without a texture. The layers of an object hold 4 GiB together. For each texel,
+colour takes 16 bytes, roughness and metal together 16, and height and each mask 4. At
+4096 texels a side that is room for 16 layers of plain colour, or for five that have all
+of it. A smaller texture has room for more, up to 64 layers. Changing the size resamples
+along the surface, so charts do not bleed into each other.
 
 ## Data path
 

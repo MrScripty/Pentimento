@@ -584,7 +584,7 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         }
         let mut pending = world.resource_mut::<PendingUvApplies>();
         if pending.0.len() >= 128 {
-            return Err("Pending UV Apply request limit reached".into());
+            return Err("Wait until the pictures applied before are on their object".into());
         }
         pending.0.push(previous);
         return Ok(());
@@ -598,7 +598,7 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
     if source_pixels.len() * 16 + geometry.len() * std::mem::size_of::<MeshStamp>()
         > painting::uv_layers::UV_PENDING_BYTES
     {
-        return Err("UV Apply snapshot exceeds the 32 MiB pending payload limit".into());
+        return Err("This canvas is too large to put on an object. Use a smaller one.".into());
     }
     let pixels = source_pixels.to_vec();
     let admission = UvApplyAdmission {
@@ -613,7 +613,7 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
     if admission.pixels.len() * 16 + admission.geometry.len() * std::mem::size_of::<MeshStamp>()
         > painting::uv_layers::UV_PENDING_BYTES
     {
-        return Err("UV Apply snapshot exceeds the 32 MiB pending payload limit".into());
+        return Err("This canvas is too large to put on an object. Use a smaller one.".into());
     }
     let admission = std::sync::Arc::new(admission);
     // Apply and live provenance share this bounded source snapshot. Replace

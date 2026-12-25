@@ -14,14 +14,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Undo memory for one object. Strokes keep only the texels they changed.
+/// Undo memory for one object. Strokes keep only the texels they changed. The last step
+/// is kept even if it is larger.
 pub const UV_HISTORY_BYTES: usize = 1024 * 1024 * 1024;
+/// Largest single undo step. Merging two layers at 4096 texels a side fits, with
+/// everything a layer can have.
+pub const UV_STEP_BYTES: usize = 3 * 1024 * 1024 * 1024;
 /// Largest working copy of one layer: a 4096 by 4096 atlas.
 pub const UV_PENDING_BYTES: usize = 256 * 1024 * 1024;
 pub const UV_HISTORY_ENTRIES: usize = 128;
 pub const UV_MAX_LAYERS: usize = 64;
-/// Texels over all layers and masks: 64 layers at 1K, 16 at 2K or 4 at 4K.
-pub const UV_MAX_PIXELS: usize = 67_108_864;
+/// Numbers of four bytes that all layers of an object hold together, which are 4 GiB:
+/// as much as 16 layers of plain colour at 4096 texels a side. A texel takes four for
+/// colour, four for roughness and metal, and one each for height and for a mask.
+pub const UV_MAX_VALUES: usize = 1 << 30;
 pub const UV_MAX_SIDE: u32 = crate::constants::MAX_CANVAS_SIZE;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,31 +208,93 @@ impl Cover<'_> {
         }
     }
 }
+/// Numbers for the colour of a texel, and for its roughness and metal.
+const COLOR: usize = 4;
+const MATERIAL: usize = 4;
+
+/// Refuse layers that hold more numbers together than an object may have.
+pub fn check_room(values: usize) -> Result<(), String> {
+    Limits::default().check_room(values)
+}
+
+/// How much the layers of an object and their undo steps may take.
+#[derive(Clone, Copy)]
+struct Limits {
+    values: usize,
+    step: usize,
+    history: usize,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            values: UV_MAX_VALUES,
+            step: UV_STEP_BYTES,
+            history: UV_HISTORY_BYTES,
+        }
+    }
+}
+impl Limits {
+    fn check_room(&self, values: usize) -> Result<(), String> {
+        match values > self.values {
+            true => Err("This object's layers are full. \
+                Merge layers or choose a smaller texture size."
+                .into()),
+            false => Ok(()),
+        }
+    }
+    fn check_step(&self, bytes: usize) -> Result<(), String> {
+        match bytes > self.step {
+            true => Err("This change is too large to be undone. \
+                Choose a smaller texture size first."
+                .into()),
+            false => Ok(()),
+        }
+    }
+}
+
+/// Refuse another layer where there are as many as an object may have.
+fn check_count(layers: usize, next_id: u32) -> Result<(), String> {
+    if layers >= UV_MAX_LAYERS {
+        return Err(format!(
+            "An object has at most {UV_MAX_LAYERS} layers. Merge some first."
+        ));
+    }
+    check_identity(next_id)
+}
+fn check_identity(next_id: u32) -> Result<(), String> {
+    match next_id >= u32::MAX - 1 {
+        true => Err("This object has had too many layers to get another one".into()),
+        false => Ok(()),
+    }
+}
+
 impl UvLayerDocument {
     /// Whether the layer has more than paint and a mask.
     fn has_surface(&self) -> bool {
         self.material.is_some() || self.height.is_some() || self.live.is_some()
     }
-    /// How many planes this layer has.
-    pub fn planes(&self) -> usize {
-        1 + usize::from(self.mask.is_some())
-            + usize::from(self.material.is_some())
+    /// Numbers that this layer holds for each texel.
+    pub fn channels(&self) -> usize {
+        COLOR
+            + usize::from(self.mask.is_some())
+            + MATERIAL * usize::from(self.material.is_some())
             + usize::from(self.height.is_some())
             + usize::from(self.live_mask.is_some())
     }
-    /// Texels over every plane this layer has.
-    fn samples(&self) -> usize {
-        self.pixels.len() * self.planes()
+    /// Numbers that this layer holds.
+    fn values(&self) -> usize {
+        self.pixels.len().saturating_mul(self.channels())
     }
-    /// Planes the layer has once `live` fills it.
-    fn planes_with(&self, live: &LiveLayer) -> usize {
+    /// Numbers for each texel once `live` fills the layer.
+    fn channels_with(&self, live: &LiveLayer) -> usize {
         let own = |laid: bool, has: bool| match live.graph {
             Some(_) => laid,
             None => has,
         };
         let laid = live.laid();
-        1 + usize::from(self.mask.is_some())
-            + usize::from(own(laid.material(), self.material.is_some()))
+        COLOR
+            + usize::from(self.mask.is_some())
+            + MATERIAL * usize::from(own(laid.material(), self.material.is_some()))
             + usize::from(own(laid.height, self.height.is_some()))
             + usize::from(!live.is_empty())
     }
@@ -373,7 +441,7 @@ impl UvLayersDocument {
             || self.seam_padding > self.width.min(self.height)
             || self.layers.is_empty()
             || self.layers.len() > UV_MAX_LAYERS
-            || self.sample_count() > UV_MAX_PIXELS
+            || self.value_count() > UV_MAX_VALUES
             || ![
                 UV_COMPOSITOR,
                 UV_BLEND_COMPOSITOR,
@@ -434,8 +502,10 @@ impl UvLayersDocument {
         }
         Ok(())
     }
-    pub fn sample_count(&self) -> usize {
-        self.layers.iter().map(UvLayerDocument::samples).sum()
+    /// Numbers that all layers hold together.
+    pub fn value_count(&self) -> usize {
+        let layers = self.layers.iter().map(UvLayerDocument::values);
+        layers.fold(0, usize::saturating_add)
     }
     /// Whether any layer has painted roughness or metalness.
     pub fn has_material(&self) -> bool {
@@ -1067,6 +1137,7 @@ pub struct UvLayers {
     undo: VecDeque<Change>,
     redo: VecDeque<Change>,
     evicted: usize,
+    limits: Limits,
     /// Texels changed by the last undo or redo, when it changed only those.
     exchanged: Option<Vec<(usize, usize)>>,
 }
@@ -1112,6 +1183,7 @@ impl UvLayers {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             evicted: 0,
+            limits: Limits::default(),
             exchanged: None,
         })
     }
@@ -1366,14 +1438,14 @@ impl UvLayers {
     }
     fn record(&mut self, change: Change) -> Result<(), String> {
         let bytes = change.bytes();
-        if bytes > UV_HISTORY_BYTES {
-            return Err("UV layer change exceeds the retained history payload limit".into());
-        }
+        self.limits.check_step(bytes)?;
         self.redo.clear();
-        while self.history_bytes() > UV_HISTORY_BYTES - bytes
+        while self.history_bytes() > self.limits.history.saturating_sub(bytes)
             || self.undo.len() >= UV_HISTORY_ENTRIES
         {
-            self.undo.pop_front();
+            if self.undo.pop_front().is_none() {
+                break;
+            }
             self.evicted += 1;
         }
         self.undo.push_back(change);
@@ -1499,19 +1571,17 @@ impl UvLayers {
                 if let Some(live) = &filled {
                     live.check()?;
                 }
+                check_count(after.metas.len(), id)?;
                 // Room for everything that the material is going to lay.
-                let planes = filled.as_ref().map_or(1, |live| {
+                let channels = filled.as_ref().map_or(COLOR, |live| {
                     let laid = live.laid();
-                    2 + usize::from(laid.material()) + usize::from(laid.height)
+                    let mask = 1;
+                    COLOR
+                        + mask
+                        + MATERIAL * usize::from(laid.material())
+                        + usize::from(laid.height)
                 });
-                if id >= u32::MAX - 1
-                    || after.metas.len() >= UV_MAX_LAYERS
-                    || self.document.sample_count().saturating_add(
-                        planes * self.document.width as usize * self.document.height as usize,
-                    ) > UV_MAX_PIXELS
-                {
-                    return Err("UV layer count/pixel/identity limit reached".into());
-                }
+                self.check_more(channels)?;
                 let name = if name.is_empty() {
                     format!("UV Layer {}", id + 1)
                 } else {
@@ -1602,26 +1672,16 @@ impl UvLayers {
             UvLayerOp::Duplicate(source) => {
                 let index = find(source, &after.metas)?;
                 let id = self.document.next_id;
-                if id >= u32::MAX - 1
-                    || after.metas.len() >= UV_MAX_LAYERS
-                    || self
-                        .document
-                        .sample_count()
-                        .saturating_add(self.document.layers[index].samples())
-                        > UV_MAX_PIXELS
-                {
-                    return Err("UV layer count/pixel/identity limit reached".into());
-                }
-                if self.document.layers[index].bytes()
-                    + before.bytes()
-                    + after.bytes()
-                    + 48
-                    + self.document.layers[index].meta.name.len()
-                    + 5
-                    > UV_HISTORY_BYTES
-                {
-                    return Err("Duplicate exceeds retained payload limit".into());
-                }
+                check_count(after.metas.len(), id)?;
+                self.check_more(self.document.layers[index].channels())?;
+                self.limits.check_step(
+                    self.document.layers[index].bytes()
+                        + before.bytes()
+                        + after.bytes()
+                        + 48
+                        + self.document.layers[index].meta.name.len()
+                        + 5,
+                )?;
                 let mut meta = after.metas[index].clone();
                 meta.id = id;
                 meta.name = format!("{} copy", meta.name);
@@ -1659,11 +1719,9 @@ impl UvLayers {
                 if after.metas.len() == 1 {
                     return Err("Keep at least one UV layer".into());
                 }
-                if self.document.layers[index].bytes() + before.bytes() + after.bytes()
-                    > UV_HISTORY_BYTES
-                {
-                    return Err("Delete exceeds retained payload limit".into());
-                }
+                self.limits.check_step(
+                    self.document.layers[index].bytes() + before.bytes() + after.bytes(),
+                )?;
                 after.metas.remove(index);
                 if after.active == id {
                     after.active = after.metas[index.min(after.metas.len() - 1)].id;
@@ -1718,9 +1776,7 @@ impl UvLayers {
                     return Err("Unlock both layers before merging them".into());
                 }
                 let merged = self.document.next_id;
-                if merged >= u32::MAX - 1 {
-                    return Err("UV layer count/pixel/identity limit reached".into());
-                }
+                check_identity(merged)?;
                 let mut meta = lower.meta.clone();
                 meta.id = merged;
                 meta.opacity = 1.;
@@ -1793,12 +1849,9 @@ impl UvLayers {
                     return Ok(false);
                 }
                 let count = self.document.layers[i].pixels.len();
-                if self.document.sample_count().saturating_add(count) > UV_MAX_PIXELS
-                    || count * 4 > UV_PENDING_BYTES
-                    || count * 4 + before.bytes() + after.bytes() > UV_HISTORY_BYTES
-                {
-                    return Err("Mask exceeds UV sample/history payload limits".into());
-                }
+                self.check_more(1)?;
+                self.limits
+                    .check_step(count * 4 + before.bytes() + after.bytes())?;
                 after.metas[i].mask_enabled = true;
                 if self.document.layers[i].is_filled() {
                     // There is nothing else to paint on this layer.
@@ -1827,10 +1880,8 @@ impl UvLayers {
                 {
                     return Err("Invalid layer mask".into());
                 }
-                if layer.mask.is_none()
-                    && self.document.sample_count().saturating_add(count) > UV_MAX_PIXELS
-                {
-                    return Err("This object's layers are at their size limit".into());
+                if layer.mask.is_none() {
+                    self.check_more(1)?;
                 }
                 after.metas[i].mask_enabled = true;
                 pixels.push(PixelChange {
@@ -1847,9 +1898,8 @@ impl UvLayers {
                 let Some(mask) = self.document.layers[i].mask.as_ref() else {
                     return Ok(false);
                 };
-                if mask.len() * 4 + before.bytes() + after.bytes() > UV_HISTORY_BYTES {
-                    return Err("Mask exceeds history payload limit".into());
-                }
+                self.limits
+                    .check_step(mask.len() * 4 + before.bytes() + after.bytes())?;
                 after.metas[i].mask_enabled = false;
                 after.metas[i].paint_target = UvPaintTarget::Color;
                 pixels.push(PixelChange {
@@ -1910,9 +1960,7 @@ impl UvLayers {
             stroke: None,
             run,
         };
-        if change.bytes() > UV_HISTORY_BYTES {
-            return Err("UV layer operation exceeds the history payload limit".into());
-        }
+        self.limits.check_step(change.bytes())?;
         self.apply_layout(&change.after, &change.pixels, true);
         self.touch_changed(&change);
         if let Some(id) = allocated {
@@ -1920,6 +1968,13 @@ impl UvLayers {
         }
         self.record(change)?;
         Ok(true)
+    }
+    /// Refuse more planes than there is room for, with so many numbers for each texel.
+    fn check_more(&self, channels: usize) -> Result<(), String> {
+        let texels = self.document.width as usize * self.document.height as usize;
+        let more = texels.saturating_mul(channels);
+        self.limits
+            .check_room(self.document.value_count().saturating_add(more))
     }
     /// Whether a layer can be filled by `live`.
     fn admits_live(&self, id: u32, live: &LiveLayer) -> Result<(), String> {
@@ -1935,11 +1990,9 @@ impl UvLayers {
             );
         }
         let count = layer.pixels.len();
-        let others = self.document.sample_count() - layer.samples();
-        if others + layer.planes_with(live) * count > UV_MAX_PIXELS {
-            return Err("This object's layers are at their size limit".into());
-        }
-        Ok(())
+        let others = self.document.value_count() - layer.values();
+        let own = count.saturating_mul(layer.channels_with(live));
+        self.limits.check_room(others.saturating_add(own))
     }
     /// Take the next step of a drag into the last undo step, if `op` is one.
     fn go_on(&mut self, op: &UvLayerOp) -> Result<Option<bool>, String> {
@@ -1991,7 +2044,9 @@ impl UvLayers {
             return Ok(false);
         }
         if before.len() * 16 > UV_PENDING_BYTES {
-            return Err("UV stroke exceeds the pending baseline payload limit".into());
+            return Err(
+                "This texture is too large to paint on. Choose a smaller texture size.".into(),
+            );
         }
         let stroke = Stroke::color(id, Delta::between(before, &after));
         self.commit_stroke(stroke)
@@ -2000,16 +2055,15 @@ impl UvLayers {
     /// room for its first material.
     pub fn admits(&self, style: &StrokeStyle) -> Result<(), String> {
         let layer = self.active();
-        let planes = usize::from(layer.material.is_none() && style.changes_material(false))
-            + usize::from(layer.height.is_none() && style.changes_height(false));
-        if layer.meta.paint_target == UvPaintTarget::Color
-            && planes > 0
-            && self.document.sample_count() + planes * layer.pixels.len() > UV_MAX_PIXELS
-        {
-            return Err(
-                "This object's layers leave no room for roughness, metal or height. Merge some first."
-                    .into(),
-            );
+        let material = layer.material.is_none() && style.changes_material(false);
+        let height = layer.height.is_none() && style.changes_height(false);
+        let more = MATERIAL * usize::from(material) + usize::from(height);
+        if layer.meta.paint_target == UvPaintTarget::Color && more > 0 {
+            return self.check_more(more).map_err(|_| {
+                "This object's layers leave no room for roughness, metal or height. \
+                    Merge layers or choose a smaller texture size."
+                    .into()
+            });
         }
         Ok(())
     }
@@ -2222,9 +2276,7 @@ impl UvLayers {
             stroke: Some(stroke),
             run: None,
         };
-        if change.bytes() > UV_HISTORY_BYTES {
-            return Err("UV stroke exceeds the retained payload limit".into());
-        }
+        self.limits.check_step(change.bytes())?;
         self.apply_change(&change, true);
         self.touch_changed(&change);
         self.record(change)?;
@@ -2241,7 +2293,9 @@ impl UvLayers {
             return Err("Invalid grayscale mask workspace".into());
         }
         if after.len() * 16 > UV_PENDING_BYTES {
-            return Err("Mask workspace exceeds pending payload limit".into());
+            return Err(
+                "This texture is too large to paint on. Choose a smaller texture size.".into(),
+            );
         }
         let result: Vec<f32> = before
             .iter()
@@ -3224,19 +3278,71 @@ mod mask_tests {
         assert_eq!(l.active().mask, Some(vec![1., 0.25]));
     }
     #[test]
-    fn masks_share_sample_bound_and_history_entry_cap() {
-        let mut l = UvLayers::new(4096, 4096).unwrap();
+    fn the_largest_texture_holds_several_full_layers_and_can_undo_merging_them() {
+        let texels = UV_MAX_SIDE as usize * UV_MAX_SIDE as usize;
+        assert!(check_room(16 * COLOR * texels).is_ok());
+        let refusal = check_room(16 * COLOR * texels + 1).unwrap_err();
+        assert!(refusal.contains("Merge layers") && refusal.contains("smaller texture"));
+        // Colour, roughness and metal, height, and a mask of each kind.
+        let full = COLOR + MATERIAL + 3;
+        assert!(check_room(5 * full * texels).is_ok());
+        assert!(Limits::default().check_step(3 * full * 4 * texels).is_ok());
+        assert!(texels * 16 <= UV_PENDING_BYTES);
+    }
+    #[test]
+    fn full_layers_refuse_more_and_change_nothing() {
+        use crate::material::MaterialPaint;
+        let mut l = UvLayers::new(4, 2).unwrap();
         l.edit(UvLayerOp::AddMask(0)).unwrap();
         l.edit(UvLayerOp::Create("top".into())).unwrap();
-        l.edit(UvLayerOp::AddMask(1)).unwrap();
-        assert_eq!(l.document().sample_count(), UV_MAX_PIXELS);
-        let d = l.document().clone();
-        let n = l.undo_count();
-        assert!(l.edit(UvLayerOp::Create("overflow".into())).is_err());
-        assert!(l.edit(UvLayerOp::Duplicate(0)).is_err());
+        // A mask takes a quarter of what colour does.
+        assert_eq!(l.document().value_count(), 8 * (4 + 1 + 4));
+        l.limits.values = 8 * 10;
+        let (d, n) = (l.document().clone(), l.undo_count());
+        let live = LiveLayer {
+            graph: Some(crate::procedural::built_in_materials()[0].graph()),
+            ..Default::default()
+        };
+        for op in [
+            UvLayerOp::Create("overflow".into()),
+            UvLayerOp::Duplicate(0),
+            UvLayerOp::CreateLive("overflow".into(), live),
+        ] {
+            let refusal = l.edit(op).unwrap_err();
+            assert!(refusal.contains("Merge layers"), "{refusal}");
+        }
+        let style = StrokeStyle {
+            material: MaterialPaint {
+                roughness: Some(0.5),
+                metallic: None,
+            },
+            ..Default::default()
+        };
+        assert!(l.admits(&style).unwrap_err().contains("no room"));
         assert_eq!(l.document(), &d);
         assert_eq!(l.undo_count(), n);
-        assert!(l.history_bytes() <= UV_HISTORY_BYTES);
+        // One more mask is just what fits.
+        l.edit(UvLayerOp::AddMask(1)).unwrap();
+        assert_eq!(l.document().value_count(), l.limits.values);
+    }
+    #[test]
+    fn a_step_larger_than_the_history_is_still_undone() {
+        let mut l = UvLayers::new(4, 2).unwrap();
+        l.edit(UvLayerOp::Create("top".into())).unwrap();
+        l.paint(1, vec![[1., 0., 0., 1.]; 8]).unwrap();
+        l.limits.history = 100;
+        l.edit(UvLayerOp::Delete(1)).unwrap();
+        assert!(l.history_bytes() > 100);
+        assert_eq!((l.undo_count(), l.document().layers.len()), (1, 1));
+        assert!(l.exchange(false));
+        assert_eq!(l.document().layers[1].pixels[0], [1., 0., 0., 1.]);
+        l.limits.step = 100;
+        let refusal = l.edit(UvLayerOp::Delete(1)).unwrap_err();
+        assert!(refusal.contains("smaller texture"), "{refusal}");
+        assert_eq!(l.document().layers.len(), 2);
+    }
+    #[test]
+    fn masks_share_the_history_entry_cap() {
         let mut small = masked();
         // Use valid opaque grayscale workspaces for retained scalar strokes.
         for n in 0..300 {

@@ -1089,16 +1089,11 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
     }
     let scaled = |v: u32| (v as u64 * size as u64 / longest as u64).max(1) as u32;
     (document.width, document.height) = (scaled(width), scaled(height));
-    let samples = document.width as usize
-        * document.height as usize
-        * document
-            .layers
-            .iter()
-            .map(UvLayerDocument::planes)
-            .sum::<usize>();
-    if samples > painting::uv_layers::UV_MAX_PIXELS {
-        return Err("This many layers do not fit at that size. Merge some first.".into());
-    }
+    let channels: usize = document.layers.iter().map(UvLayerDocument::channels).sum();
+    let texels = document.width as usize * document.height as usize;
+    painting::uv_layers::check_room(texels.saturating_mul(channels)).map_err(
+        |_| "These layers do not fit at that size. Merge some first or choose a smaller size.",
+    )?;
     let handle = world
         .get::<MeshMaterial3d<StandardMaterial>>(entity)
         .ok_or("Missing material")?

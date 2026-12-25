@@ -310,17 +310,15 @@ impl MeshPaintingResource {
             layers.clear_redo();
         }
     }
+    /// Forget the oldest steps while there are too many or they take too much. The last
+    /// one stays, however large.
     fn trim_shared_history(&mut self, keep: u32) {
-        while self.history_bytes() > self.history_limit
-            || self.history.undo.len()
-                + self.history.redo.len()
-                + self
-                    .uv_layers
-                    .values()
-                    .map(|l| l.undo_count() + l.redo_count())
-                    .sum::<usize>()
-                > 128
-        {
+        let steps = |r: &Self| {
+            let layers = r.uv_layers.values();
+            let layers = layers.map(|l| l.undo_count() + l.redo_count());
+            r.history.undo.len() + r.history.redo.len() + layers.sum::<usize>()
+        };
+        while steps(self) > 128 || steps(self) > 1 && self.history_bytes() > self.history_limit {
             if self.history.undo.pop_front().is_some() || self.history.redo.pop_front().is_some() {
                 self.history.evicted_strokes += 1;
                 continue;
@@ -656,7 +654,10 @@ impl MeshPaintingResource {
         let layers = self.uv_layers.get(&id).ok_or("Enable UV layers first")?;
         layers.paintable()?;
         if layers.active().pixels.len() * 16 > painting::uv_layers::UV_PENDING_BYTES {
-            return Err("This texture is too large for a live projection preview".into());
+            return Err(
+                "This texture is too large for a live projection preview. Choose a smaller size."
+                    .into(),
+            );
         }
         self.projection_preview = Some(UvProjectionPreview {
             mesh_id: id,
@@ -2296,6 +2297,20 @@ mod mixed_history_regression_tests {
                 [0.2, 0., 0., 1.]
             );
         }
+    }
+
+    #[test]
+    fn the_last_step_stays_even_if_it_is_larger_than_the_history() {
+        let mut r = MeshPaintingResource::default();
+        r.history_limit = 100;
+        let mut layers = UvLayers::new(4, 4).unwrap();
+        for red in [0.2, 0.4] {
+            layers.paint(0, vec![[red, 0., 0., 1.]; 16]).unwrap();
+        }
+        r.uv_layers.insert(12, layers);
+        r.trim_shared_history(12);
+        assert_eq!(r.undo_count(12), 1);
+        assert!(r.history_bytes() > r.history_limit_bytes());
     }
 
     #[test]
