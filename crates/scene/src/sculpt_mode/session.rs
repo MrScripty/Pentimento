@@ -298,8 +298,6 @@ pub(super) fn apply_sculpt_event(
         Option<&SculptGuides>,
     )>,
     mut meshes: ResMut<Assets<Mesh>>,
-    material_query: Query<&MeshMaterial3d<StandardMaterial>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
     mut commands: Commands,
     time: Res<Time>,
     native_params: (
@@ -612,12 +610,6 @@ pub(super) fn apply_sculpt_event(
                 sculpt_state.suppress_left_until_release = false;
                 *sculpting_data = session;
 
-                if let Ok(material_handle) = material_query.get(*entity)
-                    && let Some(mut material) = materials.get_mut(&material_handle.0)
-                {
-                    material.double_sided = true;
-                    material.cull_mode = None;
-                }
                 info!("Entered sculpt mode for entity {:?}", entity);
                 outbound.send(BevyToUi::EditModeChanged {
                     mode: EditMode::Sculpt,

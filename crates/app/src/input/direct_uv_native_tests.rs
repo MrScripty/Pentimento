@@ -4368,6 +4368,9 @@ fn egui_history_keys_wait_for_own_layout_and_do_not_replay_after_startup() {
 fn egui_sculpt_target(f: &mut Fixture) -> Entity {
     f.app.add_plugins((
         bevy::asset::AssetPlugin::default(),
+        |app: &mut App| {
+            app.init_asset::<bevy::shader::Shader>();
+        },
         bevy::gizmos::GizmoPlugin,
         PixelCoveragePlugin,
         SculptModePlugin,

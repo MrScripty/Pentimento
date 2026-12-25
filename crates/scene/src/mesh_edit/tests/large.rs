@@ -149,6 +149,40 @@ fn saving_and_leaving_wait_for_the_mesh_of_a_large_object() {
 }
 
 #[test]
+fn another_mode_opens_once_a_large_object_is_written() {
+    let mut editor = large();
+    editor.app.add_plugins(crate::EditModePlugin);
+    let object = editor.object;
+    editor
+        .app
+        .world_mut()
+        .entity_mut(object)
+        .insert(crate::Selected);
+    editor.faces_mode();
+    editor.click(Vec3::splat(0.0));
+    editor.command(ModelingCommand::Run(EXTRUDE));
+    editor.settle();
+    let faces = editor.mesh().triangle_count();
+    crate::edit_mode::request(editor.app.world_mut(), EditMode::Sculpt);
+    editor.app.update();
+    editor.app.update();
+    assert!(editor.state().writing.is_some(), "in the background");
+    editor.settle();
+    for _ in 0..4 {
+        editor.app.update();
+    }
+    let world = editor.app.world();
+    assert_eq!(crate::edit_mode::current(world), EditMode::Sculpt);
+    let sculpted = world.resource::<crate::sculpt_mode::SculptingData>();
+    let mesh = sculpted.chunked_mesh.as_ref().unwrap();
+    assert_eq!(mesh.total_face_count(), faces);
+    // Sculpting leaves the look of the object to the user.
+    let material = world.get::<MeshMaterial3d<StandardMaterial>>(object);
+    let materials = world.resource::<Assets<StandardMaterial>>();
+    assert!(!materials.get(&material.unwrap().0).unwrap().double_sided);
+}
+
+#[test]
 fn escape_ends_the_opening_of_a_large_object() {
     let mut editor = Editor::new(grid(720));
     let entity = editor.object;
