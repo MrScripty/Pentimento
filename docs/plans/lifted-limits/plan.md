@@ -1,6 +1,6 @@
 # Lifting the limits of the material and modeling tools
 
-- Status: Active.
+- Status: Done, on `main` since `2e91803` (2026-12-26).
 - Objective: remove what `../material-and-modeling-tools/plan.md` left out: painted height
   works while sculpting and becomes geometry, area lights cast shadows, no tool caps the
   amount of geometry, materials update ten times faster, and the egui workspace offers
@@ -39,3 +39,26 @@ undo and Save/Open, clippy without new warnings, the Svelte checks, and a sessio
 running application by the integration owner. The materials slice compares the time from a
 changed setting to the visible result, before and after, on the same machine: 99,000
 triangles and 2048 texels a side, for Wood, Ceramic tiles, Marble and Mossy rock.
+
+## Results
+
+Measured on one machine (RTX 5090 Laptop, 24 threads, 64 GB) in development builds, while
+other programs were running.
+
+| What | Before | After |
+| --- | --- | --- |
+| A changed material shows, 2048 texels a side | | 7 to 19 times sooner, by material |
+| Enter Sculpt | 1205 ms | 20 ms |
+| Leave Sculpt | 3098 ms | 84 ms |
+| Press the brush | 593 ms | 40 ms |
+| Leave Edit mesh, 5 million painted faces | 43.4 s | about 0.5 s |
+| A grid of 20 million faces in Edit mesh | refused | 5.9 s, with a peak of 22.3 GB |
+
+## What is left
+
+- Not every material reached ten times. The next step would be to work them out on the
+  graphics card, estimated at 50 to 70 ms for a change.
+- A painted object keeps about 44 bytes for each texel. Channels of 16 bits would bring
+  that to about 24.
+- Memory stays the limit of what an object can hold. Work that needs more is refused with
+  a message.
