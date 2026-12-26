@@ -307,7 +307,8 @@ function assertUiToBevyMessage(message) {
     case 'SculptCommand':
       if (typeof message.data === 'string') { assert.ok(['Undo', 'Redo', 'ResetTool'].includes(message.data)); return; }
       assert.equal(typeof message.data, 'object');
-      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation', 'Level', 'Flow'].includes(Object.keys(message.data)[0]));
+      assert.ok(['SetTool', 'SetRadius', 'SetStrength', 'SetHardness', 'SetFalloff', 'SetAutoSmooth', 'SaveBrushPreset', 'SelectSavedBrushPreset', 'SetDetail', 'Operation', 'Level', 'Flow', 'Preview'].includes(Object.keys(message.data)[0]));
+      if (message.data.Preview?.command.Show) assert.ok(['Flow', 'Reduce'].includes(Object.keys(message.data.Preview.command.Show.rebuild)[0]));
       if (message.data.Level) assert.deepEqual(message.data.Level.change, { Show: { level: 1 } });
       return;
     case 'RequestBrushState':

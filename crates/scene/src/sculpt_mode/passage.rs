@@ -10,7 +10,7 @@
 
 #[cfg(feature = "mesh_painting")]
 use super::repaint::{Repaint, Wanted};
-use super::{SculptEvent, SculptState, SculptSurface, SculptingData, brush, session};
+use super::{SculptEvent, SculptState, SculptSurface, SculptingData, brush, preview, session};
 use crate::OutboundUiMessages;
 use crate::background::Job;
 use crate::edit_mode::EditModeState;
@@ -457,6 +457,7 @@ fn leave(world: &mut World) -> bool {
             wanted,
         )
     });
+    preview::leave(world);
     let mut data = world.resource_mut::<SculptingData>();
     // Its result would come too late.
     data.running = None;

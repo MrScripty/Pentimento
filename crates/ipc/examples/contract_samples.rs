@@ -11,9 +11,10 @@ use pentimento_ipc::{
     ProjectCommand, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand, SculptAlpha,
     SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFlowCommand,
     SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
-    SculptOperation, SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings,
-    SurfaceState, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand,
-    UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage, SculptRebuild,
+    SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings, SurfaceState, Surroundings,
+    Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState,
+    UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -338,6 +339,13 @@ fn main() {
                         next_faces: 80_000_000,
                         max_faces: 24_000_000,
                     },
+                    outcome: Some("5,120 quads".into()),
+                    preview: Some(SculptPreviewInfo {
+                        reduces: false,
+                        stage: SculptPreviewStage::Refining,
+                        text: None,
+                        again: true,
+                    }),
                 }),
             },
             BevyToUi::tool_catalog(true),
@@ -558,6 +566,25 @@ fn main() {
             }),
             UiToBevy::SculptCommand(SculptCommand::Operation {
                 operation: SculptOperation::Remesh { faces: 200_000 },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Operation {
+                operation: SculptOperation::Decimate {
+                    ratio: 0.5,
+                    quads: true,
+                    deviation: Some(0.001),
+                },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Preview {
+                command: SculptPreviewCommand::Show {
+                    rebuild: SculptRebuild::Reduce {
+                        ratio: 0.5,
+                        quads: true,
+                        deviation: None,
+                    },
+                },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Preview {
+                command: SculptPreviewCommand::Apply,
             }),
             UiToBevy::SculptCommand(SculptCommand::Level {
                 change: SculptLevelChange::Show { level: 1 },

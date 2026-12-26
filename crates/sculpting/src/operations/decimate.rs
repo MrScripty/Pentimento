@@ -20,7 +20,7 @@ const EVENNESS: f64 = 1e-3;
 
 /// Sum of squared distances to planes as a function of the position.
 #[derive(Debug, Clone, Copy, Default)]
-struct Quadric {
+pub(super) struct Quadric {
     /// Upper half of the symmetric matrix: xx, xy, xz, yy, yz, zz.
     a: [f64; 6],
     b: DVec3,
@@ -28,7 +28,7 @@ struct Quadric {
 }
 
 impl Quadric {
-    fn plane(normal: DVec3, distance: f64, weight: f64) -> Self {
+    pub fn plane(normal: DVec3, distance: f64, weight: f64) -> Self {
         let n = normal * weight;
         Self {
             a: [
@@ -44,13 +44,13 @@ impl Quadric {
         }
     }
 
-    fn add(&mut self, other: &Self) {
+    pub fn add(&mut self, other: &Self) {
         self.a.iter_mut().zip(other.a).for_each(|(a, b)| *a += b);
         self.b += other.b;
         self.c += other.c;
     }
 
-    fn error(&self, p: DVec3) -> f64 {
+    pub fn error(&self, p: DVec3) -> f64 {
         let [xx, xy, xz, yy, yz, zz] = self.a;
         let ap = DVec3::new(
             xx * p.x + xy * p.y + xz * p.z,
@@ -61,7 +61,7 @@ impl Quadric {
     }
 
     /// The position with the smallest error, if there is exactly one.
-    fn minimum(&self) -> Option<DVec3> {
+    pub fn minimum(&self) -> Option<DVec3> {
         let [xx, xy, xz, yy, yz, zz] = self.a;
         let rows = [
             DVec3::new(xx, xy, xz),

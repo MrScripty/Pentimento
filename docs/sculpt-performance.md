@@ -66,24 +66,62 @@ The process never held more than 2.3 GB, with the history included.
 
 ## Remesh to quads
 
-    cargo run -p sculpting --features bevy --example flow_profile -- noisy 5000000 20000 faces.ppm
+    cargo run -p sculpting --features bevy --example flow_profile -- noisy 1000000 20000 faces.ppm
+    PLAN=1 cargo run -p sculpting --features bevy --example flow_profile -- noisy 1000000
 
-Measured on 2026-12-24 at load 26, in the development profile, which optimizes this crate.
-"Regular" is the share of vertices with four faces around them. The noisy shape is a stretched
-sphere with relief of three sizes. The last argument writes a picture of the faces.
+Measured on 2026-12-25 at load 18 to 27 on 24 threads, one run each, in the development
+profile, which optimizes this crate. "Regular" is the share of vertices with four faces around
+them. The noisy shape is a stretched sphere with relief of three sizes. The last argument
+writes a picture of the faces. The settings are read from the environment, see the example.
 
-| Object | Faces before | Wanted | Made | Four-sided | Regular | Time in s |
-| --- | --- | --- | --- | --- | --- | --- |
-| Sphere | 998,000 | 20,000 | 20,040 | 99.0% | 98.3% | 2.3 |
-| Noisy | 998,000 | 20,000 | 19,059 | 98.0% | 94.6% | 2.9 |
-| Sphere | 4,995,224 | 20,000 | 20,041 | 99.0% | 98.1% | 4.4 |
-| Noisy | 4,995,224 | 20,000 | 19,050 | 97.8% | 93.8% | 4.9 |
-| Sphere | 4,995,224 | 100,000 | 99,984 | 99.5% | 99.2% | 9.9 |
+Shapes of about 300,000 triangles to 10,000 faces, with "Flat faces up to" 8:
 
-The remesh runs in the background like the other operations. It takes longest if the faces
-wanted are about as large as the roughness of the object: sharp edges too close to each other
-are then given up in several attempts. 50,000 faces from a noisy shape of 297,024 took 17 s
-at load 37.
+| Object | Smaller on bends | Four-sided | Regular | Longest edges to shortest | Farthest from the original |
+| --- | --- | --- | --- | --- | --- |
+| Noisy | 0% | 98.0% | 94.2% | 1.6 | 0.70% |
+| Noisy | 100% | 97.6% | 89.1% | 2.1 | 0.64% |
+| Box with rounded and sharp parts | 0% | 99.3% | 98.6% | 1.3 | 0.53% |
+| Box with rounded and sharp parts | 100% | 96.6% | 88.5% | 9.1 | 0.26% |
+| Flat walls beside relief | 0% | 99.6% | 98.8% | 1.3 | 0.63% |
+| Flat walls beside relief | 100% | 98.0% | 93.0% | 9.0 | 0.05% |
+| Sphere | 0% | 98.6% | 97.6% | 1.4 | 0.02% |
+
+The live preview prepares the noisy shape once, then answers each change twice. Times are in
+milliseconds; the finished answer starts after the rough one.
+Rough answers have at most 6,000 faces.
+
+| Triangles | Prepared | Setting | Rough | Finished |
+| --- | --- | --- | --- | --- |
+| 998,000 | 1,245 | 5,000 quads | 496 | 1,924 |
+| | | 20,000 quads | 800 | 3,063 |
+| | | 100,000 quads | 377 | 11,000 |
+| | | 20,000 quads, smaller on bends 50% | 465 | 3,935 |
+| 4,995,224 | 2,875 | 5,000 quads | 408 | 3,764 |
+| | | 20,000 quads | 439 | 4,030 |
+| | | 100,000 quads | 470 | 13,521 |
+| | | 20,000 quads, smaller on bends 50% | 503 | 7,252 |
+
+The first answers at a new number of quads include preparing a surface for it; changing other
+settings or guides afterwards took 205 and 784 ms for 5,000 quads of the million triangles at
+load 19. Most of the time goes into smoothing directions and places (a third), preparing the
+surface, merging it, and measuring the distance.
+
+With a largest distance the tool tries several numbers of faces. Keeping the noisy shape within
+0.3% of its size took 19 s from the million triangles (16,867 faces) and 11 s from the five
+million (14,814 faces), at load 18.
+
+Reducing to quads has no rough answer. From the noisy shape, as triangles that are paired
+first, to a share of them:
+
+| Triangles | Left | Time in s |
+| --- | --- | --- |
+| 998,000 | 50% | 19 |
+| 998,000 | 20% | 30 |
+| 998,000 | 5% after 20% was tried | 7 |
+| 4,995,224 | 50% | 89 |
+| 4,995,224 | 20% | 129 |
+
+Reducing the million to 20% as triangles takes 1.7 s. The peak with five million was 3.3 GB.
 
 ## Levels
 

@@ -4,17 +4,21 @@
 //! All lengths are in edge lengths of the result.
 
 use super::GuideCurve;
+use super::field::{Bend, bends};
 use super::lines::{Kind, Lines, mergeable};
-use super::nearest::Nearest;
+use super::original::{Original, Source};
+use super::specks;
 use crate::chunking::SurfaceMesh;
 use crate::normals::face_shares;
-use crate::operations::{OperationError, decimate, remesh};
-use crate::trimesh::{NONE, TriMesh};
+use crate::operations::nearest::Nearest;
+use crate::operations::{Cancel, OperationError, decimate, remesh};
+use crate::trimesh::{NONE, TriMesh, area_normal, prev};
 use crate::types::ChunkConfig;
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::{Arc, OnceLock};
 
 /// Edges of the original are divided above this length, so that several triangles share
 /// a face of the result; its direction could not be told otherwise.
@@ -31,135 +35,379 @@ const LINE_TOLERANCE: f32 = 0.05;
 /// Surfaces below this size are not worth dividing for threads.
 const DIVIDE_FACES: usize = 200_000;
 
-pub(super) struct Work {
+/// The lines of the original, to find places on them again.
+#[derive(Clone)]
+pub(super) struct Drawn {
+    segments: Vec<([Vec3; 2], Kind)>,
+    nearest: Arc<Nearest>,
+}
+
+impl Drawn {
+    pub fn new(segments: Vec<([Vec3; 2], Kind)>) -> Self {
+        let ends: Vec<Vec3> = segments.iter().flat_map(|(ends, _)| *ends).collect();
+        let numbers = (0..segments.len() as u32).map(|i| [2 * i, 2 * i + 1, 2 * i + 1]);
+        let nearest = Arc::new(Nearest::new(ends, numbers.collect()));
+        Self { segments, nearest }
+    }
+
+    /// The nearest point on a line of a kind.
+    fn find(&self, at: Vec3, kind: Kind, reach: f32) -> Option<Vec3> {
+        let same = |index: u32| self.segments[index as usize].1 == kind;
+        Some(self.nearest.find(at, reach, same)?.point)
+    }
+}
+
+/// The original with triangles of one size and all lines but the guides along its edges.
+/// It depends only on the number of faces.
+pub(super) struct Base {
+    pub source: Source,
     pub mesh: TriMesh,
     pub lines: Lines,
     /// Vertices that only close an opening. Their triangles are not surface.
     pub closing: Vec<bool>,
-    /// The original surface. Its vertices are those of `mask`.
-    pub original: Nearest,
-    /// Protection of the original vertices, or empty.
-    pub mask: Vec<f32>,
-    /// The original lines, and what each of them is.
-    pub drawn: Nearest,
-    pub kinds: Vec<Kind>,
+    pub bends: Vec<Bend>,
+    drawn: Drawn,
+    pub specks: Option<SurfaceMesh>,
+    /// How strongly the original bends around each vertex, once that was needed.
+    pub bending: OnceLock<Vec<f32>>,
+}
+
+/// Where the vertices of a result belong.
+#[derive(Clone)]
+pub(super) struct Ground {
+    pub source: Source,
+    pub cancel: Cancel,
+    drawn: Drawn,
+}
+
+impl Ground {
+    pub fn new(source: Source, drawn: Drawn, cancel: &Cancel) -> Self {
+        let cancel = cancel.clone();
+        Self {
+            source,
+            cancel,
+            drawn,
+        }
+    }
+
+    /// The nearest point on a line of a kind.
+    pub fn on_line(&self, at: Vec3, kind: Kind, reach: f32) -> Option<Vec3> {
+        self.drawn.find(at, kind, reach)
+    }
+}
+
+/// The surface that a field is laid on. Its triangles are as large as the faces wanted
+/// around them ask for.
+#[derive(Clone)]
+pub(super) struct Work {
+    pub ground: Ground,
+    pub mesh: TriMesh,
+    pub lines: Lines,
+    pub closing: Vec<bool>,
+    /// Wanted length of the edges at each vertex.
+    pub sizes: Vec<f32>,
+    pub bends: Vec<Bend>,
     /// Direction in which guides pull the edges at each vertex, and how strongly.
     pub pull: Vec<(Vec3, f32)>,
 }
 
 impl Work {
-    /// The nearest point on a line of a kind.
-    pub fn on_line(&self, at: Vec3, kind: Kind) -> Option<Vec3> {
-        let same = |index: u32| self.kinds[index as usize] == kind;
-        let found = self.drawn.find(at, 2.0, same)?;
-        Some(found.point)
-    }
-
     pub fn is_surface(&self, corners: [u32; 3]) -> bool {
         corners.iter().all(|&v| !self.closing[v as usize])
     }
 }
 
-/// `surface` is measured in edge lengths of the result.
-pub(super) fn prepare(
-    surface: SurfaceMesh,
-    guides: &[GuideCurve],
-    sharp_edges: bool,
-    detail: f32,
-) -> Result<Work, OperationError> {
-    let mut mesh = surface.connected()?;
-    let mut lines = Lines::default();
-    if sharp_edges {
-        for (a, b) in creases(&mesh) {
-            lines.join(a, b, Kind::Sharp);
-        }
-        lines.drop_roughness(&mesh.positions);
-    }
-    let borders = remesh::caps(&mesh);
-    for &(a, b) in borders.iter().flatten() {
-        lines.join(a, b, Kind::Border);
-    }
-    split_long(&mut mesh, &mut lines, LONGEST * detail);
-
-    let mask = std::mem::take(&mut mesh.mask);
-    // The result is brought back to the original often, so a dense one needs small cells.
-    let side = |t: &[u32; 3]| {
-        let [a, b] = [t[0], t[1]].map(|v| mesh.positions[v as usize]);
-        a.distance(b)
-    };
-    let sides: f32 = mesh.triangles.par_iter().map(side).sum();
-    let cell = (2.0 * sides / mesh.triangles.len() as f32).clamp(0.125, 0.5);
-    let original = Nearest::new(mesh.positions.clone(), mesh.triangles.clone(), cell);
-    let mut segments: Vec<([Vec3; 2], Kind)> = lines
-        .edges()
-        .into_iter()
-        .map(|(a, b, kind)| ([a, b].map(|v| mesh.positions[v as usize]), kind))
-        .collect();
-
-    let mut surface = SurfaceMesh {
-        hard: (0..mesh.vertex_count() as u32)
-            .map(|v| lines.contains(v))
-            .collect(),
-        positions: mesh.positions,
-        normals: mesh.normals,
-        triangles: mesh.triangles,
-        ..Default::default()
-    };
-    let limit = Lengths {
-        shortest: SHORTEST * detail,
-        longest: LONGEST_MERGED * detail,
-    };
-    if surface.triangles.len() > DIVIDE_FACES {
-        surface = shorten_in_parts(surface, &mut lines, limit)?;
-    }
-    let (mut mesh, first_closing) = close(surface)?;
-    shorten(&mut mesh, &mut lines, limit, first_closing);
-    let mut closing: Vec<bool> = (0..mesh.vertex_count() as u32)
-        .map(|v| v >= first_closing)
-        .collect();
-    let places = mesh.remove_dead();
-    let count = mesh.vertex_count();
-    let mut kept = vec![false; count];
-    for (old, &new) in places.iter().enumerate() {
-        if new != NONE {
-            kept[new as usize] = closing[old];
-        }
-    }
-    closing = kept;
-    lines.renumber(&places);
-
-    let mut pull = vec![(Vec3::ZERO, 0.0); count];
-    for (index, guide) in guides.iter().enumerate() {
-        let kind = Kind::Guide(index as u32);
-        let Some(curve) = follow_surface(&original, &guide.points) else {
-            continue;
+impl Base {
+    /// `unit` is the length of an edge of the result as the original measures it, and
+    /// `smallest` the area of the smallest part to remesh, in faces.
+    pub fn new(
+        original: &Arc<Original>,
+        unit: f32,
+        smallest: f32,
+        sharp_edges: bool,
+        detail: f32,
+        cancel: &Cancel,
+    ) -> Result<Self, OperationError> {
+        let source = Source {
+            original: Arc::clone(original),
+            unit,
+            smallest: smallest * unit * unit,
         };
-        let path = embed(&mut mesh, &mut lines, &closing, &curve, kind);
-        spread_pull(&mesh, &closing, &path, guide, &mut pull);
-        segments.extend(curve.windows(2).map(|ends| ([ends[0], ends[1]], kind)));
-    }
-    lines.find_corners(&mesh.positions);
-    refresh_normals(&mut mesh, &closing);
+        let (mut mesh, specks) = specks::sorted(&source)?;
+        if mesh.triangles.is_empty() {
+            return Err(OperationError::Invalid(super::TOO_SMALL.into()));
+        }
+        let mut lines = Lines::default();
+        if sharp_edges {
+            for (a, b) in creases(&mesh) {
+                lines.join(a, b, Kind::Sharp);
+            }
+            lines.drop_roughness(&mesh.positions);
+        }
+        let borders = remesh::caps(&mesh);
+        for &(a, b) in borders.iter().flatten() {
+            lines.join(a, b, Kind::Border);
+        }
+        cancel.check()?;
+        split_long(&mut mesh, &mut lines, LONGEST * detail);
+        let edges = lines.edges().into_iter();
+        let at = |v: u32| mesh.positions[v as usize];
+        let segments = edges.map(|(a, b, kind)| ([at(a), at(b)], kind)).collect();
 
-    let kinds = segments.iter().map(|(_, kind)| *kind).collect();
-    let ends: Vec<Vec3> = segments.iter().flat_map(|(ends, _)| *ends).collect();
-    let numbers = (0..segments.len() as u32).map(|i| [2 * i, 2 * i + 1, 2 * i + 1]);
-    let drawn = Nearest::new(ends, numbers.collect(), 0.5);
-    Ok(Work {
-        mesh,
-        lines,
-        closing,
-        original,
-        mask,
-        drawn,
-        kinds,
-        pull,
-    })
+        let mut surface = SurfaceMesh {
+            hard: (0..mesh.vertex_count() as u32)
+                .map(|v| lines.contains(v))
+                .collect(),
+            positions: mesh.positions,
+            normals: mesh.normals,
+            triangles: mesh.triangles,
+            ..Default::default()
+        };
+        let limit = Lengths {
+            shortest: SHORTEST * detail,
+            longest: LONGEST_MERGED * detail,
+        };
+        cancel.check()?;
+        // Triangles that are not much too small may stay.
+        let area = original.areas.iter().sum::<f32>() / (unit * unit);
+        let few = detail > 1.0 && (surface.triangles.len() as f32) < area * 12.0 / detail;
+        if surface.triangles.len() > DIVIDE_FACES {
+            surface = shorten_in_parts(surface, &mut lines, limit)?;
+        }
+        cancel.check()?;
+        let (mut mesh, mut closing) = close(surface)?;
+        if !few {
+            shorten(&mut mesh, &mut lines, limit, &closing, None);
+            remove_dead(&mut mesh, &mut lines, &mut closing, None);
+        }
+        lines.find_corners(&mesh.positions);
+        refresh_normals(&mut mesh, &closing);
+        cancel.check()?;
+        Ok(Self {
+            source,
+            bends: bends(&mesh, &lines, &closing),
+            mesh,
+            lines,
+            closing,
+            drawn: Drawn::new(segments),
+            specks,
+            bending: OnceLock::new(),
+        })
+    }
+
+    /// The surface itself, without what closes it.
+    pub fn surface(&self) -> SurfaceMesh {
+        let mesh = &self.mesh;
+        let count = mesh.vertex_count();
+        let mut place = vec![NONE; count];
+        let mut surface = SurfaceMesh::default();
+        for v in (0..count).filter(|v| !self.closing[*v]) {
+            place[v] = surface.positions.len() as u32;
+            surface.positions.push(mesh.positions[v]);
+            surface.normals.push(mesh.normals[v]);
+            let mut around = self.lines.around(v as u32).iter();
+            surface
+                .hard
+                .push(around.any(|(_, kind)| *kind == Kind::Sharp));
+        }
+        if self.source.is_masked() {
+            let places = surface.positions.par_iter().zip(&surface.normals);
+            let mask = places.map(|(at, normal)| self.source.masked_at(*at, *normal, 2.0));
+            surface.mask = mask.collect();
+        }
+        let inner = mesh.triangles.iter().map(|t| t.map(|v| place[v as usize]));
+        surface.triangles = inner.filter(|t| !t.contains(&NONE)).collect();
+        surface
+    }
+
+    /// The surface for faces of the wanted sizes, by vertex, or of one size.
+    pub fn work(
+        &self,
+        sizes: Option<Vec<f32>>,
+        guides: &[GuideCurve],
+        detail: f32,
+        cancel: &Cancel,
+    ) -> Result<Work, OperationError> {
+        let mut mesh = self.mesh.clone();
+        let mut lines = self.lines.clone();
+        let mut closing = self.closing.clone();
+        let adapted = sizes.is_some();
+        let mut sizes = sizes.unwrap_or_else(|| vec![1.0; mesh.vertex_count()]);
+        if adapted {
+            let detail = ADAPTED * detail;
+            self.divide(&mut mesh, &mut lines, &mut closing, &mut sizes, detail);
+            cancel.check()?;
+            let limit = Lengths {
+                shortest: SHORTEST * detail,
+                longest: LONGEST_MERGED * detail,
+            };
+            shorten(&mut mesh, &mut lines, limit, &closing, Some(&sizes));
+            remove_dead(&mut mesh, &mut lines, &mut closing, Some(&mut sizes));
+            refresh_normals(&mut mesh, &closing);
+        }
+        cancel.check()?;
+        let mut pull = vec![(Vec3::ZERO, 0.0); mesh.vertex_count()];
+        let mut segments = self.drawn.segments.clone();
+        for (index, guide) in guides.iter().enumerate() {
+            let kind = Kind::Guide(index as u32);
+            let Some(curve) = follow_surface(&self.source, &guide.points) else {
+                continue;
+            };
+            let path = embed(&mut mesh, &mut lines, &closing, &sizes, &curve, kind);
+            spread_pull(&mesh, &closing, &path, guide, &mut pull);
+            segments.extend(curve.windows(2).map(|ends| ([ends[0], ends[1]], kind)));
+            cancel.check()?;
+        }
+        let drawn = match segments.len() == self.drawn.segments.len() {
+            true => self.drawn.clone(),
+            false => Drawn::new(segments),
+        };
+        let mut bends = self.bends.clone();
+        if adapted || !guides.is_empty() {
+            lines.find_corners(&mesh.positions);
+            refresh_normals(&mut mesh, &closing);
+            bends = self::bends(&mesh, &lines, &closing);
+        }
+        Ok(Work {
+            ground: Ground::new(self.source.clone(), drawn, cancel),
+            mesh,
+            lines,
+            closing,
+            sizes,
+            bends,
+            pull,
+        })
+    }
+
+    /// Divide edges that are too long for the size wanted at them. The new vertices lie
+    /// on the original, whose detail came back so.
+    fn divide(
+        &self,
+        mesh: &mut TriMesh,
+        lines: &mut Lines,
+        closing: &mut Vec<bool>,
+        sizes: &mut Vec<f32>,
+        detail: f32,
+    ) {
+        // Every pass at least halves the longest edges.
+        for _ in 0..12 {
+            let excess = |mesh: &TriMesh, sizes: &[f32], edge: u32| {
+                let [i, j] = [mesh.origin(edge), mesh.dest(edge)].map(|v| v as usize);
+                let length = mesh.positions[i].distance(mesh.positions[j]);
+                length / ((sizes[i] + sizes[j]) * 0.5 * LONGEST * detail)
+            };
+            let mut long: Vec<(f32, u32)> = (0..mesh.face_count() as u32 * 3)
+                .into_par_iter()
+                .filter(|&edge| mesh.twin(edge).is_none_or(|twin| edge < twin))
+                .filter(|&edge| {
+                    [mesh.origin(edge), mesh.dest(edge)]
+                        .iter()
+                        .all(|v| !closing[*v as usize])
+                })
+                .map(|edge| (excess(mesh, sizes, edge), edge))
+                .filter(|(excess, _)| *excess > 1.0)
+                .collect();
+            if long.is_empty() {
+                return;
+            }
+            long.par_sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let places: Vec<(Vec3, Vec3)> = long
+                .par_iter()
+                .map(|(_, edge)| self.middle(mesh, lines, *edge))
+                .collect();
+            for ((_, edge), (at, normal)) in long.into_iter().zip(places) {
+                if excess(mesh, sizes, edge) <= 1.0 {
+                    continue;
+                }
+                let [a, b] = [mesh.origin(edge), mesh.dest(edge)];
+                let [p, q] = [a, b].map(|v| mesh.positions[v as usize]);
+                let middle = (p + q) * 0.5;
+                // The edge may have been divided since the place was found.
+                let near = at.distance(middle) < 0.35 * p.distance(q);
+                let at = match near && !turns(mesh, closing, edge, at) {
+                    true => at,
+                    false => middle,
+                };
+                if let Some(vertex) = mesh.split_edge(edge, at, normal) {
+                    lines.split(a, b, vertex);
+                    closing.push(false);
+                    sizes.push((sizes[a as usize] + sizes[b as usize]) * 0.5);
+                }
+            }
+        }
+    }
+
+    /// The place on the original for a vertex in the middle of an edge, and its normal.
+    fn middle(&self, mesh: &TriMesh, lines: &Lines, edge: u32) -> (Vec3, Vec3) {
+        let (a, b) = (mesh.origin(edge), mesh.dest(edge));
+        let [i, j] = [a as usize, b as usize];
+        let middle = (mesh.positions[i] + mesh.positions[j]) * 0.5;
+        let reach = mesh.positions[i].distance(mesh.positions[j]);
+        let normal = (mesh.normals[i] + mesh.normals[j]).normalize_or(mesh.normals[i]);
+        let at = match lines.joined(a, b) {
+            Some(kind) => self.drawn.find(middle, kind, reach),
+            None => self
+                .source
+                .facing(middle, normal, reach)
+                .filter(|found| self.source.normal(found.triangle).dot(normal) > 0.0)
+                .map(|found| found.point),
+        };
+        (at.unwrap_or(middle), normal)
+    }
+}
+
+/// Length of the edges of an adapted working surface against those of an even one.
+const ADAPTED: f32 = 0.85;
+
+/// Whether dividing an edge at a place turns a triangle beside it over.
+fn turns(mesh: &TriMesh, closing: &[bool], edge: u32, at: Vec3) -> bool {
+    let position = |v: u32| mesh.positions[v as usize];
+    [Some(edge), mesh.twin(edge)]
+        .into_iter()
+        .flatten()
+        .any(|edge| {
+            let [a, b, c] = [mesh.origin(edge), mesh.dest(edge), mesh.origin(prev(edge))];
+            if closing[c as usize] {
+                return false;
+            }
+            let [a, b, c] = [a, b, c].map(position);
+            let old = area_normal([a, b, c]);
+            let limit = 0.1 * old.length_squared();
+            area_normal([a, at, c]).dot(old) <= limit || area_normal([at, b, c]).dot(old) <= limit
+        })
+}
+
+/// Remove what merging left behind.
+fn remove_dead(
+    mesh: &mut TriMesh,
+    lines: &mut Lines,
+    closing: &mut Vec<bool>,
+    sizes: Option<&mut Vec<f32>>,
+) {
+    let places = mesh.remove_dead();
+    lines.renumber(&places);
+    fn moved<T: Copy>(values: &mut Vec<T>, places: &[u32], count: usize) {
+        let Some(&first) = values.first() else {
+            return;
+        };
+        let mut kept = vec![first; count];
+        for (value, &new) in values.iter().zip(places) {
+            if new != NONE {
+                kept[new as usize] = *value;
+            }
+        }
+        *values = kept;
+    }
+    let count = mesh.vertex_count();
+    moved(closing, &places, count);
+    if let Some(sizes) = sizes {
+        moved(sizes, &places, count);
+    }
 }
 
 /// Edges at which the surface turns sharply, seen from as far as the faces of the
 /// result are large. The roughness of a sculpt is sharp only between its own faces.
-fn creases(mesh: &TriMesh) -> Vec<(u32, u32)> {
+pub(super) fn creases(mesh: &TriMesh) -> Vec<(u32, u32)> {
     let normals: Vec<Vec3> = (0..mesh.face_count() as u32)
         .into_par_iter()
         .map(|face| mesh.face_normal(face))
@@ -261,13 +509,13 @@ impl Lengths {
 }
 
 /// Merge the ends of an edge if the surface stays whole, nothing folds and no edge
-/// gets too long. Edges to vertices from `first_closing` on may have any length.
+/// gets too long. Edges that `closing` tells to close an opening may have any length.
 fn merge(
     mesh: &mut TriMesh,
     [keep, gone]: [u32; 2],
     at: Vec3,
     longest: f32,
-    first_closing: u32,
+    closing: &[bool],
     rings: &mut [Vec<u32>; 2],
 ) -> bool {
     let Some(edge) = mesh.find_edge(keep, gone) else {
@@ -277,7 +525,8 @@ fn merge(
         return false;
     }
     let long = |&v: &u32| {
-        v < first_closing && mesh.positions[v as usize].distance_squared(at) > longest * longest
+        !closing.get(v as usize).is_some_and(|closing| *closing)
+            && mesh.positions[v as usize].distance_squared(at) > longest * longest
     };
     if rings.iter().flatten().any(long) || mesh.would_fold(keep, gone, at) {
         return false;
@@ -383,7 +632,7 @@ fn shorten_part(mesh: &mut TriMesh, lengths: Lengths) {
             }
             let hard = [mesh.is_hard(a), mesh.is_hard(b)];
             let mut join =
-                |ends: [u32; 2], at: Vec3| merge(mesh, ends, at, lengths.longest, NONE, &mut rings);
+                |ends: [u32; 2], at: Vec3| merge(mesh, ends, at, lengths.longest, &[], &mut rings);
             let done = match hard {
                 [true, true] => false,
                 [true, false] => join([a, b], p),
@@ -398,14 +647,14 @@ fn shorten_part(mesh: &mut TriMesh, lengths: Lengths) {
     }
 }
 
-/// Close all openings with a fan around one new vertex each. Returns the first one.
-fn close(mut surface: SurfaceMesh) -> Result<(TriMesh, u32), OperationError> {
+/// Close all openings with a fan around one new vertex each. Tells which those are.
+fn close(mut surface: SurfaceMesh) -> Result<(TriMesh, Vec<bool>), OperationError> {
     surface.hard = Vec::new();
-    let first = surface.positions.len() as u32;
+    let mut closing = vec![false; surface.positions.len()];
     let mesh = surface.connected()?;
     let borders = remesh::caps(&mesh);
     if borders.is_empty() {
-        return Ok((mesh, first));
+        return Ok((mesh, closing));
     }
     let mut surface = SurfaceMesh {
         positions: mesh.positions,
@@ -424,11 +673,19 @@ fn close(mut surface: SurfaceMesh) -> Result<(TriMesh, u32), OperationError> {
         let fan = border.iter().map(|&(a, b)| [b, a, center]);
         surface.triangles.extend(fan);
     }
-    Ok((surface.connected()?, first))
+    closing.resize(surface.positions.len(), true);
+    Ok((surface.connected()?, closing))
 }
 
-/// Merge all short edges, along lines too.
-fn shorten(mesh: &mut TriMesh, lines: &mut Lines, lengths: Lengths, first_closing: u32) {
+/// Merge all short edges, along lines too. With `sizes` the lengths are shares of the size
+/// wanted at each vertex.
+fn shorten(
+    mesh: &mut TriMesh,
+    lines: &mut Lines,
+    lengths: Lengths,
+    closing: &[bool],
+    sizes: Option<&[f32]>,
+) {
     let mut rings = [Vec::new(), Vec::new()];
     for round in 0..8 {
         let limit = lengths.in_round(round);
@@ -439,9 +696,11 @@ fn shorten(mesh: &mut TriMesh, lines: &mut Lines, lengths: Lengths, first_closin
                 continue;
             }
             let b = mesh.dest(edge);
-            if a > b || a >= first_closing || b >= first_closing {
+            if a > b || closing[a as usize] || closing[b as usize] {
                 continue;
             }
+            let size = sizes.map_or(1.0, |sizes| sizes[a as usize].min(sizes[b as usize]));
+            let limit = limit * size;
             let [p, q] = [a, b].map(|v| mesh.positions[v as usize]);
             if p.distance_squared(q) >= limit * limit {
                 continue;
@@ -453,7 +712,7 @@ fn shorten(mesh: &mut TriMesh, lines: &mut Lines, lengths: Lengths, first_closin
                 [true, true] => {
                     let [first, second] =
                         [(a, b), (b, a)].map(|(gone, keep)| line_error(mesh, lines, gone, keep));
-                    if first.min(second) > LINE_TOLERANCE {
+                    if first.min(second) > LINE_TOLERANCE * size {
                         continue;
                     }
                     match first < second {
@@ -464,7 +723,7 @@ fn shorten(mesh: &mut TriMesh, lines: &mut Lines, lengths: Lengths, first_closin
             };
             let ends = [keep, gone];
             if lines.can_merge(keep, gone)
-                && merge(mesh, ends, at, lengths.longest, first_closing, &mut rings)
+                && merge(mesh, ends, at, lengths.longest * size, closing, &mut rings)
             {
                 lines.merge(keep, gone);
                 merged += 1;
@@ -522,12 +781,12 @@ fn refresh_normals(mesh: &mut TriMesh, closing: &[bool]) {
 }
 
 /// Distance between the points of a prepared guide.
-const CURVE_STEP: f32 = 0.2;
+pub(super) const CURVE_STEP: f32 = 0.2;
 /// Points of the guide between two places that the search for a path must visit.
 const STRIDE: usize = 4;
 
 /// A guide in even steps on the surface, or `None` if it is too short to matter.
-fn follow_surface(original: &Nearest, points: &[Vec3]) -> Option<Vec<Vec3>> {
+pub(super) fn follow_surface(source: &Source, points: &[Vec3]) -> Option<Vec<Vec3>> {
     let total: f32 = points.windows(2).map(|p| p[0].distance(p[1])).sum();
     if points.len() < 2 || total <= 1.0 || !total.is_finite() {
         return None;
@@ -548,7 +807,7 @@ fn follow_surface(original: &Nearest, points: &[Vec3]) -> Option<Vec<Vec3>> {
     if (curve.len() as f32) < steps + 0.5 {
         curve.push(points[points.len() - 1]);
     }
-    let on_surface = |p: &Vec3| Some(original.find(*p, 4.0, |_| true)?.point);
+    let on_surface = |p: &Vec3| Some(source.nearest(*p, 4.0)?.point);
     curve.iter().map(on_surface).collect()
 }
 
@@ -578,19 +837,19 @@ fn embed(
     mesh: &mut TriMesh,
     lines: &mut Lines,
     closing: &[bool],
+    sizes: &[f32],
     curve: &[Vec3],
     kind: Kind,
 ) -> Vec<u32> {
-    let open: Vec<[u32; 3]> = mesh.triangles.clone();
-    let nearest = Nearest::new(mesh.positions.clone(), open, 0.5);
+    let nearest = Nearest::new(mesh.positions.clone(), mesh.triangles.clone());
     let surface = |index: u32| {
-        let corners = nearest.triangle(index);
+        let corners = nearest.triangles()[index as usize];
         corners.iter().all(|&v| !closing[v as usize])
     };
     let vertex_at = |p: Vec3| {
         let found = nearest.find(p, 4.0, surface)?;
         let heaviest = found.weights.max_position();
-        Some(nearest.triangle(found.triangle)[heaviest])
+        Some(nearest.triangles()[found.triangle as usize][heaviest])
     };
     let last = curve.len() - 1;
     let closed = curve[0].distance(curve[last]) < 0.7 && last as f32 * CURVE_STEP > 4.0;
@@ -652,7 +911,7 @@ fn embed(
         let from = (place as usize).min(last - 1);
         let at = curve[from].lerp(curve[from + 1], place - from as f32);
         let position = &mut mesh.positions[vertex as usize];
-        if position.distance(at) < 0.7 {
+        if position.distance(at) < 0.7 * sizes[vertex as usize] {
             *position = at;
         }
     }

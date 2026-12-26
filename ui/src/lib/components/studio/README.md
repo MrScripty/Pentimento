@@ -17,6 +17,7 @@ mesh and mask controls.
 | `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, and the pane below the object that holds any graph. |
 | `SculptLevels.svelte` | Detail levels of the sculpted object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
+| `FlowSection.svelte`, `ReduceControls.svelte`, `RebuildPreview.svelte` | Rebuilding from four-sided faces and the guides for them, taking faces out, and trying both on the object before applying. |
 | `graph/` | Node graphs of live materials and stacks of live masks. |
 | `ModelOptions.svelte`, `ModelPanel.svelte`, `LastOperation.svelte`, `ModelMenu.svelte` | Mesh edit mode: kind of selection, actions, numbers of the last operation, and menus that keys open at the pointer. |
 | `HeightSection.svelte` | How painted height is shown, and baking it into geometry; in the docks of Object, Paint and Sculpt. |

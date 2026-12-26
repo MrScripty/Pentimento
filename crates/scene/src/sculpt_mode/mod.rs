@@ -10,6 +10,8 @@
 //! - `guides`: lines drawn on the object for a remesh to follow
 //! - `brush`: tool settings shared with the user interface
 //! - `operations`: changes of the whole object
+//! - `outcome`: what a rebuild reached, in words
+//! - `preview`: trying a rebuild before the object changes
 //! - `shading`: looks of the surface that replace its material on screen
 //! - `view`: camera dependent detail and the brush cursor
 
@@ -23,7 +25,9 @@ mod input;
 mod layout;
 mod native;
 mod operations;
+mod outcome;
 mod passage;
+pub(crate) mod preview;
 #[cfg(feature = "mesh_painting")]
 mod repaint;
 mod session;
@@ -34,6 +38,8 @@ mod view;
 mod brush_tests;
 #[cfg(test)]
 mod guide_tests;
+#[cfg(test)]
+mod preview_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -211,6 +217,8 @@ pub struct SculptingData {
     pub(crate) display: display::ChunkDisplay,
     /// Operation on the whole object that runs in the background.
     pub(crate) running: Option<operations::Running>,
+    /// What the last rebuild reached, and the state of the object it is true for.
+    pub(crate) outcome: Option<(String, outcome::State)>,
     /// What the user reads while a large object is written and the session ends.
     pub(crate) busy: Option<String>,
     /// Meshes of the chunks before they are shown for the first time.
@@ -225,6 +233,11 @@ pub struct SculptingData {
     pub(crate) displacement: Option<Arc<Displacement>>,
     /// Painted height as light and shade.
     pub(crate) relief: shading::ShownRelief,
+    /// A rebuild that is being tried, and a number no other had.
+    pub(crate) preview: Option<preview::Preview>,
+    pub(crate) preview_revision: u64,
+    /// The object before the last rebuild.
+    pub(crate) before: Option<preview::Before>,
     /// Lines drawn on the object.
     pub(crate) guides: guides::GuideSession,
     /// The surface the target's mesh asset shows, if it is known.
@@ -359,6 +372,7 @@ impl Plugin for SculptModePlugin {
                     height::prepare.before(crate::mesh_painting_system::upload_mesh_dirty_tiles),
                     display::show_sculpted_surface,
                     guides::show_guides,
+                    preview::follow,
                     operations::report_mesh,
                     view::render_sculpt_brush_gizmo,
                 )

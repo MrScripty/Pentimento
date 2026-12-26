@@ -682,16 +682,23 @@ export type SculptAxis = 'X' | 'Y' | 'Z';
 export type SculptFilter = 'Smooth' | 'Sharpen' | 'Inflate' | 'Relax' | 'Noise';
 export type SculptOperation = 'ClearMask' | 'FillMask' | 'InvertMask' | 'BlurMask' | 'SharpenMask'
     | 'GrowMask' | 'ShrinkMask' | 'Subdivide'
-    | { Remesh: { faces: number } } | { Decimate: { ratio: number } }
+    | { Remesh: { faces: number } } | { Decimate: { ratio: number; quads: boolean; deviation: number | null } }
     | { Symmetrize: { axis: SculptAxis; positive: boolean } }
     | { Filter: { filter: SculptFilter; amount: number } };
 /** The shown detail level, counted from 1, and the faces that one more level would have. */
 export interface SculptLevels { current: number; total: number; next_faces: number; max_faces: number }
 export type SculptLevelChange = { Show: { level: number } } | 'Add' | 'DeleteHigher' | 'DeleteLower';
-export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; quads: number; guides: SculptGuideInfo; levels: SculptLevels }
+export interface SculptMeshInfo { name: string | null; faces: number; vertices: number; masked: boolean; busy: string | null; quads: number; guides: SculptGuideInfo; levels: SculptLevels; outcome: string | null; preview: SculptPreviewInfo | null }
 export interface SculptGuideInfo { count: number; drawing: boolean }
-export interface SculptFlowSettings { faces: number; curvature: number; adapt: number; sharp_edges: boolean; finer_in_mask: boolean; reach: number }
+/** `deviation`, the largest distance as a share of the longest side of the object, decides instead of `faces` if given. */
+export interface SculptFlowSettings { faces: number; deviation: number | null; curvature: number; adapt: number; largest: number; sharp_edges: boolean; finer_at_edges: boolean; finer_in_mask: boolean; reach: number }
 export type SculptFlowCommand = 'RemoveLast' | 'ClearGuides' | { SetDrawing: { enabled: boolean } } | { Remesh: { settings: SculptFlowSettings } };
+/** A rebuild that can be tried before the object changes. */
+export type SculptRebuild = { Flow: { settings: SculptFlowSettings } } | { Reduce: { ratio: number; quads: boolean; deviation: number | null } };
+export type SculptPreviewCommand = { Show: { rebuild: SculptRebuild } } | 'Apply' | 'Cancel';
+export type SculptPreviewStage = 'Preparing' | 'Refining' | 'Ready' | 'Applying';
+/** `again`: it replaces the last rebuild and starts from the object before that. */
+export interface SculptPreviewInfo { reduces: boolean; stage: SculptPreviewStage; text: string | null; again: boolean }
 export type SculptFalloff = 'Linear' | 'Smooth' | 'Sharp' | 'Constant' | 'Sphere';
 export interface SculptBrushSettings {
     tool: SculptTool;
@@ -739,7 +746,8 @@ export type SculptCommand =
     | 'ResetTool'
     | { Operation: { operation: SculptOperation } }
     | { Flow: { command: SculptFlowCommand } }
-    | { Level: { change: SculptLevelChange } };
+    | { Level: { change: SculptLevelChange } }
+    | { Preview: { command: SculptPreviewCommand } };
 
 // Height painted on the object being sculpted or painted, or on the only selected one.
 export type PaintedHeightView = 'Hidden' | 'Relief' | 'Displaced';

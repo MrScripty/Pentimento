@@ -14,7 +14,7 @@ use sculpting::validate_sculpt_surface;
 
 /// A ball of radius 1 seen from the front, with pointer input, operations and what
 /// follows them.
-fn guide_app() -> (App, Entity) {
+pub(super) fn guide_app() -> (App, Entity) {
     let (mut app, window) = batched_input_app();
     app.init_resource::<ButtonInput<KeyCode>>();
     app.init_resource::<Assets<GizmoAsset>>();
@@ -31,12 +31,12 @@ fn guide_app() -> (App, Entity) {
     (app, window)
 }
 
-fn flow(app: &mut App, command: SculptFlowCommand) {
+pub(super) fn flow(app: &mut App, command: SculptFlowCommand) {
     apply_sculpt_command(app.world_mut(), &SculptCommand::Flow { command });
     app.update();
 }
 
-fn drag(app: &mut App, window: Entity, path: &[[f32; 2]]) {
+pub(super) fn drag(app: &mut App, window: Entity, path: &[[f32; 2]]) {
     let mut events = vec![pointer_move(window, path[0][0], path[0][1])];
     events.push(pointer_button(window, true));
     events.extend(path[1..].iter().map(|[x, y]| pointer_move(window, *x, *y)));
@@ -302,4 +302,74 @@ fn a_file_with_impossible_guides_is_refused() {
     assert!(of(vec![point(0.0); 5000]).validate().is_err());
     let flat = GuidePoint::from([[0.0; 3]; 2]);
     assert!(of(vec![flat; 2]).validate().is_err());
+}
+
+#[test]
+fn quads_are_reduced_to_quads_and_what_was_reached_is_told() {
+    let (mut app, _) = guide_app();
+    let settings = SculptFlowSettings {
+        faces: 2000,
+        ..Default::default()
+    };
+    flow(&mut app, SculptFlowCommand::Remesh { settings });
+    finish_operation(&mut app);
+    app.update();
+    let made = reported(&mut app).unwrap();
+    let text = made.outcome.clone().unwrap();
+    assert!(
+        text.contains("quads") && text.contains("% of the object's size"),
+        "{text}"
+    );
+
+    let reduce = |app: &mut App, ratio: f32, quads: bool, deviation: Option<f32>| {
+        let operation = SculptOperation::Decimate {
+            ratio,
+            quads,
+            deviation,
+        };
+        apply_sculpt_command(app.world_mut(), &SculptCommand::Operation { operation });
+        finish_operation(app);
+        app.update();
+        reported(app).unwrap()
+    };
+    let halved = reduce(&mut app, 0.5, true, None);
+    let share = halved.faces as f32 / made.faces as f32;
+    assert!((0.44..0.56).contains(&share), "{share}");
+    assert!(halved.quads * 2 > halved.faces * 9 / 10, "{halved:?}");
+    validate_sculpt_surface(
+        app.world()
+            .resource::<SculptingData>()
+            .chunked_mesh
+            .as_ref()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // One step back, and nothing is said about a surface that is gone.
+    app.world_mut().write_message(SculptEvent::Undo);
+    app.update();
+    let undone = reported(&mut app).unwrap();
+    assert_eq!((undone.faces, undone.quads), (made.faces, made.quads));
+    assert_eq!(undone.outcome, None);
+
+    let triangles = reduce(&mut app, 0.5, false, None);
+    assert_eq!(triangles.quads, 0);
+    let within = reduce(&mut app, 0.5, true, Some(1e-6));
+    assert!(within.outcome.unwrap().contains("could not be kept"));
+}
+
+#[test]
+fn leaving_stops_a_remesh() {
+    let (mut app, _) = guide_app();
+    let settings = SculptFlowSettings {
+        faces: 200_000,
+        ..Default::default()
+    };
+    flow(&mut app, SculptFlowCommand::Remesh { settings });
+    let running = app.world().resource::<SculptingData>().running.as_ref();
+    let cancel = running.unwrap().cancel.clone();
+    app.world_mut().write_message(SculptEvent::Exit);
+    app.update();
+    assert!(app.world().resource::<SculptingData>().running.is_none());
+    assert!(cancel.is_cancelled());
 }

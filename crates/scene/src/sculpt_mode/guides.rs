@@ -306,6 +306,20 @@ impl GuideSession {
             .collect()
     }
 
+    /// The same with the line that is being drawn or without those being removed.
+    pub fn live_curves(&self, reach: f32) -> Vec<GuideCurve> {
+        let mut curves = self.curves(reach);
+        if let Some(Open::Draw(guide)) = &self.open {
+            let lines = guide.lines.iter().filter(|line| line.len() > 1);
+            curves.extend(lines.map(|line| GuideCurve {
+                points: line.iter().map(|point| point.at).collect(),
+                radius: reach,
+                strength: 1.0,
+            }));
+        }
+        curves
+    }
+
     /// Bring the guides back to a surface that was changed below them.
     fn settle(&mut self, mesh: &ChunkedMesh, geometry: u64) {
         self.lies_on = geometry;

@@ -149,7 +149,11 @@ fn numbers_of_an_operation_wait_for_its_button() {
     assert!(h.number("Keep", "25").is_empty());
     assert_eq!(
         operation(h.click("Reduce")),
-        SculptOperation::Decimate { ratio: 0.25 }
+        SculptOperation::Decimate {
+            ratio: 0.25,
+            quads: false,
+            deviation: None
+        }
     );
     assert!(
         h.choose("Side to copy: Copy X+ side over", "Copy Z− side over")
@@ -263,4 +267,89 @@ fn four_sided_faces_follow_guides() {
     assert_eq!(settings.faces, 25_000);
     assert!((settings.adapt - 0.4).abs() < 1e-6);
     assert!(!settings.sharp_edges && !settings.finer_in_mask);
+}
+
+#[test]
+fn a_distance_can_decide_the_number_of_faces() {
+    let mut h = with_mesh(SculptMeshInfo {
+        faces: 80_000,
+        quads: 40_000,
+        outcome: Some("40,000 quads, at most 0.1% of the object's size from the original.".into()),
+        ..Default::default()
+    });
+    assert!(h.shows("40,000 quads, at most 0.1% of the object's size from the original."));
+    let remesh = |h: &mut Harness| match asked(h.click("Remesh to quads")) {
+        SculptCommand::Flow {
+            command: SculptFlowCommand::Remesh { settings },
+        } => settings,
+        other => panic!("{other:?}"),
+    };
+    assert!(h.number("Smaller on bends", "0").is_empty());
+    assert!(!h.has("Flat faces up to"), "without a use for it");
+    assert!(h.number("Smaller on bends", "100").is_empty());
+    assert!(h.number("Flat faces up to", "12").is_empty());
+    assert!(h.click("Smaller at sharp edges").is_empty());
+    let settings = remesh(&mut h);
+    assert_eq!(settings.largest, 12.0);
+    assert!(settings.finer_at_edges && settings.deviation.is_none());
+    assert!(h.click("Largest distance").is_empty());
+    assert!(!h.has("Quads value") && !h.has("Smaller on bends"));
+    assert!(h.number("Distance", "0.25").is_empty());
+    assert!((remesh(&mut h).deviation.unwrap() - 0.0025).abs() < 1e-7);
+
+    // What has quads keeps them unless asked otherwise.
+    let ask = |h: &mut Harness| match operation(h.click("Reduce")) {
+        SculptOperation::Decimate {
+            quads, deviation, ..
+        } => (quads, deviation),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ask(&mut h), (true, None));
+    assert!(h.click("Distance limit").is_empty());
+    assert!(h.number("Stay within", "1").is_empty());
+    assert_eq!(ask(&mut h), (true, Some(0.01)));
+    assert!(h.click("Triangles").is_empty());
+    assert_eq!(ask(&mut h), (false, Some(0.01)));
+}
+
+#[test]
+fn a_preview_follows_its_settings_until_it_is_applied() {
+    let asked = |commands| match asked(commands) {
+        SculptCommand::Preview { command } => command,
+        other => panic!("{other:?}"),
+    };
+    let mut h = with_mesh(SculptMeshInfo {
+        faces: 80_000,
+        quads: 40_000,
+        preview: Some(SculptPreviewInfo::default()),
+        ..Default::default()
+    });
+    assert!(h.shows("Preparing the object…"));
+    assert!(!h.has("Remesh to quads") && h.has("Reduce"));
+    let SculptPreviewCommand::Show {
+        rebuild: SculptRebuild::Flow { settings },
+    } = asked(h.number("Quads", "4000"))
+    else {
+        panic!("the new number is tried");
+    };
+    assert_eq!(settings.faces, 4000);
+    assert!(h.number("Keep", "20").is_empty(), "this is not previewed");
+    let mesh = h.snapshot.sculpt_mesh.as_mut().unwrap();
+    mesh.preview = Some(SculptPreviewInfo {
+        stage: SculptPreviewStage::Ready,
+        text: Some("3,990 quads".into()),
+        again: true,
+        ..Default::default()
+    });
+    h.settle();
+    assert!(h.shows("3,990 quads"));
+    assert!(h.shows("Made from the shape before the last rebuild, which this replaces."));
+    assert_eq!(
+        asked(h.click("Apply this result")),
+        SculptPreviewCommand::Apply
+    );
+    assert_eq!(
+        asked(h.click("Back to the original")),
+        SculptPreviewCommand::Cancel
+    );
 }
