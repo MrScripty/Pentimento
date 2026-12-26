@@ -443,7 +443,11 @@ fn lay_out(
         field.arrange(1.0)?;
         let mut polygons = Polygons::pair(extract::extract(work, &field, effort.rounds()));
         polygons.sketch(&work.ground);
-        return checked(work, &polygons).map_err(|unmade| unmade.reason);
+        // A fold here and there may be seen for a moment, but nothing is not better.
+        let made = surface_of(&polygons, &work.ground);
+        return made
+            .map(|(surface, _)| surface)
+            .map_err(|unmade| unmade.reason);
     }
     let mut best: Option<(f32, f32, Polygons)> = None;
     let mut length = 1.0;

@@ -448,7 +448,7 @@ impl Level {
         (place, rule, area)
     }
 
-    fn smooth_directions(&self, rounds: usize, directions: &mut Vec<Vec3>) {
+    fn smooth_directions(&self, rounds: usize, directions: &mut [Vec3]) {
         repeat(rounds, directions, |v, directions| {
             let (place, rule) = (&self.places[v], &self.rules[v]);
             if rule.through.is_some() && rule.slides && rule.pull >= 1.0 {
@@ -506,7 +506,7 @@ impl Level {
         }
     }
 
-    fn smooth_origins(&self, rounds: usize, directions: &[Vec3], origins: &mut Vec<Vec3>) {
+    fn smooth_origins(&self, rounds: usize, directions: &[Vec3], origins: &mut [Vec3]) {
         repeat(rounds, origins, |v, origins| {
             let place = &self.places[v];
             let mut sum = origins.at(v);

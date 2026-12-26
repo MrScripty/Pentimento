@@ -21,9 +21,9 @@ use sculpting::{Cancel, ChunkedMesh, GuideCurve, OperationError, Planner, Rebuil
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
-/// Most faces of a rough result, which has to follow the hand.
-const ROUGH_FACES: usize = 25_000;
-const FACES_WHILE_DRAWING: usize = 5_000;
+/// Most faces of a rough result, which has to follow the hand. Larger ones than wanted
+/// already show where the edges go and where faces get smaller.
+const ROUGH_FACES: usize = 6_000;
 
 /// Settings to work with.
 struct Ask {
@@ -83,26 +83,15 @@ fn work(mesh: ChunkedMesh, asked: &Receiver<Ask>, news: &Sender<News>, all: &Can
     drop(mesh);
     // Sending fails when nobody waits any more, and so does receiving.
     let _ = news.send(News::Prepared);
-    let mut last: Option<Rebuild> = None;
     while let Ok(mut ask) = asked.recv() {
         while let Ok(newer) = asked.try_recv() {
             ask = newer;
         }
-        // While a guide is drawn, faces of any size show where the edges go.
-        let most = match (&last, &ask.rebuild) {
-            (Some(Rebuild::Flow(old, before)), Rebuild::Flow(new, after))
-                if old == new && before != after =>
-            {
-                FACES_WHILE_DRAWING
-            }
-            _ => ROUGH_FACES,
-        };
-        last = Some(ask.rebuild.clone());
         for finished in [false, true] {
             let made = match &mut planner {
                 Err(error) => Err(error.clone()),
                 Ok(planner) if finished => planner.finished(&ask.rebuild, &ask.rest),
-                Ok(planner) => match planner.draft(&ask.rebuild, most, all) {
+                Ok(planner) => match planner.draft(&ask.rebuild, ROUGH_FACES, all) {
                     // Nothing is gained by a rough version.
                     Ok(None) => continue,
                     Ok(Some(made)) => Ok(made),

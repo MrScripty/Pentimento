@@ -305,7 +305,7 @@ mod bench {
         );
         let mut run = |name: String, rebuild: Rebuild| {
             let start = Instant::now();
-            let draft = planner.draft(&rebuild, 25_000, &cancel);
+            let draft = planner.draft(&rebuild, 6_000, &cancel);
             let rough = start.elapsed().as_millis();
             let count = |mesh: &ChunkedMesh| mesh.total_face_count() - mesh.quad_count();
             let faces = match draft {
@@ -319,7 +319,7 @@ mod bench {
             let made = made.map(|made| count(&made.mesh));
             println!("{name}: rough {rough} ms ({faces}), finished {whole} ms ({made:?})");
         };
-        for faces in [5000, 5000, 6000, 20_000, 20_000, 25_000, 100_000] {
+        for faces in [5000, 6000, 20_000, 25_000, 100_000] {
             let own = FlowSettings { faces, ..settings };
             run(
                 format!("{faces} quads"),
