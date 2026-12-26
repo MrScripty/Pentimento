@@ -268,7 +268,8 @@ fn modes_group(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
     }
 }
 
-/// From the right: speed, camera, and the depth view with its reason.
+/// From the right: speed, camera, the depth view with its reason, and how far the
+/// materials of an opened project are.
 fn view_state(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
     ui.spacing_mut().item_spacing.x = 10.0;
     if let Some([rate, time]) = state.render_stats.filter(|s| s[0] > 0.0) {
@@ -332,5 +333,15 @@ fn view_state(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
         .on(&response);
     if response.clicked() {
         asks.send(UiToBevy::SetDepthView { enabled: !on });
+    }
+    material_progress(ui, state.materials);
+}
+
+fn material_progress(ui: &mut Ui, [done, total]: [usize; 2]) {
+    if done < total {
+        let text = format!("Working out materials: {done} of {total}");
+        let text = egui::RichText::new(text).size(12.0).color(TEXT);
+        ui.add(egui::Label::new(text).truncate())
+            .on_hover_text("You can go on working. Pictures wait for the materials.");
     }
 }

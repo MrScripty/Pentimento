@@ -15,6 +15,12 @@ try {
         await page.getByRole('button', { name: 'Dismiss error' }).click();
         assert.equal(await alert.count(), 0);
     }
+    // The materials of an opened project fill in while one goes on working.
+    const progress = page.getByRole('progressbar', { name: 'Working out materials' });
+    await receive('MaterialProgress', { done: 3, total: 29 });
+    assert.equal((await progress.textContent()).trim(), 'Working out materials: 3 of 29');
+    await receive('MaterialProgress', { done: 0, total: 0 });
+    assert.equal(await progress.count(), 0);
     // Entering another mode leaves an earlier refusal behind.
     await receive('Error', { code: 'sculpt_target_unavailable', message: 'Stale refusal' });
     await enter('None');

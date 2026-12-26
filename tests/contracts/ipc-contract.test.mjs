@@ -189,6 +189,9 @@ function assertBevyToUiMessage(message) {
     case 'MaterialPictures':
       assert.match(message.data.pictures[0].image, /^data:image\/png;base64,/);
       return;
+    case 'MaterialProgress':
+      assert.deepEqual(message.data, { done: 3, total: 29 });
+      return;
     case 'LiveLayerChanged':
       assert.equal(message.data.layer.graph, null);
       assert.equal(message.data.layer.masks[0].kind, 'Edges');
