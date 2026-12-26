@@ -34,11 +34,13 @@ struct Ask {
 }
 
 /// A result with the meshes that show it, each with whether it has four-sided faces.
+type Shown = (Arc<Rebuilt>, Vec<(Mesh, bool)>);
+
 struct Answer {
     number: u64,
     /// What applying makes, not a rough version of it.
     finished: bool,
-    made: Result<(Arc<Rebuilt>, Vec<(Mesh, bool)>), OperationError>,
+    made: Result<Shown, OperationError>,
 }
 
 enum News {

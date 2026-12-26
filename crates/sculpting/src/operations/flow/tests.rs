@@ -266,7 +266,7 @@ fn edges_run_along_a_guide() {
 }
 
 /// A sculpt with relief of several sizes.
-fn rough(rings: u32) -> ChunkedMesh {
+pub(super) fn rough(rings: u32) -> ChunkedMesh {
     let mut surface = import(Sphere::new(1.0).mesh().uv(rings * 2, rings)).surface();
     let wave = |p: Vec3, scale: f32| {
         let q = p * scale;

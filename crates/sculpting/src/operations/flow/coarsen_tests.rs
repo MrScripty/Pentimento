@@ -189,3 +189,12 @@ fn repeated_reducing_from_one_original_gives_the_same() {
         assert_eq!(made.mesh.surface(), run(keep), "{keep}");
     }
 }
+
+#[test]
+fn crooked_faces_do_not_stop_the_reduction() {
+    let mut surface = super::tests::rough(120).surface();
+    surface.mask.clear();
+    let mesh = chunks(surface);
+    let quality = reduced(&mesh, 0.08);
+    assert!(quality.four_sided > 0.9, "{}", quality.four_sided);
+}

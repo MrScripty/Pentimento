@@ -177,7 +177,8 @@ fn an_applied_result_can_be_adjusted_from_the_same_original() {
 
 #[test]
 fn every_way_out_leaves_the_object_as_it_was() {
-    let outs: [(&str, fn(&mut App)); 3] = [
+    type Out = fn(&mut App);
+    let outs: [(&str, Out); 3] = [
         ("cancel", |app| preview(app, SculptPreviewCommand::Cancel)),
         ("undo", |app| {
             app.world_mut().write_message(SculptEvent::Undo);

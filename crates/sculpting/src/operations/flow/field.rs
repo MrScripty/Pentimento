@@ -214,10 +214,10 @@ impl<T: Copy> Seen<'_, T> {
 /// Replace all values by what `step` makes of their neighbors, in rounds.
 fn repeat<T: Copy + Send + Sync>(
     rounds: usize,
-    values: &mut Vec<T>,
+    values: &mut [T],
     step: impl Fn(usize, &Seen<T>) -> T + Sync,
 ) {
-    let mut before = values.clone();
+    let mut before = values.to_vec();
     for round in 0..rounds {
         before.copy_from_slice(values);
         let blocks = values.par_chunks_mut(BLOCK).enumerate();
@@ -310,28 +310,48 @@ impl Level {
     fn coarser(&mut self) -> Self {
         let this = &*self;
         let count = this.places.len();
-        // Each one takes the best neighbor that is still alone.
-        let mut partner: Vec<u32> = (0..count as u32).collect();
-        for v in 0..count {
-            if partner[v] as usize != v {
-                continue;
-            }
+        // The best neighbor that is still alone.
+        let choice = |partner: &[u32], v: usize| {
             let own = &this.places[v];
-            let mut best = (f32::NEG_INFINITY, v as u32);
+            let mut best = ((f32::NEG_INFINITY, 0), v as u32);
+            if partner[v] as usize != v {
+                return best.1;
+            }
             for &(other, _) in this.around(v) {
                 if partner[other as usize] != other {
                     continue;
                 }
-                let ratio = this.area[v] / this.area[other as usize].max(1e-12);
-                let ratio = ratio.max(1.0 / ratio.max(1e-12));
+                let [a, b] = [this.area[v], this.area[other as usize]].map(|area| area.max(1e-12));
                 let turned = own.normal.dot(this.places[other as usize].normal);
-                let score = turned / ratio.max(1.0);
+                // Of equal pairs both ends have to prefer the same one.
+                let mix = (v as u32 ^ other).wrapping_mul(0x9e37_79b9);
+                let score = (turned * a.min(b) / a.max(b), mix);
                 if score > best.0 {
                     best = (score, other);
                 }
             }
-            partner[v] = best.1;
-            partner[best.1 as usize] = v as u32;
+            best.1
+        };
+        // First those that are the best for each other, then what is left in order.
+        let mut partner: Vec<u32> = (0..count as u32).collect();
+        for _ in 0..3 {
+            let wanted: Vec<u32> = (0..count)
+                .into_par_iter()
+                .with_min_len(1024)
+                .map(|v| choice(&partner, v))
+                .collect();
+            for (v, &other) in wanted.iter().enumerate() {
+                if other as usize != v && wanted[other as usize] as usize == v {
+                    partner[v] = other;
+                }
+            }
+        }
+        for v in 0..count {
+            if partner[v] as usize == v {
+                let other = choice(&partner, v);
+                partner[v] = other;
+                partner[other as usize] = v as u32;
+            }
         }
         // Neighbors keep numbers close to each other.
         let mut parents = vec![0; count];
@@ -349,9 +369,8 @@ impl Level {
             .collect();
         /// Members handled one after the other.
         const RUN: usize = 1024;
-        let runs: Vec<(Vec<(u32, f32)>, Vec<u32>)> = members
-            .par_chunks(RUN)
-            .enumerate()
+        let runs = members.par_chunks(RUN).enumerate();
+        let runs: Vec<_> = runs
             .map(|(run, members)| {
                 let mut links: Vec<(u32, f32)> = Vec::with_capacity(RUN * 8);
                 let mut ends = Vec::with_capacity(RUN);

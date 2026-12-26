@@ -53,7 +53,7 @@ try {
     const flow = async () => (await sent()).Flow.command;
     await type('Quads', 4000); await type('Follow curvature', 80); await page.getByRole('checkbox', { name: 'Keep sharp edges' }).click();
     await button('Remesh to quads').click();
-    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, deviation: null, curvature: 0.8, adapt: 0, largest: 8, sharp_edges: false, finer_at_edges: false, finer_in_mask: false, reach: 6 } } });
+    assert.deepEqual(await flow(), { Remesh: { settings: { faces: 4000, deviation: null, curvature: 0.8, adapt: 0.5, largest: 8, sharp_edges: false, finer_at_edges: false, finer_in_mask: false, reach: 6 } } });
     assert.equal(await button('Remove all guides').count(), 0);
     await page.getByRole('checkbox', { name: 'Draw guides' }).click(); assert.deepEqual(await flow(), { SetDrawing: { enabled: true } });
     await mesh({ masked: true, faces: 8010, quads: 4001, guides: { count: 2, drawing: true } });

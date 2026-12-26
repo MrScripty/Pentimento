@@ -37,6 +37,9 @@ fn before(face: &Face, vertex: u32) -> u32 {
     corners[(at.expect("corner of the face") + corners.len() - 1) % corners.len()]
 }
 
+/// By how much two faces get worse, with what they become.
+type Divided = (f32, [(u32, Face); 2]);
+
 #[derive(Clone)]
 pub(super) struct Polygons {
     pub positions: Vec<Vec3>,
@@ -355,6 +358,15 @@ impl Polygons {
     /// four-sided face must touch `beside` afterward, if given. Returns whether that
     /// changed anything, and by how much it got worse.
     pub fn redivide(&mut self, a: u32, b: u32, beside: Option<(u32, u32)>) -> Option<f32> {
+        let (worse, faces) = self.division(a, b, beside)?;
+        for (index, new) in faces {
+            self.set(index, new);
+        }
+        Some(worse)
+    }
+
+    /// The best way to divide the outline of two faces, see [`Self::redivide`].
+    fn division(&self, a: u32, b: u32, beside: Option<(u32, u32)>) -> Option<Divided> {
         if self.lines.joined(a, b).is_some() {
             return None;
         }
@@ -411,26 +423,41 @@ impl Polygons {
         if beside.is_none() && worse > -0.2 {
             return None;
         }
-        self.set(left, face(&first));
-        self.set(right, face(&second));
-        Some(worse)
+        Some((worse, [(left, face(&first)), (right, face(&second))]))
     }
 
     /// Make one face of two triangles.
     pub fn join_triangles(&mut self, a: u32, b: u32) -> bool {
-        if self.lines.joined(a, b).is_some() {
-            return false;
-        }
-        let (Some(left), Some(right)) = (self.face_at(a, b), self.face_at(b, a)) else {
+        let Some(faces) = self.joined(a, b) else {
             return false;
         };
+        for (index, new) in faces {
+            self.set(index, new);
+        }
+        true
+    }
+
+    /// The face that two triangles make, and what is left of the other.
+    fn joined(&self, a: u32, b: u32) -> Option<[(u32, Face); 2]> {
+        if self.lines.joined(a, b).is_some() {
+            return None;
+        }
+        let (left, right) = (self.face_at(a, b)?, self.face_at(b, a)?);
         let outline = self.outline(left, right, a, b);
         if outline.len() != 4 || outline[1] == outline[3] || self.cost(&outline) > 6.0 {
-            return false;
+            return None;
         }
-        self.set(left, face(&outline));
-        self.set(right, DEAD);
-        true
+        Some([(left, face(&outline)), (right, DEAD)])
+    }
+
+    /// Whether joining or dividing a face and one beside it anew would make them better.
+    pub fn can_improve(&self, index: u32) -> bool {
+        let own = self.faces[index as usize];
+        own[0] != NONE
+            && corners(&own).iter().any(|&a| {
+                let b = after(&own, a);
+                a < b && (self.joined(a, b).is_some() || self.division(a, b, None).is_some())
+            })
     }
 
     /// The way around two faces without a vertex that only they have.

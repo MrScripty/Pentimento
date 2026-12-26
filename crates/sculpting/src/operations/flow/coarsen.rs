@@ -17,7 +17,7 @@ use super::{Effort, Made, Rebuilt, surface_of};
 use crate::chunking::SurfaceMesh;
 use crate::operations::decimate::{self, Quadric};
 use crate::operations::{Cancel, OperationError, remesh};
-use crate::trimesh::{NONE, TriMesh, area_normal, prev};
+use crate::trimesh::{NONE, TriMesh, area_normal, next, prev};
 use glam::{DVec3, Vec2, Vec3};
 use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
@@ -29,6 +29,9 @@ const WORK_BYTES: u64 = 700;
 /// What an irregular vertex or a larger face costs against a change of the shape. It
 /// decides on flat areas, where the shape does not change.
 const ORDER: f64 = 5e-5;
+/// More faces than this around a vertex are looked at only from their other corners, as at
+/// the pole of a ball.
+const CROWD: usize = 32;
 /// Share of the faces that goes before all costs are looked at again.
 const ROUND: f64 = 0.08;
 /// Tries to come as close to a wanted distance as possible.
@@ -80,21 +83,23 @@ impl Reducer {
                     true => settings.keep.clamp(0.0, 1.0),
                     false => 1.0,
                 };
-                self.to_share(f64::from(keep), settings.quads, cancel)
+                self.by_share(f64::from(keep), settings.quads, cancel)
             }
-            Some(share) => self.to_distance(share, settings.quads, cancel),
+            Some(share) => self.by_distance(share, settings.quads, cancel),
         }
     }
 
     /// Keep about a share of the triangles.
-    fn to_share(
+    fn by_share(
         &mut self,
         share: f64,
         quads: bool,
         cancel: &Cancel,
     ) -> Result<Rebuilt, OperationError> {
         if !quads {
-            let surface = decimate::decimate(&self.original.chunks, share as f32)?;
+            let mut surface = decimate::decimate(&self.original.chunks, share as f32)?;
+            // Pairs that are left over by chance are no order to build on.
+            surface.diagonals = Vec::new();
             if surface.triangles.is_empty() {
                 return Err(OperationError::Empty);
             }
@@ -116,7 +121,7 @@ impl Reducer {
     }
 
     /// Keep as few faces as a distance allows.
-    fn to_distance(
+    fn by_distance(
         &mut self,
         share: f32,
         quads: bool,
@@ -133,7 +138,7 @@ impl Reducer {
                 0 => 0.25f64.ln().max(low),
                 _ => (low + high) * 0.5,
             };
-            let made = self.to_share(share.exp(), quads, cancel)?;
+            let made = self.by_share(share.exp(), quads, cancel)?;
             let reached = made.deviation <= wanted;
             match reached {
                 true => high = share,
@@ -164,6 +169,8 @@ struct Union {
     gone: u32,
     at: Vec3,
     error: f64,
+    /// Whether neither lies on a line, so that any place will do.
+    free: bool,
 }
 
 /// A face that may go, valid while its corners stay as they are.
@@ -205,6 +212,8 @@ struct Coarsening {
     fresh: Vec<bool>,
     /// Rounds until rows are looked for again, and how many to wait if there are none.
     rows_in: [u8; 2],
+    /// Rounds that took out hardly any faces.
+    poor: u8,
     /// Triangles left, two for each four-sided face.
     left: usize,
     /// Texture coordinates of the original by corner, or empty.
@@ -247,10 +256,8 @@ impl Coarsening {
             lines.join(a, b, Kind::Border);
         }
         if !mesh.uvs.is_empty() {
-            for edge in 0..mesh.face_count() as u32 * 3 {
-                if mesh.is_uv_seam_edge(edge) {
-                    lines.join(mesh.origin(edge), mesh.dest(edge), Kind::Seam);
-                }
+            for (a, b) in seams(&mesh) {
+                lines.join(a, b, Kind::Seam);
             }
         }
         lines.find_corners(&mesh.positions);
@@ -279,6 +286,7 @@ impl Coarsening {
             loose: vec![false; count],
             fresh: vec![false; count],
             rows_in: [0, 0],
+            poor: 0,
             hard: match mesh.has_hard() {
                 true => (0..count as u32).map(|v| mesh.is_hard(v)).collect(),
                 false => Vec::new(),
@@ -305,7 +313,14 @@ impl Coarsening {
     fn touch(&mut self, vertex: u32) {
         self.loose[vertex as usize] = true;
         self.fresh[vertex as usize] = true;
-        self.versions[vertex as usize] = self.versions[vertex as usize].wrapping_add(1);
+        // One face more or less changes nothing for the others there.
+        if !self.is_crowded(vertex) {
+            self.versions[vertex as usize] = self.versions[vertex as usize].wrapping_add(1);
+        }
+    }
+
+    fn is_crowded(&self, vertex: u32) -> bool {
+        self.polygons.around[vertex as usize].len() > CROWD
     }
 
     fn version(&self, face: u32) -> u32 {
@@ -364,6 +379,7 @@ impl Coarsening {
             gone,
             at,
             error,
+            free: rank(keep) == 0,
         })
     }
 
@@ -398,7 +414,12 @@ impl Coarsening {
             else {
                 return false;
             };
-            middle.distance(from.lerp(to, share)) < 0.01 * from.distance(to)
+            // Along the seam the texture may slide as it does anywhere else, but beside it
+            // there may be no texture.
+            let way = to - from;
+            let off = middle - from.lerp(to, share);
+            let along = off.dot(way) / way.length_squared();
+            along.abs() < 0.2 && (off - way * along).length() < 0.01 * way.length()
         })
     }
 
@@ -454,15 +475,92 @@ impl Coarsening {
         a != c && b != d && polygons.cost_at(&outline, &at) < 6.0
     }
 
-    /// What it costs to take out a face by joining the corners `turn` and `turn + 2`.
+    /// How the faces around two vertices come to look when both are at one place, without
+    /// those that go. `None` if one becomes too crooked.
+    fn look(&self, union: &Union, gone: [u32; 2]) -> Option<(f32, f32)> {
+        let polygons = &self.polygons;
+        // A new triangle may be as crooked as the one that goes for it.
+        let most = polygons.cost(corners(&polygons.faces[gone[0] as usize]));
+        let most = (most * 1.2).max(8.0);
+        let (mut before, mut after) = (0.0, 0.0);
+        for (v, other) in [(union.keep, union.gone), (union.gone, union.keep)] {
+            for &f in &polygons.around[v as usize] {
+                if gone.contains(&f) {
+                    continue;
+                }
+                let own = corners(&polygons.faces[f as usize]);
+                if own.contains(&other) {
+                    // It loses the side between both. Only one of them counts it.
+                    if v == union.gone {
+                        let rest: Vec<u32> = own.iter().copied().filter(|c| *c != v).collect();
+                        let place = |c: &u32| match *c == other {
+                            true => union.at,
+                            false => polygons.at(*c),
+                        };
+                        let at: Vec<Vec3> = rest.iter().map(place).collect();
+                        let new = polygons.cost_at(&rest, &at);
+                        if rest.len() != 3 || new > most {
+                            return None;
+                        }
+                        before += polygons.cost(own);
+                        after += new;
+                    }
+                    continue;
+                }
+                let mut at = [Vec3::ZERO; 4];
+                for (at, &corner) in at.iter_mut().zip(own) {
+                    *at = match corner == v {
+                        true => union.at,
+                        false => polygons.at(corner),
+                    };
+                }
+                let new = polygons.cost_at(own, &at[..own.len()]);
+                let old = polygons.cost(own);
+                if new > 6.0 && new > old {
+                    return None;
+                }
+                before += old;
+                after += new;
+            }
+        }
+        Some((before, after))
+    }
+
+    /// Like [`Self::look`], at the middle if the place nearest to the shape is a bad one
+    /// for the faces.
+    fn look_or_move(&self, union: &mut Union, gone: [u32; 2]) -> Option<(f32, f32)> {
+        self.look(union, gone).or_else(|| {
+            if !union.free {
+                return None;
+            }
+            let (a, b) = (union.keep, union.gone);
+            union.at = (self.polygons.at(a) + self.polygons.at(b)) * 0.5;
+            let mut quadric = self.quadrics[a as usize];
+            quadric.add(&self.quadrics[b as usize]);
+            union.error = quadric.error(union.at.as_dvec3());
+            self.look(union, gone)
+        })
+    }
+
+    /// What it costs to take out a face: one of four sides by joining the corners `turn`
+    /// and `turn + 2`, a triangle by joining `turn` and the one after it.
     fn cost(&self, index: u32, turn: u8) -> Option<(Union, f64)> {
         let polygons = &self.polygons;
         let quad = polygons.faces[index as usize];
-        if quad[0] == NONE || quad[3] == NONE {
+        if quad[0] == NONE {
+            return None;
+        }
+        if quad[3] == NONE {
+            return self.triangle_cost(index, turn);
+        }
+        if turn > 1 {
             return None;
         }
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| quad[(usize::from(turn) + i) % 4]);
-        let union = self.union(a, c)?;
+        if self.is_crowded(a) || self.is_crowded(c) {
+            return None;
+        }
+        let mut union = self.union(a, c)?;
         if polygons.connected(a, c) {
             return None;
         }
@@ -499,29 +597,51 @@ impl Coarsening {
                 false => polygons.penalty(&[(v, -1)]),
             };
         }
-        // How the faces around come to look.
-        let (mut before, mut after) = (0.0, 0.0);
-        for (v, other) in [(keep, gone), (gone, keep)] {
-            for &f in polygons.around[v as usize].iter().filter(|f| **f != index) {
-                let own = corners(&polygons.faces[f as usize]);
-                let mut at = [Vec3::ZERO; 4];
-                for (at, &corner) in at.iter_mut().zip(own) {
-                    *at = if corner == v {
-                        union.at
-                    } else {
-                        polygons.at(corner)
-                    };
-                }
-                let new = polygons.cost_at(own, &at[..own.len()]);
-                let old = polygons.cost(own);
-                if new > 6.0 && new > old || own.contains(&other) {
-                    return None;
-                }
-                before += old;
-                after += new;
+        let (before, after) = self.look_or_move(&mut union, [index; 2])?;
+        let size = f64::from(area(polygons, &quad));
+        let order = 1.0 + f64::from(worse) + 0.5 * f64::from(after - before);
+        let cost = union.error + ORDER * size * size * order.max(0.05);
+        Some((union, cost))
+    }
+
+    /// What it costs to take out a triangle by joining the ends of one side. A face of four
+    /// sides beyond that side becomes a triangle, which can find a partner there.
+    fn triangle_cost(&self, index: u32, turn: u8) -> Option<(Union, f64)> {
+        let polygons = &self.polygons;
+        let own = polygons.faces[index as usize];
+        let [a, b, c] = [0, 1, 2].map(|i| own[(usize::from(turn) + i) % 3]);
+        if self.is_crowded(a) || self.is_crowded(b) {
+            return None;
+        }
+        let mut union = self.union(a, b)?;
+        let beyond = polygons.face_at(b, a);
+        let other = beyond.map(|f| polygons.faces[f as usize]);
+        // A second triangle goes as well.
+        let twin = other.filter(|face| face[3] == NONE);
+        let apex = twin.map(|face| corners(&face).iter().copied().find(|v| *v != a && *v != b));
+        let apex = apex.flatten();
+        for v in [Some(c), apex].into_iter().flatten() {
+            let least = if polygons.is_border(v) { 2 } else { 4 };
+            if polygons.around[v as usize].len() < least {
+                return None;
             }
         }
-        let size = f64::from(area(polygons, &quad));
+        let near = polygons.neighbors(a);
+        let mut shared = polygons.neighbors(b).into_iter();
+        if apex == Some(c) || shared.any(|v| v != c && Some(v) != apex && near.contains(&v)) {
+            return None;
+        }
+        let count = |v: u32| polygons.around[v as usize].len() as i32;
+        let both = 1 + i32::from(beyond.is_some());
+        let left = count(a) + count(b) - both - 1 - i32::from(twin.is_some());
+        let mut worse = polygons.penalty(&[(union.keep, left - count(union.keep))])
+            - polygons.excess(union.gone, 0);
+        for v in [Some(c), apex].into_iter().flatten() {
+            worse += polygons.penalty(&[(v, -1)]);
+        }
+        let gone = [index, beyond.filter(|_| twin.is_some()).unwrap_or(index)];
+        let (before, after) = self.look_or_move(&mut union, gone)?;
+        let size = f64::from(area(polygons, &own)) * 2.0;
         let order = 1.0 + f64::from(worse) + 0.5 * f64::from(after - before);
         let cost = union.error + ORDER * size * size * order.max(0.05);
         Some((union, cost))
@@ -532,7 +652,7 @@ impl Coarsening {
             .par_iter()
             .with_min_len(512)
             .flat_map_iter(|&face| {
-                (0..2).filter_map(move |turn| {
+                (0..3).filter_map(move |turn| {
                     Some(Candidate {
                         cost: self.cost(face, turn)?.1,
                         face,
@@ -592,8 +712,17 @@ impl Coarsening {
                 self.take_faces(candidates, limit, least);
             }
             self.tidy();
-            if self.left == before {
-                break;
+            if before - self.left < round / 2 && self.left > goal {
+                // Most faces left have become too crooked to lose one beside them.
+                // Triangles cannot go at all, so they have to become pairs again.
+                self.pair_rest();
+                self.even(2);
+            }
+            if before - self.left <= round / 50 {
+                self.poor += 1;
+                if self.poor > 3 {
+                    break;
+                }
             }
             if self.left < self.polygons.faces.len() {
                 self.compact();
@@ -634,10 +763,10 @@ impl Coarsening {
                 continue;
             };
             let quad = self.polygons.faces[candidate.face as usize];
+            self.left -= triangles_in(&quad);
             self.polygons.set(candidate.face, DEAD);
-            self.left -= 2;
             self.unite(&union);
-            for v in quad.into_iter().filter(|v| *v != union.gone) {
+            for &v in corners(&quad).iter().filter(|v| **v != union.gone) {
                 self.touch(v);
                 if self.polygons.around[v as usize].len() == 2 {
                     let near = self.polygons.neighbors(v);
@@ -647,14 +776,15 @@ impl Coarsening {
                     }
                 }
             }
-            let mut near: Vec<u32> = quad
+            let mut near: Vec<u32> = corners(&quad)
                 .iter()
+                .filter(|v| !self.is_crowded(**v))
                 .flat_map(|v| self.polygons.around[*v as usize].iter().copied())
                 .collect();
             near.sort_unstable();
             near.dedup();
             for face in near {
-                for turn in 0..2 {
+                for turn in 0..3 {
                     if let Some((_, cost)) = self.cost(face, turn).filter(|(_, c)| *c <= limit) {
                         heap.push(Candidate {
                             cost,
@@ -668,12 +798,25 @@ impl Coarsening {
         }
     }
 
-    /// Give the faces of a vertex to another one. They share no face any more.
+    /// Give the faces of a vertex to another one. A face that has both loses a side.
     fn unite(&mut self, union: &Union) {
         let (keep, gone) = (union.keep, union.gone);
         for f in self.polygons.around[gone as usize].clone() {
-            let renamed = self.polygons.faces[f as usize].map(|v| if v == gone { keep } else { v });
-            self.polygons.set(f, renamed);
+            let old = self.polygons.faces[f as usize];
+            let own = corners(&old);
+            let new = match own.contains(&keep) {
+                false => old.map(|v| if v == gone { keep } else { v }),
+                true if own.len() == 3 => DEAD,
+                true => {
+                    let rest: Vec<u32> = own.iter().copied().filter(|v| *v != gone).collect();
+                    face(&rest)
+                }
+            };
+            self.left -= triangles_in(&old) - triangles_in(&new);
+            for &v in own.iter().filter(|v| **v != gone) {
+                self.touch(v);
+            }
+            self.polygons.set(f, new);
         }
         self.absorb(union);
     }
@@ -768,13 +911,23 @@ impl Coarsening {
         let Some(unions) = unions else {
             return false;
         };
+        let around = &self.polygons.around;
+        let rungs = chord.rungs.as_flattened().iter();
+        let mut beside: Vec<u32> = rungs.flat_map(|&v| &around[v as usize]).copied().collect();
+        beside.sort_unstable();
+        beside.dedup();
+        let cost = |polygons: &Polygons, f: u32| match &polygons.faces[f as usize] {
+            [NONE, ..] => 0.0,
+            face => polygons.cost(corners(face)),
+        };
+        let costs = beside.iter().map(|&f| (f, cost(&self.polygons, f)));
+        let old_costs: Vec<(u32, f32)> = costs.collect();
         let mut journal: Vec<(u32, Face)> = Vec::new();
         for &f in &chord.faces {
             journal.push((f, self.polygons.faces[f as usize]));
             self.polygons.set(f, DEAD);
         }
         let old: Vec<Vec3> = unions.iter().map(|u| self.polygons.at(u.keep)).collect();
-        let mut faces = Vec::new();
         for union in &unions {
             self.polygons.positions[union.keep as usize] = union.at;
             for f in self.polygons.around[union.gone as usize].clone() {
@@ -783,15 +936,18 @@ impl Coarsening {
                 let renamed = face.map(|v| if v == union.gone { union.keep } else { v });
                 self.polygons.set(f, renamed);
             }
-            faces.extend_from_slice(&self.polygons.around[union.keep as usize]);
         }
-        faces.sort_unstable();
-        faces.dedup();
-        let sound = faces.iter().all(|&f| {
+        beside.retain(|f| self.polygons.faces[*f as usize][0] != NONE);
+        let sound = beside.iter().all(|&f| {
             let own = self.polygons.faces[f as usize];
             corners(&own).iter().all(|&v| self.is_whole(v))
-                && self.polygons.cost(corners(&own)) < 8.0
         });
+        // Faces that were crooked before may stay so.
+        let sound = sound
+            && old_costs.iter().all(|&(f, old)| {
+                let new = cost(&self.polygons, f);
+                new < 8.0 || new <= old
+            });
         if !sound {
             for (union, old) in unions.iter().zip(old) {
                 self.polygons.positions[union.keep as usize] = old;
@@ -807,7 +963,7 @@ impl Coarsening {
         for union in &unions {
             self.absorb(union);
         }
-        for f in faces {
+        for f in beside {
             for v in corners(&self.polygons.faces[f as usize]).to_vec() {
                 self.touch(v);
             }
@@ -834,21 +990,45 @@ impl Coarsening {
                 polygons.drop_vertex(v);
             }
         }
+        // Few faces need it, so they are looked for together. A change can make others need
+        // it that have a corner in common with a face around it.
+        let fresh = &self.fresh;
+        let near = |face: &Face, seen: &[bool]| {
+            face[0] != NONE && corners(face).iter().any(|v| seen[*v as usize])
+        };
+        let known = &*polygons;
+        let bad: Vec<bool> = (0..known.faces.len() as u32)
+            .into_par_iter()
+            .with_min_len(256)
+            .map(|index| near(&known.faces[index as usize], fresh) && known.can_improve(index))
+            .collect();
+        let mut changed = vec![false; polygons.positions.len()];
         for index in 0..polygons.faces.len() as u32 {
             let own = polygons.faces[index as usize];
-            if own[0] == NONE || !corners(&own).iter().any(|v| self.fresh[*v as usize]) {
+            if !near(&own, fresh) || !bad[index as usize] && !near(&own, &changed) {
                 continue;
             }
             for (i, &a) in corners(&own).iter().enumerate() {
                 let b = corners(&own)[(i + 1) % corners(&own).len()];
-                if a < b
-                    && (polygons.join_triangles(a, b) || polygons.redivide(a, b, None).is_some())
-                {
-                    for v in corners(&own) {
-                        self.versions[*v as usize] = self.versions[*v as usize].wrapping_add(1);
-                    }
-                    break;
+                if a > b {
+                    continue;
                 }
+                let other = polygons.face_at(b, a).map(|f| polygons.faces[f as usize]);
+                if !polygons.join_triangles(a, b) && polygons.redivide(a, b, None).is_none() {
+                    continue;
+                }
+                for &v in corners(&own) {
+                    self.versions[v as usize] = self.versions[v as usize].wrapping_add(1);
+                }
+                for &v in corners(&own).iter().chain(other.iter().flat_map(corners)) {
+                    changed[v as usize] = true;
+                    for &f in &polygons.around[v as usize] {
+                        for &near in corners(&polygons.faces[f as usize]) {
+                            changed[near as usize] = true;
+                        }
+                    }
+                }
+                break;
             }
         }
         self.fresh.fill(false);
@@ -858,6 +1038,13 @@ impl Coarsening {
     /// Even out the faces where some were taken out, and bring them onto the original.
     fn settle(&mut self) {
         self.pair_rest();
+        self.even(6);
+        self.polygons.mend(&self.ground);
+        self.polygons.relax(&self.ground, 2);
+    }
+
+    /// Bring the faces closer to squares without changing their sizes much.
+    fn even(&mut self, rounds: usize) {
         let polygons = &mut self.polygons;
         let count = polygons.positions.len();
         let mut sizes = vec![0.0f32; count];
@@ -882,9 +1069,7 @@ impl Coarsening {
         }
         // What nothing happened to stays as it is.
         polygons.still = self.loose.iter().map(|loose| !loose).collect();
-        polygons.relax(&self.ground, 6);
-        polygons.mend(&self.ground);
-        polygons.relax(&self.ground, 2);
+        polygons.relax(&self.ground, rounds);
     }
 
     fn made(&self) -> Result<Made, OperationError> {
@@ -933,6 +1118,37 @@ fn area(polygons: &Polygons, face: &Face) -> f32 {
         3 => (at(1) - at(0)).cross(at(2) - at(0)).length() * 0.5,
         _ => (at(2) - at(0)).cross(at(3) - at(1)).length() * 0.5,
     }
+}
+
+/// Edges at which the texture is divided. At the pole of a ball each triangle has its own
+/// texture coordinate, but the texture goes on between the other ends of its sides.
+fn seams(mesh: &TriMesh) -> Vec<(u32, u32)> {
+    /// Sides that end like this at one vertex by chance.
+    const FEW: u32 = 3;
+    let edges = (0..mesh.face_count() as u32 * 3).into_par_iter();
+    let seams: Vec<(u32, u32, u32)> = edges
+        .filter_map(|edge| {
+            let twin = mesh.twin(edge).filter(|twin| edge < *twin)?;
+            let (from, to) = (mesh.origin(edge), mesh.dest(edge));
+            let goes_on = [
+                mesh.uv(edge) == mesh.uv(next(twin)),
+                mesh.uv(next(edge)) == mesh.uv(twin),
+            ];
+            match goes_on {
+                [true, true] => None,
+                [true, false] => Some((from, to, to)),
+                [false, true] => Some((from, to, from)),
+                [false, false] => Some((from, to, NONE)),
+            }
+        })
+        .collect();
+    let mut ends = vec![0u32; mesh.vertex_count()];
+    for (.., end) in seams.iter().filter(|(.., end)| *end != NONE) {
+        ends[*end as usize] += 1;
+    }
+    let is_pole = |end: u32| end != NONE && ends[end as usize] > FEW;
+    let kept = seams.into_iter().filter(|(.., end)| !is_pole(*end));
+    kept.map(|(a, b, _)| (a, b)).collect()
 }
 
 /// The distance to the faces and lines around each vertex.

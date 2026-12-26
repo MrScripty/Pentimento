@@ -42,7 +42,7 @@ impl Default for SculptFlowSettings {
             faces: 10_000,
             deviation: None,
             curvature: 0.5,
-            adapt: 0.0,
+            adapt: 0.5,
             largest: largest(),
             sharp_edges: true,
             finer_at_edges: false,

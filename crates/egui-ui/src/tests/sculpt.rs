@@ -284,6 +284,7 @@ fn a_distance_can_decide_the_number_of_faces() {
         } => settings,
         other => panic!("{other:?}"),
     };
+    assert!(h.number("Smaller on bends", "0").is_empty());
     assert!(!h.has("Flat faces up to"), "without a use for it");
     assert!(h.number("Smaller on bends", "100").is_empty());
     assert!(h.number("Flat faces up to", "12").is_empty());

@@ -57,8 +57,18 @@ faces is taken out, or two opposite corners of one face are joined, whichever ch
 least by the quadrics of Garland and Heckbert (1997). Rows are the polychords of "Quadrilateral
 mesh simplification" (Daniels, Silva, Shepherd, Cohen, 2008); joining corners and mending the
 connections after it follows "Practical quad mesh simplification" (Tarini, Pietroni, Cignoni,
-Panozzo, Puppo, 2010). Borders, sharp edges and texture seams only lose vertices along
+Panozzo, Puppo, 2010). When hardly any face can go without crooked ones beside it, the faces
+are evened out before the next round. Triangles go by joining the ends of a side, which
+pushes them along until they find a partner; this is how the many faces at the pole of a ball
+get fewer. Borders, sharp edges and texture seams only lose vertices along
 themselves, and masked vertices stay. The texture is read from the original at the end.
+
+### Trying settings
+`Planner` answers for many settings from one original. It keeps what only depends on the
+original: working surfaces, coarser copies of it, how much it bends and states on the way of a
+reduction. `Planner::draft` works on a coarser copy with fewer rounds and does
+not measure. `Planner::finished` gives exactly what `flow_from` and `reduce_from` give, so no
+result depends on what was tried before.
 
 ## Rules
 - Everything is made from an `Original`, never from an earlier result.

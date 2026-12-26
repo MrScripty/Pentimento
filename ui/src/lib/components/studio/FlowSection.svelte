@@ -16,7 +16,7 @@
     let quads = $state(10_000);
     let distance = $state(0.1);
     let curvature = $state(50);
-    let adapt = $state(0);
+    let adapt = $state(50);
     let largest = $state(8);
     let reach = $state(6);
     let sharpEdges = $state(true);
