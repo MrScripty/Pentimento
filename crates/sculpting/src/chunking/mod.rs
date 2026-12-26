@@ -21,6 +21,8 @@ mod import;
 mod project;
 mod raycast;
 mod seams;
+#[cfg(feature = "bevy")]
+mod touching;
 
 pub use crate::trimesh::NO_DIAGONAL;
 pub(crate) use balance::rebalance_touched;
