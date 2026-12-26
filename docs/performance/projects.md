@@ -43,8 +43,9 @@ so times are rough. Each column is one or two runs.
 | At rest | 20.8 GB | 7.5 GB | 6.5 GB |
 
 - The first save of a project from before turns it into a new one. It needed 7.6 GB.
-- The aim was at most 8 GB. A new project keeps it. The one from before goes over it by
-  0.4 GB if it is saved at once and its materials are then confirmed.
+- The aim was at most 8 GB. A new project keeps it while it opens, fills and is saved, but
+  not while it renders a picture (8.4 GB in the application). One from before goes over it
+  by up to 0.9 GB.
 - "Before" was measured without a pause between frames, and frames waited for the card in
   memory. Up to about 2 GB of its numbers can come from that. In the application itself it
   took 20 GB after opening and 26 GB while saving.
@@ -52,6 +53,22 @@ so times are rough. Each column is one or two runs.
 - The longest frame while opening is about 9 s for a new project and 25 to 32 s for one from
   before. The picture stands still meanwhile. About 6 of the 9 s are the making of shaders,
   which this measurement does at once and the application on the side.
+
+In the application itself, with the Svelte interface, one or two runs:
+
+| | A project from before, opened now | A new project |
+| --- | ---: | ---: |
+| Time to open | 23 and 61 s | 15 s |
+| All materials worked out after another | | 41 s |
+| Most while opening | 7.9 GB | 4.3 GB |
+| Most until all materials are confirmed | 8.8 GB | 7.7 GB |
+| Most while saving a picture | 8.7 GB | 8.4 GB |
+| Saving, and the most memory | 3 to 11 s, 8.9 GB | 8 s, 7.9 GB |
+
+The scene shows about 5 seconds after the project is open, when the first shaders are made.
+While a compiler was running, a third of the materials was there after a minute. Pictures
+saved before and after differ no more than two pictures of the same session, in which water
+and light move.
 
 Of the 6.5 GB at rest, 1.5 GB are pictures of the objects, 1.2 GB the packed layers, and
 0.65 GB the surfaces that brushes work on. The rest is the renderer, its driver, the
@@ -63,7 +80,7 @@ Before, the program used 18 to 20 GB for arrays of 6.9 GB:
 
 | What | Now |
 | --- | --- |
-| The file and all of its arrays unpacked at once, next to the scene made of them | Nearly gone with the maps. An array goes as soon as it is used. |
+| The file and all of its arrays unpacked at once, next to the scene made of them | Nearly gone with the maps. |
 | Layers, about 44 bytes for each texel of every object | Objects that nobody works on for a second **rest**: their numbers are packed without loss, and opened again by whoever looks at them. |
 | Planes with the same number everywhere, such as an empty layer | Stored as that one number. |
 | A second copy of the active layer, for brushes | Shared until the first stroke changes it. |
