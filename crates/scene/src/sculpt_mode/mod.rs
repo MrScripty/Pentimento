@@ -54,6 +54,8 @@ pub(crate) use passage::{
     cancel as stop_opening, is_changing, is_leaving, is_opening, reset as reset_passage,
 };
 pub(crate) use session::SculptSurface;
+#[cfg(feature = "atmosphere")]
+pub(crate) use shading::SculptMaterial;
 
 use bevy::ecs::message::Message;
 use bevy::math::Affine3A;

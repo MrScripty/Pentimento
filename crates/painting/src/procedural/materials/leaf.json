@@ -1,0 +1,27 @@
+{
+  "nodes": [
+    {"id":1,"kind":"Veins","at":[-1610,-120],"values":{"size":7,"width":0.12,"distortion":0.35,"detail":4,"seed":1}},
+    {"id":2,"kind":"Noise","at":[-1610,-420],"values":{"size":6,"detail":7,"roughness":0.6,"seed":2}},
+    {"id":3,"kind":"Ramp","at":[-1380,-420],"values":{"ramp":[{"at":0.2,"color":[0.0273,0.0742,0.0116]},{"at":0.5,"color":[0.0595,0.1470,0.0232]},{"at":0.8,"color":[0.1329,0.2346,0.0382]}]}},
+    {"id":4,"kind":"Mix","at":[-1150,-260],"values":{"above":[0.2051,0.2918,0.0887]}},
+    {"id":5,"kind":"Mix","at":[-1150,60],"values":{"below":[0.2918,0.4969,0.0482],"above":[0.0976,0.1845,0.0242]}},
+    {"id":6,"kind":"MixValues","at":[-1150,320],"values":{"a":0.6,"b":0.25}},
+    {"id":7,"kind":"MixValues","at":[-1150,520],"values":{"a":0.42,"b":0.65}},
+    {"id":8,"kind":"LeafSurface","at":[-460,-80]},
+    {"id":9,"kind":"Material","at":[0,-100],"values":{"lay_height":true,"depth":0.05}}
+  ],
+  "links": [
+    {"from":2,"output":"value","to":3,"input":"value"},
+    {"from":1,"output":"veins","to":4,"input":"factor"},
+    {"from":3,"output":"color","to":4,"input":"below"},
+    {"from":1,"output":"veins","to":5,"input":"factor"},
+    {"from":1,"output":"veins","to":6,"input":"factor"},
+    {"from":2,"output":"value","to":7,"input":"factor"},
+    {"from":4,"output":"color","to":8,"input":"color"},
+    {"from":5,"output":"color","to":8,"input":"far_side"},
+    {"from":6,"output":"value","to":8,"input":"amount"},
+    {"from":7,"output":"value","to":8,"input":"roughness"},
+    {"from":8,"output":"surface","to":9,"input":"surface"},
+    {"from":1,"output":"veins","to":9,"input":"height"}
+  ]
+}

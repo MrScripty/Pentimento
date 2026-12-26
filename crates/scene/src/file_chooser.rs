@@ -98,7 +98,12 @@ fn description(purpose: FileUse) -> (&'static str, &'static str, &'static [&'sta
         ),
         FileUse::ExportModel => ("Export model", "Models", &["glb", "obj"]),
         FileUse::OpenPanorama => ("Choose a panorama", "Panoramas", &["hdr", "exr"]),
-        FileUse::SavePicture => ("Save picture", "Pictures", &["png"]),
+        FileUse::OpenLightPicture => (
+            "Choose a picture for the light",
+            "Pictures",
+            &["png", "jpg", "jpeg", "webp", "tga", "bmp"],
+        ),
+        FileUse::SavePicture => ("Save picture", "Pictures", &["png", "exr"]),
     }
 }
 

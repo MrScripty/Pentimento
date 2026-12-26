@@ -137,15 +137,18 @@ fn compare_on(
     let made = made.unwrap().unwrap();
     let mut apart = Apart::default();
     let mut far = vec![false; count];
-    for (a, b) in reference.channels().into_iter().zip(made.channels()) {
+    let channels = reference.channels().into_iter().zip(made.channels());
+    for (channel, (a, b)) in channels.enumerate() {
         assert_eq!(a.len(), b.len());
+        // The last one has plane after plane, the others all numbers of a texel together.
+        let planes = channel == 4;
         let parts = (a.len() / count).max(1);
         // Heights have no range of their own.
         let range = a.iter().fold(1.0f32, |most, v| most.max(v.abs()));
         for (i, (a, b)) in a.iter().zip(&b).enumerate() {
             let off = (a - b).abs() / range;
             apart.most = apart.most.max(off);
-            far[i / parts] |= off > near;
+            far[if planes { i % count } else { i / parts }] |= off > near;
         }
     }
     let far = far.into_iter().filter(|far| *far).count();
@@ -196,7 +199,7 @@ fn any_value(setting: &Setting, turn: usize, state: &mut u32) -> Option<ParamVal
             ParamValue::Choice(options[turn % options.len()].value.into())
         }
         Control::Seed => ParamValue::Number((chance(state) * 1000.0).floor()),
-        Control::Ramp { .. } | Control::Surface { .. } => return None,
+        Control::Ramp { .. } | Control::Surface { .. } | Control::Link { .. } => return None,
     })
 }
 
@@ -231,7 +234,7 @@ fn is_length(setting: &Setting) -> bool {
 }
 
 /// A material that shows one output of a node as its colour and as its height, which
-/// is not cut off at 0 and 1.
+/// is not cut off at 0 and 1. A surface shows as itself, and mixes with skin.
 fn showing(kind: NodeKind, values: Values, output: &str, linked: First) -> LiveLayer {
     let set = |key: &str, value| (key.to_owned(), value);
     let end = Values::from([
@@ -248,6 +251,15 @@ fn showing(kind: NodeKind, values: Values, output: &str, linked: First) -> LiveL
         ],
         links: vec![link(1, output, 0, "color"), link(1, output, 0, "height")],
     };
+    if kind.info().outputs[0].socket == SocketType::Surface {
+        graph.links = vec![link(1, output, 0, "surface")];
+        if kind == NodeKind::MixSurfaces {
+            graph
+                .nodes
+                .push(node(3, NodeKind::SkinSurface, Values::new()));
+            graph.links.push(link(3, "surface", 1, "b"));
+        }
+    }
     let first = kind.info().inputs.iter().find(|i| i.socket.is_some());
     let first = first.filter(|i| i.socket != Some(SocketType::Vector));
     if let Some(first) = first.filter(|i| linked == First::Linked || !is_length(i)) {

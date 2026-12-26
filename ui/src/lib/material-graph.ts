@@ -5,7 +5,8 @@
  * here knows one by name except the Material node that every graph ends in. Edits
  * return a new document and leave the old one as it was, so an owner can undo.
  */
-export type SocketType = 'Value' | 'Color' | 'Vector';
+/** A surface is everything about how a material takes light. It joins only its like. */
+export type SocketType = 'Value' | 'Color' | 'Vector' | 'Surface';
 export type Triple = [number, number, number];
 export interface RampStop { at: number; color: Triple }
 export type ParamValue = boolean | number | string | Triple | RampStop[];
@@ -20,6 +21,8 @@ export type Control =
     | { Choice: { options: ChoiceOption[]; start: string } }
     | { Ramp: { start: RampStop[] } }
     | { Surface: { label: string } }
+    /** Has no value of its own. The label says what counts until something is linked. */
+    | { Link: { label: string } }
     | 'Seed';
 export interface Setting {
     key: string; label: string; hint: string; control: Control;
@@ -50,7 +53,7 @@ export const maskInfo = (catalog: MaterialCatalog, kind: string) => catalog.mask
 
 export function startValue(control: Control): ParamValue {
     if (control === 'Seed') return 0;
-    if ('Surface' in control) return 0;
+    if ('Surface' in control || 'Link' in control) return 0;
     return Object.values(control)[0].start;
 }
 export const valueOf = (values: Values | undefined, setting: Setting): ParamValue =>
@@ -93,6 +96,24 @@ export function addNode(graph: MaterialGraph, catalog: MaterialCatalog, kind: st
     return { graph: { ...graph, nodes: [...graph.nodes, { id, kind, at: round(at) }] }, id };
 }
 
+/** Nodes that are a whole surface by themselves, with which one can begin. */
+export const surfaces = (catalog: MaterialCatalog): NodeInfo[] =>
+    catalog.nodes.filter(n => n.outputs.some(o => o.socket === 'Surface') && n.inputs.every(s => s.socket !== 'Surface'));
+
+/** A graph with one node that is a whole surface. It takes over the values given for settings that it has. */
+export function surfaceGraph(catalog: MaterialCatalog, kind: string, given: Values): MaterialGraph | null {
+    const info = surfaces(catalog).find(n => n.kind === kind);
+    const end = catalog.nodes.find(n => n.group === 'Output');
+    const input = end?.inputs.find(s => s.socket === 'Surface');
+    if (!info || !end || !input) return null;
+    const kept = info.inputs.filter(s => s.key in given);
+    const values = kept.reduce((values: Values, s) => withValue(values, s, given[s.key]), {});
+    return {
+        nodes: [{ id: 1, kind: end.kind, at: [0, 0] }, { id: 2, kind, values, at: [-240, 0] }],
+        links: [{ from: 2, output: info.outputs[0].key, to: 1, input: input.key }],
+    };
+}
+
 export function setNodeValue(graph: MaterialGraph, id: number, setting: Setting, value: ParamValue): MaterialGraph {
     return { ...graph, nodes: graph.nodes.map(n => n.id === id ? { ...n, values: withValue(n.values, setting, value) } : n) };
 }
@@ -123,6 +144,9 @@ export function refusal(graph: MaterialGraph, catalog: MaterialCatalog, link: Gr
     const output = from && nodeInfo(catalog, from.kind)?.outputs.find(o => o.key === link.output);
     const input = to && nodeInfo(catalog, to.kind)?.inputs.find(s => s.key === link.input);
     if (!output || !input?.socket) return 'Nothing can be linked here.';
+    const [gives, takes] = [output.socket, input.socket].map(socket => socket === 'Surface');
+    if (gives && !takes) return 'A surface can only be linked to an input for a surface.';
+    if (takes && !gives) return 'This input takes only a surface, from a node of the group Shading.';
     if (leadsTo(graph, link.to, link.from)) return 'This would lead in a circle.';
     return null;
 }

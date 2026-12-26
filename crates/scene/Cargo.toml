@@ -19,7 +19,7 @@ mesh_editing = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "sele
 sculpting = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "dep:sculpting", "selection"]
 # The sky, lights and look of the scene - requires HDR (native only, not WASM/WebGL)
 # Area lights need tables, which the engine keeps compressed.
-atmosphere = ["selection", "bevy/area_light_luts", "bevy/zstd_rust"]
+atmosphere = ["selection", "bevy/area_light_luts", "bevy/pbr_light_textures", "bevy/zstd_rust"]
 
 [dependencies]
 serde = { workspace = true }
@@ -30,7 +30,11 @@ sculpting = { path = "../sculpting", features = ["bevy"], optional = true }
 bytemuck = { workspace = true }
 blake3 = { version = "1.8", features = ["rayon"] }
 rayon = "1.12"
+# The engine's lists of what to draw are of its type.
+indexmap = "2.14"
 wgpu = "=30.0.1"
+# Pictures in 16-bit floating point; the image crate writes only 32-bit.
+exr = { version = "1.74", default-features = false }
 png = "0.18"
 
 bevy = { workspace = true, default-features = false, features = [

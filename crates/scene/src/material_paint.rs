@@ -14,6 +14,7 @@ use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::{MeshPaintTexture, MeshPaintingResource, Region, copy_region};
 use crate::painted_relief::PaintedRelief;
 use crate::painting_system::{DirtyTileUpload, DirtyTileUploadBuffer};
+use crate::surface_shading::ShownShading;
 use crate::uv_layer_scene::rounded;
 
 /// The texture that carries an object's painted material, and what it had before.
@@ -78,6 +79,9 @@ pub(crate) fn unpainted(world: &World, entity: Entity, material: &mut StandardMa
     if let Some(painted) = world.get::<PaintedRelief>(entity) {
         painted.unpainted(material);
     }
+    if let Some(shown) = world.get::<ShownShading>(entity) {
+        shown.unpainted(material);
+    }
 }
 
 /// Whether nobody else changed what paint shows beside colour.
@@ -88,13 +92,17 @@ pub(crate) fn owns(world: &World, entity: Entity, material: &StandardMaterial) -
         && world
             .get::<PaintedRelief>(entity)
             .is_none_or(|m| m.owns(material))
+        && world
+            .get::<ShownShading>(entity)
+            .is_none_or(|m| m.owns(material))
 }
 
 /// Give an object its own material back, before its paint is replaced.
 pub(crate) fn release(world: &mut World, entity: Entity) {
     let painted = world.entity_mut(entity).take::<PaintedMaterial>();
     let relief = world.entity_mut(entity).take::<PaintedRelief>();
-    if painted.is_none() && relief.is_none() {
+    let shading = world.entity_mut(entity).take::<ShownShading>();
+    if painted.is_none() && relief.is_none() && shading.is_none() {
         return;
     }
     let handle = world
@@ -110,6 +118,9 @@ pub(crate) fn release(world: &mut World, entity: Entity) {
         }
         if let Some(relief) = relief {
             relief.unpainted(&mut material);
+        }
+        if let Some(shading) = shading {
+            shading.unpainted(&mut material);
         }
     }
 }

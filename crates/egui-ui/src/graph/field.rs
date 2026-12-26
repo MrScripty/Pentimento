@@ -75,7 +75,7 @@ fn field(ui: &mut Ui, setting: &Setting, value: ParamValue) -> Option<ParamValue
             }
             (next != value).then_some(ParamValue::Triple(next))
         }
-        (Control::Surface { label: follows }, _) => {
+        (Control::Surface { label: follows } | Control::Link { label: follows }, _) => {
             named(ui, label, "");
             ui.label(follows);
             None

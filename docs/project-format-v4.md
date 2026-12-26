@@ -57,6 +57,11 @@ These things differ from v3:
   the triangles is rebuilt and the surface validated on opening.
 - An object that shows its painted height in another way than usual has `painted_height`:
   the view, the amount and whether more triangles may be shown. It is left out otherwise.
+- An object whose own material is made of nodes has `material_graph`, a graph as in layers
+  that fill themselves. It has to be the same everywhere on the object.
+- A layer that says how it takes light has `shading`: how much of what is below it covers,
+  and its properties, each as one number or as an array of texels. Properties that are as
+  in an ordinary surface are left out, and so is `shading` in every other layer.
 - A sculpted surface with detail levels has `surface.levels`: the lowest level, the offsets of
   each higher one from its smooth subdivision, their masks, and the number of each vertex of
   the chunks in the shown level. The numbering follows from the triangles of the lowest level

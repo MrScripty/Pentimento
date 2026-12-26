@@ -13,6 +13,7 @@ use super::inputs::{Placement, SurfaceInputs, Texels};
 use super::program::Program;
 use super::run::{Filled, Painted};
 use crate::pixel_filter::encode;
+use crate::shading::{ORDINARY, Property, Shades};
 use crate::surface_mesh::{FaceSides, SurfaceMesh};
 
 /// Points across one pixel, for smooth outlines.
@@ -24,6 +25,8 @@ pub struct Preview {
     /// Number of the surface point seen at each fine pixel.
     seen: Vec<Option<u32>>,
     eye: Vec3,
+    /// Size of the sample in metres.
+    radius: f32,
 }
 
 /// Outline of the sample from top to bottom: distance from its axis, and height.
@@ -131,6 +134,7 @@ impl Preview {
             inputs: SurfaceInputs::new(mesh, Texels::of_picture(width, &look), placement),
             seen,
             eye: eye * radius,
+            radius,
         }
     }
 
@@ -144,9 +148,10 @@ impl Preview {
         self.picture(program, true)
     }
 
-    /// The plain colours or values of a program, only slightly shaded.
+    /// The plain colours or values of a program, only slightly shaded. A whole surface
+    /// shows as a material, as its colour alone would say little.
     pub fn plain(&self, program: &Program) -> Vec<u8> {
-        self.picture(program, false)
+        self.picture(program, program.makes().shading)
     }
 
     fn picture(&self, program: &Program, lit: bool) -> Vec<u8> {
@@ -245,14 +250,54 @@ impl Preview {
         let metal = read(&filled.metallic, 0.0) * mask;
         let n = self.relief(filled, pixel, point);
         let view = (self.eye - self.inputs.position(point)).normalize();
-        studio(n, view, color, rough.clamp(0.04, 1.0), metal)
+        let mut shades = ORDINARY;
+        if let Some(shading) = &filled.shading {
+            let own = std::array::from_fn(|k| shading[k].at(pixel));
+            crate::shading::over(&own, mask, &mut shades);
+        }
+        let below = Below::new(&shades, self.radius);
+        studio(n, view, color, rough.clamp(0.04, 1.0), metal, &below)
+    }
+}
+
+/// What light does below the surface of the sample, roughly.
+struct Below {
+    reflections: f32,
+    /// How far light bends around the sample, for each colour.
+    around: Vec3,
+    glow: Vec3,
+    /// The part that goes through a sheet, and its colour there times that part.
+    through: f32,
+    far_side: Vec3,
+}
+
+impl Below {
+    fn new(shades: &Shades, radius: f32) -> Self {
+        let of = |p: Property| shades[p as usize];
+        let all = |p: [Property; 3]| Vec3::from(p.map(of));
+        // Large objects would show nothing of it, so it counts a little more here.
+        let share = all(Property::REACH) / (radius * 0.1);
+        let around = share / (Vec3::ONE + share) * 0.8;
+        Self {
+            reflections: of(Property::Reflections),
+            around,
+            glow: around * of(Property::Glow),
+            through: of(Property::Through),
+            far_side: all(Property::THROUGH_COLOR),
+        }
+    }
+    /// The part of a lamp's light that shows, from `catches` as the surface turns to it.
+    fn spread(&self, catches: f32) -> Vec3 {
+        let whole = Vec3::ONE + self.around;
+        ((Vec3::splat(catches) + self.around) / (whole * whole)).max(Vec3::ZERO)
     }
 }
 
 /// Light of a small photo studio on one point.
-fn studio(n: Vec3, view: Vec3, color: Vec3, rough: f32, metal: f32) -> Vec3 {
+fn studio(n: Vec3, view: Vec3, color: Vec3, rough: f32, metal: f32, below: &Below) -> Vec3 {
     let facing = n.dot(view).max(0.02);
-    let shine = Vec3::splat(0.04).lerp(color, metal);
+    let mirror = 0.16 * below.reflections * below.reflections;
+    let shine = Vec3::splat(mirror).lerp(color, metal);
     let body = color * (1.0 - metal) / PI;
     let alpha = rough * rough;
     let fresnel = |cos: f32| shine + (1.0 - shine) * (1.0 - cos).clamp(0.0, 1.0).powi(5);
@@ -263,18 +308,21 @@ fn studio(n: Vec3, view: Vec3, color: Vec3, rough: f32, metal: f32) -> Vec3 {
     ] {
         let to = to.normalize();
         let catches = n.dot(to);
+        let half = (to + view).normalize();
+        let edge = fresnel(half.dot(view));
+        let dull = body * (1.0 - below.through) * (1.0 - edge);
+        sum += dull * light * below.spread(catches);
+        sum += below.far_side * light * ((1.0 - metal) / PI * (-catches).max(0.0));
         if catches <= 0.0 {
             continue;
         }
-        let half = (to + view).normalize();
         let peak = n.dot(half).max(0.0);
         let a2 = alpha * alpha;
         let spread = a2 / (PI * (peak * peak * (a2 - 1.0) + 1.0).powi(2)).max(1.0e-6);
         let k = (rough + 1.0).powi(2) / 8.0;
         let hidden = |c: f32| c * (1.0 - k) + k;
         let gloss = spread / (4.0 * hidden(catches) * hidden(facing));
-        let edge = fresnel(half.dot(view));
-        sum += (body * (1.0 - edge) + edge * gloss.min(40.0)) * light * catches;
+        sum += edge * gloss.min(40.0) * light * catches;
     }
     // The room: bright above, dark below, with a soft box that blurs by roughness.
     let room = |d: Vec3, blur: f32| {
@@ -287,7 +335,10 @@ fn studio(n: Vec3, view: Vec3, color: Vec3, rough: f32, metal: f32) -> Vec3 {
     let mirrored = n * (2.0 * n.dot(view)) - view;
     let edge =
         shine + (Vec3::splat((1.0 - rough).max(0.04)).max(shine) - shine) * (1.0 - facing).powi(5);
-    sum += body * PI * room(n, 1.0) * 0.7 + edge * room(mirrored, alpha.sqrt()) * 0.8;
+    sum += body * PI * room(n, 1.0) * 0.7 * (1.0 - below.through);
+    sum += below.far_side * (1.0 - metal) * room(-n, 1.0) * 0.7;
+    sum += body * PI * below.glow * (1.0 - facing).powi(2) * 0.6;
+    sum += edge * room(mirrored, alpha.sqrt()) * 0.8;
     // Bright spots keep some of their color.
     sum / (Vec3::ONE + sum * 0.22)
 }
@@ -318,5 +369,33 @@ mod tests {
         assert!(pixel(26, 14)[0] > 90, "{:?}", pixel(26, 14));
         // Light comes from above.
         assert!(pixel(28, 14)[0] > pixel(40, 48)[0]);
+    }
+
+    #[test]
+    fn light_bends_around_skin_and_red_goes_farthest() {
+        let picture = |kind: NodeKind| {
+            let node = |id, kind| GraphNode {
+                id,
+                kind,
+                values: Default::default(),
+                at: [0.0; 2],
+            };
+            let mut surface = node(2, kind);
+            let grey = crate::procedural::document::ParamValue::Triple([0.5; 3]);
+            surface.values.insert("color".into(), grey);
+            let graph = MaterialGraph {
+                nodes: vec![node(1, NodeKind::Material), surface],
+                links: Vec::new(),
+            };
+            Preview::new(64, 0.1).plain(&Program::node(&graph, 2, "surface").unwrap())
+        };
+        let (plain, skin) = (
+            picture(NodeKind::StandardSurface),
+            picture(NodeKind::SkinSurface),
+        );
+        // Below the ball, away from the lamps.
+        let dark = (46 * 64 + 40) * 4;
+        let more = |i: usize| i32::from(skin[dark + i]) - i32::from(plain[dark + i]);
+        assert!(more(0) > 4 && more(0) > more(2), "{} {}", more(0), more(2));
     }
 }

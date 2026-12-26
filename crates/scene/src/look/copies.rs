@@ -1,9 +1,11 @@
 //! Copies of objects and lights, with their paint and sculpted surfaces.
 
+use super::light_pattern::Slide;
 use super::{SceneLight, history, lights};
 use crate::object_material;
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
+use std::sync::Arc;
 
 /// Copy objects and put the copies beside them, selected.
 pub fn duplicate(world: &mut World, entities: &[Entity]) -> Result<(), String> {
@@ -74,6 +76,8 @@ struct Object {
     paint: Paint,
     #[cfg(feature = "mesh_painting")]
     height: Option<crate::painted_height::PaintedHeight>,
+    #[cfg(feature = "mesh_painting")]
+    shading: Option<crate::surface_shading::OwnSurface>,
     #[cfg(feature = "sculpting")]
     surface: Option<sculpting::ChunkedMesh>,
     #[cfg(feature = "sculpting")]
@@ -91,7 +95,7 @@ struct Original {
 }
 
 enum Kind {
-    Light(pentimento_ipc::LightSettings),
+    Light(pentimento_ipc::LightSettings, Option<Arc<Slide>>),
     Object(Box<Object>),
 }
 
@@ -99,7 +103,7 @@ impl Original {
     fn read(world: &World, entity: Entity) -> Result<Self, String> {
         let name = world.get::<Name>(entity).map_or("Object", |n| n.as_str());
         let kind = match world.get::<SceneLight>(entity) {
-            Some(light) => Kind::Light(light.settings.clone()),
+            Some(light) => Kind::Light(light.settings.clone(), light.slide.clone()),
             None => Kind::Object(Box::new(Object::read(world, entity)?)),
         };
         Ok(Self {
@@ -114,7 +118,9 @@ impl Original {
         let mut place = self.place;
         place.translation.x += beside;
         let entity = match self.kind {
-            Kind::Light(light) => return lights::spawn(world, light, self.name, place),
+            Kind::Light(light, slide) => {
+                return lights::spawn(world, light, slide, self.name, place);
+            }
             Kind::Object(object) => object.place(world, place),
         };
         world.entity_mut(entity).insert(Name::new(self.name));
@@ -164,6 +170,8 @@ impl Object {
             paint,
             #[cfg(feature = "mesh_painting")]
             height: world.get(entity).copied(),
+            #[cfg(feature = "mesh_painting")]
+            shading: world.get(entity).cloned(),
             #[cfg(feature = "sculpting")]
             surface,
             #[cfg(feature = "sculpting")]
@@ -232,8 +240,12 @@ impl Object {
             world.entity_mut(entity).insert(height);
         }
         #[cfg(feature = "mesh_painting")]
+        if let Some(shading) = self.shading {
+            world.entity_mut(entity).insert(shading);
+        }
+        #[cfg(feature = "mesh_painting")]
         if let Some(storage_mode) = self.storage {
-            let mesh_id = world.resource_mut::<crate::MeshIdGenerator>().next();
+            let mesh_id = crate::paint_receivers::free_id(world);
             world.entity_mut(entity).insert(crate::PaintableMesh {
                 mesh_id,
                 storage_mode,

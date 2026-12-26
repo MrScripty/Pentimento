@@ -7,7 +7,7 @@
 //! each frame. As soon as nothing moves, more points are added, one step per frame.
 //! After that nothing is drawn any more until something changes.
 
-mod engine;
+pub(super) mod engine;
 mod maps;
 mod net;
 #[cfg(test)]
@@ -41,6 +41,8 @@ const SLOW: f32 = 0.05;
 const LONGEST_PAUSE: u32 = 8;
 /// Metres before a point of a light in which nothing casts a shadow.
 const NEAR: f32 = 0.01;
+
+pub(super) use engine::Shaders;
 
 pub(super) struct AreaShadowsPlugin;
 

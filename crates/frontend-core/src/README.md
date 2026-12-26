@@ -12,6 +12,7 @@ frontend implementations depend on at runtime.
 | `native_state.rs` | Shared native frontend snapshot state and backend message application helpers. |
 | `layers.rs` | One layer list and its commands for canvases and objects. |
 | `live_layers.rs` | Layers that fill themselves: edits that show at once, their numbers, and the graph being edited. |
+| `object_surface.rs` | The nodes of the selected object's own material, edited the same way. |
 | `material_graph.rs`, `material_graph/` | Documents of material graphs and mask stacks with every edit of them, and the catalog of nodes, masks and settings that the renderer sends. |
 | `graph_layout.rs` | Sizes of nodes, places of sockets, link curves, and panning and zooming of a graph. |
 | `files.rs` | File work: its words, options and commands. |
@@ -47,11 +48,12 @@ leaving framework-specific rendering and widget code in their own crates.
 ## Invariants
 - `frontend-core` stays free of frontend framework runtime dependencies.
 - Shared native snapshot state remains derived solely from `crates/ipc`
-  messages. Live layers are the one exception: they show an edit until the
-  report with its number arrives, and only that report has the last word.
+  messages. Live layers and the nodes of an object's material are the exception:
+  they show an edit until the report with its number arrives, and only that report
+  has the last word.
 - Words, ranges and starting values stand here once; what the renderer sends in
   a catalog is taken from there and never repeated.
-- `LiveLayers::take_commands` is called in every frame or turn that may have
+- `take_commands` of `LiveLayers` and `ObjectSurface` is called in every frame or turn that may have
   edited a graph or masks.
 
 ## Revisit Triggers

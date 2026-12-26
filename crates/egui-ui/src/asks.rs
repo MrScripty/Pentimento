@@ -3,6 +3,7 @@
 use pentimento_frontend_core::{
     live_layers::{EditedGraph, LiveLayers},
     material_graph::{MaskStack, MaterialGraph},
+    object_surface::ObjectSurface,
 };
 use pentimento_ipc::{
     LiveLayerCommand, LookCommand, ModelingCommand, PaintCommand, PaintDynamics, PaintOperation,
@@ -23,10 +24,20 @@ enum LiveEdit {
     },
 }
 
+/// Work on the nodes of the selected object's own material, which also shows at once.
+pub(crate) enum SurfaceEdit {
+    Start(MaterialGraph),
+    Graph(MaterialGraph),
+    Remove,
+    Open,
+    Close,
+}
+
 #[derive(Default)]
 pub(crate) struct Asks {
     commands: Vec<UiToBevy>,
     live: Vec<LiveEdit>,
+    surface: Vec<SurfaceEdit>,
 }
 impl Asks {
     pub(crate) fn send(&mut self, command: UiToBevy) {
@@ -85,8 +96,26 @@ impl Asks {
         });
     }
 
-    /// Applies the edits of live layers and gives everything to send.
-    pub(crate) fn finish(mut self, live: &mut LiveLayers, now: f64) -> Vec<UiToBevy> {
+    pub(crate) fn surface(&mut self, edit: SurfaceEdit) {
+        self.surface.push(edit);
+    }
+
+    /// Applies the edits that show at once and gives everything to send.
+    pub(crate) fn finish(
+        mut self,
+        live: &mut LiveLayers,
+        surface: &mut ObjectSurface,
+        now: f64,
+    ) -> Vec<UiToBevy> {
+        for edit in self.surface.drain(..) {
+            match edit {
+                SurfaceEdit::Start(graph) => surface.start(&graph),
+                SurfaceEdit::Graph(graph) => surface.set_graph(graph),
+                SurfaceEdit::Remove => surface.remove(),
+                SurfaceEdit::Open => surface.open(),
+                SurfaceEdit::Close => surface.close(),
+            }
+        }
         for edit in self.live.drain(..) {
             match edit {
                 LiveEdit::Open(edited) => live.open(edited),
@@ -103,6 +132,9 @@ impl Asks {
         let own = live.take_commands();
         self.commands
             .extend(own.into_iter().map(UiToBevy::PaintCommand));
+        let own = surface.take_commands();
+        self.commands
+            .extend(own.into_iter().map(UiToBevy::LookCommand));
         self.commands
     }
 }

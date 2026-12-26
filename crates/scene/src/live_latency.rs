@@ -100,6 +100,9 @@ impl Bench {
             ProjectionPaintingPlugin,
             CanvasPlanePlugin,
         ));
+        // Skin and leaves have their texture only where the shaders can read it.
+        #[cfg(feature = "atmosphere")]
+        app.add_plugins(crate::look::ScatteringPlugin);
         #[cfg(feature = "sculpting")]
         app.init_resource::<SculptState>()
             .init_resource::<crate::sculpt_mode::SculptingData>();

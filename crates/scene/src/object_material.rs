@@ -7,6 +7,11 @@
 use bevy::prelude::*;
 use pentimento_ipc::ObjectMaterial;
 
+#[cfg(feature = "mesh_painting")]
+use crate::surface_shading::{OwnSurface, ShownShading};
+#[cfg(feature = "mesh_painting")]
+use painting::shading::Property;
+
 /// Brightest light an object gives off, relative to white on the screen.
 const MOST_STRENGTH: f32 = 1000.0;
 
@@ -14,6 +19,9 @@ const MOST_STRENGTH: f32 = 1000.0;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OwnMaterial {
     pub values: ObjectMaterial,
+    /// The nodes that make it, if the user built it of some.
+    #[cfg(feature = "mesh_painting")]
+    pub surface: Option<OwnSurface>,
     alpha: AlphaMode,
     culled: Option<bevy::render::render_resource::Face>,
 }
@@ -50,7 +58,11 @@ pub(crate) fn unpainted(world: &World, entity: Entity) -> Option<StandardMateria
     let materials = world.get_resource::<Assets<StandardMaterial>>()?;
     #[cfg(feature = "mesh_painting")]
     if let Some(original) = projected(world, entity) {
-        return materials.get(&original).cloned();
+        let mut material = materials.get(&original)?.clone();
+        if let Some(shown) = world.get::<ShownShading>(entity) {
+            shown.unpainted(&mut material);
+        }
+        return Some(material);
     }
     #[cfg_attr(not(feature = "mesh_painting"), expect(unused_mut))]
     let mut material = materials.get(handle)?.clone();
@@ -100,6 +112,8 @@ pub(crate) fn read(world: &World, entity: Entity) -> Option<OwnMaterial> {
             clearcoat_roughness: unit(from.clearcoat_perceptual_roughness),
             double_sided: from.double_sided,
         },
+        #[cfg(feature = "mesh_painting")]
+        surface: world.get(entity).cloned(),
         alpha: from.alpha_mode,
         culled: from.cull_mode,
     })
@@ -107,8 +121,18 @@ pub(crate) fn read(world: &World, entity: Entity) -> Option<OwnMaterial> {
 
 impl OwnMaterial {
     /// These values on the object, drawn as they need it.
-    pub fn with(&self, values: ObjectMaterial) -> Self {
+    #[cfg_attr(not(feature = "mesh_painting"), expect(unused_mut))]
+    pub fn with(&self, mut values: ObjectMaterial) -> Self {
         let mut next = self.clone();
+        #[cfg(feature = "mesh_painting")]
+        if self.surface.is_some() {
+            // Its nodes decide about these.
+            let own = &self.values;
+            values.color = own.color;
+            values.roughness = own.roughness;
+            values.metallic = own.metallic;
+            values.reflectance = own.reflectance;
+        }
         if values.opacity < 1.0 && self.alpha == AlphaMode::Opaque {
             next.alpha = AlphaMode::Blend;
         } else if values.opacity == 1.0 && self.values.opacity < 1.0 {
@@ -125,18 +149,49 @@ impl OwnMaterial {
         next
     }
 
+    /// Made of these nodes, or without any but with the values as they are.
+    #[cfg(feature = "mesh_painting")]
+    pub fn with_surface(&self, graph: Option<&serde_json::Value>) -> Result<Self, String> {
+        let Some(graph) = graph else {
+            return Ok(Self {
+                surface: None,
+                ..self.clone()
+            });
+        };
+        let (surface, look) = OwnSurface::read(graph)?;
+        let mut values = self.values.clone();
+        if let Some([r, g, b]) = look.color {
+            let color = Srgba::from(LinearRgba::rgb(r, g, b));
+            values.color = [color.red, color.green, color.blue].map(|v| v.clamp(0.0, 1.0));
+        }
+        values.roughness = look
+            .roughness
+            .map_or(values.roughness, |v| v.clamp(0.0, 1.0));
+        values.metallic = look.metallic.map_or(values.metallic, |v| v.clamp(0.0, 1.0));
+        if look.shading.is_some() {
+            let reflections = surface.shades[Property::Reflections as usize];
+            values.reflectance = reflections.clamp(0.0, 1.0);
+        }
+        Ok(Self {
+            values,
+            surface: Some(surface),
+            ..self.clone()
+        })
+    }
+
     fn color(&self) -> Color {
         let [r, g, b] = self.values.color;
         Color::srgba(r, g, b, self.values.opacity)
     }
 
-    /// Everything that paint does not take over.
-    fn apply(&self, to: &mut StandardMaterial) {
+    /// Everything that paint does not take over. `reflectance` is what the object shows
+    /// instead of its own.
+    fn apply(&self, to: &mut StandardMaterial, reflectance: Option<f32>) {
         let v = &self.values;
         let [r, g, b] = v.emissive;
         let glow = LinearRgba::from(Srgba::rgb(r, g, b)) * v.emissive_strength;
         to.emissive = LinearRgba { alpha: 1.0, ..glow };
-        to.reflectance = v.reflectance;
+        to.reflectance = reflectance.unwrap_or(v.reflectance);
         to.clearcoat = v.clearcoat;
         to.clearcoat_perceptual_roughness = v.clearcoat_roughness;
         to.double_sided = v.double_sided;
@@ -144,8 +199,8 @@ impl OwnMaterial {
         to.alpha_mode = self.alpha;
     }
 
-    fn apply_all(&self, to: &mut StandardMaterial) {
-        self.apply(to);
+    fn apply_all(&self, to: &mut StandardMaterial, reflectance: Option<f32>) {
+        self.apply(to, reflectance);
         to.base_color = self.color();
         to.metallic = self.values.metallic;
         to.perceptual_roughness = self.values.roughness;
@@ -157,9 +212,12 @@ pub(crate) fn write(world: &mut World, entity: Entity, next: &OwnMaterial) -> Re
     validate(&next.values)?;
     let missing = "This object has no material that can be changed.";
     let handle = own_handle(world, entity).ok_or(missing)?;
+    #[cfg(not(feature = "mesh_painting"))]
+    let shown = None;
+    #[cfg(feature = "mesh_painting")]
+    let before = read(world, entity).ok_or(missing)?.values;
     #[cfg(feature = "mesh_painting")]
     {
-        let before = read(world, entity).ok_or(missing)?.values;
         if let Some(original) = projected(world, entity) {
             let v = &next.values;
             let painted = (
@@ -175,18 +233,24 @@ pub(crate) fn write(world: &mut World, entity: Entity, next: &OwnMaterial) -> Re
                         .into(),
                 );
             }
+            let shown = write_surface(world, entity, next);
             let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
             if let Some(mut material) = materials.get_mut(&original) {
-                next.apply(&mut material);
+                next.apply(&mut material, shown);
             }
             if let Some(mut material) = materials.get_mut(&handle) {
-                next.apply(&mut material);
+                next.apply(&mut material, shown);
             }
             return Ok(());
         }
+    }
+    #[cfg(feature = "mesh_painting")]
+    let shown = write_surface(world, entity, next);
+    #[cfg(feature = "mesh_painting")]
+    {
         if let Some(mut texture) = world.get_mut::<crate::MeshPaintTexture>(entity) {
             let color = next.color();
-            let shown = texture.has_paint;
+            let covered = texture.has_paint;
             if texture.original_color_source != color {
                 texture.original_color_source = color;
                 texture.original_base_color = color.to_linear().to_f32_array();
@@ -206,8 +270,8 @@ pub(crate) fn write(world: &mut World, entity: Entity, next: &OwnMaterial) -> Re
             }
             let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
             let mut material = materials.get_mut(&handle).ok_or(missing)?;
-            next.apply(&mut material);
-            if !shown {
+            next.apply(&mut material, shown);
+            if !covered {
                 material.base_color = color;
             }
             if !bound {
@@ -218,8 +282,26 @@ pub(crate) fn write(world: &mut World, entity: Entity, next: &OwnMaterial) -> Re
         }
     }
     let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
-    next.apply_all(&mut *materials.get_mut(&handle).ok_or(missing)?);
+    next.apply_all(&mut *materials.get_mut(&handle).ok_or(missing)?, shown);
     Ok(())
+}
+
+/// Give an object the nodes of its material. Returns the strength of reflections that it
+/// shows until its shading is laid over it anew.
+#[cfg(feature = "mesh_painting")]
+fn write_surface(world: &mut World, entity: Entity, next: &OwnMaterial) -> Option<f32> {
+    let mut object = world.entity_mut(entity);
+    match &next.surface {
+        Some(surface) if object.get() != Some(surface) => {
+            object.insert(surface.clone());
+        }
+        Some(_) => {}
+        None => {
+            object.remove::<OwnSurface>();
+        }
+    }
+    let mut shown = object.get_mut::<ShownShading>()?;
+    Some(shown.set_reflectance(next.values.reflectance))
 }
 
 /// The material asset of an object, which no other object uses.

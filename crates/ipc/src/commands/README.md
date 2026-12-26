@@ -7,6 +7,8 @@ This directory groups the command enums that carry frontend intent back into Bev
 | File/Folder | Description |
 |-------------|-------------|
 | `mod.rs` | Shared command re-exports plus camera/object/material commands. |
+| `light_pattern.rs` | What spot and directional lights shine through. |
+| `medium.rs` | Water or air between the camera and the objects. |
 | `gizmo.rs` | Transform-gizmo mode and axis commands. |
 | `mesh_edit.rs` | Mesh-edit mode, selection, and tool commands. |
 | `modeling.rs` | Modeling operations with their numbers, actions, tool names and the state that interfaces show. |
@@ -14,6 +16,7 @@ This directory groups the command enums that carry frontend intent back into Bev
 | `paint.rs` | Paint canvas, brush, and layer-stack commands. |
 | `sculpt_flow.rs` | Remeshing to four-sided faces and the guides for it. |
 | `model.rs` | Importing and exporting models, and choosing files. |
+| `look.rs` | Lights, surroundings, camera, the material of the selected object with its nodes, and undo of objects. |
 | `live_layers.rs` | Materials and masks that fill a layer by themselves. |
 
 ## Problem

@@ -135,6 +135,7 @@ impl Layer {
             material: same && (new.roughness, new.metallic) == (old.roughness, old.metallic),
             height: same && new.height == old.height,
             mask: same && new.mask == old.mask,
+            shading: same && new.shading == old.shading,
         }
     }
 }
@@ -145,6 +146,7 @@ fn both(a: Kept, b: Kept) -> Kept {
         material: a.material && b.material,
         height: a.height && b.height,
         mask: a.mask && b.mask,
+        shading: a.shading && b.shading,
     }
 }
 
@@ -398,6 +400,7 @@ impl LiveLayers {
                 material: exact(kept.material, layer.exact.material),
                 height: exact(kept.height, layer.exact.height),
                 mask: exact(kept.mask, layer.exact.mask),
+                shading: exact(kept.shading, layer.exact.shading),
             };
         }
         self.forget_oldest();
@@ -514,6 +517,7 @@ impl LiveLayers {
             metallic: !kept.material,
             height: !kept.height,
             mask: !kept.mask,
+            shading: !kept.shading,
         }));
         let (placement, size) = (stance.placement, key.size);
         let known = object.backdrop.as_ref();
@@ -529,6 +533,7 @@ impl LiveLayers {
                 color: !(kept.color && kept.mask),
                 material: !(kept.material && kept.mask),
                 relief: !(kept.height && kept.mask),
+                shading: !(kept.shading && kept.mask),
             },
             active: active.meta.id == layer_id && active.meta.paint_target == UvPaintTarget::Color,
             device: textures.device.as_deref().cloned(),
@@ -869,7 +874,7 @@ impl Work<'_> {
         };
         let whole = (0, 0, width, height);
         let (live, inputs) = (self.live, self.inputs);
-        let made = LivePlanes::of_filled(live, &filled, inputs, whole, self.kept, self.spare);
+        let made = LivePlanes::of_filled(live, filled, inputs, whole, self.kept, self.spare);
         Some(made)
     }
 }

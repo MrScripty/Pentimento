@@ -13,6 +13,7 @@ This directory contains the browser-side interop layer and reusable primitives t
 | `painted-height.svelte.ts` | How the current object shows its painted height, and what baking it would make. |
 | `files.svelte.ts` | The open file dialog and what the renderer reported about the project. |
 | `live-layer.svelte.ts` | The active layer's material and masks, with edits that show before they are reported. |
+| `object-surface.svelte.ts` | The nodes of the selected object's own material, edited the same way. |
 | `layers.ts` | One layer model for canvases and objects. |
 | `material-graph.ts` | Node graphs and mask stacks as documents, and every edit of them. |
 | `color.ts`, `brush-values.ts` | Color and value conversions. |

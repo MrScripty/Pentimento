@@ -1,5 +1,5 @@
 //! What graphs and masks can be made of, as the renderer lists it.
-use super::{GraphNode, MaterialGraph, ParamValue, RampStop, Values};
+use super::{GraphLink, GraphNode, MaterialGraph, ParamValue, RampStop, Values};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -7,6 +7,8 @@ pub enum SocketType {
     Value,
     Color,
     Vector,
+    /// Everything about how a material takes light, together. It joins only its like.
+    Surface,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChoiceOption {
@@ -49,6 +51,10 @@ pub enum Control {
     Surface {
         label: String,
     },
+    /// Has no value of its own. The label says what counts until something is linked.
+    Link {
+        label: String,
+    },
 }
 impl Control {
     pub fn start(&self) -> ParamValue {
@@ -58,7 +64,7 @@ impl Control {
             Self::Toggle { start } => ParamValue::Toggle(*start),
             Self::Choice { start, .. } => ParamValue::Choice(start.clone()),
             Self::Ramp { start } => ParamValue::Ramp(start.clone()),
-            Self::Seed | Self::Surface { .. } => ParamValue::Number(0.0),
+            Self::Seed | Self::Surface { .. } | Self::Link { .. } => ParamValue::Number(0.0),
         }
     }
 }
@@ -197,6 +203,46 @@ impl Catalog {
             }],
             links: Vec::new(),
         })
+    }
+    /// Nodes that are a whole surface by themselves, with which one can begin.
+    pub fn surfaces(&self) -> impl Iterator<Item = &NodeInfo> {
+        let whole = |n: &&NodeInfo| {
+            let gives = n.outputs.iter().any(|o| o.socket == SocketType::Surface);
+            gives
+                && n.inputs
+                    .iter()
+                    .all(|s| s.socket != Some(SocketType::Surface))
+        };
+        self.nodes.iter().filter(whole)
+    }
+    /// A graph with one node that is a whole surface. It takes over the values given for
+    /// settings that it has.
+    pub fn surface_graph(&self, kind: &str, values: &Values) -> Option<MaterialGraph> {
+        let info = self.surfaces().find(|n| n.kind == kind)?;
+        let is_surface = |s: &&Setting| s.socket == Some(SocketType::Surface);
+        let mut graph = self.empty_graph()?;
+        let end = graph.nodes.first()?;
+        let input = self.node(&end.kind)?.inputs.iter().find(is_surface)?;
+        let link = GraphLink {
+            from: 2,
+            output: info.outputs.first()?.key.clone(),
+            to: end.id,
+            input: input.key.clone(),
+        };
+        let mut kept = Values::new();
+        for setting in &info.inputs {
+            if let Some(value) = values.get(&setting.key) {
+                setting.put(&mut kept, value.clone());
+            }
+        }
+        graph.nodes.push(GraphNode {
+            id: 2,
+            kind: info.kind.clone(),
+            values: kept,
+            at: [-240.0, 0.0],
+        });
+        graph.links.push(link);
+        Some(graph)
     }
     /// Settings of a mask in the order they are shown. The first mask of a stack has
     /// nothing below it to be joined with.

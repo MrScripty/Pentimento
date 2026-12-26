@@ -1,6 +1,7 @@
 use crate::{
     files::{DisplacedObjects, FileOperation},
     live_layers::LiveLayers,
+    object_surface::ObjectSurface,
 };
 use pentimento_ipc::{
     BevyToUi, BlendModeInfo, BrushPreview, ColorSampleSource, EditMode, FileChoice, LayerInfo,
@@ -164,6 +165,8 @@ pub struct NativeUiState {
     pub live: LiveLayers,
     /// Lights, surroundings, camera and materials; none until the renderer reports them.
     pub look: Option<LookState>,
+    /// The nodes of the selected object's own material.
+    pub surface: ObjectSurface,
     /// How the current object shows its painted height; none without one that has paint.
     pub painted_height: Option<PaintedHeightInfo>,
     pub saved_brushes: NativeSavedBrushState,
@@ -209,6 +212,7 @@ impl Default for NativeUiState {
             brush_previews: NativeBrushPreviews::default(),
             catalog: Arc::default(),
             live: LiveLayers::default(),
+            surface: ObjectSurface::default(),
             look: None,
             painted_height: None,
             saved_brushes: NativeSavedBrushState::default(),
@@ -235,7 +239,7 @@ impl NativeUiState {
 
 /// Apply a backend-originated message to the shared native frontend snapshot.
 pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
-    if state.live.receive(message) {
+    if state.live.receive(message) || state.surface.receive(message) {
         return;
     }
     match message {

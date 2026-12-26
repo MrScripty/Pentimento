@@ -15,6 +15,7 @@ pub mod material_graph;
 pub mod modeling;
 mod native_state;
 pub mod numbers;
+pub mod object_surface;
 pub mod painted_height;
 pub mod pictures;
 

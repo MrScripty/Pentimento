@@ -1,8 +1,8 @@
 # crates/egui-ui/src/object
 
 ## Purpose
-The dock of object mode: the selected material, lights, surroundings, camera and
-presentation.
+The dock of object mode: the selected material, lights, surroundings, water and haze,
+camera and presentation.
 
 ## Contents
 | File/Folder | Description |
@@ -11,6 +11,7 @@ presentation.
 | `material.rs` | Material of the one selected object. |
 | `lights.rs` | List of lights, and all settings of the selected one. |
 | `surroundings.rs` | Sky, studio light or a panorama, and the ground. |
+| `medium.rs` | Water or air between the camera and the objects. |
 | `camera.rs` | Exposure, lens, focus, shaded corners, turntable and saving a picture. |
 
 ## Problem

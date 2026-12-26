@@ -693,6 +693,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         height: None,
         live: None,
         live_mask: None,
+        shading: None,
         pixels,
     };
     // A canvas projected over direct paint used that paint's texture as its base.
@@ -1089,16 +1090,11 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
     }
     let scaled = |v: u32| (v as u64 * size as u64 / longest as u64).max(1) as u32;
     (document.width, document.height) = (scaled(width), scaled(height));
-    let samples = document.width as usize
-        * document.height as usize
-        * document
-            .layers
-            .iter()
-            .map(UvLayerDocument::planes)
-            .sum::<usize>();
-    if samples > painting::uv_layers::UV_MAX_PIXELS {
-        return Err("This many layers do not fit at that size. Merge some first.".into());
-    }
+    let channels: usize = document.layers.iter().map(UvLayerDocument::channels).sum();
+    let texels = document.width as usize * document.height as usize;
+    painting::uv_layers::check_room(texels.saturating_mul(channels)).map_err(
+        |_| "These layers do not fit at that size. Merge some first or choose a smaller size.",
+    )?;
     let handle = world
         .get::<MeshMaterial3d<StandardMaterial>>(entity)
         .ok_or("Missing material")?
@@ -1169,11 +1165,11 @@ fn move_planes(
     if let Some(height) = &mut layer.height {
         *height = moved(height).map(|[v]| v).collect();
     }
-    for mask in [&mut layer.mask, &mut layer.live_mask]
-        .into_iter()
-        .flatten()
-    {
-        *mask = moved(mask).map(|[v]| v.clamp(0.0, 1.0)).collect();
+    let shares = [&mut layer.mask, &mut layer.live_mask];
+    let shares = shares.into_iter().flatten();
+    let shading = layer.shading.iter_mut().flat_map(|s| s.planes_mut());
+    for plane in shares.chain(shading) {
+        *plane = moved(plane).map(|[v]| v.clamp(0.0, 1.0)).collect();
     }
 }
 

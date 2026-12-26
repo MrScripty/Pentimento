@@ -41,6 +41,7 @@ pub(crate) enum Subject {
     PaintedHeight(Entity),
     Surroundings,
     View,
+    Medium,
     Sky,
     Shading,
     Once,

@@ -13,16 +13,19 @@ Lights that the user places, the surroundings, the look of the camera, and undo 
 | `keys.rs` | Undo, redo, delete and duplicate from the keyboard. |
 | `lights.rs` | Lights, their signs in the viewport, and choosing them there. |
 | `area_shadows/` | Soft shadows of area lights. |
+| `light_pattern/` | Caustics and pictures that spot and directional lights shine through. |
+| `medium/` | Water or air between the camera and the objects, with particles. |
 | `environment.rs` | Panoramas: reading, packing, and the cube that is seen behind the scene. |
 | `reflections/` | Soft light and blurred reflections of a panorama. |
+| `scattering/` | Light that spreads below surfaces and shines through thin parts. |
 | `studio.rs` | Built-in studios, drawn as panoramas. |
 | `surroundings.rs` | Brings sky, studio or panorama to the camera. |
 | `rehearsal.rs` | Has other surroundings drawn out of sight first, so that no object is left out. |
 | `view.rs` | Exposure, tone mapping, lens and bloom. |
 | `turntable.rs` | Turns the view or the lights. |
-| `picture.rs` | Renders a picture of its own size to a file. |
+| `picture.rs` | Renders a picture of its own size to a file: .png as it is seen, .exr as linear light for grading. |
 | `document.rs` | Lights and look in a project file. |
-| `tests.rs` | Everything through the real commands, with save and open. |
+| `tests.rs`, `tests/` | Everything through the real commands, with save and open. |
 
 ## Problem
 The renderer's components are neither what a user sets nor what a project should store. They also change for other reasons, such as paint that needs exact colors.

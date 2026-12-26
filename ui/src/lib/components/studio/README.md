@@ -14,13 +14,13 @@ mesh and mask controls.
 | `PaintOperations.svelte`, `Card.svelte` | Whole-layer fills, adjustments, texture size and export. |
 | `ColorPicker.svelte`, `MaskShade.svelte`, `BrushShelf.svelte`, `BrushSettings.svelte`, `MaterialPanel.svelte` | Color, brush choice with engine-drawn samples, brush dynamics, material channels. |
 | `LayerPanel.svelte`, `CanvasPanel.svelte` | Layers of a canvas or an object; projection. |
-| `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, the graph below the object. |
+| `MaterialGallery.svelte`, `LiveLayer.svelte`, `GraphPane.svelte` | Layers that fill themselves: materials to start from, masks and baking, and the pane below the object that holds any graph. |
 | `SculptLevels.svelte` | Detail levels of the sculpted object. |
 | `SculptPanel.svelte` | Falloff, detail, remeshing, mask, filters and shading. |
 | `graph/` | Node graphs of live materials and stacks of live masks. |
 | `ModelOptions.svelte`, `ModelPanel.svelte`, `LastOperation.svelte`, `ModelMenu.svelte` | Mesh edit mode: kind of selection, actions, numbers of the last operation, and menus that keys open at the pointer. |
 | `HeightSection.svelte` | How painted height is shown, and baking it into geometry; in the docks of Object, Paint and Sculpt. |
-| `MaterialSection.svelte`, `LightsSection.svelte`, `SurroundingsSection.svelte`, `CameraSection.svelte` | Object mode's dock, composed by `../SidePanel.svelte`. |
+| `MaterialSection.svelte`, `LightsSection.svelte`, `SurroundingsSection.svelte`, `MediumSection.svelte`, `CameraSection.svelte` | Object mode's dock, composed by `../SidePanel.svelte`. |
 | `HueField.svelte`, `Swatch.svelte`, `Slider.svelte`, `Menu.svelte`, `Choice.svelte`, `Check.svelte`, `Mirror.svelte`, `History.svelte`, `Section.svelte`, `Icon.svelte` | Shared controls. |
 
 ## Constraints
@@ -32,7 +32,8 @@ mesh and mask controls.
 
 ## Invariants
 - Components show `studio` and `look`, the renderer's last reports, and only send commands.
-  `$lib/live-layer.svelte.ts` alone shows edits before they are reported.
+  `$lib/live-layer.svelte.ts` and `$lib/object-surface.svelte.ts` alone show edits before
+  they are reported.
 - Keys of mesh edit mode belong to the renderer. Its menus show the letters and do
   not take the keyboard.
 - Tools, tips, blend modes and their names come from the catalog.

@@ -16,6 +16,7 @@ use super::document::{
 };
 use super::noise::{Metric, Style};
 use crate::blend::LayerBlend;
+use crate::shading::{LONGEST, ORDINARY, Property};
 
 /// Metres to a centimetre, the unit of lengths in documents.
 const CENTIMETRE: f32 = 0.01;
@@ -319,6 +320,18 @@ pub(super) struct Channels {
     pub metallic: Option<Lane>,
     pub height: Option<Lane>,
     pub mask: Option<Lane>,
+    /// In the order of [`Property::ALL`].
+    pub shading: Option<[Lane; Property::COUNT]>,
+}
+
+impl Channels {
+    /// Every lane that is read at the end.
+    fn ends(&self) -> impl Iterator<Item = Lane> + use<> {
+        let single = [self.roughness, self.metallic, self.height, self.mask];
+        let color = self.color.into_iter().flatten();
+        let shading = self.shading.into_iter().flatten();
+        color.chain(single.into_iter().flatten()).chain(shading)
+    }
 }
 
 /// The channels a program fills.
@@ -329,6 +342,7 @@ pub struct Has {
     pub metallic: bool,
     pub height: bool,
     pub mask: bool,
+    pub shading: bool,
 }
 
 /// Tells for each channel whether two programs fill it the same way. A channel that
@@ -340,6 +354,7 @@ pub struct Prints {
     pub metallic: u64,
     pub height: u64,
     pub mask: u64,
+    pub shading: u64,
 }
 
 /// A compiled document, ready to run over any surface.
@@ -391,11 +406,49 @@ impl Program {
         let mut b = Builder::default();
         let made = b.nodes(graph)?;
         let (lanes, _) = made[&(id, output.key)];
-        let channels = Channels {
-            color: Some(lanes),
-            ..Channels::default()
+        let channels = match b.looks.get(&id) {
+            Some(look) => look.clone().channels(&mut b),
+            None => Channels {
+                color: Some(lanes),
+                ..Channels::default()
+            },
         };
         Ok(b.finish(channels))
+    }
+
+    /// The channels of a program that gives the same everywhere: a colour, roughness,
+    /// metalness and shading, each if it is filled. `None` if anything changes from
+    /// place to place, or if there is height or a mask that holds something back.
+    pub fn even(&self) -> Option<EvenLook> {
+        let c = &self.channels;
+        let known = |lane: Lane| self.constants.get(lane as usize).copied();
+        let one = |lane: Option<Lane>| match lane {
+            Some(lane) => known(lane).map(Some),
+            None => Some(None),
+        };
+        let whole = |lane: Option<Lane>, plain: f32| one(lane).map(|v| v.unwrap_or(plain));
+        if whole(c.mask, 1.0)? != 1.0 || whole(c.height, 0.0)? != 0.0 {
+            return None;
+        }
+        fn all<const N: usize>(
+            lanes: Option<[Lane; N]>,
+            known: impl Fn(Lane) -> Option<f32>,
+        ) -> Option<Option<[f32; N]>> {
+            let Some(lanes) = lanes else {
+                return Some(None);
+            };
+            let mut out = [0.0; N];
+            for (out, lane) in out.iter_mut().zip(lanes) {
+                *out = known(lane)?;
+            }
+            Some(Some(out))
+        }
+        Some(EvenLook {
+            color: all(c.color, known)?,
+            roughness: one(c.roughness)?,
+            metallic: one(c.metallic)?,
+            shading: all(c.shading, known)?,
+        })
     }
 
     pub fn makes(&self) -> Has {
@@ -406,7 +459,30 @@ impl Program {
             metallic: c.metallic.is_some(),
             height: c.height.is_some(),
             mask: c.mask.is_some(),
+            shading: c.shading.is_some(),
         }
+    }
+
+    /// Whether the mask holds nothing back.
+    pub(crate) fn is_unmasked(&self) -> bool {
+        self.channels
+            .mask
+            .is_none_or(|lane| self.constants.get(lane as usize) == Some(&1.0))
+    }
+
+    /// Properties that change from place to place, each with its lane. The others are
+    /// known from [`Program::even_shading`].
+    pub(crate) fn varying(&self) -> Vec<(Property, Lane)> {
+        let lanes = self.channels.shading.into_iter().flatten();
+        let all = Property::ALL.into_iter().zip(lanes);
+        all.filter(|(_, lane)| *lane as usize >= self.constants.len())
+            .collect()
+    }
+
+    /// The properties that are the same everywhere.
+    pub(crate) fn even_shading(&self) -> Option<[Option<f32>; Property::COUNT]> {
+        let known = |lane: Lane| self.constants.get(lane as usize).copied();
+        self.channels.shading.map(|lanes| lanes.map(known))
     }
 
     /// What each channel follows from, as far as the program decides it.
@@ -440,6 +516,7 @@ impl Program {
             metallic: one(c.metallic),
             height: one(c.height),
             mask: one(c.mask),
+            shading: c.shading.map_or(0, |c| print(c.map(|l| lanes[l as usize]))),
         }
     }
 
@@ -452,14 +529,9 @@ impl Program {
         c.metallic = c.metallic.filter(|_| wanted.metallic);
         c.height = c.height.filter(|_| wanted.height);
         c.mask = c.mask.filter(|_| wanted.mask);
-        let single = [c.roughness, c.metallic, c.height, c.mask];
-        let ends = c
-            .color
-            .into_iter()
-            .flatten()
-            .chain(single.into_iter().flatten());
+        c.shading = c.shading.filter(|_| wanted.shading);
         let mut used = vec![false; self.lanes];
-        ends.for_each(|lane| used[lane as usize] = true);
+        c.ends().for_each(|lane| used[lane as usize] = true);
         out.ops.clear();
         for op in self.ops.iter().rev() {
             if !op.outputs.clone().any(|lane| used[lane as usize]) {
@@ -517,6 +589,44 @@ impl Program {
     }
 }
 
+/// What [`Program::even`] found. Channels that the program leaves alone are absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EvenLook {
+    pub color: Option<[f32; 3]>,
+    pub roughness: Option<f32>,
+    pub metallic: Option<f32>,
+    pub shading: Option<crate::shading::Shades>,
+}
+
+/// A whole surface, as nodes for shading hand it on.
+#[derive(Clone)]
+struct Look {
+    color: Triple,
+    roughness: Lane,
+    metallic: Lane,
+    shading: [Lane; Property::COUNT],
+}
+
+impl Look {
+    fn set(&mut self, property: Property, lane: Lane) {
+        self.shading[property as usize] = lane;
+    }
+    /// All lanes, each at the same place in every look.
+    fn lanes(&mut self) -> impl Iterator<Item = &mut Lane> {
+        let single = [&mut self.roughness, &mut self.metallic];
+        self.color.iter_mut().chain(single).chain(&mut self.shading)
+    }
+    fn channels(self, b: &mut Builder) -> Channels {
+        Channels {
+            color: Some(self.color.map(|c| b.clamped(c))),
+            roughness: Some(b.clamped(self.roughness)),
+            metallic: Some(b.clamped(self.metallic)),
+            shading: Some(self.shading),
+            ..Channels::default()
+        }
+    }
+}
+
 /// Output of a node, by the node and the key of the output.
 type Made = HashMap<(u32, &'static str), (Triple, SocketType)>;
 
@@ -530,6 +640,8 @@ struct Builder {
     needs: Vec<Need>,
     /// Size of a texel in the scale of a mapped position.
     footprints: HashMap<Triple, Lane>,
+    /// What each node for shading gives.
+    looks: HashMap<u32, Look>,
 }
 
 impl Builder {
@@ -562,6 +674,38 @@ impl Builder {
     }
     fn arithmetic(&mut self, a: Arithmetic, x: Lane, y: Lane) -> Lane {
         self.one(Code::Arithmetic(a), &[x, y])
+    }
+
+    /// The value of a lane that never changes.
+    fn known(&self, lane: Lane) -> Option<f32> {
+        let found = self.constants.iter().find(|(_, l)| **l == lane);
+        found.map(|(bits, _)| f32::from_bits(*bits))
+    }
+    // What is the same everywhere stays so through the following, so that it needs
+    // neither a step nor a plane.
+    fn clamped(&mut self, lane: Lane) -> Lane {
+        match self.known(lane) {
+            Some(v) => self.constant(v.clamp(0.0, 1.0)),
+            None => self.one(Code::Clamp, &[lane]),
+        }
+    }
+    fn times(&mut self, x: Lane, y: Lane) -> Lane {
+        match (self.known(x), self.known(y)) {
+            (Some(a), Some(b)) => self.constant(a * b),
+            (Some(0.0), _) | (_, Some(1.0)) => x,
+            (_, Some(0.0)) | (Some(1.0), _) => y,
+            _ => self.arithmetic(Arithmetic::Multiply, x, y),
+        }
+    }
+    /// From `a` to `b`, by an amount from 0 to 1.
+    fn between(&mut self, amount: Lane, a: Lane, b: Lane) -> Lane {
+        match (self.known(amount), self.known(a), self.known(b)) {
+            _ if a == b => a,
+            (Some(0.0), ..) => a,
+            (Some(1.0), ..) => b,
+            (Some(t), Some(a), Some(b)) => self.constant(a + (b - a) * t),
+            _ => self.one(Code::Lerp, &[amount, a, b]),
+        }
     }
 
     fn surface(&mut self, s: Surface) -> Triple {
@@ -623,27 +767,104 @@ impl Builder {
         let at = Node::new(graph, node, &made);
         let lay = |key| at.set.on(key);
         let depth = at.set.number("depth") * CENTIMETRE;
-        let clamped = |b: &mut Self, lane| b.one(Code::Clamp, &[lane]);
-        let mut channels = Channels::default();
-        if lay("lay_color") {
-            let color = at.triple(self, "color");
-            channels.color = Some(color.map(|c| clamped(self, c)));
-        }
-        if lay("lay_roughness") {
-            let v = at.value(self, "roughness");
-            channels.roughness = Some(clamped(self, v));
-        }
-        if lay("lay_metallic") {
-            let v = at.value(self, "metallic");
-            channels.metallic = Some(clamped(self, v));
-        }
+        let mut channels = match at.look("surface", self) {
+            Some(look) => look.channels(self),
+            None => Channels {
+                color: Some(at.triple(self, "color").map(|c| self.clamped(c))),
+                roughness: Some(self.share(&at, "roughness")),
+                metallic: Some(self.share(&at, "metallic")),
+                ..Channels::default()
+            },
+        };
+        // What is not wanted needs no steps in the end.
+        channels.color = channels.color.filter(|_| lay("lay_color"));
+        channels.roughness = channels.roughness.filter(|_| lay("lay_roughness"));
+        channels.metallic = channels.metallic.filter(|_| lay("lay_metallic"));
         if lay("lay_height") {
             let (v, depth) = (at.value(self, "height"), self.constant(depth));
             channels.height = Some(self.arithmetic(Arithmetic::Multiply, v, depth));
         }
-        let v = at.value(self, "mask");
-        channels.mask = Some(clamped(self, v));
+        channels.mask = Some(self.share(&at, "mask"));
         Ok(channels)
+    }
+
+    /// An ordinary surface with the settings that a node for shading has.
+    fn plain_look(&mut self, n: &Node) -> Look {
+        let mut look = Look {
+            color: n.triple(self, "color"),
+            roughness: n.value(self, "roughness"),
+            metallic: self.constant(0.0),
+            shading: ORDINARY.map(|v| self.constant(v)),
+        };
+        let reflections = n.value(self, "reflections");
+        look.set(Property::Reflections, self.clamped(reflections));
+        look
+    }
+
+    /// An amount from 0 to 1.
+    fn share(&mut self, n: &Node, key: &str) -> Lane {
+        let value = n.value(self, key);
+        self.clamped(value)
+    }
+    /// A length of a node for shading, as a share of the longest there is.
+    fn depth(&mut self, n: &Node, key: &str) -> Lane {
+        let metres = n.metres(self, key);
+        let share = self.scaled(metres, LONGEST.recip());
+        self.clamped(share)
+    }
+
+    fn skin(&mut self, n: &Node) -> Look {
+        let mut look = self.plain_look(n);
+        let (amount, reach) = (self.share(n, "amount"), self.depth(n, "reach"));
+        look.set(Property::Scatter, amount);
+        let entered = self.times(amount, reach);
+        let spread = n.triple(self, "spread");
+        for (property, lane) in Property::REACH.into_iter().zip(spread) {
+            let share = self.clamped(lane);
+            look.set(property, self.times(entered, share));
+        }
+        let glow = self.share(n, "glow");
+        look.set(Property::Glow, self.times(amount, glow));
+        look
+    }
+
+    fn leaf(&mut self, n: &Node) -> Look {
+        let mut look = self.plain_look(n);
+        let amount = self.share(n, "amount");
+        look.set(Property::Through, amount);
+        let color = n.triple(self, "far_side");
+        for (property, lane) in Property::THROUGH_COLOR.into_iter().zip(color) {
+            let share = self.clamped(lane);
+            look.set(property, self.times(amount, share));
+        }
+        let thickness = self.depth(n, "thickness");
+        look.set(Property::Thickness, self.times(amount, thickness));
+        look
+    }
+
+    fn mix_looks(&mut self, n: &Node) -> Look {
+        let amount = self.share(n, "factor");
+        let [mut a, mut b] = ["a", "b"].map(|key| n.look(key, self).unwrap_or(self.start_look()));
+        for (a, b) in a.lanes().zip(b.lanes()) {
+            *a = self.between(amount, *a, *b);
+        }
+        a
+    }
+
+    /// The surface that counts where none is linked: a Standard one as it starts.
+    fn start_look(&mut self) -> Look {
+        let set = Settings {
+            values: &Default::default(),
+            known: [NodeKind::StandardSurface.info().inputs, &[]],
+        };
+        let mut shading = ORDINARY;
+        shading[Property::Reflections as usize] = set.number("reflections");
+        Look {
+            color: self.constants(set.triple("color")),
+            roughness: self.constant(set.number("roughness")),
+            metallic: self.constant(set.number("metallic")),
+            shading: shading.map(|v| self.constant(v)),
+        }
     }
 
     /// Every node's outputs, in an order where links lead forward. What turns out
@@ -1013,7 +1234,31 @@ impl Builder {
                 self.footprints.insert(warped, inputs[3]);
                 vec![("vector", warped)]
             }
+            NodeKind::StandardSurface => {
+                let mut look = self.plain_look(n);
+                look.metallic = n.value(self, "metallic");
+                self.gives(n, look)
+            }
+            NodeKind::SkinSurface => {
+                let look = self.skin(n);
+                self.gives(n, look)
+            }
+            NodeKind::LeafSurface => {
+                let look = self.leaf(n);
+                self.gives(n, look)
+            }
+            NodeKind::MixSurfaces => {
+                let look = self.mix_looks(n);
+                self.gives(n, look)
+            }
         }
+    }
+
+    /// Keep the surface that a node gives. Its colour stands for it elsewhere.
+    fn gives(&mut self, n: &Node, look: Look) -> Vec<(&'static str, Triple)> {
+        let color = look.color;
+        self.looks.insert(n.node.id, look);
+        vec![("surface", color)]
     }
 
     fn scaled(&mut self, lane: Lane, by: f32) -> Lane {
@@ -1220,18 +1465,7 @@ impl Builder {
     /// Drop what no result needs and share lanes.
     fn finish(self, channels: Channels) -> Program {
         let mut wanted = vec![false; self.next as usize];
-        let results = [
-            channels.roughness,
-            channels.metallic,
-            channels.height,
-            channels.mask,
-        ];
-        let results: Vec<Lane> = channels
-            .color
-            .into_iter()
-            .flatten()
-            .chain(results.into_iter().flatten())
-            .collect();
+        let results: Vec<Lane> = channels.ends().collect();
         for lane in &results {
             wanted[*lane as usize] = true;
         }
@@ -1310,6 +1544,7 @@ impl Builder {
                 metallic: channels.metallic.map(find),
                 height: channels.height.map(find),
                 mask: channels.mask.map(find),
+                shading: channels.shading.map(|c| c.map(find)),
             },
         }
     }
@@ -1350,13 +1585,16 @@ fn light_from(set: &Settings) -> LightFrom {
 struct Node<'a> {
     node: &'a GraphNode,
     set: Settings<'a>,
-    /// Key of the input, and where its link comes from.
+    /// Key of the input, and what its link brings.
     links: Vec<(&'a str, Triple, SocketType)>,
+    /// Key of the input, and the node its link comes from.
+    from: Vec<(&'a str, u32)>,
 }
 
 impl<'a> Node<'a> {
     fn new(graph: &'a MaterialGraph, node: &'a GraphNode, made: &Made) -> Self {
         let into = graph.links.iter().filter(|l| l.to == node.id);
+        let from = into.clone().map(|l| (l.input.as_str(), l.from)).collect();
         let links = into.filter_map(|l| {
             let output = graph.node(l.from)?.output(&l.output)?;
             let (lanes, socket) = made.get(&(l.from, output.key))?;
@@ -1364,6 +1602,7 @@ impl<'a> Node<'a> {
         });
         Self {
             node,
+            from,
             links: links.collect(),
             set: Settings {
                 values: &node.values,
@@ -1379,6 +1618,11 @@ impl<'a> Node<'a> {
     fn linked(&self, key: &str) -> Option<(Triple, SocketType)> {
         let found = self.links.iter().find(|(k, ..)| *k == key);
         found.map(|(_, lanes, socket)| (*lanes, *socket))
+    }
+    /// The surface that is linked to an input.
+    fn look(&self, key: &str, b: &Builder) -> Option<Look> {
+        let (_, from) = self.from.iter().find(|(k, _)| *k == key)?;
+        b.looks.get(from).cloned()
     }
     fn axis(&self) -> Axis {
         Axis::named(self.set.choice("axis"))
@@ -1463,8 +1707,8 @@ mod tests {
         let kinds = [N::Material, N::Noise, N::Occlusion, N::Cells];
         let unused = Program::material(&graph(&kinds, &[])).unwrap();
         assert!(unused.needs.is_empty());
-        // Clamping five values is all that is left.
-        assert!(unused.ops.iter().all(|op| op.code == Code::Clamp));
+        // What is the same everywhere needs no steps at all.
+        assert!(unused.ops.is_empty());
         let used = Program::material(&graph(&kinds, &[(2, "open", 0, "roughness")])).unwrap();
         assert_eq!(used.needs.len(), 1);
         assert!(
@@ -1473,6 +1717,54 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op.code, Code::Noise { .. }))
         );
+    }
+
+    #[test]
+    fn surfaces_are_known_in_full_until_something_changes_from_place_to_place() {
+        use NodeKind as N;
+        let kinds = [N::Material, N::SkinSurface, N::LeafSurface, N::MixSurfaces];
+        let links = [
+            (1, "surface", 3, "a"),
+            (2, "surface", 3, "b"),
+            (3, "surface", 0, "surface"),
+        ];
+        let program = Program::material(&graph(&kinds, &links)).unwrap();
+        assert!(program.ops.is_empty());
+        let look = program.even().unwrap();
+        let shading = look.shading.unwrap();
+        let of = |p: Property| shading[p as usize];
+        // Half skin that lets red spread by a centimetre, and half a leaf.
+        assert_eq!(of(Property::Scatter), 0.5);
+        assert!((of(Property::ReachRed) - 0.005).abs() < 1.0e-6);
+        assert!((of(Property::ReachGreen) - 0.005 * 0.35).abs() < 1.0e-6);
+        assert_eq!(of(Property::Glow), 0.5);
+        assert_eq!(of(Property::Through), 0.25);
+        assert!((of(Property::ThroughGreen) - 0.125).abs() < 1.0e-6);
+        assert!((look.color.unwrap()[0] - 0.345).abs() < 1.0e-6);
+        assert!((look.roughness.unwrap() - 0.475).abs() < 1.0e-6);
+
+        // The own settings of the material rest while a surface is linked.
+        let mut own = graph(&kinds, &links);
+        own.nodes[0]
+            .values
+            .insert("metallic".into(), ParamValue::Number(1.0));
+        assert_eq!(Program::material(&own).unwrap().even(), Some(look));
+        own.nodes[0]
+            .values
+            .insert("lay_color".into(), ParamValue::Toggle(false));
+        assert_eq!(Program::material(&own).unwrap().even().unwrap().color, None);
+
+        let mut kinds = kinds.to_vec();
+        kinds.push(N::Noise);
+        let mut links = links.to_vec();
+        links.push((4, "value", 3, "factor"));
+        let mixed = Program::material(&graph(&kinds, &links)).unwrap();
+        assert!(mixed.even().is_none() && mixed.makes().shading);
+        // Without a surface nothing is said about shading.
+        let plain = Program::material(&graph(&[N::Material], &[])).unwrap();
+        assert_eq!(plain.even().unwrap().shading, None);
+        assert_eq!(plain.prints().shading, 0);
+        assert_ne!(mixed.prints().shading, program.prints().shading);
     }
 
     #[test]
@@ -1549,10 +1841,18 @@ mod tests {
             for output in info.outputs {
                 Program::node(&g, 1, output.key).unwrap();
                 for input in info.inputs.iter().filter(|i| i.socket.is_some()) {
-                    // Every output also fits every input of its own kind.
+                    // Every output also fits every input, if both or neither of them
+                    // are surfaces.
+                    if !output.socket.joins(input.socket.unwrap()) {
+                        continue;
+                    }
+                    let end = match output.socket {
+                        SocketType::Surface => "surface",
+                        _ => "color",
+                    };
                     let two = graph(
                         &[NodeKind::Material, info.kind, info.kind],
-                        &[(1, output.key, 2, input.key), (2, output.key, 0, "color")],
+                        &[(1, output.key, 2, input.key), (2, output.key, 0, end)],
                     );
                     Program::material(&two).unwrap();
                 }

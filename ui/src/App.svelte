@@ -96,7 +96,7 @@
 
 <div class="app">
     <Toolbar {renderStats} mode={editMode} />
-    <div hidden={editMode !== 'None'}><SidePanel /></div>
+    <div hidden={editMode !== 'None'}><SidePanel active={editMode === 'None'} /></div>
     <AddObjectMenu
         show={showAddMenu}
         position={addMenuPosition}
