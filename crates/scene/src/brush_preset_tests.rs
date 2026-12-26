@@ -255,15 +255,18 @@ fn restoring_a_saved_sculpt_brush_changes_guarded_pipeline_geometry_and_keeps_hi
 pub(crate) struct Fixture(PathBuf);
 impl Fixture {
     pub(crate) fn new() -> Self {
+        // Tests can start at the same instant, so the time alone is no name of their own.
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "pentimento-preset-test-{}-{nonce}",
+            "pentimento-preset-test-{}-{nonce}-{number}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
         Self(path.join("brushes.json"))
     }
     pub(crate) fn install(&self, world: &mut World) {
