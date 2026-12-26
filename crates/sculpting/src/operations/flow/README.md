@@ -14,6 +14,7 @@ a surface that has them already.
 | `lines.rs` | Borders, sharp edges, texture seams and guides as edges of a surface. |
 | `sizes.rs` | How long edges shall be at every place, for a number of faces or a distance. |
 | `field.rs` | A direction and a grid corner for each vertex, found on ever finer versions of the surface. |
+| `fit.rs` | Moving vertices of a result that is a little too far from the original. |
 | `extract.rs` | Merging the working surface to the vertices of the result. |
 | `polygons.rs` | Pairing triangles into four-sided faces and making them regular. |
 | `specks.rs` | Parts too small for faces of the wanted size: they stay as a few triangles. |

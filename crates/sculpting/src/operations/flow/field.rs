@@ -544,7 +544,7 @@ impl Field {
         for (index, level) in self.levels.iter().enumerate().rev() {
             directions = level
                 .places
-                .iter()
+                .par_iter()
                 .enumerate()
                 .map(|(v, place)| {
                     let known = match index + 1 == self.levels.len() {
@@ -602,7 +602,7 @@ impl Field {
         for (index, level) in self.levels.iter().enumerate().rev() {
             origins = level
                 .places
-                .iter()
+                .par_iter()
                 .enumerate()
                 .map(|(v, place)| {
                     let known = match index + 1 == self.levels.len() {

@@ -28,7 +28,7 @@ use std::sync::Arc;
 const WORK_BYTES: u64 = 700;
 /// What an irregular vertex or a larger face costs against a change of the shape. It
 /// decides on flat areas, where the shape does not change.
-const ORDER: f64 = 5e-4;
+const ORDER: f64 = 5e-5;
 /// Share of the faces that goes before all costs are looked at again.
 const ROUND: f64 = 0.08;
 /// Tries to come as close to a wanted distance as possible.
@@ -527,8 +527,10 @@ impl Coarsening {
             // No round depends on a goal that is further away than this.
             let least = goal.max(before.saturating_sub(round * 2));
             self.take_rows(limit, least);
-            // The rows may have taken all that this round is for.
-            if before - self.left < round {
+            // The rows may have taken all that this round is for. When few faces are left
+            // over, taking them out one by one would only make small results irregular.
+            let near = goal + goal / if goal < 20_000 { 40 } else { 200 };
+            if before - self.left < round && (self.left > near || self.left == before) {
                 self.take_faces(candidates, limit, least);
             }
             self.tidy();
@@ -565,7 +567,8 @@ impl Coarsening {
             let Some(candidate) = heap.pop() else {
                 return;
             };
-            if self.version(candidate.face) != candidate.version {
+            let is_gone = self.polygons.faces[candidate.face as usize][0] == NONE;
+            if is_gone || self.version(candidate.face) != candidate.version {
                 continue;
             }
             let Some((union, _)) = self.cost(candidate.face, candidate.turn) else {
@@ -658,7 +661,8 @@ impl Coarsening {
                 .map(|f| &self.polygons.faces[*f as usize]);
             let gone: usize = faces.map(triangles_in).sum();
             // A little less than wanted is better than a row half taken out.
-            if self.left < goal + gone && goal + gone - self.left > goal / 50 {
+            let over = (goal + gone).saturating_sub(self.left);
+            if over > goal / 50 && (over > goal / 12 || over + goal > self.left) {
                 continue;
             }
             self.take_row(&chord);

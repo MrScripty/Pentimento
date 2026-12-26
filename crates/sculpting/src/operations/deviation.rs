@@ -15,9 +15,12 @@ pub(super) struct Deviation {
 
 /// Above this many triangles each is tested in fewer places.
 const MANY: usize = 400_000;
+/// Triangles or vertices tested one after the other. Each begins its search where the one
+/// before ended.
+const RUN: usize = 128;
 
 /// Points spread evenly over a triangle, with its corners: `steps + 1` along each side.
-fn spread([a, b, c]: [Vec3; 3], steps: u32) -> impl Iterator<Item = Vec3> {
+pub(super) fn spread([a, b, c]: [Vec3; 3], steps: u32) -> impl Iterator<Item = Vec3> {
     (0..=steps).flat_map(move |i| {
         (0..=steps - i).map(move |j| {
             let [x, y] = [i, j].map(|i| i as f32 / steps as f32);
@@ -37,23 +40,28 @@ pub(super) fn measure(original: &Nearest, new: &Nearest) -> Deviation {
         found[triangle as usize].fetch_max(distance.to_bits(), Ordering::Relaxed);
     };
     let steps = if found.len() > MANY { 2 } else { 4 };
-    (0..found.len() as u32)
-        .into_par_iter()
-        .for_each(|triangle| {
+    let runs = |surface: &Nearest| (0..surface.triangles().len() as u32).into_par_iter();
+    runs(new).chunks(RUN).for_each(|triangles| {
+        let mut before = None;
+        for triangle in triangles {
             for at in spread(new.corners(triangle), steps) {
-                if let Some(near) = original.find(at, f32::MAX.sqrt(), |_| true) {
+                if let Some(near) = original.find_after(at, before) {
+                    before = Some(near.triangle);
                     note(triangle, near.point.distance(at));
                 }
             }
-        });
+        }
+    });
     let longest = |[a, b, c]: [Vec3; 3]| a.distance(b).max(b.distance(c)).max(c.distance(a));
-    let sides: f32 = (0..found.len() as u32)
-        .into_par_iter()
-        .map(|t| longest(new.corners(t)))
+    let sides: f64 = runs(new)
+        .map(|t| f64::from(longest(new.corners(t))))
+        .collect::<Vec<_>>()
+        .iter()
         .sum();
-    let apart = sides / found.len().max(1) as f32 * 0.3;
-    let test = |at: Vec3| {
-        if let Some(near) = new.find(at, f32::MAX.sqrt(), |_| true) {
+    let apart = (sides / found.len().max(1) as f64 * 0.3) as f32;
+    let test = |at: Vec3, before: &mut Option<u32>| {
+        if let Some(near) = new.find_after(at, *before) {
+            *before = Some(near.triangle);
             note(near.triangle, near.point.distance(at));
         }
     };
@@ -61,19 +69,23 @@ pub(super) fn measure(original: &Nearest, new: &Nearest) -> Deviation {
     for &v in original.triangles().as_flattened() {
         used[v as usize] = true;
     }
-    let vertices = original.positions().par_iter().zip(&used);
-    vertices
-        .filter(|(_, used)| **used)
-        .for_each(|(at, _)| test(*at));
-    (0..original.triangles().len() as u32)
-        .into_par_iter()
-        .for_each(|triangle| {
+    let vertices = original.positions().par_chunks(RUN);
+    vertices.zip(used.par_chunks(RUN)).for_each(|(run, used)| {
+        let mut before = None;
+        for (at, _) in run.iter().zip(used).filter(|(_, used)| **used) {
+            test(*at, &mut before);
+        }
+    });
+    runs(original).chunks(RUN).for_each(|triangles| {
+        let mut before = None;
+        for triangle in triangles {
             let corners = original.corners(triangle);
             let steps = (longest(corners) / apart).ceil().clamp(1.0, 200.0) as u32;
             if steps > 1 {
-                spread(corners, steps).for_each(test);
+                spread(corners, steps).for_each(|at| test(at, &mut before));
             }
-        });
+        }
+    });
     let by_triangle: Vec<f32> = found
         .into_iter()
         .map(|bits| f32::from_bits(bits.into_inner()))

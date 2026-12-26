@@ -29,6 +29,9 @@ pub(super) struct Found {
     pub weights: Vec3,
 }
 
+/// Places searched one after the other.
+const RUN: usize = 256;
+
 const EMPTY: [Vec3; 2] = [Vec3::MAX, Vec3::MIN];
 
 fn joined(a: [Vec3; 2], b: [Vec3; 2]) -> [Vec3; 2] {
@@ -162,6 +165,40 @@ impl Nearest {
             count += 2;
         }
         best
+    }
+
+    /// The nearest points of the surface for many places. Places that follow each other
+    /// should be near each other, which makes finding them much faster.
+    pub fn find_all<T: Send>(
+        &self,
+        places: &[Vec3],
+        then: impl Fn(usize, Option<Found>) -> T + Sync,
+    ) -> Vec<T> {
+        let run = |(run, places): (usize, &[Vec3])| {
+            let mut before = None;
+            let mut results = Vec::with_capacity(places.len());
+            for (index, at) in places.iter().enumerate() {
+                let found = self.find_after(*at, before);
+                before = found.map(|found| found.triangle);
+                results.push(then(run * RUN + index, found));
+            }
+            results
+        };
+        // Runs of one length, so that nothing depends on how many threads there are.
+        let runs = places.par_chunks(RUN).enumerate();
+        runs.flat_map_iter(run).collect()
+    }
+
+    /// The nearest point of the whole surface. It is no further away than the triangle that
+    /// was found `before`, so most others need no test.
+    pub fn find_after(&self, at: Vec3, before: Option<u32>) -> Option<Found> {
+        let all = f32::MAX.sqrt();
+        let near = before.and_then(|triangle| {
+            let (point, _) = nearest_point(at, self.corners(triangle));
+            let reach = point.distance(at) * 1.0001 + f32::MIN_POSITIVE.sqrt();
+            self.find(at, reach.min(all), |_| true)
+        });
+        near.or_else(|| self.find(at, all, |_| true))
     }
 
     /// Whether a triangle faces the same way as a direction.

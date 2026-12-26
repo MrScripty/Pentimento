@@ -1,7 +1,7 @@
 use super::tests::{Quality, assessed, boxed, bumpy, chunks, edge_length, is_bumpy};
 use super::*;
 use crate::{Operation, validate_sculpt_surface};
-use glam::Vec2;
+use glam::{Vec2, Vec3Swizzles};
 
 fn reduce(mesh: &ChunkedMesh, keep: f32, quads: bool) -> Rebuilt {
     let original = Original::of(mesh).unwrap();
@@ -178,7 +178,7 @@ fn repeated_reducing_from_one_original_gives_the_same() {
     let first = run(0.3);
     assert_eq!(first, run(0.3));
     // Nor does it matter what was asked for before.
-    let mut reducer = coarsen::Reducer::new(original);
+    let mut reducer = coarsen::Reducer::new(Arc::clone(&original));
     for keep in [0.05, 0.6, 0.3, 0.12, 0.3] {
         let settings = ReduceSettings {
             keep,

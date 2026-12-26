@@ -49,6 +49,8 @@ pub(super) struct Polygons {
     regular: Vec<u8>,
     /// Vertices that relaxing leaves where they are. Empty if all may move.
     pub still: Vec<bool>,
+    /// Vertices whose faces changed.
+    touched: Vec<bool>,
 }
 
 /// Keep the values of vertices that have a new number.
@@ -175,6 +177,7 @@ impl Polygons {
             around,
             regular: Vec::new(),
             still: Vec::new(),
+            touched: Vec::new(),
         };
         polygons.regular = (0..polygons.positions.len() as u32)
             .map(|v| polygons.regular_count(v))
@@ -233,6 +236,19 @@ impl Polygons {
     pub fn expected_count(&self) -> f32 {
         let count = |face: &Face| if face[3] == NONE { 0.5 } else { 1.0 };
         self.alive().map(count).sum()
+    }
+
+    /// Share of the faces and vertices that are not regular, from 0 to 1.
+    pub fn irregular(&self) -> f32 {
+        let used = (0..self.vertex_count() as u32).filter(|v| !self.around[*v as usize].is_empty());
+        let (vertices, wrong) = used.fold((0, 0), |(all, wrong), v| {
+            (all + 1, wrong + usize::from(self.excess(v, 0) > 0.0))
+        });
+        let (faces, triangles) = self.alive().fold((0, 0), |(all, wrong), face| {
+            (all + 1, wrong + usize::from(face[3] == NONE))
+        });
+        let share = |wrong: usize, all: usize| wrong as f32 / all.max(1) as f32;
+        (share(wrong, vertices) + share(triangles, faces)) * 0.5
     }
 
     /// Faces that are left.
@@ -304,6 +320,10 @@ impl Polygons {
 
     pub fn set(&mut self, index: u32, new: Face) {
         let old = std::mem::replace(&mut self.faces[index as usize], new);
+        if !self.touched.is_empty() {
+            let known = old.iter().chain(&new).filter(|v| **v != NONE);
+            known.for_each(|v| self.touched[*v as usize] = true);
+        }
         if old[0] != NONE {
             for &v in corners(&old) {
                 self.around[v as usize].retain(|f| *f != index);
@@ -777,14 +797,20 @@ impl Polygons {
     }
 
     /// Change the connections where that makes the faces more regular. Returns how
-    /// often that was possible.
+    /// often that was possible. Only faces beside earlier changes are tested again.
     fn regularize(&mut self) -> usize {
+        let count = self.positions.len();
+        // Small surfaces take no time.
+        let tests_all = self.touched.is_empty() || self.faces.len() < 10_000;
+        let near = std::mem::replace(&mut self.touched, vec![false; count]);
         let mut changes = 0;
-        for v in 0..self.positions.len() as u32 {
+        for v in 0..count as u32 {
             changes += usize::from(self.drop_vertex(v));
         }
         for index in 0..self.faces.len() as u32 {
-            if self.faces[index as usize][0] == NONE {
+            let own = self.faces[index as usize];
+            let is_near = |v: &u32| near[*v as usize] || self.touched[*v as usize];
+            if own[0] == NONE || !tests_all && !corners(&own).iter().any(is_near) {
                 continue;
             }
             if self.close_face(index) {
@@ -821,6 +847,7 @@ impl Polygons {
                 break;
             }
         }
+        self.touched = Vec::new();
         self.relax(ground, 12);
         self.mend(ground);
         self.relax(ground, 2);
@@ -939,7 +966,7 @@ impl Polygons {
             return (at.unwrap_or(old), normal);
         }
         let reach = 2.0 * self.places[v].size;
-        let found = ground.source.facing(wanted, normal, reach);
+        let found = ground.source.facing_near(wanted, old, normal, reach);
         let found = found.map(|found| (found.point, ground.source.normal(found.triangle)));
         match found {
             // Never onto the other side of something thin.

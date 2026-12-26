@@ -163,6 +163,15 @@ impl Source {
             .or_else(|| self.nearest(at, reach))
     }
 
+    /// The same for a place near one that is known to lie on the surface. Looking around
+    /// that first is faster and finds the same.
+    pub fn facing_near(&self, at: Vec3, known: Vec3, normal: Vec3, reach: f32) -> Option<Found> {
+        let same = |triangle: u32| self.original.nearest.faces(triangle, normal);
+        let least = (at.distance(known) * 1.05).min(reach);
+        self.find(at, least, same)
+            .or_else(|| self.facing(at, normal, reach))
+    }
+
     pub fn normal(&self, triangle: u32) -> Vec3 {
         self.original.mesh.face_normal(triangle)
     }

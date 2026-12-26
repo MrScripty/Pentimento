@@ -6,6 +6,7 @@
 //! - `lines`: those borders, sharp edges and guides
 //! - `sizes`: how long the edges shall be at every place
 //! - `field`: direction and place of the new edges at every vertex
+//! - `fit`: moving vertices of a result closer to the original
 //! - `coarsen` and `chords`: taking faces out of a surface that has them already
 //! - `extract`: merging the working surface to the vertices of the result
 //! - `polygons`: pairing triangles and making the faces regular
@@ -15,6 +16,7 @@ mod chords;
 mod coarsen;
 mod extract;
 mod field;
+mod fit;
 mod lines;
 mod original;
 mod polygons;
@@ -25,7 +27,7 @@ mod specks;
 pub use coarsen::{ReduceSettings, reduce_from};
 pub use original::Original;
 
-use super::nearest::Nearest;
+use super::nearest::{Found, Nearest};
 use super::{Cancel, MOST_FACES, OperationError, deviation, rebuild};
 use crate::chunking::{ChunkedMesh, NO_DIAGONAL, SurfaceMesh};
 use crate::trimesh::NONE;
@@ -48,8 +50,11 @@ const WORK_BYTES: u64 = 2500;
 const COUNT_TOLERANCE: f32 = 0.06;
 /// Results with fewer faces are counted in their final form.
 const SMALL: usize = 3000;
+/// Changes of the edge length for them. How regular so few faces get depends on where the
+/// grid happens to lie, and trying again takes little time.
+const SHIFTS: [f32; 3] = [0.985, 1.03, 0.97];
 /// Tries to come as close to the original as asked for.
-const TRIES: usize = 6;
+const TRIES: usize = 8;
 /// Why a surface could not be made, and what helps.
 const TOO_SMALL: &str = "parts of the object are too thin or too small for faces of this \
                          size. Ask for more faces";
@@ -224,11 +229,11 @@ fn by_deviation(
     // roughly before.
     let mut unit = (1.0f32 / 10_000.0).sqrt();
     let mut round = 0;
-    let (base, guides, mut sizes) = loop {
+    let (base, guides, mut sizes, most) = loop {
         let near = inward(original, guides, unit);
         let parts = specks::SMALLEST / 20.0;
         let base = Base::new(original, unit, parts, settings.sharp_edges, 0.75, cancel)?;
-        let sizes = sizes::by_distance(&base, wanted / unit, settings, &near);
+        let (sizes, most) = sizes::by_distance(&base, wanted / unit, settings, &near);
         let count = sizes::count(&base, &sizes) as f64;
         let range = (*FLOW_FACES.start() as f64, *FLOW_FACES.end() as f64);
         let faces = count.clamp(range.0, range.1);
@@ -236,7 +241,7 @@ fn by_deviation(
         let next = (1.0 / faces).sqrt() as f32;
         round += 1;
         if (0.75..1.33).contains(&(next / unit)) || round == 4 {
-            break (base, near, sizes);
+            break (base, near, sizes, most);
         }
         unit = next;
     };
@@ -255,12 +260,25 @@ fn by_deviation(
             }
             Err(error) => return Err(error),
         };
-        let made = Made::new(&base, surface);
-        let (new, found) = made.measure(original);
+        let mut made = Made::new(&base, surface);
+        let (mut new, mut found) = made.measure(original);
         cancel.check()?;
+        for _ in 0..3 {
+            if found.largest <= wanted || found.largest > fit::REACH * wanted {
+                break;
+            }
+            let Some(closer) = fit::closer(original, &made, &new, &found, wanted) else {
+                break;
+            };
+            let (closer_new, closer_found) = closer.measure(original);
+            if closer_found.largest >= found.largest {
+                break;
+            }
+            (made, new, found) = (closer, closer_new, closer_found);
+        }
         let reached = found.largest <= wanted;
         let enough = found.largest > 0.6 * wanted || round >= 2;
-        let errors = around(&base, original, &new, &found.by_triangle, wanted);
+        let errors = around(&base, &new, &found.by_triangle, wanted);
         let better = match &best {
             None => true,
             Some(best) => match [best.deviation <= wanted, reached] {
@@ -279,20 +297,22 @@ fn by_deviation(
         if reached && enough {
             break;
         }
-        sizes = sizes::corrected(&base, &sizes, &errors, wanted / base.source.unit, settings);
+        // The faces lie anew in each try. What was tightened once has to stay so, or the
+        // places that are too far off only move around.
+        let loosen = round == 0 || reached;
+        let distance = wanted / base.source.unit;
+        sizes = sizes::corrected(&base, &sizes, &errors, distance, loosen, most);
     }
     best.ok_or(problem)?.finish(original)
 }
 
 /// The distance found near each vertex of the base, in its own lengths.
-fn around(base: &Base, original: &Original, new: &Nearest, found: &[f32], wanted: f32) -> Vec<f32> {
+fn around(base: &Base, new: &Nearest, found: &[f32], wanted: f32) -> Vec<f32> {
     let unit = base.source.unit;
     let wide = deviation::widened(new.triangles(), found, new.positions().len());
-    let at = |p: &Vec3| {
-        let near = new.find(*p * unit, original.side(), |_| true);
-        near.map_or(wanted, |near| wide[near.triangle as usize]) / unit
-    };
-    base.mesh.positions.par_iter().map(at).collect()
+    let places: Vec<Vec3> = base.mesh.positions.iter().map(|p| *p * unit).collect();
+    let error = |near: Option<Found>| near.map_or(wanted, |near| wide[near.triangle as usize]);
+    new.find_all(&places, |_, near| error(near) / unit)
 }
 
 /// A new surface in the lengths of a base, with the parts that were too small.
@@ -349,7 +369,8 @@ fn lay_out(
     let mut field = Field::new(work, &directions)?;
     let mut best: Option<(f32, f32, Polygons)> = None;
     let mut length = 1.0;
-    for _ in 0..3 {
+    let mut more = SHIFTS.iter();
+    for _ in 0..3 + SHIFTS.len() {
         field.arrange(length)?;
         let mut polygons = Polygons::pair(extract::extract(work, &field));
         work.ground.cancel.check()?;
@@ -363,13 +384,23 @@ fn lay_out(
         }
         let ratio = polygons.expected_count() / faces as f32;
         let off = ratio.max(1e-3).ln().abs();
-        if best.as_ref().is_none_or(|(least, ..)| off < *least) {
-            best = Some((off, length, polygons));
+        let fits = off < COUNT_TOLERANCE;
+        // Among those with the right number the most regular one counts.
+        let worse = match fits && faces < SMALL {
+            true => polygons.irregular() - 1.0,
+            false => off,
+        };
+        if best.as_ref().is_none_or(|(least, ..)| worse < *least) {
+            best = Some((worse, length, polygons));
         }
-        if off < COUNT_TOLERANCE {
-            break;
+        match fits {
+            false => length *= ratio.sqrt().clamp(0.5, 2.0),
+            true if faces >= SMALL => break,
+            true => match more.next() {
+                Some(shift) => length *= shift,
+                None => break,
+            },
         }
-        length *= ratio.sqrt().clamp(0.5, 2.0);
     }
     let (_, length, polygons) = best.ok_or(OperationError::Empty)?;
     let mut made = finish(work, polygons);
@@ -514,7 +545,10 @@ fn surface_of(polygons: &Polygons, ground: &Ground) -> Result<(SurfaceMesh, Vec<
         // Two faces side by side twice must not both be divided between the same
         // corners.
         let free = [key(own[0], own[2]), key(own[1], own[3])].map(|edge| !edges.contains(&edge));
+        // Where nothing changed the surface stays exactly as it was.
+        let still = |v: &u32| polygons.still.get(*v as usize) == Some(&true);
         let first = match free {
+            [true, _] if own.iter().all(still) => true,
             [true, true] => bend([0, 1, 2, 3]) >= bend([1, 2, 3, 0]),
             [first, _] => first,
         };

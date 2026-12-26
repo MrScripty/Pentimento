@@ -66,13 +66,14 @@ pub(super) fn by_bends(
     Some(normalized(base, wanted))
 }
 
-/// Sizes for faces that stay within a distance of the original, as far as its bends tell.
+/// Sizes for faces that stay within a distance of the original, as far as its bends tell,
+/// and the largest that any may get.
 pub(super) fn by_distance(
     base: &Base,
     distance: f32,
     settings: &FlowSettings,
     guides: &[GuideCurve],
-) -> Vec<f32> {
+) -> (Vec<f32>, f32) {
     // The middle of a face with the side `s` lies `bend * s * s / 4` off a ball.
     let needed = |bend: f32| 2.0 * (distance / bend.max(1e-6)).sqrt();
     let bends = base.bends.iter().map(|bend| bend.most);
@@ -85,7 +86,7 @@ pub(super) fn by_distance(
         }
     }
     limit_at_guides(base, guides, &mut wanted);
-    graded(base, wanted)
+    (graded(base, wanted), most)
 }
 
 /// The largest faces beside others of the size `least`. No face reaches over a large part
@@ -96,25 +97,28 @@ fn largest(base: &Base, least: f32, settings: &FlowSettings) -> f32 {
     (least * settings.largest.max(1.0)).min(whole.max(least))
 }
 
-/// Change sizes after a try: `error` is the distance found around each vertex.
+/// Change sizes after a try: `error` is the distance found around each vertex. With
+/// `loosen` faces may also get larger, up to `most`, where that leaves room.
 pub(super) fn corrected(
     base: &Base,
     sizes: &[f32],
     errors: &[f32],
     distance: f32,
-    settings: &FlowSettings,
+    loosen: bool,
+    most: f32,
 ) -> Vec<f32> {
     let changed = sizes.iter().zip(errors).map(|(size, error)| {
-        let change = (0.75 * distance / error.max(1e-9)).sqrt();
-        size * change.clamp(0.4, 1.25)
+        let room = 0.7 * distance / error.max(1e-9);
+        let change = match room {
+            // Where the shape turns within a face the distance shrinks only as fast as
+            // the face, not with its square as on a ball.
+            room if room < 0.82 => room.powf(0.8).max(0.3),
+            room if loosen => room.sqrt().min(1.3),
+            _ => 1.0,
+        };
+        (size * change).min(most)
     });
-    let changed: Vec<f32> = changed.collect();
-    let least = changed.iter().copied().fold(f32::MAX, f32::min);
-    let most = largest(base, least, settings);
-    graded(
-        base,
-        changed.into_iter().map(|size| size.min(most)).collect(),
-    )
+    graded(base, changed.collect())
 }
 
 /// By vertex the share of the usual size where faces shall be smaller, or -1 on a sharp

@@ -2,6 +2,7 @@ use super::original::area;
 use super::*;
 use crate::{ChunkConfig, validate_sculpt_surface};
 use bevy::prelude::{Cuboid, Cylinder, Mesh, MeshBuilder, Meshable, Plane3d, Sphere, Torus};
+use glam::Vec3Swizzles;
 use std::collections::HashMap;
 
 fn import(mesh: impl Into<Mesh>) -> ChunkedMesh {
@@ -245,7 +246,7 @@ fn edges_run_along_a_guide() {
         if distance > size * 1.5 {
             continue;
         }
-        let along = (b - a).normalize().dot(way).abs();
+        let along = (b - a).normalize().dot(way).abs().min(1.0);
         let angle = along.acos().min(along.asin()).to_degrees();
         sum += angle;
         count += 1;
