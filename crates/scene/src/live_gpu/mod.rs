@@ -6,6 +6,7 @@
 //! trouble with it, only the processor works.
 
 mod card;
+mod pace;
 mod rays;
 #[cfg(all(test, feature = "selection"))]
 mod tests;
