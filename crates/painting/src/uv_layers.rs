@@ -6,11 +6,13 @@ pub use crate::blend::{LayerBlend as UvBlendMode, blend_over as uv_blend_over, o
 use crate::lent::{Lent, Loan};
 use crate::live_layer::{LiveLayer, LivePlanes, recycle_shading};
 use crate::material;
+use crate::plane::{Plane, Resting};
 use crate::procedural::Region;
 use crate::relief::{self, HeightPaint, Heights};
 use crate::shading::{self, Shades, Shading, Spread};
 use crate::spare::Spare;
 use crate::stroke_paint::{ChangedBlock, StrokePaint, StrokeStyle};
+use crate::surface::CpuSurface;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,43 +71,23 @@ pub struct UvLayerMeta {
 pub struct UvLayerDocument {
     pub meta: UvLayerMeta,
     /// Left out by [`UvLayersDocument::recipes`] for a layer that a material fills.
-    #[serde(
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        with = "crate::pixel_codec"
-    )]
-    pub pixels: Vec<[f32; 4]>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::pixel_codec::optional"
-    )]
-    pub mask: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Plane::is_empty")]
+    pub pixels: Plane<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Plane<f32>>,
     /// Painted roughness and metalness; see [`crate::material`].
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::pixel_codec::optional"
-    )]
-    pub material: Option<Vec<[f32; 4]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<Plane<[f32; 4]>>,
     /// Painted height, a length in the object's units; see [`crate::relief`].
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::pixel_codec::optional"
-    )]
-    pub height: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<Plane<f32>>,
     /// What fills the layer or its mask by itself. The planes it fills lie among
     /// the others and are never edited by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveLayer>,
     /// Where the live part lets the layer show, once it is worked out.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::pixel_codec::optional"
-    )]
-    pub live_mask: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_mask: Option<Plane<f32>>,
     /// Light below the surface and the like; see [`crate::shading`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shading: Option<Shading>,
@@ -175,25 +157,47 @@ struct Cover<'a> {
     working: Option<&'a [[f32; 4]]>,
     live: Option<&'a [f32]>,
 }
+/// A plane of a layer, or the numbers that it gets next. Planes that rest are opened only
+/// for those who need them.
+#[derive(Clone, Copy)]
+enum Source<'a, T> {
+    Plane(&'a Plane<T>),
+    Next(&'a [T]),
+}
+impl<'a, T: bytemuck::Pod + Send + Sync> Source<'a, T> {
+    fn get(self) -> &'a [T] {
+        match self {
+            Self::Plane(plane) => plane,
+            Self::Next(numbers) => numbers,
+        }
+    }
+    fn len(self) -> usize {
+        match self {
+            Self::Plane(plane) => plane.len(),
+            Self::Next(numbers) => numbers.len(),
+        }
+    }
+}
 /// The parts of a layer that decide what it shows.
 #[derive(Clone, Copy)]
 struct Shown<'a> {
     meta: &'a UvLayerMeta,
-    pixels: &'a [[f32; 4]],
-    material: Option<&'a [[f32; 4]]>,
-    height: Option<&'a [f32]>,
-    mask: Option<&'a [f32]>,
-    live_mask: Option<&'a [f32]>,
+    pixels: Source<'a, [f32; 4]>,
+    material: Option<Source<'a, [f32; 4]>>,
+    height: Option<Source<'a, f32>>,
+    mask: Option<Source<'a, f32>>,
+    live_mask: Option<Source<'a, f32>>,
     shading: Option<&'a Shading>,
-    /// Nothing holds back what fills the layer.
-    everywhere: bool,
+    /// What fills the layer. Whether it shows everywhere takes a while to find out, and
+    /// few ask.
+    live: Option<&'a LiveLayer>,
 }
 impl<'a> Shown<'a> {
     fn cover(&self, working: Option<&'a [[f32; 4]]>) -> Cover<'a> {
         Cover {
-            painted: self.mask,
+            painted: self.mask.map(Source::get),
             working,
-            live: self.live_mask,
+            live: self.live_mask.map(Source::get),
         }
     }
 }
@@ -331,11 +335,11 @@ impl UvLayerDocument {
     }
     /// The layer without what follows from `live` and everything around the layer.
     fn recipe(&self) -> Self {
-        let own = |plane: &Option<Vec<f32>>| plane.clone().filter(|_| !self.is_filled());
+        let own = |plane: &Option<Plane<f32>>| plane.clone().filter(|_| !self.is_filled());
         Self {
             meta: self.meta.clone(),
             pixels: match self.is_filled() {
-                true => Vec::new(),
+                true => Plane::default(),
                 false => self.pixels.clone(),
             },
             mask: self.mask.clone(),
@@ -352,55 +356,50 @@ impl UvLayerDocument {
     }
     /// The painted mask as far as it holds the layer back by itself. A live mask made
     /// with the painted one already holds it.
-    fn own_mask(&self, holds: bool) -> Option<&[f32]> {
+    fn own_mask(&self, holds: bool) -> Option<&Plane<f32>> {
         self.mask
-            .as_deref()
+            .as_ref()
             .filter(|_| self.meta.mask_enabled && !holds)
     }
     fn shown(&self) -> Shown<'_> {
-        let live = self.live_mask.as_deref();
+        let live = self.live_mask.as_ref().map(Source::Plane);
         let holds = live.is_some() && self.live.as_ref().is_some_and(LiveLayer::masks_by_paint);
         Shown {
             meta: &self.meta,
-            pixels: &self.pixels,
-            material: self.material.as_deref(),
-            height: self.height.as_deref(),
-            mask: self.own_mask(holds),
+            pixels: Source::Plane(&self.pixels),
+            material: self.material.as_ref().map(Source::Plane),
+            height: self.height.as_ref().map(Source::Plane),
+            mask: self.own_mask(holds).map(Source::Plane),
             live_mask: live,
             shading: self.shading.as_ref(),
-            everywhere: self.shows_everywhere(self.live.as_ref()),
+            live: self.live.as_ref(),
         }
     }
-    /// Only of interest for a layer that has shading, which can do without a texture
-    /// if the layer shows everywhere.
-    fn shows_everywhere(&self, live: Option<&LiveLayer>) -> bool {
-        self.shading.is_some() && live.is_none_or(LiveLayer::shows_everywhere)
-    }
     /// The same with planes that were worked out for `live`, but not laid yet.
-    fn shown_with<'a>(&'a self, live: &LiveLayer, planes: &'a LivePlanes) -> Shown<'a> {
+    fn shown_with<'a>(&'a self, live: &'a LiveLayer, planes: &'a LivePlanes) -> Shown<'a> {
         let (now, kept) = (self.shown(), planes.kept);
         let filled = live.graph.is_some();
         Shown {
             meta: now.meta,
-            pixels: planes.pixels.as_deref().unwrap_or(now.pixels),
+            pixels: planes.pixels.as_deref().map_or(now.pixels, Source::Next),
             material: match filled && !kept.material {
-                true => planes.material.as_deref(),
+                true => planes.material.as_deref().map(Source::Next),
                 false => now.material,
             },
             height: match filled && !kept.height {
-                true => planes.height.as_deref(),
+                true => planes.height.as_deref().map(Source::Next),
                 false => now.height,
             },
-            mask: self.own_mask(live.masks_by_paint()),
+            mask: self.own_mask(live.masks_by_paint()).map(Source::Plane),
             live_mask: match kept.mask {
                 true => now.live_mask,
-                false => Some(&planes.mask),
+                false => Some(Source::Next(&planes.mask)),
             },
             shading: match filled && !kept.shading {
                 true => planes.shading.as_ref(),
                 false => now.shading,
             },
-            everywhere: live.shows_everywhere(),
+            live: Some(live),
         }
     }
     fn cover(&self) -> Cover<'_> {
@@ -428,7 +427,7 @@ impl UvLayerDocument {
     }
     pub fn working_pixels(&self) -> Vec<[f32; 4]> {
         match self.meta.paint_target {
-            UvPaintTarget::Color => self.pixels.clone(),
+            UvPaintTarget::Color => self.pixels.to_vec(),
             UvPaintTarget::Mask => self
                 .mask
                 .as_ref()
@@ -444,6 +443,33 @@ impl UvLayerDocument {
             (Some(mask), UvPaintTarget::Mask) => [mask[i], mask[i], mask[i], 1.],
             _ => self.pixels[i],
         }
+    }
+    /// Whether a surface that brushes work on holds this layer, or its mask.
+    pub fn is_on(&self, surface: &CpuSurface) -> bool {
+        let Some(plane) = surface.plane() else {
+            return self.apart().working_matches(surface.pixels());
+        };
+        let is_color = self.meta.paint_target == UvPaintTarget::Color;
+        is_color && plane.shares(&self.pixels) || self.apart().working_matches(&plane.apart())
+    }
+    /// See [`Plane::apart`].
+    fn apart(&self) -> Self {
+        let mut layer = self.clone();
+        layer.pixels = layer.pixels.apart();
+        layer.material.iter_mut().for_each(|p| *p = p.apart());
+        let values = [&mut layer.mask, &mut layer.height, &mut layer.live_mask];
+        let shading = layer.shading.iter_mut().flat_map(Shading::planes_mut);
+        for plane in values.into_iter().flatten().chain(shading) {
+            *plane = plane.apart();
+        }
+        layer
+    }
+    /// Let such a surface show the layer. Nothing is copied before one of them changes.
+    pub fn show_on(&self, surface: &mut CpuSurface) {
+        surface.show(match (&self.mask, self.meta.paint_target) {
+            (Some(_), UvPaintTarget::Mask) => self.working_pixels().into(),
+            _ => self.pixels.clone(),
+        });
     }
     pub fn working_matches(&self, pixels: &[[f32; 4]]) -> bool {
         match self.meta.paint_target {
@@ -488,17 +514,23 @@ fn composite_layer(layer: &UvLayerDocument, blend: UvBlendMode, output: &mut [[f
         return;
     }
     let cover = layer.cover();
-    for (i, (dst, src)) in output.iter_mut().zip(&layer.pixels).enumerate() {
+    for (i, (dst, src)) in output.iter_mut().zip(&*layer.pixels).enumerate() {
         let scale = cover.at(i);
         let source = src.map(|v| v * scale).map(|v| v * layer.meta.opacity);
         *dst = uv_blend_over(source, *dst, blend);
     }
 }
-fn valid_mask(mask: &[f32], count: usize) -> bool {
-    mask.len() == count
-        && mask
-            .iter()
-            .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+/// Whether a plane has this many texels, and all of them pass.
+fn holds<T: bytemuck::Pod + Send + Sync>(
+    plane: &Plane<T>,
+    count: usize,
+    valid: impl Fn(&[T]) -> bool + Sync,
+) -> bool {
+    plane.len() == count && plane.all(valid)
+}
+fn valid_mask(mask: &Plane<f32>, count: usize) -> bool {
+    let valid = |v: &f32| v.is_finite() && (0.0..=1.0).contains(v);
+    holds(mask, count, |mask| mask.iter().all(valid))
 }
 impl UvLayersDocument {
     pub fn validate(&self) -> Result<(), String> {
@@ -553,17 +585,17 @@ impl UvLayersDocument {
                 || l.meta.name.len() > 256
                 || !l.meta.opacity.is_finite()
                 || !(0.0..=1.0).contains(&l.meta.opacity)
-                || !(is_recipe || valid_uv_pixels(&l.pixels, count))
+                || !(is_recipe || holds(&l.pixels, count, |p| valid_uv_pixels(p, p.len())))
                 || l.mask.as_ref().is_some_and(|m| !valid_mask(m, count))
                 || l.live_mask
                     .as_ref()
                     .is_some_and(|m| l.live.is_none() || !valid_mask(m, count))
                 || l.material
                     .as_ref()
-                    .is_some_and(|m| m.len() != count || !material::is_valid(m))
+                    .is_some_and(|m| !holds(m, count, material::is_valid))
                 || l.height
                     .as_ref()
-                    .is_some_and(|h| h.len() != count || !relief::is_valid(h))
+                    .is_some_and(|h| !holds(h, count, relief::is_valid))
                 || l.shading.as_ref().is_some_and(|s| !s.is_valid(count))
                 || (l.meta.mask_enabled && l.mask.is_none())
                 || (l.meta.paint_target == UvPaintTarget::Mask
@@ -627,12 +659,64 @@ impl UvLayersDocument {
     pub fn make_room(&mut self) {
         let count = self.width as usize * self.height as usize;
         for layer in self.layers.iter_mut().filter(|l| l.is_recipe()) {
-            layer.pixels = vec![[0.0; 4]; count];
+            layer.pixels = Plane::even([0.0; 4], count);
+        }
+    }
+    /// Everything that can rest.
+    fn planes(&self) -> impl Iterator<Item = &dyn Resting> {
+        self.layers.iter().flat_map(|l| {
+            let color = [Some(&l.pixels), l.material.as_ref()].into_iter().flatten();
+            let values = [&l.mask, &l.height, &l.live_mask].into_iter().flatten();
+            let shading = l.shading.iter().flat_map(Shading::held);
+            let color = color.map(|p| p as &dyn Resting);
+            color.chain(values.chain(shading).map(|p| p as &dyn Resting))
+        })
+    }
+    /// These layers for a look that leaves those resting that rest. See [`Plane::apart`].
+    pub fn apart(&self) -> Self {
+        Self {
+            compositor: self.compositor.clone(),
+            layers: self.layers.iter().map(UvLayerDocument::apart).collect(),
+            ..*self
+        }
+    }
+    /// Bytes in memory for the numbers of all layers.
+    pub fn held(&self) -> usize {
+        self.planes().map(Resting::held).sum()
+    }
+    /// Whether the numbers of some layer lie open.
+    pub fn is_open(&self) -> bool {
+        self.planes().any(Resting::is_open)
+    }
+    /// Make the small form of all numbers that lie open. Any thread can do that for a
+    /// copy of the layers.
+    pub fn pack(&self) {
+        self.planes().for_each(Resting::pack);
+    }
+    /// Open all numbers, so that nobody has to wait for them later.
+    pub fn open(&self) {
+        self.planes().for_each(Resting::open);
+    }
+    /// Keep only the small form where there is one. Looking at a layer opens it again.
+    pub fn rest(&mut self) {
+        for layer in &mut self.layers {
+            layer.pixels.rest();
+            layer.material.iter_mut().for_each(|p| _ = p.rest());
+            let values = [&mut layer.mask, &mut layer.height, &mut layer.live_mask];
+            let shading = layer.shading.iter_mut().flat_map(Shading::planes_mut);
+            for plane in values.into_iter().flatten().chain(shading) {
+                plane.rest();
+            }
         }
     }
     /// Whether any layer has painted roughness or metalness.
     pub fn has_material(&self) -> bool {
         self.layers.iter().any(|l| l.material.is_some())
+    }
+    /// Whether any layer that shows has shading.
+    pub fn has_shading(&self) -> bool {
+        let shows = |l: &UvLayerDocument| l.visible_shading().is_some() && l.meta.opacity > 0.;
+        self.layers.iter().any(shows)
     }
     /// Whether any layer has painted height.
     pub fn has_height(&self) -> bool {
@@ -654,7 +738,7 @@ impl UvLayersDocument {
     pub fn stack_with<'a>(
         &'a self,
         id: u32,
-        live: &LiveLayer,
+        live: &'a LiveLayer,
         planes: &'a LivePlanes,
     ) -> Option<Stack<'a>> {
         let count = self.width as usize * self.height as usize;
@@ -692,7 +776,13 @@ impl UvLayersDocument {
     }
     pub fn composite_active(&self, active: Option<&[[f32; 4]]>) -> Vec<[f32; 4]> {
         let mut output = vec![[0.; 4]; self.width as usize * self.height as usize];
-        self.stack().composite_span(active, 0, &mut output);
+        let stack = self.stack();
+        let share = self.width as usize * 64;
+        let work = output.len() * stack.layers.len();
+        let threads = crate::threads::for_work(work, 1 << 16);
+        crate::threads::in_bands(threads, &mut output, share, |i, band| {
+            stack.composite_span(active, i * share, band);
+        });
         output
     }
 
@@ -786,12 +876,14 @@ impl<'a> Stack<'a> {
                 continue;
             }
             let cover = self.cover(l, active);
+            let height = l.height.map(Source::get);
+            let stroke = stroke.map(|s| (s, l.pixels.get()));
             for (dst, i) in values.iter_mut().zip(self.texels(region)) {
-                let mut own = l.height.map_or(0., |h| h[i]);
-                if let Some(stroke) = stroke {
+                let mut own = height.map_or(0., |h| h[i]);
+                if let Some((stroke, pixels)) = stroke {
                     own = if stroke.style().lays_height() {
                         let coverage = stroke.coverage(i as u32);
-                        stroke.style().height_after(own, coverage, l.pixels[i][3])
+                        stroke.style().height_after(own, coverage, pixels[i][3])
                     } else {
                         stroke.reworked_height(i as u32).unwrap_or(own)
                     };
@@ -831,12 +923,14 @@ impl<'a> Stack<'a> {
                 continue;
             }
             let cover = self.cover(l, active);
+            let material = l.material.map(Source::get);
+            let stroke = stroke.map(|s| (s, l.pixels.get()));
             for (dst, i) in output.iter_mut().zip(self.texels(region)) {
-                let mut own = l.material.map_or([0.; 4], |m| m[i]);
-                if let Some(stroke) = stroke {
+                let mut own = material.map_or([0.; 4], |m| m[i]);
+                if let Some((stroke, pixels)) = stroke {
                     let coverage = stroke.coverage(i as u32);
                     if coverage > 0. {
-                        own = stroke.style().material_after(own, coverage, l.pixels[i][3]);
+                        own = stroke.style().material_after(own, coverage, pixels[i][3]);
                     }
                 }
                 *dst = material::over(own, cover.at(i) * l.meta.opacity, *dst);
@@ -875,17 +969,14 @@ impl<'a> Stack<'a> {
         layers.any(|l| l.shading.is_some() && l.meta.visible && l.meta.opacity > 0.)
     }
     /// The shading of the whole surface over `ground`, if it is the same everywhere.
-    /// `active` is as in `composite_active`.
-    pub fn sole_shading(&self, active: Option<&'a [[f32; 4]]>, ground: Shades) -> Option<Shades> {
+    pub fn sole_shading(&self, ground: Shades) -> Option<Shades> {
         let mut out = Some(ground);
         for l in &self.layers {
             let Some(own) = l.shading.filter(|_| l.meta.visible && l.meta.opacity > 0.) else {
                 continue;
             };
-            let cover = self.cover(l, active);
-            let sole = own
-                .sole()
-                .filter(|_| cover.painted.is_none() && l.everywhere);
+            let is_whole = || l.mask.is_none() && l.live.is_none_or(LiveLayer::shows_everywhere);
+            let sole = own.sole().filter(|_| is_whole());
             out = match (sole, out) {
                 (Some(own), _) if l.meta.opacity == 1. => Some(own),
                 (Some(own), Some(mut below)) => {
@@ -900,7 +991,7 @@ impl<'a> Stack<'a> {
     /// The planes that a layer shows as its colour.
     fn colors(&self, l: &Shown<'a>, active: Option<&'a [[f32; 4]]>) -> &'a [[f32; 4]] {
         let painted = active.filter(|_| self.is_active(l, UvPaintTarget::Color));
-        painted.unwrap_or(l.pixels)
+        painted.unwrap_or_else(|| l.pixels.get())
     }
     /// See [`UvLayersDocument::painted_texel`].
     pub fn painted_texel(
@@ -1009,9 +1100,8 @@ impl Layout {
 #[derive(Default)]
 struct PixelChange {
     id: u32,
-    /// No pixels at all stands for a clear layer, which needs no storage.
-    before: Option<Vec<[f32; 4]>>,
-    after: Option<Vec<[f32; 4]>>,
+    before: Option<Plane<[f32; 4]>>,
+    after: Option<Plane<[f32; 4]>>,
     /// Absent if the layer keeps the mask, material or height it has.
     mask: Option<Swap<f32>>,
     material: Option<Swap<[f32; 4]>>,
@@ -1023,11 +1113,17 @@ struct PixelChange {
 }
 /// A plane of a layer that comes, goes or is replaced as a whole.
 struct Swap<T> {
-    before: Option<Vec<T>>,
-    after: Option<Vec<T>>,
+    before: Option<Plane<T>>,
+    after: Option<Plane<T>>,
 }
-impl<T: Clone> Swap<T> {
-    fn side(&self, redo: bool) -> Option<Vec<T>> {
+/// Memory that an undo step needs for a plane. One that is the same everywhere takes
+/// none.
+fn kept<T: bytemuck::Pod + Send + Sync>(plane: &Option<Plane<T>>) -> usize {
+    let plane = plane.as_ref().filter(|plane| plane.known_even().is_none());
+    plane.map_or(0, |plane| plane.len() * size_of::<T>())
+}
+impl<T: bytemuck::Pod + Send + Sync> Swap<T> {
+    fn side(&self, redo: bool) -> Option<Plane<T>> {
         if redo {
             self.after.clone()
         } else {
@@ -1035,8 +1131,7 @@ impl<T: Clone> Swap<T> {
         }
     }
     fn bytes(&self) -> usize {
-        let samples = |v: &Option<Vec<T>>| v.as_ref().map_or(0, Vec::len);
-        (samples(&self.before) + samples(&self.after)) * size_of::<T>()
+        kept(&self.before) + kept(&self.after)
     }
 }
 impl PixelChange {
@@ -1067,8 +1162,8 @@ impl PixelChange {
         }
     }
     fn bytes(&self) -> usize {
-        self.before.as_ref().map_or(0, |v| v.len() * 16)
-            + self.after.as_ref().map_or(0, |v| v.len() * 16)
+        kept(&self.before)
+            + kept(&self.after)
             + self.mask.as_ref().map_or(0, Swap::bytes)
             + self.material.as_ref().map_or(0, Swap::bytes)
             + self.height.as_ref().map_or(0, Swap::bytes)
@@ -1263,7 +1358,9 @@ impl Stroke {
                 layer.material = None;
             } else {
                 let count = layer.pixels.len();
-                let plane = layer.material.get_or_insert_with(|| vec![[0.; 4]; count]);
+                let plane = layer
+                    .material
+                    .get_or_insert_with(|| Plane::even([0.; 4], count));
                 delta.apply(plane, redo);
             }
         }
@@ -1272,7 +1369,7 @@ impl Stroke {
                 layer.height = None;
             } else {
                 let count = layer.pixels.len();
-                let plane = layer.height.get_or_insert_with(|| vec![0.; count]);
+                let plane = layer.height.get_or_insert_with(|| Plane::even(0., count));
                 delta.apply(plane, redo);
             }
         }
@@ -1319,7 +1416,7 @@ impl Stamps {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerHeight {
     id: u32,
-    height: Option<Vec<f32>>,
+    height: Option<Plane<f32>>,
     /// Whether the material of a live layer gives height, if that differs.
     lays: Option<bool>,
 }
@@ -1364,7 +1461,7 @@ impl UvLayers {
                     mask_enabled: false,
                     paint_target: UvPaintTarget::Color,
                 },
-                pixels: vec![[0.; 4]; width as usize * height as usize],
+                pixels: Plane::even([0.; 4], width as usize * height as usize),
                 mask: None,
                 material: None,
                 height: None,
@@ -1390,6 +1487,25 @@ impl UvLayers {
     }
     pub fn document(&self) -> &UvLayersDocument {
         &self.document
+    }
+    /// Keep only the small form of the numbers where [`UvLayersDocument::pack`] made it.
+    /// This changes nothing that anybody can see.
+    pub fn rest(&mut self) {
+        if self.document.is_open() {
+            self.document.quietly().rest();
+        }
+    }
+    /// What a surface for brushes has to show in place of the active layer. `None` if it
+    /// holds the very same numbers.
+    pub fn at_work<'a>(&self, surface: &'a CpuSurface) -> Option<&'a [[f32; 4]]> {
+        let active = self.active();
+        let is_same = active.meta.paint_target == UvPaintTarget::Color
+            && surface.plane().is_some_and(|p| p.shares(&active.pixels));
+        (!is_same).then(|| surface.pixels())
+    }
+    /// Another pair of numbers after each change of the layers.
+    pub fn changes(&self) -> [u64; 2] {
+        [self.loaded, self.document.changes()]
     }
     /// The document for another thread, until its next change.
     pub fn lend(&self) -> Loan<UvLayersDocument> {
@@ -1473,7 +1589,10 @@ impl UvLayers {
         if layer.is_filled() {
             match planes.pixels {
                 Some(pixels) if whole => {
-                    spare.keep_color(std::mem::replace(&mut layer.pixels, pixels));
+                    let old = std::mem::replace(&mut layer.pixels, pixels.into());
+                    old.into_spare()
+                        .into_iter()
+                        .for_each(|p| spare.keep_color(p));
                 }
                 Some(pixels) => lay_region(&mut layer.pixels, width, planes.region, &pixels),
                 None => {}
@@ -1554,7 +1673,7 @@ impl UvLayers {
     /// Swap the height of layers with what is kept elsewhere. Layers that are gone stay
     /// out of it. An error if the layers have another size since.
     pub fn exchange_height(&mut self, heights: &mut [LayerHeight]) -> Result<(), String> {
-        let texels = self.document.width as usize * self.document.height as usize;
+        let texels = self.texels();
         let mut planes = heights.iter().filter_map(|kept| kept.height.as_ref());
         if planes.any(|plane| plane.len() != texels) {
             return Err("The size of its texture changed since.".into());
@@ -1724,14 +1843,9 @@ impl UvLayers {
                     Some(sides) => sides[usize::from(redo)].clone(),
                     None => old_layer.as_mut().and_then(|l| l.shading.take()),
                 };
-                let data = if let Some(p) = replacement {
-                    if p.is_empty() {
-                        vec![[0.; 4]; self.document.width as usize * self.document.height as usize]
-                    } else {
-                        p.clone()
-                    }
-                } else {
-                    old_layer.unwrap().pixels
+                let data = match replacement {
+                    Some(pixels) => pixels.clone(),
+                    None => old_layer.unwrap().pixels,
                 };
                 UvLayerDocument {
                     meta: m.clone(),
@@ -1830,7 +1944,7 @@ impl UvLayers {
                 allocated = Some(id);
                 pixels.push(PixelChange {
                     id,
-                    after: Some(Vec::new()),
+                    after: Some(Plane::even([0.; 4], self.texels())),
                     live: filled.map(|live| [None, Some(live)]),
                     ..Default::default()
                 });
@@ -1872,6 +1986,7 @@ impl UvLayers {
                 let mask: Vec<f32> = (0..layer.pixels.len()).map(|i| cover.at(i)).collect();
                 // A material that shows everywhere leaves no mask behind.
                 let mask = Some(mask).filter(|m| layer.mask.is_some() || m.iter().any(|v| *v < 1.));
+                let mask = mask.map(Plane::from);
                 if mask.is_some() {
                     after.metas[i].mask_enabled = true;
                 }
@@ -2018,7 +2133,7 @@ impl UvLayers {
                             continue;
                         };
                         let cover = layer.cover();
-                        for (i, (dst, src)) in output.iter_mut().zip(plane).enumerate() {
+                        for (i, (dst, src)) in output.iter_mut().zip(&**plane).enumerate() {
                             let scale = cover.at(i) * layer.meta.opacity;
                             *dst = material::over(*src, scale, *dst);
                         }
@@ -2033,7 +2148,7 @@ impl UvLayers {
                             continue;
                         };
                         let cover = layer.cover();
-                        for (i, (dst, src)) in output.iter_mut().zip(plane).enumerate() {
+                        for (i, (dst, src)) in output.iter_mut().zip(&**plane).enumerate() {
                             let sum = *dst + src * cover.at(i) * layer.meta.opacity;
                             *dst = relief::valid_height(sum);
                         }
@@ -2067,14 +2182,14 @@ impl UvLayers {
                 }
                 pixels.push(PixelChange {
                     id: merged,
-                    after: Some(output),
+                    after: Some(output.into()),
                     material: material.map(|after| Swap {
                         before: None,
-                        after: Some(after),
+                        after: Some(after.into()),
                     }),
                     height: height.map(|after| Swap {
                         before: None,
-                        after: Some(after),
+                        after: Some(after.into()),
                     }),
                     shading: shading.map(|after| [None, Some(after)]),
                     ..Default::default()
@@ -2106,7 +2221,7 @@ impl UvLayers {
                     id,
                     mask: Some(Swap {
                         before: None,
-                        after: Some(vec![1.; count]),
+                        after: Some(Plane::even(1., count)),
                     }),
                     ..Default::default()
                 });
@@ -2133,7 +2248,7 @@ impl UvLayers {
                     id,
                     mask: Some(Swap {
                         before: layer.mask.clone(),
-                        after: Some(mask),
+                        after: Some(mask.into()),
                     }),
                     ..Default::default()
                 });
@@ -2215,10 +2330,12 @@ impl UvLayers {
         self.record(change)?;
         Ok(true)
     }
+    fn texels(&self) -> usize {
+        self.document.width as usize * self.document.height as usize
+    }
     /// Refuse more planes than there is room for, with so many numbers for each texel.
     fn check_more(&self, channels: usize) -> Result<(), String> {
-        let texels = self.document.width as usize * self.document.height as usize;
-        let more = texels.saturating_mul(channels);
+        let more = self.texels().saturating_mul(channels);
         self.limits
             .check_room(self.document.value_count().saturating_add(more))
     }
@@ -2500,7 +2617,7 @@ impl UvLayers {
             }));
         }
         if style.color {
-            let mut work = layer.pixels.clone();
+            let mut work = layer.pixels.to_vec();
             change(&mut work, self.document.width, self.document.height);
             let locked = layer.meta.alpha_lock.then_some(&layer.pixels[..]);
             crate::pixel_filter::keep_valid(&mut work, locked);
@@ -2527,9 +2644,9 @@ impl UvLayers {
             ..Default::default()
         })?;
         let layer = self.active();
-        let flat = || vec![0.; layer.pixels.len()];
+        let flat = || Plane::even(0., layer.pixels.len());
         let before = layer.height.clone().unwrap_or_else(flat);
-        let mut after = before.clone();
+        let mut after = before.to_vec();
         change(&mut after, layer);
         for h in &mut after {
             *h = relief::valid_height(*h);
@@ -2675,8 +2792,8 @@ fn lay_region<T: Copy>(plane: &mut [T], width: u32, (x, y, w, _): Region, part: 
 }
 /// The same for a plane that may be missing, or not wanted any more. Returns the one
 /// that was replaced.
-fn lay_plane<T: bytemuck::Pod>(
-    plane: &mut Option<Vec<T>>,
+fn lay_plane<T: bytemuck::Pod + Send + Sync>(
+    plane: &mut Option<Plane<T>>,
     part: Option<Vec<T>>,
     width: u32,
     region: Region,
@@ -2684,11 +2801,13 @@ fn lay_plane<T: bytemuck::Pod>(
 ) -> Vec<T> {
     match part {
         Some(part) if part.len() < count => {
-            let plane = plane.get_or_insert_with(|| vec![T::zeroed(); count]);
+            let plane = plane.get_or_insert_with(|| Plane::even(T::zeroed(), count));
             lay_region(plane, width, region, &part);
             Vec::new()
         }
-        whole => std::mem::replace(plane, whole).unwrap_or_default(),
+        whole => std::mem::replace(plane, whole.map(Plane::from))
+            .and_then(Plane::into_spare)
+            .unwrap_or_default(),
     }
 }
 
@@ -2955,7 +3074,7 @@ mod tests {
         l.paint(0, vec![[0.25, 0., 0., 0.5]; 4]).unwrap();
         l.exchange(false);
         let redo = l.redo_count();
-        assert!(!l.paint(0, l.active().pixels.clone()).unwrap());
+        assert!(!l.paint(0, l.active().pixels.to_vec()).unwrap());
         assert!(l.paint(0, vec![[f32::NAN; 4]; 4]).is_err());
         assert!(l.edit(UvLayerOp::Opacity(0, f32::INFINITY)).is_err());
         assert_eq!(l.redo_count(), redo);
@@ -3118,7 +3237,8 @@ mod mask_tests {
     #[test]
     fn mask_untouched_bits_noops_erase_and_rejection_preserve_redo() {
         let mut d = masked().document().clone();
-        d.layers[0].mask = Some(vec![-0., f32::from_bits(1), f32::from_bits(0x3eaaaaab), 1.]);
+        d.layers[0].mask =
+            Some(vec![-0., f32::from_bits(1), f32::from_bits(0x3eaaaaab), 1.].into());
         let mut l = UvLayers::restore(d).unwrap();
         let before = l.active().mask.clone().unwrap();
         let mut pixels = l.active().working_pixels();
@@ -3162,7 +3282,7 @@ mod mask_tests {
         }
         assert_eq!(l.active().pixels, raw);
         assert!(l.exchange(false));
-        assert_eq!(l.active().mask, Some(vec![0.25; 4]));
+        assert_eq!(l.active().mask, Some(vec![0.25; 4].into()));
     }
     #[test]
     fn mask_lifecycle_selection_and_scalar_history_are_atomic() {
@@ -3187,7 +3307,7 @@ mod mask_tests {
         assert!(l.exchange(true));
         assert_eq!(l.document(), &painted);
         l.edit(UvLayerOp::Duplicate(0)).unwrap();
-        assert_eq!(l.active().mask, Some(vec![0.3; 4]));
+        assert_eq!(l.active().mask, Some(vec![0.3; 4].into()));
         l.edit(UvLayerOp::Delete(1)).unwrap();
         assert!(l.exchange(false));
         assert_eq!(l.active().meta.id, 1);
@@ -3198,7 +3318,7 @@ mod mask_tests {
         assert!(l.exchange(false));
         assert_eq!(l.document(), &before);
         l.edit(UvLayerOp::MaskEnabled(1, false)).unwrap();
-        assert_eq!(l.active().mask, Some(vec![0.3; 4]));
+        assert_eq!(l.active().mask, Some(vec![0.3; 4].into()));
         assert_eq!(l.active().meta.paint_target, UvPaintTarget::Color);
         assert!(
             l.edit(UvLayerOp::PaintTarget(1, UvPaintTarget::Mask))
@@ -3233,13 +3353,7 @@ mod mask_tests {
             let mut bad = good.clone();
             match kind {
                 0 => bad.compositor = UV_BLEND_COMPOSITOR.into(),
-                1 => bad.layers[0]
-                    .mask
-                    .as_mut()
-                    .unwrap()
-                    .pop()
-                    .map(|_| ())
-                    .unwrap(),
+                1 => bad.layers[0].mask = Some(vec![1.; 3].into()),
                 2 => bad.layers[0].mask.as_mut().unwrap()[0] = f32::NAN,
                 3 => bad.layers[0].mask.as_mut().unwrap()[0] = 1.1,
                 4 => bad.layers[0].mask = None,
@@ -3253,7 +3367,7 @@ mod mask_tests {
         let (width, height) = (1024usize, 1024);
         let mut l = UvLayers::new(width as u32, height as u32).unwrap();
         for stroke in 0..100 {
-            let mut pixels = l.active().pixels.clone();
+            let mut pixels = l.active().pixels.to_vec();
             for y in 0..40 {
                 for x in 0..40 {
                     pixels[(y + stroke * 9) * width + x + stroke] =
@@ -3557,7 +3671,7 @@ mod mask_tests {
             .unwrap();
         l.edit_pixels(|p, _, _| p[1] = [0.25, 0.25, 0.25, 1.])
             .unwrap();
-        assert_eq!(l.active().mask, Some(vec![1., 0.25]));
+        assert_eq!(l.active().mask, Some(vec![1., 0.25].into()));
     }
     #[test]
     fn the_largest_texture_holds_several_full_layers_and_can_undo_merging_them() {

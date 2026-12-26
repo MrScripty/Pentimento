@@ -7,6 +7,7 @@
 
 use glam::Vec2;
 
+use crate::plane::Plane;
 use crate::tiles::TiledSurface;
 use crate::types::{BlendMode, MeshHit, MeshStorageMode};
 
@@ -108,15 +109,24 @@ impl UvAtlasTarget {
         if pixels.len() != self.surface.surface().pixel_count() {
             return false;
         }
-        for (index, &pixel) in pixels.iter().enumerate() {
-            let x = index as u32 % self.resolution.0;
-            let y = index as u32 / self.resolution.0;
-            if self.surface.surface().get_pixel(x, y) != Some(pixel) {
-                self.surface.surface_mut().set_pixel(x, y, pixel);
-                self.surface.mark_dirty(x, y);
+        let (across, tile) = (self.resolution.0.max(1) as usize, self.surface.tile_size());
+        for (y, row) in pixels.chunks_exact(across).enumerate() {
+            for (part, new) in row.chunks(tile as usize).enumerate() {
+                let start = y * across + part * tile as usize;
+                let place = start..start + new.len();
+                if self.surface.surface().pixels()[place.clone()] != *new {
+                    self.surface.surface_mut().pixels_mut()[place].copy_from_slice(new);
+                    self.surface.mark_dirty(part as u32 * tile, y as u32);
+                }
             }
         }
         true
+    }
+
+    /// Whether nothing was ever put here since it was made or cleared.
+    pub fn is_blank(&self) -> bool {
+        let shown = self.surface.surface().plane();
+        shown.and_then(Plane::known_even) == Some([0.0; 4])
     }
 
     /// Replace single texels by atlas index, marking only real changes.

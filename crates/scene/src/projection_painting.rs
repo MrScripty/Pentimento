@@ -163,7 +163,7 @@ impl ProjectionTargets {
                 .or_default()
                 .insert(entity, Arc::new(pixels));
         }
-        self.composite_layers();
+        self.composite_entity(entity);
     }
     pub fn get_or_create(&mut self, entity: Entity, resolution: (u32, u32)) -> &mut UvAtlasTarget {
         self.targets.entry(entity).or_insert_with(|| {
@@ -203,12 +203,14 @@ impl ProjectionTargets {
         let Some(target) = self.targets.get_mut(&entity) else {
             return;
         };
+        let layers = self.layers.values();
+        let mut layers = layers.filter_map(|layers| layers.get(&entity)).peekable();
+        // Most objects are never painted from a canvas.
+        if layers.peek().is_none() && target.is_blank() {
+            return;
+        }
         let mut pixels = vec![[0.0; 4]; target.surface().surface().pixel_count()];
-        for layer in self
-            .layers
-            .values()
-            .filter_map(|layers| layers.get(&entity))
-        {
+        for layer in layers {
             for (dst, src) in pixels.iter_mut().zip(layer.iter()) {
                 *dst = over(*src, *dst);
             }

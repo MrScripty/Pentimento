@@ -18,6 +18,7 @@
 use bevy::ecs::change_detection::Tick;
 use bevy::prelude::*;
 use painting::live_layer::{Kept, LiveLayer, LivePlanes};
+use painting::plane::Plane;
 use painting::procedural::{
     Filled, Has, Painted, Placement, Prints, Program, Region, SurfaceInputs, built_in_materials,
 };
@@ -542,6 +543,7 @@ impl LiveLayers {
         };
         let document = layers.document();
         let painted = document.layers.iter().find(|l| l.meta.id == layer_id);
+        // A copy shares the numbers, and the thread opens them if they rest.
         let mask = painted
             .filter(|_| layer.program.uses_painted_mask())
             .and_then(painted_mask)
@@ -570,7 +572,6 @@ impl LiveLayers {
         let mesh = meshes.get(stance.mesh);
         object.backdrop = textures.backdrop(id, key.shape, size, known, mesh);
         let lent = Arc::new(Layers::lend(layers, layer_id));
-        let active = layers.active();
         let drawing = object.backdrop.clone().map(|backdrop| Drawing {
             layer: layer_id,
             layers: lent.clone(),
@@ -581,7 +582,6 @@ impl LiveLayers {
                 relief: !(kept.height && kept.mask),
                 shading: !(kept.shading && kept.mask),
             },
-            active: active.meta.id == layer_id && active.meta.paint_target == UvPaintTarget::Color,
             device: textures.device.as_deref().cloned(),
         });
         let spare = self.spare.clone();
@@ -674,6 +674,22 @@ impl LiveLayers {
         }
     }
 
+    /// Whether something is under way on an object or about to begin.
+    pub(crate) fn is_busy(&self, id: u32) -> bool {
+        let object = self.objects.get(&id);
+        self.job.as_ref().is_some_and(|job| job.object == id)
+            || object.is_some_and(|o| {
+                let late = |l: &Layer| l.is_late() && !l.has_failed();
+                o.followed.is_some() || !o.sculpted && o.layers.values().any(late)
+            })
+    }
+    /// Forget what can be found again about an object that nobody works on.
+    pub(crate) fn forget_look(&mut self, id: u32) {
+        if let Some(object) = self.objects.get_mut(&id) {
+            object.backdrop = None;
+        }
+    }
+
     /// Give back memory that was kept for the next result, if none comes.
     fn rest(&mut self, textures: &Shown) {
         if self.job.is_some() {
@@ -708,7 +724,7 @@ impl LiveLayers {
                 if let Some(mask) = active.mask.as_ref().filter(|_| follows) {
                     object.followed = Some(Followed {
                         layer: layer_id,
-                        mask: mask.clone(),
+                        mask: mask.to_vec(),
                         late: VecDeque::new(),
                     });
                 }
@@ -722,7 +738,7 @@ impl LiveLayers {
                 continue;
             };
             let same = active.meta.id == followed.layer
-                && active.mask.as_ref().map(Vec::len) == Some(followed.mask.len());
+                && active.mask.as_ref().map(Plane::len) == Some(followed.mask.len());
             if same {
                 for region in painting.changed_regions(*id) {
                     if !followed.late.contains(&region) {
@@ -928,7 +944,7 @@ impl Work<'_> {
 }
 
 /// The hand-painted mask of a layer, if it is in use.
-fn painted_mask(layer: &UvLayerDocument) -> Option<&Vec<f32>> {
+fn painted_mask(layer: &UvLayerDocument) -> Option<&Plane<f32>> {
     layer.mask.as_ref().filter(|_| layer.meta.mask_enabled)
 }
 

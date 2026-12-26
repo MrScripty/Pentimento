@@ -7,7 +7,8 @@ use crate::project::ProjectState;
 use crate::*;
 use bevy::camera::RenderTarget;
 use bevy::render::RenderPlugin;
-use bevy::render::render_resource::TextureFormat;
+use bevy::render::render_resource::{PollType, TextureFormat};
+use bevy::render::renderer::RenderDevice;
 use pentimento_ipc::{ProjectCommand, UiToBevy};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -62,16 +63,26 @@ pub(crate) fn send(app: &mut App, command: ProjectCommand) {
     assert!(dispatch_brush_ui_command(app.world_mut(), &command));
 }
 
+/// Draw a frame as the application does: a new one begins every sixtieth of a second, and
+/// not before the card has drawn the last one. Without a screen nothing else would keep
+/// frames from piling up.
+fn frame(app: &mut App) -> Duration {
+    let from = Instant::now();
+    app.update();
+    let took = from.elapsed();
+    let device = app.world().resource::<RenderDevice>().wgpu_device().clone();
+    device.poll(PollType::wait_indefinitely()).unwrap();
+    std::thread::sleep(Duration::from_millis(16).saturating_sub(from.elapsed()));
+    took
+}
+
 /// Draw frames until `done`. Gives the time and the longest frame.
 pub(crate) fn until(app: &mut App, done: impl Fn(&mut World) -> bool) -> [Duration; 2] {
     let started = Instant::now();
     let mut longest = Duration::ZERO;
     while !done(app.world_mut()) {
-        let from = Instant::now();
-        app.update();
-        longest = longest.max(from.elapsed());
+        longest = longest.max(frame(app));
         assert!(started.elapsed().as_secs() < 900, "this never ends");
-        std::thread::sleep(Duration::from_millis(4));
     }
     [started.elapsed(), longest]
 }
@@ -131,26 +142,41 @@ fn time_and_memory_of_a_project() {
     tell(&mut app, "opened", spent);
     let mut frames = 0;
     while frames < 3 {
-        app.update();
+        frame(&mut app);
         frames += 1;
     }
     tell(&mut app, "three frames later", [Duration::ZERO; 2]);
+    if let Some(copy) = &copy {
+        save(&mut app, copy);
+    }
     let spent = until(&mut app, is_filled);
     tell(&mut app, "all materials are there", spent);
     let confirmed = |world: &mut World| !crate::live_layers::unconfirmed(world);
     let spent = until(&mut app, confirmed);
     tell(&mut app, "all are confirmed", spent);
-    if let Some(copy) = copy {
-        let path = copy.to_string_lossy().into_owned();
-        send(&mut app, ProjectCommand::SaveOver { path });
-        let spent = until(&mut app, is_idle);
-        println!("{}", app.world().resource::<ProjectState>().notice());
-        tell(&mut app, "saved", spent);
-        println!(
-            "{} bytes",
-            std::fs::metadata(&copy).map_or(0, |file| file.len())
-        );
+    let spent = until(&mut app, |world| {
+        let mut painted = world.query::<&PaintableMesh>();
+        let painting = world.resource::<MeshPaintingResource>();
+        let mode = world.resource::<PaintMode>().direct_target;
+        let chosen = mode.and_then(|entity| painted.get(world, entity).ok());
+        let chosen = chosen.map(|p| p.mesh_id);
+        let mut others = painted.iter(world).map(|p| p.mesh_id);
+        !others.any(|id| Some(id) != chosen && painting.is_awake(id))
+    });
+    tell(&mut app, "all rest", spent);
+    if let Some(copy) = &copy {
+        save(&mut app, copy);
     }
+}
+
+fn save(app: &mut App, copy: &std::path::Path) {
+    let path = copy.to_string_lossy().into_owned();
+    send(app, ProjectCommand::SaveOver { path });
+    let spent = until(app, is_idle);
+    println!("{}", app.world().resource::<ProjectState>().notice());
+    tell(app, "saved", spent);
+    let bytes = std::fs::metadata(copy).map_or(0, |file| file.len());
+    println!("{bytes} bytes");
 }
 
 /// Save a picture of the view and read it again.

@@ -287,7 +287,9 @@ impl LivePlanes {
                 Shading {
                     channels: even.map(|v| match v {
                         Some(v) => Spread::Even(v.clamp(0.0, 1.0)),
-                        None => Spread::Texels(planes.next().expect("one for each that varies")),
+                        None => {
+                            Spread::Texels(planes.next().expect("one for each that varies").into())
+                        }
                     }),
                     coverage: Spread::Even(1.0),
                 }
@@ -336,7 +338,10 @@ impl LivePlanes {
 pub(crate) fn recycle_shading(shading: Option<Shading>, spare: &Spare) {
     for channel in shading.into_iter().flat_map(|s| s.channels) {
         if let Spread::Texels(plane) = channel {
-            spare.keep_value(plane);
+            plane
+                .into_spare()
+                .into_iter()
+                .for_each(|p| spare.keep_value(p));
         }
     }
 }
@@ -477,6 +482,7 @@ fn lay_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plane::Plane;
     use crate::procedural::{
         GraphLink, GraphNode, MaskKind, MaskLayer, NodeKind, Placement, Values,
     };
@@ -673,7 +679,7 @@ mod tests {
         assert!(kept.layers[0].live_mask.is_none());
         // Painted layers have nothing that their pixels could come from.
         let mut broken = recipe.clone();
-        broken.layers[0].pixels.clear();
+        broken.layers[0].pixels = Plane::default();
         assert!(broken.validate().is_err());
         let mut half = recipe;
         half.layers[1].height = full.layers[1].height.clone();
@@ -727,21 +733,21 @@ mod tests {
         settle(&mut layers, &inputs, WHOLE);
         assert_eq!(layers.active().shading.as_ref().unwrap().planes(), 0);
         let stack = layers.document().stack();
-        let sole = stack.sole_shading(None, ORDINARY).unwrap();
+        let sole = stack.sole_shading(ORDINARY).unwrap();
         assert_eq!(sole[Property::Scatter as usize], 1.0);
         assert_eq!(shades(&layers)[inside(&layers)], sole);
         // Half of it is half skin, and a mask makes it differ from place to place.
         layers.edit(UvLayerOp::Opacity(1, 0.5)).unwrap();
         let stack = layers.document().stack();
-        let half = stack.sole_shading(None, ORDINARY).unwrap();
+        let half = stack.sole_shading(ORDINARY).unwrap();
         assert_eq!(half[Property::Scatter as usize], 0.5);
         paint_mask(&mut layers, 0.5);
         let stack = layers.document().stack();
-        assert!(stack.has_shading() && stack.sole_shading(None, ORDINARY).is_none());
+        assert!(stack.has_shading() && stack.sole_shading(ORDINARY).is_none());
         layers.edit(UvLayerOp::Visible(1, false)).unwrap();
         let stack = layers.document().stack();
         assert!(!stack.has_shading());
-        assert_eq!(stack.sole_shading(None, ORDINARY), Some(ORDINARY));
+        assert_eq!(stack.sole_shading(ORDINARY), Some(ORDINARY));
     }
 
     #[test]
@@ -761,7 +767,7 @@ mod tests {
         assert_eq!(&read, layers.document());
         let mut broken = read.clone();
         let own = broken.layers[1].shading.as_mut().unwrap();
-        own.channels[scatter] = Spread::Texels(vec![0.5; COUNT - 1]);
+        own.channels[scatter] = Spread::Texels(vec![0.5; COUNT - 1].into());
         assert!(broken.validate().is_err());
 
         layers.edit(UvLayerOp::Bake(1)).unwrap();
@@ -992,8 +998,8 @@ mod tests {
         type Harm = fn(&mut UvLayersDocument);
         let harms: [Harm; 4] = [
             |d| d.layers[1].live = Some(LiveLayer::default()),
-            |d| d.layers[0].live_mask = Some(vec![1.0; COUNT]),
-            |d| d.layers[1].live_mask = Some(vec![2.0; COUNT]),
+            |d| d.layers[0].live_mask = Some(vec![1.0; COUNT].into()),
+            |d| d.layers[1].live_mask = Some(vec![2.0; COUNT].into()),
             |d| d.compositor = crate::uv_layers::UV_COMPOSITOR.into(),
         ];
         for harm in harms {

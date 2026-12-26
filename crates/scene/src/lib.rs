@@ -101,6 +101,8 @@ mod projection_mapping;
 mod projection_mode;
 mod projection_painting;
 mod render_camera;
+#[cfg(feature = "mesh_painting")]
+mod resting;
 #[cfg(feature = "sculpting")]
 mod sculpt_mode;
 #[cfg(feature = "sculpting")]

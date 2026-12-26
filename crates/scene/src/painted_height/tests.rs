@@ -782,6 +782,11 @@ fn timed_stroke(s: &mut Studio, name: &str, y: f32) {
         s.events(vec![event]);
         started.elapsed().as_secs_f64() * 1e3
     };
+    // The way of the hand to the object. Threads get the paint ready meanwhile.
+    for _ in 0..20 {
+        s.app.update();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
     s.events(vec![at(450.0)]);
     let press = frame(s, button(ButtonState::Pressed));
     let mut frames: Vec<f64> = (1..=30)

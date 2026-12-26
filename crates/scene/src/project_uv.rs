@@ -195,13 +195,8 @@ pub(crate) fn install(
     document: DirectUvDocument,
     material: Handle<StandardMaterial>,
 ) {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-    let original = world
-        .resource::<Assets<StandardMaterial>>()
-        .get(&material)
-        .unwrap()
-        .clone();
+    let original = world.resource::<Assets<StandardMaterial>>().get(&material);
+    let original = original.unwrap().base_color_texture.clone();
     let mut surface =
         painting::MeshUvSurface::new(id, document.width, document.height, document.seam_padding);
     surface
@@ -209,23 +204,55 @@ pub(crate) fn install(
         .surface_mut()
         .pixels_mut()
         .copy_from_slice(&document.pixels);
-    let data = crate::mesh_painting_system::composite_uv(
-        &surface,
-        document.original_linear_color,
-        original
-            .base_color_texture
-            .as_ref()
-            .and_then(|h| world.resource::<Assets<Image>>().get(h))
-            .and_then(|i| i.data.as_deref()),
-    );
+    let color = document.original_linear_color;
+    let images = world.resource::<Assets<Image>>();
+    let below = original.and_then(|h| images.get(&h)?.data.as_deref());
+    let display = crate::mesh_painting_system::composite_uv(&surface, color, below);
+    let shown = Shown {
+        surface,
+        display,
+        bound: document.display_bound,
+        color,
+    };
+    put(world, entity, material, shown);
+}
+
+/// The paint of an object with the picture that shows it.
+#[cfg(feature = "mesh_painting")]
+pub(crate) struct Shown {
+    pub surface: painting::MeshUvSurface,
+    pub display: Vec<u8>,
+    /// Whether there is any paint to be seen.
+    pub bound: bool,
+    /// The object's own colour, linear.
+    pub color: [f32; 4],
+}
+
+/// Give an object its paint and the picture that shows it.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn put(
+    world: &mut World,
+    entity: Entity,
+    material: Handle<StandardMaterial>,
+    shown: Shown,
+) {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let id = shown.surface.mesh_id;
+    let (width, height) = shown.surface.dimensions();
+    let original = world
+        .resource::<Assets<StandardMaterial>>()
+        .get(&material)
+        .unwrap()
+        .clone();
     let image = Image::new(
         Extent3d {
-            width: document.width,
-            height: document.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        data.clone(),
+        shown.display.clone(),
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
@@ -242,16 +269,20 @@ pub(crate) fn install(
         entity,
         mesh,
         painting::MeshStorageMode::UvAtlas {
-            resolution: (document.width, document.height),
+            resolution: (width, height),
         },
         image_handle.id(),
         original.base_color_texture.as_ref().map(|h| h.id()),
     );
-    resource.restore_uv_surface(surface);
-    resource.shared_display_bytes.insert(id, data);
-    resource.shared_original_bytes.insert(id, original_bytes);
+    resource.restore_uv_surface(shown.surface);
+    resource
+        .shared_display_bytes
+        .insert(id, shown.display.into());
+    resource
+        .shared_original_bytes
+        .insert(id, original_bytes.map(Into::into));
     drop(resource);
-    if document.display_bound {
+    if shown.bound {
         let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
         let mut material = materials.get_mut(&material).unwrap();
         material.base_color = Color::WHITE;
@@ -260,9 +291,9 @@ pub(crate) fn install(
     world.entity_mut(entity).insert(crate::MeshPaintTexture {
         image_handle,
         original_texture: original.base_color_texture,
-        original_base_color: document.original_linear_color,
+        original_base_color: shown.color,
         original_color_source: original.base_color,
         needs_full_upload: false,
-        has_paint: document.display_bound,
+        has_paint: shown.bound,
     });
 }

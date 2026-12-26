@@ -6,8 +6,9 @@
 //! into a normal map, a displacement map or real geometry alike.
 
 use glam::{Mat3, Vec2, Vec3};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use crate::plane::Plane;
 use crate::slopes::Slopes;
 use crate::surface_brush::{SurfaceAtlas, TexelWeights, is_chart_border};
 use crate::surface_mesh::{NO_FACE, SurfaceMesh};
@@ -88,8 +89,9 @@ pub enum Ground {
 /// Finds the normals that painted height gives to an object.
 pub struct Relief {
     atlas: Arc<SurfaceAtlas>,
-    /// Triangle at each texel; `NO_FACE` off the object.
-    owner: Vec<u32>,
+    /// Triangle at each texel; `NO_FACE` off the object. Whoever reads it takes a copy,
+    /// which shares the numbers.
+    owner: Mutex<Plane<u32>>,
     texels: usize,
     slopes: Arc<Slopes>,
 }
@@ -141,9 +143,26 @@ impl Relief {
         Self {
             atlas,
             texels: owner.iter().filter(|face| **face != NO_FACE).count(),
-            owner,
+            owner: Mutex::new(owner.into()),
             slopes: Arc::new(slopes),
         }
+    }
+
+    fn owner(&self) -> Plane<u32> {
+        self.owner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    /// Keep only a small form of what takes the most memory, until somebody needs it.
+    pub fn rest(&self) {
+        // Others can go on reading while it is packed.
+        self.owner().pack();
+        self.owner.lock().unwrap_or_else(|e| e.into_inner()).rest();
+    }
+    pub fn is_open(&self) -> bool {
+        self.owner().is_open()
+    }
+    /// Get ready for work, so that nobody has to wait later.
+    pub fn open(&self) {
+        let _: &[u32] = &self.owner();
     }
 
     /// The part of it that outlives the geometry.
@@ -177,8 +196,10 @@ impl Relief {
     pub(crate) fn places(&self, region: Rectangle, mut visit: impl FnMut(Option<(u32, Vec3)>)) {
         let across = self.atlas.dimensions().0;
         let mut last = (NO_FACE, TexelWeights::default());
+        let owner = self.owner();
+        let owner: &[u32] = &owner;
         self.slopes.visit(region, |texel| {
-            let face = self.owner[texel as usize];
+            let face = owner[texel as usize];
             if face == NO_FACE {
                 return visit(None);
             }
@@ -208,8 +229,11 @@ impl Relief {
             ..Face::default()
         });
         let mut out = Vec::with_capacity(count);
+        let owner = self.owner();
+        let owner: &[u32] = &owner;
         self.slopes.visit(region, |texel| {
-            out.push(self.normal(vertices, heights, texel, &mut faces));
+            let face = owner[texel as usize];
+            out.push(self.normal(vertices, heights, (texel, face), &mut faces));
         });
         out
     }
@@ -219,10 +243,9 @@ impl Relief {
         &self,
         vertices: &Vertices,
         heights: &Heights,
-        texel: u32,
+        (texel, id): (u32, u32),
         faces: &mut [Face],
     ) -> Vec3 {
-        let id = self.owner[texel as usize];
         if id == NO_FACE {
             return Vec3::Z;
         }

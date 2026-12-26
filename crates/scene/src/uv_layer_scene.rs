@@ -12,13 +12,38 @@ use pentimento_ipc::{
 };
 use rayon::prelude::*;
 
+#[cfg(test)]
 pub(crate) fn composite_display(
     document: &UvLayersDocument,
     color: [f32; 4],
     original: Option<&[u8]>,
 ) -> Vec<u8> {
-    let pixels = document.composite();
-    display_pixels(&pixels, color, original)
+    shown_pixels(&document.composite(), document.width, color, original)
+}
+
+/// The same as [`display_pixels`] by all threads.
+fn shown_pixels(
+    pixels: &[[f32; 4]],
+    width: u32,
+    color: [f32; 4],
+    original: Option<&[u8]>,
+) -> Vec<u8> {
+    const ROWS: usize = 64;
+    let share = width as usize * ROWS;
+    let mut bytes = vec![0; pixels.len() * 4];
+    let bands = bytes
+        .par_chunks_mut(share * 4)
+        .zip(pixels.par_chunks(share));
+    bands.enumerate().for_each(|(i, (out, pixels))| {
+        let region = (
+            0,
+            (i * ROWS) as u32,
+            width,
+            (pixels.len() / width as usize) as u32,
+        );
+        display_into(pixels, color, original, width, region, out);
+    });
+    bytes
 }
 pub(crate) fn display_pixels(
     pixels: &[[f32; 4]],
@@ -263,14 +288,15 @@ mod blend_display_tests {
 }
 
 /// Whether two pictures are the same, found out by all threads.
-fn same_bytes(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> bool {
+fn same_bytes(a: Option<&[u8]>, b: Option<&painting::plane::Plane<u8>>) -> bool {
     const SHARE: usize = 1 << 20;
     match (a, b) {
         (Some(a), Some(b)) => {
-            a.len() == b.len()
-                && a.par_chunks(SHARE)
-                    .zip(b.par_chunks(SHARE))
-                    .all(|(a, b)| a == b)
+            let same = |b: &[u8]| {
+                let shares = a.par_chunks(SHARE).zip(b.par_chunks(SHARE));
+                shares.all(|(a, b)| a == b)
+            };
+            a.len() == b.len() && b.peek(same)
         }
         (None, None) => true,
         _ => false,
@@ -333,7 +359,7 @@ fn check_display(
     crate::project_assets::ImageDocument::check_direct_uv(display, width, height)?;
     if !is_known
         && !same_bytes(
-            display.data.as_ref(),
+            display.data.as_deref(),
             r.shared_display_bytes.get(&p.mesh_id),
         )
     {
@@ -365,7 +391,7 @@ fn check_display(
         return Ok(());
     }
     if !same_bytes(
-        original.and_then(|i| i.data.as_ref()),
+        original.and_then(|i| i.data.as_deref()),
         r.shared_original_bytes
             .get(&p.mesh_id)
             .and_then(|v| v.as_ref()),
@@ -375,7 +401,7 @@ fn check_display(
     if !r.has_active_stroke()
         && !r.preview_owned(p.mesh_id)
         && r.get_uv_surface(p.mesh_id)
-            .is_none_or(|s| !layers.active().working_matches(s.atlas.surface().pixels()))
+            .is_none_or(|s| !layers.active().is_on(s.atlas.surface()))
     {
         return Err("Selected UV pixels changed outside their layer owner".into());
     }
@@ -401,8 +427,7 @@ pub(crate) fn capture(
     let is_known = crate::mesh_painting_system::is_known(world, entity, p.mesh_id);
     check_display(world, entity, current, is_known)?;
     let work = painting.get_uv_surface(p.mesh_id);
-    let holds =
-        |s: &painting::MeshUvSurface| layers.active().working_matches(s.atlas.surface().pixels());
+    let holds = |s: &painting::MeshUvSurface| layers.active().is_on(s.atlas.surface());
     if !is_known && !work.is_some_and(holds) {
         return Err("Painting is not finished yet. Save again in a moment.".into());
     }
@@ -646,19 +671,15 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         .ok_or("Missing UV image owner")?;
     let images = world.resource::<Assets<Image>>();
     let r = world.resource::<MeshPaintingResource>();
-    if images
-        .get(&texture.image_handle)
-        .and_then(|i| i.data.as_ref())
-        != r.shared_display_bytes.get(&p.mesh_id)
-        || texture
-            .original_texture
-            .as_ref()
-            .and_then(|h| images.get(h))
-            .and_then(|i| i.data.as_ref())
-            != r.shared_original_bytes
-                .get(&p.mesh_id)
-                .and_then(|v| v.as_ref())
-    {
+    let bytes = |handle: &Handle<Image>| images.get(handle)?.data.as_deref();
+    let own = r.shared_original_bytes.get(&p.mesh_id);
+    if !same_bytes(
+        bytes(&texture.image_handle),
+        r.shared_display_bytes.get(&p.mesh_id),
+    ) || !same_bytes(
+        texture.original_texture.as_ref().and_then(bytes),
+        own.and_then(Option::as_ref),
+    ) {
         return Err(
             "UV migration refuses externally changed direct or original image bytes".into(),
         );
@@ -693,7 +714,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         live: None,
         live_mask: None,
         shading: None,
-        pixels,
+        pixels: pixels.into(),
     };
     // A canvas projected over direct paint used that paint's texture as its base.
     // Keep it on top, and give new strokes an empty layer above both.
@@ -765,8 +786,9 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
             r.accept_layer_migration(p.mesh_id);
         }
         r.uv_layers.insert(p.mesh_id, layers);
-        r.shared_display_bytes.insert(p.mesh_id, display);
-        r.shared_original_bytes.insert(p.mesh_id, original_bytes);
+        r.shared_display_bytes.insert(p.mesh_id, display.into());
+        r.shared_original_bytes
+            .insert(p.mesh_id, original_bytes.map(Into::into));
         r.sync_active_layer(p.mesh_id);
     }
     if let Some(mut targets) = world.get_resource_mut::<crate::ProjectionTargets>() {
@@ -1008,12 +1030,6 @@ pub(crate) fn install(
     material: Handle<StandardMaterial>,
 ) {
     document.make_room();
-    let active = document
-        .layers
-        .iter()
-        .find(|l| l.meta.id == document.active_layer)
-        .unwrap()
-        .working_pixels();
     let original = world
         .resource::<Assets<StandardMaterial>>()
         .get(&material)
@@ -1026,43 +1042,30 @@ pub(crate) fn install(
         .as_ref()
         .and_then(|h| world.resource::<Assets<Image>>().get(h))
         .and_then(|i| i.data.clone());
-    let display = composite_display(&document, color, original_bytes.as_deref());
-    let bound = document.composite().iter().any(|p| p[3] > 0.);
-    crate::project_uv::install(
+    let (width, height) = (document.width, document.height);
+    let pixels = document.composite();
+    let display = shown_pixels(&pixels, width, color, original_bytes.as_deref());
+    let bound = pixels.par_iter().any(|p| p[3] > 0.);
+    drop(pixels);
+    let mut surface = painting::MeshUvSurface::new(id, width, height, document.seam_padding);
+    // What a file holds came packed, and all of it was only looked at.
+    document.rest();
+    let active = document.active_layer;
+    let active = document.layers.iter().find(|l| l.meta.id == active);
+    active.unwrap().show_on(surface.atlas.surface_mut());
+    crate::project_uv::put(
         world,
         entity,
-        id,
-        crate::project_uv::DirectUvDocument {
-            width: document.width,
-            height: document.height,
-            seam_padding: document.seam_padding,
-            pixels: active,
-            display_bound: false,
-            original_linear_color: color,
+        material,
+        crate::project_uv::Shown {
+            surface,
+            display,
+            bound,
+            color,
         },
-        material.clone(),
     );
-    let image = world
-        .get::<MeshPaintTexture>(entity)
-        .unwrap()
-        .image_handle
-        .clone();
-    world
-        .resource_mut::<Assets<Image>>()
-        .get_mut(&image)
-        .unwrap()
-        .data = Some(display.clone());
-    if bound {
-        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
-        let mut m = materials.get_mut(&material).unwrap();
-        m.base_color = Color::WHITE;
-        m.base_color_texture = Some(image);
-    }
-    world.get_mut::<MeshPaintTexture>(entity).unwrap().has_paint = bound;
     let mut r = world.resource_mut::<MeshPaintingResource>();
     r.uv_layers.insert(id, UvLayers::restore(document).unwrap());
-    r.shared_display_bytes.insert(id, display);
-    r.shared_original_bytes.insert(id, original_bytes);
 }
 
 /// Give an object's paint another texture size, carrying every layer over.
@@ -1153,8 +1156,9 @@ fn move_planes(
     texels: impl Fn(&[[f32; 4]]) -> Vec<[f32; 4]>,
     values: impl Fn(&[[f32; 1]]) -> Vec<[f32; 1]>,
 ) {
-    layer.pixels = texels(&layer.pixels);
-    painting::pixel_filter::keep_valid(&mut layer.pixels, None);
+    let mut pixels = texels(&layer.pixels);
+    painting::pixel_filter::keep_valid(&mut pixels, None);
+    layer.pixels = pixels.into();
     if let Some(material) = &mut layer.material {
         *material = texels(material)
             .into_iter()

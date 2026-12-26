@@ -192,7 +192,7 @@ impl Program {
             shading: c.shading.map(|lanes| {
                 let plane = |lane: u32| match self.constants.get(lane as usize) {
                     Some(value) => Spread::Even(*value),
-                    None => Spread::Texels(vec![0.0; count]),
+                    None => Spread::Texels(vec![0.0; count].into()),
                 };
                 Box::new(lanes.map(plane))
             }),

@@ -1042,6 +1042,86 @@ mod with_live_layers {
         s
     }
 
+    /// Leave the cube alone until only the small form of its paint is there.
+    fn rest(s: &mut Studio) {
+        s.app.world_mut().resource_mut::<PaintMode>().direct_target = None;
+        let started = std::time::Instant::now();
+        while {
+            s.app.update();
+            let painting = s.app.world().resource::<MeshPaintingResource>();
+            painting.is_awake(object(s))
+        } {
+            assert!(started.elapsed().as_secs() < 60, "the paint never rests");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn paint_that_rests_is_the_same_for_whoever_comes_back_to_it() {
+        // Every step looks at one that rested and at one that nobody let rest.
+        let [mut rested, mut other] = [varied(), varied()];
+        let bytes = |s: &Studio| s.app.world().resource::<MeshPaintingResource>().memory();
+        let before = bytes(&rested)[0];
+        rest(&mut rested);
+        assert!(bytes(&rested)[0] < before / 2, "resting saves memory");
+        let folder = Folder::new("rest");
+        let path = folder.file("rest.pentimento");
+        let saved = rested.succeeded(ProjectCommand::Save { path: path.clone() });
+        saved.unwrap();
+        let painting = rested.app.world().resource::<MeshPaintingResource>();
+        assert!(!painting.is_awake(object(&rested)), "saving opens nothing");
+        assert!(document(&rested) == document(&other));
+
+        rest(&mut rested);
+        for s in [&mut rested, &mut other] {
+            s.app.world_mut().resource_mut::<PaintMode>().direct_target = Some(s.cube);
+            s.drag(520.);
+            finish(s);
+        }
+        assert!(document(&rested) == document(&other), "a stroke on both");
+        rest(&mut rested);
+        rested
+            .app
+            .world_mut()
+            .resource_mut::<PaintMode>()
+            .direct_target = Some(rested.cube);
+        for s in [&mut rested, &mut other] {
+            s.paint(PaintCommand::Undo);
+            finish(s);
+        }
+        assert!(document(&rested) == document(&other), "and undone again");
+        for point in [Vec3::new(0., 0., 0.75), TOP, BOTTOM] {
+            assert_eq!(rested.color_at(point), other.color_at(point));
+        }
+    }
+
+    #[test]
+    fn brushes_have_pixels_of_their_own_before_a_stroke_begins() {
+        let mut s = painted();
+        let wait = |s: &mut Studio| {
+            let started = std::time::Instant::now();
+            loop {
+                s.app.update();
+                let painting = s.app.world().resource::<MeshPaintingResource>();
+                let layers = painting.uv_layers(object(s));
+                if layers.is_some() && painting.pixels_to_own(object(s)).is_none() {
+                    return;
+                }
+                assert!(
+                    started.elapsed().as_secs() < 60,
+                    "a stroke would have to copy"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        wait(&mut s);
+        // Another texture size is another set of pixels.
+        let operation = pentimento_ipc::PaintOperation::Resize { size: 512 };
+        s.paint(PaintCommand::Operation { operation });
+        finish(&mut s);
+        wait(&mut s);
+    }
+
     #[test]
     fn a_file_holds_how_a_material_is_made_and_opening_makes_the_same() {
         let mut s = varied();
