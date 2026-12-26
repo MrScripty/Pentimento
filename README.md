@@ -33,11 +33,13 @@ The brush lies on the surface and follows its curves, so strokes don't stretch o
 
 ### Materials
 
-Fill a layer with one of twelve built-in materials, such as marble, mossy rock or old copper, then open it as a node graph and change it. 40 kinds of node cover patterns, colors, math and the shape itself: worn edges, dirty creases, hidden corners and thin parts are found on the object rather than painted by hand. Materials follow the shape when you sculpt, and you can turn them into ordinary paint whenever you like.
+Fill a layer with one of fifteen built-in materials, such as marble, mossy rock or skin, then open it as a node graph and change it. 44 kinds of node cover patterns, colors, math, shading and the shape itself: worn edges, dirty creases, hidden corners and thin parts are found on the object rather than painted by hand. Materials follow the shape when you sculpt, and you can turn them into ordinary paint whenever you like.
+
+Shading is part of the graph too. Light spreads below the surface of skin and wax and glows through thin parts, and leaves let it through from behind. Mix two of these surfaces with a mask, or with anything else a node gives.
 
 ![An octopus with orange skin and blue rings holds a paintbrush, with a crab and corals around it](docs/images/octopus.jpg)
 
-*Concept art of the same reef. Its colors and textures are Pentimento material graphs. The light, water and particles were drawn in a separate preview renderer, and the picture was graded afterwards.*
+*The same reef rendered in Pentimento, with water, light patterns, skin and leaf shading and depth of field, and color graded afterwards from the .exr file.*
 
 ### Sculpt
 
@@ -57,6 +59,8 @@ Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selecti
 ### Light and render
 
 - Point, spot, sun and area lights with shadows, soft ones from area lights
+- Light patterns: the moving net of light below waves, or your own picture as a slide in front of the lamp
+- Water and haze that take light away with distance, with light shafts and drifting particles
 - A sky, built-in studio setups, or your own HDR panorama
 - Exposure, five kinds of tone mapping, depth of field, bloom and ambient occlusion
 - Pictures of up to 8192 pixels a side, with a transparent background if you want one
@@ -67,7 +71,8 @@ Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selecti
 | --- | --- |
 | Import | glTF, GLB, OBJ, STL, PLY |
 | Export models | GLB, OBJ |
-| Export textures and pictures | PNG |
+| Export textures | PNG |
+| Export pictures | PNG, or EXR with 16 bits a channel for grading |
 | Projects | One `.pentimento` file, in a [documented format](docs/project-format-v4.md) |
 
 ## Try it
