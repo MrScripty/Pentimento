@@ -24,7 +24,7 @@ The engine lights each point by what arrives there. In skin most of the light co
 - A scene without such surfaces costs and looks what it did.
 
 ## Decision
-Objects that scatter are drawn once more before the scene, to a texture with one sample. The program is a copy of the one that the engine made for the object, so lights and shadows are the same, but it writes the light that enters, with the depth of the point and a number of the object. While the scene is drawn, the material takes 12 to 63 samples around each point. They lie in the plane of the surface and are spread over distances as the light is, for each color. Each counts by how far the point that is seen there really is, so light crosses neither gaps nor steps. What the samples have in common is divided out, so no light is lost.
+Objects that scatter are drawn once more before the scene, to a texture with one sample. The program is a copy of the one that the engine made for the object, so lights and shadows are the same, but it writes the light that enters, with the depth of the point and a number of the object. While the scene is drawn, the material takes 12 to 96 samples around each point, and up to twice or four times as many in a saved picture. Each pixel turns them by another angle, so what is too few shows as fine grain and not as rings. They lie in the plane of the surface and are spread over distances as the light is, for each color. Each counts by how far the point that is seen there really is, so light crosses neither gaps nor steps. What the samples have in common is divided out, so no light is lost.
 
 The light replaces the diffuse part of the material by the share that spreads. Reflections stay sharp. Where a point finds nothing around it, or the reach is below half a pixel, ordinary light takes over.
 
@@ -50,6 +50,7 @@ The texture takes the place of the one in which the engine has what is behind gl
 - Nothing is drawn, and no texture is there, while nothing in view scatters.
 - Programs of other materials are the engine's, to the letter.
 - Lengths are those of the scene, whatever size the object has.
+- Materials get these numbers only once all shaders are changed. The engine's own would take them for millions of steps in each pixel, and the card would be lost.
 
 ## Known Limits
 - What the camera does not see gives no light, apart from the sides turned away. At the edge of the picture and beside something in front, light comes from fewer places.

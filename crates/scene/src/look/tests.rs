@@ -579,7 +579,7 @@ fn set_surface(app: &mut App, graph: Option<serde_json::Value>, edit: u32) {
 /// as the material tells the shaders.
 #[cfg(feature = "mesh_painting")]
 fn spreads(app: &App, entity: Entity) -> Option<bool> {
-    crate::surface_shading::scatters(&material(app, entity))
+    crate::surface_shading::scatters(material(app, entity))
 }
 
 #[cfg(feature = "mesh_painting")]
@@ -619,7 +619,9 @@ fn an_object_made_of_nodes_is_undone_copied_saved_and_opened() {
     assert_ne!(copy, receiver);
     assert_eq!(spreads(&app, copy), Some(true));
 
-    select(&mut app, "Receiver");
+    // The copy has the same name.
+    crate::selection::clear(app.world_mut());
+    crate::selection::add(app.world_mut(), receiver);
     set_surface(&mut app, None, 2);
     let bare = state(&mut app).material.unwrap();
     assert!(bare.surface.is_none());

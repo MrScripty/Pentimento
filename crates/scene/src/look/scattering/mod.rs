@@ -12,7 +12,7 @@ mod tests;
 
 use crate::surface_shading::{Abilities, scatters};
 use bevy::asset::UntypedAssetId;
-use bevy::pbr::ScreenSpaceTransmission;
+use bevy::pbr::{ScreenSpaceTransmission, ScreenSpaceTransmissionQuality};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::RenderApp;
@@ -23,7 +23,7 @@ use bevy::render::renderer::RenderDevice;
 /// allow 16, and there surfaces do without.
 const TEXTURES: u32 = 32;
 
-pub(super) struct ScatteringPlugin;
+pub(crate) struct ScatteringPlugin;
 
 impl Plugin for ScatteringPlugin {
     fn build(&self, app: &mut App) {
@@ -71,6 +71,8 @@ impl Plugin for ScatteringPlugin {
 struct Limits(u32);
 
 /// Let objects show how they scatter once the shaders can read it.
+/// The engine's own shaders would take the numbers for steps of a search, millions of them
+/// for each pixel, and the card would be lost.
 fn allow(
     mut commands: Commands,
     limits: Res<Limits>,
@@ -101,6 +103,23 @@ fn prepare_cameras(
             ..default()
         });
     }
+}
+
+/// Look for light at more places around each point, for a picture that is drawn once.
+/// `scale` is how many times larger it is drawn, which smooths grain by itself. Without
+/// anything that scatters the camera keeps the programs that the viewport has.
+pub(super) fn sharpen(world: &mut World, camera: Entity, scale: u32) {
+    let some = world.get_resource::<Scattering>();
+    if some.is_none_or(|scattering| scattering.0.is_empty()) {
+        return;
+    }
+    world.entity_mut(camera).insert(ScreenSpaceTransmission {
+        steps: 0,
+        quality: match scale {
+            1 => ScreenSpaceTransmissionQuality::Ultra,
+            _ => ScreenSpaceTransmissionQuality::High,
+        },
+    });
 }
 
 /// Materials that scatter, and whether light shines through their thin parts.

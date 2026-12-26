@@ -46,6 +46,8 @@ pub(crate) use history::{Change, Subject, record};
 #[cfg(feature = "sculpting")]
 pub(crate) use history::{redo, undo};
 pub(crate) use lights::{SceneLight, pick as pick_light};
+#[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
+pub(crate) use scattering::ScatteringPlugin;
 
 pub(crate) struct LookPlugin;
 

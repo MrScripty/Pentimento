@@ -276,6 +276,8 @@ fn start(
         camera.insert(lens);
     }
     let camera = camera.id();
+    #[cfg(feature = "mesh_painting")]
+    super::scattering::sharpen(world, camera, scale);
     let hidden = match request.transparent {
         true => hide_ground(world),
         false => Vec::new(),

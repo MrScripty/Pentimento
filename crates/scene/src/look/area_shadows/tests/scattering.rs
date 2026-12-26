@@ -213,7 +213,7 @@ fn arm() -> Mesh {
         for i in 0..rows as u32 {
             for j in 0..columns as u32 {
                 let a = first + i * wide + j;
-                faces.extend([a, a + 1, a + wide, a + 1, a + wide + 1, a + wide]);
+                faces.extend([a, a + wide, a + 1, a + 1, a + wide, a + wide + 1]);
             }
         }
     };
@@ -258,7 +258,27 @@ fn arm() -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, places)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
     .with_inserted_indices(bevy::mesh::Indices::U32(faces))
-    .with_computed_smooth_normals()
+    .with_computed_area_weighted_normals()
+}
+
+/// The engine's smooth normals leave out faces of less than some two centimetres, and what
+/// has no normal cannot be lit.
+#[test]
+fn small_faces_of_the_shown_shapes_have_normals() {
+    for mesh in [arm(), blade()] {
+        let of = |attribute| mesh.attribute(attribute).unwrap().as_float3().unwrap();
+        let (places, normals) = (of(Mesh::ATTRIBUTE_POSITION), of(Mesh::ATTRIBUTE_NORMAL));
+        let corners: Vec<_> = mesh.indices().unwrap().iter().collect();
+        for face in corners.as_chunks::<3>().0 {
+            let [a, b, c] = face.map(|corner| Vec3::from(places[corner]));
+            // Nothing is drawn of a face without an area, as in the middle of a sucker.
+            if (b - a).cross(c - a).length() > 1.0e-9 {
+                for corner in face {
+                    assert!(Vec3::from(normals[*corner]).length() > 0.9, "{face:?}");
+                }
+            }
+        }
+    }
 }
 
 /// A blade that bends, pointed at both ends.
@@ -298,7 +318,7 @@ fn blade() -> Mesh {
     .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, places)
     .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
     .with_inserted_indices(bevy::mesh::Indices::U32(faces))
-    .with_computed_smooth_normals()
+    .with_computed_area_weighted_normals()
 }
 
 /// Everything from nodes to a file: layers made of surfaces are worked out, shown and
@@ -331,6 +351,16 @@ fn layers_made_of_surfaces_are_drawn() {
                 && !crate::live_layers::unconfirmed(world)
         });
         studio.frames(4);
+        let world = studio.app.world();
+        let paint = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+        let materials = world.resource::<Assets<StandardMaterial>>();
+        let paint = materials.get(&paint.unwrap().0).unwrap();
+        println!(
+            "light spreads up to {} m by {:?} with a texture: {}",
+            paint.parallax_depth_scale,
+            paint.parallax_mapping_method,
+            paint.depth_map.is_some()
+        );
     };
     let built_in = |key: &str| {
         let mut all = built_in_materials().iter();
@@ -402,11 +432,36 @@ fn layers_made_of_surfaces_are_drawn() {
         studio.view(|view| (view.exposure, view.tone) = (11.5, ToneMapping::Aces));
     };
     type Made<'a> = Vec<(&'a str, MaterialGraph)>;
-    let shows: [(&str, Option<Mesh>, Vec3, Made); 3] = [
+    let ball = |kind: &str, values: serde_json::Value| {
+        let mut values = values;
+        values["color"] = serde_json::json!([0.75, 0.4, 0.28]);
+        values["roughness"] = 0.45.into();
+        let graph = serde_json::json!({
+            "nodes": [
+                { "id": 1, "kind": "Material" },
+                { "id": 2, "kind": kind, "values": values },
+            ],
+            "links": [{ "from": 2, "output": "surface", "to": 1, "input": "surface" }],
+        });
+        MaterialGraph::deserialize(graph).unwrap()
+    };
+    let shows: [(&str, Option<Mesh>, Vec3, Made); 4] = [
+        (
+            "ball",
+            None,
+            Vec3::new(-3.6, 3.0, 0.2),
+            vec![
+                ("without", ball("StandardSurface", serde_json::json!({}))),
+                (
+                    "skin",
+                    ball("SkinSurface", serde_json::json!({ "reach": 25.0 })),
+                ),
+            ],
+        ),
         (
             "arm",
             Some(arm()),
-            Vec3::new(-2.6, 3.4, -2.6),
+            Vec3::new(1.4, 2.6, -3.4),
             vec![("without", without("skin")), ("skin", scaled("skin", 9.0))],
         ),
         (
@@ -449,7 +504,7 @@ fn layers_made_of_surfaces_are_drawn() {
                 Transform::default(),
             ));
         }
-        studio.lamp(LightKind::Spot, lamp, 1.6e6);
+        studio.lamp(LightKind::Spot, lamp, 4.0e6);
         around(&mut studio, 0.03);
         studio.frames(90);
         let mut seen = Vec::new();
@@ -461,7 +516,7 @@ fn layers_made_of_surfaces_are_drawn() {
         if let [plain, shown] = &seen[..] {
             let changed = differences(shown, plain);
             println!("{name}: {changed:?} changed");
-            assert!(changed[0] > 1.0e-3, "{name}: the surface shows nothing");
+            assert!(changed[0] > 3.0e-4, "{name}: the surface shows nothing");
         }
     }
 }

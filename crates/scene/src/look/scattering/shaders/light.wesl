@@ -153,7 +153,9 @@ fn light_from_below(in: pbr_types::PbrInput) -> vec4<f32> {
     let far_rows = vec2<i32>(0, size.y / 2);
 
     let turn = utils::interleaved_gradient_noise(in.frag_coord.xy, 0u);
-    let each = u32(clamp(ceil(farthest / pixel * 0.6), 4.0, 21.0));
+    // 32 for each color in the viewport, and more where a camera asks for quality.
+    let most = 4.0 * f32(constants::SCREEN_SPACE_SPECULAR_TRANSMISSION_BLUR_TAPS);
+    let each = u32(clamp(ceil(farthest / pixel * 0.6), 4.0, most));
     var light = vec3<f32>(0.0);
     var weights = vec3<f32>(0.0);
     for (var i = 0u; i < 3u * each; i = i + 1u) {

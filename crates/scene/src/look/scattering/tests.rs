@@ -153,7 +153,7 @@ impl Studio {
                 _ => (1.0 + part) * 2.0f32.powi(power as i32 - 15),
             }
         };
-        let texels = bytes.chunks_exact(8);
+        let texels = bytes.as_chunks::<8>().0.iter();
         let texels = texels.map(|t| Vec3::new(half(t), half(&t[2..]), half(&t[4..])));
         texels.collect()
     }
@@ -196,6 +196,17 @@ fn spread(entered: &[Vec3], reach: [f32; 3]) -> Vec<Vec3> {
 
 fn mean(light: &[Vec3]) -> Vec3 {
     light.iter().sum::<Vec3>() / light.len() as f32
+}
+
+/// The average of each block of eight by eight pixels.
+fn softened(light: &[Vec3]) -> Vec<Vec3> {
+    let side = SIDE as usize;
+    let blocks = (0..side * side / 64).map(|i| (i % (side / 8) * 8, i / (side / 8) * 8));
+    let block = |(x, y): (usize, usize)| {
+        let texels = (0..64).map(|i| light[(y + i / 8) * side + x + i % 8]);
+        texels.sum::<Vec3>() / 64.0
+    };
+    blocks.map(block).collect()
 }
 
 /// Light around a point of the picture, given in metres from its middle.
@@ -251,12 +262,18 @@ fn light_spreads_as_far_as_theory_says_and_none_is_lost() {
         let exact = spread(&entered, reach);
         keep(&format!("spread-{name}"), &[&entered, &drawn, &exact]);
         let brightest = exact.iter().map(|p| p.max_element()).fold(0.0, f32::max);
-        let apart = drawn.iter().zip(&exact).map(|(a, b)| (*a - *b).abs());
-        let apart = apart.fold(Vec3::ZERO, |a, b| a + b) / (drawn.len() as f32 * brightest);
+        let apart = |a: &[Vec3], b: &[Vec3]| {
+            let apart: Vec<Vec3> = a.iter().zip(b).map(|(a, b)| (*a - *b).abs()).collect();
+            mean(&apart) / brightest
+        };
+        // Pixels have grain, as each looks at other places. Together they are right.
+        let grain = apart(&drawn, &exact);
+        let apart = apart(&softened(&drawn), &softened(&exact));
         let kept = mean(&drawn) / mean(&exact);
-        println!("{name}: {apart} apart, {kept} of the light");
+        println!("{name}: {apart} apart, {grain} with grain, {kept} of the light");
         assert!(brightest > 0.0, "nothing is lit");
-        assert!(apart.max_element() < 0.01, "{name}: {apart}");
+        assert!(apart.max_element() < 0.005, "{name}: {apart}");
+        assert!(grain.max_element() < 0.02, "{name}: {grain}");
         assert!((kept - 1.0).abs().max_element() < 0.04, "{name}: {kept}");
         // Red came further than blue.
         let edge = around(&drawn, 0.24, 0.0);
@@ -322,7 +339,13 @@ fn a_sheet_and_a_thin_part_glow_from_behind_and_a_thick_body_does_not() {
     println!("sheet {sheet}, thin part {thin} of {thin_lit}, thick body {thick}");
     assert!(sheet.y > sheet.x * 2.0 && sheet.y > sheet.z * 4.0);
     assert!(thin.x > thin_lit.x * 0.05, "a thin part glows");
-    assert!(thin.x > thin.z * 2.0, "red goes farthest");
+    // By theory 79 of 100 parts of red come through and 32 of blue, and the light is
+    // shared between both sides.
+    let (red, blue) = (0.79 / 1.79, 0.32 / 1.32);
+    assert!(
+        (thin.x / thin.z / (red / blue) - 1.0).abs() < 0.1,
+        "red goes farthest"
+    );
     assert!(thick.x < thin.x * 0.02, "a thick body stays dark");
 }
 

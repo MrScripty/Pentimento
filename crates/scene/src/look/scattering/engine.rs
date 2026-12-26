@@ -186,11 +186,22 @@ const CHANGES: [Change; 4] = [
     },
 ];
 
+/// A file of this folder, which tests may read anew to try changes.
+fn text(name: &str, built_in: &str) -> String {
+    #[cfg(test)]
+    if let Some(folder) = std::env::var_os("PENTIMENTO_SCATTER_SHADERS") {
+        let text = std::fs::read_to_string(std::path::Path::new(&folder).join(name)).unwrap();
+        return format!("\n{text}");
+    }
+    let _ = name;
+    format!("\n{built_in}")
+}
+
 fn surface() -> String {
-    format!("\n{}", include_str!("shaders/surface.wesl"))
+    text("surface.wesl", include_str!("shaders/surface.wesl"))
 }
 fn light() -> String {
-    format!("\n{}", include_str!("shaders/light.wesl"))
+    text("light.wesl", include_str!("shaders/light.wesl"))
 }
 
 /// Which of the engine's shaders know how to scatter light.

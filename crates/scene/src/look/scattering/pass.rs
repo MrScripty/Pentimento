@@ -490,8 +490,8 @@ mod tests {
             let size = UVec2::new(width, 600);
             let near = shared_size(size, false);
             let both = shared_size(size, true);
-            assert!(near.x >= width && near.x % 2 == 0 && near.y == 600);
-            assert!(both.x >= width && both.x % 2 == 1 && both.y == 1200);
+            assert!(near.x >= width && near.x.is_multiple_of(2) && near.y == 600);
+            assert!(both.x >= width && !both.x.is_multiple_of(2) && both.y == 1200);
         }
     }
 

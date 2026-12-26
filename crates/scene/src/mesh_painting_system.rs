@@ -2308,8 +2308,10 @@ mod mixed_history_regression_tests {
 
     #[test]
     fn the_last_step_stays_even_if_it_is_larger_than_the_history() {
-        let mut r = MeshPaintingResource::default();
-        r.history_limit = 100;
+        let mut r = MeshPaintingResource {
+            history_limit: 100,
+            ..default()
+        };
         let mut layers = UvLayers::new(4, 4).unwrap();
         for red in [0.2, 0.4] {
             layers.paint(0, vec![[red, 0., 0., 1.]; 16]).unwrap();
