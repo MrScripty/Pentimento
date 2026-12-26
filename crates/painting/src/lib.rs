@@ -35,6 +35,7 @@ pub mod mesh_surface;
 pub mod pipeline;
 pub mod pixel_codec;
 pub mod pixel_filter;
+pub mod plane;
 pub mod poly_mesh;
 pub mod preview;
 pub mod procedural;

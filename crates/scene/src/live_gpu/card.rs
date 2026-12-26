@@ -12,14 +12,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wgpu::*;
 
+use super::pace::Size;
 use super::rays::{self, Body};
 
 /// Texels of one piece of work at first, and at most. Pictures of the screen have to
 /// fit between two pieces.
 const PIECE: usize = 1 << 16;
 const LARGEST_PIECE: usize = 1 << 19;
-/// Time that a piece may take before the next ones get smaller.
-const LONG: Duration = Duration::from_millis(6);
 /// Memory for lanes, which are only in use during the work.
 const LANES: u64 = 192 << 20;
 /// Memory for what is known about surfaces, kept until no live layer is left.
@@ -44,21 +43,20 @@ struct Kept {
 
 /// Work on its way to the card, in pieces that leave time for others.
 pub(super) struct Pace {
-    /// How much the next piece should do.
-    pub(super) piece: usize,
-    most: usize,
-    least: usize,
+    size: Size,
     under_way: VecDeque<(Arc<OnceLock<Instant>>, Instant, usize)>,
 }
 
 impl Pace {
-    pub(super) fn new(piece: usize, most: usize) -> Self {
+    pub(super) fn new(first: usize, most: usize) -> Self {
         Self {
-            piece: piece.min(most),
-            most,
-            least: (piece / 16).max(64),
+            size: Size::new(first, most),
             under_way: VecDeque::new(),
         }
+    }
+    /// How much the next piece should do.
+    pub(super) fn piece(&self) -> usize {
+        self.size.now()
     }
 
     /// Send a piece. Waits while there are enough on their way.
@@ -82,12 +80,7 @@ impl Pace {
         let (done, sent, amount) = self.under_way.pop_front().expect("just counted");
         let ended = card.wait(|| done.get().copied(), stop)?;
         // With several on their way, each has waited for those before it.
-        let took = (ended - sent) / AHEAD as u32;
-        if took > LONG {
-            self.piece = (amount / 2).max(self.least).next_multiple_of(64);
-        } else if took < LONG / 3 {
-            self.piece = (amount * 2).max(self.piece).min(self.most);
-        }
+        self.size.learn(amount, (ended - sent) / AHEAD as u32);
         Some(())
     }
 }
@@ -410,7 +403,7 @@ impl Card {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            let texels = pace.piece.min(count - start);
+            let texels = pace.piece().min(count - start);
             let mut jobs = Jobs {
                 bytes: Vec::with_capacity(steps * gap),
                 gap,

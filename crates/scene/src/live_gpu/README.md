@@ -9,6 +9,7 @@ few frames. `painting::procedural` says what a layer looks like and is the refer
 |------|-------------|
 | `mod.rs` | The card that the renderer uses now, or none. |
 | `card.rs` | Runs a plan: buffers, pieces of work, waiting, errors. |
+| `pace.rs` | How large the next piece of work is. |
 | `programs.wgsl` | One shader for each kind of step of a plan. |
 | `rays.rs`, `rays.wgsl` | Occlusion, thickness and shadows by following rays. |
 | `tests.rs` | Compares every node, mask and material with the processor. |

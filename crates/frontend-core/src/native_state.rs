@@ -165,6 +165,9 @@ pub struct NativeUiState {
     pub live: LiveLayers,
     /// Lights, surroundings, camera and materials; none until the renderer reports them.
     pub look: Option<LookState>,
+    /// Materials of an opened project that are there by now, and of how many. Both are 0
+    /// once all are there.
+    pub materials: [usize; 2],
     /// The nodes of the selected object's own material.
     pub surface: ObjectSurface,
     /// How the current object shows its painted height; none without one that has paint.
@@ -212,6 +215,7 @@ impl Default for NativeUiState {
             brush_previews: NativeBrushPreviews::default(),
             catalog: Arc::default(),
             live: LiveLayers::default(),
+            materials: [0; 2],
             surface: ObjectSurface::default(),
             look: None,
             painted_height: None,
@@ -447,6 +451,7 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
                 notice: notice.clone(),
             };
         }
+        BevyToUi::MaterialProgress { done, total } => state.materials = [*done, *total],
         BevyToUi::ProjectOperationFinished {
             operation,
             success,

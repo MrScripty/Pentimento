@@ -151,6 +151,18 @@ fn menus_of_the_bar_send_what_they_say() {
 }
 
 #[test]
+fn the_bar_tells_how_far_the_materials_of_a_project_are() {
+    let mut h = Harness::new();
+    let line = "Working out materials: 3 of 29";
+    h.tell(BevyToUi::MaterialProgress { done: 3, total: 29 });
+    h.settle();
+    assert!(h.shows(line));
+    h.tell(BevyToUi::MaterialProgress { done: 0, total: 0 });
+    h.settle();
+    assert!(!h.shows(line));
+}
+
+#[test]
 fn keys_reach_the_scene_until_a_control_is_asked_for() {
     let mut h = Harness::new();
     h.sculpt();

@@ -163,8 +163,8 @@ it.
 4. When the settings have rested for 0.4 seconds, the processor works the layer out again.
    Its numbers are the ones that stay, so bakes, merges and exports are the same on every
    machine. It takes at most eight threads, so that frames keep their time.
-   Saving waits up to five seconds for these numbers. A project saved later than that, or
-   while sculpting, can hold the card's; they are worked out again when it is opened.
+   Saving waits for nothing: a project holds how layers are made and not these numbers,
+   see [the format](../project-format-v5.md).
 
 Without a suitable card everything runs on the processor as before, on more of its cores.
 

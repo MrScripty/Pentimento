@@ -29,6 +29,9 @@ export type CoordinateSpace = 'Global' | 'Local';
 export type MeshSelectionMode = 'Vertex' | 'Edge' | 'Face';
 export type MeshEditTool = 'Select' | 'Move' | 'Rotate' | 'Scale' | 'Extrude' | 'Inset' | 'Bevel' | 'LoopCut' | 'Knife';
 
+/** Materials that are still being worked out after a project was opened. Both are 0 once all are there. */
+export interface MaterialProgress { done: number; total: number }
+
 // Messages from Bevy to UI
 export type BevyToUi =
     | { type:'ProjectStateChanged';data:ProjectState }
@@ -72,7 +75,8 @@ export type BevyToUi =
     | { type: 'FileChosen'; data: FileChoice }
     | { type: 'LookStateChanged'; data: LookState }
     | { type: 'PaintedHeightChanged'; data: { object: PaintedHeightInfo | null } }
-    | { type: 'DisplacedObjects'; data: { all: number; selected: number } };
+    | { type: 'DisplacedObjects'; data: { all: number; selected: number } }
+    | { type: 'MaterialProgress'; data: MaterialProgress };
 // Backend-owned device-local custom presets share metadata, never parameters.
 export interface SavedBrushPresetsState {
     paint: PaintBrushPresetInfo[]; sculpt: PaintBrushPresetInfo[];

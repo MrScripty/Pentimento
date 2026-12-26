@@ -73,7 +73,7 @@ Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selecti
 | Export models | GLB, OBJ |
 | Export textures | PNG |
 | Export pictures | PNG, or EXR with 16 bits a channel for grading |
-| Projects | One `.pentimento` file, in a [documented format](docs/project-format-v4.md) |
+| Projects | One `.pentimento` file, in a [documented format](docs/project-format-v5.md). Materials are stored as their nodes, so files stay small |
 
 ## Try it
 

@@ -55,11 +55,12 @@ fn document() -> Document {
 }
 
 fn save(path: &Path, document: &Document, expected: Option<&FileIdentity>) -> FileIdentity {
-    replace(path, expected, |file| encode(file, document)).unwrap()
+    replace(path, expected, |file| encode(file, 5, document)).unwrap()
 }
 
 fn load(path: &Path) -> Result<Option<Document>, String> {
-    decode(&mut open_regular(path).unwrap())
+    let read = decode(&mut open_regular(path).unwrap())?;
+    Ok(read.map(|(_, document)| document))
 }
 
 #[test]
@@ -78,18 +79,34 @@ fn a_container_restores_its_document_and_is_replaced_only_by_its_owner() {
     assert_eq!(load(&path).unwrap().unwrap().name, "second");
     // A stale owner, or a new file in place of an existing one.
     for expected in [Some(&first), None] {
-        let result = replace(&path, expected, |file| encode(file, &written));
+        let result = replace(&path, expected, |file| encode(file, 5, &written));
         assert!(result.unwrap_err().contains("outside this editor"));
     }
     // A change while the new file is being written.
     let result = replace(&path, Some(&second), |file| {
         std::fs::write(&path, "external").unwrap();
-        encode(file, &written)
+        encode(file, 5, &written)
     });
     assert!(result.unwrap_err().contains("outside this editor"));
     assert_eq!(std::fs::read(&path).unwrap(), b"external");
     let files = std::fs::read_dir(&directory.0).unwrap();
     assert_eq!(files.count(), 2, "the file and its lock");
+}
+
+#[test]
+fn a_container_of_a_later_version_is_refused_before_anything_is_read_from_it() {
+    let directory = OwnedDirectory::new();
+    let path = directory.0.join("later.pentimento");
+    let written = document();
+    for version in CONTAINER_VERSIONS {
+        std::fs::remove_file(&path).ok();
+        replace(&path, None, |file| encode(file, version, &written)).unwrap();
+        assert_eq!(load(&path).unwrap().as_ref(), Some(&written));
+    }
+    std::fs::remove_file(&path).unwrap();
+    replace(&path, None, |file| encode(file, 6, &written)).unwrap();
+    let refusal = "Unsupported Pentimento project version 6 (supported: 1,2,3,4,5)";
+    assert_eq!(load(&path).unwrap_err(), refusal);
 }
 
 #[test]

@@ -15,7 +15,7 @@ use painting::relief::{Ground, Heights, Relief, Vertices};
 use painting::shading::{Packing, Shades};
 use painting::spare::Spare;
 use painting::threads;
-use painting::uv_layers::{UvLayerMeta, UvLayers, UvLayersDocument, UvPaintTarget};
+use painting::uv_layers::{UvLayerMeta, UvLayers, UvLayersDocument};
 use pentimento_ipc::PaintedHeightView;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,8 +168,6 @@ pub(crate) struct Prepared {
     textures: Vec<Texture>,
     /// The painted colour again, by which edits from outside are found out.
     witness: Option<Vec<u8>>,
-    /// The layer's colour again, for the surface that brushes work on.
-    working: Option<Vec<[f32; 4]>>,
     /// How the object takes light. The next system gives it to the object.
     shading: Option<Made>,
 }
@@ -180,8 +178,6 @@ pub(crate) struct Drawing {
     pub layers: Arc<Layers>,
     pub backdrop: Arc<Backdrop>,
     pub changes: Changes,
-    /// Whether brushes work on this layer's colour.
-    pub active: bool,
     pub device: Option<RenderDevice>,
 }
 
@@ -193,7 +189,6 @@ pub(crate) struct Stages([Option<WholeUpload>; 3]);
 struct Band<'a> {
     textures: [Option<&'a mut [u8]>; 3],
     witness: Option<&'a mut [u8]>,
-    working: Option<&'a mut [[f32; 4]]>,
 }
 
 /// Texels of a band on their way into its textures, kept from band to band.
@@ -272,9 +267,6 @@ impl Drawing {
         let mut textures = changes.map(|on| on.then(|| spare.byte(count * 4)));
         // By this, edits from outside are found out.
         let mut witness = changes[0].then(|| spare.byte(count * 4));
-        let pixels = planes.pixels().filter(|_| self.active);
-        let mut working = pixels.map(|_| spare.color(count));
-
         let (amount, lies_on) = back.is.height.unwrap_or_default();
 
         let rows = (BAND / across).max(1);
@@ -291,10 +283,6 @@ impl Drawing {
         for (band, part) in bands.iter_mut().zip(parts) {
             band.witness = Some(part);
         }
-        let parts = working.iter_mut().flat_map(|p| p.chunks_mut(size));
-        for (band, part) in bands.iter_mut().zip(parts) {
-            band.working = Some(part);
-        }
         let bands: Vec<_> = bands.into_iter().map(Mutex::new).collect();
         let fill = |number: usize, texels: &mut Texels| {
             let start = number * size;
@@ -303,9 +291,6 @@ impl Drawing {
             let region = (0, top, width, (texel_count / across) as u32);
             // Each band belongs to the one thread that took its number.
             let mut band = bands[number].lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(out), Some(pixels)) = (&mut band.working, pixels) {
-                out.copy_from_slice(&pixels[start..start + texel_count]);
-            }
             // The layers are only read here, everything else may take its time.
             self.layers.glance(stop, |document| {
                 let stack = document.stack_with(self.layer, live, planes)?;
@@ -409,7 +394,6 @@ impl Drawing {
             masks_by_paint: live.masks_by_paint(),
             textures: finished,
             witness,
-            working,
             shading,
         })
     }
@@ -426,7 +410,7 @@ impl Drawing {
     ) -> Option<Option<Made>> {
         let simple = self.layers.glance(stop, |document| {
             let stack = document.stack_with(self.layer, live, planes)?;
-            Some(match stack.sole_shading(None, ground) {
+            Some(match stack.sole_shading(ground) {
                 _ if !stack.has_shading() => Some(None),
                 Some(_) => Some(Some(Made::Even)),
                 None => None,
@@ -652,13 +636,7 @@ impl Shown<'_, '_> {
                 let mut all = layers.document().layers.iter();
                 let own = all.find(|l| l.meta.id == layer);
                 let live = own.and_then(|l| l.live.as_ref());
-                let active = layers.active();
-                let works = active.meta.id == layer
-                    && active.meta.paint_target == UvPaintTarget::Color
-                    && !planes.kept.color
-                    && active.is_filled();
                 live.is_some_and(|l| l.masks_by_paint() == prepared.masks_by_paint)
-                    && (!works || prepared.working.is_some())
                     && Basis::of(layers, layer) == prepared.basis
             })
             && painting.is_at_rest(id)
@@ -673,8 +651,7 @@ impl Shown<'_, '_> {
             return Err(planes);
         }
         let raised = !planes.kept.height || !planes.kept.mask;
-        let (witness, working) = (prepared.witness, prepared.working);
-        if !painting.lay_shown(id, layer, planes, witness, working, spare) {
+        if !painting.lay_shown(id, layer, planes, prepared.witness, spare) {
             return Ok(false);
         }
         if let Some(shading) = prepared.shading {

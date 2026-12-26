@@ -176,7 +176,7 @@ fn work(
     let mut pace = Pace::new(PIECE, 1 << 19);
     let mut first = 0;
     while first < points {
-        let count = pace.piece.min(points - first);
+        let count = pace.piece().min(points - first);
         let task = Task {
             count: count as u32,
             first: first as u32,

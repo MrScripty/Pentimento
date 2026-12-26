@@ -299,10 +299,11 @@ pub(crate) fn upload_painted_material(
                 .collect()
         };
         let patches = {
+            let document = document.apart();
             let below = Below::new(&original, &images);
-            let active = surface.atlas.surface().pixels();
+            let active = layers.at_work(surface.atlas.surface());
             let compose = |region: Region| {
-                let texels = document.material_region(Some(active), stroke, region);
+                let texels = document.material_region(active, stroke, region);
                 (
                     region,
                     material_bytes(&texels, &below, region, (width, height)),

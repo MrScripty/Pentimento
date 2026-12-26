@@ -486,11 +486,11 @@ pub(crate) fn upload_painted_relief(
                 .collect()
         };
         let patches = {
+            let document = document.apart();
             let below = Below::new(&original, &images);
-            let active = surface.atlas.surface().pixels();
+            let active = layers.at_work(surface.atlas.surface());
             let compose = |region: Region| {
-                let mut heights =
-                    document.height_region(Some(active), stroke, relief.reach(region));
+                let mut heights = document.height_region(active, stroke, relief.reach(region));
                 heights.values.iter_mut().for_each(|h| *h *= look.0);
                 let normals = below.normals(&relief, &vertices, &heights, region, ground);
                 let bytes: Vec<u8> = normals.into_iter().flat_map(encoded).collect();

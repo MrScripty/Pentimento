@@ -32,6 +32,7 @@ impl Drop for Glance<'_> {
 pub struct Lent<T> {
     value: Arc<T>,
     loans: Arc<Loans>,
+    changes: u64,
 }
 
 pub struct Loan<T> {
@@ -53,7 +54,12 @@ impl<T> Lent<T> {
         Self {
             value: Arc::new(value),
             loans: Arc::default(),
+            changes: 0,
         }
+    }
+    /// Grows with every change that anybody could see.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
     pub fn lend(&self) -> Loan<T> {
         Loan {
@@ -70,9 +76,9 @@ impl<T> Deref for Lent<T> {
     }
 }
 
-/// Ends all loans. Work that changes a lot takes one reference and keeps it.
-impl<T: Clone> DerefMut for Lent<T> {
-    fn deref_mut(&mut self) -> &mut T {
+impl<T: Clone> Lent<T> {
+    /// The value for work that nobody can see. This ends all loans, too.
+    pub fn quietly(&mut self) -> &mut T {
         if Arc::weak_count(&self.value) > 0 {
             self.loans.over.store(true, Ordering::SeqCst);
             while self.loans.glances.load(Ordering::SeqCst) > 0 {
@@ -83,6 +89,14 @@ impl<T: Clone> DerefMut for Lent<T> {
         // A glance that begins now finds its loan over before it touches the value.
         // So this is the only reference, and nothing is copied.
         Arc::make_mut(&mut self.value)
+    }
+}
+
+/// Ends all loans. Work that changes a lot takes one reference and keeps it.
+impl<T: Clone> DerefMut for Lent<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.changes += 1;
+        self.quietly()
     }
 }
 
@@ -127,6 +141,10 @@ mod tests {
         let (place, _loan) = (own.as_ptr(), own.lend());
         own[1] = 5;
         assert_eq!(own.as_ptr(), place);
+        assert_eq!(own.changes(), 1);
+        let loan = own.lend();
+        own.quietly().shrink_to_fit();
+        assert_eq!((own.changes(), loan.glance(Vec::len)), (1, None));
     }
 
     /// A value that must stay where it is.

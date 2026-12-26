@@ -236,6 +236,8 @@ pub(crate) struct ShownShading {
     fields: Fields,
     /// How the texture is packed, and what lies below its layers.
     sheet: Option<(Packing, Shades)>,
+    /// The layers that it shows, and what lies below them. `None` during a stroke.
+    of: Option<([u64; 2], Shades)>,
 }
 
 impl ShownShading {
@@ -471,7 +473,7 @@ pub(crate) fn show_shading(
         if paint.is_some_and(|(id, ..)| painting.history_conflicted(id)) {
             continue;
         }
-        let paint = paint.filter(|(_, _, layers, _)| layers.document().stack().has_shading());
+        let paint = paint.filter(|(_, _, layers, _)| layers.document().has_shading());
         if paint.is_none() && own.is_none() {
             if let Some(shown) = &shown {
                 if let Some(mut material) = materials.get_mut(&handle.0) {
@@ -499,13 +501,27 @@ pub(crate) fn show_shading(
                 fields.clone().put(&mut material);
             }
         };
+        // Looking at the layers would keep all of them open.
+        let of = paint
+            .filter(|(id, ..)| painting.stroke_on(*id).is_none())
+            .map(|(_, _, layers, _)| (layers.changes(), ground));
+        let is_same = paint.is_some_and(|(id, texture, _, surface)| {
+            let is_still = !texture.needs_full_upload && !surface.has_dirty_tiles();
+            is_still && !made.contains_key(&id) && of.is_some()
+        });
+        if let Some(before) = before.filter(|before| is_same && before.of == of) {
+            dress(&before.fields);
+            continue;
+        }
         let next = match paint {
             Some((id, texture, layers, surface)) => {
+                let document = layers.document().apart();
                 let object = Painted {
                     id,
                     ground,
                     anew: texture.needs_full_upload,
-                    stack: layers.document().stack(),
+                    stack: document.stack(),
+                    active: layers.at_work(surface.atlas.surface()),
                     surface,
                     painting: &painting,
                 };
@@ -524,6 +540,9 @@ pub(crate) fn show_shading(
                 if let Some(before) = before {
                     dress(&before.fields);
                 }
+                if let Some(shown) = shown.as_deref_mut().filter(|shown| shown.of != of) {
+                    shown.of = of;
+                }
                 continue;
             }
             Next::Even(shades) if abilities.scatters => (Fields::even(&shades), None),
@@ -539,10 +558,14 @@ pub(crate) fn show_shading(
             reflectance,
             fields,
             sheet,
+            of,
         };
         dress(&next.fields);
         match shown.as_deref_mut() {
-            Some(shown) if shown.fields == next.fields && shown.sheet == next.sheet => {}
+            Some(shown)
+                if shown.fields == next.fields
+                    && shown.sheet == next.sheet
+                    && shown.of == next.of => {}
             Some(shown) => *shown = next,
             None => {
                 commands.entity(entity).insert(next);
@@ -565,6 +588,8 @@ struct Painted<'a> {
     /// Whether all of it has to be drawn again.
     anew: bool,
     stack: painting::uv_layers::Stack<'a>,
+    /// What brushes made of the active layer, if that is not in the layer yet.
+    active: Option<&'a [[f32; 4]]>,
     surface: &'a painting::MeshUvSurface,
     painting: &'a MeshPaintingResource,
 }
@@ -579,12 +604,11 @@ impl Painted<'_> {
         mut uploads: Option<&mut DirtyTileUploadBuffer>,
     ) -> Next {
         let size = self.surface.dimensions();
-        let active = self.surface.atlas.surface().pixels();
         let stroke = self.painting.stroke_on(self.id);
         let stroke = stroke.filter(|s| s.style().changes_shading(true) && !s.is_empty());
         let changed = self.anew || self.surface.has_dirty_tiles();
         if stroke.is_none()
-            && let Some(sole) = self.stack.sole_shading(Some(active), self.ground)
+            && let Some(sole) = self.stack.sole_shading(self.ground)
         {
             return Next::Even(sole);
         }
@@ -593,7 +617,7 @@ impl Painted<'_> {
         }
         let lay = |region: Region, texels: &mut [Shades]| {
             texels.fill(self.ground);
-            self.stack.lay_shading(Some(active), stroke, region, texels);
+            self.stack.lay_shading(self.active, stroke, region, texels);
             Some(())
         };
         let known = shown.as_ref().map(|(_, (packing, _))| *packing);
@@ -741,6 +765,7 @@ mod tests {
             reflectance: 0.3,
             fields,
             sheet: None,
+            of: None,
         };
         assert!(shown.owns(&material));
         shown.unpainted(&mut material);

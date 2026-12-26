@@ -262,7 +262,7 @@ fn owned_direct_uv_roundtrip_keeps_two_surfaces_original_bytes_brush_and_real_hi
         app.world().resource::<ProjectState>().notice
     );
     let expected = capture(app.world_mut()).unwrap().0;
-    assert_eq!(expected.version, VERSION);
+    assert_eq!(expected.version, RECIPES - 1);
     let mut reopened = editor();
     assert!(open(&mut reopened, &path));
     let a = named(&mut reopened, 12);
