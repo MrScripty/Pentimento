@@ -1,6 +1,6 @@
 # Local project format v1
 
-> The editor still reads v1, v2 and v3, but writes [v4](project-format-v4.md), which has other
+> The editor still reads v1, v2 and v3, but writes [v4](project-format-v4.md) or [v5](project-format-v5.md), which has other
 > limits, stores arrays in binary and changes how sculpted surfaces are kept. This page
 > describes the first format; what it says about the document and the File menu still holds
 > unless the v4 page differs.

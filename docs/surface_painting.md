@@ -149,6 +149,13 @@ object or the sun changes. That happens beside the work: the layer keeps showing
 last state until the new one is ready. Settings are what is saved and undone.
 **Bake to paint** makes the present state ordinary paint and an ordinary mask.
 
+A project holds the settings of such a layer and not its texture, so files stay small.
+After opening one, the scene shows at once and its materials fill in one after the other,
+what the view shows first; the bar at the top says how many are there. Go on working in the
+meantime. Exporting, baking and merging are refused until the layers they need are there,
+and **Save picture** waits for all of them. A layer that has to look the same in every later
+version is best baked to paint.
+
 Lengths are centimetres in the scene, so an object that is scaled gets more of a
 pattern and not a larger one.
 

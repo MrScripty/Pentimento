@@ -1,9 +1,11 @@
 # Project format v4
 
-Every project is written in this format. It is one binary file: large arrays are stored
-as compressed blocks, and only the small parts of the document are JSON. The editor also
-reads [v1](project-format-v1.md), [v2](project-directuv-v2.md) and
-[v3](shared-uv-layers-v3.md), and writes v4 the next time such a project is saved.
+A project is one binary file: large arrays are stored as compressed blocks, and only the
+small parts of the document are JSON. A project with layers that fill themselves is written
+in [v5](project-format-v5.md), which is the same but for the number and for what it leaves
+out. Every other project is written as v4, so that earlier editors can open it. The editor
+also reads [v1](project-format-v1.md), [v2](project-directuv-v2.md) and
+[v3](shared-uv-layers-v3.md), and writes v4 or v5 the next time such a project is saved.
 
 New projects should use the extension `.pentimento`. A path ending in `.json` is accepted
 too, so an older project can be saved in place. The contents decide how a file is read,
@@ -17,7 +19,7 @@ each array, and the document as JSON.
 | Offset | Size | Header field |
 | --- | --- | --- |
 | 0 | 8 | `89 50 4E 54 4D 0D 0A 1A` |
-| 8 | 4 | Version, 4 |
+| 8 | 4 | Version, 4 or 5 |
 | 12 | 4 | Number of arrays, at most 65,536 |
 | 16 | 8 | Offset of the table |
 | 24 | 8 | Length of the JSON, which follows the table |
@@ -98,7 +100,7 @@ older versions. An editor without this field refuses a project that has it.
 | --- | --- | --- |
 | File, or JSON part | 64 MiB | 64 MiB of JSON |
 | Vertices and triangles | 1,000,000 sculpt records, 250,000 render vertices | what fits into free memory |
-| Pixels | 16,777,216 | 268,435,456 |
+| Pixels | 16,777,216 | 1,073,741,824 |
 | Image bytes | 32 MiB | 2 GiB |
 | Unpacked arrays | | the free memory; 4,194,304 arrays |
 
