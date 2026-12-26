@@ -15,8 +15,29 @@ use std::sync::{Arc, OnceLock};
 const BLOCK: usize = 1 << 18;
 /// Bytes of a number. All planes are made of these, one or several to a texel.
 const LANES: usize = 4;
-/// The lowest effort. Higher ones take much longer and save little.
-const EFFORT: i32 = 1;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod codec {
+    /// The lowest effort. Higher ones take much longer and save little.
+    const EFFORT: i32 = 1;
+
+    pub(super) fn squeeze(bytes: &[u8]) -> Option<Vec<u8>> {
+        zstd::bulk::compress(bytes, EFFORT).ok()
+    }
+    pub(super) fn expand(small: &[u8], count: usize) -> Vec<u8> {
+        zstd::bulk::decompress(small, count).expect("a block that was packed here can be read")
+    }
+}
+/// The browser build goes without the compressor, so its blocks stay as they are.
+#[cfg(target_arch = "wasm32")]
+mod codec {
+    pub(super) fn squeeze(_: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    pub(super) fn expand(small: &[u8], _: usize) -> Vec<u8> {
+        small.to_vec()
+    }
+}
 
 /// The numbers of a plane without most of their size.
 enum Packed<T> {
@@ -40,8 +61,8 @@ impl Block {
                 *out = number[lane];
             }
         }
-        match zstd::bulk::compress(&lanes, EFFORT) {
-            Ok(mut small) if small.len() < lanes.len() => {
+        match codec::squeeze(&lanes) {
+            Some(mut small) if small.len() < lanes.len() => {
                 small.shrink_to_fit();
                 Self::Small(small)
             }
@@ -50,8 +71,7 @@ impl Block {
     }
     fn unpack(&self, numbers: &mut [[u8; LANES]]) {
         let lanes = match self {
-            Self::Small(small) => &zstd::bulk::decompress(small, numbers.len() * LANES)
-                .expect("a block that was packed here can be read"),
+            Self::Small(small) => &codec::expand(small, numbers.len() * LANES),
             Self::Plain(lanes) => lanes,
         };
         for (lane, input) in lanes.chunks_exact(numbers.len()).enumerate() {

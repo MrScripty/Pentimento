@@ -16,11 +16,14 @@ bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 glam = { workspace = true }
-# Packs the numbers of layers that nobody looks at.
-zstd = "0.13"
 
 # Bevy with minimal features for half-edge mesh operations
 bevy = { workspace = true, optional = true, features = [
     "bevy_asset",
     "bevy_render",
 ] }
+
+# The compressor is C code, which the browser build has no compiler for.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Packs the numbers of layers that nobody looks at.
+zstd = "0.13"
