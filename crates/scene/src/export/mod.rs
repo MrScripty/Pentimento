@@ -175,6 +175,13 @@ fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
             false => "There are no objects to export.".into(),
         });
     }
+    #[cfg(feature = "mesh_painting")]
+    for entity in &entities {
+        // A material that is not there yet would be missing from the file.
+        if let Some(painted) = world.get::<crate::PaintableMesh>(*entity) {
+            crate::live_layers::settled(world, painted.mesh_id, |_, _| true)?;
+        }
+    }
     let meshes = world.resource::<Assets<Mesh>>();
     let materials = world.resource::<Assets<StandardMaterial>>();
     let images = world.resource::<Assets<Image>>();

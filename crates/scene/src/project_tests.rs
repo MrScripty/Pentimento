@@ -1683,7 +1683,7 @@ fn sculpt_projects_of_earlier_versions_open_and_save_in_the_current_format() {
         assert!(open(&mut again, &copy));
         assert_eq!(text(&document(&mut again)), before);
         let (project, _) = read_project(&copy).unwrap();
-        assert_eq!(project.document.version, VERSION);
+        assert_eq!(project.document.version, RECIPES - 1);
         let saved = project.objects.iter().find_map(|o| o.sculpt.as_ref());
         let saved = saved
             .unwrap()

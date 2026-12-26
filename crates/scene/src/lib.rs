@@ -93,6 +93,8 @@ mod picking;
 pub mod pixel_coverage;
 mod project;
 mod project_assets;
+#[cfg(all(test, feature = "mesh_painting", feature = "atmosphere"))]
+mod project_cost;
 mod project_file;
 mod project_uv;
 mod projection_mapping;

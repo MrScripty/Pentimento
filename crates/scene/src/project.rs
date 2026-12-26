@@ -1,7 +1,7 @@
 //! The editable project document: capturing it from the scene, checking it, and
 //! replacing the scene with it. Every load is prepared off-world.
 use crate::project_assets::{ImageDocument, MaterialDocument, MeshDocument, TextureTable};
-use crate::project_file::{self, FileIdentity};
+use crate::project_file::{self, FileIdentity, unsupported_version};
 use crate::{
     CanvasPlane, CanvasPlaneIdGenerator, OutboundUiMessages, PaintingResource, ProjectionTarget,
     ProjectionTargets,
@@ -10,6 +10,7 @@ use bevy::{ecs::message::Messages, prelude::*};
 use painting::{
     BrushPreset,
     layer::{LayerStack, LayerStackDocument},
+    uv_layers::UvLayersDocument,
 };
 use pentimento_ipc::{BevyToUi, BlendMode, ProjectCommand, SculptBrushSettings};
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Version written by this editor.
-const VERSION: u32 = 4;
+/// The newest version that this editor reads.
+const VERSION: u32 = 5;
+/// From this version on, a file may leave out what follows from the recipe of a layer.
+/// Files that leave out nothing keep the number before, so that older editors open them.
+const RECIPES: u32 = 5;
 const MOST_OBJECTS: usize = 256;
 
 /// What a project may hold in total.
@@ -111,6 +115,14 @@ impl ProjectState {
     /// Read-only native input boundary for document replacement.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.is_some() || self.waiting.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn notice(&self) -> &str {
+        self.notice.as_deref().unwrap_or_default()
     }
 }
 pub fn project_generation(world: &World) -> u64 {
@@ -748,9 +760,14 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         .map(|s| (crate::sculpt_mode::sculpt_snapshot(s), s.brush_autosmooth));
     #[cfg(not(feature = "sculpting"))]
     let sculpt_brush = None;
+    let mut layers = objects.iter().filter_map(|o| o.uv_layers.as_ref());
+    let leaves_out = layers.any(UvLayersDocument::is_unfinished);
     let document = ProjectDocument {
         format: "pentimento-project".into(),
-        version: VERSION,
+        version: match leaves_out {
+            true => RECIPES,
+            false => RECIPES - 1,
+        },
         next_object_id: next,
         next_plane_id: next_plane,
         next_mesh_id: next_mesh,
@@ -1043,6 +1060,7 @@ impl ProjectDocument {
             if let Some(layers) = &o.uv_layers {
                 layers.validate()?;
                 if self.version < 3
+                    || self.version < RECIPES && layers.has_recipes()
                     || o.mesh_uv.is_some()
                     || o.canvas.is_some()
                     || !o.has_uv0()
@@ -1599,10 +1617,7 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     crate::brush_ui::send_brush_state(world);
     Ok(())
 }
-fn unsupported_version(version: u32) -> String {
-    format!("Unsupported Pentimento project version {version} (supported: 1,2,3,4)")
-}
-/// Read a project written as text. Versions 1 to 3 always are; version 4 may be, for
+/// Read a project written as text. Versions 1 to 3 always are; later ones may be, for
 /// tools that edit projects.
 fn parse(bytes: &[u8]) -> Result<ProjectDocument, String> {
     // Header probe gives a useful unsupported-version error before interpreting v1 fields.
@@ -1628,8 +1643,9 @@ fn parse(bytes: &[u8]) -> Result<ProjectDocument, String> {
 fn read_project(path: &Path) -> Result<(PreparedProject, FileIdentity), String> {
     let mut file = project_file::open_regular(path)?;
     let identity = FileIdentity::of(&mut file).map_err(|e| format!("Cannot read project: {e}"))?;
-    let document = match project_file::decode(&mut file)? {
-        Some(document) => document,
+    let document = match project_file::decode::<ProjectDocument>(&mut file)? {
+        Some((version, document)) if version == document.version => document,
+        Some(_) => return Err(project_file::DAMAGED.into()),
         None => {
             let mut bytes = Vec::new();
             std::io::Seek::rewind(&mut file).map_err(|e| e.to_string())?;
@@ -1656,14 +1672,16 @@ fn write_project(
     for SurfaceDocument(mesh) in document.objects.iter().filter_map(|o| o.surface.as_ref()) {
         sculpting::validate_sculpt_surface(mesh).map_err(|e| e.to_string())?;
     }
-    project_file::replace(path, expected, |file| project_file::encode(file, document))
+    project_file::replace(path, expected, |file| {
+        project_file::encode(file, document.version, document)
+    })
 }
 /// The document of a project file as JSON with all arrays in place, for tools and
 /// tests. Written back as text, it opens like the original.
 pub fn project_file_as_json(path: &Path) -> Result<serde_json::Value, String> {
     let mut file = project_file::open_regular(path)?;
     match project_file::decode::<ProjectDocument>(&mut file)? {
-        Some(document) => serde_json::to_value(&document).map_err(|e| e.to_string()),
+        Some((_, document)) => serde_json::to_value(&document).map_err(|e| e.to_string()),
         None => {
             let text = std::fs::read(path).map_err(|e| e.to_string())?;
             serde_json::from_slice(&text).map_err(|e| e.to_string())
@@ -1697,7 +1715,7 @@ impl ProjectDocument {
                 + o.mesh_uv.as_ref().map_or(0, |uv| uv.pixels.len())
                 + o.uv_layers
                     .as_ref()
-                    .map_or(0, |uv| uv.value_count().div_ceil(4))
+                    .map_or(0, |uv| uv.stored_count().div_ceil(4))
         });
         let textures = self.textures.iter().map(|t| t.byte_count() / 4);
         #[cfg(feature = "atmosphere")]
@@ -1890,9 +1908,6 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
 /// Save now, or in a later frame if commands sent before are still to be carried out.
 fn save_when_ready(world: &mut World, save: WaitingSave) {
     let pending = pending_document_commands(world);
-    // A file should hold the same numbers on every machine.
-    #[cfg(feature = "mesh_painting")]
-    let pending = pending || crate::live_layers::unconfirmed(world);
     if pending && save.since.elapsed() < LONGEST_SAVE_WAIT {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;

@@ -762,6 +762,20 @@ impl MeshPaintingResource {
     pub fn has_active_stroke(&self) -> bool {
         self.active_stroke.is_some()
     }
+    /// Bytes of all layers, of the surfaces that brushes work on, and of the copies by
+    /// which changes from outside are found.
+    #[cfg(test)]
+    pub(crate) fn memory(&self) -> [usize; 3] {
+        let layers = self
+            .uv_layers
+            .values()
+            .map(|l| l.document().value_count() * 4);
+        let surfaces = self.uv_surfaces.values();
+        let surfaces = surfaces.map(|s| s.atlas.surface().pixel_count() * 16);
+        let shown = self.shared_display_bytes.values().map(Vec::len);
+        let own = self.shared_original_bytes.values().flatten().map(Vec::len);
+        [layers.sum(), surfaces.sum(), shown.chain(own).sum()]
+    }
     /// Actual retained pixel snapshot bytes; live authoring surfaces are separate.
     pub fn history_bytes(&self) -> usize {
         self.history.bytes()

@@ -395,25 +395,24 @@ pub(crate) fn capture(
     else {
         return Ok(None);
     };
-    validate_display(world, entity, current)?;
-    let t = world.get::<MeshPaintTexture>(entity).unwrap();
-    let images = world.resource::<Assets<Image>>();
-    let expected = composite_display(
-        layers.document(),
-        t.original_base_color,
-        t.original_texture
-            .as_ref()
-            .and_then(|h| images.get(h))
-            .and_then(|i| i.data.as_deref()),
-    );
-    if images.get(&t.image_handle).and_then(|i| i.data.as_deref()) != Some(expected.as_slice()) {
-        return Err("Shared UV display is pending; wait for settlement before saving".into());
+    let painting = world.resource::<MeshPaintingResource>();
+    // The pictures follow from the layers. That nobody else changed them has to be looked
+    // at only if somebody may have.
+    let is_known = crate::mesh_painting_system::is_known(world, entity, p.mesh_id);
+    check_display(world, entity, current, is_known)?;
+    let work = painting.get_uv_surface(p.mesh_id);
+    let holds =
+        |s: &painting::MeshUvSurface| layers.active().working_matches(s.atlas.surface().pixels());
+    if !is_known && !work.is_some_and(holds) {
+        return Err("Painting is not finished yet. Save again in a moment.".into());
     }
+    let t = world.get::<MeshPaintTexture>(entity).unwrap();
     let mut original = current.clone();
     original.base_color = t.original_color_source;
     original.base_color_texture = t.original_texture.clone();
     crate::material_paint::unpainted(world, entity, &mut original);
-    Ok(Some((layers.document().clone(), original)))
+    let keeps = |layer| crate::live_layers::keeps_planes(world, p.mesh_id, layer);
+    Ok(Some((layers.document().recipes(keeps), original)))
 }
 pub(crate) fn selected(world: &World) -> Option<(Entity, u32)> {
     let e = world.get_resource::<PaintMode>()?.direct_target?;
@@ -1005,9 +1004,10 @@ pub(crate) fn install(
     world: &mut World,
     entity: Entity,
     id: u32,
-    document: UvLayersDocument,
+    mut document: UvLayersDocument,
     material: Handle<StandardMaterial>,
 ) {
+    document.make_room();
     let active = document
         .layers
         .iter()

@@ -4,7 +4,8 @@
 //! describing them, and the document as JSON, where `{"blob": n}` stands for array
 //! `n`. All numbers are little-endian. Arrays are cut into blocks that are
 //! compressed on their own, so writing and reading use all processors.
-//! `docs/project-format-v4.md` describes every field.
+//! `docs/project-format-v4.md` describes every field, and `docs/project-format-v5.md` what
+//! a file may leave out.
 
 use painting::pixel_codec::{BlobReader, BlobWriter, with_blob_reader, with_blob_writer};
 use rayon::prelude::*;
@@ -17,7 +18,9 @@ use std::time::SystemTime;
 /// Neither text nor any other project file starts like this, and a transfer that
 /// converts line ends damages it.
 const MAGIC: [u8; 8] = *b"\x89PNTM\r\n\x1a";
-pub(crate) const CONTAINER_VERSION: u32 = 4;
+/// Versions of documents that containers hold. An editor reads the number before
+/// anything else, so an older one refuses what it would show wrongly.
+pub(crate) const CONTAINER_VERSIONS: std::ops::RangeInclusive<u32> = 4..=5;
 const HEADER_BYTES: usize = 72;
 const ENTRY_BYTES: usize = 64;
 const BLOCK_BYTES: usize = 1 << 20;
@@ -30,6 +33,10 @@ const BATCH: usize = 64;
 pub(crate) const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 /// Most arrays of a document. A large sculpted object has some for each of its chunks.
 const MAX_BLOBS: u32 = 1 << 22;
+
+pub(crate) fn unsupported_version(version: u32) -> String {
+    format!("Unsupported Pentimento project version {version} (supported: 1,2,3,4,5)")
+}
 
 /// Contents of a file as last read or written by this editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,8 +253,8 @@ impl Write for JsonLimit {
     }
 }
 
-/// Write a document into an empty file.
-pub(crate) fn encode(file: File, document: &impl Serialize) -> Result<File, String> {
+/// Write a document of the given version into an empty file.
+pub(crate) fn encode(file: File, version: u32, document: &impl Serialize) -> Result<File, String> {
     let mut writer = ArrayWriter {
         file,
         position: 0,
@@ -267,7 +274,7 @@ pub(crate) fn encode(file: File, document: &impl Serialize) -> Result<File, Stri
     writer.put(&index)?;
     let mut header = Vec::with_capacity(HEADER_BYTES);
     header.extend(MAGIC);
-    header.extend(CONTAINER_VERSION.to_le_bytes());
+    header.extend(version.to_le_bytes());
     header.extend((writer.entries.len() as u32).to_le_bytes());
     header.extend(index_offset.to_le_bytes());
     header.extend((json.0.len() as u64).to_le_bytes());
@@ -288,7 +295,7 @@ struct ArrayReader {
     budget: u64,
 }
 
-const DAMAGED: &str = "Project file is damaged";
+pub(crate) const DAMAGED: &str = "Project file is damaged";
 
 impl BlobReader for ArrayReader {
     fn size(&mut self, blob: u32) -> Result<usize, String> {
@@ -355,8 +362,8 @@ impl BlobReader for ArrayReader {
     }
 }
 
-/// Read the document of a container, or `None` if the file is none.
-pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>, String> {
+/// Read the version and the document of a container, or `None` if the file is none.
+pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<(u32, T)>, String> {
     let failed = |e| format!("Project read failed: {e}");
     file.seek(SeekFrom::Start(0)).map_err(failed)?;
     let mut start = Vec::new();
@@ -371,11 +378,8 @@ pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>, 
     };
     let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
     let long = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
-    if word(8) != CONTAINER_VERSION {
-        return Err(format!(
-            "Unsupported Pentimento project version {} (supported: 1,2,3,4)",
-            word(8)
-        ));
+    if !CONTAINER_VERSIONS.contains(&word(8)) {
+        return Err(unsupported_version(word(8)));
     }
     let (count, offset, json, length) = (word(12), long(16), long(24), long(32));
     let table = u64::from(count) * ENTRY_BYTES as u64;
@@ -422,7 +426,7 @@ pub(crate) fn decode<T: DeserializeOwned>(file: &mut File) -> Result<Option<T>, 
         budget: painting::memory::room().unwrap_or(u64::MAX),
     };
     with_blob_reader(reader, || serde_json::from_slice(json))
-        .map(Some)
+        .map(|document| Some((word(8), document)))
         .map_err(|e| format!("Invalid project schema: {e}"))
 }
 

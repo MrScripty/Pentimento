@@ -248,7 +248,7 @@ fn exchanged_textures_reach_the_picture_on_the_screen() {
 
 #[test]
 #[ignore = "needs a graphics card"]
-fn a_file_and_a_baked_layer_hold_the_processors_numbers() {
+fn a_file_holds_none_of_the_cards_numbers_and_a_baked_layer_waits_for_the_processors() {
     let other = changed(&graph("wood"), |_, _| true);
     let mut alone = studio(false, "wood");
     alone.follow(&other);
@@ -293,13 +293,13 @@ fn a_file_and_a_baked_layer_hold_the_processors_numbers() {
     let held = std::fs::File::open(&path).map(|mut f| crate::project_file::decode(&mut f));
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(saved.0, "{}", saved.1);
-    let held: Saved = held.unwrap().unwrap().expect("a project file");
+    let (_, held): (u32, Saved) = held.unwrap().unwrap().expect("a project file");
     let held: Vec<_> = held
         .objects
         .into_iter()
         .filter_map(|o| o.uv_layers)
         .collect();
-    assert_eq!(held, [expected]);
+    assert_eq!(held, [expected.recipes(|_| false)]);
 }
 
 /// The part of a project file that is looked at here.
