@@ -68,7 +68,12 @@ pub struct UvLayerMeta {
 #[serde(deny_unknown_fields)]
 pub struct UvLayerDocument {
     pub meta: UvLayerMeta,
-    #[serde(with = "crate::pixel_codec")]
+    /// Left out by [`UvLayersDocument::recipes`] for a layer that a material fills.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::pixel_codec"
+    )]
     pub pixels: Vec<[f32; 4]>,
     #[serde(
         default,
@@ -91,7 +96,7 @@ pub struct UvLayerDocument {
     )]
     pub height: Option<Vec<f32>>,
     /// What fills the layer or its mask by itself. The planes it fills lie among
-    /// the others, so that a file shows them at once; they are never edited by hand.
+    /// the others and are never edited by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<LiveLayer>,
     /// Where the live part lets the layer show, once it is worked out.
@@ -294,7 +299,10 @@ impl UvLayerDocument {
     }
     /// Numbers that this layer holds.
     fn values(&self) -> usize {
-        self.pixels.len().saturating_mul(self.channels())
+        match self.is_recipe() {
+            true => self.mask.as_ref().map_or(0, |mask| mask.len()),
+            false => self.pixels.len().saturating_mul(self.channels()),
+        }
     }
     /// Numbers for each texel once `live` fills the layer.
     fn channels_with(&self, live: &LiveLayer) -> usize {
@@ -312,6 +320,31 @@ impl UvLayerDocument {
                 (Some(_), _) => laid.shading,
                 (None, own) => own.as_ref().map_or(0, Shading::planes),
             }
+    }
+    /// Whether the planes that `live` fills are still to be worked out.
+    pub fn is_unfinished(&self) -> bool {
+        self.live.is_some() && self.live_mask.is_none()
+    }
+    /// Whether the layer was read from a file that leaves out what a material fills.
+    fn is_recipe(&self) -> bool {
+        self.is_filled() && self.pixels.is_empty()
+    }
+    /// The layer without what follows from `live` and everything around the layer.
+    fn recipe(&self) -> Self {
+        let own = |plane: &Option<Vec<f32>>| plane.clone().filter(|_| !self.is_filled());
+        Self {
+            meta: self.meta.clone(),
+            pixels: match self.is_filled() {
+                true => Vec::new(),
+                false => self.pixels.clone(),
+            },
+            mask: self.mask.clone(),
+            material: self.material.clone().filter(|_| !self.is_filled()),
+            height: own(&self.height),
+            live: self.live.clone(),
+            live_mask: None,
+            shading: self.shading.clone().filter(|_| !self.is_filled()),
+        }
     }
     /// Whether a material fills the layer, which leaves only its mask to paint.
     pub fn is_filled(&self) -> bool {
@@ -505,13 +538,22 @@ impl UvLayersDocument {
         }
         let mut ids = HashSet::new();
         for l in &self.layers {
+            let is_recipe = l.is_recipe();
+            if is_recipe
+                && (l.material.is_some()
+                    || l.height.is_some()
+                    || l.shading.is_some()
+                    || l.live_mask.is_some())
+            {
+                return Err("A UV layer has only a part of what fills it".into());
+            }
             if !ids.insert(l.meta.id)
                 || l.meta.id >= self.next_id
                 || l.meta.name.is_empty()
                 || l.meta.name.len() > 256
                 || !l.meta.opacity.is_finite()
                 || !(0.0..=1.0).contains(&l.meta.opacity)
-                || !valid_uv_pixels(&l.pixels, count)
+                || !(is_recipe || valid_uv_pixels(&l.pixels, count))
                 || l.mask.as_ref().is_some_and(|m| !valid_mask(m, count))
                 || l.live_mask
                     .as_ref()
@@ -541,10 +583,52 @@ impl UvLayersDocument {
         }
         Ok(())
     }
-    /// Numbers that all layers hold together.
+    /// Numbers that all layers hold together, or will hold once materials are worked out.
     pub fn value_count(&self) -> usize {
+        let count = (self.width as usize).saturating_mul(self.height as usize);
+        let layers = self.layers.iter().map(|l| match &l.live {
+            // What it holds from before may be more.
+            Some(live) if l.is_unfinished() => {
+                let filled = count.saturating_mul(l.channels_with(live));
+                filled.max(l.values())
+            }
+            _ => l.values(),
+        });
+        layers.fold(0, usize::saturating_add)
+    }
+    /// Numbers that a file of these layers holds.
+    pub fn stored_count(&self) -> usize {
         let layers = self.layers.iter().map(UvLayerDocument::values);
         layers.fold(0, usize::saturating_add)
+    }
+    /// These layers for a file: without the planes that can be worked out again from the
+    /// rest. `keep` names layers whose planes have to stay.
+    pub fn recipes(&self, keep: impl Fn(u32) -> bool) -> Self {
+        let follows = |l: &UvLayerDocument| l.is_unfinished() || !keep(l.meta.id);
+        let layer = |l: &UvLayerDocument| match l.live.is_some() && follows(l) {
+            true => l.recipe(),
+            false => l.clone(),
+        };
+        Self {
+            compositor: self.compositor.clone(),
+            layers: self.layers.iter().map(layer).collect(),
+            ..*self
+        }
+    }
+    /// Whether the planes of some layer are still to be worked out.
+    pub fn is_unfinished(&self) -> bool {
+        self.layers.iter().any(UvLayerDocument::is_unfinished)
+    }
+    /// Whether some layer lacks even the room for what fills it.
+    pub fn has_recipes(&self) -> bool {
+        self.layers.iter().any(UvLayerDocument::is_recipe)
+    }
+    /// Give layers that were read as recipes empty paint until they are worked out.
+    pub fn make_room(&mut self) {
+        let count = self.width as usize * self.height as usize;
+        for layer in self.layers.iter_mut().filter(|l| l.is_recipe()) {
+            layer.pixels = vec![[0.0; 4]; count];
+        }
     }
     /// Whether any layer has painted roughness or metalness.
     pub fn has_material(&self) -> bool {
@@ -1290,8 +1374,9 @@ impl UvLayers {
             }],
         })
     }
-    pub fn restore(document: UvLayersDocument) -> Result<Self, String> {
+    pub fn restore(mut document: UvLayersDocument) -> Result<Self, String> {
         document.validate()?;
+        document.make_room();
         Ok(Self {
             document: Lent::new(document),
             stamps: HashMap::new(),
