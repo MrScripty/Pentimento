@@ -106,6 +106,10 @@ settings or guides afterwards took 205 and 784 ms for 5,000 quads of the million
 load 19. Most of the time goes into smoothing directions and places (a third), preparing the
 surface, merging it, and measuring the distance.
 
+With a largest distance the tool tries several numbers of faces. Keeping the noisy shape within
+0.3% of its size took 19 s from the million triangles (16,867 faces) and 11 s from the five
+million (14,814 faces), at load 18.
+
 Reducing to quads has no rough answer. From the noisy shape, as triangles that are paired
 first, to a share of them:
 
