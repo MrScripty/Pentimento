@@ -84,6 +84,54 @@ fn links_replace_each_other_at_an_input_and_never_lead_in_a_circle() {
 }
 
 #[test]
+fn a_surface_joins_only_an_input_for_a_surface() {
+    let (catalog, _) = fixture();
+    let (end, noise, skin, mix) = (1, 2, 3, 4);
+    let graph = grown(&catalog, &["Noise", "SkinSurface", "MixSurfaces"]);
+    let refused = |from, output: &str, to, input| {
+        let output = output.into();
+        let link = GraphLink {
+            output,
+            ..link(from, to, input)
+        };
+        graph.refusal(&catalog, &link)
+    };
+    assert_eq!(refused(skin, "surface", end, "surface"), None);
+    assert_eq!(refused(skin, "surface", mix, "a"), None);
+    assert_eq!(refused(noise, "value", skin, "amount"), None);
+    let lost = refused(skin, "surface", end, "color").unwrap();
+    assert!(lost.contains("only be linked to an input for a surface"));
+    assert_eq!(refused(skin, "surface", mix, "factor"), Some(lost));
+    let wrong = refused(noise, "value", end, "surface").unwrap();
+    assert!(wrong.contains("takes only a surface"));
+}
+
+#[test]
+fn an_object_begins_with_one_surface_that_has_its_present_looks() {
+    let (catalog, _) = fixture();
+    let kinds: Vec<_> = catalog.surfaces().map(|n| &*n.kind).collect();
+    assert_eq!(kinds, ["StandardSurface", "SkinSurface", "LeafSurface"]);
+    let skin = catalog.node("SkinSurface").unwrap();
+    let color = ParamValue::Triple([1.0, 0.0, 0.0]);
+    let values = Values::from([
+        ("color".into(), color.clone()),
+        (
+            "roughness".into(),
+            skin.setting("roughness").unwrap().control.start(),
+        ),
+        ("metallic".into(), ParamValue::Number(1.0)),
+    ]);
+    let graph = catalog.surface_graph("SkinSurface", &values).unwrap();
+    // Only what the node has and what differs from its start.
+    assert_eq!(
+        graph.nodes[1].values,
+        Values::from([("color".into(), color)])
+    );
+    assert_eq!(graph.refusal(&catalog, &graph.links[0]), None);
+    assert!(catalog.surface_graph("MixSurfaces", &values).is_none());
+}
+
+#[test]
 fn only_changed_settings_are_kept_and_conditions_follow_them() {
     let (catalog, _) = fixture();
     let size = catalog.node("Noise").unwrap().setting("size").unwrap();

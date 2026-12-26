@@ -59,6 +59,12 @@ changed chunks upload. The object keeps its render mesh, hidden. Leaving sculpt 
 the chunks into one mesh and keeps the chunks with the object, so entering again costs
 nothing unless the object was edited in between.
 
+Objects of more than 20,000 faces are read and written on a thread. The object looks as
+before until everything of the other side is there, including the texture layout, the normal
+map and the displaced surface of painted height; then one frame replaces it all. Whatever
+the user asks for meanwhile waits and follows in order, except strokes. Entering can be
+called off with Esc or by choosing another mode. See `sculpt_mode/passage.rs`.
+
 ## Adaptive detail
 
 Before a tool moves anything, `refine_region` splits every edge that is too long at the

@@ -21,6 +21,8 @@ mod ambient_occlusion;
 mod asset_changes;
 #[cfg(all(test, feature = "mesh_painting"))]
 mod asset_changes_tests;
+#[cfg(any(feature = "mesh_editing", feature = "sculpting"))]
+mod background;
 mod brush_presets;
 mod brush_ui;
 mod camera;
@@ -104,6 +106,8 @@ mod sculpt_picking;
 #[cfg(feature = "selection")]
 mod selection;
 mod surface_cache;
+#[cfg(feature = "mesh_painting")]
+mod surface_shading;
 #[cfg(feature = "mesh_painting")]
 mod uv_layer_scene;
 mod uv_layout;

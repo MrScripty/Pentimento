@@ -458,7 +458,7 @@ impl Face {
 }
 
 /// How far the surface moves for each step along u and v.
-fn texture_axes(p: [Vec3; 3], uv: [Vec2; 3]) -> Option<(Vec3, Vec3)> {
+pub(crate) fn texture_axes(p: [Vec3; 3], uv: [Vec2; 3]) -> Option<(Vec3, Vec3)> {
     let (e1, e2) = (p[1] - p[0], p[2] - p[0]);
     let (d1, d2) = (uv[1] - uv[0], uv[2] - uv[0]);
     let area = d1.perp_dot(d2);
@@ -467,6 +467,29 @@ fn texture_axes(p: [Vec3; 3], uv: [Vec2; 3]) -> Option<(Vec3, Vec3)> {
         (e2 * d1.x - e1 * d2.x) / area,
     );
     (area != 0.0 && u.is_finite() && v.is_finite()).then_some((u, v))
+}
+
+/// What the triangles around a vertex add up to for its tangent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TangentSum {
+    sum: Vec3,
+    side: f32,
+}
+
+impl TangentSum {
+    /// Add a triangle that begins at the vertex, with its [`texture_axes`].
+    pub(crate) fn add(&mut self, p: [Vec3; 3], (u, v): (Vec3, Vec3), normal: Vec3) {
+        let a = (p[1] - p[0]).normalize_or_zero();
+        let b = (p[2] - p[0]).normalize_or_zero();
+        let angle = a.dot(b).clamp(-1.0, 1.0).acos();
+        self.sum += (u - normal * normal.dot(u)).normalize_or_zero() * angle;
+        self.side -= normal.cross(u).dot(v).signum() * angle;
+    }
+    pub(crate) fn tangent(self, normal: Vec3) -> [f32; 4] {
+        let any = || normal.normalize_or(Vec3::Y).any_orthonormal_vector();
+        let t = self.sum.try_normalize().unwrap_or_else(any);
+        [t.x, t.y, t.z, if self.side < 0.0 { -1.0 } else { 1.0 }]
+    }
 }
 
 /// Tangents along u for vertices without any, weighted by corner angles as
@@ -478,34 +501,24 @@ pub fn tangents(
     triangles: impl Iterator<Item = [u32; 3]>,
 ) -> Vec<[f32; 4]> {
     let count = positions.len().min(normals.len()).min(uvs.len());
-    let mut sums = vec![(Vec3::ZERO, 0.0f32); positions.len()];
+    let mut sums = vec![TangentSum::default(); positions.len()];
     for triangle in triangles {
         let corners = triangle.map(|c| c as usize);
         if corners.iter().any(|c| *c >= count) {
             continue;
         }
         let p = corners.map(|c| Vec3::from(positions[c]));
-        let Some((u, v)) = texture_axes(p, corners.map(|c| Vec2::from(uvs[c]))) else {
+        let Some(axes) = texture_axes(p, corners.map(|c| Vec2::from(uvs[c]))) else {
             continue;
         };
         for (i, corner) in corners.into_iter().enumerate() {
-            let a = (p[(i + 1) % 3] - p[i]).normalize_or_zero();
-            let b = (p[(i + 2) % 3] - p[i]).normalize_or_zero();
-            let angle = a.dot(b).clamp(-1.0, 1.0).acos();
-            let normal = Vec3::from(normals[corner]);
-            let flat = (u - normal * normal.dot(u)).normalize_or_zero();
-            let (sum, side) = &mut sums[corner];
-            *sum += flat * angle;
-            *side -= normal.cross(u).dot(v).signum() * angle;
+            let p = [p[i], p[(i + 1) % 3], p[(i + 2) % 3]];
+            sums[corner].add(p, axes, Vec3::from(normals[corner]));
         }
     }
     sums.into_iter()
         .zip(normals.iter().map(|n| Vec3::from(*n)))
-        .map(|((sum, side), normal)| {
-            let any = || normal.normalize_or(Vec3::Y).any_orthonormal_vector();
-            let t = sum.try_normalize().unwrap_or_else(any);
-            [t.x, t.y, t.z, if side < 0.0 { -1.0 } else { 1.0 }]
-        })
+        .map(|(sum, normal)| sum.tangent(normal))
         .collect()
 }
 

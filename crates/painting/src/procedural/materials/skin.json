@@ -1,0 +1,30 @@
+{
+  "nodes": [
+    {"id":1,"kind":"Noise","at":[-1610,-320],"values":{"size":14,"detail":6,"roughness":0.6,"seed":1}},
+    {"id":2,"kind":"Ramp","at":[-1380,-320],"values":{"ramp":[{"at":0.2,"color":[0.4072,0.1413,0.0887]},{"at":0.5,"color":[0.5647,0.2623,0.1746]},{"at":0.8,"color":[0.6724,0.3763,0.2623]}]}},
+    {"id":3,"kind":"Noise","at":[-1610,-40],"values":{"size":1.1,"detail":4,"roughness":0.65,"seed":2}},
+    {"id":4,"kind":"MapRange","at":[-1380,-60],"values":{"from_low":0.62,"from_high":0.82,"to_low":0,"to_high":0.55,"curve":"Smooth"}},
+    {"id":5,"kind":"Mix","at":[-1150,-220],"values":{"above":[0.2122,0.0513,0.0307]}},
+    {"id":6,"kind":"Cells","at":[-1610,240],"values":{"size":0.5,"seed":3}},
+    {"id":7,"kind":"MapRange","at":[-1380,240],"values":{"from_low":0,"from_high":0.2,"to_low":0,"to_high":1,"curve":"Smooth"}},
+    {"id":8,"kind":"MixValues","at":[-920,120],"values":{"a":0.62,"b":0.38}},
+    {"id":9,"kind":"Curvature","at":[-1380,480],"values":{"size":5}},
+    {"id":10,"kind":"MixValues","at":[-920,340],"values":{"a":1.0,"b":0.75}},
+    {"id":11,"kind":"SkinSurface","at":[-460,-80],"values":{"reach":0.9,"spread":[1.0,0.36,0.2]}},
+    {"id":12,"kind":"Material","at":[0,-100],"values":{"lay_height":true,"depth":0.03}}
+  ],
+  "links": [
+    {"from":1,"output":"value","to":2,"input":"value"},
+    {"from":3,"output":"value","to":4,"input":"value"},
+    {"from":4,"output":"value","to":5,"input":"factor"},
+    {"from":2,"output":"color","to":5,"input":"below"},
+    {"from":6,"output":"border","to":7,"input":"value"},
+    {"from":7,"output":"value","to":8,"input":"factor"},
+    {"from":9,"output":"cavities","to":10,"input":"factor"},
+    {"from":5,"output":"color","to":11,"input":"color"},
+    {"from":8,"output":"value","to":11,"input":"roughness"},
+    {"from":10,"output":"value","to":11,"input":"amount"},
+    {"from":11,"output":"surface","to":12,"input":"surface"},
+    {"from":7,"output":"value","to":12,"input":"height"}
+  ]
+}

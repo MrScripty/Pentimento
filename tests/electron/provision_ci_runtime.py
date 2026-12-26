@@ -18,11 +18,11 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-VERSION = '44.7.1'
+VERSION = '44.13.3'
 ARCHIVE_NAME = f'electron-v{VERSION}-linux-x64.zip'
 RELEASE_URL = f'https://github.com/electron/electron/releases/download/v{VERSION}'
 # Official SHASUMS256.txt and the locked npm package's checksums.json agree.
-ARCHIVE_SHA256 = 'fd4349ce666251f66acba2c88064ae6d65d5c61c0a44e68dd028d7c7f30eaa47'
+ARCHIVE_SHA256 = 'a0d99f3d753967b721265ecdd6d53ce57877604add9e63e345559a22e5d28bf2'
 DESTINATION = Path(f'/usr/lib/pentimento-ci/electron-{VERSION}')
 MAX_ARCHIVE = 300 * 1024 * 1024
 MAX_UNPACKED = 1024 * 1024 * 1024

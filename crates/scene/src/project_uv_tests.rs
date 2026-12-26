@@ -509,7 +509,12 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     pixel_huge.validate().unwrap();
     // Earlier versions were JSON and had to stay small.
     pixel_huge.version = 3;
-    assert!(pixel_huge.validate().unwrap_err().contains("budget"));
+    assert!(
+        pixel_huge
+            .validate()
+            .unwrap_err()
+            .contains("too much paint")
+    );
     app.world_mut()
         .entity_mut(a)
         .insert(crate::ProjectionTarget::uv_atlas((8, 8)));

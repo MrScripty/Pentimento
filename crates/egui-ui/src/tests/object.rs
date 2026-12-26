@@ -9,12 +9,14 @@ pub(super) fn look() -> LookState {
                 name: "Lamp".into(),
                 selected: true,
                 light: LightSettings::new(LightKind::Spot),
+                picture: None,
             },
             SceneLightInfo {
                 id: 5,
                 name: "Window".into(),
                 selected: false,
                 light: LightSettings::new(LightKind::Area),
+                picture: None,
             },
         ],
         surroundings: Surroundings::default(),
@@ -37,6 +39,7 @@ pub(super) fn look() -> LookState {
                 clearcoat_roughness: 0.5,
                 double_sided: false,
             },
+            surface: None,
         }),
         selected: 2,
         can_undo: true,
@@ -44,6 +47,8 @@ pub(super) fn look() -> LookState {
         picking_focus: false,
         turntable: None,
         busy: false,
+        light_patterns: true,
+        medium: None,
     }
 }
 fn with(change: impl FnOnce(&mut LookState)) -> Harness {
@@ -100,6 +105,51 @@ fn the_material_of_the_selected_object_changes_one_value_at_a_time() {
     };
     h = with(coated);
     assert!(h.has("Coat roughness"));
+}
+
+#[test]
+fn a_material_is_made_of_nodes_below_the_object() {
+    let mut h = with(|_| {});
+    h.materials();
+    let sent = asked(h.choose("Make it of nodes", "Skin and wax"));
+    let LookCommand::SetSurface {
+        graph: Some(graph),
+        edit: 1,
+    } = sent
+    else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(graph["nodes"][1]["kind"], "SkinSurface");
+    assert!(
+        !h.has("Nodes and links"),
+        "the renderer has not taken it yet"
+    );
+    let mut state = look();
+    state.material.as_mut().unwrap().surface = Some(SurfaceState { graph, edit: 1 });
+    h.tell(BevyToUi::LookStateChanged(Box::new(state.clone())));
+    assert_eq!(
+        asked(h.frame(vec![])),
+        LookCommand::ShowSurface { shown: true }
+    );
+    h.settle();
+    assert!(h.has("Nodes and links") && !h.has("Metallic"));
+
+    // Undoing belongs to the objects, and another mode closes the graph.
+    let pane = h.control("Nodes and links").rect;
+    h.press(pane.left_top() + egui::vec2(12.0, 12.0));
+    let undone = asked(h.key_with(egui::Key::Z, COMMAND));
+    assert_eq!(undone, LookCommand::Object(SceneObjectCommand::Undo));
+    assert_eq!(
+        asked(h.click("Remove the nodes")),
+        LookCommand::SetSurface {
+            graph: None,
+            edit: 2
+        }
+    );
+    state.material.as_mut().unwrap().surface = None;
+    h.tell(BevyToUi::LookStateChanged(Box::new(state)));
+    h.settle();
+    assert!(h.has("Metallic") && !h.has("Nodes and links"));
 }
 
 #[test]
@@ -197,6 +247,7 @@ fn shadows_of_an_area_light_are_switched_and_too_many_are_told() {
                 name: format!("Window {id}"),
                 selected: id == 0,
                 light: light.clone(),
+                picture: None,
             });
             look.lights = lights.collect();
         })
@@ -272,4 +323,61 @@ fn the_camera_and_the_turntable_are_set() {
     assert!(!h.has("Thickness"));
     let commands = h.click("Shade corners");
     assert!(matches!(&commands[..], [UiToBevy::UpdateAmbientOcclusion(shade)] if shade.enabled));
+}
+
+#[test]
+fn a_spot_light_shines_through_water_or_a_picture() {
+    let changed = |commands| match asked(commands) {
+        LookCommand::SetLight { id: 4, light } => light.pattern.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let net = LightPattern::new(LightPatternKind::Caustics, LightKind::Spot);
+    let mut h = with(|look| look.lights[0].light.pattern = Some(net.clone()));
+    assert_eq!(changed(h.number("Pattern size", "50")).size, 0.5);
+    assert_eq!(changed(h.number("Pattern drift", "2")).drift, 2.0);
+    assert!(h.has("Pattern sharpness") && !h.has("Repeat the picture"));
+    h.click("Choose a picture…");
+    h.settle();
+    let commands = h.enter("/tmp/leaves.png");
+    assert!(
+        matches!(asked(commands), LookCommand::LoadLightPicture { id: 4, path } if path == "/tmp/leaves.png")
+    );
+    let mut h = with(|look| {
+        look.lights[0].light.pattern = Some(LightPattern {
+            kind: LightPatternKind::Picture,
+            ..net
+        });
+        look.lights[0].picture = Some("leaves.png".into());
+    });
+    assert!(h.has("Pattern: Pattern: leaves.png"));
+    assert!(changed(h.click("Repeat the picture")).repeat);
+    assert!(!h.has("Pattern sharpness") && !h.has("Pattern drift"));
+    let h = with(|look| look.light_patterns = false);
+    assert!(
+        !h.has("Pattern: Pattern: none"),
+        "nothing is offered in vain"
+    );
+}
+
+#[test]
+fn water_and_haze_start_from_a_kind_and_are_changed_from_there() {
+    let changed = |commands| match asked(commands) {
+        LookCommand::SetMedium(Some(medium)) => medium,
+        other => panic!("{other:?}"),
+    };
+    let h = with(|_| {});
+    assert!(h.has("Water and haze: None") && !h.has("Visibility"));
+    let dust = Medium::new(MediumKind::Dust);
+    let mut h = with(|look| look.medium = Some(dust.clone()));
+    assert_eq!(changed(h.number("Visibility", "12")).visibility, 12.0);
+    assert_eq!(changed(h.number("Light shafts", "20")).shafts, 0.2);
+    let own = changed(h.click("Light of the surroundings"));
+    assert_eq!(own.color, Some(dust.tint));
+    let h = with(|look| {
+        look.medium = Some(Medium {
+            specks: 0.0,
+            ..dust
+        });
+    });
+    assert!(!h.has("Particle size"));
 }

@@ -16,6 +16,7 @@ use super::program::{
     Projection, Surface, VectorArithmetic, Wave,
 };
 use crate::pixel_filter::{decode, encode, from_hsv, to_hsv};
+use crate::shading::{Property, Spread};
 use crate::threads;
 use crate::tip::noise3;
 
@@ -49,6 +50,9 @@ pub struct Filled {
     /// Relief in metres.
     pub relief: Option<Vec<f32>>,
     pub mask: Option<Vec<f32>>,
+    /// In the order of [`Property::ALL`]. What is the same everywhere is so beside the
+    /// surface too.
+    pub shading: Option<Box<[Spread; Property::COUNT]>>,
 }
 
 /// A rectangle of an image: left, top, width and height.
@@ -63,6 +67,8 @@ struct Part<'a> {
     color: Option<&'a mut [[f32; 3]]>,
     /// Roughness, metal, relief and mask.
     single: [Option<&'a mut [f32]>; 4],
+    /// Properties that change from place to place, each with its lane.
+    shading: Vec<(usize, Option<&'a mut [f32]>)>,
 }
 
 /// Everything a step may look at besides lanes.
@@ -183,6 +189,13 @@ impl Program {
             metallic: single(c.metallic),
             relief: single(c.height),
             mask: single(c.mask),
+            shading: c.shading.map(|lanes| {
+                let plane = |lane: u32| match self.constants.get(lane as usize) {
+                    Some(value) => Spread::Even(*value),
+                    None => Spread::Texels(vec![0.0; count]),
+                };
+                Box::new(lanes.map(plane))
+            }),
         }
     }
 
@@ -202,6 +215,15 @@ impl Program {
             out.relief.as_deref_mut(),
             out.mask.as_deref_mut(),
         ];
+        let lanes = self.channels.shading.into_iter().flatten();
+        let channels = out.shading.iter_mut().flat_map(|all| all.iter_mut());
+        let mut shading: Vec<(usize, Option<&mut [f32]>)> = lanes
+            .zip(channels)
+            .filter_map(|(lane, channel)| match channel {
+                Spread::Texels(plane) => Some((lane as usize, Some(&mut plane[..]))),
+                Spread::Even(_) => None,
+            })
+            .collect();
         let mut parts = Vec::new();
         let (mut top, mut runs, mut found) = (y, Vec::<Range<usize>>::new(), 0);
         for row in y..y + h {
@@ -222,6 +244,10 @@ impl Program {
                 top: top as usize,
                 color: cut(&mut color, count),
                 single: single.each_mut().map(|channel| cut(channel, count)),
+                shading: shading
+                    .iter_mut()
+                    .map(|(lane, plane)| (*lane, cut(plane, count)))
+                    .collect(),
             });
             (top, found) = (row + 1, 0);
         }
@@ -275,6 +301,11 @@ impl Program {
                 for (channel, from) in part.single.iter_mut().zip(single) {
                     if let (Some(channel), Some(lane)) = (channel, from) {
                         channel[at] = finite(lanes[lane as usize][i]);
+                    }
+                }
+                for (lane, plane) in &mut part.shading {
+                    if let Some(plane) = plane {
+                        plane[at] = finite(lanes[*lane][i]);
                     }
                 }
             }

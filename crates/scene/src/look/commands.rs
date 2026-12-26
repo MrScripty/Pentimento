@@ -1,15 +1,22 @@
 //! Commands from the interface, and the state it is told in return.
 
 use super::history::{self, Change, SceneHistory, Subject};
+use super::light_pattern::{self, Slide};
+use super::medium;
 use super::{Ground, LookSettings, SceneLight, SceneLook, lights, tell};
-use crate::object_material;
+#[cfg(feature = "mesh_painting")]
+use crate::live_pictures::LivePictures;
+use crate::object_material::{self, OwnMaterial};
 use crate::{CanvasPlane, OutboundUiMessages, Selected};
 use bevy::prelude::*;
+#[cfg(feature = "mesh_painting")]
+use pentimento_ipc::SurfaceState;
 use pentimento_ipc::{
-    AmbientOcclusionSettings, BevyToUi, LightSettings, LightingSettings, LookCommand, LookState,
-    ObjectMaterial, SceneLightInfo, SceneObjectCommand, SelectedMaterial, Surroundings,
-    SurroundingsKind, Turntable, ViewSettings,
+    AmbientOcclusionSettings, BevyToUi, LightKind, LightPattern, LightPatternKind, LightSettings,
+    LightingSettings, LookCommand, LookState, Medium, ObjectMaterial, SceneLightInfo,
+    SceneObjectCommand, SelectedMaterial, Surroundings, SurroundingsKind, Turntable, ViewSettings,
 };
+use std::sync::Arc;
 
 /// Longest name of a light in bytes.
 pub(super) const LONGEST_NAME: usize = 256;
@@ -18,6 +25,9 @@ pub(super) struct StatePlugin;
 
 impl Plugin for StatePlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(feature = "mesh_painting")]
+        app.init_resource::<SurfaceEditor>()
+            .add_systems(Last, draw_surface);
         app.init_resource::<Published>()
             .add_systems(Last, publish)
             .add_systems(
@@ -34,6 +44,31 @@ impl Plugin for StatePlugin {
 struct Published {
     wanted: bool,
     last: Option<LookState>,
+}
+
+/// What an interface does with the nodes of an object's material.
+#[cfg(feature = "mesh_painting")]
+#[derive(Resource, Default)]
+struct SurfaceEditor {
+    /// Number of the last change, which it waits for.
+    edit: u32,
+    shown: bool,
+}
+
+/// Draw pictures of the nodes that an interface shows.
+#[cfg(feature = "mesh_painting")]
+fn draw_surface(
+    editor: Res<SurfaceEditor>,
+    pictures: Option<ResMut<LivePictures>>,
+    outbound: Option<ResMut<OutboundUiMessages>>,
+    objects: Query<Option<&crate::surface_shading::OwnSurface>, OneMaterial>,
+) {
+    if editor.shown
+        && let (Some(mut pictures), Some(mut outbound)) = (pictures, outbound)
+    {
+        let surface = objects.single().ok().flatten();
+        pictures.update_surface(surface.map(|s| &*s.graph), &mut outbound);
+    }
 }
 
 pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
@@ -68,12 +103,30 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
             Ok(())
         }
         LookCommand::SetMaterial(next) => set_material(world, next),
+        #[cfg(feature = "mesh_painting")]
+        LookCommand::SetSurface { graph, edit } => {
+            world.resource_mut::<SurfaceEditor>().edit = edit;
+            set_surface(world, graph.as_ref())
+        }
+        #[cfg(feature = "mesh_painting")]
+        LookCommand::ShowSurface { shown } => {
+            world.resource_mut::<SurfaceEditor>().shown = shown;
+            if let Some(mut pictures) = world.get_resource_mut::<LivePictures>() {
+                pictures.show_surface(shown);
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "mesh_painting"))]
+        LookCommand::SetSurface { .. } | LookCommand::ShowSurface { .. } => Ok(()),
         LookCommand::SetTurntable(next) => set_turntable(world, next),
         LookCommand::SavePicture(request) => {
             super::picture::begin(world, request);
             Ok(())
         }
         LookCommand::Object(command) => object_command(world, command),
+        LookCommand::LoadLightPicture { id, path } => load_picture(world, id, &path),
+        LookCommand::SetMedium(next) => set_medium(world, next),
+        LookCommand::StartMedium(kind) => set_medium(world, Some(Medium::new(kind))),
     };
     if let Err(message) = done {
         // The interface goes back to what is true.
@@ -95,7 +148,7 @@ fn add_light(world: &mut World, settings: LightSettings) -> Result<(), String> {
     let place = camera
         .unwrap_or_else(|| Transform::from_xyz(2.0, 3.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y));
     let name = lights::name(settings.kind).to_owned();
-    let light = lights::spawn(world, settings, name, place);
+    let light = lights::spawn(world, settings, None, name, place);
     crate::selection::clear(world);
     crate::selection::add(world, light);
     history::added(world, vec![light]);
@@ -123,16 +176,59 @@ fn set_light(world: &mut World, id: u32, next: LightSettings) -> Result<(), Stri
     if next == before.settings {
         return Ok(());
     }
+    let next = SceneLight {
+        settings: next,
+        ..before.clone()
+    };
+    change_light(world, entity, Subject::Light(id), before, next)
+}
+
+/// Exchange a light, if all lights can then be shown together.
+fn change_light(
+    world: &mut World,
+    entity: Entity,
+    subject: Subject,
+    before: SceneLight,
+    next: SceneLight,
+) -> Result<(), String> {
+    let mut lights = world.query::<&SceneLight>();
+    let others = lights.iter(world).filter(|light| light.id != next.id);
+    light_pattern::validate_all(others.chain([&next]))?;
     let name = world.get::<Name>(entity).cloned().unwrap_or_default();
-    history::record(
-        world,
-        Subject::Light(id),
-        Change::Light(entity, before, name),
-    );
-    world
-        .entity_mut(entity)
-        .insert(SceneLight { id, settings: next });
+    history::record(world, subject, Change::Light(entity, before, name));
+    world.entity_mut(entity).insert(next);
     Ok(())
+}
+
+fn load_picture(world: &mut World, id: u32, path: &str) -> Result<(), String> {
+    let (_, light) = find_light(world, id)?;
+    if !matches!(
+        light.settings.kind,
+        LightKind::Spot | LightKind::Directional
+    ) {
+        return Err("Only spot and directional lights shine through a picture.".into());
+    }
+    light_pattern::load(world, id, path);
+    Ok(())
+}
+
+/// Let a light shine through a picture that has been read.
+pub(super) fn use_slide(world: &mut World, id: u32, slide: Slide) -> Result<(), String> {
+    let (entity, before) = find_light(world, id)?;
+    let mut next = before.clone();
+    // The same picture in another light is the same texture.
+    let mut lights = world.query::<&SceneLight>();
+    let mut known = lights.iter(world).filter_map(|light| light.slide.as_ref());
+    let known = known.find(|known| ***known == slide).cloned();
+    next.slide = Some(known.unwrap_or_else(|| Arc::new(slide)));
+    match &mut next.settings.pattern {
+        Some(pattern) => pattern.kind = LightPatternKind::Picture,
+        none => {
+            let kind = next.settings.kind;
+            *none = Some(LightPattern::new(LightPatternKind::Picture, kind));
+        }
+    }
+    change_light(world, entity, Subject::Once, before, next)
 }
 
 fn rename_light(world: &mut World, id: u32, name: String) -> Result<(), String> {
@@ -240,6 +336,21 @@ fn set_view(world: &mut World, next: ViewSettings) -> Result<(), String> {
     Ok(())
 }
 
+fn set_medium(world: &mut World, next: Option<Medium>) -> Result<(), String> {
+    next.as_ref().map_or(Ok(()), medium::validate)?;
+    let kind = |medium: &Option<Medium>| medium.as_ref().map(|m| m.kind);
+    let now = &world.resource::<SceneLook>().medium;
+    if next != *now {
+        let subject = match kind(&next) == kind(now) {
+            true => Subject::Medium,
+            false => Subject::Once,
+        };
+        record_settings(world, subject);
+        world.resource_mut::<SceneLook>().medium = next;
+    }
+    Ok(())
+}
+
 pub(super) fn focus_at(world: &mut World, depth: f32) {
     let mut view = world.resource::<SceneLook>().view.clone();
     view.focus = Some(depth.clamp(0.01, 10_000.0));
@@ -294,10 +405,24 @@ fn material_owner(world: &mut World) -> Option<Entity> {
 }
 
 fn set_material(world: &mut World, next: ObjectMaterial) -> Result<(), String> {
+    change_material(world, |before| Ok(before.with(next)))
+}
+
+/// Make the material of the selected object of nodes, or leave it as it is without them.
+#[cfg(feature = "mesh_painting")]
+fn set_surface(world: &mut World, graph: Option<&serde_json::Value>) -> Result<(), String> {
+    change_material(world, |before| before.with_surface(graph))
+}
+
+fn change_material(
+    world: &mut World,
+    change: impl FnOnce(&OwnMaterial) -> Result<OwnMaterial, String>,
+) -> Result<(), String> {
     let owner = material_owner(world).ok_or("Select one object to change its material.")?;
     let before = object_material::read(world, owner).ok_or("This object has no material.")?;
-    if before.values != next {
-        object_material::write(world, owner, &before.with(next))?;
+    let next = change(&before)?;
+    if before != next {
+        object_material::write(world, owner, &next)?;
         let change = Change::Material(owner, Box::new(before));
         history::record(world, Subject::Material(owner), change);
     }
@@ -383,6 +508,7 @@ fn state(world: &mut World) -> LookState {
             name: name.to_string(),
             selected,
             light: light.settings.clone(),
+            picture: light.slide.as_ref().map(|slide| slide.name.clone()),
         })
         .collect();
     lights.sort_by_key(|light| light.id);
@@ -392,12 +518,21 @@ fn state(world: &mut World) -> LookState {
     let ground = grounds.iter(world).any(|v| *v != Visibility::Hidden);
     let material = material_owner(world).and_then(|owner| {
         let name = world.get::<Name>(owner).map_or("Object", |n| n.as_str());
+        let own = object_material::read(world, owner)?;
         Some(SelectedMaterial {
             name: name.to_owned(),
-            material: object_material::read(world, owner)?.values,
+            material: own.values,
+            #[cfg(feature = "mesh_painting")]
+            surface: own.surface.map(|surface| SurfaceState {
+                graph: serde_json::to_value(&*surface.graph).unwrap_or_default(),
+                edit: world.resource::<SurfaceEditor>().edit,
+            }),
+            #[cfg(not(feature = "mesh_painting"))]
+            surface: None,
         })
     });
     let busy = super::picture::busy(world);
+    let light_patterns = world.resource::<light_pattern::Patterns>().usable;
     let settings = LookSettings::of(world);
     let look = world.resource::<SceneLook>();
     let history = world.resource::<SceneHistory>();
@@ -416,6 +551,8 @@ fn state(world: &mut World) -> LookState {
         picking_focus: look.picking_focus,
         turntable: look.turntable,
         busy,
+        light_patterns,
+        medium: settings.medium,
     }
 }
 

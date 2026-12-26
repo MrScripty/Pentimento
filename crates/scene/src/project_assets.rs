@@ -36,6 +36,114 @@ enum IndexDocument {
     U16(#[serde(with = "painting::pixel_codec")] Vec<u16>),
     U32(#[serde(with = "painting::pixel_codec")] Vec<u32>),
 }
+/// The lists of a mesh, wherever they lie.
+struct Lists<'a> {
+    positions: &'a [[f32; 3]],
+    normals: Option<&'a [[f32; 3]]>,
+    uv0: Option<&'a [[f32; 2]]>,
+    uv1: Option<&'a [[f32; 2]]>,
+    tangents: Option<&'a [[f32; 4]]>,
+    colors: Option<&'a [[f32; 4]]>,
+    indices: IndexList<'a>,
+}
+enum IndexList<'a> {
+    None,
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+}
+impl<'a> Lists<'a> {
+    fn of(mesh: &'a Mesh) -> Result<Self, String> {
+        if mesh.primitive_topology() != PrimitiveTopology::TriangleList
+            || mesh.morph_targets().is_some()
+        {
+            return Err("Project v1 supports triangle meshes without morph targets".into());
+        }
+        let supported = [
+            Mesh::ATTRIBUTE_POSITION.id,
+            Mesh::ATTRIBUTE_NORMAL.id,
+            Mesh::ATTRIBUTE_UV_0.id,
+            Mesh::ATTRIBUTE_UV_1.id,
+            Mesh::ATTRIBUTE_TANGENT.id,
+            Mesh::ATTRIBUTE_COLOR.id,
+        ];
+        if mesh.attributes().any(|(a, _)| !supported.contains(&a.id)) {
+            return Err("Project v1 does not support this mesh attribute".into());
+        }
+        let f3 = |a| match mesh.attribute(a) {
+            None => Ok(None),
+            Some(VertexAttributeValues::Float32x3(v)) => Ok(Some(&v[..])),
+            _ => Err("Unsupported mesh attribute format".to_string()),
+        };
+        let f2 = |a| match mesh.attribute(a) {
+            None => Ok(None),
+            Some(VertexAttributeValues::Float32x2(v)) => Ok(Some(&v[..])),
+            _ => Err("Unsupported mesh attribute format".to_string()),
+        };
+        let f4 = |a| match mesh.attribute(a) {
+            None => Ok(None),
+            Some(VertexAttributeValues::Float32x4(v)) => Ok(Some(&v[..])),
+            _ => Err("Unsupported mesh attribute format".to_string()),
+        };
+        Ok(Self {
+            positions: f3(Mesh::ATTRIBUTE_POSITION)?.ok_or("Missing mesh positions")?,
+            normals: f3(Mesh::ATTRIBUTE_NORMAL)?,
+            uv0: f2(Mesh::ATTRIBUTE_UV_0)?,
+            uv1: f2(Mesh::ATTRIBUTE_UV_1)?,
+            tangents: f4(Mesh::ATTRIBUTE_TANGENT)?,
+            colors: f4(Mesh::ATTRIBUTE_COLOR)?,
+            indices: match mesh.indices() {
+                None => IndexList::None,
+                Some(Indices::U16(v)) => IndexList::U16(v),
+                Some(Indices::U32(v)) => IndexList::U32(v),
+            },
+        })
+    }
+    fn validate(&self) -> Result<(), String> {
+        // As many as can be numbered. That they fit into memory is known when they are
+        // here.
+        self.validate_within(u32::MAX as usize, 3 << 30)
+    }
+    fn validate_within(&self, max_vertices: usize, max_corners: usize) -> Result<(), String> {
+        let n = self.positions.len();
+        let lengths = [
+            self.normals.map(<[_]>::len),
+            self.uv0.map(<[_]>::len),
+            self.uv1.map(<[_]>::len),
+            self.tangents.map(<[_]>::len),
+            self.colors.map(<[_]>::len),
+        ];
+        fn finite<const N: usize>(values: &[[f32; N]]) -> bool {
+            let values = values.par_iter().with_min_len(1 << 14);
+            values.all(|v| v.iter().all(|v| v.is_finite()))
+        }
+        let finite = finite(self.positions)
+            && self.normals.is_none_or(finite)
+            && self.uv0.is_none_or(finite)
+            && self.uv1.is_none_or(finite)
+            && self.tangents.is_none_or(finite)
+            && self.colors.is_none_or(finite);
+        let (count, valid) = match self.indices {
+            IndexList::None => (n, true),
+            IndexList::U16(v) => (v.len(), v.iter().all(|&i| (i as usize) < n)),
+            IndexList::U32(v) => {
+                let known = v.par_iter().with_min_len(1 << 14);
+                (v.len(), known.all(|&i| (i as usize) < n))
+            }
+        };
+        if n == 0
+            || n > max_vertices
+            || count > max_corners
+            || count == 0
+            || count % 3 != 0
+            || !valid
+            || !finite
+            || lengths.into_iter().flatten().any(|v| v != n)
+        {
+            return Err("Invalid or over-limit project mesh arrays/indices".into());
+        }
+        Ok(())
+    }
+}
 impl MeshDocument {
     pub(crate) fn has_uv0(&self) -> bool {
         self.uv0.as_ref().is_some_and(|v| !v.is_empty())
@@ -86,103 +194,52 @@ impl MeshDocument {
             .is_some_and(|rhs| serde_json::to_vec(&rhs).ok() == serde_json::to_vec(self).ok())
     }
     pub fn capture(mesh: &Mesh) -> Result<Self, String> {
-        if mesh.primitive_topology() != PrimitiveTopology::TriangleList
-            || mesh.morph_targets().is_some()
-        {
-            return Err("Project v1 supports triangle meshes without morph targets".into());
-        }
-        let supported = [
-            Mesh::ATTRIBUTE_POSITION.id,
-            Mesh::ATTRIBUTE_NORMAL.id,
-            Mesh::ATTRIBUTE_UV_0.id,
-            Mesh::ATTRIBUTE_UV_1.id,
-            Mesh::ATTRIBUTE_TANGENT.id,
-            Mesh::ATTRIBUTE_COLOR.id,
-        ];
-        if mesh.attributes().any(|(a, _)| !supported.contains(&a.id)) {
-            return Err("Project v1 does not support this mesh attribute".into());
-        }
+        let lists = Lists::of(mesh)?;
         painting::memory::room_for(crate::surface_cache::size(mesh))
             .map_err(|shortage| format!("The project cannot be copied now. {shortage}"))?;
-        let f3 = |a| match mesh.attribute(a) {
-            None => Ok(None),
-            Some(VertexAttributeValues::Float32x3(v)) => Ok(Some(copied(v))),
-            _ => Err("Unsupported mesh attribute format".to_string()),
-        };
-        let f2 = |a| match mesh.attribute(a) {
-            None => Ok(None),
-            Some(VertexAttributeValues::Float32x2(v)) => Ok(Some(copied(v))),
-            _ => Err("Unsupported mesh attribute format".to_string()),
-        };
-        let f4 = |a| match mesh.attribute(a) {
-            None => Ok(None),
-            Some(VertexAttributeValues::Float32x4(v)) => Ok(Some(copied(v))),
-            _ => Err("Unsupported mesh attribute format".to_string()),
-        };
-        let out = Self {
-            positions: f3(Mesh::ATTRIBUTE_POSITION)?.ok_or("Missing mesh positions")?,
-            normals: f3(Mesh::ATTRIBUTE_NORMAL)?,
-            uv0: f2(Mesh::ATTRIBUTE_UV_0)?,
-            uv1: f2(Mesh::ATTRIBUTE_UV_1)?,
-            tangents: f4(Mesh::ATTRIBUTE_TANGENT)?,
-            colors: f4(Mesh::ATTRIBUTE_COLOR)?,
-            indices: match mesh.indices() {
-                None => IndexDocument::None,
-                Some(Indices::U16(v)) => IndexDocument::U16(v.clone()),
-                Some(Indices::U32(v)) => IndexDocument::U32(copied(v)),
+        lists.validate()?;
+        Ok(Self {
+            positions: copied(lists.positions),
+            normals: lists.normals.map(copied),
+            uv0: lists.uv0.map(copied),
+            uv1: lists.uv1.map(copied),
+            tangents: lists.tangents.map(copied),
+            colors: lists.colors.map(copied),
+            indices: match lists.indices {
+                IndexList::None => IndexDocument::None,
+                IndexList::U16(v) => IndexDocument::U16(v.to_vec()),
+                IndexList::U32(v) => IndexDocument::U32(copied(v)),
             },
-        };
-        out.validate()?;
-        Ok(out)
+        })
+    }
+    /// Refuse a mesh that [`MeshDocument::capture`] would refuse, without copying it.
+    /// Tells whether it has texture coordinates.
+    pub fn check(mesh: &Mesh) -> Result<bool, String> {
+        let lists = Lists::of(mesh)?;
+        lists.validate()?;
+        Ok(lists.uv0.is_some_and(|v| !v.is_empty()))
     }
     pub fn validate(&self) -> Result<(), String> {
-        // As many as can be numbered. That they fit into memory is known when they are
-        // here.
-        self.validate_within(u32::MAX as usize, 3 << 30)
+        self.lists().validate()
     }
     /// Project versions 1 to 3 have lower limits.
     pub fn validate_text(&self) -> Result<(), String> {
-        self.validate_within(250_000, 750_000)
+        self.lists().validate_within(250_000, 750_000)
     }
-    fn validate_within(&self, max_vertices: usize, max_corners: usize) -> Result<(), String> {
-        let n = self.positions.len();
-        let lengths = [
-            self.normals.as_ref().map(Vec::len),
-            self.uv0.as_ref().map(Vec::len),
-            self.uv1.as_ref().map(Vec::len),
-            self.tangents.as_ref().map(Vec::len),
-            self.colors.as_ref().map(Vec::len),
-        ];
-        fn finite<const N: usize>(values: &[[f32; N]]) -> bool {
-            let values = values.par_iter().with_min_len(1 << 14);
-            values.all(|v| v.iter().all(|v| v.is_finite()))
+    fn lists(&self) -> Lists<'_> {
+        Lists {
+            positions: &self.positions,
+            normals: self.normals.as_deref(),
+            uv0: self.uv0.as_deref(),
+            uv1: self.uv1.as_deref(),
+            tangents: self.tangents.as_deref(),
+            colors: self.colors.as_deref(),
+            indices: match &self.indices {
+                IndexDocument::None => IndexList::None,
+                IndexDocument::U16(v) => IndexList::U16(v),
+                IndexDocument::U32(v) => IndexList::U32(v),
+            },
         }
-        let finite = finite(&self.positions)
-            && self.normals.as_deref().is_none_or(finite)
-            && self.uv0.as_deref().is_none_or(finite)
-            && self.uv1.as_deref().is_none_or(finite)
-            && self.tangents.as_deref().is_none_or(finite)
-            && self.colors.as_deref().is_none_or(finite);
-        let (count, valid) = match &self.indices {
-            IndexDocument::None => (n, true),
-            IndexDocument::U16(v) => (v.len(), v.iter().all(|&i| (i as usize) < n)),
-            IndexDocument::U32(v) => {
-                let known = v.par_iter().with_min_len(1 << 14);
-                (v.len(), known.all(|&i| (i as usize) < n))
-            }
-        };
-        if n == 0
-            || n > max_vertices
-            || count > max_corners
-            || count == 0
-            || count % 3 != 0
-            || !valid
-            || !finite
-            || lengths.into_iter().flatten().any(|v| v != n)
-        {
-            return Err("Invalid or over-limit project mesh arrays/indices".into());
-        }
-        Ok(())
     }
     pub fn restore(self) -> Mesh {
         let mut m = Mesh::new(

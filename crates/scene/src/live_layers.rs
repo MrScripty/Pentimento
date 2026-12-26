@@ -135,6 +135,7 @@ impl Layer {
             material: same && (new.roughness, new.metallic) == (old.roughness, old.metallic),
             height: same && new.height == old.height,
             mask: same && new.mask == old.mask,
+            shading: same && new.shading == old.shading,
         }
     }
 }
@@ -145,6 +146,7 @@ fn both(a: Kept, b: Kept) -> Kept {
         material: a.material && b.material,
         height: a.height && b.height,
         mask: a.mask && b.mask,
+        shading: a.shading && b.shading,
     }
 }
 
@@ -369,11 +371,12 @@ impl LiveLayers {
                 let kept = planes.kept;
                 let place = (job.object, job.layer);
                 let shown = match prepared {
-                    Some(prepared) => {
+                    // Sculpting only learns of new heights from the marks of tiles.
+                    Some(prepared) if !object.sculpted => {
                         let shape = job.key.shape;
                         textures.exchange(painting, place, planes, prepared, shape, &self.spare)
                     }
-                    None => Err(planes),
+                    _ => Err(planes),
                 };
                 shown
                     .unwrap_or_else(|planes| painting.lay_live(place.0, place.1, planes))
@@ -397,6 +400,7 @@ impl LiveLayers {
                 material: exact(kept.material, layer.exact.material),
                 height: exact(kept.height, layer.exact.height),
                 mask: exact(kept.mask, layer.exact.mask),
+                shading: exact(kept.shading, layer.exact.shading),
             };
         }
         self.forget_oldest();
@@ -477,6 +481,14 @@ impl LiveLayers {
             None => match cache.known_atlas(meshes, stance.mesh, key.size) {
                 Some(atlas) => Source::Atlas(atlas),
                 None => match meshes.get(stance.mesh) {
+                    // Others need the surface, too, so it is made once for all.
+                    Some(mesh) if crate::surface_cache::is_large(mesh) => {
+                        match cache.atlas_soon(meshes, stance.mesh, key.size) {
+                            Some(atlas) => Source::Atlas(atlas),
+                            None if cache.is_making(stance.mesh) => return,
+                            None => Source::Mesh(Box::new(mesh.clone())),
+                        }
+                    }
                     Some(mesh) => Source::Mesh(Box::new(mesh.clone())),
                     None => return,
                 },
@@ -505,6 +517,7 @@ impl LiveLayers {
             metallic: !kept.material,
             height: !kept.height,
             mask: !kept.mask,
+            shading: !kept.shading,
         }));
         let (placement, size) = (stance.placement, key.size);
         let known = object.backdrop.as_ref();
@@ -520,6 +533,7 @@ impl LiveLayers {
                 color: !(kept.color && kept.mask),
                 material: !(kept.material && kept.mask),
                 relief: !(kept.height && kept.mask),
+                shading: !(kept.shading && kept.mask),
             },
             active: active.meta.id == layer_id && active.meta.paint_target == UvPaintTarget::Color,
             device: textures.device.as_deref().cloned(),
@@ -860,7 +874,7 @@ impl Work<'_> {
         };
         let whole = (0, 0, width, height);
         let (live, inputs) = (self.live, self.inputs);
-        let made = LivePlanes::of_filled(live, &filled, inputs, whole, self.kept, self.spare);
+        let made = LivePlanes::of_filled(live, filled, inputs, whole, self.kept, self.spare);
         Some(made)
     }
 }

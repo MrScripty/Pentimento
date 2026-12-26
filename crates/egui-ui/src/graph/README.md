@@ -2,11 +2,12 @@
 
 ## Purpose
 The editor for the graph of a material or mask, below the object, and the list of masks.
+The graph belongs to a layer, or in Object mode to the material of the whole object.
 
 ## Contents
 | File/Folder | Description |
 |-------------|-------------|
-| `mod.rs` | The pane: which graph it shows, its height and its title. |
+| `mod.rs` | The pane: which graph it shows and whose it is, its height and its title. |
 | `editor.rs` | What is chosen and under way, and every edit. |
 | `canvas.rs` | Drawing the graph, and the pointer and keys on it. |
 | `node.rs` | One node with its picture and sockets. |

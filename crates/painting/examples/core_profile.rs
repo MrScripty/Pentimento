@@ -140,6 +140,7 @@ fn main() {
                     height: None,
                     live: None,
                     live_mask: None,
+                    shading: None,
                 })
                 .collect(),
         };

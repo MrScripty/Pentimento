@@ -7,6 +7,7 @@ use crate::threads;
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 /// Edges of a mesh and the neighbourhood of its elements. It depends only on the
 /// faces, so it stays valid while vertices move. Copies share what did not change.
@@ -29,60 +30,77 @@ pub(crate) const GONE: u32 = u32::MAX;
 const SHARE: usize = 1 << 16;
 
 /// Even parts of a range of numbers, one for each thread.
-fn parts(count: usize, threads: usize) -> Vec<Range<u32>> {
+pub(super) fn parts(count: usize, threads: usize) -> Vec<Range<u32>> {
     let size = count.div_ceil(threads).max(1);
     let parts = (0..count.div_ceil(size)).map(|i| i * size..count.min((i + 1) * size));
     parts.map(|r| r.start as u32..r.end as u32).collect()
 }
 
-/// Sort numbered items by their owner. Each thread looks at all items and takes those
-/// of its part of the owners.
-fn sorted<I: Iterator<Item = (u32, u32)>>(
-    threads: usize,
-    owners: usize,
-    pairs: impl Fn() -> I + Sync,
-) -> Lists {
-    let parts = parts(owners, threads);
-    let made = threads::in_order(threads, parts.len(), |part| {
-        let owners = parts[part].clone();
-        let (starts, items) = gathered(owners.clone(), pairs());
-        let mut out = ListWriter::new(owners.len());
-        for i in 0..owners.len() {
-            out.list(&items[starts[i] as usize..starts[i + 1] as usize]);
-        }
-        out
-    });
-    Lists::from_parts(made)
+/// Numbers that are looked at or passed over together.
+const RUN: usize = 1 << 10;
+
+/// Numbers that belong to others, such as corners to vertices.
+pub(super) struct Owned<F> {
+    count: usize,
+    owner: F,
+    /// The lowest owner in every run of numbers, and one more than the highest. Near
+    /// numbers mostly have near owners, so whoever wants some owners can leave out most.
+    runs: Vec<(u32, u32)>,
 }
 
-/// Items of these owners: where the list of each begins, and the lists. `pairs` gives
-/// an owner and an item each.
-fn gathered(owners: Range<u32>, pairs: impl Iterator<Item = (u32, u32)>) -> (Vec<u32>, Vec<u32>) {
-    let mut own: Vec<(u32, u32)> = Vec::new();
-    let mut starts = vec![0u32; owners.len() + 1];
-    for (owner, item) in pairs {
-        if owners.contains(&owner) {
-            own.push((owner - owners.start, item));
-            starts[(owner - owners.start) as usize + 1] += 1;
+impl<F: Fn(u32) -> u32 + Sync> Owned<F> {
+    /// The numbers below `count`. Those of the owner [`GONE`] belong to nobody.
+    pub fn new(count: usize, owner: F) -> Self {
+        let ends = |run: usize| {
+            let numbers = (run * RUN) as u32..((run + 1) * RUN).min(count) as u32;
+            numbers.map(&owner).fold((GONE, 0), |(low, high), own| {
+                (low.min(own), high.max(own.wrapping_add(1)))
+            })
+        };
+        let share = SHARE / RUN;
+        let runs = threads::parts(count.div_ceil(RUN), share, |runs| {
+            runs.map(|run| ends(run as usize)).collect::<Vec<_>>()
+        });
+        Self {
+            count,
+            runs: runs.concat(),
+            owner,
         }
     }
-    for i in 1..starts.len() {
-        starts[i] += starts[i - 1];
+    /// Where the list of each of these owners begins, and the lists, ascending.
+    pub fn of(&self, owners: Range<u32>) -> (Vec<u32>, Vec<u32>) {
+        let numbers = || {
+            let runs = self.runs.iter().enumerate();
+            let near = runs.filter(|(_, (low, high))| *low < owners.end && *high > owners.start);
+            near.flat_map(|(run, _)| (run * RUN) as u32..((run + 1) * RUN).min(self.count) as u32)
+        };
+        let own = |i: u32| {
+            let own = (self.owner)(i).wrapping_sub(owners.start) as usize;
+            (own < owners.len()).then_some(own)
+        };
+        let mut starts = vec![0u32; owners.len() + 1];
+        for own in numbers().filter_map(own) {
+            starts[own + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut next = starts.clone();
+        let mut items = vec![0; starts[owners.len()] as usize];
+        for i in numbers() {
+            if let Some(own) = own(i) {
+                items[next[own] as usize] = i;
+                next[own] += 1;
+            }
+        }
+        (starts, items)
     }
-    let mut next = starts.clone();
-    let mut items = vec![0; own.len()];
-    for (owner, item) in own {
-        let place = &mut next[owner as usize];
-        items[*place as usize] = item;
-        *place += 1;
-    }
-    (starts, items)
 }
 
-/// Both ends of the edge that begins at each corner, and its face.
+/// The vertex and the face of each corner, and the vertex at the other end of its edge.
 struct Ends {
-    low: Vec<u32>,
-    high: Vec<u32>,
+    vertex: Vec<u32>,
+    next: Vec<u32>,
     face: Vec<u32>,
 }
 
@@ -90,13 +108,13 @@ impl Ends {
     fn new(mesh: &PolyMesh, threads: usize) -> Self {
         let count = mesh.corner_slots();
         let mut out = Self {
-            low: vec![GONE; count],
-            high: vec![GONE; count],
+            vertex: vec![GONE; count],
+            next: vec![GONE; count],
             face: vec![GONE; count],
         };
         // Later faces have later corners, so every thread writes to a part of its own.
         let mut jobs = Vec::new();
-        let (mut low, mut high) = (&mut out.low[..], &mut out.high[..]);
+        let (mut vertex, mut other) = (&mut out.vertex[..], &mut out.next[..]);
         let mut face = &mut out.face[..];
         let mut done = 0;
         for faces in parts(mesh.face_slots(), threads) {
@@ -104,22 +122,22 @@ impl Ends {
             let next = next.find(|face| mesh.has_face(*face));
             let end = next.map_or(count, |face| mesh.face_range(face).start as usize);
             let (a, b, c);
-            (a, low) = low.split_at_mut(end - done);
-            (b, high) = high.split_at_mut(end - done);
+            (a, vertex) = vertex.split_at_mut(end - done);
+            (b, other) = other.split_at_mut(end - done);
             (c, face) = face.split_at_mut(end - done);
             jobs.push((faces, done, a, b, c));
             done = end;
         }
         std::thread::scope(|scope| {
-            for (faces, shift, low, high, own) in jobs {
+            for (faces, shift, vertex, other, own) in jobs {
                 let work = move || {
                     for face in faces.filter(|f| mesh.has_face(*f)) {
                         let corners = mesh.face(face);
                         let first = mesh.face_range(face).start as usize - shift;
                         for (i, corner) in corners.iter().enumerate() {
                             let next = corners.get(i + 1).unwrap_or(&corners[0]);
-                            low[first + i] = corner.vertex.min(next.vertex);
-                            high[first + i] = corner.vertex.max(next.vertex);
+                            vertex[first + i] = corner.vertex;
+                            other[first + i] = next.vertex;
                             own[first + i] = face;
                         }
                     }
@@ -133,6 +151,12 @@ impl Ends {
         });
         out
     }
+    fn low(&self, corner: u32) -> u32 {
+        self.vertex[corner as usize].min(self.next[corner as usize])
+    }
+    fn high(&self, corner: u32) -> u32 {
+        self.vertex[corner as usize].max(self.next[corner as usize])
+    }
 }
 
 impl Links {
@@ -142,8 +166,9 @@ impl Links {
     }
 
     pub(super) fn with_threads(mesh: &PolyMesh, threads: usize) -> Self {
-        let vertices = mesh.vertex_slots();
+        let (vertices, corners) = (mesh.vertex_slots(), mesh.corner_slots());
         let ends = Ends::new(mesh, threads);
+        let split = parts(vertices, threads);
         // The edges of each lower vertex follow each other, ordered by the upper one.
         struct Part {
             edges: Vec<[u32; 2]>,
@@ -151,12 +176,12 @@ impl Links {
             before: Vec<u32>,
             corners: ListWriter,
         }
-        let split = parts(vertices, threads);
+        // The edge of each corner, counted from the first one of its part.
+        let edge_of: Vec<AtomicU32> = (0..corners).map(|_| AtomicU32::new(GONE)).collect();
+        let by_low = Owned::new(corners, |corner| ends.low(corner));
         let made = threads::in_order(threads, split.len(), |part| {
             let own = split[part].clone();
-            let lows = ends.low.iter().enumerate();
-            let pairs = lows.map(|(corner, low)| (*low, corner as u32));
-            let (starts, items) = gathered(own.clone(), pairs);
+            let (starts, items) = by_low.of(own.clone());
             let mut part = Part {
                 edges: Vec::with_capacity(items.len() / 2 + 1),
                 before: Vec::with_capacity(own.len()),
@@ -168,58 +193,76 @@ impl Links {
                 part.before.push(part.edges.len() as u32);
                 around.clear();
                 let corners = &items[starts[i] as usize..starts[i + 1] as usize];
-                around.extend(corners.iter().map(|&c| (ends.high[c as usize], c)));
+                around.extend(corners.iter().map(|&c| (ends.high(c), c)));
                 around.sort_unstable();
                 for edge in around.chunk_by(|a, b| a.0 == b.0) {
+                    let number = part.edges.len() as u32;
                     part.edges.push([vertex, edge[0].0]);
                     list.clear();
-                    list.extend(edge.iter().map(|(_, corner)| *corner));
+                    for (_, corner) in edge {
+                        list.push(*corner);
+                        edge_of[*corner as usize].store(number, Relaxed);
+                    }
                     part.corners.list(&list);
                 }
             }
             part
         });
-        let total = made.iter().map(|part| part.edges.len()).sum();
-        let mut edges = Vec::with_capacity(total);
+        let mut edges = Vec::with_capacity(made.iter().map(|part| part.edges.len()).sum());
         let mut before = Vec::with_capacity(vertices + 1);
-        let mut corners = Vec::with_capacity(made.len());
+        let mut edge_corners = Vec::with_capacity(made.len());
         for part in made {
             let shift = edges.len() as u32;
             before.extend(part.before.iter().map(|n| n + shift));
             edges.extend(part.edges);
-            corners.push(part.corners);
+            edge_corners.push(part.corners);
         }
         before.push(edges.len() as u32);
-        let corner_edge = Paged::build(ends.low.len(), |range, out| {
+        let size = split.first().map_or(1, |part| part.len());
+        let corner_edge = Paged::build(corners, |range, out| {
             out.extend(range.map(|corner| {
-                let low = ends.low[corner];
-                if low == GONE {
+                let edge = edge_of[corner].load(Relaxed);
+                if edge == GONE {
                     return GONE;
                 }
-                let [from, to] = [low, low + 1].map(|v| before[v as usize]);
-                let own = &edges[from as usize..to as usize];
-                let high = ends.high[corner];
-                let place = own.binary_search_by(|edge| edge[1].cmp(&high));
-                from + place.expect("every corner has an edge") as u32
+                let part = ends.low(corner as u32) as usize / size;
+                before[part * size] + edge
             }));
         });
+        drop(edge_of);
         let corner_face = Paged::from_slice(&ends.face);
-        drop(ends);
-        let vertex_corners = sorted(threads, vertices, || {
-            mesh.corner_vertices().map(|(corner, v)| (v, corner))
+        let by_vertex = Owned::new(corners, |corner| ends.vertex[corner as usize]);
+        let vertex_corners = threads::in_order(threads, split.len(), |part| {
+            let (starts, items) = by_vertex.of(split[part].clone());
+            let mut out = ListWriter::new(starts.len());
+            for bounds in starts.windows(2) {
+                out.list(&items[bounds[0] as usize..bounds[1] as usize]);
+            }
+            out
         });
-        let vertex_edges = sorted(threads, vertices, || {
-            let edges = edges.iter().enumerate();
-            edges.flat_map(|(i, [a, b])| [(*a, i as u32), (*b, i as u32)])
+        let by_high = Owned::new(edges.len(), |edge| edges[edge as usize][1]);
+        let vertex_edges = threads::in_order(threads, split.len(), |part| {
+            let own = split[part].clone();
+            let (starts, items) = by_high.of(own.clone());
+            let mut out = ListWriter::new(starts.len());
+            let mut list = Vec::new();
+            for (vertex, bounds) in own.zip(starts.windows(2)) {
+                // Edges to lower vertices come before those that begin here.
+                list.clear();
+                list.extend(&items[bounds[0] as usize..bounds[1] as usize]);
+                list.extend(before[vertex as usize]..before[vertex as usize + 1]);
+                out.list(&list);
+            }
+            out
         });
         Self {
             edge_count: edges.len(),
             edges: Paged::from_slice(&edges),
             corner_edge,
             corner_face,
-            edge_corners: Lists::from_parts(corners),
-            vertex_corners,
-            vertex_edges,
+            edge_corners: Lists::from_parts(edge_corners),
+            vertex_corners: Lists::from_parts(vertex_corners),
+            vertex_edges: Lists::from_parts(vertex_edges),
         }
     }
 

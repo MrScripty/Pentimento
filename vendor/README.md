@@ -88,7 +88,7 @@ redistribution must retain those complete notices and the patent license.
 Binary distributions containing these implementations must reproduce the BSD
 notice/disclaimer and patent license in their accompanying legal materials;
 retain pulp's MIT copyright and permission notice with substantial copies.
-Pentimento's MIT project license does not replace these third-party terms.
+Pentimento's Apache 2.0 project license does not replace these third-party terms.
 
 ## Verification and retirement
 

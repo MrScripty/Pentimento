@@ -6,93 +6,52 @@
 //! coordinates to the last bit, so their paint does not need to be copied.
 
 use super::links::Topology;
+use super::room::Room;
 use super::triangulate::triangulate;
 use crate::surface_brush::SurfaceAtlas;
 use crate::surface_mesh::SurfaceMesh;
-use crate::unwrap::{CHART_BENDS, Chart, PADDING, pack, rasterize_interior};
+use crate::unwrap::{CHART_BENDS, Chart, pack};
 use glam::{Vec2, Vec3};
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-/// Side of a cell in the map of free space, in texels.
-const CELL: u32 = 2;
-
-/// Texture coordinates by corner in which every face has its own texels. Faces that
-/// already had some keep them. `None` if there is not enough free space.
-pub fn complete(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>> {
+/// Texture coordinates for the corners of faces that have no texels of their own, so
+/// that every face has some then, by ascending corner. `None` if there is not enough free space.
+pub fn complete(topology: Topology, size: (u32, u32)) -> Option<Vec<(u32, Vec2)>> {
     let mesh = topology.mesh;
-    if !mesh.has_uvs() || width == 0 || height == 0 {
+    if !mesh.has_uvs() || size.0 == 0 || size.1 == 0 {
         return None;
     }
-    let size = Vec2::new(width as f32, height as f32);
-    let triangles = Triangles::new(topology);
-    let mut taken = vec![false; width as usize * height as usize];
-    let mut missing = Vec::new();
-    let mut densities = Vec::new();
-    for face in mesh.faces() {
-        let list = triangles.of(face);
-        let texels = |t: &[u32; 3]| t.map(|c| topology.corner(c).uv * size);
-        let mapped: f32 = list
-            .iter()
-            .map(|t| {
-                let [a, b, c] = texels(t);
-                (b - a).perp_dot(c - a).abs()
-            })
-            .sum();
-        let area = mesh.area_normal(face).length();
-        if mapped <= 1.0e-4 {
-            if area > 0.0 {
-                missing.push(face);
-            }
-            continue;
-        }
-        // Earlier faces own a shared place; new ones follow after them.
-        let (mut own, mut shared) = (Vec::new(), 0);
-        for triangle in list {
-            rasterize_interior(texels(triangle), width, height, |i| {
-                if taken[i] {
-                    shared += 1;
-                } else {
-                    own.push(i);
-                }
-            });
-        }
-        if shared > 2 && shared * 20 > own.len() {
-            missing.push(face);
-            continue;
-        }
-        for i in own {
-            taken[i] = true;
-        }
-        if area > 0.0 {
-            densities.push((mapped / area).sqrt());
-        }
+    let room = Room::new(mesh, size);
+    if room.missing.is_empty() {
+        return Some(Vec::new());
     }
-    let mut uvs = mesh.corner_uvs();
-    if missing.is_empty() {
-        return Some(uvs);
-    }
-    if densities.is_empty() {
-        return None;
-    }
-    let middle = densities.len() / 2;
-    let density = *densities.select_nth_unstable_by(middle, f32::total_cmp).1;
-    let mut charts = charts(topology, &triangles, &missing);
+    let density = room.density?;
+    let triangles = Triangles::new(topology, room.missing.iter().copied());
+    let mut charts = charts(topology, &triangles, &room.missing);
     charts.sort_by(|a, b| b.chart.size.y.total_cmp(&a.chart.size.y));
-    let free = Free::new(&taken, width, height);
+    let free = room.free();
     let scale = [1.0, 0.7, 0.5, 0.35]
         .into_iter()
         .map(|share| density * share)
-        .find(|scale| free.clone().hold(&mut charts, *scale))?;
-    write(&charts, scale, size, &mut uvs);
+        .find(|scale| {
+            let charts = charts.iter_mut().map(|island| &mut island.chart);
+            free.clone().hold(charts, *scale)
+        })?;
+    let size = Vec2::new(size.0 as f32, size.1 as f32);
+    let mut uvs = Vec::with_capacity(3 * triangles.list.len());
+    place(&charts, scale, size, |corner, uv| uvs.push((corner, uv)));
+    // Triangles of a face share corners.
+    uvs.sort_unstable_by_key(|(corner, _)| *corner);
+    uvs.dedup_by_key(|(corner, _)| *corner);
     Some(uvs)
 }
 
 /// An entirely new layout. Faces are never divided between charts.
 pub fn fresh(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>> {
     let mesh = topology.mesh;
-    let triangles = Triangles::new(topology);
     let faces: Vec<u32> = mesh.faces().collect();
+    let triangles = Triangles::new(topology, mesh.faces());
     let (corners, mut charts): (Vec<_>, Vec<_>) = charts(topology, &triangles, &faces)
         .into_iter()
         .map(|c| (c.corners, c.chart))
@@ -104,45 +63,39 @@ pub fn fresh(topology: Topology, width: u32, height: u32) -> Option<Vec<Vec2>> {
         .map(|(corners, chart)| Island { corners, chart })
         .collect();
     let mut uvs = vec![Vec2::ZERO; mesh.corner_slots()];
-    write(
-        &charts,
-        scale,
-        Vec2::new(width as f32, height as f32),
-        &mut uvs,
-    );
+    let size = Vec2::new(width as f32, height as f32);
+    place(&charts, scale, size, |corner, uv| uvs[corner as usize] = uv);
     Some(uvs)
 }
 
-fn write(charts: &[Island], scale: f32, size: Vec2, uvs: &mut [Vec2]) {
+/// Tell the texture coordinates of every corner in a chart.
+fn place(charts: &[Island], scale: f32, size: Vec2, mut tell: impl FnMut(u32, Vec2)) {
     for island in charts {
         for (corners, places) in island.corners.iter().zip(&island.chart.corners) {
             for (corner, place) in corners.iter().zip(places) {
-                uvs[*corner as usize] = (*place * scale + island.chart.offset) / size;
+                tell(*corner, (*place * scale + island.chart.offset) / size);
             }
         }
     }
 }
 
-/// Triangles of every face, as numbers of mesh corners.
+/// Triangles of some faces, as numbers of mesh corners.
 struct Triangles {
     list: Vec<[u32; 3]>,
-    /// Faces have two triangles fewer than corners.
-    starts: Vec<u32>,
+    /// Where those of each face are. Memory is touched only for the faces that are asked
+    /// for, so a few of a large mesh stay cheap.
+    ranges: Vec<[u32; 2]>,
 }
 
 impl Triangles {
-    fn new(topology: Topology) -> Self {
+    fn new(topology: Topology, faces: impl Iterator<Item = u32>) -> Self {
         let mesh = topology.mesh;
         let mut out = Self {
-            list: Vec::with_capacity(mesh.triangle_count()),
-            starts: vec![0],
+            list: Vec::new(),
+            ranges: vec![[0; 2]; mesh.face_slots()],
         };
         let mut points = Vec::new();
-        for face in 0..mesh.face_slots() as u32 {
-            if !mesh.has_face(face) {
-                out.starts.push(out.list.len() as u32);
-                continue;
-            }
+        for face in faces {
             points.clear();
             points.extend(mesh.points(face));
             let from = out.list.len();
@@ -151,13 +104,13 @@ impl Triangles {
             for triangle in &mut out.list[from..] {
                 *triangle = triangle.map(|i| i + first);
             }
-            out.starts.push(out.list.len() as u32);
+            out.ranges[face as usize] = [from as u32, out.list.len() as u32];
         }
         out
     }
     fn of(&self, face: u32) -> &[[u32; 3]] {
-        let face = face as usize;
-        &self.list[self.starts[face] as usize..self.starts[face + 1] as usize]
+        let [from, to] = self.ranges[face as usize];
+        &self.list[from as usize..to as usize]
     }
 }
 
@@ -170,12 +123,12 @@ struct Island {
 /// Group faces that look nearly the same way and lie next to each other.
 fn charts(topology: Topology, triangles: &Triangles, faces: &[u32]) -> Vec<Island> {
     let count = topology.mesh.face_slots();
-    let normals: Vec<Vec3> = (0..count as u32)
-        .map(|f| match topology.mesh.has_face(f) {
-            true => topology.mesh.area_normal(f).normalize_or_zero(),
-            false => Vec3::ZERO,
-        })
-        .collect();
+    // Plain numbers, whose memory is only touched where it is used.
+    let mut normals = vec![[0.0f32; 3]; count];
+    for &face in faces {
+        let normal = topology.mesh.area_normal(face).normalize_or_zero();
+        normals[face as usize] = normal.to_array();
+    }
     let mut open = vec![0u32; count];
     let mut out = Vec::new();
     let mut queue = vec![(faces.to_vec(), 0)];
@@ -211,13 +164,14 @@ fn charts(topology: Topology, triangles: &Triangles, faces: &[u32]) -> Vec<Islan
 
 fn grow(
     topology: Topology,
-    normals: &[Vec3],
+    normals: &[[f32; 3]],
     seed: u32,
     bend: f32,
     round: u32,
     open: &mut [u32],
 ) -> Vec<u32> {
-    let axis = normals[seed as usize];
+    let normal = |face: u32| Vec3::from(normals[face as usize]);
+    let axis = normal(seed);
     let mut group = Vec::new();
     // Straightest first, then by number, so the result is always the same.
     let mut near = BinaryHeap::from([(i32::MAX, std::cmp::Reverse(seed))]);
@@ -232,8 +186,11 @@ fn grow(
                 continue;
             };
             let next = topology.face_of(twin);
-            let alignment = normals[next as usize].dot(axis);
-            if open[next as usize] == round && alignment >= bend {
+            if open[next as usize] != round {
+                continue;
+            }
+            let alignment = normal(next).dot(axis);
+            if alignment >= bend {
                 near.push(((alignment * 1.0e6) as i32, std::cmp::Reverse(next)));
             }
         }
@@ -261,138 +218,61 @@ fn flatten(topology: Topology, triangles: &Triangles, group: &[u32]) -> Island {
     }
 }
 
-/// Free cells of the texture.
-#[derive(Clone)]
-struct Free {
-    columns: usize,
-    rows: usize,
-    /// Free cells from each cell on to the right.
-    runs: Vec<u32>,
+/// Where the texels of an entirely new layout were before: for every texel of a face,
+/// its place in the coordinates that the mesh still has. Others have no finite place.
+pub fn places(topology: Topology, uvs: &[Vec2], size: (u32, u32)) -> Option<Vec<Vec2>> {
+    let triangles = Triangles::new(topology, topology.mesh.faces());
+    let mut places = vec![Vec2::NAN; size.0 as usize * size.1 as usize];
+    let tell = |texel: u32, place| places[texel as usize] = place;
+    visit(topology, triangles.list, |c| uvs[c as usize], size, tell)?;
+    Some(places)
 }
 
-impl Free {
-    fn new(taken: &[bool], width: u32, height: u32) -> Self {
-        let (columns, rows) = ((width / CELL) as usize, (height / CELL) as usize);
-        let mut free = Self {
-            columns,
-            rows,
-            runs: vec![1; columns * rows],
-        };
-        // Keep the gutters around existing charts, too.
-        let gutter = (PADDING * 0.5 / CELL as f32).ceil() as usize;
-        let mut near = vec![false; columns * rows];
-        for (i, _) in taken.iter().enumerate().filter(|(_, taken)| **taken) {
-            let (x, y) = (i % width as usize, i / width as usize);
-            let (x, y) = (x / CELL as usize, y / CELL as usize);
-            if x < columns && y < rows {
-                near[y * columns + x] = true;
-            }
-        }
-        for y in 0..rows {
-            for x in (0..columns).filter(|x| near[y * columns + x]) {
-                for row in y.saturating_sub(gutter)..(y + gutter + 1).min(rows) {
-                    let from = x.saturating_sub(gutter);
-                    let to = (x + gutter + 1).min(columns);
-                    free.runs[row * columns + from..row * columns + to].fill(0);
-                }
-            }
-        }
-        for row in 0..rows {
-            free.count(row);
-        }
-        free
-    }
-    fn count(&mut self, row: usize) {
-        let mut run = 0;
-        for cell in self.runs[row * self.columns..][..self.columns]
-            .iter_mut()
-            .rev()
-        {
-            run = if *cell == 0 { 0 } else { run + 1 };
-            *cell = run;
-        }
-    }
-    /// Give every chart a place, or stop at the first that finds none.
-    fn hold(mut self, charts: &mut [Island], scale: f32) -> bool {
-        let mut start = (0, 0);
-        for island in charts {
-            let size = island.chart.size * scale + Vec2::splat(PADDING);
-            let cells = (size / CELL as f32).ceil();
-            let (w, h) = (cells.x as usize, cells.y as usize);
-            // Charts come in falling height, so the last place is a good beginning.
-            let found = self.find(w, h, start).or_else(|| self.find(w, h, (0, 0)));
-            let Some((x, y)) = found else {
-                return false;
-            };
-            start = (x + w, y);
-            island.chart.offset =
-                Vec2::new(x as f32, y as f32) * CELL as f32 + Vec2::splat(PADDING * 0.5);
-            for row in y..y + h {
-                self.runs[row * self.columns + x..][..w].fill(0);
-                self.count(row);
-            }
-        }
-        true
-    }
-    fn find(&self, w: usize, h: usize, start: (usize, usize)) -> Option<(usize, usize)> {
-        if w > self.columns || h > self.rows {
-            return None;
-        }
-        let mut from = start.0;
-        for y in start.1..=self.rows - h {
-            let mut x = from;
-            from = 0;
-            while x + w <= self.columns {
-                let run = |row: usize| self.runs[row * self.columns + x] as usize;
-                let Some(short) = (y..y + h).map(run).find(|run| *run < w) else {
-                    return Some((x, y));
-                };
-                x += short + 1;
-            }
-        }
-        None
-    }
-}
-
-/// Where the texels of a new layout were before: for every texel of a face that got
-/// another place, its place in the coordinates the mesh still has. Other texels stay
-/// if `keep` is set, and have no finite place otherwise.
-pub fn places(
+/// The same for faces that got these coordinates from [`complete`]: their texels, and
+/// where each was before. All other texels stay.
+pub fn moves(
     topology: Topology,
-    uvs: &[Vec2],
-    (width, height): (u32, u32),
-    keep: bool,
-) -> Option<Vec<Vec2>> {
-    let mesh = topology.mesh;
-    let any = mesh.position(mesh.corner_vertices().next()?.1);
-    let mut positions = vec![any.to_array(); mesh.corner_slots()];
-    for (corner, vertex) in mesh.corner_vertices() {
-        positions[corner as usize] = mesh.position(vertex).to_array();
-    }
-    let layout: Vec<[f32; 2]> = uvs.iter().map(|uv| uv.to_array()).collect();
-    let triangles = Triangles::new(topology);
-    let corners = triangles.list.as_flattened().iter().copied();
-    let surface = SurfaceMesh::new(&positions, &layout, corners).ok()?;
-    let atlas = SurfaceAtlas::new(Arc::new(surface), width, height)?;
-    let size = Vec2::new(width as f32, height as f32);
-    let center = |i: u32| (Vec2::new((i % width) as f32, (i / width) as f32) + 0.5) / size;
-    let mut places: Vec<Vec2> = match keep {
-        true => (0..width * height).map(center).collect(),
-        false => vec![Vec2::NAN; width as usize * height as usize],
+    uvs: &[(u32, Vec2)],
+    size: (u32, u32),
+) -> Option<Vec<(u32, Vec2)>> {
+    let new = |corner: u32| {
+        let place = uvs.binary_search_by_key(&corner, |(corner, _)| *corner);
+        uvs[place.expect("all corners of a face get some")].1
     };
-    let surface = atlas.mesh();
-    for face in 0..surface.face_count() as u32 {
-        let corners = surface.render_corners(face);
-        let before = corners.map(|c| mesh.corner(c).uv);
-        if corners.map(|c| uvs[c as usize]) == before {
-            if !keep {
-                atlas.visit_face(face, |texel, _| places[texel as usize] = center(texel));
-            }
-            continue;
-        }
-        atlas.visit_face(face, |texel, w| {
-            places[texel as usize] = before[0] * w.x + before[1] * w.y + before[2] * w.z;
+    let mut faces: Vec<u32> = uvs.iter().map(|(c, _)| topology.face_of(*c)).collect();
+    faces.dedup();
+    let triangles = Triangles::new(topology, faces.into_iter());
+    let mut moves = Vec::new();
+    // Charts keep a distance from the texels of other faces, so nothing else is needed
+    // to know the texels around them.
+    visit(topology, triangles.list, new, size, |texel, place| {
+        moves.push((texel, place));
+    })?;
+    Some(moves)
+}
+
+/// Tell every texel that these triangles have in the coordinates `uv`, and its place in
+/// the coordinates of the mesh.
+fn visit(
+    topology: Topology,
+    triangles: Vec<[u32; 3]>,
+    uv: impl Fn(u32) -> Vec2,
+    (width, height): (u32, u32),
+    mut tell: impl FnMut(u32, Vec2),
+) -> Option<()> {
+    let corners = triangles.as_flattened();
+    let positions: Vec<_> = corners
+        .iter()
+        .map(|c| topology.point(*c).to_array())
+        .collect();
+    let layout: Vec<_> = corners.iter().map(|c| uv(*c).to_array()).collect();
+    let surface = SurfaceMesh::new(&positions, &layout, 0..corners.len() as u32).ok()?;
+    let atlas = SurfaceAtlas::new(Arc::new(surface), width, height)?;
+    for (face, corners) in triangles.iter().enumerate() {
+        let before = corners.map(|c| topology.corner(c).uv);
+        atlas.visit_face(face as u32, |texel, w| {
+            tell(texel, before[0] * w.x + before[1] * w.y + before[2] * w.z);
         });
     }
-    Some(places)
+    Some(())
 }

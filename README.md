@@ -1,145 +1,122 @@
 # Pentimento
 
-Pentimento is a multi-frontend Bevy workspace with a shared frontend/backend
-contract across supported CEF, Electron, and Dioxus frontends plus an
-experimental native egui implementation.
+**Sculpt, texture, light and render 3D art.** Pentimento is a desktop app, free and open source under the permissive [Apache 2.0 license](LICENSE).
 
-## Canonical Workflow
+![The Paint workspace with a lit reef scene: an octopus on a mossy rock, with corals, kelp and a crab around it, and brushes, colors and layers in the dock](docs/images/painting.jpg)
 
-Use the root launcher for install, build, run, and verification:
+*The reef in the Paint workspace: 30 objects and 6.4 million triangles, textured with procedural materials on layers.*
 
-```bash
-./launcher.sh --help
+The usual route goes through several programs: one to sculpt, one to texture, one to render, with an export at every step. Pentimento keeps it in one scene, where you switch between four modes and nothing has to be exported or baked in between. Sculpt an object that is already painted and its paint and materials come along.
+
+A *pentimento* is an earlier idea that shows through a finished painting. Here too, earlier decisions stay within reach: paint sits on layers, materials stay editable, and height stays separate from the shape until you bake it in.
+
+## Four modes, one scene
+
+| Mode | What you do there |
+| --- | --- |
+| **Object** | Arrange the scene, place lights, set up the camera and render |
+| **Paint** | Paint on the model or on a flat canvas, and build materials |
+| **Sculpt** | Shape the surface with brushes, like clay |
+| **Edit mesh** | Model with vertices, edges and faces |
+
+### Paint
+
+The brush lies on the surface and follows its curves, so strokes don't stretch on sides that face away from you and don't break at texture seams.
+
+- Brush, eraser, smudge, blur, sharpen, clone, dodge, burn, fill and gradient, with nine brush tips, pen pressure, a stabilizer and mirroring
+- Color, roughness, metal and height, painted together or one at a time
+- Layers with masks and 18 blend modes, and adjustments such as levels, hue and blur
+- Projection: draw on a flat canvas in front of the model and project it onto the surface
+- No unwrapping needed first: objects without usable texture coordinates get them when you start to paint
+
+[How painting works](docs/surface_painting.md)
+
+### Materials
+
+Fill a layer with one of fifteen built-in materials, such as marble, mossy rock or skin, then open it as a node graph and change it. 44 kinds of node cover patterns, colors, math, shading and the shape itself: worn edges, dirty creases, hidden corners and thin parts are found on the object rather than painted by hand. Materials follow the shape when you sculpt, and you can turn them into ordinary paint whenever you like.
+
+Shading is part of the graph too. Light spreads below the surface of skin and wax and glows through thin parts, and leaves let it through from behind. Mix two of these surfaces with a mask, or with anything else a node gives.
+
+![An octopus with orange skin and blue rings holds a paintbrush, with a crab and corals around it](docs/images/octopus.jpg)
+
+*The same reef rendered in Pentimento, with water, light patterns, skin and leaf shading and depth of field, and color graded afterwards from the .exr file.*
+
+### Sculpt
+
+Twenty brushes, among them clay, crease, grab, snake hook, pinch, scrape and twist, plus a mask brush that protects what you want to keep.
+
+- **Detail where you need it:** let the brush add triangles as you go, or work on several levels and return to the large forms later
+- **Rebuild the surface:** remesh, reduce, mirror, or remesh to quads that follow guide lines you draw on the model
+- **Painted height becomes shape:** show it as shading, move the surface with it, or bake it into the geometry
+- **Large models:** built and measured for objects of five million faces, with no fixed limit beyond your computer's memory
+
+[Sculpting tools](docs/sculpt-tools.md) and [sculpting performance](docs/sculpt-performance.md)
+
+### Model
+
+Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selection. Operations stay adjustable after you apply them, until you start the next one.
+
+### Light and render
+
+- Point, spot, sun and area lights with shadows, soft ones from area lights
+- Light patterns: the moving net of light below waves, or your own picture as a slide in front of the lamp
+- Water and haze that take light away with distance, with light shafts and drifting particles
+- A sky, built-in studio setups, or your own HDR panorama
+- Exposure, five kinds of tone mapping, depth of field, bloom and ambient occlusion
+- Pictures of up to 8192 pixels a side, with a transparent background if you want one
+
+### Files
+
+| | Formats |
+| --- | --- |
+| Import | glTF, GLB, OBJ, STL, PLY |
+| Export models | GLB, OBJ |
+| Export textures | PNG |
+| Export pictures | PNG, or EXR with 16 bits a channel for grading |
+| Projects | One `.pentimento` file, in a [documented format](docs/project-format-v4.md) |
+
+## Try it
+
+There are no ready-made downloads yet, so you build it yourself. You need Linux on x86-64, a graphics card with Vulkan, Rust stable, Node.js 22.12 or newer, and a few [system packages](docs/getting-started.md#prerequisites).
+
+```sh
+git clone https://github.com/MrScripty/Pentimento.git
+cd Pentimento
 ./launcher.sh --install
-./launcher.sh --build --frontend cef
-./launcher.sh --build --frontend egui
-./launcher.sh --build-release --frontend electron
-./launcher.sh --run --frontend dioxus
-./launcher.sh --run --frontend egui
-./launcher.sh --test
+./launcher.sh --build-release --frontend cef
+./launcher.sh --run-release --frontend cef
 ```
 
-The root `package-lock.json` and `src-electron/package-lock.json` are tracked
-inputs to reproducible npm installs. Routine bootstrap uses
-`./launcher.sh --install`, which runs `npm ci` without regenerating either
-lockfile. Deliberate dependency updates must regenerate and review the affected
-lockfile alongside its manifest using the Node.js 22/npm 10 CI toolchain. Do not
-delete or regenerate lockfiles to work around a failed install.
+The first build takes a while, because it compiles the engine and fetches the matching browser runtime. [Setup, other builds and troubleshooting](docs/getting-started.md).
 
-## Frontend Paths
+## Where it stands
 
-| Frontend | Ownership Model | Status |
-|----------|------------------|--------|
-| `cef` | Native Bevy app + Chromium offscreen webview | Active |
-| `electron` | Electron shell + Svelte UI + Bevy WASM | Active |
-| `dioxus` | Native Bevy app + Rust-native Dioxus UI | Active |
-| `egui` | Native Bevy app + `bevy_egui` overlay UI | Experimental |
+Pentimento is in active development. Expect rough edges, and keep backups of work you care about.
 
-Discontinued capture, overlay, and Tauri paths are retained in the independent
-[legacy workspace](legacy/README.md), with their source and explicit entry points
-preserved. Their dependencies and lockfile are outside the canonical
-standards-aligned workflow and the root workspace dependency audit.
+- Linux on x86-64 is the only supported platform. Windows and macOS don't run yet.
+- There is no animation. Imports leave out skeletons, animation, shape keys and vertex colors.
+- Pictures come from the same real-time renderer as the viewport. There is no path tracer.
 
-## Support Matrix
+## Work on the code
 
-| Platform | Status | Notes |
-|----------|--------|-------|
-| Linux x86_64 | Required | Canonical CI and launcher verification target. |
-| Windows x86_64 | Unsupported | `crates/webview/src/platform_windows.rs` is still a stub. |
-| macOS ARM / Intel | Unsupported | No active verification path today. |
+The engine is written in Rust on [Bevy](https://bevyengine.org). Four interfaces share it:
 
-The support decision, experimental egui status, and IPC ownership model are
-recorded in [ADR-001](docs/adr/ADR-001-active-frontends-and-contract-ownership.md).
+| `--frontend` | What it is |
+| --- | --- |
+| `cef` | The main desktop app, with a Svelte interface |
+| `electron` | The same interface, with the engine compiled to WebAssembly |
+| `egui` | An all-Rust interface with the full set of tools. Experimental |
+| `dioxus` | A lighter Rust interface, without the node editor, lights and import |
 
-## System Requirements
+| Where | What |
+| --- | --- |
+| [`crates/scene`](crates/scene) | The scene: modes, tools, lights, files |
+| [`crates/painting`](crates/painting), [`crates/sculpting`](crates/sculpting) | The paint, material and sculpt engines |
+| [`crates/ipc`](crates/ipc) | The messages between the engine and the interfaces |
+| [`ui`](ui) | The Svelte interface |
 
-### Linux packages
-
-```bash
-sudo apt-get install -y \
-  libasound2-dev \
-  libgtk-3-dev \
-  libudev-dev \
-  libwayland-dev \
-  libwebkit2gtk-4.1-dev \
-  libxkbcommon-dev \
-  pkg-config
-```
-
-### Tooling
-
-```bash
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli
-```
-
-Node.js 22.12.0+ is required for the Svelte and Electron tooling.
-
-The browser runtimes are pinned to CEF 154.0.34 (Rust bindings 154.5.0) and
-Electron 44.7.1, verified latest published stable on 2026-10-14. `./launcher.sh --install`
-explicitly downloads Electron after `npm ci`. CEF's locked build provisions its
-matching distribution, helper, and resources; `./scripts/setup-cef.sh` can build
-that helper separately. Do not reuse an older `CEF_PATH` distribution. The
-launcher rejects mismatched or incomplete adjacent CEF resources rather than
-searching stale build caches. See the [upgrade evidence](docs/plans/browser-runtime-upgrade/plan.md)
-for verification status and remaining acceptance requirements.
-
-The Electron runtime CI separately builds genuine production UI/WASM, checks the
-ordinary Linux sandbox and preload isolation, and records canvas-only scene
-captures for visual review. Its test-only Linux supervisor records descendant
-PID/start-time identities before shutdown and verifies observed process exits;
-a `will-quit` event alone is not considered completed shutdown.
-
-## Verification
-
-`./launcher.sh --test` is the canonical local verification command. Canonical launcher
-builds/checks and CI checks use the committed root `Cargo.lock` with `--locked`; dependency
-changes require explicit lock review. See [dependency lock provenance and known
-audit findings](docs/cargo-lock-baseline.md). This reproducibility baseline is
-not security clearance or a runtime support guarantee.
-
-The verification suite currently enforces:
-
-- active source-directory README coverage
-- active frontend Rust formatting
-- CPU sculpt topology, UV-seam, tessellation, and render-asset synchronization tests
-- combined projection, brush-control, and sculpt mode-transition engine tests
-- sculpting library unit tests, including the v1 normal codec and brush packets
-- Svelte accessibility linting
-- TypeScript typechecking for the browser and Electron shells
-- production UI asset generation before Rust checks that embed `dist/ui`
-- Rust-to-JavaScript IPC acceptance coverage
-- warning-free cargo checks for the CEF, Dioxus, egui, WASM, and shared native
-  UI crates
-
-For the focused integration gate and required rendered CEF acceptance, see
-[paint/sculpt qualification](docs/paint-sculpt-qualification.md). How each painting route works is described in
-[3D surface painting](docs/surface_painting.md) and
-[canvas projection](docs/paint_projection.md).
-
-Local File Save/Open and the bounded, lossless editable document subset are
-described in [project format v4](docs/project-format-v4.md).
-
-## Project Structure
-
-```text
-crates/app/                Native Bevy application entrypoint
-crates/app-wasm/           Electron/WASM Bevy entrypoint
-crates/dioxus-ui/          Native Rust UI implementation
-crates/egui-ui/            Experimental native egui UI implementation
-crates/frontend-core/      Shared native frontend snapshot and contract helpers
-crates/ipc/                Shared frontend/backend message contract
-crates/webview/            Platform host integrations for CEF and Dioxus
-src-electron/              Electron shell compiled from TypeScript
-ui/                        Svelte frontend
-docs/adr/                  Recorded architecture decisions
-```
+Run the checks with `./launcher.sh --test`. Good places to start reading are the [architecture](docs/adr/ADR-001-active-frontends-and-contract-ownership.md), [workspaces and shortcuts](docs/brush_panels.md) and [how materials are computed](docs/performance/live-materials.md). Keep the committed Cargo and npm lockfiles; the launcher installs from them. Interfaces that are no longer developed are in [`legacy`](legacy/README.md).
 
 ## License
 
-MIT
-
-Vendored compatibility forks and fonts retain their own MIT/BSD/MPL-2.0/OFL
-terms and notices; the project license does not replace those obligations.
-See [vendor ownership and licenses](vendor/README.md) and the SCTK
-[exact-source distribution instructions](vendor/sctk-adwaita/SOURCE_AVAILABILITY.md).
+[Apache 2.0](LICENSE). Vendored libraries and fonts, and [code from other projects](THIRD_PARTY_NOTICES.md), keep their [own licenses and notices](vendor/README.md).

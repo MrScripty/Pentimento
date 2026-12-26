@@ -153,6 +153,15 @@ impl MaterialGraph {
         if output.is_none() || input.is_none_or(|s| s.socket.is_none()) {
             return Some("Nothing can be linked here.");
         }
+        let gives = output.map(|o| o.socket) == Some(SocketType::Surface);
+        let takes = input.and_then(|s| s.socket) == Some(SocketType::Surface);
+        if gives != takes {
+            return Some(if gives {
+                "A surface can only be linked to an input for a surface."
+            } else {
+                "This input takes only a surface, from a node of the group Shading."
+            });
+        }
         self.leads_to(link.to, link.from)
             .then_some("This would lead in a circle.")
     }

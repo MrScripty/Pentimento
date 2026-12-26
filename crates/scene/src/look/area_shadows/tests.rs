@@ -2,6 +2,10 @@
 
 mod changes;
 mod editor;
+mod medium;
+mod patterns;
+#[cfg(feature = "mesh_painting")]
+mod scattering;
 mod surroundings;
 
 use super::*;
@@ -368,7 +372,11 @@ impl Studio {
         };
         let world = self.app.world_mut();
         let id = 1 + world.query::<&SceneLight>().iter(world).count() as u32;
-        let light = SceneLight { id, settings };
+        let light = SceneLight {
+            id,
+            settings,
+            slide: None,
+        };
         world.spawn((light, source, place)).id()
     }
 

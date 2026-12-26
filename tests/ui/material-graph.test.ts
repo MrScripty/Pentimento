@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { addLink, addMask, addNode, applies, copyNodes, cuts, moveMask, moveNodes, nodeInfo, pasteNodes, refusal, removeNodes, setNodeValue, valueOf, withValue, type MaterialCatalog, type MaterialGraph } from '../../ui/src/lib/material-graph.ts';
+import { addLink, addMask, addNode, applies, copyNodes, cuts, moveMask, moveNodes, nodeInfo, pasteNodes, refusal, removeNodes, setNodeValue, surfaceGraph, surfaces, valueOf, withValue, type MaterialCatalog, type MaterialGraph } from '../../ui/src/lib/material-graph.ts';
 
 const { catalog, materials } = JSON.parse(readFileSync(new URL('./fixtures/material-catalog.json', import.meta.url), 'utf8')) as { catalog: MaterialCatalog; materials: [string, string, string, MaterialGraph][] };
 const empty: MaterialGraph = { nodes: [{ id: 1, kind: 'Material', at: [0, 0] }], links: [] };
@@ -31,6 +31,27 @@ test('links replace each other at an input and never lead in a circle', () => {
     assert.ok(refusal(graph, catalog, { from: noise, output: 'value', to: 99, input: 'a' }));
     graph = addLink(graph, catalog, { from: noise, output: 'value', to: second, input: 'a' })!;
     assert.deepEqual(graph.links.filter(l => l.to === second), [{ from: noise, output: 'value', to: second, input: 'a' }]);
+});
+
+test('a surface joins only an input for a surface', () => {
+    const graph = grown('Noise', 'SkinSurface', 'MixSurfaces');
+    const [end, noise, skin, mix] = [1, 2, 3, 4];
+    const link = (from: number, output: string, to: number, input: string) => refusal(graph, catalog, { from, output, to, input });
+    assert.equal(link(skin, 'surface', end, 'surface'), null);
+    assert.equal(link(skin, 'surface', mix, 'a'), null);
+    assert.equal(link(noise, 'value', skin, 'amount'), null);
+    assert.match(link(skin, 'surface', end, 'color')!, /only be linked to an input for a surface/);
+    assert.match(link(skin, 'surface', mix, 'factor')!, /only be linked/);
+    assert.match(link(noise, 'value', end, 'surface')!, /takes only a surface/);
+});
+
+test('an object begins with one surface that has its present looks', () => {
+    assert.deepEqual(surfaces(catalog).map(n => n.kind), ['StandardSurface', 'SkinSurface', 'LeafSurface']);
+    const start = valueOf(undefined, setting('SkinSurface', 'roughness'));
+    const graph = surfaceGraph(catalog, 'SkinSurface', { color: [1, 0, 0], roughness: start, metallic: 1 })!;
+    assert.deepEqual(graph.nodes[1].values, { color: [1, 0, 0] }, 'only what the node has and what differs');
+    assert.equal(refusal(graph, catalog, graph.links[0]), null);
+    assert.equal(surfaceGraph(catalog, 'MixSurfaces', {}), null);
 });
 
 test('only changed settings are kept, and conditions follow them', () => {

@@ -154,7 +154,7 @@ fn perform(
 
 /// An operation in progress.
 pub(crate) struct Running {
-    title: &'static str,
+    pub(super) title: &'static str,
     started: Instant,
     result: Mutex<Receiver<Outcome>>,
     pub(super) cancel: Cancel,
@@ -412,8 +412,8 @@ fn begin(world: &mut World, title: &'static str, task: Task) {
             "Finish the stroke before changing the object.".into(),
         );
     }
-    if let Some(running) = &data.running {
-        let message = format!("Wait for the running operation: {}.", running.title);
+    if let Some(title) = data.busy() {
+        let message = format!("Wait for the running operation: {title}.");
         return refuse(world, message);
     }
     if let Task::Plain(Operation::Level(LevelChange::Go(level))) = task
@@ -527,7 +527,7 @@ fn describe_mesh(
         faces: mesh.total_face_count(),
         vertices: mesh.total_vertex_count(),
         masked: mesh.is_masked(),
-        busy: data.running.as_ref().map(|running| running.title.into()),
+        busy: data.busy().map(Into::into),
         quads: mesh.quad_count(),
         guides: data.guides.info(),
         outcome: data.outcome.as_ref().and_then(|(text, state)| {
@@ -562,8 +562,8 @@ pub(crate) fn mesh_message(world: &World) -> Option<BevyToUi> {
 }
 
 /// What the last description was made from: object, revision, detail level and number
-/// of levels, operation running, revision of the guides.
-type Described = (Option<Entity>, u64, [usize; 2], bool, u64);
+/// of levels, what is running, revision of the guides.
+type Described = (Option<Entity>, u64, [usize; 2], Option<String>, u64);
 
 /// Tell the user interfaces when the described object changed.
 pub(super) fn report_mesh(
@@ -579,11 +579,12 @@ pub(super) fn report_mesh(
     let mesh = data.chunked_mesh.as_ref();
     let levels = mesh.map_or([0; 2], |mesh| [mesh.level(), mesh.level_count()]);
     let (revision, guides) = (data.geometry_revision, data.guides.revision());
-    let key = (target, revision, levels, data.running.is_some(), guides);
-    if last.0 == Some(key) || state.current_stroke_id.is_some() {
+    let busy = data.busy().map(str::to_owned);
+    let key = Some((target, revision, levels, busy, guides));
+    if last.0 == key || state.current_stroke_id.is_some() {
         return;
     }
-    last.0 = Some(key);
+    last.0 = key;
     let name = state
         .target_entity
         .and_then(|entity| names.get(entity).ok());

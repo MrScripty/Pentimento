@@ -277,10 +277,39 @@ fn same_bytes(a: Option<&Vec<u8>>, b: Option<&Vec<u8>>) -> bool {
     }
 }
 
+/// Whether an object's own picture still shows its layers, so that painting can go on.
+/// Large pictures are only compared if something may have changed them.
+pub(crate) fn shows_its_layers(world: &mut World, entity: Entity) -> bool {
+    let Some(id) = world.get::<PaintableMesh>(entity).map(|p| p.mesh_id) else {
+        return false;
+    };
+    let is_known = crate::mesh_painting_system::is_known(world, entity, id);
+    let materials = world.get_resource::<Assets<StandardMaterial>>();
+    let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+    let is_shown = handle
+        .and_then(|h| materials?.get(&h.0))
+        .is_some_and(|m| check_display(world, entity, m, is_known).is_ok());
+    if is_shown && !is_known {
+        crate::mesh_painting_system::is_compared(world, entity, id);
+    }
+    is_shown
+}
+
 pub(crate) fn validate_display(
     world: &World,
     entity: Entity,
     current: &StandardMaterial,
+) -> Result<(), String> {
+    check_display(world, entity, current, false)
+}
+
+/// Check who shows the paint of an object, and compare its pictures unless they are known
+/// to be the same as when they were last compared.
+fn check_display(
+    world: &World,
+    entity: Entity,
+    current: &StandardMaterial,
+    is_known: bool,
 ) -> Result<(), String> {
     let Some(p) = world.get::<PaintableMesh>(entity) else {
         return Ok(());
@@ -302,10 +331,12 @@ pub(crate) fn validate_display(
         .ok_or("Missing shared UV display")?;
     let (width, height) = (layers.document().width, layers.document().height);
     crate::project_assets::ImageDocument::check_direct_uv(display, width, height)?;
-    if !same_bytes(
-        display.data.as_ref(),
-        r.shared_display_bytes.get(&p.mesh_id),
-    ) {
+    if !is_known
+        && !same_bytes(
+            display.data.as_ref(),
+            r.shared_display_bytes.get(&p.mesh_id),
+        )
+    {
         return Err("Shared UV display bytes changed outside its owner".into());
     }
     if t.has_paint {
@@ -329,6 +360,9 @@ pub(crate) fn validate_display(
         .transpose()?;
     if let Some(image) = original {
         crate::project_assets::ImageDocument::check_direct_uv(image, width, height)?;
+    }
+    if is_known {
+        return Ok(());
     }
     if !same_bytes(
         original.and_then(|i| i.data.as_ref()),
@@ -659,6 +693,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         height: None,
         live: None,
         live_mask: None,
+        shading: None,
         pixels,
     };
     // A canvas projected over direct paint used that paint's texture as its base.
@@ -1055,16 +1090,11 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
     }
     let scaled = |v: u32| (v as u64 * size as u64 / longest as u64).max(1) as u32;
     (document.width, document.height) = (scaled(width), scaled(height));
-    let samples = document.width as usize
-        * document.height as usize
-        * document
-            .layers
-            .iter()
-            .map(UvLayerDocument::planes)
-            .sum::<usize>();
-    if samples > painting::uv_layers::UV_MAX_PIXELS {
-        return Err("This many layers do not fit at that size. Merge some first.".into());
-    }
+    let channels: usize = document.layers.iter().map(UvLayerDocument::channels).sum();
+    let texels = document.width as usize * document.height as usize;
+    painting::uv_layers::check_room(texels.saturating_mul(channels)).map_err(
+        |_| "These layers do not fit at that size. Merge some first or choose a smaller size.",
+    )?;
     let handle = world
         .get::<MeshMaterial3d<StandardMaterial>>(entity)
         .ok_or("Missing material")?
@@ -1135,11 +1165,11 @@ fn move_planes(
     if let Some(height) = &mut layer.height {
         *height = moved(height).map(|[v]| v).collect();
     }
-    for mask in [&mut layer.mask, &mut layer.live_mask]
-        .into_iter()
-        .flatten()
-    {
-        *mask = moved(mask).map(|[v]| v.clamp(0.0, 1.0)).collect();
+    let shares = [&mut layer.mask, &mut layer.live_mask];
+    let shares = shares.into_iter().flatten();
+    let shading = layer.shading.iter_mut().flat_map(|s| s.planes_mut());
+    for plane in shares.chain(shading) {
+        *plane = moved(plane).map(|[v]| v.clamp(0.0, 1.0)).collect();
     }
 }
 
@@ -1304,6 +1334,86 @@ impl PlacedPaint {
         material.base_color_texture = self.texture.clone();
         Ok(())
     }
+}
+
+/// Bring the paint of an object along to some texels of its texture, each with the place
+/// where it lies now. All others keep theirs to the last bit.
+#[cfg(feature = "mesh_editing")]
+pub(crate) fn move_texels(
+    world: &mut World,
+    entity: Entity,
+    moves: &[(u32, Vec2)],
+) -> Result<(), String> {
+    let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
+    let handle = handle.ok_or("Missing material")?.0.clone();
+    let painted = world.get::<MeshPaintTexture>(entity);
+    let texture = match painted {
+        Some(painted) => painted.original_texture.clone(),
+        None => {
+            let materials = world.resource::<Assets<StandardMaterial>>();
+            let material = materials.get(&handle).ok_or("Missing material")?;
+            material.base_color_texture.clone()
+        }
+    };
+    if painted.is_some() {
+        enable(world, entity)?;
+    }
+    let moved = texture.map(|handle| moved_image(world, &handle, moves));
+    let moved = moved.transpose()?;
+    // Paint that is shown covers the object's own texture.
+    let mut is_bound = true;
+    if let Some(paintable) = world.get::<PaintableMesh>(entity)
+        && world.get::<MeshPaintTexture>(entity).is_some()
+    {
+        let id = paintable.mesh_id;
+        let original = moved.as_ref().map(|image| {
+            let data = world.resource::<Assets<Image>>().get(image);
+            let data = data.and_then(|image| image.data.clone());
+            (image.id(), data.unwrap_or_default())
+        });
+        world
+            .resource_mut::<MeshPaintingResource>()
+            .move_texels(id, moves, original);
+        if let Some(mut texture) = world.get_mut::<MeshPaintTexture>(entity) {
+            is_bound = !texture.has_paint;
+            if moved.is_some() {
+                texture.original_texture = moved.clone();
+            }
+        }
+    }
+    if let Some(image) = moved.filter(|_| is_bound) {
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut material = materials.get_mut(&handle).ok_or("Missing material")?;
+        material.base_color_texture = Some(image);
+    }
+    Ok(())
+}
+
+/// A copy of a texture with some texels from elsewhere. Another object may show the
+/// texture itself.
+#[cfg(feature = "mesh_editing")]
+fn moved_image(
+    world: &mut World,
+    handle: &Handle<Image>,
+    moves: &[(u32, Vec2)],
+) -> Result<Handle<Image>, String> {
+    let mut images = world.resource_mut::<Assets<Image>>();
+    let mut image = images
+        .get(handle)
+        .ok_or("Missing original texture")?
+        .clone();
+    let (width, height) = (image.width(), image.height());
+    let count = width as usize * height as usize * 4;
+    let data = image.data.as_mut().filter(|data| data.len() == count);
+    let data = data.ok_or("This object's own texture cannot be moved.")?;
+    let mut texels: Vec<[f32; 4]> = Vec::with_capacity(count / 4);
+    texels.extend(data.as_chunks::<4>().0.iter().map(|p| p.map(f32::from)));
+    painting::surface_fill::carry_some(moves, &mut texels, width, |p| p.map(f32::round));
+    for (texel, _) in moves {
+        let texel = *texel as usize;
+        data[texel * 4..][..4].copy_from_slice(&texels[texel].map(|v| v as u8));
+    }
+    Ok(images.add(image))
 }
 
 /// A copy of an sRGB image at another size.

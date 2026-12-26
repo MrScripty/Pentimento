@@ -4,7 +4,7 @@
 //! instead. [`session`] holds the polygons, the selection and the steps for undoing,
 //! [`control`] turns keys, pointer and commands into operations, and [`object`]
 //! writes the result back to the mesh asset when the mode ends or the project is
-//! saved. What takes long is done by a [`work::Job`], and the window goes on.
+//! saved. What takes long is done by a [`Job`], and the window goes on.
 
 mod control;
 mod detail;
@@ -19,12 +19,12 @@ mod session;
 #[cfg(all(test, feature = "sculpting"))]
 mod tests;
 mod view;
-mod work;
 
 pub use object::ModelPolygons;
 #[cfg(feature = "mesh_painting")]
 pub(crate) use object::lay_out;
 
+use crate::background::Job;
 use crate::canvas_plane::ActiveCanvasPlane;
 use crate::edit_mode::EditModeState;
 use crate::frontend_input::FrontendInputBlockState;
@@ -36,19 +36,19 @@ use bevy::prelude::*;
 use control::{Controls, Input, element, mode};
 use display::Display;
 use object::{Finished, Publication, Published, Source};
-use painting::poly_mesh::search::Finder;
+use painting::poly_mesh::Links;
+use painting::poly_mesh::search::{Finder, Tree};
 use pentimento_ipc::{
     BevyToUi, EditMode, MeshEditTool, MeshSelectionMode, ModelingCommand, ModelingState,
 };
 use session::{LARGE, Session, Space, Stage};
 use std::time::{Duration, Instant};
 use view::Sighting;
-use work::Job;
 
 /// Opening an object with more triangles takes long enough to say so first.
 const LONG_OPENING: usize = 500_000;
 /// Time for the interfaces to show that before the work begins.
-const NOTICE: Duration = Duration::from_millis(250);
+const NOTICE: Duration = Duration::from_millis(50);
 /// Seconds of work after which commands are refused instead of kept for later.
 const PATIENCE: f32 = 1.0;
 
@@ -101,9 +101,23 @@ struct Opened {
 
 impl Opened {
     fn new(source: Source, mode: MeshSelectionMode) -> Result<Self, String> {
-        let stage = Stage::new(source.polygons()?, element(mode));
+        let kind = element(mode);
+        let (stage, finder) = match source {
+            Source::Known(last) => {
+                let (stage, finder) = *last;
+                let stage = stage.without_selection(kind);
+                let finder = session::follow(finder, &stage);
+                (stage, finder)
+            }
+            source => {
+                let mesh = source.polygons()?;
+                let (links, tree) = rayon::join(|| Links::new(&mesh), || Tree::new(&mesh));
+                let stage = Stage::linked(mesh, links, kind);
+                let finder = Finder::with(stage.topology(), tree);
+                (stage, finder)
+            }
+        };
         stage.prepare();
-        let finder = Finder::new(stage.topology());
         Ok(Self { stage, finder })
     }
 }
@@ -401,6 +415,12 @@ fn announce(world: &mut World, entity: Entity, triangles: usize) {
             selection_mode,
             tool,
         });
+        // They may still show the selection of an earlier object.
+        outbound.send(BevyToUi::MeshEditSelectionChanged {
+            vertex_count: 0,
+            edge_count: 0,
+            face_count: 0,
+        });
     }
     tell_opening(world);
 }
@@ -540,7 +560,8 @@ fn unpublished(world: &mut World) -> Result<Option<Publication>, String> {
         return Ok(None);
     }
     let (entity, stage) = (session.entity, session.now().clone());
-    Publication::read(world, entity, stage.mesh, stage.links).map(Some)
+    let before = session.given().clone();
+    Publication::read(world, entity, stage.mesh, stage.links, &before).map(Some)
 }
 
 /// Give the finished asset to the object and tell the session about it.

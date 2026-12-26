@@ -2,17 +2,18 @@ use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
     BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, ExtrudeAlong,
     FileChoice, FileUse, GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightKind,
-    LightSettings, LightingSettings, LookCommand, LookState, MeshEditCommand, MeshEditTool,
-    MeshSelectionMode, ModelAction, ModelCommand, ModelOperation, ModelingCommand, ModelingState,
-    Modifiers, ObjectMaterial, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
-    PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState, PaintTool,
-    PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
-    PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo, SceneObject,
-    SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
-    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
-    SculptLevels, SculptMeshInfo, SculptOperation, SculptShading, SculptTool, SelectedMaterial,
-    SurfaceMaskSettings, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
-    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    LightPattern, LightPatternKind, LightSettings, LightingSettings, LookCommand, LookState,
+    Medium, MediumKind, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelAction,
+    ModelCommand, ModelOperation, ModelingCommand, ModelingState, Modifiers, ObjectMaterial,
+    PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter,
+    PaintOperation, PaintTarget, PaintTargetState, PaintTool, PaintedHeightCommand,
+    PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView, PictureRequest, PrimitiveType,
+    ProjectCommand, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand, SculptAlpha,
+    SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFlowCommand,
+    SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
+    SculptOperation, SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings,
+    SurfaceState, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand,
+    UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -38,13 +39,30 @@ fn material() -> ObjectMaterial {
     }
 }
 
+/// Skin on the whole object.
+fn surface_graph() -> serde_json::Value {
+    serde_json::json!({
+        "nodes": [
+            { "id": 1, "kind": "Material", "at": [0, 0] },
+            { "id": 2, "kind": "SkinSurface", "values": { "reach": 2.5 }, "at": [-240, 0] },
+        ],
+        "links": [{ "from": 2, "output": "surface", "to": 1, "input": "surface" }],
+    })
+}
 fn look_state() -> LookState {
     LookState {
         lights: vec![SceneLightInfo {
             id: 1,
             name: "Spot light".into(),
             selected: true,
-            light: LightSettings::new(LightKind::Spot),
+            light: LightSettings {
+                pattern: Some(LightPattern::new(
+                    LightPatternKind::Caustics,
+                    LightKind::Spot,
+                )),
+                ..LightSettings::new(LightKind::Spot)
+            },
+            picture: Some("leaves.png".into()),
         }],
         surroundings: Surroundings::default(),
         panorama: Some("studio.hdr".into()),
@@ -55,6 +73,10 @@ fn look_state() -> LookState {
         material: Some(SelectedMaterial {
             name: "Chair".into(),
             material: material(),
+            surface: Some(SurfaceState {
+                graph: surface_graph(),
+                edit: 7,
+            }),
         }),
         selected: 2,
         can_undo: true,
@@ -65,6 +87,8 @@ fn look_state() -> LookState {
             seconds: 20.0,
         }),
         busy: false,
+        light_patterns: true,
+        medium: Some(Medium::new(MediumKind::ClearWater)),
     }
 }
 
@@ -350,6 +374,12 @@ fn main() {
                     image: "data:image/png;base64,AA==".into(),
                 }],
             },
+            BevyToUi::SurfacePictures {
+                pictures: vec![pentimento_ipc::NodePicture {
+                    node: 2,
+                    image: "data:image/png;base64,AA==".into(),
+                }],
+            },
             BevyToUi::BrushPreviews {
                 width: 2,
                 height: 1,
@@ -590,6 +620,15 @@ fn main() {
             UiToBevy::LookCommand(LookCommand::SetSurroundings(Surroundings::default())),
             UiToBevy::LookCommand(LookCommand::SetView(ViewSettings::default())),
             UiToBevy::LookCommand(LookCommand::SetMaterial(material())),
+            UiToBevy::LookCommand(LookCommand::SetSurface {
+                graph: Some(surface_graph()),
+                edit: 8,
+            }),
+            UiToBevy::LookCommand(LookCommand::SetSurface {
+                graph: None,
+                edit: 9,
+            }),
+            UiToBevy::LookCommand(LookCommand::ShowSurface { shown: true }),
             UiToBevy::LookCommand(LookCommand::SetTurntable(None)),
             UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
                 path: "/tmp/chair.png".into(),
@@ -599,6 +638,12 @@ fn main() {
                 replace: false,
             })),
             UiToBevy::LookCommand(LookCommand::Object(SceneObjectCommand::Duplicate)),
+            UiToBevy::LookCommand(LookCommand::LoadLightPicture {
+                id: 1,
+                path: "/tmp/leaves.png".into(),
+            }),
+            UiToBevy::LookCommand(LookCommand::SetMedium(Some(Medium::new(MediumKind::Mist)))),
+            UiToBevy::LookCommand(LookCommand::StartMedium(MediumKind::Dust)),
             UiToBevy::ProjectCommand(ProjectCommand::SaveOver {
                 path: "/tmp/example.pentimento".into(),
             }),

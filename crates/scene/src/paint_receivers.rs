@@ -4,6 +4,8 @@
 //! touched: its own UVs are kept when they can hold independent paint, otherwise
 //! the object receives an automatic layout on its own copy of the mesh.
 
+use bevy::ecs::entity_disabling::Disabled;
+use bevy::ecs::query::Allow;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use painting::MeshStorageMode;
@@ -87,6 +89,26 @@ fn prepare_storage(world: &mut World, entity: Entity) -> Result<(), String> {
     provision(world, entity)
 }
 
+/// An id that no object paints under, also none that was deleted and can come back.
+pub(crate) fn free_id(world: &mut World) -> u32 {
+    let mut used: std::collections::HashSet<u32> = world
+        .query_filtered::<&PaintableMesh, Allow<Disabled>>()
+        .iter(world)
+        .map(|p| p.mesh_id)
+        .collect();
+    if let Some(paint) = world.get_resource::<MeshPaintingResource>() {
+        used.extend(paint.installed_ids());
+    }
+    world.init_resource::<MeshIdGenerator>();
+    let mut ids = world.resource_mut::<MeshIdGenerator>();
+    loop {
+        let id = ids.next();
+        if !used.contains(&id) {
+            return id;
+        }
+    }
+}
+
 fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
     let material_handle = world
         .get::<MeshMaterial3d<StandardMaterial>>(entity)
@@ -159,17 +181,7 @@ fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
         world.entity_mut(entity).insert(MeshMaterial3d(own));
     }
 
-    let used: Vec<u32> = world
-        .query::<&PaintableMesh>()
-        .iter(world)
-        .map(|p| p.mesh_id)
-        .collect();
-    world.init_resource::<MeshIdGenerator>();
-    let mut ids = world.resource_mut::<MeshIdGenerator>();
-    let mut mesh_id = ids.next();
-    while used.contains(&mesh_id) {
-        mesh_id = ids.next();
-    }
+    let mesh_id = free_id(world);
     world
         .entity_mut(entity)
         .remove::<crate::MeshPaintTexture>()
@@ -238,6 +250,35 @@ mod tests {
                 },
             ))
             .id()
+    }
+
+    #[test]
+    fn a_deleted_object_keeps_its_paint_id_for_itself() {
+        let mut world = world();
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let material = materials.add(StandardMaterial::default());
+        let first = object(&mut world, Sphere::new(0.5), &material);
+        prepare(&mut world, first).unwrap();
+        // The next number is already taken, as by an object of the first scene.
+        let start = object(&mut world, Sphere::new(0.5), &material);
+        prepare(&mut world, start).unwrap();
+        let taken = world.get::<PaintableMesh>(start).unwrap().mesh_id;
+        world.insert_resource(MeshIdGenerator::from_document(taken));
+        world.entity_mut(start).insert(Disabled);
+
+        let new = object(&mut world, Cuboid::new(1.0, 1.0, 1.0), &material);
+        prepare(&mut world, new).unwrap();
+        let id = world.get::<PaintableMesh>(new).unwrap().mesh_id;
+        assert_ne!(id, taken);
+        let paint = world.resource::<MeshPaintingResource>();
+        assert!(paint.uv_layers(id).is_some(), "it is painted on layers");
+
+        // Nothing is mixed up when the deletion is undone.
+        world.entity_mut(start).remove::<Disabled>();
+        prepare(&mut world, start).unwrap();
+        prepare(&mut world, new).unwrap();
+        assert!(crate::direct_uv_tool::admitted(&mut world, start));
+        assert!(crate::direct_uv_tool::admitted(&mut world, new));
     }
 
     #[test]
@@ -331,7 +372,7 @@ mod tests {
         assert_eq!(texture.width(), 2048);
         let covered = texture.data.as_ref().unwrap().chunks(4);
         assert!(covered.filter(|p| p[0] == 255).count() > 2048 * 1024);
-        assert!(crate::direct_uv_tool::admitted(&world, entity));
+        assert!(crate::direct_uv_tool::admitted(&mut world, entity));
         assert!(world.get::<crate::MeshPaintTexture>(entity).is_some());
     }
 }

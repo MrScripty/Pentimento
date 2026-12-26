@@ -298,6 +298,65 @@ fn neither_paint_nor_other_pictures_make_an_object_worth_a_look() {
     assert!(!conflict(&app));
 }
 
+/// Whether painting may start, found out the usual way and by comparing everything.
+fn may_paint(app: &mut App, object: Entity) -> bool {
+    let world = app.world_mut();
+    let material = &world.get::<MeshMaterial3d<StandardMaterial>>(object);
+    let material = world
+        .resource::<Assets<StandardMaterial>>()
+        .get(&material.unwrap().0);
+    let is_same = crate::uv_layer_scene::validate_display(world, object, material.unwrap()).is_ok();
+    let painting = world.resource::<MeshPaintingResource>();
+    let expected = is_same && !painting.history_conflicted(ID);
+    let found = crate::direct_uv_tool::admitted(world, object);
+    assert_eq!(found, expected);
+    found
+}
+
+#[test]
+fn painting_starts_only_if_comparing_everything_allows_it() {
+    let edit_pixels: Act = |world, _| {
+        let mut painting = world.resource_mut::<MeshPaintingResource>();
+        let atlas = &mut painting.get_uv_surface_mut(ID).unwrap().atlas;
+        atlas.surface_mut().pixels_mut()[70][1] += 0.25;
+    };
+    let edit_pixels = ("the pixels of the layer are edited", edit_pixels, true);
+    for (name, act, is_refused) in ACTS.into_iter().chain([edit_pixels]) {
+        for when in TIMES {
+            let (mut app, object) = painted(true, false);
+            assert!(may_paint(&mut app, object));
+            let is_known = crate::mesh_painting_system::is_known;
+            assert!(is_known(app.world(), object, ID));
+            app.world_mut().resource_mut::<Plan>().0 = Some((when, act, object));
+            self::act(When::BetweenFrames)(app.world_mut());
+            let mut found = may_paint(&mut app, object);
+            for _ in 0..4 {
+                app.update();
+                found = may_paint(&mut app, object);
+            }
+            assert_eq!(found, !is_refused, "{name}, {when:?}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_that_cannot_be_saved_takes_no_paint() {
+    let (mut app, object) = painted(true, false);
+    assert!(may_paint(&mut app, object));
+    let mesh = app.world().get::<Mesh3d>(object).unwrap().0.clone();
+    {
+        let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+        let mut mesh = meshes.get_mut(&mesh).unwrap();
+        let count = mesh.count_vertices();
+        // The surface that paint lies on does not read these.
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[f32::NAN; 4]; count]);
+    }
+    for _ in 0..3 {
+        assert!(!crate::direct_uv_tool::admitted(app.world_mut(), object));
+        app.update();
+    }
+}
+
 /// Paint on the usual object, save it, open it again and return what was opened.
 #[cfg(feature = "selection")]
 fn opened(always: bool) -> (App, Entity) {

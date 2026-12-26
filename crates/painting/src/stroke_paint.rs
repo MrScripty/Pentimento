@@ -108,6 +108,11 @@ impl StrokeStyle {
             _ => before,
         }
     }
+    /// Whether the stroke takes away from the shading of a layer that has some or none.
+    /// Paint lies on it and changes nothing about it.
+    pub fn changes_shading(&self, has_shading: bool) -> bool {
+        self.effect == BrushEffect::Erase && has_shading && !self.alpha_lock
+    }
     /// Whether the stroke changes the height of a layer that has some or none.
     pub fn changes_height(&self, has_height: bool) -> bool {
         match self.effect {

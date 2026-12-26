@@ -25,10 +25,18 @@ struct Drawn {
     image: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    /// That of a layer, or of the mask of it with this number.
+    Layer(u32, Option<u32>),
+    /// That of the selected object as a whole.
+    Object,
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct LivePictures {
-    /// The graph an editor shows: its layer, and the mask that holds it.
-    shown: Option<(u32, Option<u32>)>,
+    /// The graph that an editor shows.
+    shown: Option<Shown>,
     /// What each node looked like in the picture that was sent.
     sent: HashMap<u32, u64>,
     drawing: Option<Mutex<Receiver<Drawn>>>,
@@ -53,9 +61,36 @@ impl LivePictures {
     /// Draw pictures for this graph from now on. All of them are sent, because the
     /// one who asks may have none.
     pub(crate) fn show(&mut self, shown: Option<(u32, Option<u32>)>) {
+        self.turn_to(shown.map(|(layer, mask)| Shown::Layer(layer, mask)));
+    }
+
+    /// The same for the graph of the selected object.
+    pub(crate) fn show_surface(&mut self, shown: bool) {
+        self.turn_to(shown.then_some(Shown::Object));
+    }
+
+    fn turn_to(&mut self, shown: Option<Shown>) {
         self.shown = shown;
         self.sent.clear();
         self.drawing = None;
+    }
+
+    /// Bring the pictures of the selected object's graph up to date.
+    pub(crate) fn update_surface(
+        &mut self,
+        graph: Option<&MaterialGraph>,
+        outbound: &mut OutboundUiMessages,
+    ) {
+        if self.shown != Some(Shown::Object) {
+            return;
+        }
+        let pictures = self.take();
+        if !pictures.is_empty() {
+            outbound.send(BevyToUi::SurfacePictures { pictures });
+        }
+        if let Some(graph) = graph.filter(|_| self.drawing.is_none()) {
+            self.draw(graph);
+        }
     }
 
     /// Send pictures of the materials to start from, now or once they are drawn.
@@ -90,18 +125,25 @@ impl LivePictures {
                 Err(TryRecvError::Empty) => {}
             }
         }
-        let Some((layer_id, mask)) = self.shown else {
+        let Some(Shown::Layer(layer_id, mask)) = self.shown else {
             return;
         };
-        self.take(layer_id, mask, outbound);
+        let pictures = self.take();
+        if !pictures.is_empty() {
+            outbound.send(BevyToUi::NodePictures {
+                layer_id,
+                mask,
+                pictures,
+            });
+        }
         let graph = document.and_then(|d| shown_graph(d, layer_id, mask));
         if let Some(graph) = graph.filter(|_| self.drawing.is_none()) {
             self.draw(graph);
         }
     }
 
-    /// Send what was drawn since the last look.
-    fn take(&mut self, layer_id: u32, mask: Option<u32>, outbound: &mut OutboundUiMessages) {
+    /// What was drawn since the last look.
+    fn take(&mut self) -> Vec<NodePicture> {
         let mut pictures = Vec::new();
         while let Some(receiver) = &self.drawing {
             match receive(receiver) {
@@ -116,13 +158,7 @@ impl LivePictures {
                 Err(TryRecvError::Empty) => break,
             }
         }
-        if !pictures.is_empty() {
-            outbound.send(BevyToUi::NodePictures {
-                layer_id,
-                mask,
-                pictures,
-            });
-        }
+        pictures
     }
 
     /// Draw the nodes that look different from what was sent.

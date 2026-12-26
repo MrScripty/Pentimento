@@ -49,7 +49,7 @@
         {/each}
     </div>
 {:else}
-    <p class="named"><span>{setting.label}</span>{control.Surface.label}</p>
+    <p class="named"><span>{setting.label}</span>{'Link' in control ? control.Link.label : control.Surface.label}</p>
 {/if}
 <style>
     .named { display: flex; flex-direction: column; gap: 3px; }

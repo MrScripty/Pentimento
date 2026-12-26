@@ -8,13 +8,23 @@ use serde::{Deserialize, Serialize};
 
 use super::document::RampStop;
 
-/// What travels along a link. Any type can be joined to any other: a value makes
-/// a grey, and a colour gives its brightness.
+/// What travels along a link. A value, a colour and a vector can be joined to each
+/// other: a value makes a grey, and a colour gives its brightness. A surface joins only
+/// a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum SocketType {
     Value,
     Color,
     Vector,
+    /// Everything about how a material takes light, together.
+    Surface,
+}
+
+impl SocketType {
+    /// Whether a link may lead from this output to `input`.
+    pub fn joins(self, input: Self) -> bool {
+        (self == Self::Surface) == (input == Self::Surface)
+    }
 }
 
 /// The control of a setting, with its limits and what it starts as.
@@ -53,6 +63,10 @@ pub enum Control {
     Seed,
     /// Takes the named property of the surface until something is linked.
     Surface {
+        label: &'static str,
+    },
+    /// Has no value of its own. The label says what counts until something is linked.
+    Link {
         label: &'static str,
     },
 }
@@ -99,10 +113,11 @@ pub enum NodeGroup {
     Math,
     Place,
     Output,
+    Shading,
 }
 
 impl NodeGroup {
-    pub const ALL: [(Self, &'static str); 8] = [
+    pub const ALL: [(Self, &'static str); 9] = [
         (Self::Surface, "Surface"),
         (Self::Paint, "Paint"),
         (Self::Noise, "Noise"),
@@ -110,6 +125,7 @@ impl NodeGroup {
         (Self::Color, "Color"),
         (Self::Math, "Math"),
         (Self::Place, "Placement"),
+        (Self::Shading, "Shading"),
         (Self::Output, "Output"),
     ];
 }
@@ -157,6 +173,10 @@ pub enum NodeKind {
     HeightBlend,
     Mapping,
     Warp,
+    StandardSurface,
+    SkinSurface,
+    LeafSurface,
+    MixSurfaces,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -239,6 +259,7 @@ const fn setting(key: &'static str, label: &'static str, control: Control) -> Se
         Control::Number { .. } => Some(SocketType::Value),
         Control::Color { .. } => Some(SocketType::Color),
         Control::Vector { .. } | Control::Surface { .. } => Some(SocketType::Vector),
+        Control::Link { .. } => Some(SocketType::Surface),
         _ => None,
     };
     Setting {
@@ -300,6 +321,27 @@ const fn reach(key: &'static str, label: &'static str, start: f32) -> Setting {
         start,
     };
     setting(key, label, control)
+}
+
+/// The longest way through a material that is worked out, in centimetres.
+pub(super) const MOST_DEPTH: f32 = 100.0;
+
+/// How far light goes inside a material.
+const fn depth(key: &'static str, label: &'static str, start: f32) -> Setting {
+    let control = Control::Number {
+        min: 0.0,
+        max: MOST_DEPTH,
+        step: 0.01,
+        power: 4.0,
+        unit: "cm",
+        start,
+    };
+    setting(key, label, control)
+}
+
+/// A whole surface, which only a link can give.
+const fn surface(key: &'static str, label: &'static str, until: &'static str) -> Setting {
+    setting(key, label, Control::Link { label: until })
 }
 
 const fn color(key: &'static str, label: &'static str, start: [f32; 3]) -> Setting {
@@ -409,6 +451,7 @@ const fn output(key: &'static str, label: &'static str, socket: SocketType) -> O
 const VALUE: Output = output("value", "Value", SocketType::Value);
 const COLOR: Output = output("color", "Color", SocketType::Color);
 const VECTOR: Output = output("vector", "Vector", SocketType::Vector);
+const SURFACE: Output = output("surface", "Surface", SocketType::Surface);
 const EACH: Output = output("random", "Random by piece", SocketType::Value);
 
 const AXES: &[ChoiceOption] = &[option!("X", "X"), option!("Y", "Y"), option!("Z", "Z")];
@@ -472,6 +515,9 @@ const MASK_BLENDS: &[ChoiceOption] = &[
     option!("Replace", "Replace"),
 ];
 
+const REFLECTIONS: Setting = share("reflections", "Reflections", 0.5)
+    .hint("How strongly the surface mirrors what is around it. 0.5 suits almost everything.");
+
 const OCCLUSION_REACH: Setting = length("reach", "Reach", 20.0)
     .fixed()
     .hint("How far away other surfaces still count.");
@@ -523,6 +569,9 @@ pub static NODES: &[NodeInfo] = &[
         hint: "What the layer is filled with. A graph has one.",
         group: NodeGroup::Output,
         inputs: &[
+            surface("surface", "Surface", "The settings below").hint(
+                "A node from Shading. It gives the color, the roughness and the metal instead of the settings below.",
+            ),
             toggle("lay_color", "Fill the color", true),
             color("color", "Color", [0.5, 0.5, 0.5]).when("lay_color", &["true"]),
             toggle("lay_roughness", "Fill the roughness", true),
@@ -1183,6 +1232,65 @@ pub static NODES: &[NodeInfo] = &[
             SEED,
         ],
         outputs: &[VECTOR],
+    },
+    NodeInfo {
+        kind: NodeKind::StandardSurface,
+        label: "Standard",
+        hint: "An ordinary surface, such as paint, stone or metal.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [0.5, 0.5, 0.5]),
+            share("roughness", "Roughness", 0.5),
+            share("metallic", "Metal", 0.0),
+            REFLECTIONS,
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::SkinSurface,
+        label: "Skin and wax",
+        hint: "Light enters, spreads below the surface and comes out nearby.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [0.6, 0.32, 0.23]),
+            share("roughness", "Roughness", 0.45),
+            REFLECTIONS,
+            share("amount", "Amount", 1.0).hint("How much of the light spreads."),
+            depth("reach", "Reach", 1.0).hint("How far light spreads below the surface."),
+            color("spread", "Color of the spread light", [1.0, 0.35, 0.2])
+                .hint("Light of this color goes farthest. Red goes far in skin."),
+            share("glow", "Glow of thin parts", 1.0)
+                .hint("How much light from behind shows through thin parts."),
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::LeafSurface,
+        label: "Thin leaf",
+        hint: "A thin sheet that light goes through, such as a leaf, a petal or paper.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [0.09, 0.2, 0.04]),
+            share("roughness", "Roughness", 0.5),
+            REFLECTIONS,
+            share("amount", "Light that goes through", 0.5),
+            color("far_side", "Color of that light", [0.28, 0.5, 0.06]),
+            depth("thickness", "Thickness", 0.0)
+                .hint("For leaves modeled with two sides, how far apart those are."),
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::MixSurfaces,
+        label: "Mix surfaces",
+        hint: "Goes from one surface to another, by an amount or a mask.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            share("factor", "Amount", 0.5),
+            surface("a", "First", "An ordinary surface"),
+            surface("b", "Second", "An ordinary surface"),
+        ],
+        outputs: &[SURFACE],
     },
 ];
 

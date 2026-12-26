@@ -57,6 +57,11 @@ These things differ from v3:
   the triangles is rebuilt and the surface validated on opening.
 - An object that shows its painted height in another way than usual has `painted_height`:
   the view, the amount and whether more triangles may be shown. It is left out otherwise.
+- An object whose own material is made of nodes has `material_graph`, a graph as in layers
+  that fill themselves. It has to be the same everywhere on the object.
+- A layer that says how it takes light has `shading`: how much of what is below it covers,
+  and its properties, each as one number or as an array of texels. Properties that are as
+  in an ordinary surface are left out, and so is `shading` in every other layer.
 - A sculpted surface with detail levels has `surface.levels`: the lowest level, the offsets of
   each higher one from its smooth subdivision, their masks, and the number of each vertex of
   the chunks in the shown level. The numbering follows from the triangles of the lowest level
@@ -105,7 +110,8 @@ allocated. A damaged file is refused with a message and changes nothing.
 The document is captured on the main thread. If it is large, a thread of its own compresses
 and writes it, or reads and checks it, while the editor keeps running and
 `ProjectStateChanged` reports the operation. Only one runs at a time. Saving does not leave sculpt
-mode, but it waits for the end of a stroke.
+mode, but it waits for the end of a stroke, and while a large object is read or written for
+sculpting.
 
 The new contents go to a temporary file beside the project, which replaces the old one only
 when it is complete and synced. The editor remembers the length and hash of the file it last

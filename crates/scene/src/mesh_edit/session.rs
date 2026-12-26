@@ -5,10 +5,10 @@
 //! at. It is done at once if it reaches few elements, and on a thread of its own
 //! otherwise.
 
-use super::work::Job;
+use crate::background::Job;
 use bevy::math::{Affine3A, DVec3, Vec3A};
 use bevy::prelude::*;
-use painting::poly_mesh::search::Finder;
+use painting::poly_mesh::search::{self, Finder};
 use painting::poly_mesh::tools::{
     self, Extrusion, MergeAt, Motion, bevel, bridge, connect, delete, dissolve, extrude_edges,
     extrude_faces, face_outside, fill, flip, inset, loop_cut, mark_hard, merge, shade, subdivide,
@@ -54,8 +54,13 @@ struct Middle {
 }
 
 impl Stage {
+    #[cfg(test)]
     pub fn new(mesh: PolyMesh, kind: Element) -> Self {
-        let links = Arc::new(Links::new(&mesh));
+        let links = Links::new(&mesh);
+        Self::linked(mesh, links, kind)
+    }
+    pub fn linked(mesh: PolyMesh, links: Links, kind: Element) -> Self {
+        let links = Arc::new(links);
         let selection = Selection::none(Topology::new(&mesh, &links), kind);
         Self::with(mesh, links, selection)
     }
@@ -67,6 +72,11 @@ impl Stage {
             selected: Arc::default(),
             middle: Arc::default(),
         }
+    }
+    /// The same mesh with nothing selected.
+    pub fn without_selection(self, kind: Element) -> Self {
+        let selection = Selection::none(self.topology(), kind);
+        Self::with(self.mesh, self.links, selection)
     }
     pub fn topology(&self) -> Topology<'_> {
         Topology::new(&self.mesh, &self.links)
@@ -276,6 +286,8 @@ pub(super) struct Session {
     pub display_busy: bool,
     finder: Option<Finder>,
     searching: Option<Job<Finder>>,
+    /// The mesh that the object has.
+    given: PolyMesh,
     /// The object still has to get the current mesh.
     pub edited: bool,
 }
@@ -291,6 +303,7 @@ impl Session {
         Self {
             entity,
             space,
+            given: now.mesh.clone(),
             now,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -677,6 +690,11 @@ impl Session {
         Some(self.finder.insert(follow(finder, &self.now)))
     }
 
+    /// An order of the faces that somebody worked out already.
+    pub fn order(&self) -> Option<Arc<search::Order>> {
+        self.finder.as_ref().map(|finder| finder.order().clone())
+    }
+
     pub fn stage_and_finder(&mut self) -> Option<(&Stage, &Finder)> {
         self.finder(false)?;
         Some((&self.now, self.finder.as_ref()?))
@@ -692,6 +710,7 @@ impl Session {
     /// earlier steps no longer fit to it.
     pub fn published(&mut self, mesh: PolyMesh, laid_out: bool) {
         self.edited = false;
+        self.given = mesh.clone();
         if self.now.mesh != mesh {
             self.now.mesh = mesh;
             self.last = None;
@@ -702,10 +721,16 @@ impl Session {
         }
     }
 
+    /// The mesh that the object had when it was opened or last written.
+    pub fn given(&self) -> &PolyMesh {
+        &self.given
+    }
+
     /// Earlier steps, for going on after the object was left.
     pub fn into_history(self) -> History {
         History {
-            now: self.now.mesh,
+            now: self.now,
+            finder: self.finder,
             undo: self.undo,
             redo: self.redo,
         }
@@ -713,7 +738,7 @@ impl Session {
 
     /// Go on with the steps of an earlier session if the mesh is still the same.
     pub fn resume(&mut self, history: History) {
-        if history.now == self.now.mesh {
+        if history.now.mesh == self.now.mesh {
             self.undo = history.undo;
             self.redo = history.redo;
         }
@@ -723,13 +748,22 @@ impl Session {
 /// Steps of an object that is not being modeled now.
 #[derive(Component)]
 pub(super) struct History {
-    now: PolyMesh,
+    now: Stage,
+    finder: Option<Finder>,
     undo: VecDeque<(Stage, usize)>,
     redo: Vec<Stage>,
 }
 
+impl History {
+    /// Everything known about the object, if it still has the same mesh.
+    pub fn last_of(&self, mesh: &PolyMesh) -> Option<(Stage, Option<Finder>)> {
+        let is_same = self.now.mesh.is_same_as(mesh);
+        is_same.then(|| (self.now.clone(), self.finder.clone()))
+    }
+}
+
 /// Bring a search structure up to date, or make the first one.
-fn follow(finder: Option<Finder>, stage: &Stage) -> Finder {
+pub(super) fn follow(finder: Option<Finder>, stage: &Stage) -> Finder {
     match finder {
         Some(mut finder) => {
             finder.follow(stage.topology());

@@ -1,7 +1,8 @@
 <script lang="ts">
     // Lights of the scene: the list, and the settings of the selected one.
+    import { files } from '$lib/files.svelte';
     import { look, lookWith } from '$lib/look.svelte';
-    import type { LightKind, LightSettings } from '$lib/types';
+    import type { LightKind, LightPattern, LightPatternKind, LightSettings } from '$lib/types';
     import { tooltip } from '$lib/tooltip';
     import Check from './Check.svelte';
     import Icon from './Icon.svelte';
@@ -24,6 +25,25 @@
     const switched = (id: number, light: LightSettings) => lookWith({ SetLight: { id, light } });
     function set(change: Partial<LightSettings>) {
         if (one) switched(one.id, { ...one.light, ...change });
+    }
+    /** What the light shines through. Area and point lights have no patterns. */
+    const patterns = $derived<{ value: LightPatternKind | 'None'; label: string; disabled?: boolean; line?: boolean }[]>([
+        { value: 'None', label: 'Pattern: none' },
+        { value: 'Caustics', label: 'Pattern: light under water' },
+        { value: 'Picture', label: one?.picture ? `Pattern: ${one.picture}` : 'Pattern: picture (choose a file below)', disabled: !one?.picture, line: true },
+    ]);
+    function shine(kind: LightPatternKind | 'None') {
+        if (!one) return;
+        const usual: LightPattern = { kind: 'Caustics', size: one.light.kind === 'Directional' ? 3 : 1, strength: 1, sharpness: 0.6, turn: 0, drift: 0, repeat: false };
+        set({ pattern: kind === 'None' ? null : { ...(one.light.pattern ?? usual), kind } });
+    }
+    function form(change: Partial<LightPattern>) {
+        if (one?.light.pattern) set({ pattern: { ...one.light.pattern, ...change } });
+    }
+    function choosePicture() {
+        if (!one) return;
+        files.light = one.id;
+        files.ask('LightPicture');
     }
     let renaming = $state<number | null>(null);
     function rename(event: Event, id: number, name: string) {
@@ -71,6 +91,22 @@
         {#if light.kind === 'Area'}
             <Slider label="Width" value={light.size[0]} min={0.01} max={100} step={0.01} power={3} unit="m" onchange={width => set({ size: [width, light.size[1]] })} />
             <Slider label="Height" value={light.size[1]} min={0.01} max={100} step={0.01} power={3} unit="m" onchange={height => set({ size: [light.size[0], height] })} />
+        {/if}
+        {#if light.kind === 'Spot' || light.kind === 'Directional'}
+            {@const pattern = light.pattern ?? null}
+            {#if look.state?.light_patterns}
+                <Menu label="Pattern" value={pattern?.kind ?? 'None'} options={patterns} onchange={shine} />
+                <button type="button" class="action" disabled={!files.ready} onclick={choosePicture}>{one.picture ? 'Choose another picture…' : 'Choose a picture…'}</button>
+                {#if pattern}
+                    {#if light.kind === 'Directional'}<Slider label="Pattern size" value={pattern.size} min={0.05} max={50} step={0.01} power={3} unit="m" hint="Extent of one repetition" onchange={size => form({ size })} />
+                    {:else}<Slider label="Pattern size" value={pattern.size * 100} min={5} max={400} step={1} power={2} unit="%" hint="Extent of one repetition beside the width of the cone" onchange={size => form({ size: size / 100 })} />{/if}
+                    <Slider label="Pattern strength" value={pattern.strength * 100} min={0} max={100} unit="%" hint="From an even light to the whole pattern" onchange={strength => form({ strength: strength / 100 })} />
+                    {#if pattern.kind === 'Caustics'}<Slider label="Pattern sharpness" value={pattern.sharpness * 100} min={0} max={100} step={5} unit="%" hint="How thin and bright the lines are. The light as a whole stays the same." onchange={sharpness => form({ sharpness: sharpness / 100 })} />{/if}
+                    <Slider label="Pattern turn" value={pattern.turn} min={-180} max={180} unit="°" onchange={turn => form({ turn })} />
+                    {#if pattern.kind === 'Picture'}<Check label="Repeat the picture" checked={pattern.repeat} hint="Otherwise there is no light beside it." onchange={repeat => form({ repeat })} />{/if}
+                    {#if pattern.kind === 'Caustics' || pattern.repeat}<Slider label="Pattern drift" value={pattern.drift} min={0} max={10} step={0.05} power={2} hint="At 1 it moves as below calm water, at 0 it stands still. Saved pictures show the moment." onchange={drift => form({ drift })} />{/if}
+                {/if}
+            {:else}<p class="hint">Patterns such as light under water need a graphics card that can use many textures at once.</p>{/if}
         {/if}
         <Check label="Shadows" checked={light.shadows} onchange={shadows => set({ shadows })} />
         {#if light.kind === 'Area' && light.shadows && shadowed > MOST_SHADOWED}<p class="hint">{shadowed} area lights have shadows switched on, but only {MOST_SHADOWED} can cast them at once: those that light the middle of the view most. To choose yourself, switch off the shadows of others.</p>{/if}

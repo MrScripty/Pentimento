@@ -25,6 +25,7 @@ const MOST_OBJECTS: usize = 256;
 
 /// What a project may hold in total.
 struct Limits {
+    /// Texels of four channels, which numbers of other planes count towards.
     pixels: usize,
     /// Mesh vertices and sculpt topology records.
     records: usize,
@@ -44,7 +45,8 @@ const TEXT_LIMITS: Limits = Limits {
     image_bytes: 32 * 1024 * 1024,
 };
 const LIMITS: Limits = Limits {
-    pixels: 1 << 28,
+    // As much as the layers of four objects can hold.
+    pixels: 1 << 30,
     // Unpacking a file has made sure already that its geometry fits into memory.
     records: usize::MAX,
     image_bytes: 2 << 30,
@@ -265,6 +267,9 @@ struct ObjectDocument {
     /// How painted height is shown, unless it is as relief.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     painted_height: Option<pentimento_ipc::PaintedHeightSettings>,
+    /// The nodes that the material is made of, if it was made of some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    material_graph: Option<painting::procedural::MaterialGraph>,
 }
 /// A sculpted surface, which is saved as flat arrays.
 #[cfg(feature = "sculpting")]
@@ -413,6 +418,10 @@ fn idle(world: &World) -> Result<(), String> {
     #[cfg(feature = "mesh_editing")]
     if crate::mesh_edit::is_busy(world) {
         return Err("Apply or cancel the running tool first.".into());
+    }
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_changing(world) {
+        return Err("Wait until the sculpted object is ready.".into());
     }
     #[cfg(feature = "mesh_painting")]
     if world
@@ -641,6 +650,10 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         let mesh_uv = None;
         #[cfg(not(feature = "mesh_painting"))]
         let uv_layers = None;
+        #[cfg(feature = "mesh_painting")]
+        if let Some(shown) = world.get::<crate::surface_shading::ShownShading>(entity) {
+            shown.unpainted(&mut material);
+        }
         if canvas.is_some() {
             if material.base_color != Color::WHITE {
                 return Err("Canvas base color was externally edited; restore its white display material before saving.".into());
@@ -694,6 +707,12 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             painted_height: crate::painted_height::saved(world, entity),
             #[cfg(not(feature = "mesh_painting"))]
             painted_height: None,
+            #[cfg(feature = "mesh_painting")]
+            material_graph: world
+                .get::<crate::surface_shading::OwnSurface>(entity)
+                .map(|own| (*own.graph).clone()),
+            #[cfg(not(feature = "mesh_painting"))]
+            material_graph: None,
         });
     }
     objects.sort_by_key(|o| o.id);
@@ -981,6 +1000,10 @@ impl ProjectDocument {
                 return Err("Project polygons belong to no mesh".into());
             }
             o.material.validate()?;
+            #[cfg(feature = "mesh_painting")]
+            if let Some(graph) = &o.material_graph {
+                crate::surface_shading::OwnSurface::of(graph.clone())?;
+            }
             if !o.material.has_textures(&self.textures) || text && !o.material.is_plain() {
                 return Err("Invalid project material textures".into());
             }
@@ -1037,7 +1060,7 @@ impl ProjectDocument {
                 }) {
                     return Err("UV layer receiver has a competing projection owner".into());
                 }
-                pixels = pixels.saturating_add(layers.sample_count());
+                pixels = pixels.saturating_add(layers.value_count().div_ceil(4));
             }
             match (&o.paintable, &o.mesh_uv) {
                 (Some((_, StorageDocument::Uv(w, h))), Some(uv)) if self.version >= 2 => {
@@ -1121,8 +1144,18 @@ impl ProjectDocument {
         }) {
             return Err("Missing/version-incompatible active UV receiver".into());
         }
-        if pixels > limits.pixels || records > limits.records || image_bytes > limits.image_bytes {
-            return Err("Project decoded pixel/topology/image budget exceeded".into());
+        if pixels > limits.pixels {
+            return Err("This project has too much paint to save or open. \
+                Merge layers or choose smaller texture sizes."
+                .into());
+        }
+        if records > limits.records {
+            return Err("This project has too much geometry for its file version".into());
+        }
+        if image_bytes > limits.image_bytes {
+            return Err("This project has too many or too large pictures. \
+                Use smaller ones."
+                .into());
         }
         Ok(())
     }
@@ -1328,6 +1361,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         // The entities that showed the surface went with the object.
         *s = Default::default();
     }
+    #[cfg(feature = "sculpting")]
+    crate::sculpt_mode::reset_passage(world);
     #[cfg(feature = "atmosphere")]
     crate::look::install(world, prepared.document.look);
     crate::add_object::restore_project_counter(world, prepared.document.object_counter);
@@ -1504,6 +1539,12 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         if let Some(height) = o.painted_height {
             entity.insert(crate::painted_height::PaintedHeight(height));
         }
+        #[cfg(feature = "mesh_painting")]
+        if let Some(graph) = o.material_graph
+            && let Ok((own, _)) = crate::surface_shading::OwnSurface::of(graph)
+        {
+            entity.insert(own);
+        }
         if let Some(c) = o.canvas {
             let mut plane = CanvasPlane::new(
                 c.plane_id,
@@ -1654,7 +1695,9 @@ impl ProjectDocument {
                 + canvas
                 + projection
                 + o.mesh_uv.as_ref().map_or(0, |uv| uv.pixels.len())
-                + o.uv_layers.as_ref().map_or(0, |uv| uv.sample_count())
+                + o.uv_layers
+                    .as_ref()
+                    .map_or(0, |uv| uv.value_count().div_ceil(4))
         });
         let textures = self.textures.iter().map(|t| t.byte_count() / 4);
         #[cfg(feature = "atmosphere")]
@@ -1851,6 +1894,11 @@ fn save_when_ready(world: &mut World, save: WaitingSave) {
     #[cfg(feature = "mesh_painting")]
     let pending = pending || crate::live_layers::unconfirmed(world);
     if pending && save.since.elapsed() < LONGEST_SAVE_WAIT {
+        world.resource_mut::<ProjectState>().waiting = Some(save);
+        return;
+    }
+    #[cfg(feature = "sculpting")]
+    if crate::sculpt_mode::is_changing(world) {
         world.resource_mut::<ProjectState>().waiting = Some(save);
         return;
     }

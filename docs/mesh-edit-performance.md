@@ -16,7 +16,8 @@ frame and refused more than four million triangles.
 
 | Step | 1 million, before | 1 million: frame, shown | 5 million: frame, shown |
 | --- | --- | --- | --- |
-| Open | 3,452 | 9, 1,724 | 23, 10,681 |
+| Open, until faces can be selected | | 31, 842 | 24, 3,607 |
+| Open, until all is drawn | 3,452 | 31, 1,141 | 24, 4,997 |
 | Pointer moves | 0 | 0 | 0 |
 | Click a vertex | 22 | 1.5 | 3 |
 | Move one vertex | 20 | 7 | 8 |
@@ -35,8 +36,67 @@ Conditions: before, load 15 to 20; now, one run each at load 13 to 14 with 18 to
 memory available. "Before" had no number for five million, because it refused that object.
 
 At five million faces the program held 3.9 GB with the object open and at most 5.5 GB, of
-which 1.3 were there before. Twenty million faces were not measured: they need about 22 GB
-by this measure.
+which 1.3 were there before.
+
+"Open" was measured again on 2026-12-25, one run at load 25 to 30, after its work had been
+divided between threads. Opening five million faces took 10,681 before that. All other rows
+are from the first day. Small steps took up to 22 in the later run, on the busier machine.
+
+Twenty million faces (`PENTIMENTO_SIDES=4472`), one run at load 20 to 39 with 47 GB of memory
+available, in milliseconds. The program held 11.8 GB with the object open and at most 22.3 GB.
+
+| Step | Frame | Shown |
+| --- | --- | --- |
+| Open | 213 | faces can be selected after 19,436, all are drawn after 27,065 |
+| Click a vertex | 22 | 22 |
+| Move one vertex | 14 | 14 |
+| Select one face | 14 | 14 |
+| Extrude one face | 43 | 43 |
+| Undo that | 34 | 34 |
+| Select a box of 1%, move it | 8, 28 | 134, 378 |
+| Select all | 4 | 812 |
+| Move everything | 118 | 7,717 |
+| Leave after a change | 46 | 5,877 |
+
+## Painted objects
+
+    PENTIMENTO_SIDES=229 cargo test ... -- --ignored --nocapture time_of_editing_painted_objects
+
+The object is an uneven, sculpted cube of five million quads with a seam at each edge, a
+painted texture of 1024 texels and a live brick material with height. One face is extruded, so
+four new ones need a place on the texture. The three lines are the same object as it can come
+into the mode: with its polygons, as after leaving it before; as plain triangles, as after an
+import; and from Sculpt, as a coarse cube that was divided twice there. The last two have
+more faces, because a bent quad whose halves are not known stays two triangles.
+
+Milliseconds, as a range of two runs at load 23 to 28 with 26 to 32% of the processor taken by
+others and 48 GB of memory available. "Before" is one run at a similar load of an early build
+of this work, which still used the tangents of the renderer and carried all paint anew.
+
+| Step | With its polygons | From triangles | From Sculpt |
+| --- | --- | --- | --- |
+| Faces | 5,034,336 | 8,612,661 | 9,056,317 |
+| Open, until faces can be selected | 753 to 839 | 2,897 to 2,957 | 2,979 to 3,423 |
+| Open, until all is drawn | 1,673 to 1,900 | 4,523 to 4,571 | 4,575 to 4,861 |
+| Extrude one face | 16 to 19 | 16 to 21 | 20 to 23 |
+| Leave after that | 465 to 564 | 2,311 to 2,629 | 2,347 to 2,624 |
+| Leave, before | 43,400 | 39,200 | |
+| Longest frame while leaving | 32 to 38 | 29 to 33 | 38 to 54 |
+| The same, before | 7,500 | 6,000 | |
+
+The program held at most 8.9 to 9.0 GB. Before, 33.5 of the seconds for leaving went into
+tangents of all corners, and the frame that showed the object made the search structure that
+relief needs. Now:
+
+- Only faces without texels get a place on the texture, and only their paint is moved. That
+  took 1 ms, after a look at all faces of 0.3 to 0.5 s.
+- Triangles, normals and tangents are drawn again where faces or their neighbours changed.
+  This needs an asset that Edit mesh wrote. An object that comes from an import or from Sculpt
+  has all of them made once, which is most of the 2.3 to 2.6 s of its first leaving.
+- A thread makes the structure for paint and relief. The object is there in the meantime, but
+  a live material and relief follow its new shape only 3.7 to 5.2 s later.
+
+Eight threads are used at most. Twelve and sixteen gave no clear gain on this machine.
 
 ## Files
 
@@ -64,8 +124,8 @@ at most 1.6 and 7.4 GB.
 
     cargo run --locked -p painting --example poly_mesh_profile -- 316 1000 2236
 
-Medians of five runs at load 15 to 17. "Polygons from triangles" was measured before several
-threads shared that work.
+Medians of five runs at load 15 to 17. "Neighbours", "Search tree" and "Polygons from
+triangles" were measured before several threads shared that work; the times above have it.
 
 | Step | 99,856 faces | 1,000,000 | 4,999,696 |
 | --- | --- | --- | --- |
@@ -83,7 +143,7 @@ threads shared that work.
 
 ## What limits the size
 
-- Memory. Opening asks for 350 bytes for each triangle, writing the object back for 60 bytes
+- Memory. Opening asks for 350 bytes for each triangle, writing the object back for 90 bytes
   for each corner, and a new sculpted surface for 450 bytes for each face. If that is not
   free, the work is refused before it begins, with both amounts.
 - One gigabyte of memory always stays free for the rest of the computer.

@@ -147,9 +147,11 @@ pub struct Plan {
     pub lanes: usize,
     pub work: Vec<Work>,
     pub sources: Vec<Source>,
-    /// Word of a last step that only reads: it takes the finished channels colour,
-    /// roughness, metal, relief and mask to a [`Texel`].
-    pub finish: u32,
+    /// Words of last steps that only read. Each gives a [`Texel`] for every point. The
+    /// first takes the finished channels colour, roughness, metal, relief and mask
+    /// there, and each of the others six properties of the shading that change from
+    /// place to place, if there are such.
+    pub finish: Vec<u32>,
 }
 
 /// The channels of one point in a small space: two shares of 65,535 to a number, first
@@ -157,8 +159,11 @@ pub struct Plan {
 /// metres. Channels that a layer leaves alone are zero.
 pub type Texel = [u32; 4];
 
-/// The shares in a [`Texel`]: red, green, blue, roughness, metal and mask.
-pub(crate) fn shares(texel: &Texel) -> [f32; 6] {
+pub(crate) const SHARES: usize = 6;
+
+/// The shares in a [`Texel`]: red, green, blue, roughness, metal and mask, or properties
+/// of the shading.
+pub(crate) fn shares(texel: &Texel) -> [f32; SHARES] {
     let share = |i: usize| (texel[i / 2] >> (16 * (i % 2)) & 0xffff) as f32 / 65535.0;
     from_fn(share)
 }
@@ -214,9 +219,22 @@ impl Program {
         let lane = |lane: Option<u32>| lane.unwrap_or(NO_LANE);
         let [r, g, b] = c.color.unwrap_or([NO_LANE; 3]);
         let single = [c.roughness, c.metallic, c.height, c.mask].map(lane);
-        writer.plan.finish = writer.plan.words.len() as u32;
-        let ends = [r, g, b, single[0], single[1], single[2], single[3]];
-        writer.describe(0, &ends, 0, Settings::default());
+        let [roughness, metallic, height, mask] = single;
+        writer.finish(&[r, g, b, roughness, metallic, height, mask]);
+        let shading: Vec<u32> = self.varying().into_iter().map(|(_, lane)| lane).collect();
+        for six in shading.chunks(SHARES) {
+            let lane = |i: usize| six.get(i).copied().unwrap_or(NO_LANE);
+            // The height is no share, so nothing takes its place.
+            writer.finish(&[
+                lane(0),
+                lane(1),
+                lane(2),
+                lane(3),
+                lane(4),
+                NO_LANE,
+                lane(5),
+            ]);
+        }
         // The stops of ramps lie behind the steps, whose number is known only now.
         for (at, own) in stops {
             let first = writer.plan.words.len() as u32;
@@ -322,6 +340,12 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Write a last step down, which takes these lanes to a [`Texel`].
+    fn finish(&mut self, ends: &[u32]) {
+        self.plan.finish.push(self.plan.words.len() as u32);
+        self.describe(0, ends, 0, Settings::default());
+    }
+
     fn fetch(&mut self, of: Of, lanes: usize, lane: u32) {
         let source = Source { of, lanes };
         let all = &mut self.plan.sources;

@@ -138,8 +138,13 @@ pub struct MeshPaintingResource {
     image_tick: Option<bevy::ecs::change_detection::Tick>,
     /// The pictures of each object that were last compared.
     compared: HashMap<u32, PicturesOf>,
+    /// Objects whose layers were compared with everything since something else than the
+    /// painting tools could reach their pixels.
+    settled: HashSet<u32>,
     image_conflicts: HashSet<u32>,
     display_bound: HashMap<u32, bool>,
+    /// A texel of each object where paint was last seen, to look there first.
+    painted_texel: HashMap<u32, usize>,
     /// Mesh contents that each object's undo history was painted on.
     painted_geometry: HashMap<u32, u64>,
     surface_brush: SurfaceBrush,
@@ -155,6 +160,7 @@ impl Default for MeshPaintingResource {
 
 impl MeshPaintingResource {
     pub(crate) fn restore_uv_surface(&mut self, surface: MeshUvSurface) {
+        self.settled.remove(&surface.mesh_id);
         self.uv_surfaces.insert(surface.mesh_id, surface);
     }
     /// Create a new mesh painting resource.
@@ -177,8 +183,10 @@ impl MeshPaintingResource {
             mesh_tick: None,
             image_tick: None,
             compared: HashMap::new(),
+            settled: HashSet::new(),
             image_conflicts: HashSet::new(),
             display_bound: HashMap::new(),
+            painted_texel: HashMap::new(),
             painted_geometry: HashMap::new(),
             surface_brush: SurfaceBrush::default(),
             history_limit: crate::mesh_uv_history::MAX_HISTORY_BYTES,
@@ -220,6 +228,7 @@ impl MeshPaintingResource {
         self.uv_surfaces.get_mut(&mesh_id)
     }
     fn invalidate_mesh(&mut self, id: u32) {
+        self.settled.remove(&id);
         if self
             .projection_preview
             .as_ref()
@@ -257,6 +266,10 @@ impl MeshPaintingResource {
             },
             original,
         ));
+    }
+    /// Ids under which paint storage was ever installed and not dropped.
+    pub(crate) fn installed_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.installed_owners.keys().copied()
     }
     /// Drop everything known about an object's storage before it is replaced.
     pub(crate) fn forget_owner(&mut self, id: u32) {
@@ -301,17 +314,15 @@ impl MeshPaintingResource {
             layers.clear_redo();
         }
     }
+    /// Forget the oldest steps while there are too many or they take too much. The last
+    /// one stays, however large.
     fn trim_shared_history(&mut self, keep: u32) {
-        while self.history_bytes() > self.history_limit
-            || self.history.undo.len()
-                + self.history.redo.len()
-                + self
-                    .uv_layers
-                    .values()
-                    .map(|l| l.undo_count() + l.redo_count())
-                    .sum::<usize>()
-                > 128
-        {
+        let steps = |r: &Self| {
+            let layers = r.uv_layers.values();
+            let layers = layers.map(|l| l.undo_count() + l.redo_count());
+            r.history.undo.len() + r.history.redo.len() + layers.sum::<usize>()
+        };
+        while steps(self) > 128 || steps(self) > 1 && self.history_bytes() > self.history_limit {
             if self.history.undo.pop_front().is_some() || self.history.redo.pop_front().is_some() {
                 self.history.evicted_strokes += 1;
                 continue;
@@ -370,6 +381,34 @@ impl MeshPaintingResource {
             }
         }
         true
+    }
+    /// Bring an object's paint along to some texels, and show only these again.
+    /// `original` is the object's own texture below it, if that was moved, too.
+    #[cfg(feature = "mesh_editing")]
+    pub(crate) fn move_texels(
+        &mut self,
+        id: u32,
+        moves: &[(u32, Vec2)],
+        original: Option<(bevy::asset::AssetId<Image>, Vec<u8>)>,
+    ) {
+        self.invalidate_mesh(id);
+        let layers = self.uv_layers.get_mut(&id);
+        let (Some(layers), Some(surface)) = (layers, self.uv_surfaces.get_mut(&id)) else {
+            return;
+        };
+        layers.move_texels(moves);
+        let (active, width) = (layers.active(), surface.dimensions().0);
+        for (texel, _) in moves {
+            let pixels = surface.atlas.surface_mut().pixels_mut();
+            pixels[*texel as usize] = active.working_pixel(*texel as usize);
+            surface.atlas.mark_dirty(texel % width, texel / width);
+        }
+        if let Some((image, bytes)) = original {
+            if let Some((_, own)) = self.installed_owners.get_mut(&id) {
+                *own = Some(image);
+            }
+            self.shared_original_bytes.insert(id, Some(bytes));
+        }
     }
     /// Whether a live layer must wait before it changes under the user's hand.
     pub(crate) fn is_busy_with(&self, id: u32, layer: u32) -> bool {
@@ -619,7 +658,10 @@ impl MeshPaintingResource {
         let layers = self.uv_layers.get(&id).ok_or("Enable UV layers first")?;
         layers.paintable()?;
         if layers.active().pixels.len() * 16 > painting::uv_layers::UV_PENDING_BYTES {
-            return Err("This texture is too large for a live projection preview".into());
+            return Err(
+                "This texture is too large for a live projection preview. Choose a smaller size."
+                    .into(),
+            );
         }
         self.projection_preview = Some(UvProjectionPreview {
             mesh_id: id,
@@ -1047,6 +1089,8 @@ impl Plugin for MeshPaintingSystemPlugin {
             .init_resource::<crate::live_layers::LiveLayers>()
             .init_resource::<crate::live_gpu::LiveCard>()
             .init_resource::<crate::live_pictures::LivePictures>()
+            .init_resource::<crate::surface_shading::Abilities>()
+            .init_resource::<crate::surface_shading::MadeShading>()
             .add_systems(
                 Update,
                 (
@@ -1057,6 +1101,7 @@ impl Plugin for MeshPaintingSystemPlugin {
                     // Reads the same changed tiles, which the next one clears.
                     crate::material_paint::upload_painted_material,
                     crate::painted_relief::upload_painted_relief,
+                    crate::surface_shading::show_shading,
                     crate::painted_height::show_displaced,
                     upload_mesh_dirty_tiles,
                 )
@@ -1143,6 +1188,43 @@ fn reshaped_meshes(world: &mut World, owners: &HashMap<u32, MeshOwner>) -> Vec<u
     reshaped
 }
 
+/// The pictures of an object whose bytes may have to be compared.
+fn pictures_of(texture: &MeshPaintTexture) -> PicturesOf {
+    let original = texture.original_texture.as_ref();
+    (texture.image_handle.id(), original.map(|h| h.id()))
+}
+
+/// Whether nothing can have changed an object's pictures and pixels since they were last
+/// compared.
+pub(crate) fn is_known(world: &World, entity: Entity, id: u32) -> bool {
+    let known = || {
+        let pictures = pictures_of(world.get::<MeshPaintTexture>(entity)?);
+        let changes = world.get_resource::<Changes<Image>>()?;
+        let images = world.get_resource_ref::<Assets<Image>>()?;
+        let r = world.get_resource::<MeshPaintingResource>()?;
+        let is_same = r.settled.contains(&id)
+            && r.compared.get(&id) == Some(&pictures)
+            && changes.are_told(images.last_changed())
+            && !changes.contains(pictures.0)
+            && !pictures
+                .1
+                .is_some_and(|original| changes.contains(original));
+        Some(is_same)
+    };
+    known() == Some(true)
+}
+
+/// Remember that all pictures and pixels of an object were just compared.
+pub(crate) fn is_compared(world: &mut World, entity: Entity, id: u32) {
+    let Some(pictures) = world.get::<MeshPaintTexture>(entity).map(pictures_of) else {
+        return;
+    };
+    if let Some(mut r) = world.get_resource_mut::<MeshPaintingResource>() {
+        r.settled.insert(id);
+        r.compared.insert(id, pictures);
+    }
+}
+
 /// Conservative conflict admission: a changed mesh invalidates that object's local
 /// history. Entity/storage/texture replacement and duplicate IDs also invalidate it.
 pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
@@ -1179,10 +1261,7 @@ pub(crate) fn sync_mesh_paint_owners(world: &mut World) {
     let mut owners = HashMap::new();
     let mut blocked = HashSet::new();
     for (entity, p, mesh, texture, handle) in objects.iter(world) {
-        let pictures = (
-            texture.image_handle.id(),
-            texture.original_texture.as_ref().map(|h| h.id()),
-        );
+        let pictures = pictures_of(texture);
         let valid = handle
             .and_then(|h| world.get_resource::<Assets<StandardMaterial>>()?.get(&h.0))
             .is_some_and(|m| {
@@ -2001,6 +2080,9 @@ pub(crate) fn upload_mesh_dirty_tiles(
             paint_texture.needs_full_upload = false;
         }
         painting_res.display_bound.remove(&id);
+        if let Some(texel) = display.painted_texel {
+            painting_res.painted_texel.insert(id, texel);
+        }
         painting_res
             .uv_surfaces
             .get_mut(&id)
@@ -2022,6 +2104,8 @@ struct UvDisplay {
     full: bool,
     /// Whether the object should show paint at all.
     bound: bool,
+    /// Where paint was seen, if somebody had to look for it.
+    painted_texel: Option<usize>,
 }
 
 pub(crate) fn copy_region(bytes: &mut [u8], width: usize, (x, y, w, h): Region, patch: &[u8]) {
@@ -2095,8 +2179,13 @@ fn compose_uv_tiles(
     };
     let patches =
         crate::projection_mapping::in_parallel(regions.len(), |i| vec![compose(regions[i])]);
+    let mut painted_texel = None;
     let bound = match document {
-        Some(document) => document.has_visible_paint(Some(active)),
+        Some(document) => {
+            let before = painting.painted_texel.get(&mesh_id).copied();
+            painted_texel = document.painted_texel(Some(active), before);
+            painted_texel.is_some()
+        }
         None => painting
             .display_bound
             .get(&mesh_id)
@@ -2110,6 +2199,7 @@ fn compose_uv_tiles(
         byte_count,
         full,
         bound,
+        painted_texel,
     })
 }
 
@@ -2214,6 +2304,22 @@ mod mixed_history_regression_tests {
                 [0.2, 0., 0., 1.]
             );
         }
+    }
+
+    #[test]
+    fn the_last_step_stays_even_if_it_is_larger_than_the_history() {
+        let mut r = MeshPaintingResource {
+            history_limit: 100,
+            ..default()
+        };
+        let mut layers = UvLayers::new(4, 4).unwrap();
+        for red in [0.2, 0.4] {
+            layers.paint(0, vec![[red, 0., 0., 1.]; 16]).unwrap();
+        }
+        r.uv_layers.insert(12, layers);
+        r.trim_shared_history(12);
+        assert_eq!(r.undo_count(12), 1);
+        assert!(r.history_bytes() > r.history_limit_bytes());
     }
 
     #[test]

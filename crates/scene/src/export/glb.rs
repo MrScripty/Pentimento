@@ -128,6 +128,14 @@ fn material(look: &Look) -> Value {
             "clearcoatRoughnessFactor": from.clearcoat_perceptual_roughness,
         });
     }
+    // Nothing says yet how light spreads below a surface, only how it goes through.
+    #[cfg(feature = "mesh_painting")]
+    if let Some((amount, color)) = crate::surface_shading::sheet(from) {
+        extensions["KHR_materials_diffuse_transmission"] = json!({
+            "diffuseTransmissionFactor": amount,
+            "diffuseTransmissionColorFactor": color,
+        });
+    }
     if from.unlit {
         extensions["KHR_materials_unlit"] = json!({});
     }

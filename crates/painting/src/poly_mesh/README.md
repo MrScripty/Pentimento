@@ -17,10 +17,11 @@ without a renderer or a window.
 | `select.rs` | Selections, loops, linked parts, growing and soft falloff. |
 | `search.rs` | An order of faces that keeps near ones together, and a tree of boxes over it. |
 | `pick.rs` | Elements under the pointer or in a box. |
-| `shading.rs`, `triangulate.rs` | Normals and triangles for the renderer. |
-| `layout.rs` | Room on the texture for new faces, and where old texels go. |
+| `shading.rs`, `triangulate.rs` | Normals, tangents and triangles for the renderer, all or only what changed. |
+| `room.rs` | Which texels belong to faces, which faces have none, and where it is free. |
+| `layout.rs` | Places on the texture for new faces, and where their paint comes from. |
 | `document.rs` | The saved form, checked on opening. |
-| `tests.rs`, `local_tests.rs` | The tools, and that following changes equals starting anew. |
+| `tests.rs`, `local_tests.rs`, `texture_tests.rs` | The tools, that following changes equals starting anew, and that the texture is divided by plain rules. |
 
 ## Problem
 A render mesh has triangles, and separate vertices wherever normals or texture
@@ -56,12 +57,15 @@ have `face_slots()` places, not `face_count()`. A saved document has no holes.
 - Undoing returns the earlier mesh to the last bit, because it is kept, not recomputed.
 - A hard edge is hard if one of its corners says so.
 - Links and trees that followed changes give the same answers as new ones.
+- However many threads work on it, the result is the same to the last bit.
+- A face with texels of its own keeps its texture coordinates when others need room, unless
+  the whole object has to be laid out again.
 
 ## Revisit Triggers
 - Data is added that belongs to edges or vertices, such as crease weights.
 
 ## Dependencies
-**Internal:** `crate::unwrap`, `crate::surface_mesh`, `crate::threads`, `crate::memory`
+**Internal:** `crate::unwrap`, `crate::surface_mesh`, `crate::weld`, `crate::threads`, `crate::memory`
 **External:** glam, serde
 
 ## Related ADRs

@@ -1,8 +1,10 @@
 //! Command types for IPC messages.
 
 mod gizmo;
+mod light_pattern;
 mod live_layers;
 mod look;
+mod medium;
 mod mesh_edit;
 mod model;
 mod modeling;
@@ -15,8 +17,10 @@ mod sculpt_levels;
 mod tool_icons;
 
 pub use gizmo::*;
+pub use light_pattern::*;
 pub use live_layers::*;
 pub use look::*;
+pub use medium::*;
 pub use mesh_edit::*;
 pub use model::*;
 pub use modeling::*;

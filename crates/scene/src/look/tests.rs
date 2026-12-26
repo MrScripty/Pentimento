@@ -1,5 +1,8 @@
 //! Lights and look through the commands of the interface, with save and open.
 
+mod light_patterns;
+mod medium;
+
 use super::*;
 use crate::import::tests::{Folder, material, named};
 use crate::project::tests::{editor, open, save};
@@ -532,4 +535,177 @@ fn the_material_changes_below_the_paint() {
             .all(|(a, b)| (a - b).abs() < 1.0e-4)
     );
     assert_eq!(opened.clearcoat, 1.0);
+}
+
+/// The editor as it is with a renderer whose shaders know how light spreads.
+#[cfg(feature = "mesh_painting")]
+fn shading_studio() -> App {
+    let mut app = studio();
+    app.init_resource::<crate::MeshPaintingResource>()
+        .init_resource::<crate::MeshIdGenerator>()
+        .init_resource::<crate::surface_shading::MadeShading>()
+        .insert_resource(crate::surface_shading::Abilities {
+            scatters: true,
+            ..default()
+        })
+        .add_systems(
+            Update,
+            (
+                crate::surface_shading::show_shading,
+                crate::mesh_painting_system::upload_mesh_dirty_tiles,
+            )
+                .chain(),
+        );
+    app
+}
+
+/// A graph with one node that is a whole surface.
+#[cfg(feature = "mesh_painting")]
+fn surface(kind: &str, values: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "nodes": [
+            { "id": 1, "kind": "Material" },
+            { "id": 2, "kind": kind, "values": values },
+        ],
+        "links": [{ "from": 2, "output": "surface", "to": 1, "input": "surface" }],
+    })
+}
+#[cfg(feature = "mesh_painting")]
+fn set_surface(app: &mut App, graph: Option<serde_json::Value>, edit: u32) {
+    send(app, LookCommand::SetSurface { graph, edit });
+    app.update();
+}
+/// Whether light spreads below an object, and then whether it shines through thin parts,
+/// as the material tells the shaders.
+#[cfg(feature = "mesh_painting")]
+fn spreads(app: &App, entity: Entity) -> Option<bool> {
+    crate::surface_shading::scatters(material(app, entity))
+}
+
+#[cfg(feature = "mesh_painting")]
+#[test]
+fn an_object_made_of_nodes_is_undone_copied_saved_and_opened() {
+    let folder = Folder::new();
+    let mut app = shading_studio();
+    let receiver = select(&mut app, "Receiver");
+    let plain = state(&mut app).material.unwrap();
+    assert!(plain.surface.is_none());
+    let skin = serde_json::json!({ "color": [1.0, 0.0, 0.0], "roughness": 0.25, "reach": 2.0 });
+    set_surface(&mut app, Some(surface("SkinSurface", skin)), 1);
+
+    assert_eq!(spreads(&app, receiver), Some(true));
+    let now = state(&mut app).material.unwrap();
+    assert_eq!(now.surface.as_ref().unwrap().edit, 1);
+    let [red, green, blue] = now.material.color;
+    assert!(red > 0.999 && (green, blue) == (0.0, 0.0));
+    assert_eq!(now.material.roughness, 0.25);
+    assert!(material(&app, receiver).depth_map.is_none(), "it is even");
+    // What the nodes decide stays, and the rest is free.
+    let mut other = now.material.clone();
+    (other.roughness, other.clearcoat) = (0.9, 1.0);
+    send(&mut app, LookCommand::SetMaterial(other));
+    let both = state(&mut app).material.unwrap().material;
+    assert_eq!((both.roughness, both.clearcoat), (0.25, 1.0));
+
+    let path = folder.0.join("skin.pentimento");
+    assert!(save(&mut app, &path));
+    object(&mut app, SceneObjectCommand::Duplicate);
+    app.update();
+    let world = app.world_mut();
+    let copy = world
+        .query_filtered::<Entity, With<crate::Selected>>()
+        .single(world)
+        .unwrap();
+    assert_ne!(copy, receiver);
+    assert_eq!(spreads(&app, copy), Some(true));
+
+    // The copy has the same name.
+    crate::selection::clear(app.world_mut());
+    crate::selection::add(app.world_mut(), receiver);
+    set_surface(&mut app, None, 2);
+    let bare = state(&mut app).material.unwrap();
+    assert!(bare.surface.is_none());
+    assert_eq!(bare.material, both, "the looks stay");
+    assert_eq!(spreads(&app, receiver), None);
+    assert_eq!(spreads(&app, copy), Some(true));
+    object(&mut app, SceneObjectCommand::Undo);
+    app.update();
+    assert_eq!(spreads(&app, receiver), Some(true));
+    let again = state(&mut app).material.unwrap();
+    assert_eq!(again.surface.unwrap().graph, now.surface.unwrap().graph);
+    object(&mut app, SceneObjectCommand::Redo);
+    app.update();
+    assert_eq!(spreads(&app, receiver), None);
+
+    let mut other = shading_studio();
+    assert!(open(&mut other, &path));
+    other.update();
+    let receiver = select(&mut other, "Receiver");
+    assert_eq!(spreads(&other, receiver), Some(true));
+    let opened = state(&mut other).material.unwrap();
+    assert_eq!(opened.material.roughness, 0.25);
+    assert!(opened.surface.is_some());
+}
+
+#[cfg(feature = "mesh_painting")]
+#[test]
+fn an_object_refuses_nodes_that_differ_from_place_to_place() {
+    let mut app = shading_studio();
+    let receiver = select(&mut app, "Receiver");
+    let mut graph = surface("SkinSurface", serde_json::json!({}));
+    set_surface(&mut app, Some(graph.clone()), 1);
+    let nodes = graph["nodes"].as_array_mut().unwrap();
+    nodes.push(serde_json::json!({ "id": 3, "kind": "Noise" }));
+    let links = graph["links"].as_array_mut().unwrap();
+    links.push(serde_json::json!({ "from": 3, "output": "value", "to": 2, "input": "amount" }));
+    let edit = 2;
+    let graph = Some(graph);
+    let why = refusal(&mut app, LookCommand::SetSurface { graph, edit });
+    assert!(why.contains("switch to Paint"), "{why}");
+    // The number comes back with the graph that stays.
+    let kept = state(&mut app).material.unwrap().surface.unwrap();
+    assert_eq!(kept.edit, 2);
+    assert_eq!(kept.graph["nodes"].as_array().unwrap().len(), 2);
+    app.update();
+    assert_eq!(spreads(&app, receiver), Some(true));
+
+    let nonsense = Some(serde_json::json!({ "nodes": [] }));
+    let command = LookCommand::SetSurface {
+        graph: nonsense,
+        edit: 3,
+    };
+    assert!(!refusal(&mut app, command).is_empty());
+}
+
+#[cfg(feature = "mesh_painting")]
+#[test]
+fn paint_lies_on_skin_that_scatters_below_it() {
+    let folder = Folder::new();
+    let mut app = shading_studio();
+    let receiver = select(&mut app, "Receiver");
+    set_surface(
+        &mut app,
+        Some(surface("SkinSurface", serde_json::json!({}))),
+        1,
+    );
+    paint(&mut app, receiver);
+    app.update();
+    // Paint that says nothing about shading leaves it as it is, without a texture.
+    let shown = material(&app, receiver);
+    assert_eq!(spreads(&app, receiver), Some(true));
+    assert!(shown.depth_map.is_none());
+    let path = folder.0.join("painted-skin.pentimento");
+    assert!(save(&mut app, &path));
+    let mut other = shading_studio();
+    assert!(open(&mut other, &path));
+    other.update();
+    let receiver = select(&mut other, "Receiver");
+    assert_eq!(spreads(&other, receiver), Some(true));
+    assert_eq!(
+        crate::object_material::read(other.world(), receiver)
+            .unwrap()
+            .values
+            .color,
+        state(&mut other).material.unwrap().material.color
+    );
 }

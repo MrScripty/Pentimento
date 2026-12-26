@@ -15,6 +15,7 @@
 //! - [`memory`] - Whether large work fits into the free memory
 //! - [`unwrap`] - Automatic UV layout for objects without paintable UVs
 //! - [`displacement`] - Geometry moved by painted height
+//! - [`shading`] - Light below the surface and other properties of a material
 //! - [`procedural`] - Live masks and materials made by node graphs
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
 
@@ -41,6 +42,7 @@ pub mod projection;
 pub mod projection_target;
 pub mod raycast;
 pub mod relief;
+pub mod shading;
 pub mod slopes;
 pub mod spare;
 pub mod stroke_paint;
@@ -57,6 +59,7 @@ pub mod types;
 pub mod unwrap;
 pub mod uv_layers;
 pub mod validation;
+mod weld;
 
 pub use blend::LayerBlend;
 pub use brush::*;
@@ -76,6 +79,7 @@ pub use projection::*;
 pub use projection_target::*;
 pub use raycast::*;
 pub use relief::HeightPaint;
+pub use shading::{Packing, Property, Shades, Shading, Spread};
 pub use slopes::Slopes;
 pub use stroke_paint::{BrushEffect, BrushTexel, ChangedBlock, StrokePaint, StrokeStyle};
 pub use surface::*;

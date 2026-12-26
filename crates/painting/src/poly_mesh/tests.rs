@@ -200,6 +200,7 @@ fn soup(mesh: &PolyMesh) -> RenderMesh {
             .collect(),
         uvs: shown.indices.iter().map(|i| shown.uvs[pick(i)]).collect(),
         indices: (0..shown.indices.len() as u32).collect(),
+        tangents: Vec::new(),
     }
 }
 
@@ -936,8 +937,8 @@ fn new_faces_find_room_beside_the_painted_ones() {
     let cube = Shape::new(cube());
     let patch = extrude_faces(cube.topology(), &cube.faces(&[1]), Extrusion::Together, 0.6);
     let (shape, _) = cube.after(patch);
-    let uvs = layout::complete(shape.topology(), 512, 512).unwrap();
-    let mesh = shape.mesh.with_uvs(uvs.into_iter());
+    let uvs = layout::complete(shape.topology(), (512, 512)).unwrap();
+    let mesh = shape.mesh.with_some_uvs(&uvs);
     // What had a place keeps it exactly.
     for corner in 0..24 {
         assert_eq!(mesh.corner(corner).uv, shape.mesh.corner(corner).uv);
@@ -952,7 +953,7 @@ fn new_faces_find_room_beside_the_painted_ones() {
         0.3,
     );
     let (shape, _) = sheet.after(patch);
-    assert!(layout::complete(shape.topology(), 256, 256).is_none());
+    assert!(layout::complete(shape.topology(), (256, 256)).is_none());
     let uvs = layout::fresh(shape.topology(), 256, 256).unwrap();
     assert!(paintable(&shape.mesh.with_uvs(uvs.into_iter()), 256));
 }

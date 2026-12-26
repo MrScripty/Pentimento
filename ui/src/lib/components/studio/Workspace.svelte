@@ -82,7 +82,11 @@
                     {#if studio.onObject}<HeightSection disabled={held} />{/if}
                 {:else}<SculptPanel />{/if}
             </aside>
-            {#if painting}<GraphPane {row} />{/if}
+            {#if painting && live.catalog && live.graph && live.editing}
+                <GraphPane title={`${live.editing.mask === null ? 'Material' : 'Mask'} of ${row?.name ?? 'the layer'}`} catalog={live.catalog} graph={live.graph} pictures={live.pictures}
+                    subject={`${live.editing.mesh}:${live.editing.layer}:${live.editing.mask}`} onchange={(graph, change) => { if (!studio.painting) live.setGraph(graph, change); }}
+                    onundo={() => paintWith({ UvLayers: { command: 'Undo' } })} onredo={() => paintWith({ UvLayers: { command: 'Redo' } })} onclose={() => live.close()} />
+            {/if}
         {/if}
     </div>
 {/if}

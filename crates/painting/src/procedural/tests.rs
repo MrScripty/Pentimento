@@ -4,7 +4,7 @@ use glam::{Mat3, Vec2, Vec3};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use super::catalog::{self, MaskKind, NODES, NodeKind};
+use super::catalog::{self, MaskKind, NODES, NodeKind, SocketType};
 use super::document::{GraphLink, GraphNode, MaskLayer, MaskStack, MaterialGraph, ParamValue};
 use super::{Filled, Painted, Placement, Preview, Program, SurfaceInputs, built_in_materials};
 use crate::surface_brush::SurfaceAtlas;
@@ -506,10 +506,14 @@ fn every_output_is_finite_and_repeats_exactly() {
                     (NodeKind::Material, &[][..]),
                     (info.kind, &[][..]),
                     (NodeKind::VectorMath, &[][..]),
+                    (NodeKind::SkinSurface, &[][..]),
                 ];
-                let mut links = Vec::new();
+                let mut links = vec![(2, "vector", 3, "color"), (2, "vector", 3, "reach")];
                 for input in info.inputs.iter().filter(|i| i.socket.is_some()) {
-                    links.push((2, "vector", 1, input.key));
+                    links.push(match input.socket {
+                        Some(SocketType::Surface) => (3, "surface", 1, input.key),
+                        _ => (2, "vector", 1, input.key),
+                    });
                 }
                 let mut g = graph(&nodes, &links);
                 // Multiplied over and over, a constant leaves every useful range.
@@ -530,6 +534,11 @@ fn every_output_is_finite_and_repeats_exactly() {
                     "{:?} with {name}",
                     info.kind
                 );
+                for channel in filled.shading.iter().flat_map(|all| all.iter()) {
+                    let sound = |i: usize| (0.0..=1.0).contains(&channel.at(i));
+                    let mut texels = 0..color.len();
+                    assert!(texels.all(sound), "{:?} with {name}", info.kind);
+                }
             }
         }
     }

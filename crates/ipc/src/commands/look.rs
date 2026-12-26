@@ -1,7 +1,9 @@
 //! Lights, surroundings, the look of the camera and materials of objects.
 
+use super::{LightPattern, Medium, MediumKind};
 use crate::types::{AmbientOcclusionSettings, LightingSettings};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightKind {
@@ -32,6 +34,9 @@ pub struct LightSettings {
     /// Metres along the sides of an area light.
     pub size: [f32; 2],
     pub shadows: bool,
+    /// What a spot or directional light shines through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<LightPattern>,
 }
 
 impl LightSettings {
@@ -50,6 +55,7 @@ impl LightSettings {
             blend: 0.2,
             size: [1.0, 1.0],
             shadows: true,
+            pattern: None,
         }
     }
 }
@@ -167,7 +173,8 @@ pub struct Turntable {
     pub seconds: f32,
 }
 
-/// A picture of the present view. It ends with a `ProjectOperationFinished` for
+/// A picture of the present view. A path that ends in .exr gets linear light in half
+/// floats, before the tone curve, and one in .png what is seen. It ends with a `ProjectOperationFinished` for
 /// `Render`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PictureRequest {
@@ -229,6 +236,28 @@ pub enum LookCommand {
     SetTurntable(Option<Turntable>),
     SavePicture(PictureRequest),
     Object(SceneObjectCommand),
+    /// Make the material of the selected object of nodes, as in
+    /// [`super::LiveLayerCommand::SetGraph`], but the same everywhere on the object.
+    /// Without a graph it keeps the values that it has. `edit` counts up with every
+    /// change of the sender and comes back in [`SurfaceState`].
+    SetSurface {
+        graph: Option<Value>,
+        edit: u32,
+    },
+    /// Whether an editor shows those nodes and wants pictures of them.
+    ShowSurface {
+        shown: bool,
+    },
+    /// Let a spot or directional light shine through a picture from a file. It ends
+    /// with a `ProjectOperationFinished` for `LightPicture`.
+    LoadLightPicture {
+        id: u32,
+        path: String,
+    },
+    /// Change the water or air before the camera, or take it away.
+    SetMedium(Option<Medium>),
+    /// Fill the scene with water or air, with the settings it starts from.
+    StartMedium(MediumKind),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,12 +266,26 @@ pub struct SceneLightInfo {
     pub name: String,
     pub selected: bool,
     pub light: LightSettings,
+    /// Name of the picture that was chosen for its pattern.
+    pub picture: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectedMaterial {
     pub name: String,
     pub material: ObjectMaterial,
+    /// The nodes that decide about colour, roughness, metalness and reflections, and
+    /// about light below the surface.
+    #[serde(default)]
+    pub surface: Option<SurfaceState>,
+}
+
+/// The nodes of an object's own material.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceState {
+    pub graph: Value,
+    /// The last `edit` that this state includes.
+    pub edit: u32,
 }
 
 /// Everything about lights and look, sent whenever some of it changed.
@@ -266,4 +309,8 @@ pub struct LookState {
     pub turntable: Option<Turntable>,
     /// A picture is being made.
     pub busy: bool,
+    /// Whether this graphics card can show patterns of lights.
+    pub light_patterns: bool,
+    /// Water or air between the camera and the objects.
+    pub medium: Option<Medium>,
 }

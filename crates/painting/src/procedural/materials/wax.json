@@ -1,0 +1,18 @@
+{
+  "nodes": [
+    {"id":1,"kind":"Noise","at":[-1150,-260],"values":{"size":24,"detail":5,"seed":1}},
+    {"id":2,"kind":"Ramp","at":[-920,-260],"values":{"ramp":[{"at":0.25,"color":[0.7605,0.5089,0.2232]},{"at":0.75,"color":[0.9047,0.7454,0.4508]}]}},
+    {"id":3,"kind":"Noise","at":[-1150,60],"values":{"size":4,"detail":6,"roughness":0.6,"seed":2}},
+    {"id":4,"kind":"MapRange","at":[-920,40],"values":{"from_low":0.3,"from_high":0.75,"to_low":0.24,"to_high":0.5,"curve":"Smooth"}},
+    {"id":5,"kind":"SkinSurface","at":[-460,-120],"values":{"reach":2.5,"spread":[1.0,0.62,0.3]}},
+    {"id":6,"kind":"Material","at":[0,-100],"values":{"lay_height":true,"depth":0.06}}
+  ],
+  "links": [
+    {"from":1,"output":"value","to":2,"input":"value"},
+    {"from":3,"output":"value","to":4,"input":"value"},
+    {"from":2,"output":"color","to":5,"input":"color"},
+    {"from":4,"output":"value","to":5,"input":"roughness"},
+    {"from":5,"output":"surface","to":6,"input":"surface"},
+    {"from":3,"output":"value","to":6,"input":"height"}
+  ]
+}
