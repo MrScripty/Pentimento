@@ -175,8 +175,37 @@ pub fn flow_from(
 enum Effort {
     Full,
     /// Enough to see where faces come to lie. The number of faces and the distance are not
-    /// brought to what was asked for, and neither is measured.
-    Draft,
+    /// brought to what was asked for, and neither is measured. No more than so many faces
+    /// are made.
+    Draft(usize),
+}
+
+impl Effort {
+    /// Most faces to make.
+    fn most(self) -> usize {
+        match self {
+            Self::Full => *FLOW_FACES.end(),
+            Self::Draft(most) => most.max(*FLOW_FACES.start()),
+        }
+    }
+
+    /// Size of the triangles that faces are laid on against the usual one. Faces of
+    /// different sizes need smaller ones to tell the sizes.
+    fn detail(self, adapts: bool) -> f32 {
+        match self {
+            Self::Draft(_) => 1.3,
+            Self::Full if adapts => 0.75,
+            Self::Full => 1.0,
+        }
+    }
+
+    /// Rounds of smoothing, and of turning edges.
+    fn rounds(self) -> usize {
+        match self {
+            Self::Full => 4,
+            Self::Draft(_) => 2,
+        }
+    }
 }
 
 fn run(
@@ -225,14 +254,14 @@ fn by_count(
     effort: Effort,
     cancel: &Cancel,
 ) -> Result<Rebuilt, OperationError> {
-    let faces = settings.faces.clamp(*FLOW_FACES.start(), *FLOW_FACES.end());
+    let faces = settings.faces.clamp(*FLOW_FACES.start(), effort.most());
     room_for(faces)?;
     // Everything below is measured in edge lengths of the result.
     let unit = (1.0 / faces as f32).sqrt();
     let original = Arc::clone(&bases.original);
     let guides = inward(&original, guides, unit);
     let adapts = settings.adapt > 0.0 || settings.finer_in_mask;
-    let detail = if adapts { 0.75 } else { 1.0 };
+    let detail = effort.detail(adapts);
     let wanted = BaseSettings {
         unit,
         smallest: smallest(settings),
@@ -241,7 +270,7 @@ fn by_count(
     };
     let base = bases.get(wanted, cancel)?;
     let sizes = sizes::by_bends(&base, settings, &guides);
-    let work = base.work(sizes, &guides, cancel)?;
+    let work = base.work(sizes, &guides, effort.detail(false), cancel)?;
     let surface = lay_out(&work, settings, Some(faces), effort)?;
     Made::new(&base, surface).finish(&original, effort)
 }
@@ -267,18 +296,20 @@ fn by_deviation(
             unit,
             smallest: specks::SMALLEST / 20.0,
             sharp_edges: settings.sharp_edges,
-            detail: 0.75,
+            detail: effort.detail(true),
         };
         let base = bases.get(own, cancel)?;
         let (sizes, most) = sizes::by_distance(&base, wanted / unit, settings, &near);
         let count = sizes::count(&base, &sizes) as f64;
-        let range = (*FLOW_FACES.start() as f64, *FLOW_FACES.end() as f64);
+        let range = (*FLOW_FACES.start() as f64, effort.most() as f64);
         let faces = count.clamp(range.0, range.1);
         room_for(faces as usize)?;
         let next = (1.0 / faces).sqrt() as f32;
         round += 1;
         if (0.75..1.33).contains(&(next / unit)) || round == 4 {
-            break (base, near, sizes, most);
+            let larger = (count / range.1).max(1.0).sqrt() as f32;
+            let sizes: Vec<f32> = sizes.into_iter().map(|size| size * larger).collect();
+            break (base, near, sizes, most * larger);
         }
         unit = next;
     };
@@ -286,7 +317,7 @@ fn by_deviation(
     let mut problem = OperationError::Empty;
     for round in 0..TRIES {
         room_for(sizes::count(&base, &sizes) as usize)?;
-        let work = base.work(Some(sizes.clone()), &guides, cancel)?;
+        let work = base.work(Some(sizes.clone()), &guides, effort.detail(false), cancel)?;
         let surface = match lay_out(&work, settings, None, effort) {
             Ok(surface) => surface,
             Err(OperationError::Invalid(reason)) => {
@@ -298,7 +329,7 @@ fn by_deviation(
             Err(error) => return Err(error),
         };
         let mut made = Made::new(&base, surface);
-        if effort == Effort::Draft {
+        if effort != Effort::Full {
             return made.finish(original, effort);
         }
         let (mut new, mut found) = made.measure(original);
@@ -407,10 +438,10 @@ fn lay_out(
     effort: Effort,
 ) -> Result<SurfaceMesh, OperationError> {
     let directions = preferred(work, settings.curvature);
-    let mut field = Field::new(work, &directions)?;
-    if effort == Effort::Draft {
+    let mut field = Field::new(work, &directions, effort.rounds())?;
+    if effort != Effort::Full {
         field.arrange(1.0)?;
-        let mut polygons = Polygons::pair(extract::extract(work, &field));
+        let mut polygons = Polygons::pair(extract::extract(work, &field, effort.rounds()));
         polygons.sketch(&work.ground);
         return checked(work, &polygons).map_err(|unmade| unmade.reason);
     }
@@ -419,7 +450,7 @@ fn lay_out(
     let mut more = SHIFTS.iter();
     for _ in 0..3 + SHIFTS.len() {
         field.arrange(length)?;
-        let mut polygons = Polygons::pair(extract::extract(work, &field));
+        let mut polygons = Polygons::pair(extract::extract(work, &field, effort.rounds()));
         work.ground.cancel.check()?;
         let Some(faces) = faces else {
             best = Some((0.0, length, polygons));
@@ -461,10 +492,13 @@ fn lay_out(
         work.ground.cancel.check()?;
         let work = fewer_lines.get_or_insert_with(|| work.clone());
         if work.lines.drop_sharp(&unmade.places, &work.mesh.positions) {
-            field = Field::new(work, &directions)?;
+            field = Field::new(work, &directions, effort.rounds())?;
         }
         field.arrange(length * nudge)?;
-        made = finish(work, Polygons::pair(extract::extract(work, &field)));
+        made = finish(
+            work,
+            Polygons::pair(extract::extract(work, &field, effort.rounds())),
+        );
     }
     work.ground.cancel.check()?;
     made.map_err(|unmade| unmade.reason)

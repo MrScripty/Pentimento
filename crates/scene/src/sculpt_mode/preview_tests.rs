@@ -3,6 +3,7 @@ use super::guide_tests::{drag, flow, guide_app};
 use super::native::handle_sculpt_events;
 use super::tests::{finish_operation, reported, shown_faces};
 use super::*;
+use crate::OutboundUiMessages;
 use pentimento_ipc::{
     BevyToUi, SculptCommand, SculptFlowCommand, SculptFlowSettings, SculptMeshInfo,
     SculptOperation, SculptPreviewCommand, SculptPreviewStage, SculptRebuild,

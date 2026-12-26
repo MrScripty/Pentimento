@@ -6,8 +6,8 @@ use super::{SculptState, SculptingData, outcome};
 use crate::OutboundUiMessages;
 use bevy::prelude::*;
 use pentimento_ipc::{
-    BevyToUi, SculptAxis, SculptCommand, SculptFilter, SculptFlowCommand, SculptFlowSettings,
-    SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation as Request, SculptRebuild,
+    BevyToUi, SculptAxis, SculptCommand, SculptFilter, SculptFlowCommand, SculptLevelChange,
+    SculptLevels, SculptMeshInfo, SculptOperation as Request, SculptRebuild,
 };
 use sculpting::operations::most_faces;
 use sculpting::{

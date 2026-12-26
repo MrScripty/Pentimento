@@ -1130,6 +1130,81 @@ fn idle_active_sculpt_save_preserves_live_raw_render_and_reentered_authoring_ide
     );
 }
 
+/// What a preview shows is not the object: it is not saved, and a new project ends it.
+#[cfg(feature = "sculpting")]
+#[test]
+fn a_rebuild_that_is_only_tried_is_not_saved_and_ends_with_the_project() {
+    use crate::sculpt_mode::{SculptChunkDisplay, SculptingData, apply_sculpt_command, preview};
+    use pentimento_ipc::{
+        SculptCommand, SculptFlowSettings, SculptPreviewCommand, SculptPreviewStage, SculptRebuild,
+    };
+    let dir = OwnedDirectory::new();
+    let path = dir.file("tried");
+    let mut app = crate::sculpt_mode::tests::project_sculpt_app();
+    app.init_resource::<Assets<Image>>()
+        .init_resource::<PaintingResource>()
+        .init_resource::<ProjectState>()
+        .init_resource::<ProjectionTargets>()
+        .add_systems(PostUpdate, preview::follow);
+    let mesh = Sphere::new(1.).mesh().uv(48, 32);
+    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    let looks = StandardMaterial::default();
+    let looks = app
+        .world_mut()
+        .resource_mut::<Assets<StandardMaterial>>()
+        .add(looks);
+    let shown = (Mesh3d(mesh), MeshMaterial3d(looks), Transform::default());
+    let named = (GlobalTransform::IDENTITY, Name::new("Receiver"));
+    let entity = app.world_mut().spawn((shown, named)).id();
+    app.world_mut()
+        .write_message(crate::SculptEvent::Enter { entity });
+    app.update();
+    let object = |app: &App| {
+        let data = app.world().resource::<SculptingData>();
+        data.chunked_mesh.as_ref().unwrap().clone()
+    };
+    let before = object(&app);
+    let settings = SculptFlowSettings {
+        faces: 300,
+        ..Default::default()
+    };
+    let rebuild = SculptRebuild::Flow { settings };
+    let command = SculptPreviewCommand::Show { rebuild };
+    apply_sculpt_command(app.world_mut(), &SculptCommand::Preview { command });
+    let started = std::time::Instant::now();
+    loop {
+        app.update();
+        let preview = &app.world().resource::<SculptingData>().preview;
+        if preview.as_ref().unwrap().info().stage == SculptPreviewStage::Ready {
+            break;
+        }
+        assert!(started.elapsed().as_secs() < 60);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    app.world_mut()
+        .resource_mut::<Messages<crate::SculptEvent>>()
+        .clear();
+    assert!(
+        save(&mut app, &path),
+        "{:?}",
+        app.world().resource::<ProjectState>().notice
+    );
+    let (mut reopened, _) = editor();
+    assert!(open(&mut reopened, &path));
+    let target = receiver(&mut reopened);
+    assert!(surface(&reopened, target).same_authoritative_state(&before));
+
+    let generation = project_generation(app.world());
+    assert!(new(&mut app, generation, true));
+    app.update();
+    let data = app.world().resource::<SculptingData>();
+    assert!(data.preview.is_none() && data.chunked_mesh.is_none());
+    let mut left = app
+        .world_mut()
+        .query_filtered::<(), With<SculptChunkDisplay>>();
+    assert_eq!(left.iter(app.world()).count(), 0);
+}
+
 #[cfg(feature = "sculpting")]
 fn sculpt_fixture() -> sculpting::ChunkedMesh {
     let source = Sphere::new(1.).mesh().uv(16, 8);

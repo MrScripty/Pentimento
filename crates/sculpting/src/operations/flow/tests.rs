@@ -620,7 +620,7 @@ fn results_do_not_depend_on_what_was_tried_before() {
     let cancel = Cancel::default();
     let mut planner = Planner::new(&mesh, &cancel).unwrap();
     for rebuild in tried.iter().chain(&tried) {
-        planner.draft(rebuild, &cancel).unwrap().unwrap();
+        planner.draft(rebuild, 2_000, &cancel).unwrap().unwrap();
         let made = planner.finished(rebuild, &cancel).unwrap();
         let Rebuild::Flow(settings, guides) = rebuild else {
             unreachable!();

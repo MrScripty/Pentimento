@@ -14,10 +14,8 @@ use crate::trimesh::TriMesh;
 use glam::Vec3;
 use rayon::prelude::*;
 
-/// Work below this size is not worth handing to other threads.
-const SHARE: usize = 768;
-/// Rounds of smoothing on each version of the surface.
-const ROUNDS: usize = 4;
+/// Vertices that one thread smooths at a time. They are neighbors for the most part.
+const BLOCK: usize = 1024;
 
 /// What a vertex knows of itself.
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +49,6 @@ struct Level {
     area: Vec<f32>,
     starts: Vec<u32>,
     links: Vec<(u32, f32)>,
-    /// Groups of vertices without neighbors in the same group.
-    groups: Vec<Vec<u32>>,
     /// The vertex of the next coarser version that stands for each.
     parents: Vec<u32>,
 }
@@ -112,13 +108,21 @@ struct Grid {
     scale: f32,
 }
 
+/// The two directions of a cross in the plane of a normal.
+fn steps(direction: Vec3, normal: Vec3) -> [Vec3; 2] {
+    let first = flatten(direction, normal).normalize_or(direction);
+    [first, normal.cross(first)]
+}
+
 impl Grid {
     fn new(place: &Place, direction: Vec3, origin: Vec3, size: f32) -> Self {
-        let first = flatten(direction, place.normal).normalize_or(direction);
-        let steps = [first * size, place.normal.cross(first) * size];
+        Self::along(steps(direction, place.normal), origin, size)
+    }
+
+    fn along(steps: [Vec3; 2], origin: Vec3, size: f32) -> Self {
         Self {
             origin,
-            steps,
+            steps: steps.map(|step| step * size),
             scale: 1.0 / (size * size),
         }
     }
@@ -189,30 +193,43 @@ pub(super) fn offset(
     ([x[0] - y[0], x[1] - y[1]], distance.sqrt() / size)
 }
 
+/// The values that a vertex sees: those of its own block as they are now, all others as
+/// they were before the round. So no block waits for another, and the result does not depend
+/// on how many threads there are.
+struct Seen<'a, T> {
+    start: usize,
+    own: &'a [T],
+    before: &'a [T],
+}
+
+impl<T: Copy> Seen<'_, T> {
+    fn at(&self, vertex: usize) -> T {
+        match self.own.get(vertex.wrapping_sub(self.start)) {
+            Some(value) => *value,
+            None => self.before[vertex],
+        }
+    }
+}
+
 /// Replace all values by what `step` makes of their neighbors, in rounds.
 fn repeat<T: Copy + Send + Sync>(
-    groups: &[Vec<u32>],
-    values: &mut [T],
-    step: impl Fn(usize, &[T]) -> T + Sync,
+    rounds: usize,
+    values: &mut Vec<T>,
+    step: impl Fn(usize, &Seen<T>) -> T + Sync,
 ) {
-    for _ in 0..ROUNDS {
-        for group in groups {
-            if group.len() < SHARE {
-                for &v in group {
-                    values[v as usize] = step(v as usize, values);
-                }
-                continue;
+    let mut before = values.clone();
+    for round in 0..rounds {
+        before.copy_from_slice(values);
+        let blocks = values.par_chunks_mut(BLOCK).enumerate();
+        blocks.for_each(|(index, own)| {
+            let start = index * BLOCK;
+            for i in 0..own.len() {
+                // There and back, so that agreement spreads both ways.
+                let i = if round % 2 == 0 { i } else { own.len() - 1 - i };
+                let before = &before;
+                own[i] = step(start + i, &Seen { start, own, before });
             }
-            let old = &*values;
-            let new: Vec<T> = group
-                .par_iter()
-                .with_min_len(SHARE)
-                .map(|&v| step(v as usize, old))
-                .collect();
-            for (&v, new) in group.iter().zip(new) {
-                values[v as usize] = new;
-            }
-        }
+        });
     }
 }
 
@@ -221,62 +238,30 @@ impl Level {
         &self.links[self.starts[vertex] as usize..self.starts[vertex + 1] as usize]
     }
 
-    /// Divide the vertices into groups without neighbors.
-    fn group(&mut self) {
-        let mut colors = vec![u8::MAX; self.places.len()];
-        let mut groups: Vec<Vec<u32>> = Vec::new();
-        for vertex in 0..self.places.len() {
-            let mut used = [0u64; 4];
-            for (other, _) in self.around(vertex) {
-                let color = colors[*other as usize];
-                used[color as usize / 64] |= 1 << (color % 64);
-            }
-            // More than 254 colors would need as many vertices all joined together.
-            let free = (0..254u8).find(|c| used[*c as usize / 64] >> (c % 64) & 1 == 0);
-            let color = free.unwrap_or(254);
-            colors[vertex] = color;
-            if groups.len() <= color as usize {
-                groups.resize(color as usize + 1, Vec::new());
-            }
-            groups[color as usize].push(vertex as u32);
-        }
-        self.groups = groups;
-    }
-
     fn finest(work: &Work, directions: &[(Vec3, f32)]) -> Self {
         let mesh = &work.mesh;
         let count = mesh.vertex_count();
         let mut level = Self {
-            places: Vec::with_capacity(count),
-            rules: Vec::with_capacity(count),
+            places: Vec::new(),
+            rules: Vec::new(),
             area: vec![0.0; count],
             starts: vec![0],
             links: Vec::with_capacity(mesh.face_count() * 3),
-            groups: Vec::new(),
             parents: Vec::new(),
         };
-        for v in 0..count as u32 {
+        let known = |v: u32| {
             let i = v as usize;
-            if !work.closing[i] {
-                mesh.for_each_outgoing(v, |edge| {
-                    let other = mesh.dest(edge);
-                    if !work.closing[other as usize] {
-                        level.links.push((other, 1.0));
-                    }
-                });
-            }
-            level.starts.push(level.links.len() as u32);
             let around = work.lines.around(v);
             let corner = work.lines.is_corner(v);
             let position = mesh.positions[i];
-            level.places.push(Place {
+            let place = Place {
                 position,
                 normal: mesh.normals[i],
                 size: work.sizes[i],
                 ridge: around.iter().any(|(_, kind)| kind.is_ridge()),
                 undirected: corner,
-            });
-            level.rules.push(match around.is_empty() {
+            };
+            let rule = match around.is_empty() {
                 true => Rule {
                     direction: directions[i].0,
                     pull: directions[i].1,
@@ -292,7 +277,21 @@ impl Level {
                     through: Some(position),
                     slides: true,
                 },
-            });
+            };
+            (place, rule)
+        };
+        let known = (0..count as u32).into_par_iter().map(known);
+        (level.places, level.rules) = known.unzip();
+        for v in 0..count as u32 {
+            if !work.closing[v as usize] {
+                mesh.for_each_outgoing(v, |edge| {
+                    let other = mesh.dest(edge);
+                    if !work.closing[other as usize] {
+                        level.links.push((other, 1.0));
+                    }
+                });
+            }
+            level.starts.push(level.links.len() as u32);
         }
         for corners in &mesh.triangles {
             if work.is_surface(*corners) {
@@ -303,7 +302,6 @@ impl Level {
                 }
             }
         }
-        level.group();
         level
     }
 
@@ -312,58 +310,68 @@ impl Level {
     fn coarser(&mut self) -> Self {
         let this = &*self;
         let count = this.places.len();
-        let mut pairs: Vec<(f32, u32, u32)> = (0..count)
-            .into_par_iter()
-            .flat_map_iter(|a| {
-                this.around(a)
-                    .iter()
-                    .filter(move |(b, _)| (a as u32) < *b)
-                    .map(move |&(b, _)| {
-                        let (p, q) = (&this.places[a], &this.places[b as usize]);
-                        let ratio = this.area[a] / this.area[b as usize].max(1e-12);
-                        let ratio = ratio.max(1.0 / ratio.max(1e-12));
-                        (p.normal.dot(q.normal) / ratio.max(1.0), a as u32, b)
-                    })
-            })
-            .collect();
-        pairs.par_sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-        let mut parents = vec![u32::MAX; count];
-        let mut members: Vec<[u32; 2]> = Vec::with_capacity(count / 2 + 1);
-        for (_, a, b) in pairs {
-            if parents[a as usize] == u32::MAX && parents[b as usize] == u32::MAX {
-                parents[a as usize] = members.len() as u32;
-                parents[b as usize] = members.len() as u32;
-                members.push([a, b]);
+        // Each one takes the best neighbor that is still alone.
+        let mut partner: Vec<u32> = (0..count as u32).collect();
+        for v in 0..count {
+            if partner[v] as usize != v {
+                continue;
             }
+            let own = &this.places[v];
+            let mut best = (f32::NEG_INFINITY, v as u32);
+            for &(other, _) in this.around(v) {
+                if partner[other as usize] != other {
+                    continue;
+                }
+                let ratio = this.area[v] / this.area[other as usize].max(1e-12);
+                let ratio = ratio.max(1.0 / ratio.max(1e-12));
+                let turned = own.normal.dot(this.places[other as usize].normal);
+                let score = turned / ratio.max(1.0);
+                if score > best.0 {
+                    best = (score, other);
+                }
+            }
+            partner[v] = best.1;
+            partner[best.1 as usize] = v as u32;
         }
-        for (v, parent) in parents.iter_mut().enumerate() {
-            if *parent == u32::MAX {
-                *parent = members.len() as u32;
-                members.push([v as u32; 2]);
+        // Neighbors keep numbers close to each other.
+        let mut parents = vec![0; count];
+        let mut members: Vec<[u32; 2]> = Vec::with_capacity(count / 2 + 1);
+        for (v, &other) in (0..).zip(&partner) {
+            if v <= other {
+                parents[v as usize] = members.len() as u32;
+                parents[other as usize] = members.len() as u32;
+                members.push([v, other]);
             }
         }
         let joined: Vec<(Place, Rule, f32)> = members
             .par_iter()
             .map(|&[a, b]| this.joined(a as usize, b as usize))
             .collect();
-        let links: Vec<Vec<(u32, f32)>> = members
-            .par_iter()
+        /// Members handled one after the other.
+        const RUN: usize = 1024;
+        let runs: Vec<(Vec<(u32, f32)>, Vec<u32>)> = members
+            .par_chunks(RUN)
             .enumerate()
-            .map(|(own, &[a, b])| {
-                let second = if a == b { &[] } else { this.around(b as usize) };
-                let all = this.around(a as usize).iter().chain(second);
-                let mut links: Vec<(u32, f32)> = Vec::with_capacity(12);
-                for &(other, weight) in all {
-                    let other = parents[other as usize];
-                    if other as usize == own {
-                        continue;
+            .map(|(run, members)| {
+                let mut links: Vec<(u32, f32)> = Vec::with_capacity(RUN * 8);
+                let mut ends = Vec::with_capacity(RUN);
+                for (own, &[a, b]) in (run * RUN..).zip(members) {
+                    let from = links.len();
+                    let second = if a == b { &[] } else { this.around(b as usize) };
+                    for &(other, weight) in this.around(a as usize).iter().chain(second) {
+                        let other = parents[other as usize];
+                        if other as usize == own {
+                            continue;
+                        }
+                        let mut known = links[from..].iter_mut();
+                        match known.find(|(known, _)| *known == other) {
+                            Some((_, sum)) => *sum += weight,
+                            None => links.push((other, weight)),
+                        }
                     }
-                    match links.iter_mut().find(|(known, _)| *known == other) {
-                        Some((_, sum)) => *sum += weight,
-                        None => links.push((other, weight)),
-                    }
+                    ends.push(links.len() as u32);
                 }
-                links
+                (links, ends)
             })
             .collect();
         let mut next = Self {
@@ -372,14 +380,13 @@ impl Level {
             area: joined.iter().map(|(.., area)| *area).collect(),
             starts: vec![0],
             links: Vec::with_capacity(this.links.len() / 2),
-            groups: Vec::new(),
             parents: Vec::new(),
         };
-        for links in links {
+        for (links, ends) in runs {
+            let first = next.links.len() as u32;
             next.links.extend(links);
-            next.starts.push(next.links.len() as u32);
+            next.starts.extend(ends.into_iter().map(|end| first + end));
         }
-        next.group();
         self.parents = parents;
         next
     }
@@ -422,39 +429,51 @@ impl Level {
         (place, rule, area)
     }
 
-    fn smooth_directions(&self, directions: &mut [Vec3]) {
-        repeat(&self.groups, directions, |v, directions| {
+    fn smooth_directions(&self, rounds: usize, directions: &mut Vec<Vec3>) {
+        repeat(rounds, directions, |v, directions| {
             let (place, rule) = (&self.places[v], &self.rules[v]);
             if rule.through.is_some() && rule.slides && rule.pull >= 1.0 {
                 return rule.direction;
             }
             let mut sum = Vec3::ZERO;
-            let mut total = 0.0;
             for &(other, weight) in self.around(v) {
                 let neighbor = &self.places[other as usize];
                 if neighbor.undirected {
                     continue;
                 }
-                let (own, theirs) = seen(place, neighbor);
-                let direction = directions[other as usize];
-                let direction = flatten(direction, theirs.normal).normalize_or_zero();
-                let (x, y) = match total == 0.0 {
-                    true => (Vec3::ZERO, direction),
-                    false => matching((sum, own.normal), (direction, theirs.normal)),
+                let direction = directions.at(other as usize);
+                let (own, theirs, direction) = match place.ridge != neighbor.ridge {
+                    false => (place.normal, neighbor.normal, direction),
+                    // On a ridge the normal of the other one counts.
+                    true => {
+                        let normal = if place.ridge {
+                            neighbor.normal
+                        } else {
+                            place.normal
+                        };
+                        (
+                            normal,
+                            normal,
+                            flatten(direction, normal).normalize_or_zero(),
+                        )
+                    }
                 };
-                sum = flatten(x * total + y * weight, place.normal).normalize_or(sum);
-                total += weight;
+                let (x, y) = match sum == Vec3::ZERO {
+                    true => (Vec3::ZERO, direction),
+                    false => matching((sum, own), (direction, theirs)),
+                };
+                sum = x + y * weight;
             }
+            let mut sum = flatten(sum, place.normal).normalize_or_zero();
             if rule.pull > 0.0 && rule.direction != Vec3::ZERO {
                 let wanted = flatten(rule.direction, place.normal).normalize_or_zero();
-                if total == 0.0 {
+                if sum == Vec3::ZERO {
                     return wanted;
                 }
                 let (x, y) = matching((sum, place.normal), (wanted, place.normal));
                 sum = (x * (1.0 - rule.pull) + y * rule.pull).normalize_or(x);
             }
-            let result = if total == 0.0 { directions[v] } else { sum };
-            result.normalize_or(directions[v])
+            sum.normalize_or(directions.at(v))
         });
     }
 
@@ -468,11 +487,13 @@ impl Level {
         }
     }
 
-    fn smooth_origins(&self, directions: &[Vec3], origins: &mut [Vec3]) {
-        repeat(&self.groups, origins, |v, origins| {
+    fn smooth_origins(&self, rounds: usize, directions: &[Vec3], origins: &mut Vec<Vec3>) {
+        repeat(rounds, origins, |v, origins| {
             let place = &self.places[v];
-            let mut sum = origins[v];
+            let mut sum = origins.at(v);
             let mut total = 0.0;
+            // The steps of the own grid are the same for almost all neighbors.
+            let usual = steps(directions[v], place.normal);
             for &(other, weight) in self.around(v) {
                 let neighbor = &self.places[other as usize];
                 let size = (place.size + neighbor.size) * 0.5;
@@ -483,8 +504,13 @@ impl Level {
                     [false, true] => towards[1] = towards[0],
                     _ => {}
                 }
-                let first = Grid::new(&own, towards[0], sum, size);
-                let second = Grid::new(&theirs, towards[1], origins[other as usize], size);
+                let is_usual = !place.undirected && (!place.ridge || neighbor.ridge);
+                let steps = match is_usual {
+                    true => usual,
+                    false => steps(towards[0], own.normal),
+                };
+                let first = Grid::along(steps, sum, size);
+                let second = Grid::new(&theirs, towards[1], origins.at(other as usize), size);
                 let (x, y, _) = meeting(&first, &second, between(&own, &theirs));
                 let (p, q) = (first.at(x), second.at(y));
                 sum = (p * total + q * weight) / (total + weight);
@@ -493,7 +519,7 @@ impl Level {
             }
             let origin = self.admitted(v, sum);
             // Name the corner of the grid that is nearest to the vertex.
-            let grid = Grid::new(place, directions[v], origin, place.size);
+            let grid = Grid::along(usual, origin, place.size);
             self.admitted(v, grid.nearest(place.position))
         });
     }
@@ -506,12 +532,18 @@ pub(super) struct Field {
     pub origins: Vec<Vec3>,
     /// The present length of edges against the wanted sizes.
     scale: f32,
+    /// Rounds of smoothing on each version of the surface.
+    rounds: usize,
     cancel: Cancel,
 }
 
 impl Field {
     /// `directions` are the preferred directions by vertex and how much they count.
-    pub fn new(work: &Work, directions: &[(Vec3, f32)]) -> Result<Self, OperationError> {
+    pub fn new(
+        work: &Work,
+        directions: &[(Vec3, f32)],
+        rounds: usize,
+    ) -> Result<Self, OperationError> {
         let mut levels = vec![Level::finest(work, directions)];
         while levels.len() < 40 {
             work.ground.cancel.check()?;
@@ -528,6 +560,7 @@ impl Field {
             directions: Vec::new(),
             origins: Vec::new(),
             scale: 1.0,
+            rounds,
             cancel: work.ground.cancel.clone(),
         };
         field.direct()?;
@@ -556,7 +589,7 @@ impl Field {
                 })
                 .collect();
             self.cancel.check()?;
-            level.smooth_directions(&mut directions);
+            level.smooth_directions(self.rounds, &mut directions);
         }
         self.directions = directions;
         Ok(())
@@ -615,7 +648,7 @@ impl Field {
                 })
                 .collect();
             self.cancel.check()?;
-            level.smooth_origins(&all[index], &mut origins);
+            level.smooth_origins(self.rounds, &all[index], &mut origins);
         }
         self.origins = origins;
         Ok(())

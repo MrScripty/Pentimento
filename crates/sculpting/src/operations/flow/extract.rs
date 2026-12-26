@@ -67,15 +67,31 @@ impl Merging {
     fn merge(&mut self) -> usize {
         let mut rings = [Vec::new(), Vec::new()];
         let mut total = 0;
-        // Merging one pair can make room for another.
+        // Merging one pair can make room for others beside it.
+        let mut near = vec![true; self.mesh.vertex_count()];
         for _ in 0..40 {
-            let same = |a: u32, b: u32| match self.step(a, b) {
-                ([0, 0], error) => Some(error),
-                _ => None,
+            let same = |a: u32, b: u32| match near[a as usize] || near[b as usize] {
+                true => match self.step(a, b) {
+                    ([0, 0], error) => Some(error),
+                    _ => None,
+                },
+                false => None,
             };
+            let edges = self.edges(same);
+            near.fill(false);
             let mut merged = 0;
-            for (_, a, b) in self.edges(same) {
-                merged += usize::from(self.merge_pair(a, b, &mut rings));
+            for (_, a, b) in edges {
+                if !self.merge_pair(a, b, &mut rings) {
+                    continue;
+                }
+                merged += 1;
+                for v in [a, b] {
+                    near[v as usize] = true;
+                    if self.mesh.outgoing[v as usize] != NONE {
+                        let mesh = &self.mesh;
+                        mesh.for_each_outgoing(v, |edge| near[mesh.dest(edge) as usize] = true);
+                    }
+                }
             }
             total += merged;
             if merged == 0 {
@@ -194,7 +210,8 @@ impl Merging {
     }
 }
 
-pub(super) fn extract(work: &Work, field: &Field) -> Coarse {
+/// `rounds` is how often edges are turned at most.
+pub(super) fn extract(work: &Work, field: &Field, rounds: usize) -> Coarse {
     let count = work.mesh.vertex_count();
     let mut merging = Merging {
         mesh: work.mesh.clone(),
@@ -212,7 +229,7 @@ pub(super) fn extract(work: &Work, field: &Field) -> Coarse {
         }
     }
     merging.place(work);
-    for _ in 0..4 {
+    for _ in 0..rounds {
         if merging.flip() + merging.merge() == 0 {
             break;
         }

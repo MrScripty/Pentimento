@@ -433,17 +433,10 @@ impl Polygons {
         true
     }
 
-    /// Remove a vertex between two faces only.
-    pub fn drop_vertex(&mut self, vertex: u32) -> bool {
-        let around = &self.around[vertex as usize];
-        if around.len() != 2 || self.lines.contains(vertex) {
-            return false;
-        }
-        let (first, second) = (around[0], around[1]);
-        let faces = [first, second].map(|f| self.faces[f as usize]);
-        // Go around both faces without the vertex.
+    /// The way around two faces without a vertex that only they have.
+    pub fn outline_without(&self, vertex: u32, faces: [u32; 2]) -> Vec<u32> {
         let mut outline: Vec<u32> = Vec::with_capacity(4);
-        for face in &faces {
+        for face in faces.map(|f| &self.faces[f as usize]) {
             let mut at = after(face, vertex);
             let end = before(face, vertex);
             while at != end {
@@ -451,6 +444,17 @@ impl Polygons {
                 at = after(face, at);
             }
         }
+        outline
+    }
+
+    /// Remove a vertex between two faces only.
+    pub fn drop_vertex(&mut self, vertex: u32) -> bool {
+        let around = &self.around[vertex as usize];
+        if around.len() != 2 || self.lines.contains(vertex) || self.lines.is_corner(vertex) {
+            return false;
+        }
+        let (first, second) = (around[0], around[1]);
+        let outline = self.outline_without(vertex, [first, second]);
         let mut distinct = outline.clone();
         distinct.sort_unstable();
         distinct.dedup();
@@ -796,10 +800,27 @@ impl Polygons {
         false
     }
 
+    /// Vertices with only good four-sided faces around them, all of whose corners are
+    /// regular. No change makes such faces better.
+    fn quiet(&self) -> Vec<bool> {
+        let faces = self.faces.par_iter();
+        let good = |face: &Face| {
+            face[3] != NONE
+                && face.iter().all(|&v| self.excess(v, 0) == 0.0)
+                && self.cost(face) < 1.0
+        };
+        let good: Vec<bool> = faces.map(good).collect();
+        let around = self.around.par_iter();
+        around
+            .map(|faces| faces.iter().all(|f| good[*f as usize]))
+            .collect()
+    }
+
     /// Change the connections where that makes the faces more regular. Returns how
     /// often that was possible. Only faces beside earlier changes are tested again.
     fn regularize(&mut self) -> usize {
         let count = self.positions.len();
+        let quiet = self.quiet();
         // Small surfaces take no time.
         let tests_all = self.touched.is_empty() || self.faces.len() < 10_000;
         let near = std::mem::replace(&mut self.touched, vec![false; count]);
@@ -810,7 +831,11 @@ impl Polygons {
         for index in 0..self.faces.len() as u32 {
             let own = self.faces[index as usize];
             let is_near = |v: &u32| near[*v as usize] || self.touched[*v as usize];
-            if own[0] == NONE || !tests_all && !corners(&own).iter().any(is_near) {
+            let is_quiet = |v: &u32| quiet[*v as usize] && !self.touched[*v as usize];
+            if own[0] == NONE
+                || corners(&own).iter().all(is_quiet)
+                || !tests_all && !corners(&own).iter().any(is_near)
+            {
                 continue;
             }
             if self.close_face(index) {

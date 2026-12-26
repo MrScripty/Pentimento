@@ -97,7 +97,11 @@ end at about one billion.
 - **Remesh to quads** rebuilds the surface from about the given number of four-sided faces
   whose edges follow its shape, see below. Parts and openings stay as they are. A part too
   small for about a dozen such faces stays a few triangles.
-- **Reduce** collapses edges by quadric error. Borders and texture seams stay.
+- **Reduce** takes faces out where the shape needs them least: to a share, or as many as a
+  largest distance allows. As **Triangles** it collapses edges by quadric error. As **Quads**
+  it takes out rows and single faces of the four-sided faces that are there, after pairing
+  triangles, so edge loops go on. Borders, sharp edges and texture seams stay, and masked
+  vertices with quads.
 - **Symmetrize** cuts the object at the plane and replaces one side by the mirrored other.
 - **Filters** smooth, sharpen, inflate, relax or roughen everything outside the mask.
 
@@ -114,7 +118,28 @@ Remesh to quads (`operations/flow`) turns the edges into the directions in which
 bends, as strongly as **Follow curvature** says. With **Keep sharp edges**, rows of edges
 run along every edge sharper than 40 degrees; fine roughness does not count. **Smaller on
 bends** and **Smaller on the mask** shift faces to where they are needed; their number stays
-about the same.
+about the same. **Flat faces up to** says how many times as long as the smallest edges those on
+flat areas may be. Rows have to end where sizes change, so a wide range costs regularity.
+**Smaller at sharp edges** puts finer rows along them.
+
+Instead of a number, a **largest distance** from the original can be wanted, for Reduce too.
+The operation then finds the number and the sizes itself and measures the real distance in
+both directions. The panel shows what was reached, also if it is more than wanted.
+
+### Trying settings first
+
+With **Live preview** (`sculpt_mode/preview.rs`) the new faces are shown in place of
+the surface and follow every change of the settings and guides. The object itself does not
+change. All results are made from the same original, never from each other, so trying settings
+does not wear the shape down, and applying gives exactly what a single run would. A rough
+version comes first, the finished one when no newer settings arrived meanwhile. Reduce has no
+rough version.
+
+**Apply this result** makes it the object as one undo step. While nothing else changed the object
+since, a new preview starts from the original before that step again and replaces it. **Back
+to the original**, undo, another operation, a new or opened project and leaving sculpt mode
+end the preview. Sculpting has to wait until then; only guides can be drawn. Saving writes the
+original.
 
 While **Draw guides** is on, strokes draw lines on the object instead of sculpting. A row of
 edges of the next remesh lies on each line, and the faces beside it turn along with it as far

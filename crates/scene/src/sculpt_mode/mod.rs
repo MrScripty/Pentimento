@@ -27,7 +27,7 @@ mod native;
 mod operations;
 mod outcome;
 mod passage;
-mod preview;
+pub(crate) mod preview;
 #[cfg(feature = "mesh_painting")]
 mod repaint;
 mod session;

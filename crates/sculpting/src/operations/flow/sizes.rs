@@ -8,7 +8,8 @@ use crate::operations::nearest::Nearest;
 use crate::trimesh::area_normal;
 use glam::Vec3;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 /// Largest change of the edge length from one edge to the next. Every row that ends
 /// between small and large faces costs two irregular vertices, and more rows end at once
@@ -36,7 +37,7 @@ pub(super) fn by_bends(
     let most = 1.0 + (settings.largest.max(1.0) - 1.0) * adapt;
     let mut wanted = vec![1.0; base.mesh.vertex_count()];
     if adapt > 0.0 {
-        let bending = bending(base);
+        let bending = base.bending.get_or_init(|| bending(base));
         // The bend that the smallest faces are for. Weighting by the bend itself finds it
         // however little of the surface bends, and single peaks do not count much.
         let areas = areas(base);
@@ -49,7 +50,7 @@ pub(super) fn by_bends(
                 [sums[0] + part * b, sums[1] + part]
             });
         let strong = (sums[0] / sums[1].max(f64::MIN_POSITIVE)) as f32;
-        for (size, bend) in wanted.iter_mut().zip(&bending) {
+        for (size, bend) in wanted.iter_mut().zip(bending) {
             *size = (strong / bend.max(FLAT)).powf(adapt).clamp(1.0, most);
         }
     }
@@ -237,27 +238,28 @@ fn normalized(base: &Base, wanted: Vec<f32>) -> Vec<f32> {
 /// Reduce sizes until neighbors differ little enough.
 fn graded(base: &Base, mut sizes: Vec<f32>) -> Vec<f32> {
     let mesh = &base.mesh;
-    let next = |v: usize, sizes: &[f32]| {
-        let mut size = sizes[v];
-        mesh.for_each_outgoing(v as u32, |edge| {
-            let other = mesh.dest(edge) as usize;
-            if !base.closing[other] {
-                let way = mesh.positions[v].distance(mesh.positions[other]);
-                size = size.min(sizes[other] + GRADE * way);
+    // The smallest first: what it allows its neighbors is final then. Sizes are positive, so
+    // their bits have the same order.
+    let mut waiting: BinaryHeap<Reverse<(u32, u32)>> = (0..sizes.len() as u32)
+        .filter(|v| !base.closing[*v as usize])
+        .map(|v| Reverse((sizes[v as usize].to_bits(), v)))
+        .collect();
+    while let Some(Reverse((size, v))) = waiting.pop() {
+        let own = sizes[v as usize];
+        if size != own.to_bits() {
+            continue;
+        }
+        mesh.for_each_outgoing(v, |edge| {
+            let other = mesh.dest(edge);
+            let way = mesh.positions[v as usize].distance(mesh.positions[other as usize]);
+            let most = own + GRADE * way;
+            if most < sizes[other as usize] {
+                sizes[other as usize] = most;
+                if !base.closing[other as usize] {
+                    waiting.push(Reverse((most.to_bits(), other)));
+                }
             }
         });
-        size
-    };
-    for _ in 0..2000 {
-        let new: Vec<f32> = (0..sizes.len())
-            .into_par_iter()
-            .map(|v| next(v, &sizes))
-            .collect();
-        let same = new.iter().zip(&sizes).all(|(new, old)| *new > old * 0.999);
-        sizes = new;
-        if same {
-            break;
-        }
     }
     // Round off the kinks.
     for _ in 0..3 {

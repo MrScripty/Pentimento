@@ -9,6 +9,9 @@ use glam::Vec3;
 use rayon::prelude::*;
 use std::sync::Arc;
 
+/// Memory for a triangle of an original with everything that is prepared from it.
+const FACE_BYTES: u64 = 500;
+
 /// A surface that others are made from. Its lengths are such that its area is 1.
 pub struct Original {
     pub(super) chunks: ChunkedMesh,
@@ -28,6 +31,8 @@ pub struct Original {
 
 impl Original {
     pub fn of(mesh: &ChunkedMesh) -> Result<Arc<Self>, OperationError> {
+        let needed = mesh.total_face_count() as u64 * FACE_BYTES;
+        painting::memory::room_for(needed).map_err(OperationError::Memory)?;
         let mut surface = mesh.surface();
         surface.uvs = Vec::new();
         surface.diagonals = Vec::new();

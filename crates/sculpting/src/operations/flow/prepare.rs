@@ -18,7 +18,7 @@ use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Edges of the original are divided above this length, so that several triangles share
 /// a face of the result; its direction could not be told otherwise.
@@ -68,6 +68,8 @@ pub(super) struct Base {
     pub bends: Vec<Bend>,
     drawn: Drawn,
     pub specks: Option<SurfaceMesh>,
+    /// How strongly the original bends around each vertex, once that was needed.
+    pub bending: OnceLock<Vec<f32>>,
 }
 
 /// Where the vertices of a result belong.
@@ -166,13 +168,18 @@ impl Base {
             longest: LONGEST_MERGED * detail,
         };
         cancel.check()?;
+        // Triangles that are not much too small may stay.
+        let area = original.areas.iter().sum::<f32>() / (unit * unit);
+        let few = detail > 1.0 && (surface.triangles.len() as f32) < area * 12.0 / detail;
         if surface.triangles.len() > DIVIDE_FACES {
             surface = shorten_in_parts(surface, &mut lines, limit)?;
         }
         cancel.check()?;
         let (mut mesh, mut closing) = close(surface)?;
-        shorten(&mut mesh, &mut lines, limit, &closing, None);
-        remove_dead(&mut mesh, &mut lines, &mut closing, None);
+        if !few {
+            shorten(&mut mesh, &mut lines, limit, &closing, None);
+            remove_dead(&mut mesh, &mut lines, &mut closing, None);
+        }
         lines.find_corners(&mesh.positions);
         refresh_normals(&mut mesh, &closing);
         cancel.check()?;
@@ -184,6 +191,7 @@ impl Base {
             closing,
             drawn: Drawn::new(segments),
             specks,
+            bending: OnceLock::new(),
         })
     }
 
@@ -217,6 +225,7 @@ impl Base {
         &self,
         sizes: Option<Vec<f32>>,
         guides: &[GuideCurve],
+        detail: f32,
         cancel: &Cancel,
     ) -> Result<Work, OperationError> {
         let mut mesh = self.mesh.clone();
@@ -225,11 +234,12 @@ impl Base {
         let adapted = sizes.is_some();
         let mut sizes = sizes.unwrap_or_else(|| vec![1.0; mesh.vertex_count()]);
         if adapted {
-            self.divide(&mut mesh, &mut lines, &mut closing, &mut sizes);
+            let detail = ADAPTED * detail;
+            self.divide(&mut mesh, &mut lines, &mut closing, &mut sizes, detail);
             cancel.check()?;
             let limit = Lengths {
-                shortest: SHORTEST * ADAPTED,
-                longest: LONGEST_MERGED * ADAPTED,
+                shortest: SHORTEST * detail,
+                longest: LONGEST_MERGED * detail,
             };
             shorten(&mut mesh, &mut lines, limit, &closing, Some(&sizes));
             remove_dead(&mut mesh, &mut lines, &mut closing, Some(&mut sizes));
@@ -277,13 +287,14 @@ impl Base {
         lines: &mut Lines,
         closing: &mut Vec<bool>,
         sizes: &mut Vec<f32>,
+        detail: f32,
     ) {
         // Every pass at least halves the longest edges.
         for _ in 0..12 {
             let excess = |mesh: &TriMesh, sizes: &[f32], edge: u32| {
                 let [i, j] = [mesh.origin(edge), mesh.dest(edge)].map(|v| v as usize);
                 let length = mesh.positions[i].distance(mesh.positions[j]);
-                length / ((sizes[i] + sizes[j]) * 0.5 * LONGEST * ADAPTED)
+                length / ((sizes[i] + sizes[j]) * 0.5 * LONGEST * detail)
             };
             let mut long: Vec<(f32, u32)> = (0..mesh.face_count() as u32 * 3)
                 .into_par_iter()

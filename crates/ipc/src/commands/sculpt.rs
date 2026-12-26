@@ -3,6 +3,7 @@
 //! The tool catalog lives here, so every frontend shows the same tools, names and
 //! explanations and none of them invents a tool the engine does not have.
 use super::{SculptFlowCommand, SculptGuideInfo, SculptLevelChange, SculptLevels};
+use super::{SculptPreviewCommand, SculptPreviewInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]

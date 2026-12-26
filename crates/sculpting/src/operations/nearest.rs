@@ -18,6 +18,9 @@ pub(super) struct Nearest {
     /// Lowest and highest corner of every box. The two halves of box `i` are `2 * i` and
     /// `2 * i + 1`, the whole is box 1, and the second half of the list are the leaves.
     boxes: Vec<[Vec3; 2]>,
+    /// Corners of the triangles in that order. A search looks at many triangles that lie
+    /// next to each other, so they should do so in memory too.
+    corners: Vec<[Vec3; 3]>,
 }
 
 /// The nearest point of a triangle.
@@ -98,12 +101,20 @@ impl Nearest {
             });
             first /= 2;
         }
+        let corners = order.par_iter();
+        let corners = corners.map(|t| triangles[*t as usize].map(|v| positions[v as usize]));
         Self {
+            corners: corners.collect(),
             positions,
             triangles,
             order,
             boxes,
         }
+    }
+
+    /// The triangles in an order in which neighbors follow each other for the most part.
+    pub fn in_order(&self) -> &[u32] {
+        &self.order
     }
 
     pub fn positions(&self) -> &[Vec3] {
@@ -140,10 +151,11 @@ impl Nearest {
             if index >= leaves {
                 let from = (index - leaves) * LEAF;
                 let to = (from + LEAF).min(self.order.len());
-                for &triangle in &self.order[from.min(to)..to] {
-                    let (point, weights) = nearest_point(at, self.corners(triangle));
+                for index in from..to {
+                    let (point, weights) = nearest_point(at, self.corners[index]);
                     let distance = point.distance_squared(at);
                     let nearer = distance < least || best.is_none() && distance <= least;
+                    let triangle = self.order[index];
                     if nearer && accept(triangle) {
                         least = distance;
                         best = Some(Found {

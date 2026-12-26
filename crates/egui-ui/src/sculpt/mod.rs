@@ -16,7 +16,7 @@ use crate::{
 use pentimento_frontend_core::numbers::Range;
 use pentimento_ipc::{
     SculptAlpha, SculptAxis, SculptBrushSettings, SculptCommand, SculptFalloff, SculptFilter,
-    SculptFlowSettings, SculptOperation, SculptShading, SculptTool, SculptToolGroup,
+    SculptFlowSettings, SculptOperation, SculptRebuild, SculptShading, SculptTool, SculptToolGroup,
 };
 
 mod flow;

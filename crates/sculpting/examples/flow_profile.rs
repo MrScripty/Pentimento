@@ -305,7 +305,7 @@ mod bench {
         );
         let mut run = |name: String, rebuild: Rebuild| {
             let start = Instant::now();
-            let draft = planner.draft(&rebuild, &cancel);
+            let draft = planner.draft(&rebuild, 25_000, &cancel);
             let rough = start.elapsed().as_millis();
             let count = |mesh: &ChunkedMesh| mesh.total_face_count() - mesh.quad_count();
             let faces = match draft {

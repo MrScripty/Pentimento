@@ -200,8 +200,11 @@ struct Coarsening {
     quadrics: Vec<Quadric>,
     /// Counts the changes around each vertex.
     versions: Vec<u32>,
-    /// Vertices that something changed around.
+    /// Vertices that something changed around, ever and since the last [`Self::tidy`].
     loose: Vec<bool>,
+    fresh: Vec<bool>,
+    /// Rounds until rows are looked for again, and how many to wait if there are none.
+    rows_in: [u8; 2],
     /// Triangles left, two for each four-sided face.
     left: usize,
     /// Texture coordinates of the original by corner, or empty.
@@ -274,6 +277,8 @@ impl Coarsening {
             quadrics,
             versions: vec![0; count],
             loose: vec![false; count],
+            fresh: vec![false; count],
+            rows_in: [0, 0],
             hard: match mesh.has_hard() {
                 true => (0..count as u32).map(|v| mesh.is_hard(v)).collect(),
                 false => Vec::new(),
@@ -299,6 +304,7 @@ impl Coarsening {
 
     fn touch(&mut self, vertex: u32) {
         self.loose[vertex as usize] = true;
+        self.fresh[vertex as usize] = true;
         self.versions[vertex as usize] = self.versions[vertex as usize].wrapping_add(1);
     }
 
@@ -426,6 +432,28 @@ impl Coarsening {
         Some(uvs[0] * weights.x + uvs[1] * weights.y + uvs[2] * weights.z)
     }
 
+    /// Whether the two faces that a vertex has besides one that goes make one good face.
+    fn can_leave(&self, vertex: u32, index: u32, union: &Union) -> bool {
+        let polygons = &self.polygons;
+        let mut others = polygons.around[vertex as usize]
+            .iter()
+            .filter(|f| **f != index);
+        let (Some(&first), Some(&second)) = (others.next(), others.next()) else {
+            return false;
+        };
+        let renamed = |v: u32| if v == union.gone { union.keep } else { v };
+        let outline = polygons.outline_without(vertex, [first, second]);
+        let outline: Vec<u32> = outline.into_iter().map(renamed).collect();
+        let [a, b, c, d] = outline[..] else {
+            return false;
+        };
+        let at = [a, b, c, d].map(|v| match v == union.keep {
+            true => union.at,
+            false => polygons.at(v),
+        });
+        a != c && b != d && polygons.cost_at(&outline, &at) < 6.0
+    }
+
     /// What it costs to take out a face by joining the corners `turn` and `turn + 2`.
     fn cost(&self, index: u32, turn: u8) -> Option<(Union, f64)> {
         let polygons = &self.polygons;
@@ -438,12 +466,24 @@ impl Coarsening {
         if polygons.connected(a, c) {
             return None;
         }
-        // The other corners lose a face and need enough to stay part of the surface.
+        // The other corners lose a face and need enough to stay part of the surface. One
+        // that is left between two faces only goes too.
+        let leaves = |v: u32| {
+            polygons.around[v as usize].len() == 3
+                && !polygons.lines.contains(v)
+                && !polygons.lines.is_corner(v)
+        };
         for v in [b, d] {
             let least = if polygons.is_border(v) { 2 } else { 4 };
-            if polygons.around[v as usize].len() < least {
+            if polygons.around[v as usize].len() < least && !leaves(v) {
                 return None;
             }
+        }
+        match [leaves(b), leaves(d)] {
+            [false, false] => {}
+            [true, false] if self.can_leave(b, index, &union) => {}
+            [false, true] if self.can_leave(d, index, &union) => {}
+            _ => return None,
         }
         let near = polygons.neighbors(a);
         let mut shared = polygons.neighbors(c).into_iter();
@@ -452,7 +492,13 @@ impl Coarsening {
         }
         let (keep, gone) = (union.keep, union.gone);
         let more = polygons.around[gone as usize].len() as i32 - 2;
-        let worse = polygons.penalty(&[(keep, more), (b, -1), (d, -1)]) - polygons.excess(gone, 0);
+        let mut worse = polygons.penalty(&[(keep, more)]) - polygons.excess(gone, 0);
+        for v in [b, d] {
+            worse += match leaves(v) {
+                true => -polygons.excess(v, 0),
+                false => polygons.penalty(&[(v, -1)]),
+            };
+        }
         // How the faces around come to look.
         let (mut before, mut after) = (0.0, 0.0);
         for (v, other) in [(keep, gone), (gone, keep)] {
@@ -526,7 +572,19 @@ impl Coarsening {
             };
             // No round depends on a goal that is further away than this.
             let least = goal.max(before.saturating_sub(round * 2));
-            self.take_rows(limit, least);
+            match self.rows_in[0] {
+                0 => {
+                    let left = self.left;
+                    self.take_rows(limit, least);
+                    // Faces without an order have hardly any rows, and looking takes long.
+                    let wait = match left - self.left < round / 20 {
+                        true => (self.rows_in[1] * 2 + 1).min(7),
+                        false => 0,
+                    };
+                    self.rows_in = [wait; 2];
+                }
+                _ => self.rows_in[0] -= 1,
+            }
             // The rows may have taken all that this round is for. When few faces are left
             // over, taking them out one by one would only make small results irregular.
             let near = goal + goal / if goal < 20_000 { 40 } else { 200 };
@@ -554,6 +612,7 @@ impl Coarsening {
         polygons::retain(&mut self.quadrics, &new);
         polygons::retain(&mut self.versions, &new);
         polygons::retain(&mut self.loose, &new);
+        polygons::retain(&mut self.fresh, &new);
         if !self.hard.is_empty() {
             polygons::retain(&mut self.hard, &new);
         }
@@ -580,6 +639,13 @@ impl Coarsening {
             self.unite(&union);
             for v in quad.into_iter().filter(|v| *v != union.gone) {
                 self.touch(v);
+                if self.polygons.around[v as usize].len() == 2 {
+                    let near = self.polygons.neighbors(v);
+                    if self.polygons.drop_vertex(v) {
+                        self.left -= 2;
+                        near.into_iter().for_each(|v| self.touch(v));
+                    }
+                }
             }
             let mut near: Vec<u32> = quad
                 .iter()
@@ -764,13 +830,13 @@ impl Coarsening {
     fn tidy(&mut self) {
         let polygons = &mut self.polygons;
         for v in 0..polygons.positions.len() as u32 {
-            if self.loose[v as usize] && polygons.around[v as usize].len() == 2 {
+            if self.fresh[v as usize] && polygons.around[v as usize].len() == 2 {
                 polygons.drop_vertex(v);
             }
         }
         for index in 0..polygons.faces.len() as u32 {
             let own = polygons.faces[index as usize];
-            if own[0] == NONE || !corners(&own).iter().any(|v| self.loose[*v as usize]) {
+            if own[0] == NONE || !corners(&own).iter().any(|v| self.fresh[*v as usize]) {
                 continue;
             }
             for (i, &a) in corners(&own).iter().enumerate() {
@@ -785,6 +851,7 @@ impl Coarsening {
                 }
             }
         }
+        self.fresh.fill(false);
         self.left = self.polygons.faces.iter().map(triangles_in).sum();
     }
 

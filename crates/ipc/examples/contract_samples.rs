@@ -11,9 +11,10 @@ use pentimento_ipc::{
     ProjectCommand, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand, SculptAlpha,
     SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFlowCommand,
     SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
-    SculptOperation, SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings,
-    SurfaceState, Surroundings, Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand,
-    UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage, SculptRebuild,
+    SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings, SurfaceState, Surroundings,
+    Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState,
+    UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 

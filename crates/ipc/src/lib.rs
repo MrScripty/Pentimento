@@ -36,9 +36,10 @@ pub use commands::{
     PaintToolSettings, SculptAlpha, SculptAlphaInfo, SculptAxis, SculptBrushSettings,
     SculptCommand, SculptDetail, SculptFalloff, SculptFilter, SculptFlowCommand,
     SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
-    SculptOperation, SculptShading, SculptTool, SculptToolGroup, SculptToolInfo, SurfaceMaskInfo,
-    SurfaceMaskKind, SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo,
-    UvLayerPaintTarget, UvLayerState, UvReceiverInfo,
+    SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage, SculptRebuild,
+    SculptShading, SculptTool, SculptToolGroup, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
+    SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerPaintTarget,
+    UvLayerState, UvReceiverInfo,
 };
 pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{

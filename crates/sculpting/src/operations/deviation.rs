@@ -40,10 +40,9 @@ pub(super) fn measure(original: &Nearest, new: &Nearest) -> Deviation {
         found[triangle as usize].fetch_max(distance.to_bits(), Ordering::Relaxed);
     };
     let steps = if found.len() > MANY { 2 } else { 4 };
-    let runs = |surface: &Nearest| (0..surface.triangles().len() as u32).into_par_iter();
-    runs(new).chunks(RUN).for_each(|triangles| {
+    new.in_order().par_chunks(RUN).for_each(|triangles| {
         let mut before = None;
-        for triangle in triangles {
+        for &triangle in triangles {
             for at in spread(new.corners(triangle), steps) {
                 if let Some(near) = original.find_after(at, before) {
                     before = Some(near.triangle);
@@ -53,11 +52,8 @@ pub(super) fn measure(original: &Nearest, new: &Nearest) -> Deviation {
         }
     });
     let longest = |[a, b, c]: [Vec3; 3]| a.distance(b).max(b.distance(c)).max(c.distance(a));
-    let sides: f64 = runs(new)
-        .map(|t| f64::from(longest(new.corners(t))))
-        .collect::<Vec<_>>()
-        .iter()
-        .sum();
+    let all = 0..found.len() as u32;
+    let sides: f64 = all.map(|t| f64::from(longest(new.corners(t)))).sum();
     let apart = (sides / found.len().max(1) as f64 * 0.3) as f32;
     let test = |at: Vec3, before: &mut Option<u32>| {
         if let Some(near) = new.find_after(at, *before) {
@@ -65,20 +61,21 @@ pub(super) fn measure(original: &Nearest, new: &Nearest) -> Deviation {
             note(near.triangle, near.point.distance(at));
         }
     };
-    let mut used = vec![false; original.positions().len()];
-    for &v in original.triangles().as_flattened() {
-        used[v as usize] = true;
-    }
-    let vertices = original.positions().par_chunks(RUN);
-    vertices.zip(used.par_chunks(RUN)).for_each(|(run, used)| {
+    let mut seen = vec![false; original.positions().len()];
+    let corners = original.in_order().iter();
+    let corners = corners.flat_map(|t| original.triangles()[*t as usize]);
+    let vertices: Vec<u32> = corners
+        .filter(|v| !std::mem::replace(&mut seen[*v as usize], true))
+        .collect();
+    vertices.par_chunks(RUN).for_each(|vertices| {
         let mut before = None;
-        for (at, _) in run.iter().zip(used).filter(|(_, used)| **used) {
-            test(*at, &mut before);
+        for &v in vertices {
+            test(original.positions()[v as usize], &mut before);
         }
     });
-    runs(original).chunks(RUN).for_each(|triangles| {
+    original.in_order().par_chunks(RUN).for_each(|triangles| {
         let mut before = None;
-        for triangle in triangles {
+        for &triangle in triangles {
             let corners = original.corners(triangle);
             let steps = (longest(corners) / apart).ceil().clamp(1.0, 200.0) as u32;
             if steps > 1 {

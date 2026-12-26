@@ -21,6 +21,10 @@ use sculpting::{Cancel, ChunkedMesh, GuideCurve, OperationError, Planner, Rebuil
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
+/// Most faces of a rough result, which has to follow the hand.
+const ROUGH_FACES: usize = 25_000;
+const FACES_WHILE_DRAWING: usize = 5_000;
+
 /// Settings to work with.
 struct Ask {
     number: u64,
@@ -77,15 +81,26 @@ fn work(mesh: ChunkedMesh, asked: &Receiver<Ask>, news: &Sender<News>, all: &Can
     drop(mesh);
     // Sending fails when nobody waits any more, and so does receiving.
     let _ = news.send(News::Prepared);
+    let mut last: Option<Rebuild> = None;
     while let Ok(mut ask) = asked.recv() {
         while let Ok(newer) = asked.try_recv() {
             ask = newer;
         }
+        // While a guide is drawn, faces of any size show where the edges go.
+        let most = match (&last, &ask.rebuild) {
+            (Some(Rebuild::Flow(old, before)), Rebuild::Flow(new, after))
+                if old == new && before != after =>
+            {
+                FACES_WHILE_DRAWING
+            }
+            _ => ROUGH_FACES,
+        };
+        last = Some(ask.rebuild.clone());
         for finished in [false, true] {
             let made = match &mut planner {
                 Err(error) => Err(error.clone()),
                 Ok(planner) if finished => planner.finished(&ask.rebuild, &ask.rest),
-                Ok(planner) => match planner.draft(&ask.rebuild, all) {
+                Ok(planner) => match planner.draft(&ask.rebuild, most, all) {
                     // Nothing is gained by a rough version.
                     Ok(None) => continue,
                     Ok(Some(made)) => Ok(made),
@@ -279,12 +294,12 @@ fn show(world: &mut World, rebuild: SculptRebuild) {
 impl Preview {
     /// Work with the latest settings and guides.
     fn ask(&mut self, guides: &GuideSession) {
+        self.guides = self.curves(guides);
         let (number, rest) = &mut self.asked;
         rest.cancel();
         *number += 1;
         *rest = Cancel::default();
         self.seen = guides.revision();
-        self.guides = self.curves(guides);
         self.result = None;
         self.failed = false;
         self.revision += 1;
@@ -351,7 +366,7 @@ const FACES: Color = Color::srgb(0.55, 0.55, 0.57);
 pub(crate) struct PreviewLook(Handle<StandardMaterial>);
 
 /// Go after the guides, show what the thread made, and apply it if that is wanted.
-pub(super) fn follow(world: &mut World) {
+pub(crate) fn follow(world: &mut World) {
     let mut taken = {
         let Some(mut data) = world.get_resource_mut::<SculptingData>() else {
             return;

@@ -20,8 +20,8 @@ pub enum Rebuild {
 /// result depends on those before.
 pub struct Planner {
     bases: Bases,
-    /// The same for rough versions, from an original of fewer triangles.
-    rough: Bases,
+    /// The same for rough versions, from originals of fewer triangles, the finest first.
+    rough: Vec<Bases>,
     reducer: Reducer,
 }
 
@@ -29,10 +29,19 @@ impl Planner {
     pub fn new(mesh: &ChunkedMesh, cancel: &Cancel) -> Result<Self, OperationError> {
         let original = Original::of(mesh)?;
         cancel.check()?;
-        let rough = rough(&original, cancel)?;
+        let mut rough = Vec::new();
+        let mut last = Arc::clone(&original);
+        for triangles in ROUGH {
+            match simpler(&last, triangles, cancel)? {
+                Some(simpler) => last = simpler,
+                None if rough.is_empty() => {}
+                None => break,
+            }
+            rough.push(Bases::new(Arc::clone(&last)));
+        }
         Ok(Self {
             bases: Bases::new(Arc::clone(&original)),
-            rough: Bases::new(rough),
+            rough,
             reducer: Reducer::new(original),
         })
     }
@@ -51,39 +60,53 @@ impl Planner {
         }
     }
 
-    /// A rough version of the result, which takes much less time, or `None` if there is
-    /// no such version.
+    /// A rough version of the result with at most so many faces, which takes much less
+    /// time, or `None` if there is no such version.
     pub fn draft(
         &mut self,
         rebuild: &Rebuild,
+        most: usize,
         cancel: &Cancel,
     ) -> Result<Option<Rebuilt>, OperationError> {
         match rebuild {
             Rebuild::Flow(settings, guides) => {
-                run(&mut self.rough, settings, guides, Effort::Draft, cancel).map(Some)
+                let faces = match settings.deviation {
+                    None => settings.faces.min(most),
+                    // Any number may come out.
+                    Some(_) => most,
+                };
+                let enough = |b: &Bases| b.original.face_count() / FOR_FACE >= faces;
+                let coarsest = self.rough.iter().rposition(enough).unwrap_or(0);
+                let bases = &mut self.rough[coarsest];
+                run(bases, settings, guides, Effort::Draft(most), cancel).map(Some)
             }
             Rebuild::Reduce(_) => Ok(None),
         }
     }
 }
 
-/// Triangles that are enough to see where the faces of a result come to lie.
-const ROUGH: usize = 150_000;
+/// Triangles of the originals for rough versions. With them these take the same time however
+/// large the object is.
+const ROUGH: [usize; 2] = [160_000, 40_000];
+/// Triangles that are enough for each face of a result.
+const FOR_FACE: usize = 6;
 
-/// An original of about [`ROUGH`] triangles for rough versions, so that they take the same
-/// time however large the object is.
-fn rough(original: &Arc<Original>, cancel: &Cancel) -> Result<Arc<Original>, OperationError> {
-    /// Triangles of a working surface for each face of a result.
-    const FOR_FACE: usize = 9;
-    if original.face_count() <= ROUGH * 3 / 2 {
-        return Ok(Arc::clone(original));
+/// An original with only about as many triangles, or `None` if there are few already.
+fn simpler(
+    original: &Arc<Original>,
+    triangles: usize,
+    cancel: &Cancel,
+) -> Result<Option<Arc<Original>>, OperationError> {
+    if original.face_count() <= triangles * 3 / 2 {
+        return Ok(None);
     }
-    let unit = (FOR_FACE as f32 / ROUGH as f32).sqrt();
+    // A working surface has nine triangles for each face of a result.
+    let unit = (9.0 / triangles as f32).sqrt();
     let base = Base::new(original, unit, specks::SMALLEST, true, 1.0, cancel)?;
     let made = Made::new(&base, base.surface());
-    let made = made.finish(original, Effort::Draft)?;
+    let made = made.finish(original, Effort::Draft(triangles))?;
     cancel.check()?;
-    Original::of(&made.mesh)
+    Original::of(&made.mesh).map(Some)
 }
 
 /// What the working surface before any sizes and guides depends on.
