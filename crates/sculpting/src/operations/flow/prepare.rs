@@ -187,6 +187,31 @@ impl Base {
         })
     }
 
+    /// The surface itself, without what closes it.
+    pub fn surface(&self) -> SurfaceMesh {
+        let mesh = &self.mesh;
+        let count = mesh.vertex_count();
+        let mut place = vec![NONE; count];
+        let mut surface = SurfaceMesh::default();
+        for v in (0..count).filter(|v| !self.closing[*v]) {
+            place[v] = surface.positions.len() as u32;
+            surface.positions.push(mesh.positions[v]);
+            surface.normals.push(mesh.normals[v]);
+            let mut around = self.lines.around(v as u32).iter();
+            surface
+                .hard
+                .push(around.any(|(_, kind)| *kind == Kind::Sharp));
+        }
+        if self.source.is_masked() {
+            let places = surface.positions.par_iter().zip(&surface.normals);
+            let mask = places.map(|(at, normal)| self.source.masked_at(*at, *normal, 2.0));
+            surface.mask = mask.collect();
+        }
+        let inner = mesh.triangles.iter().map(|t| t.map(|v| place[v as usize]));
+        surface.triangles = inner.filter(|t| !t.contains(&NONE)).collect();
+        surface
+    }
+
     /// The surface for faces of the wanted sizes, by vertex, or of one size.
     pub fn work(
         &self,

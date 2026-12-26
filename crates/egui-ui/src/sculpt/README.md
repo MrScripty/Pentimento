@@ -11,6 +11,7 @@ mesh, mask, filters and display.
 | `levels.rs` | Detail levels: showing, adding and deleting. |
 | `mesh.rs` | Detail that strokes add, subdividing, remeshing, reducing and mirroring. |
 | `flow.rs` | Remeshing to four-sided faces, and its guides. |
+| `preview.rs` | Trying a remesh or a reduction on the object before it changes. |
 
 ## Problem
 Some work on millions of faces takes seconds. The numbers for it are prepared first and
@@ -24,7 +25,8 @@ sent with a button.
 Everything else comes from the reports.
 
 ## Alternatives Rejected
-- Sending a remesh while its bar is dragged: it takes too long.
+- Changing the object while a bar is dragged: it takes too long. Remeshing to quads and
+  reducing have a preview instead, which never changes the object.
 
 ## Invariants
 - `sculpt_locked` of the shared state decides whether controls are locked.

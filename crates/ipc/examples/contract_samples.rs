@@ -339,6 +339,12 @@ fn main() {
                         max_faces: 24_000_000,
                     },
                     outcome: Some("5,120 quads".into()),
+                    preview: Some(SculptPreviewInfo {
+                        reduces: false,
+                        stage: SculptPreviewStage::Refining,
+                        text: None,
+                        again: true,
+                    }),
                 }),
             },
             BevyToUi::tool_catalog(true),
@@ -566,6 +572,18 @@ fn main() {
                     quads: true,
                     deviation: Some(0.001),
                 },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Preview {
+                command: SculptPreviewCommand::Show {
+                    rebuild: SculptRebuild::Reduce {
+                        ratio: 0.5,
+                        quads: true,
+                        deviation: None,
+                    },
+                },
+            }),
+            UiToBevy::SculptCommand(SculptCommand::Preview {
+                command: SculptPreviewCommand::Apply,
             }),
             UiToBevy::SculptCommand(SculptCommand::Level {
                 change: SculptLevelChange::Show { level: 1 },

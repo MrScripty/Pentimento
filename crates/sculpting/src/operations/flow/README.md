@@ -10,6 +10,7 @@ a surface that has them already.
 |------|-------------|
 | `mod.rs` | `flow_from()`, its settings, wanted directions, tries for a distance, checks of the result. |
 | `original.rs` | The surface that all is made from, prepared once for any number of results. |
+| `planner.rs` | Results for settings that keep changing. It keeps what they have in common. |
 | `prepare.rs` | The working surface: triangles of a suitable size, closed, with all lines along its edges. |
 | `lines.rs` | Borders, sharp edges, texture seams and guides as edges of a surface. |
 | `sizes.rs` | How long edges shall be at every place, for a number of faces or a distance. |

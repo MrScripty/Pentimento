@@ -1,24 +1,27 @@
 //! Operations on the whole object. They work on a copy in the background, so the
 //! view stays responsive; strokes and history wait for the result.
 
+use super::preview::Before;
 use super::{SculptState, SculptingData, outcome};
 use crate::OutboundUiMessages;
 use bevy::prelude::*;
 use pentimento_ipc::{
     BevyToUi, SculptAxis, SculptCommand, SculptFilter, SculptFlowCommand, SculptFlowSettings,
-    SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation as Request,
+    SculptLevelChange, SculptLevels, SculptMeshInfo, SculptOperation as Request, SculptRebuild,
 };
 use sculpting::operations::most_faces;
 use sculpting::{
     Cancel, ChunkedMesh, FLOW_FACES, Filter, FlowSettings, GuideCurve, LevelChange, MaskOperation,
-    Operation, OperationError, Original, ReduceSettings, flow_from, reduce_from,
+    Operation, OperationError, Original, Rebuild, Rebuilt, ReduceSettings, flow_from, reduce_from,
 };
 #[cfg(feature = "mesh_painting")]
 use sculpting::{Displacement, operations::bake_height};
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+const REMESHING: &str = "Remeshing to quads";
+const REDUCING: &str = "Reducing the faces";
 /// Surfaces up to this many faces are changed while the editor waits.
 const QUICK_FACES: usize = 20_000;
 
@@ -27,6 +30,10 @@ struct Made {
     mesh: ChunkedMesh,
     /// What was reached, for the user.
     outcome: Option<String>,
+    /// The object that a rebuild was made from, and whether that reduces.
+    source: Option<(ChunkedMesh, bool)>,
+    /// A preview showed this already.
+    tried: bool,
     #[cfg(feature = "mesh_painting")]
     carried: Option<super::layout::Carried>,
     /// The painted height is in the geometry now: the layout before, and whether to
@@ -40,6 +47,8 @@ impl From<ChunkedMesh> for Made {
         Self {
             mesh,
             outcome: None,
+            source: None,
+            tried: false,
             #[cfg(feature = "mesh_painting")]
             carried: None,
             #[cfg(feature = "mesh_painting")]
@@ -53,10 +62,10 @@ type Outcome = Result<Made, OperationError>;
 /// What the background thread does to the surface.
 enum Task {
     Plain(Operation),
-    /// Four-sided faces along the shape and the guides.
-    Flow(FlowSettings, Vec<GuideCurve>),
-    /// Fewer faces from those that are there.
-    Reduce(ReduceSettings),
+    /// New faces along the shape and the guides, or fewer from those that are there.
+    Rebuild(Rebuild),
+    /// A rebuild that a preview has made, and what it reached.
+    Tried(Arc<Rebuilt>, String, bool),
     /// Painted height becomes geometry.
     #[cfg(feature = "mesh_painting")]
     Height(Bake),
@@ -75,26 +84,26 @@ impl Task {
     fn apply(&self, mesh: &ChunkedMesh, cancel: &Cancel) -> Result<Made, OperationError> {
         let made = match self {
             Self::Plain(operation) => operation.apply(mesh),
-            Self::Flow(settings, guides) => {
+            Self::Rebuild(rebuild) => {
                 let original = Original::of(mesh)?;
-                let made = flow_from(&original, settings, guides, cancel)?;
+                let made = match rebuild {
+                    Rebuild::Flow(settings, guides) => {
+                        flow_from(&original, settings, guides, cancel)?
+                    }
+                    Rebuild::Reduce(settings) => reduce_from(&original, settings, cancel)?,
+                };
                 return Ok(Made {
-                    outcome: Some(outcome::describe(&made, true, settings.deviation)),
+                    outcome: Some(outcome::describe(&made, rebuild, mesh.total_face_count())),
+                    source: Some((mesh.clone(), matches!(rebuild, Rebuild::Reduce(_)))),
                     ..made.mesh.into()
                 });
             }
-            Self::Reduce(settings) => {
-                let made = reduce_from(&Original::of(mesh)?, settings, cancel)?;
-                let mut text = outcome::describe(&made, settings.quads, settings.deviation);
-                let asked = mesh.total_face_count() as f32 * settings.keep;
-                if settings.deviation.is_none()
-                    && made.mesh.total_face_count() as f32 > asked * 1.15
-                {
-                    text += outcome::KEPT_MORE;
-                }
+            Self::Tried(made, text, reduces) => {
                 return Ok(Made {
-                    outcome: Some(text),
-                    ..made.mesh.into()
+                    outcome: Some(text.clone()),
+                    source: Some((mesh.clone(), *reduces)),
+                    tried: true,
+                    ..made.mesh.clone().into()
                 });
             }
             #[cfg(feature = "mesh_painting")]
@@ -109,14 +118,21 @@ impl Task {
 
     /// Whether the work can take long even for a small surface.
     fn searches(&self) -> bool {
-        matches!(self, Self::Reduce(settings) if settings.quads || settings.deviation.is_some())
+        match self {
+            Self::Rebuild(Rebuild::Reduce(settings)) => {
+                settings.quads || settings.deviation.is_some()
+            }
+            Self::Tried(..) => true,
+            _ => false,
+        }
     }
 
     /// Whether the result has no usable texture coordinates.
     fn replaces(&self) -> bool {
         matches!(
             self,
-            Self::Flow(..) | Self::Plain(Operation::Remesh { .. } | Operation::Symmetrize { .. })
+            Self::Rebuild(Rebuild::Flow(..))
+                | Self::Plain(Operation::Remesh { .. } | Operation::Symmetrize { .. })
         )
     }
 }
@@ -138,6 +154,8 @@ fn perform(
         return Ok(Made {
             carried: Some(carried),
             outcome: made.outcome,
+            source: made.source,
+            tried: made.tried,
             ..mesh.into()
         });
     }
@@ -179,7 +197,7 @@ fn describe(request: Request) -> (&'static str, Task) {
                 deviation,
                 quads,
             };
-            return ("Reducing the faces", Task::Reduce(settings));
+            return (REDUCING, Task::Rebuild(Rebuild::Reduce(settings)));
         }
         other => describe_plain(other),
     };
@@ -333,6 +351,20 @@ pub(super) fn apply_flow_command(world: &mut World, command: SculptFlowCommand) 
         SculptFlowCommand::RemoveLast => guides.remove_last(),
         SculptFlowCommand::ClearGuides => guides.clear(),
         SculptFlowCommand::Remesh { settings } => {
+            let curves = guides.curves(settings.reach);
+            match rebuild(SculptRebuild::Flow { settings }, curves) {
+                Some(rebuild) => begin(world, REMESHING, Task::Rebuild(rebuild)),
+                None => refuse(world, "The settings for remeshing are invalid.".into()),
+            }
+        }
+    }
+}
+
+/// A rebuild as the engine takes it, or `None` if a number in it means nothing.
+pub(super) fn rebuild(asked: SculptRebuild, guides: Vec<GuideCurve>) -> Option<Rebuild> {
+    let distance = |share: Option<f32>| share.map(|share| share.clamp(1e-6, 1.0));
+    match asked {
+        SculptRebuild::Flow { settings } => {
             let numbers = [
                 settings.curvature,
                 settings.adapt,
@@ -340,28 +372,39 @@ pub(super) fn apply_flow_command(world: &mut World, command: SculptFlowCommand) 
                 settings.reach,
                 settings.deviation.unwrap_or(0.0),
             ];
-            if !numbers.iter().all(|n| n.is_finite()) {
-                return refuse(world, "The settings for remeshing are invalid.".into());
-            }
-            let curves = guides.curves(settings.reach.clamp(0.0, 50.0));
-            begin(world, "Remeshing to quads", flow_task(settings, curves));
+            let faces = settings.faces as usize;
+            let flow = FlowSettings {
+                faces: faces.clamp(*FLOW_FACES.start(), *FLOW_FACES.end()),
+                deviation: distance(settings.deviation),
+                curvature: settings.curvature.clamp(0.0, 1.0),
+                adapt: settings.adapt.clamp(0.0, 1.0),
+                largest: settings.largest.clamp(1.0, 100.0),
+                finer_at_edges: settings.finer_at_edges,
+                finer_in_mask: settings.finer_in_mask,
+                sharp_edges: settings.sharp_edges,
+            };
+            let valid = numbers.iter().all(|n| n.is_finite());
+            valid.then_some(Rebuild::Flow(flow, guides))
+        }
+        SculptRebuild::Reduce {
+            ratio,
+            quads,
+            deviation,
+        } => {
+            let valid = ratio.is_finite() && deviation.is_none_or(f32::is_finite);
+            valid.then_some(Rebuild::Reduce(ReduceSettings {
+                keep: ratio,
+                deviation: distance(deviation),
+                quads,
+            }))
         }
     }
 }
 
-fn flow_task(settings: SculptFlowSettings, guides: Vec<GuideCurve>) -> Task {
-    let faces = settings.faces as usize;
-    let settings = FlowSettings {
-        faces: faces.clamp(*FLOW_FACES.start(), *FLOW_FACES.end()),
-        curvature: settings.curvature.clamp(0.0, 1.0),
-        deviation: settings.deviation.map(|share| share.clamp(1e-6, 1.0)),
-        adapt: settings.adapt.clamp(0.0, 1.0),
-        largest: settings.largest.clamp(1.0, 100.0),
-        finer_at_edges: settings.finer_at_edges,
-        finer_in_mask: settings.finer_in_mask,
-        sharp_edges: settings.sharp_edges,
-    };
-    Task::Flow(settings, guides)
+/// Make the result of a preview the object.
+pub(super) fn apply_tried(world: &mut World, made: Arc<Rebuilt>, text: String, reduces: bool) {
+    let title = if reduces { REDUCING } else { REMESHING };
+    begin(world, title, Task::Tried(made, text, reduces));
 }
 
 /// Turn painted height into geometry, for the painted_height module.
@@ -398,6 +441,10 @@ pub(crate) fn at_highest_level(world: &World) -> bool {
 }
 
 fn begin(world: &mut World, title: &'static str, task: Task) {
+    if !matches!(task, Task::Tried(..)) {
+        // The object changes, so what was tried on it is out of date.
+        super::preview::close(world);
+    }
     let Some(data) = world.get_resource::<SculptingData>() else {
         return;
     };
@@ -424,6 +471,12 @@ fn begin(world: &mut World, title: &'static str, task: Task) {
     let started = Instant::now();
     let replaces = task.replaces();
     let texture = if replaces { new_texture(world) } else { None };
+    // A preview may have started from the object before its last rebuild.
+    let source = match &task {
+        Task::Tried(..) => super::preview::source(world).unwrap_or(mesh),
+        _ => mesh,
+    };
+    let mesh = source;
     // Every level may have to be worked out, whichever is shown.
     let faces = match &task {
         Task::Plain(Operation::Level(_)) => faces_of_a_new_level(&mesh),
@@ -481,38 +534,69 @@ pub(super) fn finish(world: &mut World) {
     complete(world, title, started, outcome);
 }
 
+/// Undo or redo the last step together with the paint.
+fn step(world: &mut World, redo: bool) {
+    let data = world.resource_mut::<SculptingData>().into_inner();
+    if let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) {
+        // Without such a step everything stays as it is.
+        let _ = pipeline.restore_history(mesh, redo);
+    }
+    #[cfg(feature = "mesh_painting")]
+    super::layout::follow(world);
+}
+
 fn complete(world: &mut World, title: &'static str, started: Instant, outcome: Outcome) {
-    let mut data = world.resource_mut::<SculptingData>();
-    let data = &mut *data;
-    let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
-        return;
-    };
     let installed = outcome.map_err(|e| e.to_string()).and_then(|made| {
-        let installed = pipeline.install(mesh, made.mesh);
-        installed.map_err(|e| e.to_string())?;
-        data.outcome = made
-            .outcome
-            .map(|text| (text, outcome::state(pipeline, mesh)));
-        #[cfg(feature = "mesh_painting")]
-        if let Some(carried) = made.carried {
-            data.layouts.arrive(carried, &mut data.height);
+        let tried = made.tried;
+        // This takes the place of the last rebuild, which started from the same object.
+        let again = tried && super::preview::is_again(world);
+        if again {
+            step(world, false);
         }
-        #[cfg(feature = "mesh_painting")]
-        if let Some((from, keep)) = made.baked {
-            let layout = mesh.uv_layout;
-            data.layouts.baked(layout, from, keep);
-            data.height.same_borders(from, layout);
+        let installed = install(world, made);
+        if installed.is_err() && again {
+            step(world, true);
         }
-        Ok(())
+        if installed.is_ok() && tried {
+            super::preview::close(world);
+        }
+        installed
     });
     match installed {
-        Ok(()) => info!(
-            "{title}: faces={}, elapsed_ms={}",
-            mesh.total_face_count(),
+        Ok(faces) => info!(
+            "{title}: faces={faces}, elapsed_ms={}",
             started.elapsed().as_millis()
         ),
         Err(message) => refuse(world, format!("{title} failed. {message}")),
     }
+}
+
+/// Make a new surface the object as one step of the history. Tells its faces.
+fn install(world: &mut World, made: Made) -> Result<usize, String> {
+    let data = world.resource_mut::<SculptingData>().into_inner();
+    let (Some(pipeline), Some(mesh)) = (&mut data.pipeline, &mut data.chunked_mesh) else {
+        return Err("Sculpt mode has ended.".into());
+    };
+    let installed = pipeline.install(mesh, made.mesh);
+    installed.map_err(|e| e.to_string())?;
+    let after = outcome::state(pipeline, mesh);
+    data.outcome = made.outcome.map(|text| (text, after));
+    data.before = made.source.map(|(mesh, reduces)| Before {
+        mesh,
+        reduces,
+        after,
+    });
+    #[cfg(feature = "mesh_painting")]
+    if let Some(carried) = made.carried {
+        data.layouts.arrive(carried, &mut data.height);
+    }
+    #[cfg(feature = "mesh_painting")]
+    if let Some((from, keep)) = made.baked {
+        let layout = mesh.uv_layout;
+        data.layouts.baked(layout, from, keep);
+        data.height.same_borders(from, layout);
+    }
+    Ok(mesh.total_face_count())
 }
 
 /// The object as described to the user interfaces; `None` outside sculpt mode.
@@ -534,6 +618,7 @@ fn describe_mesh(
             let now = outcome::state(data.pipeline.as_ref()?, mesh);
             (*state == now).then(|| text.clone())
         }),
+        preview: data.preview.as_ref().map(|preview| preview.info()),
         levels: SculptLevels {
             current: mesh.level() as u32 + 1,
             total: mesh.level_count() as u32,
@@ -562,8 +647,8 @@ pub(crate) fn mesh_message(world: &World) -> Option<BevyToUi> {
 }
 
 /// What the last description was made from: object, revision, detail level and number
-/// of levels, what is running, revision of the guides.
-type Described = (Option<Entity>, u64, [usize; 2], Option<String>, u64);
+/// of levels, what is running, revisions of the guides and of a preview.
+type Described = (Option<Entity>, u64, [usize; 2], Option<String>, [u64; 2]);
 
 /// Tell the user interfaces when the described object changed.
 pub(super) fn report_mesh(
@@ -580,7 +665,9 @@ pub(super) fn report_mesh(
     let levels = mesh.map_or([0; 2], |mesh| [mesh.level(), mesh.level_count()]);
     let (revision, guides) = (data.geometry_revision, data.guides.revision());
     let busy = data.busy().map(str::to_owned);
-    let key = Some((target, revision, levels, busy, guides));
+    let preview = data.preview.as_ref();
+    let preview = preview.map_or(data.preview_revision, |preview| preview.revision());
+    let key = Some((target, revision, levels, busy, [guides, preview]));
     if last.0 == key || state.current_stroke_id.is_some() {
         return;
     }

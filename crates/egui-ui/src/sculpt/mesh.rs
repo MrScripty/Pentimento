@@ -1,5 +1,5 @@
 //! The mesh that is sculpted: detail that strokes add, and rebuilding it.
-use super::{Sculpt, beside, distance_slider, with_action};
+use super::{Sculpt, beside, distance_slider, preview, with_action, with_action_unless};
 use crate::{
     asks::Asks,
     egui::Ui,
@@ -10,7 +10,8 @@ use crate::{
 };
 use pentimento_frontend_core::numbers::{Range, grouped};
 use pentimento_ipc::{
-    SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptOperation,
+    SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptMeshInfo, SculptOperation,
+    SculptRebuild,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,8 +74,7 @@ pub(super) fn show(
                 asks.sculpt_operation(SculptOperation::Subdivide);
             }
         }
-        let quads = mesh.is_some_and(|m| m.quads > 0);
-        ui.add_enabled_ui(free, |ui| rebuild(ui, sculpt, quads, asks));
+        ui.add_enabled_ui(free, |ui| rebuild(ui, sculpt, mesh, asks));
         if let Some(outcome) = mesh.and_then(|m| m.outcome.as_ref()) {
             notice(ui, outcome);
         }
@@ -122,7 +122,7 @@ fn detail(ui: &mut Ui, brush: &SculptBrushSettings, layered: bool, asks: &mut As
     }
 }
 
-fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
+fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, mesh: Option<&SculptMeshInfo>, asks: &mut Asks) {
     let range = Range::new(1000.0, 100_000_000.0, 1000.0).power(5.0);
     let faces = Slider::new("Faces", sculpt.faces, range)
         .hint("Rebuilds the mesh evenly and joins parts that overlap.");
@@ -132,7 +132,7 @@ fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
         let faces = sculpt.faces as u32;
         asks.sculpt_operation(SculptOperation::Remesh { faces });
     }
-    reduce(ui, sculpt, has_quads, asks);
+    reduce(ui, sculpt, mesh, asks);
     let sides = SIDES.map(|(side, label)| Entry::new(side, label));
     let side = sculpt.side;
     let (asked, mirror) = beside(ui, "Mirror", |ui, width| {
@@ -146,7 +146,9 @@ fn rebuild(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
     }
 }
 
-fn reduce(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
+fn reduce(ui: &mut Ui, sculpt: &mut Sculpt, mesh: Option<&SculptMeshInfo>, asks: &mut Asks) {
+    let has_quads = mesh.is_some_and(|m| m.quads > 0);
+    let previewed = preview::of(mesh, true);
     let quads = sculpt.into_quads.unwrap_or(has_quads);
     let about = "Joins the quads that are there. Edge loops and sharp edges stay, and flat areas lose most faces. An object of triangles is paired to quads first.";
     let kinds = [
@@ -165,7 +167,7 @@ fn reduce(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
     goal.by_distance = chosen.unwrap_or(goal.by_distance);
     let reduce = if goal.by_distance {
         let slider = distance_slider("Stay within", goal.distance);
-        let (asked, reduce) = with_action(ui, slider, "Reduce");
+        let (asked, reduce) = with_action_unless(ui, slider, "Reduce", previewed.is_some());
         goal.distance = asked.unwrap_or(goal.distance);
         reduce
     } else {
@@ -173,15 +175,23 @@ fn reduce(ui: &mut Ui, sculpt: &mut Sculpt, has_quads: bool, asks: &mut Asks) {
         let keep = Slider::new("Keep", sculpt.keep * 100.0, range)
             .unit("%")
             .hint("Removes faces where the shape needs them least.");
-        let (asked, reduce) = with_action(ui, keep, "Reduce");
+        let (asked, reduce) = with_action_unless(ui, keep, "Reduce", previewed.is_some());
         sculpt.keep = asked.map_or(sculpt.keep, |v| v / 100.0);
         reduce
     };
+    let ratio = sculpt.keep;
+    let deviation = goal.by_distance.then_some(goal.distance / 100.0);
     if reduce {
         asks.sculpt_operation(SculptOperation::Decimate {
-            ratio: sculpt.keep,
+            ratio,
             quads,
-            deviation: goal.by_distance.then_some(goal.distance / 100.0),
+            deviation,
         });
     }
+    let rebuild = SculptRebuild::Reduce {
+        ratio,
+        quads,
+        deviation,
+    };
+    preview::show(ui, previewed, rebuild, &mut sculpt.tried[1], asks);
 }

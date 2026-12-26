@@ -709,6 +709,13 @@ pub(super) fn apply_sculpt_event(
                     .display
                     .close(sculpt_state.target_entity, &mut commands);
                 session.guides.close(&mut commands);
+                if let Some(preview) = session.preview.take() {
+                    preview.close(&mut commands);
+                    outbound.send(BevyToUi::Error {
+                        code: "sculpt_preview_cancelled".into(),
+                        message: super::preview::NOT_APPLIED.into(),
+                    });
+                }
                 if let Some(target) = sculpt_state.target_entity {
                     session.guides.store(target, &mut commands);
                 }
@@ -742,6 +749,15 @@ pub(super) fn apply_sculpt_event(
             } => {
                 // An operation in progress replaces the surface when it ends.
                 if sculpting_data.busy().is_some() {
+                    continue;
+                }
+                // A preview hides the surface, so only guides can be drawn on it.
+                if sculpting_data.preview.is_some() && !sculpting_data.guides.is_drawing() {
+                    outbound.send(BevyToUi::Error {
+                        code: "sculpt_preview".into(),
+                        message: "Apply the preview or go back to the original before sculpting."
+                            .into(),
+                    });
                     continue;
                 }
                 sculpt_state.current_stroke_id = Some(*stroke_id);
@@ -848,6 +864,13 @@ pub(super) fn apply_sculpt_event(
                         let redo = matches!(event, SculptEvent::Redo);
                         sculpting_data.guides.restore(redo);
                     }
+                    continue;
+                }
+                // What is seen goes first: this ends the preview and nothing else.
+                if let Some(preview) = sculpting_data.preview.take() {
+                    sculpting_data.preview_revision = preview.revision() + 1;
+                    sculpting_data.display.cover(false, &mut commands);
+                    preview.close(&mut commands);
                     continue;
                 }
                 let SculptingData {

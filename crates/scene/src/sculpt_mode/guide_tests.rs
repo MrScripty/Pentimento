@@ -14,7 +14,7 @@ use sculpting::validate_sculpt_surface;
 
 /// A ball of radius 1 seen from the front, with pointer input, operations and what
 /// follows them.
-fn guide_app() -> (App, Entity) {
+pub(super) fn guide_app() -> (App, Entity) {
     let (mut app, window) = batched_input_app();
     app.init_resource::<ButtonInput<KeyCode>>();
     app.init_resource::<Assets<GizmoAsset>>();
@@ -31,12 +31,12 @@ fn guide_app() -> (App, Entity) {
     (app, window)
 }
 
-fn flow(app: &mut App, command: SculptFlowCommand) {
+pub(super) fn flow(app: &mut App, command: SculptFlowCommand) {
     apply_sculpt_command(app.world_mut(), &SculptCommand::Flow { command });
     app.update();
 }
 
-fn drag(app: &mut App, window: Entity, path: &[[f32; 2]]) {
+pub(super) fn drag(app: &mut App, window: Entity, path: &[[f32; 2]]) {
     let mut events = vec![pointer_move(window, path[0][0], path[0][1])];
     events.push(pointer_button(window, true));
     events.extend(path[1..].iter().map(|[x, y]| pointer_move(window, *x, *y)));

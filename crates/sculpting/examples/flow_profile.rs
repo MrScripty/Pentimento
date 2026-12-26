@@ -5,6 +5,7 @@
 //! below. The picture shows the new faces. The settings are read from the environment:
 //! `CURVATURE`, `ADAPT`, `LARGEST`, `EDGES`, `SHARP` and `DEVIATION`. With `KEEP`, a share, or
 //! `TO`, a distance, the result is reduced again; with 0 faces wanted the shape itself is.
+//! `PLAN=1` tells how long previews take while settings change.
 #[cfg(not(feature = "bevy"))]
 fn main() {
     eprintln!("Run with --features bevy");
@@ -19,8 +20,8 @@ fn main() {
 mod bench {
     use bevy::prelude::*;
     use sculpting::{
-        Cancel, ChunkedMesh, FlowSettings, GuideCurve, Operation, Original, ReduceSettings,
-        SurfaceMesh, flow_from, reduce_from,
+        Cancel, ChunkedMesh, FlowSettings, GuideCurve, Operation, Original, Planner, Rebuild,
+        ReduceSettings, SurfaceMesh, flow_from, reduce_from,
     };
     use std::collections::HashMap;
     use std::time::Instant;
@@ -201,6 +202,9 @@ mod bench {
             deviation: Some(value("DEVIATION", 0.0)).filter(|share| *share > 0.0),
             ..Default::default()
         };
+        if value("PLAN", 0.0) > 0.0 {
+            return plan(&mesh, settings, &guides);
+        }
         let before = mesh.total_face_count();
         let start = Instant::now();
         let original = Original::of(&mesh).unwrap();
@@ -286,6 +290,69 @@ mod bench {
         );
         if let Some(path) = arguments.get(3) {
             picture(path, &result, &polygons.faces);
+        }
+    }
+
+    /// How long previews of changing settings take.
+    fn plan(mesh: &ChunkedMesh, settings: FlowSettings, guides: &[GuideCurve]) {
+        let cancel = Cancel::default();
+        let start = Instant::now();
+        let mut planner = Planner::new(mesh, &cancel).unwrap();
+        let faces = mesh.total_face_count();
+        println!(
+            "{faces} triangles prepared in {} ms",
+            start.elapsed().as_millis()
+        );
+        let mut run = |name: String, rebuild: Rebuild| {
+            let start = Instant::now();
+            let draft = planner.draft(&rebuild, &cancel);
+            let rough = start.elapsed().as_millis();
+            let count = |mesh: &ChunkedMesh| mesh.total_face_count() - mesh.quad_count();
+            let faces = match draft {
+                Ok(Some(draft)) => count(&draft.mesh).to_string(),
+                Ok(None) => "-".into(),
+                Err(error) => error.to_string(),
+            };
+            let start = Instant::now();
+            let made = planner.finished(&rebuild, &cancel);
+            let whole = start.elapsed().as_millis();
+            let made = made.map(|made| count(&made.mesh));
+            println!("{name}: rough {rough} ms ({faces}), finished {whole} ms ({made:?})");
+        };
+        for faces in [5000, 5000, 6000, 20_000, 20_000, 25_000, 100_000] {
+            let own = FlowSettings { faces, ..settings };
+            run(
+                format!("{faces} quads"),
+                Rebuild::Flow(own, guides.to_vec()),
+            );
+        }
+        for adapt in [0.5, 1.0] {
+            let own = FlowSettings {
+                adapt,
+                faces: 20_000,
+                ..settings
+            };
+            run(
+                format!("20000 quads, adapt {adapt}"),
+                Rebuild::Flow(own, guides.to_vec()),
+            );
+        }
+        for (keep, quads) in [
+            (0.5, true),
+            (0.2, true),
+            (0.05, true),
+            (0.3, true),
+            (0.2, false),
+        ] {
+            let own = ReduceSettings {
+                keep,
+                deviation: None,
+                quads,
+            };
+            run(
+                format!("reduced to {keep}, quads {quads}"),
+                Rebuild::Reduce(own),
+            );
         }
     }
 
