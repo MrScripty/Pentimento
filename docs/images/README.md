@@ -6,7 +6,7 @@
 | --- | --- |
 | `octopus.jpg` | The picture in the Materials part of the README: the reef rendered by Pentimento at 2560 × 1600 as a linear .exr file on 2026-12-25, graded in Crispen and reduced to 1920 × 1200. |
 | `painting.jpg` | The picture at the top of the README: an unretouched screenshot of the native CEF editor in the Paint workspace, 1920 × 1080, taken on 2026-12-25 with the same scene: 30 objects and 6.4 million triangles. |
-| `social.jpg` | The link preview of the repository, 1280 × 640, made from earlier concept art of the same reef, whose light and water were drawn by a separate preview renderer. It is set by hand under Settings, General, Social preview. |
+| `social.jpg` | The link preview of the repository, 1280 × 640, made from `octopus.jpg`. It is set by hand under Settings, General, Social preview. |
 
 ## Continuous integration capture
 
