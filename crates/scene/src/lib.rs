@@ -1,30 +1,38 @@
 //! Shared scene setup for Pentimento
 //!
 //! This crate provides the common 3D scene setup used by both
-//! the native Bevy app and the WASM Tauri build.
+//! the native Bevy app and the standalone and Electron WASM builds.
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
 use pentimento_ipc::BevyToUi;
 
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 use bevy::camera::Exposure;
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 use bevy::light::Atmosphere;
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 use bevy::light::AtmosphereEnvironmentMapLight;
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 use bevy::pbr::AtmosphereSettings;
 
 mod add_object;
 mod ambient_occlusion;
+pub mod animation;
 mod asset_changes;
 #[cfg(all(test, feature = "mesh_painting"))]
 mod asset_changes_tests;
-#[cfg(any(feature = "mesh_editing", feature = "sculpting"))]
 mod background;
 mod brush_presets;
 mod brush_ui;
+#[cfg(feature = "mesh_editing")]
+mod object_edit;
+#[cfg(any(test, all(feature = "agent", not(target_arch = "wasm32"))))]
+mod offscreen;
+#[cfg(feature = "mesh_editing")]
+mod ui_commands;
+#[cfg(feature = "mesh_editing")]
+pub use ui_commands::dispatch_ui_commands;
 mod camera;
 mod canvas_plane;
 mod depth_view;
@@ -32,16 +40,29 @@ mod direct_uv_tool;
 #[cfg(all(test, feature = "mesh_painting"))]
 mod direct_uv_tool_tests;
 mod edit_mode;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(
+    feature = "mesh_editing",
+    feature = "sculpting",
+    feature = "atmosphere"
+))]
+mod editable;
 mod export;
+pub use export::glb_bytes;
+#[cfg(feature = "atmosphere")]
+pub use export::tracer::OfflineRender;
+#[cfg(feature = "atmosphere")]
+pub use look::{PictureRender, use_panorama_bytes, use_slide_bytes};
 mod file_chooser;
 mod frontend_input;
 mod gizmo;
 #[cfg(feature = "selection")]
 mod gizmo_raycast;
 mod graphics_limits;
-#[cfg(not(target_arch = "wasm32"))]
 mod import;
+mod texture_sampling;
+pub use import::{
+    ImportPlacement, import_model_bytes, import_model_files, import_model_files_with_placement,
+};
 mod lighting;
 #[cfg(feature = "mesh_painting")]
 mod live_gpu;
@@ -77,6 +98,7 @@ mod outline;
 #[cfg(feature = "mesh_painting")]
 mod paint_cursor;
 mod paint_export;
+pub use paint_export::{PaintImage, paint_images};
 mod paint_mode;
 #[cfg(feature = "mesh_painting")]
 mod paint_receivers;
@@ -132,6 +154,8 @@ pub use depth_view::{
     DepthViewSettings,
 };
 pub use edit_mode::{EditModeEvent, EditModePlugin, EditModeState};
+#[cfg(not(target_arch = "wasm32"))]
+pub use export::ExportConfirmation;
 pub use frontend_input::{
     FrontendInputBlockState, FrontendSceneKeyboardInput, FrontendScenePointerInput,
     FrontendUiLayout, NativeCanvasHistoryInput, NativeSceneHistoryOwner, touch_pressure,
@@ -139,7 +163,7 @@ pub use frontend_input::{
 pub use gizmo::{GizmoPlugin, GizmoState};
 #[cfg(feature = "selection")]
 pub use gizmo_raycast::{GizmoGeometry, GizmoHandle};
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 pub use lighting::AtmosphereState;
 pub use lighting::{LightingPlugin, SceneLighting, SunLight};
 #[cfg(feature = "atmosphere")]
@@ -163,9 +187,14 @@ pub use paint_mode::{PaintEvent, PaintMode, PaintModePlugin, StrokeIdGenerator, 
 pub use paint_tools::PaintTools;
 pub use painting_system::{CanvasTexture, PaintingResource, PaintingSystemPlugin};
 pub use pixel_coverage::{PixelCoveragePlugin, PixelCoverageState, estimate_pixel_coverage_cpu};
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub use project::agent;
+#[cfg(not(target_arch = "wasm32"))]
+pub use project::{DesktopOpen, DesktopProjectPlugin};
 pub use project::{
-    ProjectState as ProjectOwner, finish_project_operation, project_file_as_json,
-    project_generation,
+    ProjectRevision, ProjectState as ProjectOwner, finish_project_operation, open_project_bytes,
+    project_bytes, project_file_as_json, project_generation, project_has_unsaved_changes,
+    project_revision, project_snapshot,
 };
 pub use projection_mode::{
     ProjectionEvent, ProjectionMode, ProjectionModePlugin, ProjectionTarget,
@@ -229,7 +258,8 @@ impl Plugin for ScenePlugin {
         app.add_plugins(start);
 
         #[cfg(feature = "mesh_editing")]
-        app.add_plugins(MeshEditModePlugin);
+        app.add_plugins(MeshEditModePlugin)
+            .add_systems(Last, object_edit::publish);
 
         #[cfg(feature = "mesh_painting")]
         {
@@ -285,7 +315,7 @@ fn start(app: &mut App) {
     app.add_systems(Startup, setup_scene);
 
     // The sky belongs to the camera of the scene and needs the air of the lighting.
-    #[cfg(feature = "atmosphere")]
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
     app.add_systems(
         Startup,
         setup_atmosphere
@@ -390,7 +420,7 @@ fn setup_scene(
 }
 
 /// Add atmosphere components to the main camera (atmosphere feature only)
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 fn setup_atmosphere(
     mut commands: Commands,
     camera_query: Query<Entity, With<MainCamera>>,

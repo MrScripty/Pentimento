@@ -13,14 +13,17 @@ const PART: usize = 1 << 14;
 /// Turn values into lines of text on all processors, in order.
 fn lines<T: Sync>(
     values: &[T],
-    line: impl Fn(&T, &mut String) + Sync,
+    line: impl Fn(usize, &T, &mut String) + Sync,
     file: &mut impl Write,
 ) -> std::io::Result<()> {
     let written: Vec<String> = values
         .par_chunks(PART)
-        .map(|part| {
+        .enumerate()
+        .map(|(group, part)| {
             let mut text = String::with_capacity(part.len() * 32);
-            part.iter().for_each(|value| line(value, &mut text));
+            part.iter()
+                .enumerate()
+                .for_each(|(i, value)| line(group * PART + i, value, &mut text));
             text
         })
         .collect();
@@ -91,8 +94,8 @@ impl Map {
         let scaled = self.factor.map(|factor| {
             std::array::from_fn::<u8, 256, _>(|v| match picture.srgb {
                 true => {
-                    let light = Srgba::gamma_function(v as f32 / 255.0) * factor;
-                    (Srgba::gamma_function_inverse(light) * 255.0).round() as u8
+                    let light = painting::srgb::srgb_to_linear(v as u8) * factor;
+                    painting::srgb::linear_to_srgb(light)
                 }
                 false => (v as f32 * factor).round() as u8,
             })
@@ -155,7 +158,12 @@ fn describe(index: usize, look: &Look, names: &[(&str, String)]) -> String {
     text
 }
 
-pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), String> {
+pub(super) fn write(
+    scene: &Scene,
+    path: &Path,
+    replace: bool,
+    confirmation: Option<&super::ExportConfirmation>,
+) -> Result<Vec<PathBuf>, super::PublicationError> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let library = path.with_extension("mtl");
     let mut images: Vec<(PathBuf, Map)> = Vec::new();
@@ -169,21 +177,22 @@ pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), Str
         }
         materials += &describe(i, look, &names);
     }
-    // Look at every name before anything is written.
-    let files = images.iter().map(|(path, _)| path).chain([&library]);
-    if let Some(path) = files.filter(|_| !replace).find(|path| path.exists()) {
-        return Err(super::taken(path));
-    }
-    images.par_iter().try_for_each(|(path, map)| {
-        let picture = &scene.pictures[map.picture];
-        let pixels = map.pixels(picture);
-        let png = picture.png(pixels.as_deref().unwrap_or(&picture.rgba))?;
-        super::write_file(path, replace, |file| file.write_all(&png))
-    })?;
-    super::write_file(&library, replace, |file| {
-        file.write_all(materials.as_bytes())
-    })?;
-    super::write_file(path, replace, |file| {
+    let files = images
+        .iter()
+        .map(|(path, _)| path.clone())
+        .chain([library.clone()]);
+    let batch = super::publication::Batch::prepare(path, files, replace, confirmation)?;
+    images
+        .par_iter()
+        .enumerate()
+        .try_for_each(|(index, (_, map))| {
+            let picture = &scene.pictures[map.picture];
+            let pixels = map.pixels(picture);
+            let png = picture.png(pixels.as_deref().unwrap_or(&picture.rgba))?;
+            batch.write(index, |file| file.write_all(&png))
+        })?;
+    batch.write(images.len(), |file| file.write_all(materials.as_bytes()))?;
+    batch.write(images.len() + 1, |file| {
         let library = library.file_name().unwrap_or_default().to_string_lossy();
         writeln!(file, "# Pentimento\nmtllib {library}")?;
         // Vertices are numbered over the whole file.
@@ -193,23 +202,30 @@ pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), Str
             let affine = piece.place.compute_affine();
             let normals = affine.matrix3.inverse().transpose();
             let mirrored = affine.matrix3.determinant() < 0.0;
-            let place = |p: &[f32; 3], text: &mut String| {
+            let place = |i: usize, p: &[f32; 3], text: &mut String| {
                 let p = affine.transform_point3((*p).into());
-                let _ = writeln!(text, "v {} {} {}", p.x, p.y, p.z);
+                let _ = write!(text, "v {} {} {}", p.x, p.y, p.z);
+                if let Some([r, g, b, a]) = piece.colors.get(i) {
+                    let _ = write!(text, " {r} {g} {b}");
+                    if *a != 1. {
+                        let _ = write!(text, " {a}");
+                    }
+                }
+                text.push('\n');
             };
             lines(&piece.positions, place, file)?;
-            let turn = |n: &[f32; 3], text: &mut String| {
+            let turn = |_: usize, n: &[f32; 3], text: &mut String| {
                 let n = (normals * Vec3A::from(*n)).normalize_or_zero();
                 let _ = writeln!(text, "vn {:.5} {:.5} {:.5}", n.x, n.y, n.z);
             };
             lines(&piece.normals, turn, file)?;
-            let uv = |uv: &[f32; 2], text: &mut String| {
+            let uv = |_: usize, uv: &[f32; 2], text: &mut String| {
                 let _ = writeln!(text, "vt {} {}", uv[0], 1.0 - uv[1]);
             };
             lines(&piece.uvs, uv, file)?;
             writeln!(file, "usemtl material{}", piece.material)?;
             let textured = !piece.uvs.is_empty();
-            let face = |t: &[u32; 3], text: &mut String| {
+            let face = |_: usize, t: &[u32; 3], text: &mut String| {
                 let [a, b, c] = *t;
                 let t = if mirrored { [a, c, b] } else { [a, b, c] };
                 text.push('f');
@@ -227,5 +243,6 @@ pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), Str
             first_uv += piece.uvs.len() as u64;
         }
         Ok(())
-    })
+    })?;
+    Ok(batch.publish()?)
 }

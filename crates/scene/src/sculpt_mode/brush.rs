@@ -516,19 +516,24 @@ pub(crate) fn apply_sculpt_command(world: &mut World, command: &SculptCommand) {
         }
     }
     update_pipeline(world, configure_brush);
+    if matches!(command, SculptCommand::SetRadius { .. })
+        && std::env::var_os("PENTIMENTO_NATIVE_DIAGNOSTICS").is_some()
+    {
+        let radius = world.resource::<SculptState>().brush_radius;
+        let configured = world
+            .get_resource::<SculptingData>()
+            .and_then(|data| data.pipeline.as_ref())
+            .map(|pipeline| pipeline.brush_preset().radius);
+        info!("Sculpt radius accepted: value={radius} pipeline={configured:?}");
+    }
 }
 
 /// Tool letters, [ ] for the radius, and Page Up and Page Down for the detail level
 /// while sculpting.
 pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
-    let Some(state) = world.get_resource::<SculptState>().filter(|s| s.active) else {
+    if crate::frontend_input::native_scene_managed(world) {
         return;
-    };
-    // A running stroke keeps its own settings; these are for the next one.
-    let (radius, free) = (
-        state.brush_radius,
-        state.adjust_mode == BrushAdjustMode::None,
-    );
+    }
     let blocked = world.get_resource::<crate::FrontendInputBlockState>();
     let blocked = blocked.is_some_and(|blocks| blocks.blocks_keyboard());
     let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
@@ -542,10 +547,24 @@ pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
     ]
     .into_iter()
     .any(|either| super::input::held(keys, either));
-    if blocked || modified || !free {
+    if blocked || modified {
         return;
     }
-    let command = keys.get_just_pressed().find_map(|key| match key {
+    let command = keys
+        .get_just_pressed()
+        .find_map(|&key| shortcut(world, key));
+    if let Some(command) = command {
+        apply_sculpt_command(world, &command);
+    }
+}
+
+pub(super) fn shortcut(world: &World, key: KeyCode) -> Option<SculptCommand> {
+    // A running stroke keeps its own settings. These are for the next one.
+    let state = world
+        .get_resource::<SculptState>()
+        .filter(|s| s.active && s.adjust_mode == BrushAdjustMode::None)?;
+    let radius = state.brush_radius;
+    match key {
         KeyCode::BracketLeft => Some(SculptCommand::SetRadius {
             radius: radius / 1.15,
         }),
@@ -554,10 +573,7 @@ pub(super) fn handle_sculpt_shortcuts(world: &mut World) {
         }),
         KeyCode::PageUp => super::operations::next_level(world, true),
         KeyCode::PageDown => super::operations::next_level(world, false),
-        key => shortcut_tool(*key).map(|tool| SculptCommand::SetTool { tool }),
-    });
-    if let Some(command) = command {
-        apply_sculpt_command(world, &command);
+        key => shortcut_tool(key).map(|tool| SculptCommand::SetTool { tool }),
     }
 }
 

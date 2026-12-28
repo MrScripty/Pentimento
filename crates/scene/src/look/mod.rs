@@ -3,18 +3,26 @@
 //! What the user sets is kept in [`SceneLook`] and in [`SceneLight`] components, which
 //! the project saves. Systems bring the renderer up to date when they change.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod area_shadows;
+mod bounce;
 mod commands;
 mod copies;
 mod document;
+mod encoding;
 pub(crate) mod environment;
 pub(crate) mod history;
+pub(crate) mod illumination;
 mod keys;
 mod light_pattern;
 mod lights;
 mod medium;
 mod picture;
+pub use picture::PictureRender;
+mod shaders;
+pub(crate) use encoding::{exr_file, png_file};
 mod reflections;
+#[cfg(not(target_arch = "wasm32"))]
 mod rehearsal;
 #[cfg(feature = "mesh_painting")]
 mod scattering;
@@ -24,6 +32,9 @@ mod surroundings;
 mod tests;
 mod turntable;
 mod view;
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use {medium::Numbers as MediumNumbers, surroundings::WHITE, view::exact_colors};
 
 use crate::Ground;
 use bevy::prelude::*;
@@ -36,7 +47,26 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub use commands::remove_objects;
-pub(crate) use commands::{dispatch, set_shading, set_sky};
+pub(crate) use commands::{dispatch, set_render, set_shading, set_sky};
+
+/// Embed a panorama supplied by the caller. No file-system access is needed.
+pub fn use_panorama_bytes(world: &mut World, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let light = Environment::read(bytes)?;
+    commands::use_panorama(
+        world,
+        Panorama {
+            name: name.to_owned(),
+            light,
+        },
+    );
+    Ok(())
+}
+
+/// Replace the image projected by a spot or directional light.
+pub fn use_slide_bytes(world: &mut World, id: u32, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let slide = light_pattern::Slide::decode(name.to_owned(), bytes)?;
+    commands::use_slide(world, id, slide)
+}
 pub use copies::duplicate as duplicate_objects;
 pub(crate) use document::{LookDocument, capture, install};
 #[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
@@ -45,6 +75,8 @@ pub(crate) use history::bake_is_next;
 pub(crate) use history::{Change, Subject, record};
 #[cfg(feature = "sculpting")]
 pub(crate) use history::{redo, undo};
+#[cfg(feature = "sculpting")]
+pub(crate) use keys::object_key;
 pub(crate) use lights::{SceneLight, pick as pick_light};
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 pub(crate) use scattering::ScatteringPlugin;
@@ -56,11 +88,17 @@ impl Plugin for LookPlugin {
         app.init_resource::<SceneLook>()
             .init_resource::<history::SceneHistory>()
             .add_plugins((
+                #[cfg(not(target_arch = "wasm32"))]
                 area_shadows::AreaShadowsPlugin,
+                bounce::BouncePlugin,
                 commands::StatePlugin,
+                crate::animation::timeline::TimelinePlugin,
                 keys::KeysPlugin,
+                #[cfg(not(target_arch = "wasm32"))]
                 light_pattern::LightPatternPlugin,
+                light_pattern::packed::PackedPlugin,
                 lights::LightsPlugin,
+                #[cfg(not(target_arch = "wasm32"))]
                 medium::MediumPlugin,
                 picture::PicturePlugin,
                 surroundings::SurroundingsPlugin,
@@ -92,6 +130,8 @@ pub(crate) struct SceneLook {
     pub surroundings: Surroundings,
     pub panorama: Option<Arc<Panorama>>,
     pub view: ViewSettings,
+    pub render: pentimento_ipc::RenderProfile,
+    pub bounce: pentimento_ipc::BounceSettings,
     /// Water or air between the camera and the objects.
     pub medium: Option<Medium>,
     /// The next click sets the distance that is in focus.
@@ -105,6 +145,8 @@ pub(crate) struct LookSettings {
     surroundings: Surroundings,
     panorama: Option<Arc<Panorama>>,
     view: ViewSettings,
+    render: pentimento_ipc::RenderProfile,
+    bounce: pentimento_ipc::BounceSettings,
     medium: Option<Medium>,
     sky: LightingSettings,
     shading: AmbientOcclusionSettings,
@@ -119,6 +161,8 @@ impl LookSettings {
             surroundings: look.surroundings.clone(),
             panorama: look.panorama.clone(),
             view: look.view.clone(),
+            render: look.render,
+            bounce: look.bounce,
             medium: look.medium.clone(),
             sky: sky.map(|s| s.settings.clone()).unwrap_or_default(),
             shading: shading.map(|s| s.settings.clone()).unwrap_or_default(),
@@ -130,6 +174,8 @@ impl LookSettings {
         look.surroundings = self.surroundings;
         look.panorama = self.panorama;
         look.view = self.view;
+        look.render = self.render;
+        look.bounce = self.bounce;
         look.medium = self.medium;
         if let Some(mut sky) = world.get_resource_mut::<crate::SceneLighting>()
             && sky.settings != self.sky

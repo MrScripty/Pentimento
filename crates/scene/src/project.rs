@@ -18,16 +18,39 @@ use std::{
     collections::HashSet,
     io::Read,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "project_desktop.rs"]
+mod desktop;
+#[cfg(not(target_arch = "wasm32"))]
+pub use desktop::{DesktopOpen, DesktopProjectPlugin};
+
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+#[path = "agent/mod.rs"]
+pub mod agent;
+
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+#[path = "project_output.rs"]
+mod output;
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+#[path = "project_sequence.rs"]
+mod sequence;
+
+#[path = "project_revision.rs"]
+mod revision;
+#[path = "project_workspace.rs"]
+mod workspace;
+pub use revision::{ProjectRevision, project_has_unsaved_changes, project_revision};
 
 /// The newest version that this editor reads.
 const VERSION: u32 = 5;
 /// From this version on, a file may leave out what follows from the recipe of a layer.
 /// Files that leave out nothing keep the number before, so that older editors open them.
 const RECIPES: u32 = 5;
-const MOST_OBJECTS: usize = 256;
 
-/// What a project may hold in total.
+/// Aggregate budgets for the original text formats.
 struct Limits {
     /// Texels of four channels, which numbers of other planes count towards.
     pixels: usize,
@@ -48,13 +71,6 @@ const TEXT_LIMITS: Limits = Limits {
     records: 1_000_000,
     image_bytes: 32 * 1024 * 1024,
 };
-const LIMITS: Limits = Limits {
-    // As much as the layers of four objects can hold.
-    pixels: 1 << 30,
-    // Unpacking a file has made sure already that its geometry fits into memory.
-    records: usize::MAX,
-    image_bytes: 2 << 30,
-};
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct ProjectObjectId(pub u64);
 #[derive(Resource, Default)]
@@ -62,6 +78,7 @@ pub struct ProjectState {
     path: Option<PathBuf>,
     /// Contents of the file at `path` that belong to this document.
     owned: Option<FileIdentity>,
+    saved_revision: Option<ProjectRevision>,
     running: Option<Running>,
     waiting: Option<WaitingSave>,
     next_object_id: u64,
@@ -74,39 +91,61 @@ struct WaitingSave {
     path: String,
     /// Whether the user agreed to replace the file at `path`.
     replace: bool,
-    since: std::time::Instant,
+    since: web_time::Instant,
 }
 const LONGEST_SAVE_WAIT: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 /// A save or open that continues on its own thread.
 struct Running {
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    sequence: Option<Arc<sequence::Monitor>>,
     operation: &'static str,
     task: std::sync::Mutex<std::sync::mpsc::Receiver<Finished>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+        if let Some(sequence) = &self.sequence {
+            sequence.cancel();
+        }
+        // A worker never waits on the scene. Joining at teardown keeps the
+        // process alive until publication or cleanup has finished.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 enum Finished {
     Saved {
+        revision: ProjectRevision,
         path: PathBuf,
         file: Result<FileIdentity, String>,
         assigned: Vec<(Entity, u64)>,
         next_object_id: u64,
     },
     Opened {
+        replacing: Option<ProjectRevision>,
         path: PathBuf,
         project: Result<(Box<PreparedProject>, FileIdentity), String>,
     },
     /// Other file work, which brings along how to use its result.
+    #[cfg(not(target_arch = "wasm32"))]
     Other {
         operation: &'static str,
         result: Result<Apply, String>,
     },
 }
 /// Changes the scene after file work, and returns what to tell the user.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) type Apply = Box<dyn FnOnce(&mut World) -> Result<String, String> + Send>;
 impl Finished {
     fn operation(&self) -> &'static str {
         match self {
             Self::Saved { .. } => "Save",
             Self::Opened { .. } => "Open",
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Other { operation, .. } => operation,
         }
     }
@@ -140,8 +179,10 @@ struct ProjectDocument {
     next_plane_id: u32,
     next_mesh_id: u32,
     next_stroke_id: u64,
-    object_counter: u32,
-    objects: Vec<ObjectDocument>,
+    object_counter: u64,
+    /// Revisions share unedited objects, including their mesh, animation and paint.
+    /// Serde writes each object by value so no process-local identity reaches disk.
+    objects: Vec<Arc<ObjectDocument>>,
     /// Images that the materials of objects refer to by number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     textures: Vec<ImageDocument>,
@@ -166,7 +207,7 @@ struct MeshBrushDocument {
     color: [f32; 4],
     blend: BlendMode,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ViewDocument {
     target: [f32; 3],
@@ -252,7 +293,11 @@ struct ObjectDocument {
     hidden: bool,
     /// Absent if the mesh follows from `surface`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mesh: Option<MeshDocument>,
+    // A move, rename or brush change must not copy untouched vertex, rig
+    // or paint data. These owners serialize to the original value format.
+    mesh: Option<Arc<MeshDocument>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    animation: Option<Arc<crate::animation::Animation>>,
     material: MaterialDocument,
     canvas: Option<CanvasDocument>,
     projection: Option<ProjectionDocument>,
@@ -260,7 +305,7 @@ struct ObjectDocument {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_uv: Option<crate::project_uv::DirectUvDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    uv_layers: Option<painting::uv_layers::UvLayersDocument>,
+    uv_layers: Option<Arc<UvLayersDocument>>,
     /// The sculpted surface in versions 1 to 3.
     #[cfg(feature = "sculpting")]
     #[serde(default, skip_serializing)]
@@ -305,7 +350,7 @@ impl<'de> Deserialize<'de> for SurfaceDocument {
 impl ObjectDocument {
     fn has_uv0(&self) -> bool {
         // The mesh of a sculpted surface always has texture coordinates.
-        self.mesh.as_ref().is_none_or(MeshDocument::has_uv0)
+        self.mesh.as_deref().is_none_or(MeshDocument::has_uv0)
     }
     fn vertex_count(&self) -> usize {
         #[cfg(feature = "sculpting")]
@@ -335,7 +380,7 @@ impl StorageDocument {
     }
     fn validate(&self) -> Result<(), String> {
         if match *self {
-            Self::Uv(w, h) => w == 0 || h == 0 || w.max(h) > painting::MAX_CANVAS_SIZE,
+            Self::Uv(w, h) => !painting::valid_extent(w, h),
             Self::Ptex(r) => r == 0 || r > 64,
         } {
             Err("Invalid project mesh paint storage".into())
@@ -358,8 +403,7 @@ struct CanvasDocument {
 #[serde(deny_unknown_fields)]
 struct ProjectionDocument {
     resolution: (u32, u32),
-    #[serde(with = "painting::pixel_codec::keyed")]
-    layers: Vec<(u32, Vec<[f32; 4]>)>,
+    layers: Vec<crate::projection_painting::ProjectionLayer>,
 }
 struct PreparedObject {
     document: ObjectDocument,
@@ -475,6 +519,15 @@ fn document_entities(world: &mut World) -> Vec<Entity> {
         })
         .collect()
 }
+fn storage_version(objects: &[Arc<ObjectDocument>]) -> u32 {
+    let mut layers = objects.iter().filter_map(|o| o.uv_layers.as_deref());
+    if layers.any(UvLayersDocument::is_unfinished) {
+        RECIPES
+    } else {
+        RECIPES - 1
+    }
+}
+
 fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), String> {
     #[cfg(feature = "mesh_painting")]
     if world
@@ -486,7 +539,16 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
     idle(world)?;
     #[cfg(feature = "mesh_editing")]
     crate::mesh_edit::prepare_save(world)?;
-    let entities = document_entities(world);
+    // Adding a selection outline or bounds can move an entity between tables.
+    // Capture in persistent ID order, then stable entity index order for new
+    // objects, before assigning IDs and numbering shared texture entries.
+    let mut entities = document_entities(world);
+    entities.sort_unstable_by_key(|e| {
+        (
+            world.get::<ProjectObjectId>(*e).map_or(u64::MAX, |id| id.0),
+            e.index_u32(),
+        )
+    });
     let mesh_brush = capture_mesh_brush(world);
     #[cfg(feature = "atmosphere")]
     let look = crate::look::capture(world);
@@ -499,9 +561,6 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         .collect();
     if cameras.len() > 1 {
         return Err("Project v1 supports one main orbit camera".into());
-    }
-    if entities.len() > MOST_OBJECTS {
-        return Err("Project object limit exceeded (256)".into());
     }
     let painting = world
         .get_resource::<PaintingResource>()
@@ -689,7 +748,8 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             .map(|p| (p.mesh_id, StorageDocument::capture(p.storage_mode)));
         #[cfg(not(feature = "mesh_painting"))]
         let paintable = None;
-        objects.push(ObjectDocument {
+        objects.push(Arc::new(ObjectDocument {
+            animation: world.get(entity).cloned().map(Arc::new),
             id,
             name: world.get::<Name>(entity).map(|v| v.as_str().to_string()),
             selectable,
@@ -699,13 +759,13 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
             hidden: world
                 .get::<Visibility>(entity)
                 .is_some_and(|v| *v == Visibility::Hidden),
-            mesh,
+            mesh: mesh.map(Arc::new),
             material: MaterialDocument::capture(&material, images, &mut textures)?,
             canvas,
             projection,
             paintable,
             mesh_uv,
-            uv_layers,
+            uv_layers: uv_layers.map(Arc::new),
             #[cfg(feature = "sculpting")]
             sculpt: None,
             #[cfg(feature = "sculpting")]
@@ -725,7 +785,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
                 .map(|own| (*own.graph).clone()),
             #[cfg(not(feature = "mesh_painting"))]
             material_graph: None,
-        });
+        }));
     }
     objects.sort_by_key(|o| o.id);
     let next_plane = world
@@ -760,14 +820,10 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
         .map(|s| (crate::sculpt_mode::sculpt_snapshot(s), s.brush_autosmooth));
     #[cfg(not(feature = "sculpting"))]
     let sculpt_brush = None;
-    let mut layers = objects.iter().filter_map(|o| o.uv_layers.as_ref());
-    let leaves_out = layers.any(UvLayersDocument::is_unfinished);
+    let version = storage_version(&objects);
     let document = ProjectDocument {
         format: "pentimento-project".into(),
-        version: match leaves_out {
-            true => RECIPES,
-            false => RECIPES - 1,
-        },
+        version,
         next_object_id: next,
         next_plane_id: next_plane,
         next_mesh_id: next_mesh,
@@ -781,7 +837,7 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
                     o.selectable
                         .as_ref()
                         .and_then(|s| s.strip_prefix("object_"))
-                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
                 })
                 .max()
                 .unwrap_or(0),
@@ -860,8 +916,51 @@ pub(crate) fn validate_ambient_occlusion(
         .ok_or("Invalid project ambient occlusion".into())
 }
 
+/// Apply the same invariant before an edit is committed or a document is opened.
+/// Check the quaternion before asking the math library for an affine matrix.
+pub(crate) fn validate_transform(transform: &Transform) -> Result<(), String> {
+    let rotation = transform.rotation;
+    if !transform.translation.is_finite()
+        || !rotation.is_finite()
+        || !transform.scale.is_finite()
+        || (rotation.length_squared() - 1.0).abs() > 1e-4
+    {
+        return Err(
+            "Invalid project transform. Use finite coordinates and a unit quaternion.".into(),
+        );
+    }
+    let affine = transform.compute_affine();
+    let determinant = affine.matrix3.determinant();
+    if !affine.is_finite() || !determinant.is_finite() || determinant == 0. {
+        return Err(
+            "Invalid project transform. Use nonzero scale and a finite, invertible transform."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "mesh_editing",
+    all(feature = "agent", not(target_arch = "wasm32"))
+))]
+pub(crate) fn validate_rename(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains('\0') {
+        return Err("Use a nonempty object name without a NUL character.".into());
+    }
+    Ok(())
+}
+
 impl ProjectDocument {
     fn validate(&self) -> Result<(), String> {
+        self.validate_after(None)
+    }
+
+    /// Only the session can supply a previously validated revision. Reuse
+    /// local checks on its unchanged allocations, never identity, allocation
+    /// counter, version, transform, reference or cross-owner checks. Opening
+    /// and saving always verify the complete document.
+    fn validate_after(&self, previous: Option<&Self>) -> Result<(), String> {
         if self.format != "pentimento-project" {
             return Err("Not a Pentimento project".into());
         }
@@ -869,7 +968,6 @@ impl ProjectDocument {
             return Err(unsupported_version(self.version));
         }
         let text = self.version < 4;
-        let limits = if text { TEXT_LIMITS } else { LIMITS };
         if self.view.as_ref().is_some_and(|v| {
             !v.valid()
                 || !v.restore().calculate_position().is_finite()
@@ -893,14 +991,13 @@ impl ProjectDocument {
             }
             look.validate()?;
         }
-        if self.objects.len() > MOST_OBJECTS
-            || self.object_counter == u32::MAX
+        if self.object_counter == u64::MAX
             || self.next_stroke_id == u64::MAX
             || self.next_object_id == u64::MAX
             || self.next_plane_id == u32::MAX
             || self.next_mesh_id == u32::MAX
         {
-            return Err("Invalid or exhausted project counters/object limit".into());
+            return Err("Invalid or exhausted project counters".into());
         }
         if !crate::brush_presets::valid_project_brushes(
             &self.brush.paint,
@@ -946,48 +1043,39 @@ impl ProjectDocument {
         if let Some(look) = &self.look {
             image_bytes = look.byte_count();
         }
-        if self.textures.len() > MOST_OBJECTS * 8 || text && !self.textures.is_empty() {
+        if text && !self.textures.is_empty() {
             return Err("Invalid project textures".into());
         }
         for texture in &self.textures {
             texture.validate()?;
             image_bytes = image_bytes.saturating_add(texture.byte_count());
         }
-        for o in &self.objects {
+        let previous = previous.filter(|old| !text && old.version == self.version);
+        for (index, o) in self.objects.iter().enumerate() {
+            // Reordering or deleting an object can invalidate the index hint.
+            // A missed match only costs an extra check.
+            let prior = previous
+                .and_then(|old| old.objects.get(index))
+                .filter(|old| old.id == o.id);
             if o.id == 0
                 || o.id >= self.next_object_id
                 || !ids.insert(o.id)
-                || o.name.as_ref().is_some_and(|s| s.len() > 256)
-                || o.selectable
-                    .as_ref()
-                    .is_some_and(|s| s.is_empty() || s.len() > 256 || !selections.insert(s))
+                || (text && o.name.as_ref().is_some_and(|s| s.len() > 256))
+                || o.selectable.as_ref().is_some_and(|s| {
+                    s.is_empty() || (text && s.len() > 256) || !selections.insert(s)
+                })
             {
                 return Err("Invalid/duplicate project object identity".into());
             }
-            let rotation = Quat::from_array(o.rotation);
-            let affine = Transform {
+            validate_transform(&Transform {
                 translation: Vec3::from_array(o.translation),
-                rotation,
+                rotation: Quat::from_array(o.rotation),
                 scale: Vec3::from_array(o.scale),
-            }
-            .compute_affine();
-            if !o
-                .translation
-                .iter()
-                .chain(&o.rotation)
-                .chain(&o.scale)
-                .all(|v| v.is_finite())
-                || (rotation.length_squared() - 1.0).abs() > 1e-4
-                || !affine.is_finite()
-                || !affine.matrix3.determinant().is_finite()
-                || affine.matrix3.determinant() == 0.0
-            {
-                return Err("Invalid project transform".into());
-            }
+            })?;
             if o.selectable
                 .as_ref()
                 .and_then(|s| s.strip_prefix("object_"))
-                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(|s| s.parse::<u64>().ok())
                 .is_some_and(|n| n > self.object_counter)
             {
                 return Err("Invalid selectable object allocation counter".into());
@@ -1007,11 +1095,35 @@ impl ProjectDocument {
             let derived = o.surface.is_some();
             #[cfg(not(feature = "sculpting"))]
             let derived = false;
+            let same_mesh = o
+                .mesh
+                .as_ref()
+                .zip(prior.and_then(|p| p.mesh.as_ref()))
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
             match &o.mesh {
                 Some(mesh) if !derived && text => mesh.validate_text()?,
-                Some(mesh) if !derived => mesh.validate()?,
+                Some(mesh) if !derived => {
+                    if !same_mesh {
+                        mesh.validate()?;
+                    }
+                }
                 None if derived => {}
                 _ => return Err("Missing or duplicate project mesh".into()),
+            }
+            if let Some(animation) = &o.animation {
+                if text || derived || o.canvas.is_some() || o.polygons.is_some() {
+                    return Err(
+                        "Animation requires a plain triangle mesh in a binary project".into(),
+                    );
+                }
+                let mesh = o.mesh.as_ref().ok_or("The animated mesh is missing")?;
+                if !same_mesh
+                    || prior
+                        .and_then(|p| p.animation.as_ref())
+                        .is_none_or(|a| !Arc::ptr_eq(a, animation))
+                {
+                    animation.check_mesh(&mesh.positions)?;
+                }
             }
             if o.polygons.is_some() && (derived || o.canvas.is_some()) {
                 return Err("Project polygons belong to no mesh".into());
@@ -1028,7 +1140,9 @@ impl ProjectDocument {
             image_bytes = image_bytes
                 .saturating_add(o.material.texture.as_ref().map_or(0, |i| i.byte_count()));
             if let Some(c) = &o.canvas {
-                c.layers.validate()?;
+                if prior.is_none_or(|old| !Arc::ptr_eq(old, o)) {
+                    c.layers.validate()?;
+                }
                 if c.plane_id >= self.next_plane_id
                     || !planes.insert(c.plane_id)
                     || !c.world_width.is_finite()
@@ -1058,7 +1172,12 @@ impl ProjectDocument {
                 }
             }
             if let Some(layers) = &o.uv_layers {
-                layers.validate()?;
+                if prior
+                    .and_then(|p| p.uv_layers.as_ref())
+                    .is_none_or(|d| !Arc::ptr_eq(d, layers))
+                {
+                    layers.validate()?;
+                }
                 if self.version < 3
                     || self.version < RECIPES && layers.has_recipes()
                     || o.mesh_uv.is_some()
@@ -1082,14 +1201,16 @@ impl ProjectDocument {
             }
             match (&o.paintable, &o.mesh_uv) {
                 (Some((_, StorageDocument::Uv(w, h))), Some(uv)) if self.version >= 2 => {
-                    uv.validate((*w, *h))?;
+                    uv.validate_after((*w, *h), prior.and_then(|p| p.mesh_uv.as_ref()))?;
                     if self.mesh_brush.is_none() || o.canvas.is_some() || !o.has_uv0() {
                         return Err(
                             "Missing DirectUV brush/mesh UV0 or incompatible canvas owner".into(),
                         );
                     }
-                    if uv.pixels.iter().flatten().any(|p| p.to_bits() != 0)
-                        && o.projection.as_ref().is_some_and(|p| !p.layers.is_empty())
+                    if o.projection.as_ref().is_some_and(|p| !p.layers.is_empty())
+                        && !uv
+                            .pixels
+                            .all(|pixels| pixels.iter().flatten().all(|p| p.to_bits() == 0))
                     {
                         return Err(
                             "Simultaneous DirectUV/projection paint ownership is unsupported"
@@ -1131,12 +1252,7 @@ impl ProjectDocument {
                     .checked_mul(h as usize)
                     .ok_or("Projection size overflow")?;
                 let mut layer_ids = HashSet::new();
-                if w == 0
-                    || h == 0
-                    || w > ProjectionTarget::MAX_EDGE
-                    || h > ProjectionTarget::MAX_EDGE
-                    || p.layers.len() > 256
-                {
+                if !painting::valid_extent(w, h) || p.layers.len() > planes.len() {
                     return Err("Invalid project projection dimensions/count".into());
                 }
                 for (plane, data) in &p.layers {
@@ -1162,15 +1278,15 @@ impl ProjectDocument {
         }) {
             return Err("Missing/version-incompatible active UV receiver".into());
         }
-        if pixels > limits.pixels {
+        if text && pixels > TEXT_LIMITS.pixels {
             return Err("This project has too much paint to save or open. \
                 Merge layers or choose smaller texture sizes."
                 .into());
         }
-        if records > limits.records {
+        if text && records > TEXT_LIMITS.records {
             return Err("This project has too much geometry for its file version".into());
         }
-        if image_bytes > limits.image_bytes {
+        if text && image_bytes > TEXT_LIMITS.image_bytes {
             return Err("This project has too many or too large pictures. \
                 Use smaller ones."
                 .into());
@@ -1204,16 +1320,27 @@ impl ProjectDocument {
     fn prepare(mut self) -> Result<PreparedProject, String> {
         self.validate()?;
         self.check_paint()?;
+        self.workspace().check().map_err(|e| {
+            format!("Cannot rebuild the editable project in the available memory. {e}")
+        })?;
         let mut painting = PaintingResource::new();
         painting.set_brush_preset(self.brush.paint.clone());
         painting.set_brush_color(self.brush.color);
         painting.set_blend_mode_ipc(self.brush.blend);
         let mut objects = Vec::new();
-        for mut document in std::mem::take(&mut self.objects) {
+        objects
+            .try_reserve_exact(self.objects.len())
+            .map_err(|e| format!("Not enough memory for the project objects. {e}"))?;
+        for stored in std::mem::take(&mut self.objects) {
+            let mut document = Arc::unwrap_or_clone(stored);
             if let Some(c) = &document.canvas {
                 painting.restore_document_layers(c.plane_id, c.layers.clone())?;
             }
-            let raw = document.mesh.take().map(MeshDocument::restore);
+            let raw = document
+                .mesh
+                .take()
+                .map(Arc::unwrap_or_clone)
+                .map(MeshDocument::restore);
             #[cfg(feature = "sculpting")]
             let sculpt = match (document.surface.take(), document.sculpt.take()) {
                 (Some(SurfaceDocument(mesh)), _) => Some(mesh),
@@ -1306,7 +1433,7 @@ fn new_document(world: &mut World) -> ProjectDocument {
     let painting = PaintingResource::default();
     ProjectDocument {
         format: "pentimento-project".into(),
-        version: VERSION,
+        version: RECIPES - 1,
         next_object_id: 1,
         next_plane_id: 0,
         next_mesh_id: 0,
@@ -1341,7 +1468,27 @@ fn new_document(world: &mut World) -> ProjectDocument {
 fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     idle(world)?;
     let most = crate::graphics_limits::largest_buffer(world);
+    let edge = crate::graphics_limits::texture_edge(world);
+    let textures = &prepared.document.textures;
+    for image in textures {
+        crate::graphics_limits::texture(image.dimensions(), edge)?;
+    }
     for object in &prepared.objects {
+        let doc = &object.document;
+        if let Some(canvas) = &doc.canvas {
+            crate::graphics_limits::texture((canvas.layers.width, canvas.layers.height), edge)?;
+        }
+        if let Some(projection) = &doc.projection
+            && !projection.layers.is_empty()
+        {
+            crate::graphics_limits::texture(projection.resolution, edge)?;
+        }
+        if let Some((_, StorageDocument::Uv(w, h))) = &doc.paintable {
+            crate::graphics_limits::texture((*w, *h), edge)?;
+        }
+        if let Some(image) = doc.material.color_image(textures) {
+            crate::graphics_limits::texture(image.dimensions(), edge)?;
+        }
         crate::graphics_limits::check(&object.mesh, most)
             .map_err(|e| format!("An object of the project is too large. {e}"))?;
     }
@@ -1398,7 +1545,9 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         let orbit = v.restore();
         let transform = Transform::from_translation(orbit.calculate_position())
             .looking_at(orbit.target, Vec3::Y);
-        world.entity_mut(e).insert((orbit, transform));
+        world
+            .entity_mut(e)
+            .insert((orbit, transform, GlobalTransform::from(transform)));
     }
     if let Some(l) = &prepared.document.lighting {
         world.resource_mut::<crate::SceneLighting>().settings = l.clone();
@@ -1495,14 +1644,23 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         let mat = world
             .resource_mut::<Assets<StandardMaterial>>()
             .add(material);
+        // Project objects are roots. A headless host may have no visibility
+        // or transform propagation pass before the next projection or export.
+        let transform = Transform {
+            translation: Vec3::from_array(o.translation),
+            rotation: Quat::from_array(o.rotation),
+            scale: Vec3::from_array(o.scale),
+        };
         let mut entity = world.spawn((
             ProjectObjectId(o.id),
             Mesh3d(mh),
             MeshMaterial3d(mat.clone()),
-            Transform {
-                translation: Vec3::from_array(o.translation),
-                rotation: Quat::from_array(o.rotation),
-                scale: Vec3::from_array(o.scale),
+            transform,
+            GlobalTransform::from(transform),
+            if o.hidden {
+                InheritedVisibility::HIDDEN
+            } else {
+                InheritedVisibility::VISIBLE
             },
             if o.hidden {
                 Visibility::Hidden
@@ -1510,6 +1668,9 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
                 Visibility::Visible
             },
         ));
+        if let Some(animation) = o.animation {
+            entity.insert(Arc::unwrap_or_clone(animation));
+        }
         if o.selectable.is_none() && o.canvas.is_none() {
             entity.insert(crate::Ground);
         }
@@ -1538,7 +1699,13 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         if let Some(layers) = o.uv_layers {
             let id = o.paintable.as_ref().unwrap().0;
             let entity_id = entity.id();
-            crate::uv_layer_scene::install(world, entity_id, id, layers, mat.clone());
+            crate::uv_layer_scene::install(
+                world,
+                entity_id,
+                id,
+                Arc::unwrap_or_clone(layers),
+                mat.clone(),
+            );
             entity = world.entity_mut(entity_id);
         }
         #[cfg(feature = "sculpting")]
@@ -1641,6 +1808,11 @@ fn parse(bytes: &[u8]) -> Result<ProjectDocument, String> {
 }
 /// Read and check a project file without touching the scene.
 fn read_project(path: &Path) -> Result<(PreparedProject, FileIdentity), String> {
+    let (document, identity) = read_document(path)?;
+    Ok((document.prepare()?, identity))
+}
+
+fn read_document(path: &Path) -> Result<(ProjectDocument, FileIdentity), String> {
     let mut file = project_file::open_regular(path)?;
     let identity = FileIdentity::of(&mut file).map_err(|e| format!("Cannot read project: {e}"))?;
     let document = match project_file::decode::<ProjectDocument>(&mut file)? {
@@ -1658,7 +1830,7 @@ fn read_project(path: &Path) -> Result<(PreparedProject, FileIdentity), String> 
             parse(&bytes)?
         }
     };
-    Ok((document.prepare()?, identity))
+    Ok((document, identity))
 }
 /// Check and write a project file. What cannot be opened again is not written.
 fn write_project(
@@ -1666,16 +1838,92 @@ fn write_project(
     path: &Path,
     expected: Option<&FileIdentity>,
 ) -> Result<FileIdentity, String> {
+    validate_for_write(document)?;
+    project_file::replace(path, expected, |file| {
+        project_file::encode(file, document.version, document)
+    })
+}
+
+fn validate_for_write(document: &ProjectDocument) -> Result<(), String> {
     document.validate()?;
     document.check_paint()?;
     #[cfg(feature = "sculpting")]
     for SurfaceDocument(mesh) in document.objects.iter().filter_map(|o| o.surface.as_ref()) {
         sculpting::validate_sculpt_surface(mesh).map_err(|e| e.to_string())?;
     }
-    project_file::replace(path, expected, |file| {
-        project_file::encode(file, document.version, document)
-    })
+    Ok(())
 }
+
+/// Encode the current project for a host-owned store. A successful capture
+/// assigns persistent object IDs but does not acknowledge durable storage.
+pub fn project_bytes(world: &mut World) -> Result<Vec<u8>, String> {
+    encode_project(world, |_, _| Ok(())).map(|(bytes, ())| bytes)
+}
+
+/// Capture one self-contained project and its content identity together.
+/// After a successful write, a host that owns storage can pass the returned
+/// token to [`ProjectState::acknowledge_save`] in the same world. An autosave
+/// should never acknowledge a user-initiated save.
+pub fn project_snapshot(world: &mut World) -> Result<(Vec<u8>, ProjectRevision), String> {
+    encode_project(world, ProjectDocument::revision)
+}
+
+fn encode_project<T>(
+    world: &mut World,
+    identify: impl FnOnce(&ProjectDocument, u64) -> Result<T, String>,
+) -> Result<(Vec<u8>, T), String> {
+    save_ready(world)?;
+    #[cfg(feature = "mesh_painting")]
+    crate::uv_layer_scene::merge_mixed_paint(world)?;
+    let (document, assigned) = capture(world)?;
+    validate_for_write(&document)?;
+    let token = identify(&document, project_generation(world))?;
+    let bytes = project_file::encode(
+        std::io::Cursor::new(Vec::new()),
+        document.version,
+        &document,
+    )?
+    .into_inner();
+    for (entity, id) in assigned {
+        world.entity_mut(entity).insert(ProjectObjectId(id));
+    }
+    world.init_resource::<ProjectState>();
+    world.resource_mut::<ProjectState>().next_object_id = document.next_object_id;
+    Ok((bytes, token))
+}
+
+/// Replace an idle editor with a detached project after the host has obtained
+/// permission to discard the current document. The imported file has no path.
+pub fn open_project_bytes(world: &mut World, bytes: Vec<u8>) -> Result<(), String> {
+    save_ready(world)?;
+    let document: ProjectDocument = if bytes.starts_with(&project_file::MAGIC) {
+        let (version, document) =
+            project_file::decode_stream::<ProjectDocument>(std::io::Cursor::new(bytes))?
+                .ok_or("Invalid container")?;
+        if version != document.version {
+            return Err(project_file::DAMAGED.into());
+        }
+        document
+    } else {
+        if bytes.len() as u64 > project_file::MAX_TEXT_BYTES {
+            return Err("Project text exceeds 64 MiB".into());
+        }
+        parse(&bytes)?
+    };
+    let prepared = document.prepare()?;
+    world.init_resource::<ProjectState>();
+    install(world, prepared)?;
+    let revision = project_revision(world).ok();
+    let mut state = world.resource_mut::<ProjectState>();
+    state.path = None;
+    state.owned = None;
+    state.saved_revision = revision;
+    state.blocked = false;
+    state.notice = Some("Project opened. Save a copy to keep changes.".into());
+    send_state(world);
+    Ok(())
+}
+
 /// The document of a project file as JSON with all arrays in place, for tools and
 /// tests. Written back as text, it opens like the original.
 pub fn project_file_as_json(path: &Path) -> Result<serde_json::Value, String> {
@@ -1723,6 +1971,26 @@ impl ProjectDocument {
         elements.chain(textures).sum::<usize>() <= QUICK_ELEMENTS
     }
 }
+/// While a scene operation needs several frames, its receiver keeps the file
+/// slot occupied. No background thread waits for the scene at shutdown.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+#[path = "project_step.rs"]
+mod step;
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+pub(crate) use step::FileStep;
+
+fn file_worker(
+    sender: std::sync::mpsc::Sender<Finished>,
+    work: impl FnOnce() -> Finished + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name("project file".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .map_err(|e| format!("Cannot start the file operation: {e}"))
+}
+
 /// Run slow file work on its own thread. `finish_project_operation` completes it.
 fn run_in_background(
     world: &mut World,
@@ -1731,16 +1999,13 @@ fn run_in_background(
     work: impl FnOnce() -> Finished + Send + 'static,
 ) -> Result<(), String> {
     let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("project file".into())
-        .spawn(move || {
-            // Without a receiver the editor is closing.
-            let _ = sender.send(work());
-        })
-        .map_err(|e| format!("Cannot start the file operation: {e}"))?;
+    let worker = file_worker(sender, work)?;
     let mut state = world.resource_mut::<ProjectState>();
     state.running = Some(Running {
+        #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+        sequence: None,
         operation,
+        worker: Some(worker),
         task: std::sync::Mutex::new(receiver),
     });
     state.notice = Some(notice.into());
@@ -1748,6 +2013,7 @@ fn run_in_background(
 }
 /// Do file work other than saving and opening on its own thread. Until it is
 /// finished, no other file operation begins.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_file_work(
     world: &mut World,
     operation: &'static str,
@@ -1764,10 +2030,37 @@ pub(crate) fn run_file_work(
         Err(message) => report(world, operation, Err(message)),
     }
 }
-/// How many objects can still be added before the project is full.
-pub(crate) fn object_room(world: &mut World) -> usize {
-    MOST_OBJECTS.saturating_sub(document_entities(world).len())
+pub(crate) fn render_sequence(world: &mut World, request: &pentimento_ipc::SequenceRequest) {
+    world.init_resource::<ProjectState>();
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    match sequence::begin(world, request) {
+        Ok(()) => send_state(world),
+        Err(message) => report(world, "Render", Err(message)),
+    }
+    #[cfg(any(not(feature = "atmosphere"), target_arch = "wasm32"))]
+    {
+        let _ = request;
+        report(
+            world,
+            "Render",
+            Err("Animation export needs the native path tracer".into()),
+        );
+    }
 }
+
+pub(crate) fn cancel_sequence(world: &World) {
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    if let Some(sequence) = world
+        .get_resource::<ProjectState>()
+        .and_then(|s| s.running.as_ref())
+        .and_then(|r| r.sequence.as_ref())
+    {
+        sequence.cancel();
+    }
+    #[cfg(any(not(feature = "atmosphere"), target_arch = "wasm32"))]
+    let _ = world;
+}
+
 /// Complete a save or open that ran in the background.
 pub fn finish_project_operation(world: &mut World) {
     use std::sync::mpsc::TryRecvError;
@@ -1789,25 +2082,43 @@ pub fn finish_project_operation(world: &mut World) {
         Ok(finished) => {
             // A stroke that began meanwhile ends first. Its document is replaced as a
             // whole, exactly as if the project had opened at once.
-            let changes_scene = matches!(
-                finished,
-                Finished::Opened { project: Ok(_), .. } | Finished::Other { result: Ok(_), .. }
-            );
+            let changes_scene = match &finished {
+                Finished::Opened { project, .. } => project.is_ok(),
+                #[cfg(not(target_arch = "wasm32"))]
+                Finished::Other { result, .. } => result.is_ok(),
+                Finished::Saved { .. } => false,
+            };
             if changes_scene && idle(world).is_err() {
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let _ = sender.send(finished);
                 world.resource_mut::<ProjectState>().running = Some(Running {
+                    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+                    sequence: None,
                     operation: running.operation,
+                    worker: None,
                     task: std::sync::Mutex::new(receiver),
                 });
                 return;
             }
             let operation = finished.operation();
             let result = complete(world, finished);
-            report(world, operation, result);
+            if result.is_ok() && world.resource::<ProjectState>().running.is_some() {
+                // The operation continues in the scene. Only its final step
+                // can close the dialog and issue a completion receipt.
+                send_state(world);
+            } else {
+                report(world, operation, result);
+            }
         }
         Err(TryRecvError::Empty) => {
+            #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+            let update = running.sequence.as_ref().and_then(|s| s.notice());
             world.resource_mut::<ProjectState>().running = Some(running);
+            #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+            if let Some(notice) = update {
+                world.resource_mut::<ProjectState>().notice = Some(notice);
+                send_state(world);
+            }
         }
         Err(TryRecvError::Disconnected) => report(
             world,
@@ -1829,6 +2140,7 @@ pub(crate) fn wait_for_project_operation(world: &mut World) {
 fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
     match finished {
         Finished::Saved {
+            revision,
             path,
             file,
             assigned,
@@ -1849,22 +2161,44 @@ fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
             let mut s = world.resource_mut::<ProjectState>();
             s.path = Some(path);
             s.owned = Some(file);
+            s.saved_revision = Some(revision);
             s.next_object_id = s.next_object_id.max(next_object_id);
             s.blocked = false;
-            s.notice = Some(
-                "Project saved losslessly. Undo history is local to this editing session.".into(),
-            );
+            let unchanged = project_revision(world).is_ok_and(|current| current == revision);
+            #[cfg(not(target_arch = "wasm32"))]
+            if unchanged {
+                desktop::discard_snapshot(world);
+            }
+            world.resource_mut::<ProjectState>().notice = Some(if unchanged {
+                "Project saved losslessly. Undo history is local to this editing session.".into()
+            } else {
+                "Snapshot saved. The current project may contain newer unsaved changes.".into()
+            });
         }
-        Finished::Opened { path, project } => {
+        Finished::Opened {
+            path,
+            project,
+            replacing,
+        } => {
             let (prepared, file) = project?;
+            if let Some(revision) = replacing
+                && project_revision(world)? != revision
+            {
+                return Err("The project changed while opening. Your edits are intact. Save them before reopening.".into());
+            }
             let was_live = prepared.document.live_projection;
             install(world, *prepared)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            desktop::discard_snapshot(world);
+            let revision = project_revision(world).ok();
             let mut s = world.resource_mut::<ProjectState>();
             s.path = Some(path);
             s.owned = Some(file);
+            s.saved_revision = revision;
             s.blocked = false;
             s.notice=Some(if was_live{"Project opened. Live projection is paused; resume it to project again. Undo history starts fresh."}else{"Project opened. Undo history starts fresh."}.into());
         }
+        #[cfg(not(target_arch = "wasm32"))]
         Finished::Other { result, .. } => {
             let notice = result?(world)?;
             world.resource_mut::<ProjectState>().notice = Some(notice);
@@ -1879,7 +2213,7 @@ pub(crate) fn send_state(world: &mut World) {
     let message = BevyToUi::ProjectStateChanged {
         generation: s.generation.to_string(),
         path: s.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        available: !cfg!(target_arch = "wasm32"),
+        available: true,
         active,
         blocked: s.blocked,
         notice: s.notice.clone(),
@@ -1890,6 +2224,10 @@ pub(crate) fn send_state(world: &mut World) {
 }
 pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
     world.init_resource::<ProjectState>();
+    #[cfg(not(target_arch = "wasm32"))]
+    if desktop::intercept(world, command) {
+        return;
+    }
     let state = world.resource::<ProjectState>();
     let free = state.running.is_none() && state.waiting.is_none();
     match command {
@@ -1898,7 +2236,7 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
             let save = WaitingSave {
                 path: path.clone(),
                 replace: matches!(command, ProjectCommand::SaveOver { .. }),
-                since: std::time::Instant::now(),
+                since: web_time::Instant::now(),
             };
             save_when_ready(world, save);
         }
@@ -1932,7 +2270,7 @@ fn save_when_ready(world: &mut World, save: WaitingSave) {
 fn perform(world: &mut World, command: &ProjectCommand) {
     // Whether the operation is finished.
     let result = (|| -> Result<bool, String> {
-        if cfg!(target_arch = "wasm32") {
+        if cfg!(target_arch = "wasm32") && !matches!(command, ProjectCommand::New { .. }) {
             return Err("Local project file access is available in the native editor.".into());
         }
         idle(world)?;
@@ -1956,9 +2294,13 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                 }
                 let prepared = new_document(world).prepare()?;
                 install(world, prepared)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                desktop::discard_snapshot(world);
+                let revision = project_revision(world).ok();
                 let mut s = world.resource_mut::<ProjectState>();
                 s.path = None;
                 s.owned = None;
+                s.saved_revision = revision;
                 s.blocked = false;
                 s.notice = Some(
                     "New empty project. Save As to choose a file. Undo history starts fresh."
@@ -1979,6 +2321,7 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                     );
                 }
                 let (document, assigned) = capture(world)?;
+                let revision = document.revision(project_generation(world))?;
                 let quick = document.is_quick();
                 let next_object_id = document.next_object_id;
                 let write = move |path: &Path| {
@@ -1994,6 +2337,7 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                     write_project(&document, path, expected.as_ref())
                 };
                 let work = move || Finished::Saved {
+                    revision,
                     file: write(&path),
                     next_object_id,
                     path,
@@ -2011,7 +2355,13 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                     return Err("Use an absolute local project path.".into());
                 }
                 let quick = std::fs::metadata(&path).is_ok_and(|m| m.len() <= QUICK_BYTES);
+                let replacing = if quick {
+                    None
+                } else {
+                    Some(project_revision(world)?)
+                };
                 let work = move || Finished::Opened {
+                    replacing,
                     project: read_project(&path).map(|(project, file)| (Box::new(project), file)),
                     path,
                 };

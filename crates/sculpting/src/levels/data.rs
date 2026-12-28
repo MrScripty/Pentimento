@@ -6,7 +6,7 @@
 
 use super::{Base, Levels, Topology};
 use crate::chunking::ChunkedMesh;
-use crate::operations::room_for;
+use crate::operations::{MOST_FACES, room_for};
 use crate::trimesh::NO_DIAGONAL;
 use glam::{Vec2, Vec3};
 use painting::pixel_codec;
@@ -79,6 +79,9 @@ impl Levels {
 
     /// Rebuild and check the levels of a valid surface from data that may be damaged.
     pub(crate) fn from_data(data: LevelData, mesh: &ChunkedMesh) -> Result<Self, String> {
+        // Higher levels can be kept as sparse offsets. Only the visible level
+        // needs its topology regenerated to check it against the chunks.
+        room_for(Some(mesh.total_face_count())).map_err(|e| e.to_string())?;
         Self::read(data, mesh).ok_or_else(|| MALFORMED.into())
     }
 
@@ -93,7 +96,7 @@ impl Levels {
         let sound = highest > 0
             && highest < 16
             && data.current <= highest
-            && room_for(faces(highest)).is_ok()
+            && faces(highest).is_some_and(|count| count <= MOST_FACES)
             && faces(data.current) == Some(mesh.total_face_count())
             && data.normals.len() == vertices
             && optional(data.hard.len(), vertices)
@@ -136,8 +139,15 @@ impl Levels {
             let (own, rest) = mask_rest.split_at_checked(mask)?;
             mask_rest = rest;
             masks.push(Arc::new(own.to_vec()));
-            (count, edges) = (count + edges, edges * 2 + face_count * 3);
-            face_count *= 4;
+            if level < highest {
+                (count, edges) = (
+                    count.checked_add(edges)?,
+                    edges
+                        .checked_mul(2)?
+                        .checked_add(face_count.checked_mul(3)?)?,
+                );
+                face_count = face_count.checked_mul(4)?;
+            }
         }
         let mut place_rest = &data.places[..];
         let mut places = Vec::with_capacity(mesh.chunk_count());

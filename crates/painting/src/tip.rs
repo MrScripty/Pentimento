@@ -11,6 +11,7 @@ use crate::brush::BrushPreset;
 use crate::tiles::calculate_hardness_falloff;
 
 /// Built-in tip shapes. Textured tips are generated, so they stay sharp at any size.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrushTip {
     #[default]
@@ -26,8 +27,9 @@ pub enum BrushTip {
 }
 
 /// How a brush changes from dab to dab. Defaults leave every dab identical.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BrushDynamics {
     pub tip: BrushTip,
     /// Paint laid by one dab. Brush opacity caps what the whole stroke lays.
@@ -138,6 +140,15 @@ impl Default for BrushRandom {
     }
 }
 impl BrushRandom {
+    /// Seed zero reproduces the editor's default sequence.
+    pub fn seeded(seed: u32) -> Self {
+        if seed == 0 {
+            Self::default()
+        } else {
+            Self(seed)
+        }
+    }
+
     fn bits(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;

@@ -468,11 +468,16 @@ pub(super) fn drawn_again(
     let share = moved.len().div_ceil(threads).max(1);
     std::thread::scope(|scope| {
         for moved in moved.chunks_mut(share) {
-            scope.spawn(|| {
+            let shift = move || {
                 for (indices, by) in moved {
                     indices.iter_mut().for_each(|i| *i = i.wrapping_add(*by));
                 }
-            });
+            };
+            if threads == 1 {
+                shift();
+            } else {
+                scope.spawn(shift);
+            }
         }
     });
     Some(RenderMesh {

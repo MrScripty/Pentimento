@@ -32,7 +32,7 @@ If light shines through thin parts, the sides that are turned away are drawn too
 
 A light texel keeps 9 bits for each color and 5 for their exponent, so lamps a thousand times brighter than their surroundings stay what they are.
 
-The texture takes the place of the one in which the engine has what is behind glass. Every camera has that place from the start, because adding it later would prepare all materials anew. An odd width of the texture says that its lower half has the far side.
+One texture binding holds up to three separate planes. When glass is visible Bevy copies screen colour to the origin. Near and far illumination follow it. The far plane also supplies exit depth for solid glass. The low four bits of the padded width tell the shader which planes exist and whether they are side by side or stacked. Refraction taps stay inside the screen plane. A capture that cannot fit the requested planes retries at output resolution before reporting a device limit.
 
 ## Alternatives Rejected
 - A second output of the scene's own pass: the engine fixes the outputs of materials, and smoothing would mix objects.
@@ -47,8 +47,8 @@ The texture takes the place of the one in which the engine has what is behind gl
 - A material type of our own: every place that creates, copies or changes materials would need two ways.
 
 ## Invariants
-- Nothing is drawn, and no texture is there, while nothing in view scatters.
-- Programs of other materials are the engine's, to the letter.
+- The additional passes run only when a visible surface needs scattering or glass depth.
+- The surface data uses the material depth slot. Ordinary materials keep their original settings.
 - Lengths are those of the scene, whatever size the object has.
 - Materials get these numbers only once all shaders are changed. The engine's own would take them for millions of steps in each pixel, and the card would be lost.
 
@@ -56,11 +56,11 @@ The texture takes the place of the one in which the engine has what is behind gl
 - What the camera does not see gives no light, apart from the sides turned away. At the edge of the picture and beside something in front, light comes from fewer places.
 - Behind the first side that is turned away nothing is known.
 - Transparent materials do not scatter.
-- Cards that allow a material fewer than 32 textures show no scattering, only the reflections of such surfaces.
+- The current native pipeline needs 32 texture bindings per stage. WebGL uses 16. Combining glass and scattering needs a floating-point camera target.
 
 ## Revisit Triggers
 - The engine offers scattering, or outputs that materials can add.
-- Glass shows what is behind it. Its texture and this one would have to share one place.
+- The camera can supply exit depth and illumination as independent attachments.
 
 ## Dependencies
 - `area_shadows/engine.rs` changes shaders of the engine too, and runs first.

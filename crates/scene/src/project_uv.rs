@@ -8,27 +8,39 @@ pub(crate) struct DirectUvDocument {
     pub width: u32,
     pub height: u32,
     pub seam_padding: u32,
-    #[serde(with = "painting::pixel_codec")]
-    pub pixels: Vec<[f32; 4]>,
+    pub pixels: painting::plane::Plane<[f32; 4]>,
     pub display_bound: bool,
     pub original_linear_color: [f32; 4],
 }
 impl DirectUvDocument {
     pub fn validate(&self, resolution: (u32, u32)) -> Result<(), String> {
+        self.validate_after(resolution, None)
+    }
+
+    pub(crate) fn validate_after(
+        &self,
+        resolution: (u32, u32),
+        prior: Option<&Self>,
+    ) -> Result<(), String> {
+        let reused = prior.is_some_and(|old| {
+            self.display_bound == old.display_bound && self.pixels.shares(&old.pixels)
+        });
+        let channel = |p: &f32| (0.0..=1.0).contains(p);
         if (self.width, self.height) != resolution
-            || self.width == 0
-            || self.height == 0
-            || self.width > painting::MAX_CANVAS_SIZE
-            || self.height > painting::MAX_CANVAS_SIZE
+            || !painting::valid_extent(self.width, self.height)
             || self.seam_padding > self.width.min(self.height)
             || self.pixels.len() != self.width as usize * self.height as usize
-            || (!self.display_bound && self.pixels.iter().flatten().any(|v| v.to_bits() != 0))
-            || self
-                .pixels
-                .iter()
-                .flatten()
-                .chain(&self.original_linear_color)
-                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+            || !self.original_linear_color.iter().all(channel)
+            || (!reused
+                && !self.pixels.all(|pixels| {
+                    pixels.iter().flatten().all(|p| {
+                        if self.display_bound {
+                            channel(p)
+                        } else {
+                            p.to_bits() == 0
+                        }
+                    })
+                }))
         {
             return Err("Invalid/over-limit DirectUV authoring surface".into());
         }
@@ -153,7 +165,7 @@ fn capture_impl(
         width: resolution.0,
         height: resolution.1,
         seam_padding: surface.seam_padding,
-        pixels: surface.atlas.surface().pixels().to_vec(),
+        pixels: surface.atlas.surface().pixels().to_vec().into(),
         display_bound: texture.has_paint,
         original_linear_color: texture.original_base_color,
     };

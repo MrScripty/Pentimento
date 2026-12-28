@@ -5,6 +5,8 @@
 
 use bevy::prelude::*;
 
+pub(crate) mod brush;
+
 /// A native frontend's per-frame, chronologically arbitrated scene input.
 /// UI-owned gestures never enter this stream; a scene gesture entering UI or
 /// losing focus receives an explicit closing event. Global blocking flags
@@ -108,17 +110,154 @@ impl FrontendSceneKeyboardInput {
     pub(crate) fn pointer_origin(&self) -> (bool, bool, Option<Vec2>) {
         self.pointer_origin
     }
+    /// Physical keys used by object and mesh editing, in event order. An
+    /// empty admitted sequence still owns the frame (e.g. typing in a field).
+    pub(crate) fn editing_keys(
+        &self,
+        generation: u64,
+    ) -> Option<impl Iterator<Item = (KeyCode, &pentimento_ipc::Modifiers, Option<Vec2>)>> {
+        Some(
+            self.events(generation)?
+                .iter()
+                .filter_map(|(event, cursor)| {
+                    if !event.pressed || event.modifiers.alt_graph {
+                        return None;
+                    }
+                    // Key names in the IPC contract are the Bevy physical codes.
+                    // Ignore unrelated keys, including standalone modifiers.
+                    macro_rules! physical {
+                        ($($key:ident),+ $(,)?) => {
+                            match event.code.as_str() {
+                                $(stringify!($key) => KeyCode::$key,)+
+                                _ => return None,
+                            }
+                        };
+                    }
+                    let key = physical!(
+                        KeyA,
+                        KeyB,
+                        KeyC,
+                        KeyD,
+                        KeyE,
+                        KeyF,
+                        KeyG,
+                        KeyH,
+                        KeyI,
+                        KeyJ,
+                        KeyK,
+                        KeyL,
+                        KeyM,
+                        KeyN,
+                        KeyO,
+                        KeyP,
+                        KeyQ,
+                        KeyR,
+                        KeyS,
+                        KeyT,
+                        KeyU,
+                        KeyV,
+                        KeyW,
+                        KeyX,
+                        KeyY,
+                        KeyZ,
+                        Digit0,
+                        Digit1,
+                        Digit2,
+                        Digit3,
+                        Digit4,
+                        Digit5,
+                        Digit6,
+                        Digit7,
+                        Digit8,
+                        Digit9,
+                        Numpad0,
+                        Numpad1,
+                        Numpad2,
+                        Numpad3,
+                        Numpad4,
+                        Numpad5,
+                        Numpad6,
+                        Numpad7,
+                        Numpad8,
+                        Numpad9,
+                        Backspace,
+                        Comma,
+                        Delete,
+                        Enter,
+                        Equal,
+                        Escape,
+                        Minus,
+                        NumpadAdd,
+                        NumpadComma,
+                        NumpadDecimal,
+                        NumpadEnter,
+                        NumpadSubtract,
+                        Period,
+                        Space,
+                        Tab,
+                    );
+                    Some((key, &event.modifiers, *cursor))
+                }),
+        )
+    }
     pub fn events(
         &self,
         generation: u64,
     ) -> Option<&[(pentimento_ipc::KeyboardEvent, Option<Vec2>)]> {
-        self.enabled.then(|| {
+        self.enabled.then_some({
             if self.generation == generation {
                 self.events.as_slice()
             } else {
                 &[]
             }
         })
+    }
+}
+
+/// Keyboard input shared by mode switches, cameras and the transform gizmo.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ModeKeys<'w> {
+    raw: Res<'w, ButtonInput<KeyCode>>,
+    native: Option<Res<'w, FrontendSceneKeyboardInput>>,
+    project: Option<Res<'w, crate::project::ProjectState>>,
+}
+impl ModeKeys<'_> {
+    /// Visit plain and Shift shortcuts in admission order. Hosts that have
+    /// only frame state cannot tell which key a released modifier belonged to.
+    pub(crate) fn shortcuts(&self, keys: &[KeyCode], mut visit: impl FnMut(KeyCode, bool)) {
+        let generation = self.project.as_ref().map_or(0, |p| p.generation());
+        if let Some(events) = self
+            .native
+            .as_ref()
+            .and_then(|n| n.editing_keys(generation))
+        {
+            for (key, m, _) in events {
+                if !m.ctrl && !m.meta && !m.alt && keys.contains(&key) {
+                    visit(key, m.shift);
+                }
+            }
+            return;
+        }
+        let held =
+            |pair: [KeyCode; 2]| self.raw.any_pressed(pair) || self.raw.any_just_released(pair);
+        if held([KeyCode::ControlLeft, KeyCode::ControlRight])
+            || held([KeyCode::SuperLeft, KeyCode::SuperRight])
+            || held([KeyCode::AltLeft, KeyCode::AltRight])
+        {
+            return;
+        }
+        let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        for &key in keys {
+            if self.raw.just_pressed(key) {
+                visit(key, shift);
+            }
+        }
+    }
+
+    pub(crate) fn plain_tab(&self) -> bool {
+        let mut pressed = false;
+        self.shortcuts(&[KeyCode::Tab], |_, shift| pressed |= !shift);
+        pressed
     }
 }
 
@@ -194,6 +333,62 @@ impl FrontendUiLayout {
     }
 }
 
+/// Pressure supplied by Bevy/winit. Missing force is the ordinary full-pressure
+/// pointer fallback; malformed supplied force is rejected, never promoted to 1.
+pub fn touch_pressure(force: Option<bevy::input::touch::ForceTouch>) -> Option<f32> {
+    use bevy::input::touch::ForceTouch;
+    let pressure = match force {
+        None => 1.,
+        Some(ForceTouch::Normalized(value)) => value,
+        Some(ForceTouch::Calibrated {
+            force,
+            max_possible_force,
+            ..
+        }) => {
+            if !force.is_finite() || !max_possible_force.is_finite() || max_possible_force <= 0. {
+                return None;
+            }
+            force / max_possible_force
+        }
+    };
+    (pressure.is_finite() && (0.0..=1.0).contains(&pressure)).then_some(pressure as f32)
+}
+
+#[cfg(all(test, feature = "selection"))]
+pub(crate) fn native_press(app: &mut App, events: &[(KeyCode, pentimento_ipc::Modifiers)]) {
+    let world = app.world_mut();
+    let mut native = crate::FrontendSceneKeyboardInput::default();
+    native.begin_frame(crate::project_generation(world), true);
+    let mut raw = world.resource_mut::<ButtonInput<KeyCode>>();
+    raw.reset_all();
+    for (key, modifiers) in events {
+        // Press and release the entire chord before the next update.
+        if modifiers.ctrl {
+            raw.press(KeyCode::ControlLeft);
+        }
+        if modifiers.meta {
+            raw.press(KeyCode::SuperLeft);
+        }
+        if modifiers.shift {
+            raw.press(KeyCode::ShiftLeft);
+        }
+        raw.press(*key);
+        raw.release_all();
+        native.push(
+            pentimento_ipc::KeyboardEvent {
+                code: format!("{key:?}"),
+                key: String::new(),
+                text: None,
+                pressed: true,
+                modifiers: modifiers.clone(),
+            },
+            None,
+        );
+    }
+    world.insert_resource(native);
+    app.update();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,25 +435,4 @@ mod tests {
         assert!(layout.update_pointer(200.0, 200.0, false, false));
         assert!(!layout.update_pointer(200.0, 200.0, false, false));
     }
-}
-
-/// Pressure supplied by Bevy/winit. Missing force is the ordinary full-pressure
-/// pointer fallback; malformed supplied force is rejected, never promoted to 1.
-pub fn touch_pressure(force: Option<bevy::input::touch::ForceTouch>) -> Option<f32> {
-    use bevy::input::touch::ForceTouch;
-    let pressure = match force {
-        None => 1.,
-        Some(ForceTouch::Normalized(value)) => value,
-        Some(ForceTouch::Calibrated {
-            force,
-            max_possible_force,
-            ..
-        }) => {
-            if !force.is_finite() || !max_possible_force.is_finite() || max_possible_force <= 0. {
-                return None;
-            }
-            force / max_possible_force
-        }
-    };
-    (pressure.is_finite() && (0.0..=1.0).contains(&pressure)).then_some(pressure as f32)
 }

@@ -82,24 +82,20 @@ pub(crate) struct Bench {
 impl Bench {
     pub(crate) fn new(sectors: u32, size: u32) -> Self {
         let mut app = App::new();
-        app.add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: None,
-            exit_condition: bevy::window::ExitCondition::DontExit,
-            ..default()
-        }))
-        .init_resource::<OutboundUiMessages>()
-        .init_resource::<FrontendInputBlockState>()
-        .init_resource::<crate::project::ProjectState>()
-        .add_plugins((
-            EditModePlugin,
-            PaintModePlugin,
-            PaintingSystemPlugin,
-            MeshPaintModePlugin,
-            MeshPaintingSystemPlugin,
-            ProjectionModePlugin,
-            ProjectionPaintingPlugin,
-            CanvasPlanePlugin,
-        ));
+        crate::offscreen::graphics(&mut app, bevy::render::RenderPlugin::default())
+            .init_resource::<OutboundUiMessages>()
+            .init_resource::<FrontendInputBlockState>()
+            .init_resource::<crate::project::ProjectState>()
+            .add_plugins((
+                EditModePlugin,
+                PaintModePlugin,
+                PaintingSystemPlugin,
+                MeshPaintModePlugin,
+                MeshPaintingSystemPlugin,
+                ProjectionModePlugin,
+                ProjectionPaintingPlugin,
+                CanvasPlanePlugin,
+            ));
         // Skin and leaves have their texture only where the shaders can read it.
         #[cfg(feature = "atmosphere")]
         app.add_plugins(crate::look::ScatteringPlugin);
@@ -121,6 +117,8 @@ impl Bench {
             MainCamera,
             OrbitCamera::default(),
             Camera3d::default(),
+            bevy::camera::Hdr,
+            bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
             RenderTarget::Image(target.clone().into()),
             Transform::from_xyz(0., 0., 1.6).looking_at(Vec3::ZERO, Vec3::Y),
         ));

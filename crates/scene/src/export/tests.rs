@@ -210,6 +210,15 @@ fn existing_files_are_replaced_only_on_request() {
     assert!(error.contains(&format!("{image} already")), "{error}");
     assert_eq!(names(&folder).len(), 1);
     assert_eq!(std::fs::read(&kept).unwrap(), b"mine");
+    let library = folder.file("box.mtl", "also mine");
+    let conflicts = export(&mut app, &path, false, true).unwrap_err();
+    assert!(conflicts.contains(image) && conflicts.contains("box.mtl"));
+    assert_eq!(std::fs::read(&kept).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&library).unwrap(), b"also mine");
+    let approved = vec![kept.clone(), library];
+    app.insert_resource(crate::ExportConfirmation::new(move |paths| {
+        paths == approved
+    }));
     export(&mut app, &path, false, true).unwrap();
     assert_ne!(std::fs::read(&kept).unwrap(), b"mine");
     assert!(

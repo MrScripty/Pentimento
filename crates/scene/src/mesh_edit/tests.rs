@@ -44,7 +44,7 @@ impl Editor {
             .id();
         let view = Transform::from_translation(EYE).looking_at(Vec3::ZERO, Vec3::Y);
         let clip_from_view =
-            Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_4, 1.0, 0.1);
+            bevy::math::proj::perspective_infinite_reverse(std::f32::consts::FRAC_PI_4, 1.0, 0.1);
         app.world_mut().spawn((
             crate::MainCamera,
             crate::OrbitCamera::default(),
@@ -691,17 +691,12 @@ fn wires_points_and_selected_faces_are_drawn_over_the_surface() {
 
     const SIZE: usize = 512;
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: bevy::window::ExitCondition::DontExit,
-                ..default()
-            })
-            .set(RenderPlugin {
-                synchronous_pipeline_compilation: true,
-                ..default()
-            }),
+    crate::offscreen::graphics(
+        &mut app,
+        RenderPlugin {
+            synchronous_pipeline_compilation: true,
+            ..default()
+        },
     )
     .init_resource::<EditModeState>()
     .init_resource::<ActiveCanvasPlane>()
@@ -839,4 +834,77 @@ fn remeshed_quads_are_edited_and_laid_out_whole() {
     object::lay_out(world, object, size).unwrap().unwrap();
     assert!(paintable(world));
     assert_eq!(quads(&object::open(world, object).unwrap()), wanted);
+}
+
+#[test]
+fn admitted_modeling_keys_preserve_order_repeated_digits_and_modifiers() {
+    use crate::frontend_input::native_press;
+    use pentimento_ipc::Modifiers;
+    let mut editor = Editor::cube();
+    editor.front_face();
+    let cube = editor.mesh();
+    native_press(
+        &mut editor.app,
+        &[
+            (
+                KeyCode::KeyS,
+                Modifiers {
+                    ctrl: true,
+                    ..default()
+                },
+            ),
+            (KeyCode::KeyG, default()),
+            (KeyCode::KeyZ, default()),
+            (KeyCode::Digit1, default()),
+            (KeyCode::Digit1, default()),
+            (KeyCode::Period, default()),
+            (KeyCode::Digit5, default()),
+            (KeyCode::Enter, default()),
+        ],
+    );
+    assert!(!is_busy(editor.app.world()));
+    assert_eq!(editor.highest_z(), 12.);
+    native_press(
+        &mut editor.app,
+        &[(
+            KeyCode::KeyZ,
+            Modifiers {
+                ctrl: true,
+                ..default()
+            },
+        )],
+    );
+    assert_eq!(editor.mesh(), cube);
+}
+
+#[test]
+fn keys_owned_by_a_text_field_cannot_model_even_if_raw_keys_are_down() {
+    let mut editor = Editor::cube();
+    editor.front_face();
+    let mut native = crate::FrontendSceneKeyboardInput::default();
+    native.begin_frame(crate::project_generation(editor.app.world()), true);
+    editor.app.world_mut().insert_resource(native);
+    editor.press(&[KeyCode::KeyG]);
+    assert!(!is_busy(editor.app.world()));
+    editor.press(&[KeyCode::Tab]);
+    assert!(editor.state().target_entity.is_some());
+}
+
+#[test]
+fn a_completed_mode_chord_is_not_plain_tab() {
+    for shift in [false, true] {
+        let mut editor = Editor::cube();
+        crate::frontend_input::native_press(
+            &mut editor.app,
+            &[(
+                KeyCode::Tab,
+                pentimento_ipc::Modifiers {
+                    ctrl: !shift,
+                    shift,
+                    ..default()
+                },
+            )],
+        );
+        assert!(editor.state().target_entity.is_some(), "shift={shift}");
+    }
 }

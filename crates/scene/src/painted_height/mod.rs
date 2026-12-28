@@ -4,6 +4,8 @@
 
 #[cfg(feature = "sculpting")]
 mod bake;
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub(crate) use bake::Source as BakeSource;
 mod display;
 #[cfg(all(test, feature = "sculpting", feature = "atmosphere"))]
 mod passage_tests;
@@ -259,12 +261,27 @@ struct Faces {
 }
 
 impl Faces {
+    fn triangles(now: usize, possible: bool) -> Self {
+        Self {
+            now,
+            split_once: now.checked_mul(4).filter(|_| possible),
+        }
+    }
+
+    #[cfg(feature = "mesh_editing")]
+    fn polygons(mesh: &painting::poly_mesh::PolyMesh) -> Self {
+        Self {
+            now: mesh.triangle_count(),
+            split_once: Some(painting::displacement::triangles_when_divided(mesh)),
+        }
+    }
+
     /// `None` if that is too many to count, or not possible.
     fn after(self, splits: u32) -> Option<usize> {
         match splits.checked_sub(1) {
             None => Some(self.now),
             Some(further) => {
-                let times = 1usize.checked_shl(2 * further)?;
+                let times = 1usize.checked_shl(further.checked_mul(2)?)?;
                 self.split_once?.checked_mul(times)
             }
         }
@@ -272,10 +289,7 @@ impl Faces {
 }
 
 fn faces(world: &World, object: Entity) -> Faces {
-    let split = |now: usize, possible: bool| Faces {
-        now,
-        split_once: possible.then_some(now * 4),
-    };
+    let split = Faces::triangles;
     #[cfg(feature = "sculpting")]
     if let Some(faces) = crate::sculpt_mode::face_count(world, object) {
         return split(faces, crate::sculpt_mode::at_highest_level(world));
@@ -289,10 +303,7 @@ fn faces(world: &World, object: Entity) -> Faces {
     if let Some(polygons) = world.get::<crate::ModelPolygons>(object)
         && let Some(polygons) = polygons.current(mesh)
     {
-        return Faces {
-            now: polygons.triangle_count(),
-            split_once: Some(painting::displacement::triangles_when_divided(polygons)),
-        };
+        return Faces::polygons(polygons);
     }
     #[cfg(feature = "sculpting")]
     let highest = world
@@ -352,4 +363,9 @@ fn publish(world: &mut World) {
 pub(crate) fn saved(world: &World, object: Entity) -> Option<PaintedHeightSettings> {
     let settings = settings(world, object);
     (settings != PaintedHeightSettings::default()).then_some(settings)
+}
+
+#[cfg(all(feature = "sculpting", feature = "atmosphere"))]
+pub(crate) fn baking(world: &World, object: Entity) -> bool {
+    bake::busy(world, object).is_some()
 }

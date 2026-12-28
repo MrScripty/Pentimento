@@ -34,6 +34,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Cancel(Arc<AtomicBool>);
 
 impl Cancel {
+    /// Share a cancellation signal with the host application.
+    pub fn from_signal(signal: Arc<AtomicBool>) -> Self {
+        Self(signal)
+    }
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -50,9 +54,8 @@ impl Cancel {
     }
 }
 
-/// Most faces of a surface. The corners of more could not be numbered with 32 bits.
-/// Long before that the memory decides, see [`room_for`].
-pub const MOST_FACES: usize = 1 << 30;
+/// Three numbered corners per triangle. The last u32 is the missing-edge sentinel.
+pub const MOST_FACES: usize = u32::MAX as usize / 3;
 
 /// Memory for each face of a new surface while it is made: the working arrays, the
 /// surface itself and its picture on the way to the graphics card.
@@ -83,7 +86,8 @@ pub fn most_faces() -> usize {
     room.map_or(MOST_FACES, |faces| faces.min(MOST_FACES))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MaskOperation {
     Clear,
     Fill,
@@ -94,7 +98,8 @@ pub enum MaskOperation {
     Shrink,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Filter {
     /// Even out bumps.
     Smooth,
@@ -172,11 +177,20 @@ impl Operation {
 
     /// Perform the operation on a copy of the surface.
     pub fn apply(&self, mesh: &ChunkedMesh) -> Result<ChunkedMesh, OperationError> {
+        self.apply_with_cancel(mesh, &Cancel::default())
+    }
+    /// Expensive rebuilds check the shared cancellation signal between passes.
+    pub fn apply_with_cancel(
+        &self,
+        mesh: &ChunkedMesh,
+        cancel: &Cancel,
+    ) -> Result<ChunkedMesh, OperationError> {
+        cancel.check()?;
         let surface = match *self {
             Self::Mask(operation) => return Ok(filter::mask(mesh, operation)),
             Self::Filter { filter, amount } => return Ok(filter::filter(mesh, filter, amount)),
             Self::Subdivide => subdivide::subdivide(mesh)?,
-            Self::Remesh { faces } => remesh::remesh(mesh, faces)?,
+            Self::Remesh { faces } => remesh::remesh(mesh, faces, cancel)?,
             Self::Decimate { ratio } => decimate::decimate(mesh, ratio)?,
             Self::Level(change) => return crate::levels::change(mesh, change),
             Self::Symmetrize { axis, positive } => symmetrize::symmetrize(mesh, axis, positive)?,
@@ -184,6 +198,7 @@ impl Operation {
         if surface.triangles.is_empty() {
             return Err(OperationError::Empty);
         }
+        cancel.check()?;
         let (mut result, _) = rebuild(surface, &mesh.config)?;
         result.uv_layout = mesh.uv_layout;
         Ok(result)

@@ -86,6 +86,7 @@ fn unavailable(purpose: FileUse) -> FileChoice {
 
 /// Title, name of the kind of file and its extensions. The first one is added to
 /// names without any.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 fn description(purpose: FileUse) -> (&'static str, &'static str, &'static [&'static str]) {
     const PROJECT: &[&str] = &["pentimento", "json"];
     match purpose {
@@ -93,6 +94,11 @@ fn description(purpose: FileUse) -> (&'static str, &'static str, &'static [&'sta
         FileUse::SaveProject => ("Save project", "Projects", PROJECT),
         FileUse::ImportModel => (
             "Import model",
+            "Models",
+            &["glb", "gltf", "obj", "stl", "ply"],
+        ),
+        FileUse::ImportModelAtSource => (
+            "Import at file coordinates",
             "Models",
             &["glb", "gltf", "obj", "stl", "ply"],
         ),
@@ -151,7 +157,7 @@ fn choose(purpose: FileUse, current: &str) -> FileChoice {
         let name = name.unwrap_or_else(|| format!("untitled.{}", extensions[0]).into());
         dialog = dialog.set_file_name(name);
     }
-    let since = std::time::Instant::now();
+    let since = web_time::Instant::now();
     let path = match purpose.saves() {
         true => dialog.save_file(),
         false => dialog.pick_file(),

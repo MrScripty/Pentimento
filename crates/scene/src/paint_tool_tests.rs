@@ -361,6 +361,60 @@ fn painted_height_shows_as_relief_and_is_undone_saved_and_reworked() {
 }
 
 #[test]
+fn resize_history_preserves_pixels_and_order_across_multiple_sizes() {
+    let mut f = Fixture::painting();
+    f.click(500.);
+    f.settle();
+    let original = f.layers().document().clone();
+    let resize = |size| PaintCommand::Operation {
+        operation: PaintOperation::Resize { size },
+    };
+    for size in [0, u32::MAX] {
+        f.command(resize(size));
+        f.settle();
+        assert_eq!(f.layers().document(), &original);
+    }
+    f.command(resize(273));
+    f.settle();
+    assert_eq!(f.layers().document().width, 273, "{:?}", f.errors());
+    let medium = f.layers().document().clone();
+    f.command(resize(63));
+    f.settle();
+    let small = f.layers().document().clone();
+    assert_eq!(small.width, 63);
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert_eq!(f.layers().document(), &medium);
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert_eq!(f.layers().document(), &original);
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert_ne!(f.layers().document(), &original);
+    for expected in [&original, &medium, &small] {
+        f.command(PaintCommand::Redo);
+        f.settle();
+        assert_eq!(f.layers().document(), expected);
+    }
+    f.command(PaintCommand::Undo);
+    f.settle();
+    f.color([0., 0., 1., 1.]);
+    f.click(500.);
+    f.settle();
+    let branch = f.layers().document().clone();
+    assert_ne!(branch, medium);
+    f.command(PaintCommand::Redo);
+    f.settle();
+    assert_eq!(f.layers().document(), &branch);
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert_eq!(f.layers().document(), &medium);
+    f.command(PaintCommand::Undo);
+    f.settle();
+    assert_eq!(f.layers().document(), &original);
+}
+
+#[test]
 fn resizing_and_exporting_keep_color_and_material() {
     let mut f = Fixture::painting();
     f.command(PaintCommand::SetMaterial {

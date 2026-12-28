@@ -16,6 +16,7 @@ use bevy::transform::TransformSystems;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use painting::srgb::{linear_to_srgb, srgb_to_linear};
 use painting::{
     FaceSides, MeshStorageMode,
     projection_target::{ProjectionTargetStorage, UvAtlasTarget},
@@ -30,12 +31,16 @@ use crate::projection_mapping::{
 use crate::projection_mode::{ProjectionEvent, ProjectionMode, ProjectionTarget};
 use crate::surface_cache::{SurfaceCache, visible_sides};
 
+pub(crate) type ProjectionLayer = (u32, painting::plane::Plane<[f32; 4]>);
+
 #[derive(Resource, Default)]
 pub struct ProjectionTargets {
+    /// Failure to prepare a pass is reported to its caller before any paint changes.
+    unavailable: Option<String>,
     targets: HashMap<Entity, UvAtlasTarget>,
     textures: HashMap<Entity, Handle<Image>>,
     // Ascending plane IDs preserve canvas creation/layer order.
-    layers: BTreeMap<u32, HashMap<Entity, Arc<Vec<[f32; 4]>>>>,
+    layers: BTreeMap<u32, HashMap<Entity, painting::plane::Plane<[f32; 4]>>>,
     sessions: HashMap<u32, ProjectionSession>,
     appearances: HashMap<Entity, ProjectionAppearance>,
 }
@@ -140,13 +145,13 @@ impl ProjectionTargets {
         self.layers
             .get(&plane_id)?
             .get(&entity)
-            .map(|pixels| pixels.as_slice())
+            .map(|pixels| &pixels[..])
     }
-    pub(crate) fn document_layers(&self, entity: Entity) -> Vec<(u32, Vec<[f32; 4]>)> {
+    pub(crate) fn document_layers(&self, entity: Entity) -> Vec<ProjectionLayer> {
         self.layers
             .iter()
             .filter_map(|(&plane, layers)| {
-                layers.get(&entity).map(|pixels| (plane, pixels.to_vec()))
+                layers.get(&entity).map(|pixels| (plane, pixels.clone()))
             })
             .collect()
     }
@@ -154,14 +159,16 @@ impl ProjectionTargets {
         &mut self,
         entity: Entity,
         resolution: (u32, u32),
-        layers: Vec<(u32, Vec<[f32; 4]>)>,
+        layers: Vec<ProjectionLayer>,
     ) {
+        // Every eligible mesh has a resolution, even if it has never received
+        // paint. Keep those atlases lazy, just like newly added meshes.
+        if layers.is_empty() {
+            return;
+        }
         self.get_or_create(entity, resolution);
         for (plane, pixels) in layers {
-            self.layers
-                .entry(plane)
-                .or_default()
-                .insert(entity, Arc::new(pixels));
+            self.layers.entry(plane).or_default().insert(entity, pixels);
         }
         self.composite_entity(entity);
     }
@@ -519,7 +526,7 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
             .is_some_and(|p| p.active())
         && world.contains_resource::<ProjectionTargets>()
     {
-        prepare_targets(world, true);
+        prepare_targets(world, true)?;
     }
     let mut query = world.query_filtered::<(
         Entity,
@@ -597,12 +604,14 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         .ok_or("Wait for source canvas setup")?;
     pipeline.layers.composite();
     let source_pixels = pipeline.layers.composited_surface().surface().pixels();
-    if source_pixels.len() * 16 + geometry.len() * std::mem::size_of::<MeshStamp>()
-        > painting::uv_layers::UV_PENDING_BYTES
-    {
-        return Err("This canvas is too large to put on an object. Use a smaller one.".into());
-    }
-    let pixels = source_pixels.to_vec();
+    let bytes = size_of_val(source_pixels).saturating_add(size_of_val(&geometry[..]));
+    painting::memory::room_for(bytes as u64)
+        .map_err(|e| format!("Cannot project this canvas. {e}"))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(source_pixels.len())
+        .map_err(|e| format!("Cannot allocate the projected paint. {e}"))?;
+    pixels.extend_from_slice(source_pixels);
     let admission = UvApplyAdmission {
         source,
         receiver,
@@ -612,11 +621,6 @@ pub(crate) fn admit_uv_apply(world: &mut World) -> Result<(), String> {
         geometry,
         pixels,
     };
-    if admission.pixels.len() * 16 + admission.geometry.len() * std::mem::size_of::<MeshStamp>()
-        > painting::uv_layers::UV_PENDING_BYTES
-    {
-        return Err("This canvas is too large to put on an object. Use a smaller one.".into());
-    }
     let admission = std::sync::Arc::new(admission);
     // Apply and live provenance share this bounded source snapshot. Replace
     // the older live snapshot only after its pinned mapping validates.
@@ -639,7 +643,7 @@ struct ProjectionSession {
     source: Vec<[f32; 4]>,
     revision: u64,
     /// Projected atlas of each receiver, kept current with `source`.
-    values: HashMap<Entity, Arc<Vec<[f32; 4]>>>,
+    values: HashMap<Entity, painting::plane::Plane<[f32; 4]>>,
 }
 
 impl ProjectionSession {
@@ -942,12 +946,9 @@ fn register_projection_targets(
             .or_else(|| {
                 let texture = materials.get(&material.0)?.base_color_texture.as_ref()?;
                 let size = images.get(texture)?.texture_descriptor.size;
-                (size.width.min(size.height) >= 256).then(|| {
-                    (
-                        size.width.min(ProjectionTarget::MAX_EDGE),
-                        size.height.min(ProjectionTarget::MAX_EDGE),
-                    )
-                })
+                // Preserve long, narrow maps too. A tiny swatch can use the
+                // working resolution of an untextured mesh.
+                (size.width.max(size.height) >= 256).then_some((size.width, size.height))
             })
             .unwrap_or((DEFAULT_EDGE, DEFAULT_EDGE));
         commands
@@ -998,12 +999,27 @@ fn prepare_projection_targets(
     {
         wanted = false;
     }
-    prepare_targets(world, wanted);
+    let failure = prepare_targets(world, wanted).err();
+    world.resource_mut::<ProjectionTargets>().unavailable = failure;
 }
 
 /// Give every visible object that can take projected paint an atlas for it if
 /// `wanted`, and in any case those that hold some already.
-fn prepare_targets(world: &mut World, wanted: bool) {
+/// A headless host exports the installed project before a first frame can
+/// prepare the saved projection layers and upload their composite.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+pub(crate) fn restore_appearance(world: &mut World) -> Result<(), String> {
+    use bevy::ecs::system::RunSystemOnce;
+    if !world.resource::<ProjectionTargets>().layers.is_empty() {
+        prepare_targets(world, false)?;
+        world
+            .run_system_once(upload_projection_textures)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn prepare_targets(world: &mut World, wanted: bool) -> Result<(), String> {
     let mut query = world.query_filtered::<(
         Entity,
         Ref<ProjectionTarget>,
@@ -1022,6 +1038,32 @@ fn prepare_targets(world: &mut World, wanted: bool) {
             )
         })
         .collect();
+    let targets = world.resource::<ProjectionTargets>();
+    let edge = crate::graphics_limits::texture_edge(world);
+    let mut bytes = 0u64;
+    let mut scratch = 0;
+    for &(entity, storage, _, visible, _) in &candidates {
+        let MeshStorageMode::UvAtlas { resolution: (w, h) } = storage else {
+            continue;
+        };
+        if targets.get_texture(entity).is_some()
+            || !(wanted && visible
+                || targets
+                    .layers
+                    .values()
+                    .any(|layer| layer.contains_key(&entity)))
+        {
+            continue;
+        }
+        crate::graphics_limits::texture((w, h), edge)?;
+        let texels = u64::from(w) * u64::from(h);
+        // CPU paint and the display and baseline textures. UV layout is done
+        // on one receiver at a time, so its workspace need only fit once.
+        bytes = bytes.saturating_add(texels * 28);
+        scratch = scratch.max(texels * 96);
+    }
+    painting::memory::room_for(bytes.saturating_add(scratch))
+        .map_err(|error| format!("Cannot prepare these projection targets. {error}"))?;
     for (entity, storage, material, visible, added) in candidates {
         #[cfg(feature = "mesh_painting")]
         if world
@@ -1059,6 +1101,7 @@ fn prepare_targets(world: &mut World, wanted: bool) {
             debug!("{entity:?} cannot receive projected paint: {message}");
         }
     }
+    Ok(())
 }
 
 fn create_target(
@@ -1068,9 +1111,7 @@ fn create_target(
     (width, height): (u32, u32),
     restored: bool,
 ) -> Result<(), String> {
-    if width == 0 || height == 0 {
-        return Err("empty atlas".into());
-    }
+    crate::graphics_limits::texture((width, height), crate::graphics_limits::texture_edge(world))?;
     let original = world
         .get_resource::<Assets<StandardMaterial>>()
         .and_then(|m| m.get(material))
@@ -1170,10 +1211,27 @@ struct ProjectionScene<'w, 's> {
     camera: Query<'w, 's, (&'static GlobalTransform, Option<&'static Camera>), With<MainCamera>>,
 }
 
+fn reject_projection(
+    mode: &mut ProjectionMode,
+    out: Option<&mut crate::OutboundUiMessages>,
+    message: String,
+) {
+    mode.enabled = false;
+    mode.live_projection = false;
+    if let Some(out) = out {
+        out.send(pentimento_ipc::BevyToUi::Error {
+            code: "uv_projection_rejected".into(),
+            message,
+        });
+    } else {
+        warn!("{message}");
+    }
+}
+
 fn live_projection_system(
     #[cfg(feature = "mesh_painting")] mut shared: Option<ResMut<crate::MeshPaintingResource>>,
     #[cfg(feature = "mesh_painting")] mut paint_mode: Option<ResMut<crate::PaintMode>>,
-    #[cfg(feature = "mesh_painting")] mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
+    mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
     #[cfg(feature = "mesh_painting")] mut live_preview: Option<ResMut<LiveUvPreview>>,
     #[cfg(feature = "mesh_painting")] pending_applies: Option<ResMut<PendingUvApplies>>,
     window_events: Option<Res<Messages<bevy::window::WindowEvent>>>,
@@ -1311,6 +1369,10 @@ fn live_projection_system(
     if !requested && !projection_mode.live_projection {
         return;
     }
+    if let Some(reason) = targets.unavailable.take() {
+        reject_projection(&mut projection_mode, outbound.as_deref_mut(), reason);
+        return;
+    }
     let Some(entity) = active.entity else {
         return;
     };
@@ -1391,6 +1453,14 @@ fn live_projection_system(
         .get(&plane.plane_id)
         .is_none_or(|session| session.context != context || session.geometry != geometry);
     if mapping_changed {
+        let sizes = geometry
+            .iter()
+            .filter(|s| s.visible && targets.get(s.entity).is_some())
+            .filter_map(|s| s.resolution);
+        if let Err(reason) = crate::projection_mapping::check_room(context.resolution, sizes) {
+            reject_projection(&mut projection_mode, outbound.as_deref_mut(), reason);
+            return;
+        }
         let scene_meshes: Vec<_> = geometry
             .iter()
             .filter(|stamp| stamp.visible)
@@ -1474,7 +1544,7 @@ fn live_projection_system(
         let was_shown = shown.remove(&entity).is_some();
         let mut texels = Vec::new();
         if let Some(values) = session.values.get_mut(&entity) {
-            let values = Arc::make_mut(values);
+            let values: &mut [[f32; 4]] = values;
             session
                 .mapping
                 .changed(entity, &session.source, &tiles, |texel, color| {
@@ -1493,7 +1563,7 @@ fn live_projection_system(
                 .all(entity, &session.source, |texel, color| {
                     values[texel as usize] = color;
                 });
-            session.values.insert(entity, Arc::new(values));
+            session.values.insert(entity, values.into());
             updates.insert(entity, None);
         }
     }
@@ -1682,24 +1752,20 @@ fn live_projection_system(
     for entity in trailing_clears {
         targets.clear(entity);
     }
-}
-
-fn srgb_to_linear(v: u8) -> f32 {
-    let v = v as f32 / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
+    // A manual projection can leave the same pixels as a live update. Record
+    // its completion separately from changes to the receiver textures.
+    if explicitly_requested && std::env::var_os("PENTIMENTO_NATIVE_DIAGNOSTICS").is_some() {
+        let painted = targets
+            .layers
+            .get(&plane.plane_id)
+            .into_iter()
+            .flat_map(|layer| layer.values())
+            .filter(|pixels| pixels.iter().any(|p| p[3] > 0.0))
+            .count();
+        info!(
+            "Manual projection processed: requests={explicit_count} painted_canvas_receivers={painted}"
+        );
     }
-}
-fn linear_to_srgb(v: f32) -> u8 {
-    let v = v.clamp(0.0, 1.0);
-    let v = if v <= 0.0031308 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    };
-    (v * 255.0).round() as u8
 }
 
 fn original_pixel(

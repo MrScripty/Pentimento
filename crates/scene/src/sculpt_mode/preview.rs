@@ -2,7 +2,7 @@
 //! follow every change of the settings and guides, but the object stays as it is until
 //! they are applied.
 //!
-//! One thread works for a preview and keeps what it prepared of the original. Settings
+//! A native thread or a browser frame prepares the original once. Settings
 //! that arrive while it works replace those that wait, so nothing is queued. For each it
 //! first makes a rough result and then, if nothing newer came, the one that is applied.
 //! Every result is made from the original, never from another result.
@@ -48,10 +48,12 @@ enum News {
     Answer(Answer),
 }
 
-/// The thread that works for a preview. It ends when this is dropped.
+/// Work for one preview. It ends when this is dropped.
 struct Worker {
     asks: Sender<Ask>,
     news: Mutex<Receiver<News>>,
+    #[cfg(target_arch = "wasm32")]
+    local: Box<Mutex<FrameWorker>>,
     all: Cancel,
 }
 
@@ -66,62 +68,115 @@ impl Worker {
         let (asks, asked) = channel();
         let (sender, news) = channel();
         let all = Cancel::default();
+        #[cfg(target_arch = "wasm32")]
+        let local = Box::new(Mutex::new(FrameWorker::new(mesh, asked, sender, &all)));
+        #[cfg(not(target_arch = "wasm32"))]
         let own = all.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("sculpt preview".into())
             .spawn(move || work(mesh, &asked, &sender, &own))?;
         Ok(Self {
             asks,
             news: Mutex::new(news),
+            #[cfg(target_arch = "wasm32")]
+            local,
             all,
         })
     }
 }
 
+/// One stage of one request. Both hosts call the same planner and publish
+/// the same meshes. A missing draft just means the final answer comes next.
+fn evaluate(
+    planner: &mut Result<Planner, OperationError>,
+    ask: &Ask,
+    finished: bool,
+    all: &Cancel,
+) -> Option<Answer> {
+    let made = match planner {
+        Err(error) if finished => Err(error.clone()),
+        Err(_) => return None,
+        Ok(planner) if finished => planner.finished(&ask.rebuild, &ask.rest),
+        Ok(planner) => Ok(planner.draft(&ask.rebuild, ROUGH_FACES, all).ok()??),
+    };
+    if all.is_cancelled() || (finished && ask.rest.is_cancelled()) {
+        return None;
+    }
+    let made = made.map(|made| {
+        // The result itself has to count as changed when it is applied.
+        let mut mesh = made.mesh.clone();
+        let meshes = mesh
+            .take_changed_meshes()
+            .into_iter()
+            .map(|(id, part)| (part, mesh.chunks[&id].mesh.has_quads()))
+            .collect();
+        (Arc::new(made), meshes)
+    });
+    Some(Answer {
+        number: ask.number,
+        finished,
+        made,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn work(mesh: ChunkedMesh, asked: &Receiver<Ask>, news: &Sender<News>, all: &Cancel) {
     let mut planner = Planner::new(&mesh, all);
     drop(mesh);
-    // Sending fails when nobody waits any more, and so does receiving.
     let _ = news.send(News::Prepared);
     while let Ok(mut ask) = asked.recv() {
         while let Ok(newer) = asked.try_recv() {
             ask = newer;
         }
         for finished in [false, true] {
-            let made = match &mut planner {
-                Err(error) => Err(error.clone()),
-                Ok(planner) if finished => planner.finished(&ask.rebuild, &ask.rest),
-                Ok(planner) => match planner.draft(&ask.rebuild, ROUGH_FACES, all) {
-                    // Nothing is gained by a rough version.
-                    Ok(None) => continue,
-                    Ok(Some(made)) => Ok(made),
-                    // The better one may still work, or say why not.
-                    Err(_) => continue,
-                },
-            };
             if all.is_cancelled() {
                 return;
             }
-            if finished && ask.rest.is_cancelled() {
-                break;
-            }
-            let made = made.map(|made| {
-                // The result itself has to count as changed when it is applied.
-                let mut mesh = made.mesh.clone();
-                let meshes = mesh.take_changed_meshes().into_iter();
-                let meshes = meshes.map(|(id, part)| (part, mesh.chunks[&id].mesh.has_quads()));
-                let meshes = meshes.collect();
-                (Arc::new(made), meshes)
-            });
-            let number = ask.number;
-            let answer = Answer {
-                number,
-                finished,
-                made,
-            };
-            if news.send(News::Answer(answer)).is_err() {
+            if let Some(answer) = evaluate(&mut planner, &ask, finished, all)
+                && news.send(News::Answer(answer)).is_err()
+            {
                 return;
             }
+        }
+    }
+}
+
+/// A single-threaded browser cannot block waiting for the next input. Work
+/// on one stage per frame so a guide or setting can replace a pending result.
+#[cfg(any(test, target_arch = "wasm32"))]
+struct FrameWorker {
+    planner: Result<Planner, OperationError>,
+    asked: Receiver<Ask>,
+    news: Sender<News>,
+    refine: Option<Ask>,
+}
+#[cfg(any(test, target_arch = "wasm32"))]
+impl FrameWorker {
+    fn new(mesh: ChunkedMesh, asked: Receiver<Ask>, news: Sender<News>, all: &Cancel) -> Self {
+        let planner = Planner::new(&mesh, all);
+        let _ = news.send(News::Prepared);
+        Self {
+            planner,
+            asked,
+            news,
+            refine: None,
+        }
+    }
+    fn advance(&mut self, all: &Cancel) {
+        if all.is_cancelled() {
+            return;
+        }
+        let newest = self.asked.try_iter().last();
+        let finished = newest.is_none();
+        let Some(ask) = newest.or_else(|| self.refine.take()) else {
+            return;
+        };
+        if let Some(answer) = evaluate(&mut self.planner, &ask, finished, all) {
+            let _ = self.news.send(News::Answer(answer));
+        }
+        if !finished {
+            self.refine = Some(ask);
         }
     }
 }
@@ -296,7 +351,7 @@ impl Preview {
         self.revision += 1;
         if let Some(rebuild) = operations::rebuild(self.rebuild, self.guides.clone()) {
             let (number, rest) = (*number, rest.clone());
-            // The thread lives as long as this does.
+            // The receiver lives as long as this preview does.
             let _ = self.worker.asks.send(Ask {
                 number,
                 rebuild,
@@ -380,6 +435,13 @@ pub(crate) fn follow(world: &mut World) {
             taken.ask(&data.guides);
         }
     }
+    #[cfg(target_arch = "wasm32")]
+    taken
+        .worker
+        .local
+        .lock()
+        .unwrap()
+        .advance(&taken.worker.all);
     let mut answer = None;
     loop {
         let news = taken.worker.news.lock().unwrap().try_recv();
@@ -545,4 +607,56 @@ fn outline(entity: &mut EntityWorldMut, quads: bool) {
     }
     #[cfg(not(feature = "wireframe"))]
     let _ = (entity, quads);
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_can_replace_the_draft_without_applying_stale_settings() {
+    use super::preview_tests::{preview_app, quads, single};
+    let (app, _) = preview_app();
+    let before = app
+        .world()
+        .resource::<SculptingData>()
+        .chunked_mesh
+        .clone()
+        .unwrap();
+    let cancel = Cancel::default();
+    let (asks, asked) = channel();
+    let (sender, news) = channel();
+    let mut browser = FrameWorker::new(before.clone(), asked, sender, &cancel);
+    assert!(matches!(news.try_recv(), Ok(News::Prepared)));
+    let request = |number, faces| {
+        asks.send(Ask {
+            number,
+            rebuild: operations::rebuild(quads(faces), Vec::new()).unwrap(),
+            rest: Cancel::default(),
+        })
+        .unwrap();
+    };
+    request(1, 400);
+    browser.advance(&cancel);
+    request(2, 900);
+    request(3, 500);
+    browser.advance(&cancel);
+    browser.advance(&cancel);
+    let mut final_mesh = None;
+    for report in news.try_iter() {
+        let News::Answer(answer) = report else {
+            panic!("prepared twice")
+        };
+        assert_ne!(answer.number, 2);
+        if answer.finished {
+            assert_eq!(answer.number, 3);
+            assert!(final_mesh.is_none());
+            final_mesh = Some(answer.made.unwrap().0);
+        }
+    }
+    assert_eq!(
+        final_mesh.unwrap().mesh.surface(),
+        single(&before, quads(500), vec![]).surface()
+    );
+    request(4, 400);
+    cancel.cancel();
+    browser.advance(&cancel);
+    assert!(news.try_recv().is_err());
 }

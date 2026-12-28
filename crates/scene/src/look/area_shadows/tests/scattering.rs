@@ -551,7 +551,7 @@ fn time_of_scattering() {
             studio.dress(1, &shades);
             studio.patterns();
             studio.frames(120);
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             studio.frames(60);
             let frame = started.elapsed().as_secs_f64() * 1000.0 / 60.0;
             let faces = if large { "5 million faces" } else { "a ball" };

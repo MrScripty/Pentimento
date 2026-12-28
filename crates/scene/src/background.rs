@@ -1,8 +1,30 @@
-//! Long work on a thread of its own, while the window goes on.
+//! Run independent work on a native thread, or locally in a single-threaded browser.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Instant;
+use web_time::Instant;
+
+/// Start work that can send its result without waiting for another thread.
+/// The non-threaded WebAssembly host polls the same result on its next frame.
+/// Do not use this for bounded queues or jobs that wait for the caller.
+pub(crate) fn start(
+    name: &'static str,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(work)
+            .map(drop)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = name;
+        work();
+        Ok(())
+    }
+}
 
 /// Work in the background and the way its result comes back. Dropping it means that
 /// nobody waits for the result any more.
@@ -19,10 +41,7 @@ impl<T: Send + 'static> Job<T> {
         let work = move || {
             let _ = sender.send(work());
         };
-        if let Err(error) = std::thread::Builder::new()
-            .name("large object".into())
-            .spawn(work)
-        {
+        if let Err(error) = start("large object", work) {
             // The closed channel tells whoever waits that there is no result.
             bevy::log::error!("Cannot start a thread: {error}");
         }
@@ -72,9 +91,7 @@ impl std::fmt::Display for Stopped {
 
 /// Free something large without making the frame wait.
 pub(crate) fn discard<T: Send + 'static>(value: T) {
-    let free = std::thread::Builder::new().name("discard".into());
-    // Without a thread it is freed here, together with the closure.
-    let _ = free.spawn(move || drop(value));
+    let _ = start("discard", move || drop(value));
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ use crate::threads;
 use crate::uv_layers::MATERIAL;
 
 /// What fills a layer.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LiveLayer {

@@ -704,7 +704,8 @@ fn arithmetic(code: Arithmetic, a: &[f32], b: &[f32], out: &mut [f32]) {
 }
 
 fn ramp(stops: &[RampStop], between: Between, v: f32) -> Vec3 {
-    let after = stops.iter().position(|s| s.at > v);
+    let index = stops.partition_point(|s| s.at <= v);
+    let after = (index < stops.len()).then_some(index);
     let color = |i: usize| Vec3::from(stops[i].color);
     match after {
         Some(0) => color(0),

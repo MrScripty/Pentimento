@@ -27,17 +27,12 @@ struct Stage {
 impl Stage {
     fn new() -> Self {
         let mut app = App::new();
-        app.add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: None,
-                    exit_condition: bevy::window::ExitCondition::DontExit,
-                    ..default()
-                })
-                .set(RenderPlugin {
-                    synchronous_pipeline_compilation: true,
-                    ..default()
-                }),
+        crate::offscreen::graphics(
+            &mut app,
+            RenderPlugin {
+                synchronous_pipeline_compilation: true,
+                ..default()
+            },
         )
         .insert_resource(ClearColor(Color::BLACK))
         .insert_resource(GlobalAmbientLight {

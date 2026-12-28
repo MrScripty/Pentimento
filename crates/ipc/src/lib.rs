@@ -2,6 +2,8 @@
 //!
 //! Defines all message types exchanged between the Bevy backend and Svelte UI.
 
+mod animation;
+pub use animation::*;
 pub mod commands;
 pub mod error;
 pub mod input;
@@ -41,13 +43,13 @@ pub use commands::{
     SurfaceMaskSettings, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerPaintTarget,
     UvLayerState, UvReceiverInfo,
 };
-pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{
-    LightKind, LightPattern, LightPatternKind, LightSettings, LookCommand, LookState, Medium,
-    MediumKind, ObjectMaterial, PictureRequest, SceneLightInfo, SceneObjectCommand,
-    SelectedMaterial, SurfaceState, Surroundings, SurroundingsKind, ToneMapping, Turntable,
-    ViewSettings,
+    BounceChange, BounceSettings, BounceStatus, LightKind, LightPattern, LightPatternKind,
+    LightSettings, LookCommand, LookState, Medium, MediumKind, ObjectMaterial, PictureRequest,
+    RenderProfile, Renderer, SceneLightInfo, SceneObjectCommand, SelectedMaterial, SurfaceState,
+    Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,
 };
+pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{
     PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
 };

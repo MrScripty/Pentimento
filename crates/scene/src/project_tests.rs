@@ -176,9 +176,12 @@ fn owned_file_roundtrip_keeps_layer_identity_bits_and_real_first_edit_history() 
     {
         let mut p = app.world_mut().resource_mut::<PaintingResource>();
         let pipeline = p.get_pipeline_mut(0).unwrap();
-        let removed = pipeline.layers.add_layer("deleted".into());
+        let removed = pipeline.layers.add_layer("deleted".into()).unwrap();
         assert!(pipeline.layers.remove_layer(removed));
-        let top = pipeline.layers.add_layer("exact float pixels".into());
+        let top = pipeline
+            .layers
+            .add_layer("exact float pixels".into())
+            .unwrap();
         pipeline.layers.reorder(top, 0);
         pipeline.layers.set_opacity(top, 0.375);
         pipeline
@@ -295,6 +298,7 @@ fn raw_attributes_index_width_order_and_missing_assets_are_explicit() {
     restored.validate().unwrap();
     let mesh = restored.restore();
     assert!(raw.matches(&mesh));
+    assert_eq!(raw.byte_count(), crate::surface_cache::size(&mesh));
     assert!(matches!(mesh.indices(), Some(Indices::U16(_))));
     assert!(matches!(
         mesh.attribute(Mesh::ATTRIBUTE_UV_1),
@@ -307,6 +311,29 @@ fn raw_attributes_index_width_order_and_missing_assets_are_explicit() {
         capture(app.world_mut())
             .unwrap_err()
             .contains("Missing project mesh asset")
+    );
+}
+
+#[test]
+fn preparing_a_second_world_counts_the_copies_that_a_file_open_can_move() {
+    let (mut app, _) = editor();
+    let mut doc = document(&mut app);
+    doc.textures
+        .push(ImageDocument::capture(&Image::default()).unwrap());
+    let from_file = doc.workspace();
+    let meshes = doc.objects.iter().filter_map(|o| o.mesh.as_ref());
+    let bytes: u64 = meshes.map(|mesh| mesh.byte_count()).sum();
+    assert!(bytes > 0);
+    let second = doc.clone();
+    let shared = second.workspace();
+    assert_eq!(shared.retained, from_file.retained + bytes + 4);
+    assert_eq!(shared.temporary, from_file.temporary);
+    drop(second);
+    assert_eq!(doc.workspace(), from_file);
+    let mesh = doc.objects.iter().find_map(|o| o.mesh.clone()).unwrap();
+    assert_eq!(
+        doc.workspace().retained,
+        from_file.retained + mesh.byte_count()
     );
 }
 
@@ -499,6 +526,72 @@ fn project_io_rejects_nonregular_large_and_symbolic_destinations() {
         assert!(refused(&link).contains("not a regular file"));
         assert!(write(&link, b"no", None).is_err());
     }
+}
+
+#[test]
+fn a_wide_projection_is_editable_after_reopening_and_owns_its_snapshot() {
+    use painting::ProjectionTargetStorage;
+    let (mut app, entity) = editor();
+    let extent = (8192, 8);
+    app.world_mut()
+        .entity_mut(entity)
+        .insert(ProjectionTarget::uv_atlas(extent));
+    set_canvas(&mut app, &[[0.75, 0.25, 0., 1.]; 4]);
+    app.world_mut()
+        .write_message(crate::ProjectionEvent::ProjectToScene);
+    app.update();
+    app.world_mut()
+        .resource_mut::<Messages<crate::ProjectionEvent>>()
+        .clear();
+    let snapshot = app
+        .world()
+        .resource::<ProjectionTargets>()
+        .document_layers(entity);
+    let another = app
+        .world()
+        .resource::<ProjectionTargets>()
+        .document_layers(entity);
+    assert_eq!(snapshot.len(), 1);
+    let pixels = &snapshot[0].1;
+    assert_eq!(pixels.len(), 8192 * 8);
+    assert!(pixels.shares(&another[0].1));
+    assert!(pixels.iter().any(|p| p[0] > 0.5));
+    let before = displayed(&app, entity);
+    let bytes = project_bytes(app.world_mut()).unwrap();
+    set_canvas(&mut app, &[[0., 0., 1., 1.]; 4]);
+    app.world_mut()
+        .write_message(crate::ProjectionEvent::ProjectToScene);
+    app.update();
+    let after = displayed(&app, entity);
+    assert_ne!(before, after);
+    assert!(pixels.iter().all(|p| p[2] == 0.));
+    drop(app);
+    let (mut reopened, _) = editor();
+    open_project_bytes(reopened.world_mut(), bytes).unwrap();
+    let entity = receiver(&mut reopened);
+    assert!(
+        reopened
+            .world()
+            .get::<InheritedVisibility>(entity)
+            .unwrap()
+            .get()
+    );
+    reopened.update();
+    assert_eq!(displayed(&reopened, entity), before);
+    let restored = reopened.world().resource::<ProjectionTargets>();
+    assert_eq!(restored.get(entity).unwrap().resolution(), extent);
+    assert_eq!(
+        restored.projection_layer_pixels(0, entity).unwrap(),
+        &pixels[..]
+    );
+    set_canvas(&mut reopened, &[[0., 0., 1., 1.]; 4]);
+    reopened
+        .world_mut()
+        .write_message(crate::ProjectionEvent::ProjectToScene);
+    reopened.update();
+    let changed = displayed(&reopened, entity);
+    assert_eq!(changed.len(), after.len());
+    assert!(changed == after, "projected pixels differ after reopening");
 }
 
 #[test]
@@ -962,7 +1055,7 @@ fn opened_primitive_selection_ids_are_reseeded_before_real_add_object() {
     app.world_mut()
         .entity_mut(target)
         .insert(crate::Selectable {
-            id: "object_82".into(),
+            id: "object_4294967295".into(),
         });
     assert!(save(&mut app, &path));
     let (mut reopened, _) = editor();
@@ -982,9 +1075,167 @@ fn opened_primitive_selection_ids_are_reseeded_before_real_add_object() {
         .iter(reopened.world())
         .map(|s| s.id.clone())
         .collect();
-    assert!(ids.contains(&"object_82".into()));
-    assert!(ids.contains(&"object_83".into()));
+    assert!(ids.contains(&"object_4294967295".into()));
+    assert!(ids.contains(&"object_4294967296".into()));
     assert_eq!(ids.iter().collect::<HashSet<_>>().len(), ids.len());
+}
+
+/// Cross the former 2,048-entry texture limit with distinct material maps.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+fn add_texture_maps(world: &mut World) {
+    let entities = document_entities(world);
+    world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+        let mut texture = |index: u32| {
+            let image = Image {
+                data: Some(index.to_le_bytes().to_vec()),
+                ..default()
+            };
+            Some(images.add(image))
+        };
+        for (i, entity) in entities.into_iter().enumerate() {
+            let first = i as u32 * 3;
+            let id = world
+                .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                .unwrap()
+                .0
+                .id();
+            let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+            let mut material = materials.get_mut(id).unwrap();
+            material.normal_map_texture = texture(first);
+            material.metallic_roughness_texture = texture(first + 1);
+            material.occlusion_texture = texture(first + 2);
+        }
+    });
+}
+
+/// The writer exits before the reader opens the project. Only the project and
+/// an independent record of the expected document survive the process boundary.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+#[test]
+fn many_objects_stay_independent_and_editable_after_restart() {
+    use crate::look::history;
+    use pentimento_ipc::{AddObjectRequest, PrimitiveType};
+
+    const WRITER: &str = "PENTIMENTO_TEST_MANY_OBJECTS_WRITER";
+    const SCENES: [(&str, usize); 4] = [
+        ("primitive", 257),
+        ("duplicate", 512),
+        ("import", 300),
+        ("large", 1024),
+    ];
+    let empty = || {
+        let (mut app, _) = editor();
+        app.add_plugins(crate::AddObjectPlugin).insert_resource(
+            bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(20)),
+        );
+        assert!(new(&mut app, 0, true));
+        app
+    };
+    let edit_last = |app: &mut App, count: usize, height: f32| {
+        let world = app.world_mut();
+        let id = format!("object_{count}");
+        let mut objects = world.query::<(&crate::Selectable, &mut Transform)>();
+        let (_, mut place) = objects.iter_mut(world).find(|(s, _)| s.id == id).unwrap();
+        place.translation.y = height;
+    };
+    if let Some(folder) = std::env::var_os(WRITER) {
+        let folder = PathBuf::from(folder);
+        std::fs::create_dir(&folder).unwrap();
+        for (case, count) in SCENES {
+            let mut app = empty();
+            if case == "import" {
+                let path = folder.join("parts.obj");
+                let mut model = String::from("v 0 0 0\nv 1 0 0\nv 0 1 0\n");
+                for _ in 0..count {
+                    model.push_str("o Part\nf 1 2 3\n");
+                }
+                std::fs::write(&path, model).unwrap();
+                crate::import::tests::import(&mut app, &path).unwrap();
+                std::fs::remove_file(path).unwrap();
+            } else {
+                let primitives = if case == "duplicate" {
+                    count / 2
+                } else {
+                    count
+                };
+                for i in 0..primitives {
+                    app.world_mut()
+                        .write_message(crate::AddObjectEvent(AddObjectRequest {
+                            primitive_type: PrimitiveType::Cube,
+                            position: Some([i as f32, 0.0, 0.0]),
+                            name: Some(format!("Cube {i}")),
+                        }));
+                }
+                // Advance the fixed clock so Bevy retires the consumed messages.
+                for _ in 0..4 {
+                    app.update();
+                }
+                if case == "duplicate" {
+                    let originals = document_entities(app.world_mut());
+                    crate::duplicate_objects(app.world_mut(), &originals).unwrap();
+                }
+            }
+            assert_eq!(document_entities(app.world_mut()).len(), count, "{case}");
+            assert_eq!(
+                app.world().resource::<ProjectionTargets>().iter().count(),
+                0
+            );
+            assert!(history::undo(app.world_mut()));
+            let remaining = match case {
+                "import" => 0,
+                "duplicate" => count / 2,
+                _ => count - 1,
+            };
+            assert_eq!(document_entities(app.world_mut()).len(), remaining);
+            assert!(history::redo(app.world_mut()));
+            edit_last(&mut app, count, 17.0);
+            if case == "large" {
+                add_texture_maps(app.world_mut());
+                assert_eq!(document(&mut app).textures.len(), count * 3);
+            }
+            let expected = text(&document(&mut app));
+            std::fs::write(folder.join(format!("{case}.json")), expected).unwrap();
+            assert!(
+                save(&mut app, &folder.join(format!("{case}.pentimento"))),
+                "{case} failed to save with {:?}",
+                app.world().resource::<ProjectState>().notice
+            );
+        }
+        return;
+    }
+    let parent = OwnedDirectory::new();
+    let folder = parent.0.join("writer");
+    let writer = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(WRITER, &folder)
+        .output()
+        .unwrap();
+    assert!(
+        writer.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&writer.stdout),
+        String::from_utf8_lossy(&writer.stderr)
+    );
+    for (case, count) in SCENES {
+        let mut app = empty();
+        let path = folder.join(format!("{case}.pentimento"));
+        assert!(open(&mut app, &path), "{case}");
+        assert_eq!(
+            app.world().resource::<ProjectionTargets>().iter().count(),
+            0
+        );
+        let expected = read(&folder.join(format!("{case}.json")));
+        assert!(
+            text(&document(&mut app)) == expected,
+            "{case} changed on open"
+        );
+        edit_last(&mut app, count, 23.0);
+        let edited = text(&document(&mut app));
+        assert!(edited != expected);
+        assert!(save(&mut app, &path));
+        assert!(open(&mut app, &path));
+        assert!(text(&document(&mut app)) == edited, "{case} lost the edit");
+    }
 }
 
 #[test]
@@ -994,7 +1245,7 @@ fn finite_but_overflowing_pixels_camera_and_lighting_are_rejected_before_install
     let canvas = doc
         .objects
         .iter_mut()
-        .find_map(|o| o.canvas.as_mut())
+        .find_map(|o| Arc::make_mut(o).canvas.as_mut())
         .unwrap();
     canvas.layers.layers[0].pixels[0][3] = f32::MAX;
     assert!(doc.prepare().is_err());
@@ -1215,6 +1466,27 @@ fn sculpt_fixture() -> sculpting::ChunkedMesh {
     };
     let surface = sculpting::SurfaceMesh::from_bevy_mesh(&source.into(), true).unwrap();
     surface.into_chunks(config).unwrap()
+}
+
+#[cfg(feature = "sculpting")]
+#[test]
+fn reopening_sculpts_counts_each_display_and_reuses_temporary_arrays() {
+    let (mut app, target) = editor();
+    let surface = sculpt_fixture();
+    let expected = surface.render_workspace();
+    assert!(expected.retained >= crate::surface_cache::size(&surface.to_bevy_mesh()));
+    assert!(expected.temporary > 0);
+    insert_sculpt(&mut app, target, &surface);
+    let mut doc = document(&mut app);
+    doc.objects.retain(|o| o.surface.is_some());
+    assert_eq!(doc.objects.len(), 1);
+    let first = doc.workspace();
+    assert!(first.retained >= expected.retained);
+    assert!(first.temporary >= expected.temporary);
+    doc.objects.push(doc.objects[0].clone());
+    let twice = doc.workspace();
+    assert_eq!(twice.retained, 2 * first.retained);
+    assert_eq!(twice.temporary, first.temporary);
 }
 /// Give an object a sculpted surface.
 #[cfg(feature = "sculpting")]
@@ -1816,4 +2088,167 @@ fn benchmark_large_sculpt_file() {
             assert!(hit.is_some());
         }
     });
+}
+
+#[test]
+fn background_save_acknowledges_only_its_captured_revision() {
+    let dir = OwnedDirectory::new();
+    let path = dir.file("saved");
+    let (mut app, target) = editor();
+    let world = app.world_mut();
+    let (snapshot, assigned) = capture(world).unwrap();
+    let revision = project_revision(world).unwrap();
+    let destination = path.clone();
+    run_in_background(world, "Save", "Saving", move || Finished::Saved {
+        file: write_project(&snapshot, &destination, None),
+        path: destination,
+        revision,
+        assigned,
+        next_object_id: snapshot.next_object_id,
+    })
+    .unwrap();
+    let original = *world.get::<Transform>(target).unwrap();
+    world.get_mut::<Transform>(target).unwrap().translation.x += 7.;
+    wait_for_project_operation(world);
+    let state = world.resource::<ProjectState>();
+    assert_eq!(state.saved_revision(), Some(revision));
+    assert!(state.notice.as_ref().unwrap().contains("unsaved"));
+    assert!(project_has_unsaved_changes(world).unwrap());
+    *world.get_mut::<Transform>(target).unwrap() = original;
+    assert!(!project_has_unsaved_changes(world).unwrap());
+    assert_eq!(
+        project_file_as_json(&path).unwrap(),
+        serde_json::to_value(document(&mut app)).unwrap()
+    );
+}
+
+#[test]
+fn background_open_does_not_erase_an_edit_made_during_read() {
+    let dir = OwnedDirectory::new();
+    let path = dir.file("read");
+    let (mut app, target) = editor();
+    assert!(save(&mut app, &path));
+    let world = app.world_mut();
+    let replacing = Some(project_revision(world).unwrap());
+    run_in_background(world, "Open", "Opening", move || Finished::Opened {
+        project: read_project(&path).map(|(project, file)| (Box::new(project), file)),
+        path,
+        replacing,
+    })
+    .unwrap();
+    world.get_mut::<Transform>(target).unwrap().translation.x = 51.;
+    wait_for_project_operation(world);
+    assert_eq!(world.get::<Transform>(target).unwrap().translation.x, 51.);
+    assert!(
+        world
+            .resource::<ProjectState>()
+            .notice
+            .as_ref()
+            .unwrap()
+            .contains("changed while opening")
+    );
+    assert!(project_has_unsaved_changes(world).unwrap());
+}
+
+#[test]
+fn dropping_the_project_owner_finishes_a_pending_write() {
+    let dir = OwnedDirectory::new();
+    let path = dir.file("exit");
+    let (mut app, _) = editor();
+    let world = app.world_mut();
+    let (snapshot, assigned) = capture(world).unwrap();
+    let revision = project_revision(world).unwrap();
+    let destination = path.clone();
+    run_in_background(world, "Save", "Saving", move || Finished::Saved {
+        file: write_project(&snapshot, &destination, None),
+        path: destination,
+        revision,
+        assigned,
+        next_object_id: snapshot.next_object_id,
+    })
+    .unwrap();
+    drop(app);
+    assert!(read_project(&path).is_ok());
+}
+
+#[test]
+fn host_snapshot_acknowledgments_cannot_clear_new_edits_or_a_new_generation() {
+    let (mut app, target) = editor();
+    let world = app.world_mut();
+    let (bytes, captured) = project_snapshot(world).unwrap();
+    assert_eq!(captured, project_revision(world).unwrap());
+    world.get_mut::<Transform>(target).unwrap().translation.x += 1.;
+    world
+        .resource_mut::<ProjectState>()
+        .acknowledge_save(captured)
+        .unwrap();
+    assert!(project_has_unsaved_changes(world).unwrap());
+    let (_, edited) = project_snapshot(world).unwrap();
+    world
+        .resource_mut::<ProjectState>()
+        .acknowledge_save(edited)
+        .unwrap();
+    assert!(!project_has_unsaved_changes(world).unwrap());
+    open_project_bytes(world, bytes).unwrap();
+    let new = project_revision(world).unwrap();
+    assert_ne!(new.generation(), captured.generation());
+    assert_eq!(new.content_id(), captured.content_id());
+    let mut owner = world.resource_mut::<ProjectState>();
+    assert!(owner.acknowledge_save(edited).is_err());
+    assert_eq!(owner.saved_revision(), Some(new));
+    owner.mark_recovered();
+    assert!(project_has_unsaved_changes(world).unwrap());
+}
+
+#[test]
+fn host_owned_project_bytes_interoperate_with_disk_and_reject_damage() {
+    let dir = OwnedDirectory::new();
+    let path = dir.file("portable");
+    let (mut source, _) = editor();
+    let bytes = project_bytes(source.world_mut()).unwrap();
+    let original = text(&document(&mut source));
+    std::fs::write(&path, &bytes).unwrap();
+    let (mut desktop, _) = editor();
+    assert!(open(&mut desktop, &path));
+    assert_eq!(text(&document(&mut desktop)), original);
+    assert!(save(&mut desktop, &path));
+    let saved = std::fs::read(&path).unwrap();
+    let (mut host, _) = editor();
+    open_project_bytes(host.world_mut(), saved).unwrap();
+    assert_eq!(text(&document(&mut host)), original);
+    assert!(host.world().resource::<ProjectState>().path.is_none());
+    let before = project_revision(host.world_mut()).unwrap();
+    assert!(open_project_bytes(host.world_mut(), bytes[..bytes.len() - 1].to_vec()).is_err());
+    assert_eq!(before, project_revision(host.world_mut()).unwrap());
+}
+
+#[test]
+fn a_display_component_cannot_dirty_a_project_or_renumber_unsaved_objects() {
+    #[derive(Component)]
+    struct Overlay;
+    let (mut app, original) = editor();
+    let world = app.world_mut();
+    let handle = world.get::<Mesh3d>(original).unwrap().clone();
+    let material = world
+        .get::<MeshMaterial3d<StandardMaterial>>(original)
+        .unwrap()
+        .clone();
+    let first = world
+        .spawn((
+            Name::new("First"),
+            handle.clone(),
+            material.clone(),
+            Transform::default(),
+        ))
+        .id();
+    world.spawn((Name::new("Second"), handle, material, Transform::default()));
+    let before = project_revision(world).unwrap();
+    let (_, ids) = capture(world).unwrap();
+    world.entity_mut(first).insert(Overlay);
+    assert_eq!(ids, capture(world).unwrap().1);
+    assert_eq!(before, project_revision(world).unwrap());
+    world.entity_mut(first).remove::<Overlay>();
+    assert_eq!(before, project_revision(world).unwrap());
+    world.get_mut::<Transform>(first).unwrap().translation.x = 0.5;
+    assert_ne!(before, project_revision(world).unwrap());
 }

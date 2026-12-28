@@ -42,7 +42,7 @@ const LONGEST_PAUSE: u32 = 8;
 /// Metres before a point of a light in which nothing casts a shadow.
 const NEAR: f32 = 0.01;
 
-pub(super) use engine::Shaders;
+pub(super) use engine::{Shaders, change_shaders};
 
 pub(super) struct AreaShadowsPlugin;
 

@@ -4,25 +4,55 @@
 //! have no place for a shadow. It is changed here, when it was read and before anything
 //! is made of it. So neither the engine nor any material needs a version of its own.
 
+pub(in crate::look) use crate::look::shaders::{Change, apply};
 use crate::look::{light_pattern, medium};
 use bevy::prelude::*;
-use bevy::shader::{Shader, Source};
+use bevy::shader::Shader;
+use light_pattern::hooks::{SPOT_PATTERN, SPOT_TEXTURE, SUN_PATTERN, SUN_TEXTURE};
 
 /// The tables of the engine, which take in the maps.
 const TEXTURE: &str = "view_bindings::area_light_luts";
 
-/// A file of the engine, and what is replaced in it. Each text is there exactly once.
-pub(in crate::look) struct Change {
-    pub file: &'static str,
-    pub texts: &'static [(&'static str, &'static str)],
-    /// What is added at the end.
-    pub more: fn() -> String,
-}
+const CHANGES: [Change; 3] = [
+    // Distinguish a fragment beyond all volumes from a dark one inside.
+    Change {
+        file: "bevy_pbr/light_probe/irradiance_volume.wesl",
+        texts:&[
+            (r#"        let uvw = stp / atlas_resolution;
 
-const CHANGES: [Change; 2] = [
+        // The bottom half of each cube slice is the negative part, so choose it if applicable on each
+        // slice.
+        let neg_offset = select(vec3(0.0f), vec3(0.5f), N < vec3(0.0f));
+
+        let uvw_x = uvw + vec3(0.0f, neg_offset.x, 0.0f);
+        let uvw_y = uvw + vec3(0.0f, neg_offset.y, 1.0f / 3.0f);
+        let uvw_z = uvw + vec3(0.0f, neg_offset.z, 2.0f / 3.0f);
+
+        let rgb_x = textureSampleLevel(irradiance_volume_texture, irradiance_volume_sampler, uvw_x, 0.0).rgb;
+        let rgb_y = textureSampleLevel(irradiance_volume_texture, irradiance_volume_sampler, uvw_y, 0.0).rgb;
+        let rgb_z = textureSampleLevel(irradiance_volume_texture, irradiance_volume_sampler, uvw_z, 0.0).rgb;
+
+        // Use Valve's formula to sample.
+        let NN = N * N;
+        total_irradiance += (rgb_x * NN.x + rgb_y * NN.y + rgb_z * NN.z) * query_result.intensity *
+            query_result.weight;
+
+"#,include_str!("../bounce/visibility.wesl")),
+            ("    return total_irradiance;",
+            "    return select(vec3<f32>(-1.0), total_irradiance, total_weight > 0.0);")],
+        more:String::new,
+    },
     Change {
         file: "bevy_pbr/render/pbr_functions.wesl",
         texts: &[
+            (
+                "        indirect_light += irradiance_volume_light * diffuse_color * diffuse_occlusion;
+        found_diffuse_indirect = true;",
+                "        if (irradiance_volume_light.x >= 0.0) {
+            indirect_light += irradiance_volume_light * diffuse_color * diffuse_occlusion;
+            found_diffuse_indirect = true;
+        }",
+            ),
             // The points that depth is drawn from are lights without light.
             (
                 "            i < clusterable_object_index_ranges.first_spot_light_index_offset;
@@ -118,63 +148,6 @@ const CHANGES: [Change; 2] = [
     },
 ];
 
-/// How the engine reads the texture of a spot light.
-const SPOT_TEXTURE: &str = "    var texture_sample = 1f;
-
-@if(LIGHT_TEXTURES)
-    if (*light).decal_index != 0xFFFFFFFFu {
-        let local_position = (view_bindings::clustered_decals.decals[(*light).decal_index].local_from_world *
-            vec4((*input).P, 1.0)).xyz;
-        if local_position.z < 0.0 {
-            let decal_uv = (local_position.xy / (local_position.z * (*light).spot_light_tan_angle)) * vec2(-0.5, 0.5) + 0.5;
-            let image_index = view_bindings::clustered_decals.decals[(*light).decal_index].base_color_texture_index;
-
-            texture_sample = textureSampleLevel(
-                view_bindings::clustered_decal_textures[image_index],
-                view_bindings::clustered_decal_sampler,
-                decal_uv,
-                0.0
-            ).r;
-        }
-    }
-";
-const SPOT_PATTERN: &str = "    var texture_sample = vec3<f32>(1.0);
-    @if(LIGHT_TEXTURES) {
-        texture_sample = light_pattern((*light).decal_index, (*input).P, (*input).layers[LAYER_BASE].N);
-    }
-";
-/// How the engine reads the texture of a directional light.
-const SUN_TEXTURE: &str = "    var texture_sample = 1f;
-
-@if(LIGHT_TEXTURES)
-    if (*light).decal_index != 0xFFFFFFFFu {
-        let local_position = (view_bindings::clustered_decals.decals[(*light).decal_index].local_from_world *
-            vec4((*input).P, 1.0)).xyz;
-        let decal_uv = local_position.xy * vec2(-0.5, 0.5) + 0.5;
-
-        // if tiled or within tile
-        if (view_bindings::clustered_decals.decals[(*light).decal_index].tag != 0u)
-                || all(clamp(decal_uv, vec2(0.0), vec2(1.0)) == decal_uv)
-        {
-            let image_index = view_bindings::clustered_decals.decals[(*light).decal_index].base_color_texture_index;
-
-            texture_sample = textureSampleLevel(
-                view_bindings::clustered_decal_textures[image_index],
-                view_bindings::clustered_decal_sampler,
-                decal_uv - floor(decal_uv),
-                0.0
-            ).r;
-        } else {
-            texture_sample = 0f;
-        }
-    }
-";
-const SUN_PATTERN: &str = "    var texture_sample = vec3<f32>(1.0);
-    @if(LIGHT_TEXTURES) {
-        texture_sample = light_pattern((*light).decal_index, (*input).P, N);
-    }
-";
-
 /// A file of this folder, which tests may read anew to try changes.
 fn text(name: &str, built_in: &str) -> String {
     #[cfg(test)]
@@ -213,18 +186,6 @@ pub(super) fn resolve() -> Shader {
     )
 }
 
-/// The shader with the changes, or none if it is not what this was written for.
-fn changed(change: &Change, source: &str) -> Option<String> {
-    let mut source = source.to_owned();
-    for (old, new) in change.texts {
-        if source.matches(old).count() != 1 {
-            return None;
-        }
-        source = source.replace(old, new);
-    }
-    Some(source + &(change.more)())
-}
-
 /// Whether the engine's shaders know shadows of area lights and patterns of others.
 #[derive(Resource, Default)]
 pub(crate) struct Shaders {
@@ -243,7 +204,7 @@ pub(in crate::look) fn change_shaders(
     mut shaders: ResMut<Assets<Shader>>,
     mut done: ResMut<Shaders>,
 ) {
-    let missing = "Area lights have no shadows and lights no patterns";
+    let missing = "Area shadows, light patterns or the sky outside bounced light may be missing";
     apply(
         &CHANGES,
         &mut arrived,
@@ -251,38 +212,6 @@ pub(in crate::look) fn change_shaders(
         &mut done.ready,
         missing,
     );
-}
-
-/// Make changes to the shaders that arrived. `missing` is what does not work without.
-pub(in crate::look) fn apply(
-    changes: &[Change],
-    arrived: &mut MessageReader<AssetEvent<Shader>>,
-    shaders: &mut Assets<Shader>,
-    ready: &mut [bool],
-    missing: &str,
-) {
-    for event in arrived.read() {
-        let AssetEvent::Added { id } = event else {
-            continue;
-        };
-        let Some(shader) = shaders.get(*id) else {
-            continue;
-        };
-        let known = changes.iter().position(|c| shader.path.ends_with(c.file));
-        let (Some(index), Source::Wesl(source)) = (known, &shader.source) else {
-            continue;
-        };
-        let Some(source) = changed(&changes[index], source) else {
-            error!("{missing}: {} is unknown", shader.path);
-            continue;
-        };
-        let shader = Shader::from_wesl(source, shader.path.clone());
-        // The renderer has not heard of this shader yet, so there is no change to tell.
-        if let Some(now) = shaders.get_mut_untracked(*id) {
-            *now = shader;
-            ready[index] = true;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -299,20 +228,18 @@ mod tests {
             backends: None,
             ..default()
         };
-        app.add_plugins(
-            DefaultPlugins
-                .build()
-                .disable::<bevy::log::LogPlugin>()
-                .set(RenderPlugin {
-                    render_creation: RenderCreation::Automatic(Box::new(settings)),
-                    ..default()
-                }),
+        crate::offscreen::graphics(
+            &mut app,
+            RenderPlugin {
+                render_creation: RenderCreation::Automatic(Box::new(settings)),
+                ..default()
+            },
         )
         .init_resource::<Shaders>()
         .add_systems(Last, change_shaders);
         app.finish();
         app.cleanup();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         while !app.world().resource::<Shaders>().ready() {
             assert!(started.elapsed().as_secs() < 30, "a shader is unknown");
             app.update();

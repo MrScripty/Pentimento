@@ -45,7 +45,7 @@ impl Sighting {
     #[cfg(test)]
     pub fn looking(eye: Vec3, at: Vec3, size: Vec2) -> Self {
         let transform = Transform::from_translation(eye).looking_at(at, Vec3::Y);
-        let project = Mat4::perspective_infinite_reverse_rh(
+        let project = bevy::math::proj::perspective_infinite_reverse(
             std::f32::consts::FRAC_PI_4,
             size.x / size.y,
             0.1,

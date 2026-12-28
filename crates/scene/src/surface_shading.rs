@@ -80,6 +80,7 @@ impl Default for Abilities {
 struct Fields {
     reflectance: f32,
     through: f32,
+    transmission: f32,
     /// Metres.
     thickness: f32,
     texture: Option<Handle<Image>>,
@@ -106,6 +107,7 @@ impl Fields {
         Self {
             reflectance: material.reflectance,
             through: material.diffuse_transmission,
+            transmission: material.specular_transmission,
             thickness: material.thickness,
             texture: material.depth_map.clone(),
             longest: material.parallax_depth_scale,
@@ -117,6 +119,7 @@ impl Fields {
     fn put(self, material: &mut StandardMaterial) {
         material.reflectance = self.reflectance;
         material.diffuse_transmission = self.through;
+        material.specular_transmission = self.transmission;
         material.thickness = self.thickness;
         material.depth_map = self.texture;
         material.parallax_depth_scale = self.longest;
@@ -143,7 +146,22 @@ impl Fields {
             true => (shades[Property::Glow as usize] / amount).min(1.0),
             false => 0.0,
         };
+        // The existing uniform holds nonnegative skin glow. A negative value
+        // encodes four six-bit weights exactly in the 24 significant bits of f32.
+        // Patterned finishes use a separate RGBA tile instead.
+        let [transmission, coat, emission, sheen] = Property::FINISH.map(|p| shades[p as usize]);
+        let glow = if packing.finish {
+            let packed = [coat, emission, sheen, glow]
+                .into_iter()
+                .fold(0u32, |word, value| {
+                    (word << 6) | (value.clamp(0.0, 1.0) * 63.0).round() as u32
+                });
+            -((packed + 1) as f32)
+        } else {
+            glow
+        };
         Self {
+            transmission,
             through: match packing.sheets {
                 true => shades[Property::Through as usize],
                 false => 0.0,
@@ -154,9 +172,12 @@ impl Fields {
     }
     /// With a texture for what changes from place to place.
     fn textured(packing: &Packing, texture: Handle<Image>) -> Self {
-        let tiles = u32::from(packing.reach.is_none()) | u32::from(packing.through.is_none()) << 1;
+        let tiles = u32::from(packing.reach.is_none())
+            | u32::from(packing.through.is_none()) << 1
+            | u32::from(packing.finish) << 2;
         Self {
             through: f32::from(u8::from(packing.sheets)),
+            transmission: f32::from(u8::from(packing.transmits)),
             glow: f32::from(u8::from(packing.glows)),
             // The texture has the strength of reflections.
             ..Self::packed(packing, 1.0, tiles, Some(texture))
@@ -172,6 +193,7 @@ impl Fields {
         Self {
             reflectance,
             through: 0.0,
+            transmission: 0.0,
             thickness: packing.thickest * share * LONGEST,
             texture,
             longest: packing.longest * LONGEST,
@@ -225,7 +247,12 @@ pub(crate) fn scatters(material: &StandardMaterial) -> Option<bool> {
         AlphaMode::Opaque | AlphaMode::Mask(_) | AlphaMode::AlphaToCoverage
     );
     let shows = some && solid && !material.unlit && material.parallax_depth_scale > 0.0;
-    shows.then_some(material.lightmap_exposure > 0.0)
+    let glow = material.lightmap_exposure;
+    shows.then_some(if glow < 0.0 {
+        ((-glow as u32 - 1) & 63) != 0
+    } else {
+        glow > 0.0
+    })
 }
 
 /// What an object shows, and what its material had before.
@@ -349,6 +376,9 @@ pub(crate) fn draw(
             }
         };
         let tiles = packing.tiles();
+        if tiles > room {
+            return None;
+        }
         let mut bytes = match tiles {
             1 => spare.byte(count * 4),
             _ => vec![0; count * 4 * tiles],
@@ -376,6 +406,8 @@ pub(crate) fn draw(
         // What shrank leaves most steps of a byte unused.
         let loose = now.longest * 2.0 < packing.longest
             || now.thickest * 2.0 < packing.thickest
+            || now.finish != packing.finish
+            || now.transmits != packing.transmits
             || (now.scatters, now.glows, now.sheets)
                 != (packing.scatters, packing.glows, packing.sheets);
         let better = if round > 3 {
@@ -505,10 +537,11 @@ pub(crate) fn show_shading(
         let of = paint
             .filter(|(id, ..)| painting.stroke_on(*id).is_none())
             .map(|(_, _, layers, _)| (layers.changes(), ground));
-        let is_same = paint.is_some_and(|(id, texture, _, surface)| {
-            let is_still = !texture.needs_full_upload && !surface.has_dirty_tiles();
-            is_still && !made.contains_key(&id) && of.is_some()
-        });
+        let is_same = !abilities.is_changed()
+            && paint.is_some_and(|(id, texture, _, surface)| {
+                let is_still = !texture.needs_full_upload && !surface.has_dirty_tiles();
+                is_still && !made.contains_key(&id) && of.is_some()
+            });
         if let Some(before) = before.filter(|before| is_same && before.of == of) {
             dress(&before.fields);
             continue;
@@ -647,8 +680,14 @@ impl Painted<'_> {
                         return Next::Same;
                     }
                 }
-                draw(size, known, abilities.largest, &Spare::default(), &lay)
-                    .expect("paint is here all the time")
+                let Some(sheet) = draw(size, known, abilities.largest, &Spare::default(), &lay)
+                else {
+                    warn_once!(
+                        "The shading layers exceed the device texture size. Showing the underlying surface."
+                    );
+                    return Next::Even(self.ground);
+                };
+                sheet
             }
         };
         let packing = sheet.packing;
@@ -771,6 +810,27 @@ mod tests {
         shown.unpainted(&mut material);
         assert!(!shown.owns(&material));
         assert_eq!(Fields::of(&material), Fields::of(&own));
+    }
+
+    #[test]
+    fn glass_and_sheen_do_not_leak_into_saved_material_fields() {
+        let mut shades = ORDINARY;
+        shades[Property::Transmission as usize] = 0.8;
+        shades[Property::Sheen as usize] = 1.0;
+        let fields = Fields::even(&shades);
+        assert_eq!(fields.transmission, 0.8);
+        assert_eq!(fields.glow, -4033.);
+        let mut material = StandardMaterial::default();
+        fields.clone().put(&mut material);
+        assert_eq!(Fields::of(&material), fields);
+        let shown = ShownShading {
+            of: None,
+            reflectance: 0.5,
+            fields,
+            sheet: None,
+        };
+        shown.unpainted(&mut material);
+        assert_eq!(Fields::of(&material), Fields::plain(0.5));
     }
 
     #[test]

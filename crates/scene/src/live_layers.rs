@@ -32,7 +32,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use crate::lighting::SunLight;
 use crate::live_gpu::Card;
@@ -629,7 +629,9 @@ impl LiveLayers {
                 };
                 // Room for the textures is made while the card is at work.
                 std::thread::scope(|scope| {
-                    let stages = drawing.as_ref().filter(|_| card.is_some());
+                    let stages = drawing
+                        .as_ref()
+                        .filter(|_| !cfg!(target_arch = "wasm32") && card.is_some());
                     let stages = stages.map(|d| scope.spawn(|| d.stages()));
                     let quick = card.and_then(|card| work.on_card(&card));
                     made.exact = quick.is_none();
@@ -646,9 +648,7 @@ impl LiveLayers {
             // Nobody listens any more if the layer went away meanwhile.
             let _ = sender.send(made);
         };
-        let spawned = std::thread::Builder::new()
-            .name("live layer".into())
-            .spawn(work);
+        let spawned = crate::background::start("live layer", work);
         match spawned {
             Ok(_) => {
                 self.job = Some(Job {
@@ -701,7 +701,7 @@ impl LiveLayers {
             textures.rest_card();
             let spare = std::mem::take(&mut self.spare);
             // Returning so much to the system takes a while.
-            let _ = std::thread::Builder::new().spawn(move || drop(spare));
+            let _ = crate::background::start("return spare textures", move || drop(spare));
         }
     }
 

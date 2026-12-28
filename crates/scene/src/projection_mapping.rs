@@ -108,6 +108,32 @@ pub(crate) struct ProjectionMapping {
     pub receivers: HashMap<Entity, ReceiverMapping>,
 }
 
+/// Check the whole pass before changing the first receiver. Mapping retains
+/// samples and one RGBA layer per texel, plus one scratch copy for sorting.
+pub(crate) fn check_room(
+    source: UVec2,
+    sizes: impl IntoIterator<Item = (u32, u32)>,
+) -> Result<(), String> {
+    if !painting::valid_extent(source.x, source.y) {
+        return Err("The projection canvas exceeds texel indexing or address space.".into());
+    }
+    let mut bytes = u64::from(source.x) * u64::from(source.y) * 16;
+    let mut scratch = 0;
+    for (w, h) in sizes {
+        if !painting::valid_extent(w, h) {
+            return Err(format!(
+                "The projection atlas {w} × {h} exceeds texel indexing or address space."
+            ));
+        }
+        let texels = u64::from(w) * u64::from(h);
+        let samples = texels * size_of::<Sample>() as u64;
+        bytes = bytes.saturating_add(samples).saturating_add(texels * 16);
+        scratch = scratch.max(samples);
+    }
+    painting::memory::room_for(bytes.saturating_add(scratch))
+        .map_err(|error| format!("Cannot map the canvas to these objects. {error}"))
+}
+
 impl ProjectionMapping {
     /// Every projected texel of a receiver.
     pub fn all(&self, entity: Entity, pixels: &[[f32; 4]], mut set: impl FnMut(u32, [f32; 4])) {
@@ -168,11 +194,11 @@ impl ProjectionMapping {
         let mut total = 0.0;
         for y in low.y..=high.y {
             let wy = 1.0 - (y as f32 - center.y).abs() / sample.reach.y;
-            let row = y.clamp(0, size.y - 1) * size.x;
+            let row = y.clamp(0, size.y - 1) as usize * self.source.x as usize;
             for x in low.x..=high.x {
                 let weight = wy * (1.0 - (x as f32 - center.x).abs() / sample.reach.x);
                 if weight > 0.0 {
-                    let pixel = pixels[(row + x.clamp(0, size.x - 1)) as usize];
+                    let pixel = pixels[row + x.clamp(0, size.x - 1) as usize];
                     // Hidden RGB under zero alpha carries no light.
                     if pixel[3] > 0.0 {
                         sum += Vec4::from(pixel) * weight;
@@ -501,7 +527,7 @@ pub(crate) fn in_parallel<T: Send>(jobs: usize, work: impl Fn(usize) -> Vec<T> +
         .map_or(1, |n| n.get())
         .min(8)
         .min(jobs);
-    if threads <= 1 {
+    if cfg!(target_arch = "wasm32") || threads <= 1 {
         return (0..jobs).flat_map(work).collect();
     }
     let next = AtomicUsize::new(0);

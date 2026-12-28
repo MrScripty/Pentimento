@@ -56,8 +56,10 @@ fn hard_corners<'a>(chunks: impl Iterator<Item = &'a MeshChunk>) -> HardCorners 
             let mut corners = Vec::new();
             if mesh.has_hard() {
                 let edges = 0..chunk.face_count() as u32 * 3;
-                corners.extend(edges.map(|edge| (mesh.origin(edge), edge)));
-                corners.retain(|(vertex, _)| mesh.is_hard(*vertex));
+                corners.extend(edges.filter_map(|edge| {
+                    let vertex = mesh.origin(edge);
+                    mesh.is_hard(vertex).then_some((vertex, edge))
+                }));
                 corners.sort_unstable();
             }
             (chunk.id, corners)
@@ -331,6 +333,49 @@ impl ChunkedMesh {
         mesh
     }
 
+    /// Estimate the space to join chunks into a render mesh. Account for the
+    /// copies at hard edges and UV splits without building the display arrays.
+    pub fn render_workspace(&self) -> painting::memory::Workspace {
+        use painting::memory::Workspace;
+        let parts = self.chunks.par_iter().map(|(_, chunk)| {
+            let mesh = &chunk.mesh;
+            let count = mesh.vertex_count();
+            let hard = mesh.has_hard();
+            let mut hard_corners = 0;
+            let mut splits = 0;
+            if hard || mesh.uvs().is_some() {
+                for (corner, &vertex) in mesh.triangles().as_flattened().iter().enumerate() {
+                    let first = mesh.outgoing[vertex as usize];
+                    let crease = hard && mesh.is_hard(vertex);
+                    hard_corners += usize::from(crease);
+                    if first != corner as u32
+                        && (crease || mesh.uv(first) != mesh.uv(corner as u32))
+                    {
+                        splits += 1;
+                    }
+                }
+            }
+            let mut output = Workspace::default();
+            let mut scratch = Workspace::default();
+            let copies = count.saturating_add(splits);
+            output.keep::<(Vec3, Vec3, Vec2)>(copies);
+            output.keep::<[u32; 3]>(mesh.face_count());
+            // One Shown per chunk, vertex numbering and flags, and the
+            // sorted corner and normal tables for creases.
+            scratch.keep::<(u32, Vec3, Vec2)>(copies);
+            scratch.keep::<[u32; 3]>(mesh.face_count());
+            scratch.keep::<(u32, u8)>(copies);
+            scratch.keep::<((u32, u32), (u32, Vec3))>(hard_corners);
+            output.temporary = scratch.bytes();
+            output
+        });
+        // Shown values from all chunks overlap until the join begins.
+        parts.reduce(Workspace::default, |a, b| Workspace {
+            retained: a.retained.saturating_add(b.retained),
+            temporary: a.temporary.saturating_add(b.temporary),
+        })
+    }
+
     /// The complete surface as one mesh. It looks exactly like the chunks, except
     /// that masked areas are not darkened.
     pub fn to_bevy_mesh(&self) -> Mesh {
@@ -340,6 +385,7 @@ impl ChunkedMesh {
             .par_iter()
             .map(|(_, chunk)| Shown::new(self, chunk, &hard))
             .collect();
+        drop(hard);
         let surface = self.numbering();
         let chunks: Vec<_> = self
             .chunks
@@ -349,10 +395,20 @@ impl ChunkedMesh {
             .collect();
         let total = surface.total as usize;
         // Vertices that several corners with different attributes come from.
-        let mut divided = vec![false; total];
-        let mut positions = vec![Vec3::ZERO; total];
-        let mut normals = vec![Vec3::ZERO; total];
-        let mut uvs = vec![Vec2::ZERO; total];
+        // Count variants already found inside chunks. Shared vertices cover
+        // differences between chunks, so one seam cannot double every array.
+        let capacity = chunks
+            .iter()
+            .map(|((_, shown), _)| shown.sources.len())
+            .sum();
+        let mut divided = Vec::with_capacity(capacity);
+        let mut positions = Vec::with_capacity(capacity);
+        let mut normals = Vec::with_capacity(capacity);
+        let mut uvs = Vec::with_capacity(capacity);
+        divided.resize(total, false);
+        positions.resize(total, Vec3::ZERO);
+        normals.resize(total, Vec3::ZERO);
+        uvs.resize(total, Vec2::ZERO);
         for ((chunk, shown), numbers) in &chunks {
             for (vertex, &number) in numbers.iter().enumerate() {
                 if chunk.owns(vertex as u32) {
@@ -387,10 +443,16 @@ impl ChunkedMesh {
             let corners = shown.corners.as_flattened().iter();
             indices.extend(corners.map(|&index| place[index as usize]));
         }
-        for vertex in separate_fans(&mut indices, &divided) {
-            positions.push(positions[vertex]);
-            normals.push(normals[vertex]);
-            uvs.push(uvs[vertex]);
+        if positions.len() != total {
+            let copies = separate_fans(&mut indices, &divided);
+            positions.reserve_exact(copies.len());
+            normals.reserve_exact(copies.len());
+            uvs.reserve_exact(copies.len());
+            for vertex in copies {
+                positions.push(positions[vertex]);
+                normals.push(normals[vertex]);
+                uvs.push(uvs[vertex]);
+            }
         }
         triangle_mesh(
             RenderAssetUsages::default(),

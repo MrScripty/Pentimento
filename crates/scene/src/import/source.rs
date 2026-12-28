@@ -1,68 +1,144 @@
 //! Reads a model file and the files it names, and nothing outside its folder.
 
-use std::cell::Cell;
-use std::fs::File;
-use std::io::Read;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs::File, io::Read};
 
+enum Files {
+    #[cfg(not(target_arch = "wasm32"))]
+    Directory(PathBuf),
+    Selected(HashMap<PathBuf, Vec<u8>>),
+}
+
+/// Optional images can be absent or unreadable. Running out of room for an
+/// image is different. Even a parser that tolerates missing images must
+/// leave the document untouched in that case.
 pub(super) struct Source {
-    /// The model's folder, with all links followed.
-    folder: PathBuf,
-    /// Bytes that may still be read for the model: what is free in memory.
+    files: Files,
     budget: Cell<u64>,
+    exhaustion: RefCell<Option<String>>,
+}
+
+fn relative(name: &str) -> Result<&Path, String> {
+    let relative = Path::new(name);
+    let inside = |c| matches!(c, Component::Normal(_) | Component::CurDir);
+    if name.is_empty() || name.contains(['\0', ':']) || !relative.components().all(inside) {
+        Err(format!(
+            "The model refers to {name:?}, which is outside its folder."
+        ))
+    } else {
+        Ok(relative)
+    }
 }
 
 impl Source {
+    fn new(files: Files) -> Self {
+        Self {
+            files,
+            budget: Cell::new(painting::memory::room().unwrap_or(u64::MAX)),
+            exhaustion: RefCell::default(),
+        }
+    }
+
+    /// A virtual directory is entirely independent of the local filesystem.
+    pub fn selected(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self, String> {
+        let mut contents = HashMap::new();
+        for (name, bytes) in files {
+            let path = name.replace('\\', "/");
+            let path = relative(&path)?;
+            let key = path.strip_prefix(".").unwrap_or(path);
+            if key.file_name().is_none() || contents.insert(key.to_owned(), bytes).is_some() {
+                return Err(format!("Choose one companion file for {name:?}."));
+            }
+        }
+        Ok(Self::new(Files::Selected(contents)))
+    }
+
     /// Open the model itself. The user chose it, so it may be anywhere.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> Result<(Self, Vec<u8>), String> {
         if !path.is_absolute() {
-            return Err("Enter the full path of the model, starting with /.".into());
+            return Err("Enter the full path to the model.".into());
         }
         let missing = |_| format!("There is no file {}.", path.display());
         let folder = path.parent().unwrap_or(path);
-        let source = Self {
-            folder: folder.canonicalize().map_err(missing)?,
-            budget: Cell::new(painting::memory::room().unwrap_or(1 << 36)),
-        };
+        let source = Self::new(Files::Directory(folder.canonicalize().map_err(missing)?));
         let bytes = source.load(&path.canonicalize().map_err(missing)?)?;
         Ok((source, bytes))
     }
 
+    pub fn check_space(&self) -> Result<(), String> {
+        match self.exhaustion.borrow().as_ref() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn allocate(&self, length: u64) -> Result<Vec<u8>, String> {
+        let free = self.budget.get();
+        let mut bytes = Vec::new();
+        if length > free
+            || usize::try_from(length)
+                .ok()
+                .is_none_or(|n| bytes.try_reserve_exact(n).is_err())
+        {
+            let shortage = painting::memory::Shortage {
+                needed: length,
+                free,
+            };
+            let error = format!("Cannot allocate {length} bytes for the model's files. {shortage}");
+            *self.exhaustion.borrow_mut() = Some(error.clone());
+            return Err(error);
+        }
+        self.budget.set(free - length);
+        Ok(bytes)
+    }
+
     /// Read a file that the model names.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, String> {
-        self.load(&self.locate(name)?)
+        let path = relative(name)?;
+        let missing = || format!("The model needs the file {name:?}, which is missing.");
+        match &self.files {
+            Files::Selected(files) => {
+                // File pickers return base names even for dependencies in a
+                // subfolder. Prefer exact relative paths supplied by Rust hosts.
+                let data = files
+                    .get(path.strip_prefix(".").unwrap_or(path))
+                    .or_else(|| files.get(Path::new(path.file_name()?)))
+                    .ok_or_else(missing)?;
+                let mut bytes = self.allocate(data.len() as u64)?;
+                bytes.extend_from_slice(data);
+                Ok(bytes)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Files::Directory(folder) => {
+                let target = folder.join(path).canonicalize().map_err(|_| missing())?;
+                if !target.starts_with(folder) {
+                    return Err(format!(
+                        "The model refers to {name:?}, which is outside its folder."
+                    ));
+                }
+                self.load(&target)
+            }
+        }
     }
 
     /// Read an image that the model names. Programs often write the path of their own
-    /// computer; the image may still lie beside the model.
+    /// computer. The image may still lie beside the model.
     pub fn read_image(&self, name: &str) -> Result<Vec<u8>, String> {
         let name = name.replace('\\', "/");
         self.read(&name).or_else(|error| {
             let last = name.rsplit('/').next().unwrap_or_default();
+            if last == name || self.exhaustion.borrow().is_some() {
+                return Err(error);
+            }
             self.read(last).map_err(|_| error)
         })
     }
 
-    fn locate(&self, name: &str) -> Result<PathBuf, String> {
-        let outside = || format!("The model refers to {name:?}, which is outside its folder.");
-        let relative = Path::new(name);
-        let inside = |c| matches!(c, Component::Normal(_) | Component::CurDir);
-        if name.is_empty() || name.contains(['\0', ':']) || !relative.components().all(inside) {
-            return Err(outside());
-        }
-        let path = self
-            .folder
-            .join(relative)
-            .canonicalize()
-            .map_err(|_| format!("The model needs the file {name:?}, which is missing."))?;
-        // A link inside the folder can still lead out of it.
-        if path.starts_with(&self.folder) {
-            Ok(path)
-        } else {
-            Err(outside())
-        }
-    }
-
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(&self, path: &Path) -> Result<Vec<u8>, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let failed = |e: std::io::Error| format!("Cannot read {name}: {e}");
@@ -70,21 +146,11 @@ impl Source {
         if !path.metadata().map_err(failed)?.is_file() {
             return Err(format!("{name} is not a file."));
         }
-        let file = File::open(path).map_err(failed)?;
+        let mut file = File::open(path).map_err(failed)?;
         let length = file.metadata().map_err(failed)?.len();
-        if length > self.budget.get() {
-            let shortage = painting::memory::Shortage {
-                needed: length,
-                free: self.budget.get(),
-            };
-            return Err(format!(
-                "The model's files are too large for now. {shortage}"
-            ));
-        }
-        let mut bytes = Vec::with_capacity(length as usize);
-        // A file that grows meanwhile is cut off and then found damaged.
-        file.take(length).read_to_end(&mut bytes).map_err(failed)?;
-        self.budget.set(self.budget.get() - bytes.len() as u64);
+        let mut bytes = self.allocate(length)?;
+        bytes.resize(length as usize, 0);
+        file.read_exact(&mut bytes).map_err(failed)?;
         Ok(bytes)
     }
 }
@@ -148,6 +214,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_files_are_unambiguous_and_prefer_exact_paths() {
+        let source = Source::selected([
+            ("./textures/tile.png".into(), vec![1]),
+            ("tile.png".into(), vec![2]),
+        ])
+        .unwrap();
+        assert_eq!(source.read("textures/tile.png").unwrap(), [1]);
+        assert_eq!(source.read_image(r".\textures\tile.png").unwrap(), [1]);
+        assert_eq!(source.read_image("elsewhere/tile.png").unwrap(), [2]);
+        assert!(source.read("../tile.png").is_err());
+        assert!(source.read("Cargo.toml").is_err());
+        assert!(Source::selected([("a".into(), vec![]), ("./a".into(), vec![])]).is_err());
+        for name in [
+            "",
+            "..",
+            "../tile.png",
+            "/tile.png",
+            r"assets\..\secret",
+            "C:/tile.png",
+        ] {
+            assert!(Source::selected([(name.into(), vec![])]).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_optional_image_cannot_hide_resource_exhaustion() {
+        let source = Source::selected([
+            ("textures/tile.png".into(), vec![1, 2]),
+            ("tile.png".into(), vec![3]),
+        ])
+        .unwrap();
+        source.budget.set(1);
+        assert!(source.read_image("missing.png").is_err());
+        assert_eq!(source.check_space(), Ok(()));
+        let error = source.read_image("textures/tile.png").unwrap_err();
+        assert!(error.contains("allocate 2 bytes"), "{error}");
+        assert_eq!(source.check_space(), Err(error));
+    }
+
+    #[test]
     fn a_model_reaches_only_its_own_folder() {
         let folder = Folder::new();
         std::fs::create_dir(folder.0.join("model")).unwrap();
@@ -167,6 +273,7 @@ mod tests {
             "file:///etc/passwd",
             "https://example.org/a.png",
             "",
+            #[cfg(unix)]
             "link",
         ] {
             let error = source.read(outside).unwrap_err();

@@ -27,6 +27,7 @@ impl Default for AppSettings {
 }
 
 /// Configurable lighting settings for the scene.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightingSettings {
     /// Sun direction as normalized vector (pointing toward light source)
@@ -86,7 +87,9 @@ impl Default for LightingSettings {
 }
 
 /// Screen-space ambient occlusion settings.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AmbientOcclusionSettings {
     /// Enable/disable SSAO
     pub enabled: bool,

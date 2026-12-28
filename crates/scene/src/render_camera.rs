@@ -108,22 +108,12 @@ impl Plugin for RenderCameraPlugin {
 /// Handle Tab key to look through selected render camera
 #[cfg(feature = "selection")]
 fn handle_render_camera_selection(
-    key_input: Res<ButtonInput<KeyCode>>,
+    keys: crate::frontend_input::ModeKeys,
     selected_cameras: Query<Entity, (With<crate::selection::Selected>, With<RenderCamera>)>,
     input_blocks: Res<FrontendInputBlockState>,
     mut active_render_camera: ResMut<ActiveRenderCamera>,
 ) {
-    if input_blocks.blocks_keyboard() {
-        return;
-    }
-
-    // Tab to activate selected render camera (without modifiers)
-    let tab = key_input.just_pressed(KeyCode::Tab);
-    let shift = key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
-    let ctrl = key_input.pressed(KeyCode::ControlLeft) || key_input.pressed(KeyCode::ControlRight);
-
-    // Only plain Tab, not Shift+Tab or Ctrl+Tab
-    if !tab || shift || ctrl {
+    if input_blocks.blocks_keyboard() || !keys.plain_tab() {
         return;
     }
 

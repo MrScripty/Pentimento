@@ -5,6 +5,7 @@
 //! `place` then adds the finished objects in one step.
 
 mod accessor;
+mod finish;
 mod gltf_file;
 mod mtl;
 mod obj;
@@ -22,20 +23,17 @@ use bevy::camera::primitives::Aabb;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::path::Path;
 use surface::Surface;
 use textures::Texture;
 
-pub(crate) use place::import;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use place::{import, import_at_source};
 #[cfg(feature = "atmosphere")]
 pub(crate) use textures::read_picture;
 #[cfg(all(test, feature = "atmosphere"))]
 pub(crate) use textures::tests::png;
 
-/// Most triangles, and most vertices, of a model. More could not be numbered with 32
-/// bits. Long before that the memory decides, see [`room_for`].
-const MOST: usize = 1 << 30;
 /// Memory for each vertex and triangle of a model until it is in the scene.
 const VERTEX_BYTES: usize = 130;
 const TRIANGLE_BYTES: usize = 100;
@@ -46,22 +44,31 @@ const COMFORTABLE_SIZE: f32 = 2.0;
 
 const VERTEX_COLORS: &str = "Colours stored in vertices were left out.";
 
-fn too_large() -> String {
-    format!(
-        "The model has more than {} million triangles, which is the most that can be numbered. Reduce it and import it again.",
-        MOST / 1_000_000
-    )
+/// Index buffers number the vertices and corners of one mesh. Splitting
+/// a model into independent objects gives each its own index space.
+fn check_indices(vertices: usize, triangles: usize) -> Result<(), &'static str> {
+    if vertices > u32::MAX as usize || triangles > u32::MAX as usize / 3 {
+        return Err(
+            "One mesh exceeds the 32-bit vertex or corner index range. Split it into separate objects and import it again.",
+        );
+    }
+    Ok(())
 }
 
-/// Refuse a model for which there is not enough memory, before anything is allocated
-/// for it. The numbers come from the file and may be wrong.
-fn room_for(vertices: usize, triangles: usize) -> Result<(), String> {
-    if vertices > MOST || triangles > MOST {
-        return Err(too_large());
-    }
-    let bytes = vertices * VERTEX_BYTES + triangles * TRIANGLE_BYTES;
-    painting::memory::room_for(bytes as u64)
+/// The total memory estimate can cover any number of independently indexed parts.
+fn geometry_bytes(vertices: usize, triangles: usize) -> u64 {
+    (vertices as u64)
+        .saturating_mul(VERTEX_BYTES as u64)
+        .saturating_add((triangles as u64).saturating_mul(TRIANGLE_BYTES as u64))
+}
+
+fn check_memory(bytes: u64) -> Result<(), String> {
+    painting::memory::room_for(bytes)
         .map_err(|shortage| format!("The model is too large for now. {shortage}"))
+}
+
+fn room_for(vertices: usize, triangles: usize) -> Result<(), String> {
+    check_memory(geometry_bytes(vertices, triangles))
 }
 
 /// Turns models of formats whose upward axis is Z.
@@ -102,6 +109,7 @@ struct Part {
 #[cfg_attr(test, derive(Debug))]
 struct Material {
     standard: StandardMaterial,
+    finish: finish::Inputs,
     color: Option<usize>,
     /// Roughness and metalness.
     surface: Option<usize>,
@@ -122,12 +130,14 @@ impl Material {
             self.occlusion,
         ]
         .into_iter()
+        .chain(self.finish.maps)
         .flatten()
     }
 }
 
 /// An object ready to be added to the scene.
 struct Object {
+    animation: Option<crate::animation::Animation>,
     name: String,
     transform: Transform,
     mesh: Mesh,
@@ -135,37 +145,110 @@ struct Object {
     material: Option<usize>,
 }
 
-/// A model ready to be added to the scene. It rests on the ground, centred on the
-/// world's axis.
+/// Choose whether an imported assembly should keep its file coordinate system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportPlacement {
+    /// Center the model, scale extreme dimensions and look for free space.
+    #[default]
+    Arrange,
+    /// Keep file units, local origins and node placement.
+    Source,
+}
+
+/// A model ready to be added to the scene.
 pub(crate) struct Model {
+    placement: ImportPlacement,
     name: String,
     objects: Vec<Object>,
     materials: Vec<Material>,
     textures: Vec<Option<Image>>,
+    #[cfg(feature = "mesh_painting")]
+    finishes: Vec<Option<finish::Finish>>,
     triangles: usize,
     size: Vec3,
     notes: Vec<String>,
 }
 
-/// Read a model file. The scene has room for `room` more objects.
-fn read(path: &Path, room: usize) -> Result<Model, String> {
-    let extension = path.extension().unwrap_or_default();
-    let extension = extension.to_string_lossy().to_lowercase();
-    if !["glb", "gltf", "obj", "stl", "ply"].contains(&&extension[..]) {
-        return Err("Choose a .glb, .gltf, .obj, .stl or .ply file.".into());
-    }
-    let (source, bytes) = source::Source::open(path)?;
-    let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    let draft = match &extension[..] {
-        "obj" => obj::read(&bytes, &source, &name),
-        "stl" => stl::read(&bytes, &name),
-        "ply" => ply::read(&bytes, &name),
-        _ => gltf_file::read(&bytes, &source),
-    }?;
-    prepare(draft, name.into_owned(), room)
+/// Read a model file, preserving its separate parts.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn read(path: &Path) -> Result<Model, String> {
+    read_at(path, ImportPlacement::Arrange)
 }
 
-fn prepare(mut draft: Draft, name: String, room: usize) -> Result<Model, String> {
+#[cfg(not(target_arch = "wasm32"))]
+fn read_at(path: &Path, placement: ImportPlacement) -> Result<Model, String> {
+    let extension = model_format(path)?;
+    let (source, bytes) = source::Source::open(path)?;
+    read_bytes(path, &extension, &source, &bytes, placement)
+}
+
+fn model_format(path: &Path) -> Result<String, String> {
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "glb" | "gltf" | "obj" | "stl" | "ply") {
+        return Err("Choose a .glb, .gltf, .obj, .stl or .ply file.".into());
+    }
+    Ok(extension)
+}
+
+/// Import a self-contained file without granting access to the host filesystem.
+pub fn import_model_bytes(world: &mut World, name: &str, bytes: &[u8]) -> Result<String, String> {
+    import_model_files(world, name, bytes, [])
+}
+
+/// Import a model and its selected dependencies. Relative file names such as
+/// `textures/cover.png` and flat browser selections both work. Reads are
+/// confined to the supplied bytes, with no network or filesystem fallback.
+pub fn import_model_files(
+    world: &mut World,
+    name: &str,
+    bytes: &[u8],
+    companions: impl IntoIterator<Item = (String, Vec<u8>)>,
+) -> Result<String, String> {
+    import_model_files_with_placement(world, name, bytes, companions, ImportPlacement::Arrange)
+}
+
+/// As `import_model_files`, with explicit placement for files in a shared coordinate system.
+pub fn import_model_files_with_placement(
+    world: &mut World,
+    name: &str,
+    bytes: &[u8],
+    companions: impl IntoIterator<Item = (String, Vec<u8>)>,
+    placement: ImportPlacement,
+) -> Result<String, String> {
+    let path = Path::new(name);
+    let extension = model_format(path)?;
+    let source = source::Source::selected(companions)?;
+    let model = read_bytes(path, &extension, &source, bytes, placement)?;
+    let most = crate::graphics_limits::largest_buffer(world);
+    for object in &model.objects {
+        crate::graphics_limits::check(&object.mesh, most)?;
+    }
+    place::add(world, model)
+}
+
+fn read_bytes(
+    path: &Path,
+    extension: &str,
+    source: &source::Source,
+    bytes: &[u8],
+    placement: ImportPlacement,
+) -> Result<Model, String> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let draft = match extension {
+        "obj" => obj::read(bytes, source, &name),
+        "stl" => stl::read(bytes, &name),
+        "ply" => ply::read(bytes, &name),
+        _ => gltf_file::read(bytes, source),
+    }?;
+    source.check_space()?;
+    prepare(draft, name.into_owned(), placement)
+}
+
+fn prepare(mut draft: Draft, name: String, placement: ImportPlacement) -> Result<Model, String> {
     let parts = std::mem::take(&mut draft.parts);
     let count = parts.len();
     let mut parts: Vec<Part> = parts
@@ -183,7 +266,15 @@ fn prepare(mut draft: Draft, name: String, room: usize) -> Result<Model, String>
     }
     let repeats: Vec<bool> = parts
         .par_iter_mut()
-        .map(|part| part.surface.settle_uvs())
+        .map(|part| match placement {
+            ImportPlacement::Arrange => part.surface.settle_uvs(),
+            ImportPlacement::Source => part
+                .surface
+                .uvs
+                .iter()
+                .flatten()
+                .any(|v| !(0.0..=1.).contains(v)),
+        })
         .collect();
     let mut repeated = vec![false; draft.textures.len()];
     for (part, _) in parts.iter().zip(repeats).filter(|(_, repeats)| *repeats) {
@@ -196,19 +287,10 @@ fn prepare(mut draft: Draft, name: String, room: usize) -> Result<Model, String>
             repeated[texture] = true;
         }
     }
-    if parts.len() > room {
-        parts = join(parts);
-        draft.note("Parts with the same material were joined, because a scene holds 256 objects.");
+    if placement == ImportPlacement::Arrange {
+        parts.par_iter_mut().for_each(center_origin);
     }
-    if parts.len() > room {
-        return Err(format!(
-            "The model has {} separate parts, but the scene has room for {room} more objects. \
-             Join some of them in the program that made the model.",
-            parts.len()
-        ));
-    }
-    parts.par_iter_mut().for_each(center_origin);
-    let (scale, size) = arrange(&mut parts)?;
+    let (scale, size) = arrange(&mut parts, placement)?;
     if scale != 1.0 {
         draft.note(format!(
             "The model was scaled by {scale} to a workable size."
@@ -235,7 +317,16 @@ fn prepare(mut draft: Draft, name: String, room: usize) -> Result<Model, String>
             texture.sampler = crate::project_assets::repeating();
         }
     }
+    #[cfg(feature = "mesh_painting")]
+    let finishes = finish::prepare(&objects, &draft.materials, &textures, &mut draft.notes)?;
+    #[cfg(not(feature = "mesh_painting"))]
+    if draft.materials.iter().any(|m| m.finish.present()) {
+        draft.note("This build cannot display the model's glass, sheen or painted coat.");
+    }
     Ok(Model {
+        placement,
+        #[cfg(feature = "mesh_painting")]
+        finishes,
         name,
         triangles: objects
             .iter()
@@ -247,25 +338,6 @@ fn prepare(mut draft: Draft, name: String, room: usize) -> Result<Model, String>
         size,
         notes: draft.notes,
     })
-}
-
-/// Join all parts of one material into one part in the space of the model.
-fn join(parts: Vec<Part>) -> Vec<Part> {
-    let mut joined: Vec<Part> = Vec::new();
-    let mut known: HashMap<Option<usize>, usize> = HashMap::new();
-    for mut part in parts {
-        part.surface.bake(&part.place);
-        part.place = Mat4::IDENTITY;
-        match known.get(&part.material) {
-            Some(at) => joined[*at].surface.append(part.surface),
-            None => {
-                known.insert(part.material, joined.len());
-                joined.push(part);
-            }
-        }
-    }
-    joined.retain(|part| !part.surface.triangles.is_empty());
-    joined
 }
 
 /// The box around points brought to their place.
@@ -283,6 +355,10 @@ fn bounds(positions: &[[f32; 3]], place: &Mat4) -> (Vec3, Vec3) {
 /// Move the origin of an object into it if the file has it elsewhere. An object is
 /// turned about its origin, and the handles for moving it appear there.
 fn center_origin(part: &mut Part) {
+    // Bind positions and joint transforms share this origin.
+    if part.surface.animation.is_some() {
+        return;
+    }
     let (low, high) = bounds(&part.surface.positions, &Mat4::IDENTITY);
     let margin = (high - low) * 0.05;
     if low.cmple(margin).all() && high.cmpge(-margin).all() {
@@ -296,7 +372,7 @@ fn center_origin(part: &mut Part) {
 
 /// Stand the model on the ground, centred, at a workable size. Returns its scale and
 /// size.
-fn arrange(parts: &mut [Part]) -> Result<(f32, Vec3), String> {
+fn arrange(parts: &mut [Part], placement: ImportPlacement) -> Result<(f32, Vec3), String> {
     let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
     for part in &*parts {
         let (l, h) = bounds(&part.surface.positions, &part.place);
@@ -309,6 +385,9 @@ fn arrange(parts: &mut [Part]) -> Result<(f32, Vec3), String> {
     }
     if !longest.is_finite() {
         return Err("The model has vertices at impossible places.".into());
+    }
+    if placement == ImportPlacement::Source {
+        return Ok((1., size));
     }
     // Powers of ten keep the numbers of the file readable.
     let scale = match SENSIBLE_SIZES.contains(&longest) {
@@ -350,9 +429,12 @@ fn object(mut part: Part, materials: &[Material]) -> Option<(Object, bool)> {
     }
     let (low, high) = bounds(&part.surface.positions, &Mat4::IDENTITY);
     let Surface {
+        animation,
+        colors,
         positions,
         normals,
         uvs,
+        uv1,
         triangles,
     } = part.surface;
     let mut mesh = Mesh::new(
@@ -361,6 +443,12 @@ fn object(mut part: Part, materials: &[Material]) -> Option<(Object, bool)> {
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+    if !colors.is_empty() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    }
+    if !uv1.is_empty() {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv1);
+    }
     let textured = !uvs.is_empty();
     if textured {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
@@ -369,6 +457,7 @@ fn object(mut part: Part, materials: &[Material]) -> Option<(Object, bool)> {
     let bumpy = part.material.is_some_and(|m| materials[m].normal.is_some());
     let shaded = !(bumpy && textured) || mesh.generate_tangents().is_ok();
     let object = Object {
+        animation,
         name: clean_name(&part.name),
         transform,
         mesh,
@@ -391,3 +480,37 @@ fn clean_name(name: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Decode a standalone material map using the same memory checks and color
+/// conversion as textures embedded in a model.
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub(crate) fn read_map(path: &Path, srgb: bool) -> Result<Image, String> {
+    let (_, data) = source::Source::open(path)?;
+    let texture = if srgb {
+        Texture::Color {
+            image: data.into(),
+            alpha: None,
+        }
+    } else {
+        Texture::Data(data.into())
+    };
+    textures::make_all(&[texture])?
+        .pop()
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "Cannot decode texture {}. Use a supported image format.",
+                path.display()
+            )
+        })
+}
+
+#[cfg(feature = "agent")]
+pub(crate) fn import_now(
+    world: &mut World,
+    path: &Path,
+    placement: ImportPlacement,
+    existing: impl Iterator<Item = (bevy::camera::primitives::Aabb, GlobalTransform)>,
+) -> Result<String, String> {
+    place::add_among(world, read_at(path, placement)?, existing)
+}

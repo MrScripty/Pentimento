@@ -113,6 +113,30 @@ fn tiled(folder: &Folder) -> PathBuf {
 }
 
 #[test]
+fn selected_materials_and_pictures_stay_with_the_model() {
+    let (mut app, _) = editor();
+    let expected = [177, 13, 92, 255];
+    let companions = [
+        (
+            "tile.mtl".into(),
+            b"newmtl tile\nmap_Kd images/tile.png\n".to_vec(),
+        ),
+        ("tile.png".into(), png(8, 4, |_, _| expected)),
+    ];
+    let report =
+        crate::import_model_files(app.world_mut(), "tile.obj", TILED.as_bytes(), companions)
+            .unwrap();
+    assert!(report.contains("tile: 1 object, 2 triangles"), "{report}");
+    let bytes = crate::project_bytes(app.world_mut()).unwrap();
+    drop(app);
+    let (mut host, _) = editor();
+    crate::open_project_bytes(host.world_mut(), bytes).unwrap();
+    let tile = named(&mut host, "Tile");
+    let color = image(&host, &material(&host, tile).base_color_texture);
+    assert_eq!(color.data.as_deref().unwrap(), expected.repeat(8 * 4));
+}
+
+#[test]
 fn an_imported_model_is_saved_with_its_textures_and_needs_its_files_no_more() {
     let folder = Folder::new();
     let (mut app, _) = editor();
@@ -195,7 +219,25 @@ fn a_failed_import_changes_nothing() {
 }
 
 #[test]
-fn many_parts_are_joined_by_material() {
+fn an_import_with_too_few_identifiers_leaves_no_partial_model() {
+    let folder = Folder::new();
+    let path = folder.file(
+        "two.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\no First\nf 1 2 3\no Second\nf 1 2 3\n",
+    );
+    let (mut app, _) = editor();
+    crate::add_object::restore_project_counter(app.world_mut(), u64::MAX - 2);
+    let before = state(&mut app);
+    assert!(import(&mut app, &path).unwrap_err().contains("identifiers"));
+    assert_eq!(state(&mut app), before);
+    assert_eq!(
+        crate::add_object::project_counter(app.world()),
+        u64::MAX - 2
+    );
+}
+
+#[test]
+fn many_parts_sharing_materials_keep_their_names_and_surfaces() {
     let folder = Folder::new();
     folder.file("two.mtl", "newmtl m0\nKd 1 0 0\nnewmtl m1\nKd 0 0 1\n");
     let mut text = "mtllib two.mtl\n".to_owned();
@@ -211,8 +253,14 @@ fn many_parts_are_joined_by_material() {
     let (mut app, _) = editor();
     let before = state(&mut app).0;
     let message = import(&mut app, &path).unwrap();
-    assert!(message.contains("joined"), "{message}");
-    assert_eq!(state(&mut app).0, before + 2);
+    assert!(message.contains("300 objects"), "{message}");
+    assert_eq!(state(&mut app).0, before + 300);
+    for i in 0..300 {
+        let entity = named(&mut app, &format!("Part{i}"));
+        assert_eq!(mesh(&app, entity).count_vertices(), 3);
+        let color = material(&app, entity).base_color.to_srgba();
+        assert_eq!(color.red > color.blue, i % 2 == 0);
+    }
 }
 
 #[test]
@@ -340,7 +388,7 @@ fn benchmark_large_models() {
     }
     let read = |path: PathBuf| {
         let started = std::time::Instant::now();
-        let model = super::read(&path, 256).unwrap();
+        let model = super::read(&path).unwrap();
         let time = started.elapsed().as_millis();
         println!(
             "{:?}: {} triangles, {time} ms",
@@ -349,7 +397,7 @@ fn benchmark_large_models() {
         );
         let (mut app, _) = editor();
         let started = std::time::Instant::now();
-        let model = super::read(&path, 256).unwrap();
+        let model = super::read(&path).unwrap();
         println!("again {} ms", started.elapsed().as_millis());
         let started = std::time::Instant::now();
         super::place::add(app.world_mut(), model).unwrap();
@@ -373,4 +421,29 @@ fn benchmark_large_models() {
     run(&mut app, export).unwrap();
     println!("exported in {} ms", started.elapsed().as_millis());
     drop(read(path));
+}
+
+#[test]
+fn vertex_colors_survive_embedded_model_and_project_storage() {
+    let obj = b"v 0 0 0 1 0 0\nv 1 0 0 0 1 0\nv 0 1 0 0 0 1\nf 1 2 3\n";
+    let ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n3 0 1 2\n";
+    for (name, bytes) in [("color.obj", &obj[..]), ("color.ply", &ply[..])] {
+        let (mut app, _) = crate::project::tests::editor();
+        crate::import_model_bytes(app.world_mut(), name, bytes).unwrap();
+        let bytes = crate::project_bytes(app.world_mut()).unwrap();
+        let (mut host, _) = crate::project::tests::editor();
+        crate::open_project_bytes(host.world_mut(), bytes).unwrap();
+        let world = host.world_mut();
+        let meshes = world.resource::<Assets<Mesh>>();
+        let values = meshes
+            .iter()
+            .find_map(|(_, m)| m.attribute(Mesh::ATTRIBUTE_COLOR))
+            .unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x4(colors) = values else {
+            panic!()
+        };
+        for expected in [[1., 0., 0., 1.], [0., 1., 0., 1.], [0., 0., 1., 1.]] {
+            assert!(colors.contains(&expected), "{name} {colors:?}");
+        }
+    }
 }

@@ -166,7 +166,8 @@ mod tests {
         ];
         let indices = vec![0, 1, 2];
 
-        let vp = Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1, 1000.0);
+        let vp =
+            bevy::math::proj::perspective(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1, 1000.0);
 
         let coverage = estimate_pixel_coverage_cpu(
             &positions,
@@ -196,7 +197,8 @@ mod tests {
         ];
         let indices = vec![0, 1, 2];
 
-        let vp = Mat4::perspective_rh(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1, 1000.0);
+        let vp =
+            bevy::math::proj::perspective(std::f32::consts::FRAC_PI_3, 16.0 / 9.0, 0.1, 1000.0);
 
         let coverage = estimate_pixel_coverage_cpu(
             &positions,

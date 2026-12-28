@@ -63,7 +63,7 @@ impl Studio {
 
     /// The light once every pattern is there.
     pub(super) fn patterns(&mut self) -> Vec<f32> {
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         while !ready_for_picture(self.app.world_mut()) {
             assert!(started.elapsed().as_secs() < 60, "a pattern is never ready");
             self.app.update();
@@ -113,7 +113,7 @@ fn caustics_are_a_key_light_that_keeps_its_shadows() {
     let sun = studio.patterned(LightKind::Directional, sun, 1500.0);
     let even = studio.patterns();
     let caustics = LightPattern::new(LightPatternKind::Caustics, LightKind::Directional);
-    let asked = std::time::Instant::now();
+    let asked = web_time::Instant::now();
     studio.set(&sun, Some(caustics.clone()));
     let net = studio.patterns();
     println!("seen after {} ms", asked.elapsed().as_millis());
@@ -255,4 +255,120 @@ fn a_spot_light_shows_its_picture_upright_and_only_once() {
     studio.set(&lamp, Some(repeated));
     let picture = studio.patterns();
     near(part(&picture, -2.4, 1.3), 1.0);
+}
+
+#[test]
+#[ignore = "needs a graphics adapter"]
+fn every_projector_keeps_its_slide_when_the_binding_array_fills() {
+    let mut studio = Studio::editor(&yard(Vec3::new(0., 14., 0.01)), UVec2::splat(192));
+    let place = Transform::from_xyz(-2., 4., 0.).looking_to(Vec3::NEG_Y, Vec3::NEG_Z);
+    let mut lamp = LightSettings::new(LightKind::Spot);
+    lamp.shadows = false;
+    lamp.intensity = 60_000.;
+    let mut lights = Vec::new();
+    for i in 0..12 {
+        let world = studio.app.world_mut();
+        let entity =
+            crate::look::lights::spawn(world, lamp.clone(), None, format!("Lamp {i}"), place);
+        lights.push(world.get::<SceneLight>(entity).unwrap().id);
+    }
+    studio.app.update();
+    let energy = |studio: &mut Studio| studio.patterns().iter().sum::<f32>();
+    let even = energy(&mut studio);
+    assert!(even > 0.);
+    let project = |studio: &mut Studio, i: usize, v| {
+        // The square slide must cover the entire circular cone. A wide
+        // slide would correctly block the top and bottom of the beam.
+        let file = png(8, 8, |_, _| [v, v, v, 255]);
+        crate::look::use_slide_bytes(
+            studio.app.world_mut(),
+            lights[i],
+            &format!("{i}.png"),
+            &file,
+        )
+        .unwrap();
+    };
+    for i in 0..12 {
+        project(&mut studio, i, 0);
+    }
+    studio.app.update();
+    let dark = energy(&mut studio) / even;
+    assert!(dark < 0.001, "light leaked through black slides: {dark}");
+    for i in [0, 6, 11] {
+        project(&mut studio, i, 255);
+        studio.app.update();
+        let one = energy(&mut studio) / even;
+        assert!((one - 1. / 12.).abs() < 0.002, "lamp {i} contributes {one}");
+        project(&mut studio, i, 0);
+    }
+    // Returning to the device's ordinary binding path must also refresh the image.
+    for &id in &lights[8..] {
+        look(
+            &mut studio.app,
+            LookCommand::SetLight {
+                id,
+                light: lamp.clone(),
+            },
+        );
+    }
+    let four = energy(&mut studio) / even;
+    assert!(
+        (four - 4. / 12.).abs() < 0.002,
+        "four lamps contribute {four}"
+    );
+}
+
+#[test]
+#[ignore = "needs a graphics adapter"]
+fn a_supplementary_sun_keeps_the_native_brightness_and_wall_shadow() {
+    let size = UVec2::splat(256);
+    let scene = yard(Vec3::new(0., 14., 0.01));
+    let mut studio = Studio::editor_on(&scene, size, device_for_test(true, false));
+    studio
+        .app
+        .world_mut()
+        .entity_mut(studio.parts[0])
+        .insert(crate::Ground);
+    let sun = Transform::from_xyz(8., 10., 1.).looking_at(Vec3::ZERO, Vec3::Y);
+    let mut light = studio.patterned(LightKind::Directional, sun, 1500.);
+    light.light.shadows = false;
+    studio.set(&light, None);
+    let even = studio.patterns();
+    let first = even.iter().sum::<f32>();
+    assert!(first > 0.);
+    // The single-texture renderer receives the document light while its
+    // cascaded slot is occupied by a different source.
+    let extra = |studio: &mut Studio| {
+        let world = studio.app.world_mut();
+        let entity = world
+            .query_filtered::<Entity, With<SceneLight>>()
+            .single(world)
+            .unwrap();
+        world.entity_mut(entity).remove::<DirectionalLight>();
+        studio.app.update();
+        studio.patterns()
+    };
+    let other = extra(&mut studio);
+    let ratio = other.iter().sum::<f32>() / first;
+    assert!(
+        (ratio - 1.).abs() < 0.003,
+        "supplementary source power ratio {ratio}"
+    );
+    light.light.shadows = true;
+    studio.set(&light, None);
+    let shaded = extra(&mut studio);
+    let dimmed = shaded
+        .iter()
+        .zip(&other)
+        .filter(|(a, b)| **b > 0.01 && **a < 0.1 * **b)
+        .count();
+    assert!(
+        dimmed > 500 && dimmed < 20000,
+        "{dimmed} pixels under the wall"
+    );
+    let after = studio.light();
+    assert!(
+        after == shaded,
+        "attaching the map must not invalidate its own shadow"
+    );
 }

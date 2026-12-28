@@ -2,6 +2,7 @@
 //! Canvas Apply and DirectUV edit the same selected linear associated source.
 use crate::{MeshPaintTexture, MeshPaintingResource, PaintMode, PaintableMesh};
 use bevy::prelude::*;
+use painting::srgb::{linear_to_srgb, srgb_to_linear};
 use painting::uv_layers::{
     UV_COMPOSITOR, UvBlendMode, UvLayerDocument, UvLayerMeta, UvLayerOp, UvLayers,
     UvLayersDocument, UvPaintTarget,
@@ -11,6 +12,9 @@ use pentimento_ipc::{
     UvLayerState, UvReceiverInfo,
 };
 use rayon::prelude::*;
+
+#[path = "uv_resize_history.rs"]
+pub(crate) mod resize_history;
 
 #[cfg(test)]
 pub(crate) fn composite_display(
@@ -140,89 +144,6 @@ fn display_pixel(pixel: [f32; 4], mut base: [f32; 4], raw: Option<&[u8]>) -> [u8
     let [r, g, b] = rgb.map(linear_to_srgb);
     [r, g, b, rounded(out[3].clamp(0., 1.) * 255.) as u8]
 }
-/// Colour conversion by table. Every changed texel passes through here on the way
-/// to the screen, and the powers of the exact curve were most of that time.
-struct SrgbTables {
-    linear: [f32; 256],
-    /// Smallest linear value of each byte.
-    from: [f32; 257],
-    /// Byte at the start of each step of [`Self::STEP`] in a float's bits.
-    start: Vec<u8>,
-}
-impl SrgbTables {
-    /// Darker values all encode to zero.
-    const DARKEST: u32 = (1.0f32 / 8192.).to_bits();
-    const ONE: u32 = 1.0f32.to_bits();
-    const STEP: u32 = 16;
-
-    fn exact(v: f32) -> u8 {
-        let s = if v <= 0.0031308 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1. / 2.4) - 0.055
-        };
-        (s * 255.).round() as u8
-    }
-    fn new() -> Self {
-        let linear = std::array::from_fn(|i| {
-            let v = i as f32 / 255.;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        });
-        let from = std::array::from_fn(|byte| match byte {
-            0 => 0.,
-            256 => f32::INFINITY,
-            _ => {
-                let (mut below, mut at) = (0, Self::ONE);
-                while at - below > 1 {
-                    let middle = (below + at) / 2;
-                    if Self::exact(f32::from_bits(middle)) as usize >= byte {
-                        at = middle;
-                    } else {
-                        below = middle;
-                    }
-                }
-                f32::from_bits(at)
-            }
-        });
-        let start = (Self::DARKEST >> Self::STEP..=Self::ONE >> Self::STEP)
-            .map(|step| Self::exact(f32::from_bits(step << Self::STEP)))
-            .collect();
-        Self {
-            linear,
-            from,
-            start,
-        }
-    }
-    #[inline]
-    fn encode(&self, v: f32) -> u8 {
-        let bits = v.to_bits();
-        if !(v > 0.) || bits < Self::DARKEST {
-            return 0;
-        }
-        if bits >= Self::ONE {
-            return 255;
-        }
-        let step = (bits >> Self::STEP) - (Self::DARKEST >> Self::STEP);
-        // A step is narrower than any byte, so that at most one more begins in it. Which
-        // it is cannot be guessed, so there is no branch.
-        let byte = self.start[step as usize];
-        byte + u8::from(v >= self.from[byte as usize + 1])
-    }
-}
-static SRGB: std::sync::LazyLock<SrgbTables> = std::sync::LazyLock::new(SrgbTables::new);
-#[inline]
-fn srgb_to_linear(v: u8) -> f32 {
-    SRGB.linear[v as usize]
-}
-#[inline]
-fn linear_to_srgb(v: f32) -> u8 {
-    SRGB.encode(v)
-}
-
 #[cfg(test)]
 mod blend_display_tests {
     use super::*;
@@ -236,25 +157,6 @@ mod blend_display_tests {
             }
         }
         same(f32::NAN);
-    }
-    #[test]
-    fn color_tables_follow_the_exact_curve() {
-        for i in 0..=1_000_000 {
-            let v = i as f32 / 1_000_000.;
-            assert_eq!(linear_to_srgb(v), SrgbTables::exact(v), "{v}");
-        }
-        assert_eq!([-1., f32::NAN, 2.].map(linear_to_srgb), [0, 0, 255]);
-        // The first value of every byte, the last one before it, and every step's ends.
-        let steps = SrgbTables::DARKEST >> SrgbTables::STEP..=SrgbTables::ONE >> SrgbTables::STEP;
-        let steps = steps.map(|step| f32::from_bits(step << SrgbTables::STEP));
-        for v in SRGB.from[1..256].iter().copied().chain(steps) {
-            for v in [v.next_down(), v] {
-                assert_eq!(linear_to_srgb(v), SrgbTables::exact(v), "{v}");
-            }
-        }
-        for byte in 0..=255 {
-            assert_eq!(linear_to_srgb(srgb_to_linear(byte)), byte);
-        }
     }
     #[test]
     fn lone_blended_layer_keeps_isolated_stack_over_colored_original() {
@@ -509,8 +411,8 @@ pub(crate) fn state(world: &mut World) -> UvLayerState {
                 })
                 .collect();
             let bake = |redo| crate::painted_height::bake_is_next(world, entity, redo);
-            result.can_undo = l.undo_count() > 0 || bake(false);
-            result.can_redo = l.redo_count() > 0 || bake(true);
+            result.can_undo = r.undo_count(id) > 0 || bake(false);
+            result.can_redo = r.redo_count(id) > 0 || bake(true);
         }
     }
     result.projection_preview = world
@@ -696,26 +598,27 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         .get_resource::<crate::ProjectionTargets>()
         .map(|t| t.document_layers(entity))
         .unwrap_or_default();
-    let layer = |id: usize, name: String, pixels: Vec<[f32; 4]>| UvLayerDocument {
-        meta: UvLayerMeta {
-            id: id as u32,
-            name,
-            blend_mode: UvBlendMode::Normal,
-            visible: true,
-            opacity: 1.,
-            locked: false,
-            alpha_lock: false,
-            mask_enabled: false,
-            paint_target: UvPaintTarget::Color,
-        },
-        mask: None,
-        material: None,
-        height: None,
-        live: None,
-        live_mask: None,
-        shading: None,
-        pixels: pixels.into(),
-    };
+    let layer =
+        |id: usize, name: String, pixels: painting::plane::Plane<[f32; 4]>| UvLayerDocument {
+            meta: UvLayerMeta {
+                id: id as u32,
+                name,
+                blend_mode: UvBlendMode::Normal,
+                visible: true,
+                opacity: 1.,
+                locked: false,
+                alpha_lock: false,
+                mask_enabled: false,
+                paint_target: UvPaintTarget::Color,
+            },
+            mask: None,
+            material: None,
+            height: None,
+            live: None,
+            live_mask: None,
+            shading: None,
+            pixels,
+        };
     // A canvas projected over direct paint used that paint's texture as its base.
     // Keep it on top, and give new strokes an empty layer above both.
     let direct_below = !projection.is_empty()
@@ -723,7 +626,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
     let mut data = Vec::new();
     let mut raw = Some(raw);
     if direct_below {
-        data.push(layer(0, "Layer 1".into(), raw.take().unwrap()));
+        data.push(layer(0, "Layer 1".into(), raw.take().unwrap().into()));
     }
     for (plane, pixels) in projection {
         if pixels.len() != w as usize * h as usize {
@@ -742,7 +645,7 @@ pub(crate) fn enable(world: &mut World, entity: Entity) -> Result<(), String> {
         Some(raw) => ("Layer 1", raw),
         None => ("Layer 2", vec![[0.; 4]; w as usize * h as usize]),
     };
-    data.push(layer(data.len(), name.into(), pixels));
+    data.push(layer(data.len(), name.into(), pixels.into()));
     for layer in &data {
         if layer
             .pixels
@@ -1068,11 +971,51 @@ pub(crate) fn install(
     r.uv_layers.insert(id, UvLayers::restore(document).unwrap());
 }
 
+/// Size is the longest edge in texels. Resource checks precede the atlas,
+/// the output planes, the composite and the display textures.
+pub(crate) fn resize_dimensions(
+    document: &UvLayersDocument,
+    size: u32,
+    edge: u32,
+) -> Result<(u32, u32), String> {
+    let (width, height) = (document.width, document.height);
+    let longest = width.max(height);
+    if size == 0 || longest == 0 {
+        return Err("Choose a positive texture size".into());
+    }
+    let resolution = pentimento_ipc::PaintOperation::texture_size([width, height], size).into();
+    crate::graphics_limits::texture(resolution, edge)?;
+    if longest != size {
+        let channels = document
+            .layers
+            .iter()
+            .map(UvLayerDocument::channels)
+            .fold(0usize, usize::saturating_add);
+        let texels = resolution.0 as usize * resolution.1 as usize;
+        painting::uv_layers::check_room(texels.saturating_mul(channels.saturating_add(20)))?;
+    }
+    Ok(resolution)
+}
+
+pub(crate) fn resize_layers(
+    document: &mut UvLayersDocument,
+    surface: &painting::SurfaceAtlas,
+) -> Result<(), String> {
+    let width = document.width;
+    (document.width, document.height) = surface.dimensions();
+    for layer in &mut document.layers {
+        use painting::surface_fill::resample;
+        move_planes(
+            layer,
+            |plane| resample(surface, plane, width),
+            |plane| resample(surface, plane, width),
+        );
+    }
+    document.validate()
+}
+
 /// Give an object's paint another texture size, carrying every layer over.
 pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(), String> {
-    if !pentimento_ipc::PAINT_TEXTURE_SIZES.contains(&size) {
-        return Err("Choose one of the offered texture sizes".into());
-    }
     let paintable = *world
         .get::<PaintableMesh>(entity)
         .ok_or("Choose an object first")?;
@@ -1081,23 +1024,16 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
     if r.has_active_stroke() || r.has_projection_preview() || r.history_conflicted(id) {
         return Err("Finish or cancel the stroke or projection preview first".into());
     }
-    let mut document = r
+    let document = r
         .uv_layers(id)
         .ok_or("This object's paint has no layers")?
-        .document()
-        .clone();
-    let (width, height) = (document.width, document.height);
-    let longest = width.max(height);
-    if longest == size {
+        .document();
+    let resolution =
+        resize_dimensions(document, size, crate::graphics_limits::texture_edge(world))?;
+    if resolution == (document.width, document.height) {
         return Ok(());
     }
-    let scaled = |v: u32| (v as u64 * size as u64 / longest as u64).max(1) as u32;
-    (document.width, document.height) = (scaled(width), scaled(height));
-    let channels: usize = document.layers.iter().map(UvLayerDocument::channels).sum();
-    let texels = document.width as usize * document.height as usize;
-    painting::uv_layers::check_room(texels.saturating_mul(channels)).map_err(
-        |_| "These layers do not fit at that size. Merge some first or choose a smaller size.",
-    )?;
+    let mut document = document.clone();
     let handle = world
         .get::<MeshMaterial3d<StandardMaterial>>(entity)
         .ok_or("Missing material")?
@@ -1119,23 +1055,12 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
         world
             .resource_scope(
                 |world, mut cache: Mut<crate::surface_cache::SurfaceCache>| {
-                    cache.atlas(
-                        &world.resource_ref::<Assets<Mesh>>(),
-                        mesh,
-                        (document.width, document.height),
-                    )
+                    cache.atlas(&world.resource_ref::<Assets<Mesh>>(), mesh, resolution)
                 },
             )
             .ok_or("This object's layout does not fit that size")?
     };
-    for layer in &mut document.layers {
-        use painting::surface_fill::resample;
-        move_planes(
-            layer,
-            |plane| resample(&surface, plane, width),
-            |plane| resample(&surface, plane, width),
-        );
-    }
+    resize_layers(&mut document, &surface)?;
     // The object's own texture lies below the paint texel for texel.
     let original_texture = match &texture.original_texture {
         None => None,
@@ -1147,7 +1072,7 @@ pub(crate) fn resize(world: &mut World, entity: Entity, size: u32) -> Result<(),
             Some(images.add(resized))
         }
     };
-    replace(world, entity, document, original_texture)
+    resize_history::commit(world, entity, id, document, original_texture)
 }
 
 /// Bring every plane of a layer to another layout of the texture.
@@ -1156,9 +1081,11 @@ fn move_planes(
     texels: impl Fn(&[[f32; 4]]) -> Vec<[f32; 4]>,
     values: impl Fn(&[[f32; 1]]) -> Vec<[f32; 1]>,
 ) {
-    let mut pixels = texels(&layer.pixels);
-    painting::pixel_filter::keep_valid(&mut pixels, None);
-    layer.pixels = pixels.into();
+    if !layer.pixels.is_empty() {
+        let mut pixels = texels(&layer.pixels);
+        painting::pixel_filter::keep_valid(&mut pixels, None);
+        layer.pixels = pixels.into();
+    }
     if let Some(material) = &mut layer.material {
         *material = texels(material)
             .into_iter()
@@ -1174,6 +1101,19 @@ fn move_planes(
     let shading = layer.shading.iter_mut().flat_map(|s| s.planes_mut());
     for plane in shares.chain(shading) {
         *plane = moved(plane).map(|[v]| v.clamp(0.0, 1.0)).collect();
+    }
+}
+
+/// Move both hand painted layers and recipe masks. Empty recipe planes
+/// are regenerated at their new surface positions on demand.
+pub(crate) fn carry_layers(doc: &mut UvLayersDocument, places: &[Vec2]) {
+    use painting::surface_fill::carry;
+    for layer in &mut doc.layers {
+        move_planes(
+            layer,
+            |p| carry(places, p, doc.width),
+            |p| carry(places, p, doc.width),
+        );
     }
 }
 
@@ -1290,12 +1230,8 @@ impl PlacedPaint {
     ) -> Result<Self, String> {
         use painting::surface_fill::carry;
         let mut layers = self.layers.clone();
-        for layer in layers.iter_mut().flat_map(|l| &mut l.layers) {
-            move_planes(
-                layer,
-                |plane| carry(places, plane, width),
-                |plane| carry(places, plane, width),
-            );
+        if let Some(doc) = &mut layers {
+            carry_layers(doc, places);
         }
         let texture = match &self.texture {
             None => None,
@@ -1377,7 +1313,7 @@ pub(crate) fn move_texels(
         });
         world
             .resource_mut::<MeshPaintingResource>()
-            .move_texels(id, moves, original);
+            .move_texels(id, moves, original)?;
         if let Some(mut texture) = world.get_mut::<MeshPaintTexture>(entity) {
             is_bound = !texture.has_paint;
             if moved.is_some() {
@@ -1421,21 +1357,16 @@ fn moved_image(
 }
 
 /// A copy of an sRGB image at another size.
-fn resized_image(image: &Image, width: u32, height: u32) -> Option<Image> {
+pub(crate) fn resized_image(image: &Image, width: u32, height: u32) -> Option<Image> {
     let size = image.texture_descriptor.size;
     let data = image.data.as_ref()?;
     if data.len() != size.width as usize * size.height as usize * 4 {
         return None;
     }
-    let taps = size
-        .width
-        .div_ceil(width)
-        .max(size.height.div_ceil(height))
-        .max(1);
-    let texel = |x: i64, y: i64| {
-        let x = x.clamp(0, size.width as i64 - 1) as usize;
-        let y = y.clamp(0, size.height as i64 - 1) as usize;
-        let raw = &data[(y * size.width as usize + x) * 4..][..4];
+    let sampler =
+        painting::surface_fill::Resampler::new((size.width, size.height), (width, height))?;
+    let texel = |i: usize| {
+        let raw = &data[i * 4..][..4];
         let a = raw[3] as f32 / 255.0;
         [
             srgb_to_linear(raw[0]) * a,
@@ -1447,28 +1378,10 @@ fn resized_image(image: &Image, width: u32, height: u32) -> Option<Image> {
     let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
         for x in 0..width {
-            let mut sum = [0.0f32; 4];
-            for ty in 0..taps {
-                for tx in 0..taps {
-                    let place = |v: u32, t: u32, to: u32, from: u32| {
-                        (v as f32 + (t as f32 + 0.5) / taps as f32) / to as f32 * from as f32 - 0.5
-                    };
-                    let (u, v) = (
-                        place(x, tx, width, size.width),
-                        place(y, ty, height, size.height),
-                    );
-                    let (fx, fy) = (u - u.floor(), v - v.floor());
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let k = (if dx == 1 { fx } else { 1.0 - fx })
-                            * (if dy == 1 { fy } else { 1.0 - fy });
-                        let p = texel(u.floor() as i64 + dx, v.floor() as i64 + dy);
-                        for (s, p) in sum.iter_mut().zip(p) {
-                            *s += p * k;
-                        }
-                    }
-                }
-            }
-            let a = sum[3] / (taps * taps) as f32;
+            let center =
+                (Vec2::new(x as f32, y as f32) + 0.5) / Vec2::new(width as f32, height as f32);
+            let sum = sampler.sample(center, texel);
+            let a = sum[3];
             let c = |v: f32| linear_to_srgb(if sum[3] > 0.0 { v / sum[3] } else { 0.0 });
             bytes.extend([c(sum[0]), c(sum[1]), c(sum[2]), (a * 255.0).round() as u8]);
         }

@@ -86,9 +86,14 @@ impl Plugin for EditModePlugin {
             .add_systems(
                 Update,
                 (
-                    handle_edit_mode_events,
-                    apply_mode_request,
-                    choose_initial_paint_target.after(crate::paint_mode::handle_paint_mode_toggle),
+                    handle_edit_mode_events.before(apply_mode_request),
+                    apply_mode_request.before(crate::paint_mode::handle_paint_mode_toggle),
+                    // A stroke can arrive on the very update that finishes a
+                    // mode switch. Both input routes need the same receiver.
+                    choose_initial_paint_target
+                        .after(apply_mode_request)
+                        .after(crate::paint_mode::handle_paint_mode_toggle)
+                        .before(crate::paint_mode::handle_paint_input),
                 ),
             );
     }
@@ -224,8 +229,16 @@ fn apply_mode_request(world: &mut World) {
     }
     let now = current(world);
     let mut state = world.resource_mut::<ModeRequest>();
-    if now == wanted || state.waited > MODE_CHANGE_FRAMES {
+    if now == wanted {
         state.mode = None;
+        return;
+    }
+    if state.waited > MODE_CHANGE_FRAMES && now != EditMode::None {
+        state.mode = None;
+        reject(
+            world,
+            "The current edit session did not close. Finish the active operation and try again.",
+        );
         return;
     }
     let first = state.waited == 0;
@@ -370,7 +383,7 @@ fn enter_mesh_mode(world: &mut World, mode: EditMode) -> Result<(), String> {
 /// Paint mode opens ready to use: on the canvas when its view is open, otherwise
 /// directly on the objects in the scene. An object selected since the last time comes
 /// before the one that was painted last.
-fn choose_initial_paint_target(
+pub(crate) fn choose_initial_paint_target(
     world: &mut World,
     mut was_active: Local<bool>,
     #[cfg(all(feature = "mesh_painting", feature = "selection"))] mut selected: Local<Vec<Entity>>,
@@ -402,7 +415,7 @@ fn choose_initial_paint_target(
         && !crate::direct_uv_tool::is_direct(world)
         && crate::paint_receivers::any_eligible(world)
     {
-        crate::direct_uv_tool::set_target(world, pentimento_ipc::PaintTarget::DirectUv);
+        crate::direct_uv_tool::start_on_objects(world);
     }
     #[cfg(not(feature = "mesh_painting"))]
     let _ = (entered, has_canvas);
@@ -510,5 +523,21 @@ mod tests {
         world.resource_mut::<crate::SculptState>().active = false;
         world.run_system_once(apply_mode_request).unwrap();
         assert!(world.resource::<PaintMode>().active);
+    }
+
+    #[test]
+    fn a_refused_exit_reports_the_unsatisfied_request_once() {
+        let mut world = world();
+        world.resource_mut::<crate::SculptState>().active = true;
+        request(&mut world, EditMode::Paint);
+        for _ in 0..MODE_CHANGE_FRAMES + 3 {
+            world.run_system_once(apply_mode_request).unwrap();
+        }
+        assert!(!is_requested(&world));
+        assert_eq!(current(&world), EditMode::Sculpt);
+        assert!(matches!(
+            world.resource::<crate::OutboundUiMessages>().messages.as_slice(),
+            [pentimento_ipc::BevyToUi::Error { code, .. }] if code == "mode_change_rejected"
+        ));
     }
 }

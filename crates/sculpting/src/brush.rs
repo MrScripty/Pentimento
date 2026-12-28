@@ -12,6 +12,7 @@ use crate::types::{DeformationType, SculptDab, SculptStrokeHeader, SculptStrokeP
 /// Falloff curve for brush influence.
 ///
 /// Determines how brush strength decreases from center to edge.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum FalloffCurve {
@@ -73,7 +74,9 @@ impl FalloffCurve {
 }
 
 /// Brush preset configuration.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct BrushPreset {
     /// Display name
     pub name: String,

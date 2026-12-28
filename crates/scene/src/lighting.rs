@@ -7,14 +7,14 @@
 //! With the `atmosphere` feature enabled, uses Bevy's built-in atmospheric
 //! scattering for realistic sky rendering.
 
-#[cfg(not(feature = "atmosphere"))]
+#[cfg(any(not(feature = "atmosphere"), target_arch = "wasm32"))]
 use bevy::light::GlobalAmbientLight;
 use bevy::prelude::*;
 use pentimento_ipc::LightingSettings;
 
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 use bevy::light::atmosphere::ScatteringMedium;
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 use bevy::prelude::light_consts::lux;
 
 /// Calculate sun direction from time of day and azimuth angle
@@ -184,12 +184,36 @@ const SUN_ARC_TILT: f32 = 35.0;
 /// Orientation of the sun for a time in hours. It rises at 6:00, is highest at
 /// 12:00, sets at 18:00 and is below the horizon at night.
 #[cfg(feature = "atmosphere")]
-fn sun_transform(time_of_day: f32, azimuth_degrees: f32) -> Transform {
+pub(crate) fn sun_transform(time_of_day: f32, azimuth_degrees: f32) -> Transform {
     let (height, along) = ((time_of_day - 6.0) / 24.0 * std::f32::consts::TAU).sin_cos();
     let (side, up) = SUN_ARC_TILT.to_radians().sin_cos();
     let to_sun = Vec3::new(height * side, height * up, along);
     let azimuth = Quat::from_rotation_y(azimuth_degrees.to_radians());
     Transform::default().looking_to(-(azimuth * to_sun), Vec3::Y)
+}
+
+/// One placement for the direct light and the surface recipes that follow it.
+#[cfg(feature = "atmosphere")]
+pub(crate) fn daylight(sky: &pentimento_ipc::LightingSettings) -> Transform {
+    if sky.use_time_of_day {
+        sun_transform(sky.time_of_day, sky.azimuth_angle)
+    } else {
+        let toward = Quat::from_rotation_y(sky.azimuth_angle.to_radians())
+            * Vec3::from(sky.sun_direction).normalize_or_zero();
+        Transform::default().looking_to(-toward, Vec3::Y)
+    }
+}
+
+/// At the top of the atmosphere, before the sky filters the light.
+/// Manual placement uses the supplied illuminance and sRGB colour.
+#[cfg(feature = "atmosphere")]
+pub(crate) fn incident_sun(settings: &LightingSettings) -> Vec3 {
+    let source = if settings.use_time_of_day {
+        Vec3::splat(light_consts::lux::RAW_SUNLIGHT)
+    } else {
+        Vec3::from_array(settings.sun_color.map(Srgba::gamma_function)) * settings.sun_intensity
+    };
+    source * ((1. - settings.cloudiness * 0.3) * (1. - settings.pollution * 0.4))
 }
 
 /// Marker component for the sun directional light
@@ -215,7 +239,7 @@ impl Default for SceneLighting {
 }
 
 /// Resource tracking atmosphere rendering state (atmosphere feature only)
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 #[derive(Resource)]
 pub struct AtmosphereState {
     /// Handle to the scattering medium asset
@@ -228,13 +252,15 @@ pub struct LightingPlugin;
 impl Plugin for LightingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SceneLighting>()
-            .add_systems(Startup, setup_lighting)
-            .add_systems(Update, update_lighting);
+            .add_systems(Startup, setup_lighting);
+        // The WebGL surroundings system updates the sun and the sky together.
+        #[cfg(any(not(feature = "atmosphere"), not(target_arch = "wasm32")))]
+        app.add_systems(Update, update_lighting);
     }
 }
 
 /// Spawn the sun light and ambient light
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 pub(crate) fn setup_lighting(
     mut commands: Commands,
     lighting: Res<SceneLighting>,
@@ -263,7 +289,7 @@ pub(crate) fn setup_lighting(
 }
 
 /// Spawn the sun light and ambient light (non-atmosphere version)
-#[cfg(not(feature = "atmosphere"))]
+#[cfg(any(not(feature = "atmosphere"), target_arch = "wasm32"))]
 pub(crate) fn setup_lighting(mut commands: Commands, lighting: Res<SceneLighting>) {
     let settings = &lighting.settings;
 
@@ -305,7 +331,7 @@ pub(crate) fn setup_lighting(mut commands: Commands, lighting: Res<SceneLighting
 /// Update lighting when settings change (atmosphere version)
 ///
 /// Uses Bevy's change detection via `is_changed()` instead of a manual dirty flag.
-#[cfg(feature = "atmosphere")]
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 fn update_lighting(
     lighting: Res<SceneLighting>,
     mut sun_query: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
@@ -314,29 +340,18 @@ fn update_lighting(
         return;
     }
 
-    let use_time_of_day = lighting.settings.use_time_of_day;
+    let azimuth_angle = lighting.settings.azimuth_angle;
     let time_of_day = lighting.settings.time_of_day;
     let cloudiness = lighting.settings.cloudiness;
-    let azimuth_angle = lighting.settings.azimuth_angle;
     let pollution = lighting.settings.pollution;
 
     for (mut light, mut transform) in sun_query.iter_mut() {
-        if use_time_of_day {
-            *transform = sun_transform(time_of_day, azimuth_angle);
-        } else {
-            // Use explicit direction from settings (still apply azimuth rotation)
-            let base_dir = Vec3::from_array(lighting.settings.sun_direction).normalize();
-            let azimuth_rad = azimuth_angle.to_radians();
-            let rotation = Quat::from_rotation_y(azimuth_rad);
-            let direction = (rotation * base_dir).normalize();
-            *transform = Transform::default().looking_to(-direction, Vec3::Y);
-        }
+        *transform = daylight(&lighting.settings);
 
-        // With atmosphere, use raw sunlight - atmosphere handles attenuation
-        // Cloudiness and pollution modulate illuminance
-        let cloud_factor = 1.0 - (cloudiness * 0.3); // Up to 30% reduction for thick clouds
-        let pollution_factor = 1.0 - (pollution * 0.4); // Up to 40% reduction for heavy pollution
-        light.illuminance = lux::RAW_SUNLIGHT * cloud_factor * pollution_factor;
+        let source = incident_sun(&lighting.settings);
+        light.illuminance = source.max_element();
+        let tint = source / light.illuminance.max(f32::MIN_POSITIVE);
+        light.color = Color::linear_rgb(tint.x, tint.y, tint.z);
     }
 
     info!(

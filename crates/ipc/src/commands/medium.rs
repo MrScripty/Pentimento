@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// What the settings started from.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediumKind {
     ClearWater,
@@ -12,6 +13,7 @@ pub enum MediumKind {
 }
 
 /// Water or air that takes light away with distance and scatters other light in.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Medium {
     pub kind: MediumKind,

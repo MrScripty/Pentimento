@@ -9,47 +9,77 @@ pub(super) struct KeysPlugin;
 
 impl Plugin for KeysPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreUpdate, object_keys.after(bevy::input::InputSystems));
+        // Native input is admitted in PreUpdate. The current frame must be
+        // available before this system checks which route owns the keys.
+        app.add_systems(Update, object_keys);
     }
 }
 
-fn object_keys(world: &mut World) {
-    let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
-        return;
-    };
-    if keys.get_just_pressed().next().is_none() {
-        return;
+fn command(code: KeyCode, ctrl: bool, shift: bool) -> Option<SceneObjectCommand> {
+    match code {
+        KeyCode::KeyZ if ctrl && shift => Some(SceneObjectCommand::Redo),
+        KeyCode::KeyZ if ctrl => Some(SceneObjectCommand::Undo),
+        KeyCode::KeyY if ctrl => Some(SceneObjectCommand::Redo),
+        KeyCode::Delete if !ctrl => Some(SceneObjectCommand::Delete),
+        KeyCode::KeyD if !ctrl && shift => Some(SceneObjectCommand::Duplicate),
+        _ => None,
     }
-    // A quick press may end in the frame that it began in.
-    let held = |pair: [KeyCode; 2]| keys.any_pressed(pair) || keys.any_just_released(pair);
-    let ctrl = held([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let command = if ctrl && keys.just_pressed(KeyCode::KeyZ) {
-        match shift {
-            true => SceneObjectCommand::Redo,
-            false => SceneObjectCommand::Undo,
-        }
-    } else if ctrl && keys.just_pressed(KeyCode::KeyY) {
-        SceneObjectCommand::Redo
-    } else if !ctrl && keys.just_pressed(KeyCode::Delete) {
-        SceneObjectCommand::Delete
-    } else if !ctrl && shift && keys.just_pressed(KeyCode::KeyD) {
-        SceneObjectCommand::Duplicate
-    } else {
+}
+
+/// The ordered stream calls here for each admitted object command. The
+/// shortcut never interrupts a transform or acts on an inactive workspace.
+pub(crate) fn object_key(world: &mut World, code: KeyCode, ctrl: bool, shift: bool) {
+    let Some(command) = command(code, ctrl, shift) else {
         return;
     };
-    let blocked = world
-        .get_resource::<crate::FrontendInputBlockState>()
-        .is_some_and(|blocks| blocks.blocks_keyboard());
-    // Brushes have an undo of their own, and a move ends before anything else.
     let free = world
         .get_resource::<crate::GizmoState>()
         .is_some_and(|gizmo| gizmo.always_visible && !gizmo.is_active);
-    let object = crate::edit_mode::current(world) == pentimento_ipc::EditMode::None;
-    if blocked || !free || !object {
+    if !free || crate::edit_mode::current(world) != pentimento_ipc::EditMode::None {
         return;
     }
     if let Err(message) = object_command(world, command) {
         tell(world, message);
+    }
+}
+
+fn object_keys(world: &mut World) {
+    if crate::frontend_input::native_scene_managed(world)
+        || world
+            .get_resource::<crate::FrontendInputBlockState>()
+            .is_some_and(|b| b.blocks_keyboard())
+    {
+        return;
+    }
+    // Standalone hosts can use ordered keys without the sculpt plugin.
+    let presses = world
+        .get_resource::<crate::FrontendSceneKeyboardInput>()
+        .and_then(|native| native.editing_keys(crate::project_generation(world)))
+        .map(|events| {
+            events
+                .filter(|(_, m, _)| !m.alt && (!m.meta || cfg!(target_os = "macos")))
+                .map(|(code, m, _)| (code, m.ctrl || m.meta, m.shift))
+                .collect::<Vec<_>>()
+        });
+    if let Some(presses) = presses {
+        for (code, ctrl, shift) in presses {
+            object_key(world, code, ctrl, shift);
+        }
+        return;
+    }
+    let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
+        return;
+    };
+    let held = |pair: [KeyCode; 2]| keys.any_pressed(pair) || keys.any_just_released(pair);
+    if held([KeyCode::AltLeft, KeyCode::AltRight]) {
+        return;
+    }
+    let ctrl = held([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let shift = held([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    if let Some(code) = [KeyCode::KeyZ, KeyCode::KeyY, KeyCode::Delete, KeyCode::KeyD]
+        .into_iter()
+        .find(|&key| keys.just_pressed(key) && command(key, ctrl, shift).is_some())
+    {
+        object_key(world, code, ctrl, shift);
     }
 }

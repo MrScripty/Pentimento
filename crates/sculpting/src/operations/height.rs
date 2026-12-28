@@ -22,7 +22,7 @@ pub fn bake_height(
     displacement: &Displacement,
     splits: u32,
 ) -> Result<ChunkedMesh, OperationError> {
-    let faces = 1usize.checked_shl(2 * splits);
+    let faces = splits.checked_mul(2).and_then(|n| 1usize.checked_shl(n));
     let faces = faces.and_then(|times| mesh.total_face_count().checked_mul(times));
     room_for(faces)?;
     let mut fine = mesh.clone();

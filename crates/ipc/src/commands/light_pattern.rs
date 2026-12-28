@@ -3,6 +3,7 @@
 use super::LightKind;
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightPatternKind {
     /// The net of light that waves throw onto the ground under water. It repeats
@@ -14,6 +15,7 @@ pub enum LightPatternKind {
 }
 
 /// What a spot or directional light shines through.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightPattern {
     pub kind: LightPatternKind,

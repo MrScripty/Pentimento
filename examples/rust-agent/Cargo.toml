@@ -1,0 +1,36 @@
+[package]
+name = "pentimento-consumer"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+# A separate host has its own dependency graph and lockfile.
+[workspace]
+resolver = "2"
+
+[dependencies]
+pentimento-scene = { path = "../../crates/scene", features = ["agent"] }
+pentimento-egui-ui = { path = "../../crates/egui-ui", optional = true }
+
+[features]
+editor = ["dep:pentimento-egui-ui"]
+
+[[example]]
+name = "embedded"
+path = "src/embedded.rs"
+required-features = ["editor"]
+
+[patch.crates-io]
+pulp = { path = "../../vendor/pulp-0.22.3" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.painting]
+opt-level = 3
+
+[profile.dev.package.sculpting]
+opt-level = 3
+
+[profile.dev.package.pentimento-scene]
+debug = 0

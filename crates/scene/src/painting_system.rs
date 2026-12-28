@@ -13,6 +13,9 @@ use bevy::render::{
     renderer::{RenderDevice, RenderQueue},
     texture::GpuImage,
 };
+#[cfg(test)]
+use painting::srgb::linear_to_srgb;
+use painting::srgb::rgba8;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -348,53 +351,9 @@ impl DirtyTileUploadBuffer {
     }
 }
 
-/// Convert f32 RGBA surface data to u8 RGBA for GPU upload
-/// Input: &[u8] containing [f32; 4] per pixel (from CpuSurface::as_bytes)
-/// Output: Vec<u8> containing [u8; 4] per pixel
+/// Convert the linear pixels from CpuSurface::as_bytes for a full upload.
 fn surface_to_rgba8(surface_bytes: &[u8]) -> Vec<u8> {
-    // surface_bytes is &[u8] but contains f32 data
-    let f32_slice: &[[f32; 4]] = bytemuck::cast_slice(surface_bytes);
-    let mut output = Vec::with_capacity(f32_slice.len() * 4);
-
-    for pixel in f32_slice {
-        // Convert f32 (0.0-1.0) to u8 (0-255) with sRGB gamma
-        // Apply gamma correction: linear to sRGB
-        output.push(linear_to_srgb_u8(pixel[0]));
-        output.push(linear_to_srgb_u8(pixel[1]));
-        output.push(linear_to_srgb_u8(pixel[2]));
-        output.push((pixel[3].clamp(0.0, 1.0) * 255.0) as u8); // Alpha stays linear
-    }
-
-    output
-}
-
-/// Convert tile f32 RGBA data to u8 RGBA for partial GPU upload
-/// Input: &[[f32; 4]] per pixel (from TiledSurface::get_tile_data)
-/// Output: Vec<u8> containing [u8; 4] per pixel
-fn tile_data_to_rgba8(tile_data: &[[f32; 4]]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(tile_data.len() * 4);
-
-    for pixel in tile_data {
-        // Convert f32 (0.0-1.0) to u8 (0-255) with sRGB gamma
-        output.push(linear_to_srgb_u8(pixel[0]));
-        output.push(linear_to_srgb_u8(pixel[1]));
-        output.push(linear_to_srgb_u8(pixel[2]));
-        output.push((pixel[3].clamp(0.0, 1.0) * 255.0) as u8); // Alpha stays linear
-    }
-
-    output
-}
-
-/// Convert linear float to sRGB u8
-#[inline]
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let linear = linear.clamp(0.0, 1.0);
-    let srgb = if linear <= 0.0031308 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb * 255.0) as u8
+    rgba8(bytemuck::cast_slice(surface_bytes))
 }
 
 /// Plugin for the painting system
@@ -538,6 +497,7 @@ fn apply_paint_events(
                 plane_entity,
                 world_pos,
                 uv_pos,
+                pressure,
                 stroke_id,
                 space_id,
             } => {
@@ -596,14 +556,17 @@ fn apply_paint_events(
                         pipeline.set_symmetry(left_right, top_bottom);
                         pipeline.set_clone_source(source);
                         pipeline.begin_stroke(*space_id, *stroke_id, 0);
+                        if std::env::var_os("PENTIMENTO_NATIVE_DIAGNOSTICS").is_some() {
+                            info!("StrokeStart: plane={plane:?} id={stroke_id:?}");
+                        }
                         // Shift draws a straight line from the last stroke.
                         if let Some((_, from)) = tools
                             .canvas_end
                             .filter(|(id, _)| tools.keys.shift && *id == plane)
                         {
-                            pipeline.stroke_to(from.x, from.y, 1.0);
+                            pipeline.stroke_to(from.x, from.y, *pressure);
                         }
-                        pipeline.stroke_to(at.x, at.y, 1.0);
+                        pipeline.stroke_to(at.x, at.y, *pressure);
                         tools.canvas_end = Some((plane, at));
                     }
                 }
@@ -762,7 +725,7 @@ pub(crate) fn extract_dirty_tiles(
         for tile_coord in dirty_tiles {
             let (x, y, w, h) = pipeline.get_tile_bounds(tile_coord);
             let tile_data = pipeline.get_tile_data(tile_coord);
-            let rgba8 = tile_data_to_rgba8(&tile_data);
+            let rgba8 = rgba8(&tile_data);
 
             debug!(
                 "  Tile at ({}, {}) {}x{}, {} bytes",
@@ -1042,9 +1005,9 @@ mod upload_retry_tests {
             .unwrap();
         assert!(bytes.chunks_exact(4).all(|p| p
             == [
-                linear_to_srgb_u8(0.2),
-                linear_to_srgb_u8(0.4),
-                linear_to_srgb_u8(0.1),
+                linear_to_srgb(0.2),
+                linear_to_srgb(0.4),
+                linear_to_srgb(0.1),
                 255
             ]));
     }

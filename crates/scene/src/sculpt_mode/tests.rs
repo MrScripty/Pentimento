@@ -471,7 +471,7 @@ pub(super) fn batched_input_app() -> (App, Entity) {
     app.world_mut().spawn((
         Camera {
             computed: ComputedCameraValues {
-                clip_from_view: Mat4::perspective_infinite_reverse_rh(
+                clip_from_view: bevy::math::proj::perspective_infinite_reverse(
                     std::f32::consts::FRAC_PI_4,
                     1.,
                     0.1,
@@ -573,13 +573,13 @@ fn observed_press_moves_then_moves_release_batches_sculpt_real_geometry() {
     first.extend((1..=8).map(|step| pointer_move(window, 500. + step as f32, 500.)));
     let emitted = run_pointer_batch(&mut app, first);
     assert!(
-        matches!(emitted.first(), Some(SculptEvent::StrokeStart { world_pos, .. }) if world_pos.x.abs() < 1e-5),
+        matches!(emitted.first(), Some(SculptEvent::NativePointerPress { position: Some(cursor), .. }) if *cursor == Vec2::splat(500.)),
         "stroke must start at the press origin, not the final frame cursor"
     );
     assert_eq!(
         emitted
             .iter()
-            .filter(|event| matches!(event, SculptEvent::StrokeMove { .. }))
+            .filter(|event| matches!(event, SculptEvent::NativePointerMove { .. }))
             .count(),
         8,
         "press-frame motion was lost"
@@ -600,12 +600,15 @@ fn observed_press_moves_then_moves_release_batches_sculpt_real_geometry() {
     assert_eq!(
         emitted
             .iter()
-            .filter(|event| matches!(event, SculptEvent::StrokeMove { .. }))
+            .filter(|event| matches!(event, SculptEvent::NativePointerMove { .. }))
             .count(),
         8,
         "release-frame motion was lost"
     );
-    assert!(matches!(emitted.last(), Some(SculptEvent::StrokeEnd)));
+    assert!(matches!(
+        emitted.last(),
+        Some(SculptEvent::NativePointerRelease)
+    ));
     let data = app.world().resource::<SculptingData>();
     assert!(!intermediate.same_authoritative_state(data.chunked_mesh.as_ref().unwrap()));
     assert_eq!(
@@ -700,7 +703,7 @@ fn native_dense_sphere_batch_publishes_moved_asset_and_history() {
     app.world_mut().spawn((
         Camera {
             computed: ComputedCameraValues {
-                clip_from_view: Mat4::perspective_infinite_reverse_rh(
+                clip_from_view: bevy::math::proj::perspective_infinite_reverse(
                     std::f32::consts::FRAC_PI_4,
                     1920. / 1080.,
                     0.1,
@@ -857,7 +860,10 @@ fn release_batch_processes_motion_before_end_and_ignores_later_hover() {
     );
     assert!(matches!(
         emitted.as_slice(),
-        [SculptEvent::StrokeMove { .. }, SculptEvent::StrokeEnd]
+        [
+            SculptEvent::NativePointerMove { .. },
+            SculptEvent::NativePointerRelease
+        ]
     ));
     assert!(
         !baseline.same_authoritative_state(
@@ -885,9 +891,9 @@ fn same_frame_press_motion_release_is_one_complete_sculpt_stroke() {
     assert!(matches!(
         emitted.as_slice(),
         [
-            SculptEvent::StrokeStart { .. },
-            SculptEvent::StrokeMove { .. },
-            SculptEvent::StrokeEnd
+            SculptEvent::NativePointerPress { .. },
+            SculptEvent::NativePointerMove { .. },
+            SculptEvent::NativePointerRelease
         ]
     ));
     let data = app.world().resource::<SculptingData>();
@@ -930,18 +936,32 @@ fn blocked_batch_and_a_drag_that_misses_cannot_claim_sculpt_ownership() {
         .resource_mut::<FrontendInputBlockState>()
         .block_pointer = false;
     assert!(run_pointer_batch(&mut app, vec![pointer_move(window, 510., 500.)]).is_empty());
-    assert!(
-        run_pointer_batch(
-            &mut app,
-            vec![
-                pointer_move(window, 20., 970.),
-                pointer_button(window, true),
-                pointer_move(window, 60., 970.),
-                pointer_button(window, false)
-            ]
-        )
-        .is_empty()
+    let missed = run_pointer_batch(
+        &mut app,
+        vec![
+            pointer_move(window, 20., 970.),
+            pointer_button(window, true),
+            pointer_move(window, 60., 970.),
+            pointer_button(window, false),
+        ],
     );
+    assert!(matches!(
+        missed.as_slice(),
+        [
+            SculptEvent::NativePointerPress { .. },
+            SculptEvent::NativePointerMove { .. },
+            SculptEvent::NativePointerRelease,
+        ]
+    ));
+    let pipeline = app
+        .world()
+        .resource::<SculptingData>()
+        .pipeline
+        .as_ref()
+        .unwrap();
+    assert!(!pipeline.is_stroke_active());
+    assert_eq!(pipeline.history_status().undo_strokes, 0);
+    assert!(app.world().resource::<SculptState>().approach.is_none());
     assert!(
         baseline.same_authoritative_state(
             app.world()
@@ -975,7 +995,10 @@ fn focus_loss_ends_owned_stroke_and_regain_does_not_synthesize_a_press() {
         focused: false,
     });
     let emitted = run_pointer_batch(&mut app, vec![lost, pointer_move(window, 516., 500.)]);
-    assert!(matches!(emitted.as_slice(), [SculptEvent::StrokeEnd]));
+    assert!(matches!(
+        emitted.as_slice(),
+        [SculptEvent::NativePointerRelease]
+    ));
     assert!(run_pointer_batch(&mut app, vec![pointer_move(window, 520., 500.)]).is_empty());
     let gained = bevy::window::WindowEvent::WindowFocused(bevy::window::WindowFocused {
         window,
@@ -1004,9 +1027,9 @@ fn focus_loss_ends_owned_stroke_and_regain_does_not_synthesize_a_press() {
     assert!(matches!(
         emitted.as_slice(),
         [
-            SculptEvent::StrokeStart { .. },
-            SculptEvent::StrokeMove { .. },
-            SculptEvent::StrokeEnd
+            SculptEvent::NativePointerPress { .. },
+            SculptEvent::NativePointerMove { .. },
+            SculptEvent::NativePointerRelease
         ]
     ));
     assert_eq!(

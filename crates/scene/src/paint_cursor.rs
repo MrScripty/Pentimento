@@ -39,14 +39,11 @@ impl Plugin for PaintCursorPlugin {
 
 /// Letters and digits that work while painting. Tool letters come from the
 /// catalog the panels show, so a tooltip and its key cannot disagree.
-fn shortcut(world: &World, keys: &ButtonInput<KeyCode>) -> Option<PaintCommand> {
-    let settings = crate::paint_tools::snapshot(world);
-    if keys.just_pressed(KeyCode::KeyX) {
+fn shortcut(world: &World, code: KeyCode, shift: bool) -> Option<PaintCommand> {
+    if code == KeyCode::KeyX && !shift {
         return Some(PaintCommand::SwapColors);
     }
-    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let step = i32::from(keys.just_pressed(KeyCode::BracketRight))
-        - i32::from(keys.just_pressed(KeyCode::BracketLeft));
+    let step = i32::from(code == KeyCode::BracketRight) - i32::from(code == KeyCode::BracketLeft);
     if step != 0 {
         let brush = crate::direct_uv_tool::brush(world)?.brush_preset;
         if shift {
@@ -82,16 +79,16 @@ fn shortcut(world: &World, keys: &ButtonInput<KeyCode>) -> Option<PaintCommand> 
         KeyCode::Digit8,
         KeyCode::Digit9,
     ];
-    if let Some(digit) = DIGITS.iter().position(|k| keys.just_pressed(*k)) {
+    if let Some(digit) = DIGITS.iter().position(|k| *k == code) {
         let opacity = if digit == 0 { 1.0 } else { digit as f32 / 10.0 };
         return Some(PaintCommand::SetBrushOpacity { opacity });
     }
-    let tool = PaintTool::STRIP.into_iter().find(|tool| {
-        tool.info()
-            .shortcut
-            .and_then(|letter| letter_key(&letter))
-            .is_some_and(|key| keys.just_pressed(key))
-    })?;
+    let name = format!("{code:?}");
+    let letter = name.strip_prefix("Key")?;
+    let tool = PaintTool::STRIP
+        .into_iter()
+        .find(|tool| tool.info().shortcut.as_deref() == Some(letter))?;
+    let settings = crate::paint_tools::snapshot(world);
     // The eraser key also puts the eraser down again.
     let tool = if tool == PaintTool::Eraser && settings.tool == PaintTool::Eraser {
         PaintTool::Brush
@@ -101,52 +98,17 @@ fn shortcut(world: &World, keys: &ButtonInput<KeyCode>) -> Option<PaintCommand> 
     Some(PaintCommand::SelectTool { tool })
 }
 
-pub(crate) fn letter_key(letter: &str) -> Option<KeyCode> {
-    Some(match letter {
-        "A" => KeyCode::KeyA,
-        "B" => KeyCode::KeyB,
-        "C" => KeyCode::KeyC,
-        "D" => KeyCode::KeyD,
-        "E" => KeyCode::KeyE,
-        "F" => KeyCode::KeyF,
-        "G" => KeyCode::KeyG,
-        "H" => KeyCode::KeyH,
-        "I" => KeyCode::KeyI,
-        "J" => KeyCode::KeyJ,
-        "K" => KeyCode::KeyK,
-        "L" => KeyCode::KeyL,
-        "M" => KeyCode::KeyM,
-        "N" => KeyCode::KeyN,
-        "O" => KeyCode::KeyO,
-        "P" => KeyCode::KeyP,
-        "Q" => KeyCode::KeyQ,
-        "R" => KeyCode::KeyR,
-        "S" => KeyCode::KeyS,
-        "T" => KeyCode::KeyT,
-        "U" => KeyCode::KeyU,
-        "V" => KeyCode::KeyV,
-        "W" => KeyCode::KeyW,
-        "X" => KeyCode::KeyX,
-        "Y" => KeyCode::KeyY,
-        "Z" => KeyCode::KeyZ,
-        _ => return None,
-    })
+/// Use the settings left by all earlier gestures and keys.
+pub(crate) fn apply_shortcut(world: &mut World, code: KeyCode, shift: bool) {
+    if !crate::brush_presets::active(world)
+        && let Some(command) = shortcut(world, code, shift)
+    {
+        crate::dispatch_brush_ui_command(world, &UiToBevy::PaintCommand(command));
+    }
 }
 
 fn handle_paint_shortcuts(world: &mut World) {
-    let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
-        return;
-    };
-    let modified = keys.any_pressed([
-        KeyCode::ControlLeft,
-        KeyCode::ControlRight,
-        KeyCode::AltLeft,
-        KeyCode::AltRight,
-        KeyCode::SuperLeft,
-        KeyCode::SuperRight,
-    ]);
-    if modified
-        || keys.get_just_pressed().next().is_none()
+    if crate::frontend_input::native_scene_managed(world)
         || !world.get_resource::<PaintMode>().is_some_and(|p| p.active)
         || world
             .get_resource::<FrontendInputBlockState>()
@@ -155,7 +117,26 @@ fn handle_paint_shortcuts(world: &mut World) {
     {
         return;
     }
-    if let Some(command) = shortcut(world, keys) {
+    let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() else {
+        return;
+    };
+    let modifiers = [
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+    ];
+    if keys.any_pressed(modifiers) || keys.any_just_released(modifiers) {
+        return;
+    }
+    let sides = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+    let shift = keys.any_pressed(sides) || keys.any_just_released(sides);
+    let command = keys
+        .get_just_pressed()
+        .find_map(|&code| shortcut(world, code, shift));
+    if let Some(command) = command {
         crate::dispatch_brush_ui_command(world, &UiToBevy::PaintCommand(command));
     }
 }

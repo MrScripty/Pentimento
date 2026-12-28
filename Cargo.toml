@@ -22,7 +22,7 @@ exclude = ["legacy", "crates/frontend-webkit", "crates/frontend-overlay", "src-t
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/puma/pentimento"
+repository = "https://github.com/MrScripty/Pentimento"
 
 [workspace.dependencies]
 # Core
@@ -30,6 +30,7 @@ bevy = { version = "=0.20.0", default-features = false }
 glam = "=0.33.12"
 tokio = { version = "1.44", features = ["sync", "rt-multi-thread", "macros"] }
 serde = { version = "1.0", features = ["derive"] }
+schemars = "1.2.3"
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 thiserror = "2.0"
 tracing = "0.1"
@@ -80,6 +81,25 @@ opt-level = 2
 # Without this, drawing a frame takes longer than sculpting millions of faces. The
 # dependencies are compiled once.
 [profile.dev.package."*"]
+opt-level = 2
+
+# Keep the graphics dependencies cheap on clean test runners. Local editors
+# still use the interactive dev settings above. These checks never benchmark.
+[profile.ci]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 0
+# The geometry, paint and lighting suites run millions of vector operations.
+[profile.ci.package.glam]
+opt-level = 2
+[profile.ci.package.pentimento-scene]
+opt-level = 2
+[profile.ci.package.painting]
+opt-level = 2
+[profile.ci.package.sculpting]
 opt-level = 2
 
 [profile.release]

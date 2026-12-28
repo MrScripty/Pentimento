@@ -184,7 +184,14 @@ impl ChunkedMesh {
         let (mut hard, mut mask, mut uvs) = (&data.hard[..], &data.mask[..], &data.uvs[..]);
         let (mut triangles, mut seams) = (&data.triangles[..], &data.seams[..]);
         let mut diagonals = &data.diagonals[..];
-        let mut parts = Vec::with_capacity(data.chunks.len());
+        let mut work = data.rebuild_workspace();
+        work.keep::<Part<'_>>(data.chunks.len());
+        painting::memory::room_for(work.bytes())
+            .map_err(|e| format!("Cannot rebuild the sculpt topology. {e}"))?;
+        let mut parts = Vec::new();
+        parts
+            .try_reserve_exact(data.chunks.len())
+            .map_err(|e| format!("Not enough memory for the sculpt chunks. {e}"))?;
         for &[id, vertices, faces, links] in &data.chunks {
             let (vertices, faces) = (vertices as usize, faces as usize);
             let hard_count = if data.hard.is_empty() { 0 } else { vertices };
@@ -281,6 +288,34 @@ impl ChunkedMesh {
             mesh.levels = Some(Arc::new(Levels::from_data(levels, &mesh)?));
         }
         Ok(mesh)
+    }
+}
+
+impl ChunkData {
+    /// The flat arrays are already in memory. Keep room for all chunks, as
+    /// different workers can be connecting their triangles at the same time.
+    fn rebuild_workspace(&self) -> painting::memory::Workspace {
+        use painting::memory::Workspace;
+        let mut work = Workspace::default();
+        let vertices = self.positions.len();
+        let faces = self.triangles.len();
+        work.keep::<MeshChunk>(self.chunks.len());
+        work.keep::<(Vec3, Vec3)>(vertices);
+        work.keep::<VertexFlags>(vertices);
+        work.keep::<u32>(vertices);
+        work.keep::<f32>(self.mask.len());
+        work.keep::<[[u32; 3]; 2]>(faces); // triangles and twins
+        if !self.uvs.is_empty() {
+            work.keep::<[Vec2; 3]>(faces);
+        }
+        work.keep::<u8>(self.diagonals.len());
+        work.keep::<Seam>(self.seams.len());
+        // Two vertex offset tables and the outgoing edges in TriMesh::connect.
+        let mut scratch = Workspace::default();
+        scratch.keep::<[u32; 2]>(vertices);
+        scratch.keep::<[u32; 3]>(faces);
+        work.temporary = scratch.bytes();
+        work
     }
 }
 

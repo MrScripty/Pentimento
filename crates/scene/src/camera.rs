@@ -5,7 +5,7 @@
 //! - Shift + Middle mouse drag: Pan
 //! - Scroll wheel: Dolly (zoom)
 
-use bevy::input::mouse::{MouseButton, MouseMotion, MouseWheel};
+use bevy::input::mouse::{MouseButton, MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 
 use crate::canvas_plane::ActiveCanvasPlane;
@@ -81,6 +81,15 @@ impl OrbitCamera {
         let z = horizontal_distance * self.yaw.cos();
 
         self.target + Vec3::new(x, y, z)
+    }
+
+    /// Match the menu and mouse wheel, keeping a continuous trackpad gesture
+    /// proportional to its travel even when the OS reports it in pixels.
+    pub(crate) fn zoom(&mut self, lines: f32) {
+        if lines.is_finite() {
+            let amount = lines * self.zoom_sensitivity * (self.distance * 0.1);
+            self.distance = (self.distance - amount).clamp(self.min_distance, self.max_distance);
+        }
     }
 
     /// Reset to default view
@@ -247,8 +256,22 @@ fn camera_pan_system(
     }
 }
 
+/// Winit reports physical pixels on a trackpad and in browsers. One 100 CSS
+/// pixel wheel notch should match the two-line step of the View menu.
+pub(crate) fn wheel_lines(unit: MouseScrollUnit, y: f32, scale: f32) -> f32 {
+    if !y.is_finite() {
+        return 0.;
+    }
+    match unit {
+        MouseScrollUnit::Line => y,
+        MouseScrollUnit::Pixel if scale.is_finite() && scale > 0. => y / scale / 50.,
+        MouseScrollUnit::Pixel => 0.,
+    }
+}
+
 /// Handle zoom (scroll wheel)
 fn camera_zoom_system(
+    windows: Query<&Window>,
     mut scroll_events: MessageReader<MouseWheel>,
     mut camera_query: Query<&mut OrbitCamera>,
     gizmo_state: Res<GizmoState>,
@@ -270,7 +293,8 @@ fn camera_zoom_system(
 
     let mut scroll_delta = 0.0;
     for event in scroll_events.read() {
-        scroll_delta += event.y;
+        let scale = windows.get(event.window).map_or(1., Window::scale_factor);
+        scroll_delta += wheel_lines(event.unit, event.y, scale);
     }
 
     if scroll_delta == 0.0 {
@@ -278,11 +302,7 @@ fn camera_zoom_system(
     }
 
     for mut orbit in camera_query.iter_mut() {
-        // Zoom by adjusting distance (scroll up = zoom in = decrease distance)
-        // Scale zoom speed by current distance for consistent feel
-        let zoom_amount = scroll_delta * orbit.zoom_sensitivity * (orbit.distance * 0.1);
-        orbit.distance -= zoom_amount;
-        orbit.distance = orbit.distance.clamp(orbit.min_distance, orbit.max_distance);
+        orbit.zoom(scroll_delta);
     }
 }
 
@@ -294,8 +314,16 @@ pub(crate) fn field_of_view(projection: Option<&Projection>) -> (f32, f32) {
     }
 }
 
-/// Period, as on the number pad in Blender, frames the object.
+/// Standalone scene hosts can use Period without installing an editor.
+/// Once an editor reports its layout, its widgets decide whether the key
+/// belongs to a number or to the view and send CameraCommand::Frame.
 fn camera_frame_shortcut(world: &mut World) {
+    if world
+        .get_resource::<crate::FrontendUiLayout>()
+        .is_some_and(|layout| layout.received)
+    {
+        return;
+    }
     let pressed = world
         .get_resource::<ButtonInput<KeyCode>>()
         .is_some_and(|keys| keys.any_just_pressed([KeyCode::Period, KeyCode::NumpadDecimal]));
@@ -402,6 +430,18 @@ fn update_camera_transform(
 mod frame_tests {
     use super::*;
     use bevy::camera::primitives::Aabb;
+
+    #[test]
+    fn a_wheel_notch_matches_menu_zoom_at_different_pixel_densities() {
+        use MouseScrollUnit::{Line, Pixel};
+        for (unit, y, scale) in [(Line, 2., 1.), (Pixel, 100., 1.), (Pixel, 200., 2.)] {
+            let mut camera = OrbitCamera::default();
+            camera.zoom(wheel_lines(unit, y, scale));
+            assert!((camera.distance - 6.928).abs() < 0.0001);
+        }
+        assert_eq!(wheel_lines(Pixel, 15., 1.5), 0.2);
+        assert_eq!(wheel_lines(Pixel, f32::NAN, 1.), 0.);
+    }
 
     #[test]
     fn framing_shows_the_object_being_worked_on() {

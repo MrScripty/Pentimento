@@ -231,3 +231,59 @@ fn allocation_free_triangle_query_matches_face_traversal_and_rejects_bad_cycles(
     assert!(he.get_triangle_vertices(FaceId(0)).is_none());
     assert!(he.get_triangle_vertices(FaceId(u32::MAX)).is_none());
 }
+
+#[test]
+fn long_faces_traverse_the_entire_loop_or_return_no_partial_ring() {
+    const N: u32 = 257;
+    let face = FaceId(0);
+    let vertices = (0..N)
+        .map(|i| {
+            let t = std::f32::consts::TAU * i as f32 / N as f32;
+            Vertex {
+                id: VertexId(i),
+                position: Vec3::new(t.cos(), t.sin(), 0.0),
+                normal: Vec3::Z,
+                uv: None,
+                outgoing_half_edge: Some(HalfEdgeId(i)),
+                source_index: i,
+                hard: false,
+            }
+        })
+        .collect();
+    let edges = (0..N)
+        .map(|i| HalfEdge {
+            id: HalfEdgeId(i),
+            origin: VertexId(i),
+            corner_uv: None,
+            twin: None,
+            next: HalfEdgeId((i + 1) % N),
+            prev: HalfEdgeId((i + N - 1) % N),
+            face: Some(face),
+        })
+        .collect();
+    let faces = vec![Face {
+        id: face,
+        half_edge: HalfEdgeId(0),
+        normal: Vec3::Z,
+    }];
+    let mut ring = HalfEdgeMesh::from_raw(vertices, edges, faces, Default::default());
+    assert!(
+        ring.get_face_vertices(face)
+            .into_iter()
+            .eq((0..N).map(VertexId))
+    );
+    assert!(
+        ring.get_face_half_edges(face)
+            .into_iter()
+            .eq((0..N).map(HalfEdgeId))
+    );
+    for bad in [HalfEdgeId(12), HalfEdgeId(N + 1)] {
+        ring.half_edges[175].next = bad;
+        assert!(ring.get_face_vertices(face).is_empty());
+        assert!(ring.get_face_half_edges(face).is_empty());
+    }
+    ring.half_edges[175].next = HalfEdgeId(176);
+    ring.half_edges[176].face = Some(FaceId(1));
+    assert!(ring.get_face_vertices(face).is_empty());
+    assert!(ring.get_face_half_edges(face).is_empty());
+}

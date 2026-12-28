@@ -21,10 +21,46 @@ pub(super) struct NativeSculptFrame {
     pub(super) events: Vec<NativeSceneEvent>,
 }
 
-#[derive(Clone)]
 pub(super) struct NativeSceneEvent {
     pub(super) raw: Option<WindowEvent>,
-    pub(super) sculpt: Option<SculptEvent>,
+    pub(super) sculpt: Option<NativeAction>,
+}
+
+pub(super) enum NativeAction {
+    Command(SculptEvent),
+    Shortcut {
+        code: KeyCode,
+        shift: bool,
+        cursor: Option<Vec2>,
+    },
+    Pointer(crate::frontend_input::brush::Sample),
+}
+
+impl NativeAction {
+    fn resolve(self, world: &mut World, cursor: Option<Vec2>) -> Option<Asked> {
+        match self {
+            Self::Command(command) => Some(Asked::Event(command)),
+            Self::Shortcut {
+                code,
+                shift,
+                cursor,
+            } => Some(Asked::Shortcut {
+                code,
+                shift,
+                cursor,
+            }),
+            // Earlier keys can enter, leave or fail to enter sculpting. Only
+            // the resulting owner should allocate a document stroke ID.
+            Self::Pointer(sample) if world.resource::<EditModeState>().mode == EditMode::Sculpt => {
+                Some(Asked::Event(super::input::pointer_action(
+                    sample,
+                    cursor,
+                    &mut world.resource_mut::<crate::StrokeIdGenerator>(),
+                )))
+            }
+            Self::Pointer(_) => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -307,13 +343,17 @@ fn perform(world: &mut World, event: SculptEvent) {
 /// Undo or redo a paint stroke, or without a brush what was done to the scene.
 fn restore_outside(world: &mut World, redo: bool, was_held: bool) {
     if !world.resource::<crate::PaintMode>().active {
-        // Otherwise the keys of object mode have seen the shortcut themselves.
+        // Held commands can complete before the gizmo becomes visible again.
         #[cfg(feature = "atmosphere")]
         if was_held && crate::edit_mode::current(world) == EditMode::None {
             match redo {
                 true => crate::look::redo(world),
                 false => crate::look::undo(world),
             };
+        }
+        #[cfg(feature = "atmosphere")]
+        if !was_held && crate::frontend_input::native_scene_managed(world) {
+            crate::look::object_key(world, KeyCode::KeyZ, true, redo);
         }
         let _ = was_held;
         return;
@@ -448,11 +488,46 @@ fn follow_passage(world: &mut World, ownership: &mut NativePaintOwnership, point
         flush_native_paint(world);
     }
     for asked in held {
-        match passage::admit(world, asked) {
-            Some(Asked::Event(event)) => handle_event(world, ownership, pointer, event, true),
-            Some(Asked::Command(command)) => super::apply_sculpt_command(world, &command),
-            None => {}
+        dispatch(world, ownership, pointer, asked, true);
+    }
+}
+
+fn dispatch(
+    world: &mut World,
+    ownership: &mut NativePaintOwnership,
+    pointer: &mut Pointer,
+    asked: Asked,
+    was_held: bool,
+) {
+    match passage::admit(world, asked) {
+        Some(Asked::Event(event)) => handle_event(world, ownership, pointer, event, was_held),
+        Some(Asked::Command(command)) => super::apply_sculpt_command(world, &command),
+        Some(Asked::Shortcut {
+            code,
+            shift,
+            cursor,
+        }) => {
+            if world.resource::<EditModeState>().mode == EditMode::Sculpt {
+                if code == KeyCode::KeyF {
+                    perform(
+                        world,
+                        SculptEvent::KeyboardAdjustStart {
+                            strength: shift,
+                            cursor,
+                        },
+                    );
+                } else if !shift && let Some(command) = super::brush::shortcut(world, code) {
+                    super::apply_sculpt_command(world, &command);
+                }
+            } else if world.resource::<crate::PaintMode>().active {
+                #[cfg(feature = "mesh_painting")]
+                crate::paint_cursor::apply_shortcut(world, code, shift);
+            } else {
+                #[cfg(feature = "atmosphere")]
+                crate::look::object_key(world, code, false, shift);
+            }
         }
+        None => {}
     }
 }
 
@@ -512,10 +587,11 @@ pub(super) fn handle_sculpt_events(
                 pointer.paint(world, &mut ownership, vec![raw], false);
             }
         }
-        if let Some(event) = item.sculpt
-            && let Some(Asked::Event(event)) = passage::admit(world, Asked::Event(event))
+        if let Some(asked) = item
+            .sculpt
+            .and_then(|action| action.resolve(world, pointer.cursor))
         {
-            handle_event(world, &mut ownership, &mut pointer, event, false);
+            dispatch(world, &mut ownership, &mut pointer, asked, false);
         }
     }
     // Everything appended during this exclusive dispatcher is its own output.

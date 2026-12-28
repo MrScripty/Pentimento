@@ -20,6 +20,7 @@
 //! - [`half_edge`] - Half-edge mesh data structure for mesh editing
 
 pub mod blend;
+pub mod block_codec;
 pub mod brush;
 pub mod constants;
 pub mod displacement;
@@ -46,6 +47,7 @@ pub mod relief;
 pub mod shading;
 pub mod slopes;
 pub mod spare;
+pub mod srgb;
 pub mod stroke_paint;
 pub mod surface;
 mod surface_bends;
@@ -53,13 +55,16 @@ pub mod surface_brush;
 pub mod surface_fill;
 pub mod surface_mesh;
 mod surface_patch;
+pub mod surface_tools;
 pub mod threads;
 pub mod tiles;
 pub mod tip;
 pub mod types;
 pub mod unwrap;
 pub mod uv_layers;
+pub mod uv_stroke;
 pub mod validation;
+mod vertex_colors;
 mod weld;
 
 pub use blend::LayerBlend;
@@ -89,7 +94,9 @@ pub use surface_brush::{
     mirrored_dabs,
 };
 pub use surface_fill::{FillArea, SurfaceMask, SurfaceMaskKind};
-pub use surface_mesh::{FaceSides, SurfaceHit, SurfaceMesh, SurfaceMeshError, SurfacePoint};
+pub use surface_mesh::{
+    FaceSides, RayIndex, RayMesh, SurfaceHit, SurfaceMesh, SurfaceMeshError, SurfacePoint,
+};
 pub use tiles::*;
 pub use tip::{BrushDynamics, BrushRandom, BrushTip, DabShape, DabVariation, grain};
 pub use types::*;

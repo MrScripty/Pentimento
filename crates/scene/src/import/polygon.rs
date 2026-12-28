@@ -1,87 +1,12 @@
-//! Cuts polygons into triangles.
+//! Cut OBJ and PLY outlines using the polygon editor's triangulator.
 
 use bevy::prelude::*;
+use painting::poly_mesh::triangulate::{scratch_bytes, triangulate_outline};
 
-/// Corners up to which a polygon is cut along its outline. Searching for the next
-/// corner to cut would take too long for larger ones.
-const MOST_CORNERS: usize = 4096;
-
-/// Cut a polygon into triangles of corner numbers. It may be concave and slightly
-/// bent.
-pub(super) fn triangulate(at: &[Vec3], mut add: impl FnMut([usize; 3])) {
-    let count = at.len();
-    if count < 3 {
-        return;
-    }
-    if count == 3 {
-        return add([0, 1, 2]);
-    }
-    // Newell's sum is the normal of any flat outline, convex or not.
-    let origin = at[0];
-    let normal: Vec3 = (0..count)
-        .map(|i| (at[i] - origin).cross(at[(i + 1) % count] - origin))
-        .sum();
-    let normal = normal.normalize_or_zero();
-    if normal == Vec3::ZERO || count > MOST_CORNERS {
-        return (1..count - 1).for_each(|i| add([0, i, i + 1]));
-    }
-    let (x, y) = normal.any_orthonormal_pair();
-    let flat: Vec<Vec2> = at
-        .iter()
-        .map(|p| Vec2::new((*p - origin).dot(x), (*p - origin).dot(y)))
-        .collect();
-    let turn = |a: usize, b: usize, c: usize| (flat[b] - flat[a]).perp_dot(flat[c] - flat[a]);
-    if count == 4 {
-        // Of the two ways to cut a quad, the shorter one follows the surface better.
-        let cuts = [[[0, 1, 2], [0, 2, 3]], [[1, 2, 3], [1, 3, 0]]];
-        let sound = |cut: &[[usize; 3]; 2]| cut.iter().all(|[a, b, c]| turn(*a, *b, *c) > 0.0);
-        let length = |cut: &[[usize; 3]; 2]| at[cut[1][0]].distance_squared(at[cut[1][1]]);
-        let cut = match (sound(&cuts[0]), sound(&cuts[1])) {
-            (true, true) if length(&cuts[1]) < length(&cuts[0]) => cuts[1],
-            (false, true) => cuts[1],
-            _ => cuts[0],
-        };
-        return cut.into_iter().for_each(add);
-    }
-    let mut ring: Vec<usize> = (0..count).collect();
-    let mut from = 0;
-    while ring.len() > 3 {
-        let size = ring.len();
-        let corners = |i: usize| [ring[(i + size - 1) % size], ring[i], ring[(i + 1) % size]];
-        let ear = |i: &usize| {
-            let [a, b, c] = corners(*i);
-            turn(a, b, c) > 0.0
-                && ring.iter().all(|&p| {
-                    p == a
-                        || p == b
-                        || p == c
-                        // Outlines with a slit pass the same point twice.
-                        || [a, b, c].iter().any(|v| flat[*v] == flat[p])
-                        || turn(a, b, p) < 0.0
-                        || turn(b, c, p) < 0.0
-                        || turn(c, a, p) < 0.0
-                })
-        };
-        // An outline that crosses itself may have no clean corner left.
-        let i = (0..size)
-            .map(|i| (i + from) % size)
-            .find(ear)
-            .or_else(|| {
-                (0..size).max_by(|i, j| {
-                    let area = |i: usize| {
-                        let [a, b, c] = corners(i);
-                        turn(a, b, c)
-                    };
-                    area(*i).total_cmp(&area(*j))
-                })
-            })
-            .unwrap_or(0);
-        add(corners(i));
-        ring.remove(i);
-        // Moving on cuts around the outline instead of making a fan of slivers.
-        from = i + 1;
-    }
-    add([ring[0], ring[1], ring[2]]);
+pub(super) fn triangulate(points: &[Vec3], add: impl FnMut([usize; 3])) -> Result<(), String> {
+    painting::memory::room_for(scratch_bytes(points.len())).map_err(|e| e.to_string())?;
+    triangulate_outline(points, add)
+        .map_err(|e| format!("Not enough memory to triangulate a face. {e}"))
 }
 
 #[cfg(test)]
@@ -94,7 +19,7 @@ mod tests {
             .map(|p| Vec3::new(p[0], 0.5, -p[1]))
             .collect();
         let mut triangles = Vec::new();
-        triangulate(&at, |t| triangles.push(t));
+        triangulate(&at, |t| triangles.push(t)).unwrap();
         let area = |t: &[usize; 3]| {
             let [a, b, c] = t.map(|i| Vec2::from(outline[i]));
             (b - a).perp_dot(c - a) / 2.0
@@ -138,6 +63,30 @@ mod tests {
         cut(&star);
     }
 
+    fn comb(teeth: usize) -> Vec<[f32; 2]> {
+        let right = (teeth * 3) as f32;
+        let mut outline = vec![[0., 0.], [right, 0.], [right, 3.]];
+        for tooth in (0..teeth).rev() {
+            let x = (tooth * 3) as f32;
+            outline.extend([[x + 2., 3.], [x + 2., 1.], [x + 1., 1.], [x + 1., 3.]]);
+        }
+        outline.push([0., 3.]);
+        outline
+    }
+
+    #[test]
+    fn large_concave_faces_keep_every_notch_and_corner() {
+        let outline = comb(2048);
+        let faces = cut(&outline);
+        let mut used = vec![false; outline.len()];
+        for face in faces {
+            for index in face {
+                used[index] = true;
+            }
+        }
+        assert!(used.into_iter().all(|corner| corner));
+    }
+
     #[test]
     fn a_ring_with_a_slit_keeps_its_hole() {
         cut(&[
@@ -158,11 +107,11 @@ mod tests {
     fn outlines_that_cross_or_collapse_still_end() {
         let mut count = 0;
         let bow = [[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [0.5, 2.0]];
-        triangulate(&bow.map(|p| Vec3::new(p[0], p[1], 0.0)), |_| count += 1);
+        triangulate(&bow.map(|p| Vec3::new(p[0], p[1], 0.0)), |_| count += 1).unwrap();
         assert_eq!(count, 3);
-        triangulate(&[Vec3::ZERO; 6], |_| count += 1);
+        triangulate(&[Vec3::ZERO; 6], |_| count += 1).unwrap();
         assert_eq!(count, 7);
-        triangulate(&[Vec3::ZERO; 2], |_| count += 1);
+        triangulate(&[Vec3::ZERO; 2], |_| count += 1).unwrap();
         assert_eq!(count, 7);
     }
 }

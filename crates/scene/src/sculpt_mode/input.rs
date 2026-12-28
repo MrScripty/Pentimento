@@ -1,19 +1,17 @@
 //! Shortcuts and pointer input of sculpt mode.
 
 use super::brush::configure_brush;
-use super::native::{NativeSceneEvent, NativeSculptFrame};
+use super::native::{NativeAction, NativeSceneEvent, NativeSculptFrame};
 use super::{BrushAdjustMode, SculptEvent, SculptState, SculptingData};
-use crate::camera::MainCamera;
 use crate::edit_mode::EditModeState;
+use crate::frontend_input::brush::{BrushPointer, Sample as Pointer};
 use crate::frontend_input::{
     FrontendInputBlockState, FrontendSceneKeyboardInput, FrontendScenePointerInput,
 };
 use crate::paint_mode::StrokeIdGenerator;
-use crate::sculpt_picking::{PointerView, Sight, StrokeTrace};
 #[cfg(feature = "selection")]
 use crate::selection::Selected;
 use bevy::input::mouse::MouseButton;
-use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowEvent};
 use pentimento_ipc::EditMode;
@@ -161,106 +159,51 @@ pub(super) fn handle_brush_adjustment(
     }
 }
 
-fn native_sculpt_shortcut(
+fn native_shortcut(
+    code: KeyCode,
     key: &pentimento_ipc::KeyboardEvent,
     cursor: Option<Vec2>,
     selected: Option<Entity>,
-) -> Option<SculptEvent> {
+) -> Option<NativeAction> {
+    let m = &key.modifiers;
     if !key.pressed {
         return None;
     }
-    match key.code.as_str() {
-        "Escape" => Some(SculptEvent::KeyboardCancel),
-        "Enter" => Some(SculptEvent::KeyboardAdjustConfirm),
-        _ if key.modifiers.alt_graph => None,
-        "KeyF" => Some(SculptEvent::KeyboardAdjustStart {
-            strength: key.modifiers.shift,
-            cursor,
-        }),
-        "KeyZ" if key.modifiers.ctrl => Some(if key.modifiers.shift {
-            SculptEvent::KeyboardRedo
-        } else {
-            SculptEvent::KeyboardUndo
-        }),
-        "KeyY" if key.modifiers.ctrl => Some(SculptEvent::KeyboardRedo),
-        "Tab" if key.modifiers.ctrl => Some(SculptEvent::KeyboardToggle { entity: selected }),
-        "Tab" if key.modifiers.shift => Some(SculptEvent::KeyboardPaintToggle),
-        _ => None,
-    }
+    let command = m.ctrl || (cfg!(target_os = "macos") && m.meta);
+    let event = match code {
+        KeyCode::Escape => SculptEvent::KeyboardCancel,
+        KeyCode::Enter | KeyCode::NumpadEnter => SculptEvent::KeyboardAdjustConfirm,
+        _ if m.alt_graph || m.alt => return None,
+        KeyCode::KeyZ if command => {
+            if m.shift {
+                SculptEvent::KeyboardRedo
+            } else {
+                SculptEvent::KeyboardUndo
+            }
+        }
+        KeyCode::KeyY if command => SculptEvent::KeyboardRedo,
+        KeyCode::Tab if m.ctrl => SculptEvent::KeyboardToggle { entity: selected },
+        KeyCode::Tab if m.shift && !m.meta => SculptEvent::KeyboardPaintToggle,
+        _ if m.ctrl || m.meta => return None,
+        KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::Tab => return None,
+        _ => {
+            return Some(NativeAction::Shortcut {
+                code,
+                shift: m.shift,
+                cursor,
+            });
+        }
+    };
+    Some(NativeAction::Command(event))
 }
 
 /// What the pointer readers of one input route remember between frames.
 #[derive(Default)]
 pub(super) struct PointerMemory {
     generation: u64,
-    cursor: Option<Vec2>,
-    /// Pen or finger that draws. Others are ignored until it lifts.
-    contact: Option<u64>,
-    /// Cursor of a press beside the object, see `SculptState::approach`.
-    approach: Option<Vec2>,
-}
-
-/// A mouse, pen or finger event that matters to a stroke.
-enum Pointer {
-    Move(Vec2, f32),
-    Press(Option<Vec2>, f32),
-    Release,
-    Cancel,
-    FocusLost,
-}
-
-impl PointerMemory {
-    fn read(&mut self, event: &WindowEvent, window: Entity) -> Option<Pointer> {
-        match event {
-            WindowEvent::CursorMoved(event) if event.window == window && self.contact.is_none() => {
-                self.cursor = Some(event.position);
-                Some(Pointer::Move(event.position, 1.0))
-            }
-            WindowEvent::MouseButtonInput(event)
-                if event.window == window
-                    && event.button == MouseButton::Left
-                    && self.contact.is_none() =>
-            {
-                Some(match event.state.is_pressed() {
-                    true => Pointer::Press(self.cursor, 1.0),
-                    false => Pointer::Release,
-                })
-            }
-            WindowEvent::TouchInput(event) if event.window == window => {
-                let started = event.phase == TouchPhase::Started && self.contact.is_none();
-                if !started && self.contact != Some(event.id) {
-                    return None;
-                }
-                let pressure = crate::touch_pressure(event.force);
-                let valid = event.position.is_finite();
-                match event.phase {
-                    TouchPhase::Started | TouchPhase::Moved => {
-                        self.contact = Some(event.id);
-                        let pressure = pressure.filter(|_| valid)?;
-                        self.cursor = Some(event.position);
-                        Some(match started {
-                            true => Pointer::Press(self.cursor, pressure),
-                            false => Pointer::Move(event.position, pressure),
-                        })
-                    }
-                    ended => {
-                        self.contact = None;
-                        self.cursor = None;
-                        Some(match ended {
-                            TouchPhase::Ended => Pointer::Release,
-                            _ => Pointer::Cancel,
-                        })
-                    }
-                }
-            }
-            WindowEvent::WindowFocused(event) if event.window == window && !event.focused => {
-                self.cursor = None;
-                self.contact = None;
-                Some(Pointer::FocusLost)
-            }
-            _ => None,
-        }
-    }
+    brush: BrushPointer,
+    /// Includes an initial press beside the object, which can land later.
+    dragging: bool,
 }
 
 /// Handle ordered pointer samples without dropping press/release-frame motion.
@@ -271,9 +214,6 @@ pub(super) fn handle_sculpt_input(
     mut window_events: MessageReader<WindowEvent>,
     mut memory: Local<PointerMemory>,
     project: Option<Res<crate::project::ProjectState>>,
-    camera_query: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
-    transforms: Query<&GlobalTransform>,
-    sculpting_data: Res<SculptingData>,
     mut sculpt_state: ResMut<SculptState>,
     mut stroke_id_gen: ResMut<StrokeIdGenerator>,
     mut sculpt_events: MessageWriter<SculptEvent>,
@@ -281,10 +221,7 @@ pub(super) fn handle_sculpt_input(
     native_keys: Option<Res<FrontendSceneKeyboardInput>>,
     admitted_pointer: Option<Res<FrontendScenePointerInput>>,
     selected_meshes: Query<Entity, (With<Selected>, With<Mesh3d>)>,
-    (mut native_frame, keys): (
-        Option<ResMut<NativeSculptFrame>>,
-        Option<Res<ButtonInput<KeyCode>>>,
-    ),
+    mut native_frame: Option<ResMut<NativeSculptFrame>>,
 ) {
     let generation = project.as_ref().map_or(0, |p| p.generation);
     if let Some(frame) = native_frame.as_mut() {
@@ -314,7 +251,9 @@ pub(super) fn handle_sculpt_input(
         frame.origin = native_keys.as_ref().unwrap().pointer_origin();
         frame.events.push(NativeSceneEvent {
             raw: None,
-            sculpt: Some(SculptEvent::NativeFrameBegin { generation }),
+            sculpt: Some(NativeAction::Command(SculptEvent::NativeFrameBegin {
+                generation,
+            })),
         });
         let mut keys = keys.iter();
         let admitted = admitted_pointer
@@ -325,21 +264,13 @@ pub(super) fn handle_sculpt_input(
             let sculpt = match event {
                 WindowEvent::KeyboardInput(event) if !event.repeat => {
                     keys.next().and_then(|(key, cursor)| {
-                        native_sculpt_shortcut(key, *cursor, selected_meshes.single().ok())
+                        native_shortcut(event.key_code, key, *cursor, selected_meshes.single().ok())
                     })
                 }
-                event => memory.read(event, window_entity).map(|event| match event {
-                    Pointer::Move(position, pressure) => {
-                        SculptEvent::NativePointerMove { position, pressure }
-                    }
-                    Pointer::Press(position, pressure) => SculptEvent::NativePointerPress {
-                        position: position.or(frame.origin.2),
-                        pressure,
-                        stroke_id: stroke_id_gen.next(),
-                    },
-                    Pointer::Cancel => SculptEvent::StrokeCancel,
-                    Pointer::Release | Pointer::FocusLost => SculptEvent::NativePointerRelease,
-                }),
+                event => memory
+                    .brush
+                    .read(event, window_entity)
+                    .map(NativeAction::Pointer),
             };
             frame.events.push(NativeSceneEvent {
                 raw: Some(event.clone()),
@@ -348,29 +279,34 @@ pub(super) fn handle_sculpt_input(
         }
         frame.events.push(NativeSceneEvent {
             raw: None,
-            sculpt: Some(SculptEvent::NativeFrameEnd {
-                left_down: mouse_button.pressed(MouseButton::Left) || memory.contact.is_some(),
-            }),
+            sculpt: Some(NativeAction::Command(SculptEvent::NativeFrameEnd {
+                left_down: mouse_button.pressed(MouseButton::Left) || memory.brush.contact(),
+            })),
         });
         return;
     }
-    // Kept only while this function gets to its end.
-    let mut approach = memory.approach.take();
+    // Dioxus and CEF arbitrate UI gestures before scene input too.
+    // Preserve admitted samples when the cursor later enters a panel.
+    let admitted = admitted_pointer
+        .as_ref()
+        .and_then(|frame| frame.events(window_entity));
+    let batch = admitted.unwrap_or(&batch);
     // If no movement occurred this frame, Window's position is a valid fallback
     // for a press. With later moves, its final position cannot identify origin.
     let moved = batch
         .iter()
         .any(|event| matches!(event, WindowEvent::CursorMoved(e) if e.window == window_entity));
-    if memory.cursor.is_none() && !moved {
-        memory.cursor = window.cursor_position();
+    if memory.brush.cursor.is_none() && !moved {
+        memory.brush.cursor = window.cursor_position();
     }
     let events: Vec<_> = batch
         .iter()
-        .filter_map(|event| memory.read(event, window_entity))
+        .filter_map(|event| memory.brush.read(event, window_entity))
         .collect();
-    let held = mouse_button.pressed(MouseButton::Left) || memory.contact.is_some();
+    let held = mouse_button.pressed(MouseButton::Left) || memory.brush.contact();
 
     if sculpt_state.suppress_left_until_release {
+        memory.dragging = false;
         if sculpt_state.current_stroke_id.is_some() {
             sculpt_events.write(SculptEvent::StrokeEnd);
         }
@@ -379,120 +315,49 @@ pub(super) fn handle_sculpt_input(
         }
         return;
     }
-    if input_blocks.blocks_pointer() || !window.focused {
-        if sculpt_state.current_stroke_id.is_some() {
-            sculpt_events.write(SculptEvent::StrokeEnd);
+    if (admitted.is_none() && input_blocks.blocks_pointer()) || !window.focused {
+        if memory.dragging {
+            sculpt_events.write(SculptEvent::NativePointerRelease);
+            memory.dragging = false;
         }
         return;
     }
     if !sculpt_state.active || sculpt_state.adjust_mode != BrushAdjustMode::None {
+        memory.dragging = false;
         return;
     }
-    let Some(target_entity) = sculpt_state.target_entity else {
-        return;
-    };
-    let Ok((camera, camera_transform)) = camera_query.single() else {
-        return;
-    };
-    let Ok(transform) = transforms.get(target_entity) else {
-        return;
-    };
-    let Some(mesh) = &sculpting_data.chunked_mesh else {
-        return;
-    };
-    let view = PointerView {
-        camera,
-        camera_transform,
-        transform,
-        displacement: sculpting_data.displacement.as_deref(),
-    };
-
-    // Event handling follows after this system, so a stroke started in this
-    // batch is tracked locally until its queued Start/Move/End events execute.
-    let mut open_stroke = sculpt_state.current_stroke_id;
-    let mut focus_lost = false;
-    let mut begin = |state: &mut SculptState, cursor, hit: Sight, pressure| {
-        let stroke_id = stroke_id_gen.next();
-        let grab = state.deformation_type.moves_freely()
-            && !stroke_modifiers(keys.as_deref()).smooth
-            && !sculpting_data.guides.is_drawing();
-        let steady = state.stabilizer;
-        state.trace = Some(StrokeTrace::new(stroke_id, cursor, hit, grab, steady));
-        let start = SculptEvent::StrokeStart {
-            world_pos: hit.position,
-            normal: hit.normal,
-            pressure,
-            stroke_id,
-        };
-        (stroke_id, start)
-    };
+    // A sample must hit the surface left by the previous sample, even
+    // when the browser delivers the whole gesture between redraws.
     for event in events {
         match event {
-            Pointer::Move(cursor, pressure) => {
-                if let Some(from) = approach {
-                    approach = Some(cursor);
-                    if let Some(entry) = view.reach(from, cursor, mesh)
-                        && let Some(hit) = view.hit(entry, mesh)
-                    {
-                        let (id, start) = begin(&mut sculpt_state, entry, hit, pressure);
-                        sculpt_events.write(start);
-                        open_stroke = Some(id);
-                        approach = None;
-                    }
-                }
-                let radius = sampled_radius(&sculpt_state, &sculpting_data);
-                let trace = sculpt_state.trace.as_mut();
-                let Some(trace) = trace.filter(|t| Some(t.stroke_id) == open_stroke) else {
-                    continue;
-                };
-                for cursor in trace.path(cursor, &view, radius) {
-                    let Some(sample) = trace.sample(cursor, &view, mesh) else {
-                        continue;
-                    };
-                    if sample.landed {
-                        sculpt_events.write(SculptEvent::StrokeLand {
-                            world_pos: sample.world_pos,
-                        });
-                    }
-                    sculpt_events.write(SculptEvent::StrokeMove {
-                        world_pos: sample.world_pos,
-                        normal: sample.normal,
-                        pressure,
-                    });
-                }
-            }
-            Pointer::Press(cursor, pressure) => {
-                if open_stroke.is_none()
-                    && !focus_lost
-                    && sculpting_data.running.is_none()
-                    && let Some(cursor) = cursor
-                {
-                    if let Some(hit) = view.hit(cursor, mesh) {
-                        let (id, start) = begin(&mut sculpt_state, cursor, hit, pressure);
-                        sculpt_events.write(start);
-                        open_stroke = Some(id);
-                    } else {
-                        approach = Some(cursor);
-                    }
-                }
-            }
-            Pointer::Release | Pointer::Cancel | Pointer::FocusLost => {
-                approach = None;
-                focus_lost |= matches!(event, Pointer::FocusLost);
-                if open_stroke.take().is_some() {
-                    sculpt_events.write(match event {
-                        Pointer::Cancel => SculptEvent::StrokeCancel,
-                        _ => SculptEvent::StrokeEnd,
-                    });
-                }
-            }
+            Pointer::Press(..) => memory.dragging = true,
+            _ if !memory.dragging => continue,
+            Pointer::Move(..) => {}
+            _ => memory.dragging = false,
         }
+        sculpt_events.write(pointer_action(event, None, &mut stroke_id_gen));
     }
-    memory.approach = approach.filter(|_| held);
-    // A stationary cursor adds nothing: its dab is already on the surface.
-    if open_stroke.is_some() && !held {
-        // Account for a host reset (e.g. focus loss) without a release message.
-        sculpt_events.write(SculptEvent::StrokeEnd);
+    if memory.dragging && !held {
+        // A host reset can lift the pointer without a release message.
+        memory.dragging = false;
+        sculpt_events.write(SculptEvent::NativePointerRelease);
+    }
+}
+
+pub(super) fn pointer_action(
+    sample: Pointer,
+    origin: Option<Vec2>,
+    ids: &mut StrokeIdGenerator,
+) -> SculptEvent {
+    match sample {
+        Pointer::Move(position, pressure) => SculptEvent::NativePointerMove { position, pressure },
+        Pointer::Press(position, pressure) => SculptEvent::NativePointerPress {
+            position: position.or(origin),
+            pressure,
+            stroke_id: ids.next(),
+        },
+        Pointer::Cancel => SculptEvent::StrokeCancel,
+        Pointer::Release | Pointer::FocusLost => SculptEvent::NativePointerRelease,
     }
 }
 

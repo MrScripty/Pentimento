@@ -3,6 +3,7 @@
 use super::editor::look;
 use super::*;
 use crate::look::environment::Environment;
+use crate::look::picture::Prepared;
 use crate::look::reflections::tests::{reference, sunny};
 use crate::look::rehearsal::Stage;
 use crate::look::surroundings::Cubes;
@@ -197,14 +198,14 @@ fn change(studio: &mut Studio, kind: SurroundingsKind) -> (Vec<f32>, std::time::
     let mut of = settings.surroundings;
     (of.kind, of.background) = (kind, false);
     look(&mut studio.app, LookCommand::SetSurroundings(of));
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let (mut seen, mut ready) = (Vec::new(), None);
     // Long enough to see what the engine alone would leave out.
-    while ready.is_none_or(|at: std::time::Instant| at.elapsed().as_secs() < 8) {
+    while ready.is_none_or(|at: web_time::Instant| at.elapsed().as_secs() < 8) {
         assert!(started.elapsed().as_secs() < 90, "nothing changes");
         seen.push(studio.next_light()[middle]);
         if ready.is_none() && studio.app.world().resource::<Cubes>().ready() {
-            ready = Some(std::time::Instant::now());
+            ready = Some(web_time::Instant::now());
         }
     }
     (seen, ready.unwrap() - started)
@@ -238,14 +239,30 @@ fn objects_are_seen_while_the_surroundings_change() {
         if !rehearsed {
             studio.app.world_mut().resource_mut::<Stage>().close();
         }
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let middle = (size.y / 2 * size.x + size.x / 2) as usize;
         studio.wait(|world| !world.resource::<Picture>().0.is_empty());
-        // The first editor has time to show the cube, and tells what it looks like.
-        let shown = |v: f32| cube.is_none_or(|cube: f32| (v - cube).abs() < cube * 0.1);
-        while !shown(studio.next_light()[middle]) {
-            assert!(started.elapsed().as_secs() < 60, "nothing is seen");
+        // A newly visible cube still lacks the light from its environment
+        // until those pipelines finish. Take the reference from the settled
+        // sky before issuing the command, including on a cold shader cache.
+        let mut settled = 0;
+        let mut previous = 0.;
+        while settled < 6 {
+            assert!(
+                started.elapsed().as_secs() < 60,
+                "the initial sky did not settle"
+            );
+            let red = studio.next_light()[middle];
+            let ready = studio.app.world().resource::<Prepared>().now();
+            let same = |reference: f32| (red - reference).abs() < reference * 0.1;
+            settled = if ready && same(previous) && cube.is_none_or(same) {
+                settled + 1
+            } else {
+                0
+            };
+            previous = red;
         }
+        cube.get_or_insert(previous);
         studio.wait(|world| {
             let stage = world.resource::<Stage>();
             stage.practised() || started.elapsed().as_secs() >= wait
@@ -257,7 +274,12 @@ fn objects_are_seen_while_the_surroundings_change() {
         for kind in [SurroundingsKind::ThreePoint, SurroundingsKind::Sky] {
             let (seen, took) = change(&mut studio, kind);
             let (old, new) = (seen[0], seen[seen.len() - 1]);
-            cube.get_or_insert(old);
+            if kind == SurroundingsKind::ThreePoint {
+                assert!(
+                    (old - previous).abs() < previous * 0.1,
+                    "{name} lost the initial sky"
+                );
+            }
             let known = |v: &f32| [old, new].iter().any(|k| (v - k).abs() < k * 0.1);
             let others: Vec<f32> = seen.iter().copied().filter(|v| !known(v)).collect();
             let missing = others.len();
@@ -287,13 +309,13 @@ fn time_of_changing_surroundings() {
         ("soft", SurroundingsKind::SoftBox, None),
     ] {
         let source = panorama.clone().or_else(|| studio::studio(kind)).unwrap();
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         let cube = source.cube(0.0);
         println!("{name}: a cube alone {} ms", started.elapsed().as_millis());
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         crate::look::reflections::lighting(&source);
         println!("{name}: its light {} ms", started.elapsed().as_millis());
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         studio.surround(kind, panorama);
         studio.light();
         println!("{name}: seen after {} ms", started.elapsed().as_millis());
@@ -317,7 +339,7 @@ fn time_of_changing_surroundings() {
             for _ in 0..10 {
                 studio.next_light();
             }
-            let started = std::time::Instant::now();
+            let started = web_time::Instant::now();
             for _ in 0..30 {
                 studio.next_light();
             }

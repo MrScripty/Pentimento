@@ -20,7 +20,7 @@ use pentimento_ipc::PaintedHeightView;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use crate::live_gpu::{Card, LiveCard};
 use crate::material_paint::{self, PaintedMaterial};
@@ -97,7 +97,10 @@ impl Layers {
             if let Some(seen) = loan.glance(&mut look) {
                 return Some(seen);
             }
-            if stop.load(Ordering::Relaxed) || started.elapsed() > PATIENCE {
+            if cfg!(target_arch = "wasm32")
+                || stop.load(Ordering::Relaxed)
+                || started.elapsed() > PATIENCE
+            {
                 return None;
             }
             std::thread::sleep(Duration::from_micros(200));

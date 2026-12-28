@@ -28,7 +28,8 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 /// A change of the detail levels. Levels count from 0, the lowest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LevelChange {
     /// Show another level.
     Go(usize),
@@ -146,7 +147,11 @@ pub(crate) fn spread_normals(step: &Step, normals: &[Vec3]) -> Vec<Vec3> {
 /// not matter.
 fn add(mesh: &ChunkedMesh, rounded: bool) -> Result<ChunkedMesh, OperationError> {
     let above = 2 * (mesh.level_count() - mesh.level()) as u32;
-    room_for(mesh.total_face_count().checked_mul(1 << above))?;
+    room_for(
+        1usize
+            .checked_shl(above)
+            .and_then(|scale| mesh.total_face_count().checked_mul(scale)),
+    )?;
     let (mut levels, shape) = match &mesh.levels {
         Some(levels) => ((**levels).clone(), levels.gather_shape(mesh)?),
         None => Levels::starting_with(mesh)?,
@@ -329,6 +334,7 @@ impl Levels {
     }
 
     fn go(&self, mesh: &ChunkedMesh, level: usize) -> Result<ChunkedMesh, OperationError> {
+        room_for(Some(self.faces(self.current.max(level))))?;
         let mut levels = self.clone();
         let mut steps = self.steps(self.current.max(level));
         let kept = levels.keep(&steps, self.gather_shape(mesh)?, mesh);
@@ -382,6 +388,7 @@ impl Levels {
     }
 
     fn without_lower(&self, mesh: &ChunkedMesh) -> Result<Self, OperationError> {
+        room_for(Some(mesh.total_face_count()))?;
         let cage = self.gather_shape(mesh)?;
         let mut steps = self.steps(self.current);
         Ok(Self {

@@ -27,6 +27,7 @@ enum Change {
 #[derive(Default)]
 struct Piece {
     positions: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
     uvs: Vec<[f32; 2]>,
     normals: Vec<[f32; 3]>,
     /// Position, texture coordinate and normal of each corner.
@@ -38,7 +39,6 @@ struct Piece {
     /// Changes that begin at a face.
     changes: Vec<(u32, Change)>,
     libraries: Vec<String>,
-    colored: bool,
 }
 
 fn numbers<'a, const N: usize>(mut words: impl Iterator<Item = &'a [u8]>) -> Option<[f32; N]> {
@@ -54,6 +54,20 @@ fn integer(word: &[u8]) -> Option<i32> {
 }
 
 impl Piece {
+    /// Count each polygon separately. A point or a line contributes zero
+    /// triangles and cannot offset the space needed by a neighboring face.
+    fn triangle_count(&self, faces: std::ops::Range<usize>) -> usize {
+        let mut start = faces.start.checked_sub(1).map_or(0, |i| self.faces[i]);
+        self.faces[faces]
+            .iter()
+            .map(|&end| {
+                let count = (end - start).saturating_sub(2) as usize;
+                start = end;
+                count
+            })
+            .sum()
+    }
+
     fn read(text: &[u8]) -> Result<Self, String> {
         let mut piece = Self::default();
         for line in text.split(|c| *c == b'\n') {
@@ -80,7 +94,11 @@ impl Piece {
         match first {
             b"v" => {
                 self.positions.push(numbers(&mut words)?);
-                self.colored |= words.count() >= 3;
+                if let Some([r, g, b]) = numbers(&mut words) {
+                    let alpha = words.next().and_then(number).unwrap_or(1.);
+                    self.colors.resize(self.positions.len() - 1, [1.; 4]);
+                    self.colors.push([r, g, b, alpha]);
+                }
             }
             b"vt" => {
                 let u = number(words.next()?)?;
@@ -93,7 +111,7 @@ impl Piece {
                 for corner in words {
                     self.corner(corner)?;
                 }
-                self.faces.push(self.corners.len() as u32);
+                self.faces.push(u32::try_from(self.corners.len()).ok()?);
             }
             b"o" => self.changes.push((face, Change::Object(name(line)))),
             b"g" => self.changes.push((face, Change::Group(name(line)))),
@@ -153,18 +171,18 @@ pub(super) fn read(bytes: &[u8], source: &Source, name: &str) -> Result<Draft<'s
             Err(problem) => draft.note(problem),
         }
     }
-    if read.iter().any(|p| p.colored) {
-        draft.note(super::VERTEX_COLORS);
-    }
     let groups = groups(&read, name);
     let mut materials: HashMap<&str, Option<usize>> = HashMap::new();
     for (_, material, _) in &groups {
-        if let Some(material) = material {
-            materials.entry(*material).or_insert_with(|| {
+        if let Some(material) = material
+            && let std::collections::hash_map::Entry::Vacant(entry) = materials.entry(*material)
+        {
+            entry.insert(
                 library
                     .get(material)
                     .map(|m| mtl::add(&mut draft, m, source))
-            });
+                    .transpose()?,
+            );
         }
     }
     let mut file = Joined::new(&read);
@@ -199,9 +217,15 @@ fn number_corners(pieces: &mut [Piece]) -> Result<(), String> {
         total[0] += piece.positions.len();
         total[1] += piece.uvs.len();
         total[2] += piece.normals.len();
-        triangles += piece.corners.len().saturating_sub(piece.faces.len() * 2);
+        triangles += piece.triangle_count(0..piece.faces.len());
     }
-    super::room_for(total.into_iter().max().unwrap_or(0), triangles)?;
+    // OBJ numbers are signed. A negative number counts back from the
+    // current position in the file, across object and chunk boundaries.
+    let largest = total.into_iter().max().unwrap_or(0);
+    if largest > i32::MAX as usize {
+        return Err("This OBJ file exceeds the signed 32-bit attribute index range. Split the file before importing.".into());
+    }
+    super::room_for(largest, triangles)?;
     let sound = pieces.par_iter_mut().zip(starts).all(|(piece, start)| {
         for (corner, i) in &piece.relative {
             // Both numbers are below the limit on vertices, or fail the check.
@@ -228,31 +252,36 @@ fn groups<'a>(pieces: &'a [Piece], file: &'a str) -> Vec<Group<'a>> {
     // Groups name parts of an object, so they only count without objects.
     let objects = changes().any(|(_, c)| matches!(c, Change::Object(_)));
     let mut groups: Vec<Group> = Vec::new();
-    let mut known: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+    let mut known = HashMap::new();
+    // Each "o" begins a new object, even when the exporter repeats its name.
+    let mut object = 0usize;
     let (mut name, mut material) = (file, None);
     for (i, piece) in pieces.iter().enumerate() {
         let mut from = 0;
-        let mut add = |name, material, faces: std::ops::Range<usize>| {
+        let mut add = |object, name, material, faces: std::ops::Range<usize>| {
             if faces.is_empty() {
                 return;
             }
-            let at = *known.entry((name, material)).or_insert_with(|| {
+            let at = *known.entry((object, name, material)).or_insert_with(|| {
                 groups.push((name, material, Vec::new()));
                 groups.len() - 1
             });
             groups[at].2.push(Run { piece: i, faces });
         };
         for (face, change) in &piece.changes {
-            add(name, material, from..*face as usize);
+            add(object, name, material, from..*face as usize);
             from = *face as usize;
             match change {
-                Change::Object(n) => name = if n.is_empty() { file } else { n },
+                Change::Object(n) => {
+                    object += 1;
+                    name = if n.is_empty() { file } else { n };
+                }
                 Change::Group(n) if !objects => name = if n.is_empty() { file } else { n },
                 Change::Group(_) => {}
                 Change::Material(m) => material = Some(&m[..]),
             }
         }
-        add(name, material, from..piece.faces.len());
+        add(object, name, material, from..piece.faces.len());
     }
     groups
 }
@@ -261,6 +290,7 @@ fn groups<'a>(pieces: &'a [Piece], file: &'a str) -> Vec<Group<'a>> {
 struct Joined<'a> {
     pieces: &'a [Piece],
     positions: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
     uvs: Vec<[f32; 2]>,
     normals: Vec<[f32; 3]>,
     /// The last vertex made at each position.
@@ -279,7 +309,17 @@ impl<'a> Joined<'a> {
             all
         }
         let positions = join(pieces.iter().map(|p| &p.positions));
+        let mut colors = Vec::new();
+        if pieces.iter().any(|p| !p.colors.is_empty()) {
+            colors.reserve(positions.len());
+            for piece in pieces {
+                let end = colors.len() + piece.positions.len();
+                colors.extend_from_slice(&piece.colors);
+                colors.resize(end, [1.; 4]);
+            }
+        }
         Self {
+            colors,
             pieces,
             last: vec![EMPTY; positions.len()],
             positions,
@@ -289,7 +329,12 @@ impl<'a> Joined<'a> {
     }
 
     /// The triangles of some faces, corner by corner.
-    fn triangles(&self, runs: &[Run]) -> Vec<[[i32; 3]; 3]> {
+    fn triangles(&self, runs: &[Run]) -> Result<Vec<[[i32; 3]; 3]>, String> {
+        let count = runs
+            .iter()
+            .map(|run| self.pieces[run.piece].triangle_count(run.faces.clone()))
+            .sum();
+        super::check_indices(0, count)?;
         let parts: Vec<_> = runs
             .iter()
             .flat_map(|run| {
@@ -297,25 +342,44 @@ impl<'a> Joined<'a> {
                 run.faces.clone().step_by(FACES).map(part)
             })
             .collect();
-        let cut = |(piece, faces): (usize, std::ops::Range<usize>)| {
+        let shortage = |e| format!("Not enough memory for the OBJ faces. {e}");
+        let cut = |(piece, faces): (usize, std::ops::Range<usize>)| -> Result<_, String> {
             let piece = &self.pieces[piece];
-            let mut triangles = Vec::with_capacity(faces.len() * 2);
+            let mut triangles = Vec::new();
+            triangles
+                .try_reserve_exact(piece.triangle_count(faces.clone()))
+                .map_err(shortage)?;
             let mut at = Vec::new();
             for face in faces {
                 let start = face.checked_sub(1).map_or(0, |f| piece.faces[f]) as usize;
                 let corners = &piece.corners[start..piece.faces[face] as usize];
                 let place = |c: &[i32; 3]| Vec3::from(self.positions[c[0] as usize]);
                 at.clear();
+                at.try_reserve(corners.len()).map_err(shortage)?;
                 at.extend(corners.iter().map(place));
-                triangulate(&at, |t| triangles.push(t.map(|i| corners[i])));
+                triangulate(&at, |t| triangles.push(t.map(|i| corners[i])))?;
             }
-            triangles
+            Ok(triangles)
         };
-        parts.into_par_iter().flat_map_iter(cut).collect()
+        let mut pieces = parts
+            .into_par_iter()
+            .map(cut)
+            .collect::<Result<Vec<_>, _>>()?;
+        if pieces.len() == 1 {
+            return Ok(pieces.pop().unwrap());
+        }
+        let mut triangles = Vec::new();
+        triangles
+            .try_reserve_exact(pieces.iter().map(Vec::len).sum())
+            .map_err(shortage)?;
+        for piece in pieces {
+            triangles.extend(piece);
+        }
+        Ok(triangles)
     }
 
     fn surface(&mut self, runs: &[Run]) -> Result<Surface, String> {
-        let triangles = self.triangles(runs);
+        let triangles = self.triangles(runs)?;
         let corners = triangles.as_flattened();
         let has = |i: usize| corners.par_iter().any(|c| c[i] != NONE);
         let textured = has(1);
@@ -352,6 +416,9 @@ impl<'a> Joined<'a> {
             if vertex == EMPTY {
                 vertex = surface.positions.len() as u32;
                 surface.positions.push(self.positions[p]);
+                if !self.colors.is_empty() {
+                    surface.colors.push(self.colors[p]);
+                }
                 if textured {
                     surface.uvs.push(uv);
                 }

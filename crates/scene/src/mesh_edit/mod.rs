@@ -7,6 +7,8 @@
 //! saved. What takes long is done by a [`Job`], and the window goes on.
 
 mod control;
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub(crate) mod detached;
 mod detail;
 mod dirty;
 mod display;
@@ -33,7 +35,7 @@ use crate::{OutboundUiMessages, camera::ViewHold};
 use bevy::ecs::message::{Message, MessageCursor};
 use bevy::input::mouse::MouseWheel;
 use bevy::prelude::*;
-use control::{Controls, Input, element, mode};
+use control::{Controls, Input, Press, element, mode};
 use display::Display;
 use object::{Finished, Publication, Published, Source};
 use painting::poly_mesh::Links;
@@ -42,8 +44,8 @@ use pentimento_ipc::{
     BevyToUi, EditMode, MeshEditTool, MeshSelectionMode, ModelingCommand, ModelingState,
 };
 use session::{LARGE, Session, Space, Stage};
-use std::time::{Duration, Instant};
 use view::Sighting;
+use web_time::{Duration, Instant};
 
 /// Opening an object with more triangles takes long enough to say so first.
 const LONG_OPENING: usize = 500_000;
@@ -199,7 +201,7 @@ impl Plugin for MeshEditModePlugin {
 
 /// Tab enters and leaves mesh edit mode, unless the canvas or sculpting uses it.
 fn handle_tab_key(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: crate::frontend_input::ModeKeys,
     edit_mode: Res<EditModeState>,
     active_plane: Res<ActiveCanvasPlane>,
     input_blocks: Res<FrontendInputBlockState>,
@@ -208,19 +210,7 @@ fn handle_tab_key(
 ) {
     // Sculpt owns the target until its own exit commits it. Ctrl+Tab and Shift+Tab
     // belong to sculpting and painting.
-    let modified = keys.any_pressed([
-        KeyCode::ControlLeft,
-        KeyCode::ControlRight,
-        KeyCode::ShiftLeft,
-        KeyCode::ShiftRight,
-        KeyCode::AltLeft,
-        KeyCode::AltRight,
-    ]);
-    if input_blocks.blocks_keyboard()
-        || edit_mode.mode == EditMode::Sculpt
-        || !keys.just_pressed(KeyCode::Tab)
-        || modified
-    {
+    if input_blocks.blocks_keyboard() || edit_mode.mode == EditMode::Sculpt || !keys.plain_tab() {
         return;
     }
     // On a canvas Tab locks the view.
@@ -355,6 +345,14 @@ fn may_enter(world: &mut World) -> bool {
 }
 
 fn enter(world: &mut World, entity: Entity) {
+    if world.get::<crate::animation::Animation>(entity).is_some() {
+        fail(world, "animated_mesh", crate::animation::DETACH);
+        return;
+    }
+    if crate::editable::protected(world, entity) {
+        fail(world, "mesh_attributes", crate::editable::PROTECTED);
+        return;
+    }
     if !may_enter(world) {
         return;
     }
@@ -472,8 +470,16 @@ fn go_on_opening(world: &mut World) -> Result<bool, String> {
     let no_keys = world
         .get_resource::<FrontendInputBlockState>()
         .is_some_and(|blocks| blocks.blocks_keyboard());
-    let keys = world.get_resource::<ButtonInput<KeyCode>>();
-    let is_cancelled = keys.is_some_and(|keys| !no_keys && keys.just_pressed(KeyCode::Escape));
+    let is_cancelled = !no_keys
+        && match world
+            .get_resource::<crate::FrontendSceneKeyboardInput>()
+            .and_then(|native| native.editing_keys(crate::project_generation(world)))
+        {
+            Some(mut keys) => keys.any(|(code, _, _)| code == KeyCode::Escape),
+            None => world
+                .get_resource::<ButtonInput<KeyCode>>()
+                .is_some_and(|keys| keys.just_pressed(KeyCode::Escape)),
+        };
     let mut state = world.resource_mut::<MeshEditState>();
     let mode = state.selection_mode;
     let Some(opening) = &mut state.opening else {
@@ -743,7 +749,17 @@ fn close(world: &mut World) {
 fn read_input(world: &mut World, wheel: &mut MessageCursor<MouseWheel>) -> Input {
     let scrolled: f32 = world
         .get_resource::<Messages<MouseWheel>>()
-        .map_or(0.0, |messages| wheel.read(messages).map(|e| e.y).sum());
+        .map_or(0.0, |messages| {
+            wheel
+                .read(messages)
+                .map(|e| {
+                    let scale = world
+                        .get::<Window>(e.window)
+                        .map_or(1., Window::scale_factor);
+                    crate::camera::wheel_lines(e.unit, e.y, scale)
+                })
+                .sum()
+        });
     let blocks = world.get_resource::<FrontendInputBlockState>();
     let (no_keys, no_pointer) = blocks.map_or((false, false), |b| {
         (b.blocks_keyboard(), b.blocks_pointer())
@@ -757,13 +773,6 @@ fn read_input(world: &mut World, wheel: &mut MessageCursor<MouseWheel>) -> Input
         input.shift = held(keys, [KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         input.ctrl = held(keys, [KeyCode::ControlLeft, KeyCode::ControlRight]);
         input.alt = held(keys, [KeyCode::AltLeft, KeyCode::AltRight]);
-        if !no_keys {
-            input.keys = keys.get_just_pressed().copied().collect();
-            // Keys of one frame have no order. A number belongs before the end.
-            input
-                .keys
-                .sort_by_key(|key| matches!(key, KeyCode::Enter | KeyCode::NumpadEnter));
-        }
     }
     if let Some(buttons) = world.get_resource::<ButtonInput<MouseButton>>() {
         input.released = buttons.just_released(MouseButton::Left);
@@ -773,6 +782,39 @@ fn read_input(world: &mut World, wheel: &mut MessageCursor<MouseWheel>) -> Input
     if !no_pointer {
         input.pointer = view::pointer(world);
         input.wheel = scrolled.signum() as i32 * i32::from(scrolled != 0.0);
+    }
+    if !no_keys {
+        if let Some(events) = world
+            .get_resource::<crate::FrontendSceneKeyboardInput>()
+            .and_then(|native| native.editing_keys(crate::project_generation(world)))
+        {
+            for (code, modifiers, cursor) in events {
+                if modifiers.meta && !cfg!(target_os = "macos") {
+                    continue;
+                }
+                input.keys.push(Press {
+                    code,
+                    shift: modifiers.shift,
+                    ctrl: modifiers.ctrl || modifiers.meta,
+                    alt: modifiers.alt,
+                    pointer: cursor.filter(|_| !no_pointer),
+                });
+            }
+        } else if let Some(keys) = world.get_resource::<ButtonInput<KeyCode>>() {
+            input
+                .keys
+                .extend(keys.get_just_pressed().map(|&code| Press {
+                    code,
+                    shift: input.shift,
+                    ctrl: input.ctrl,
+                    alt: input.alt,
+                    pointer: input.pointer,
+                }));
+            // Unordered raw keys can only put a number before the confirmation.
+            input
+                .keys
+                .sort_by_key(|press| matches!(press.code, KeyCode::Enter | KeyCode::NumpadEnter));
+        }
     }
     input
 }
@@ -794,7 +836,7 @@ fn handle_input(world: &mut World, mut wheel: Local<MessageCursor<MouseWheel>>) 
     let is_writing = state.writing.is_some();
     // Giving up the running work also gives up what was to follow it.
     let working = state.session.as_ref().is_some_and(Session::is_working);
-    if working && input.keys.contains(&KeyCode::Escape) {
+    if working && input.has_key(KeyCode::Escape) {
         state.waiting.clear();
     }
     with_session(world, |controls, session| {

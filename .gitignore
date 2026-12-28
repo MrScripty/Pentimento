@@ -2,6 +2,7 @@
 **/target/
 Cargo.lock
 !/Cargo.lock
+!/examples/rust-agent/Cargo.lock
 !/legacy/Cargo.lock
 !/vendor/sctk-adwaita/Cargo.lock
 

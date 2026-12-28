@@ -18,18 +18,28 @@ use rayon::prelude::*;
 
 /// Edge of the sharpest level. The levels below it are still fine enough for what they
 /// show, down to the roughest surface.
-const EDGE: usize = 1024;
+// WebGL builds these on the browser event loop. Only the viewport uses
+// these reduced maps. A saved render samples the original panorama.
+const EDGE: usize = if cfg!(target_arch = "wasm32") {
+    128
+} else {
+    1024
+};
 /// The engine spreads the roughness from zero to one evenly over the levels.
-const LEVELS: usize = 10;
+const LEVELS: usize = EDGE.ilog2() as usize;
 /// Edge of the soft light.
-const SOFT_EDGE: usize = 32;
+const SOFT_EDGE: usize = if cfg!(target_arch = "wasm32") { 8 } else { 32 };
 /// Edge of what is summed up in full.
-const SUM_EDGE: usize = 64;
+const SUM_EDGE: usize = 2 * SOFT_EDGE;
 /// Angle around the mirrored direction, in radians, outside of which even a sharp
 /// reflection is smooth enough to be summed up from `SUM_EDGE`.
 const NEAR: f32 = 0.1;
 /// Samples within that angle.
-const SAMPLES: usize = 128;
+const SAMPLES: usize = if cfg!(target_arch = "wasm32") {
+    32
+} else {
+    128
+};
 
 /// What the renderer needs to light a scene from all around.
 pub(super) struct Lighting {

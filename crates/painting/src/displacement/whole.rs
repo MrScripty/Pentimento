@@ -13,7 +13,7 @@ use glam::{Mat3, Vec3};
 /// The two sides of a texture seam often differ in the last bits.
 const SMOOTH: f32 = 1.0e-3;
 /// Bytes that joining takes for each vertex of a piece, with its search for copies.
-const PER_VERTEX: usize = 200;
+const PER_VERTEX: u64 = 200;
 
 /// All pieces joined, with normals and tangents of the surface that they show.
 pub struct Whole {
@@ -21,6 +21,8 @@ pub struct Whole {
     pub normals: Vec<[f32; 3]>,
     pub tangents: Vec<[f32; 4]>,
     pub uvs: Vec<[f32; 2]>,
+    pub uv1: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     /// Where the vertices of each piece begin in `numbers`.
     starts: Vec<usize>,
@@ -75,7 +77,16 @@ impl ShownSurface {
     /// Memory that [`Self::whole`] needs, roughly, with what it returns.
     pub fn whole_bytes(&self) -> u64 {
         let vertices: usize = self.pieces().iter().map(|p| p.positions.len()).sum();
-        (vertices * PER_VERTEX + self.face_count() * 12) as u64
+        let mut per_vertex = PER_VERTEX;
+        if let Some(first) = self.pieces().first() {
+            if !first.colors.is_empty() {
+                per_vertex += 32;
+            }
+            if !first.uv1.is_empty() {
+                per_vertex += 16;
+            }
+        }
+        vertices as u64 * per_vertex + self.face_count() as u64 * 12
     }
 
     /// Join the pieces. Triangles stay in the order of the pieces.
@@ -83,12 +94,15 @@ impl ShownSurface {
         let mut starts = Vec::with_capacity(self.pieces().len());
         let (mut rest, mut moved) = (Vec::new(), Vec::new());
         let (mut normals, mut uvs, mut sides) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut colors, mut uv1) = (Vec::new(), Vec::new());
         for piece in self.pieces() {
             starts.push(rest.len());
             rest.extend(piece.rest.iter().map(|p| p.to_array()));
             moved.extend_from_slice(&piece.positions);
             normals.extend_from_slice(&piece.normals);
             uvs.extend(piece.uvs.iter().map(|uv| uv.to_array()));
+            colors.extend_from_slice(&piece.colors);
+            uv1.extend(piece.uv1.iter().map(|v| v.to_array()));
             sides.extend(piece.tangents.iter().map(|t| t[3]));
         }
         let (_, places) = weld(&rest);
@@ -106,6 +120,8 @@ impl ShownSurface {
                 normals[v].to_array().map(bits),
                 uvs[v].map(bits),
                 bits(sides[v]),
+                colors.get(v).map(|c| c.map(bits)),
+                uv1.get(v).map(|uv| uv.map(bits)),
             )
         };
         for copies in order.chunk_by(|a, b| places[*a as usize] == places[*b as usize]) {
@@ -147,6 +163,11 @@ impl ShownSurface {
         let normals: Vec<_> = first.iter().zip(&smooth).map(turned).collect();
         let positions: Vec<_> = first.iter().map(|v| moved[*v].to_array()).collect();
         let uvs: Vec<_> = first.iter().map(|v| uvs[*v]).collect();
+        let colors = first
+            .iter()
+            .filter_map(|v| colors.get(*v).copied())
+            .collect();
+        let uv1 = first.iter().filter_map(|v| uv1.get(*v).copied()).collect();
         let triangles = indices.as_chunks::<3>().0.iter().copied();
         let tangents = tangents(&positions, &normals, &uvs, triangles);
         Whole {
@@ -154,6 +175,8 @@ impl ShownSurface {
             normals,
             tangents,
             uvs,
+            uv1,
+            colors,
             indices,
             starts,
             numbers,

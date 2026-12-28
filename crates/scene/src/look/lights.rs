@@ -35,6 +35,8 @@ pub(super) struct LightsPlugin;
 
 impl Plugin for LightsPlugin {
     fn build(&self, app: &mut App) {
+        #[cfg(target_arch = "wasm32")]
+        app.add_systems(PostUpdate, primary_sun.before(TransformSystems::Propagate));
         app.add_systems(
             PostUpdate,
             (keep_scale, show_lights.before(TransformSystems::Propagate)),
@@ -94,7 +96,7 @@ fn glow(kelvin: f32) -> Vec3 {
     Vec3::new(color.red, color.green, color.blue)
 }
 
-fn color(light: &LightSettings) -> Color {
+pub(super) fn color(light: &LightSettings) -> Color {
     let [r, g, b] = light.color;
     let own = LinearRgba::from(Srgba::rgb(r, g, b));
     let glow = light.temperature.map_or(Vec3::ONE, glow);
@@ -138,6 +140,9 @@ fn show_lights(mut commands: Commands, lights: Query<(Entity, &SceneLight), Chan
                     ..default()
                 })
             }
+            #[cfg(target_arch = "wasm32")]
+            LightKind::Directional => continue,
+            #[cfg(not(target_arch = "wasm32"))]
             LightKind::Directional => entity.insert(DirectionalLight {
                 color,
                 illuminance: light.intensity,
@@ -152,6 +157,40 @@ fn show_lights(mut commands: Commands, lights: Query<(Entity, &SceneLight), Chan
                 height: light.size[1],
             }),
         };
+    }
+}
+
+/// WebGL permits one directional source in the engine's uniform block.
+/// Give the native cascade to the sky or the oldest active sun. The light
+/// atlas supplies all other suns without changing their document identity.
+#[cfg(target_arch = "wasm32")]
+fn primary_sun(
+    mut commands: Commands,
+    look: Res<SceneLook>,
+    lights: Query<(Entity, Ref<SceneLight>, Has<DirectionalLight>)>,
+) {
+    let primary = if look.surroundings.kind == pentimento_ipc::SurroundingsKind::Sky {
+        None
+    } else {
+        lights
+            .iter()
+            .filter(|(_, l, _)| l.settings.enabled && l.settings.kind == LightKind::Directional)
+            .min_by_key(|(_, l, _)| l.id)
+            .map(|(id, _, _)| id)
+    };
+    for (id, source, present) in &lights {
+        if Some(id) == primary {
+            if !present || source.is_changed() {
+                commands.entity(id).insert(DirectionalLight {
+                    color: color(&source.settings),
+                    illuminance: source.settings.intensity,
+                    shadow_maps_enabled: source.settings.shadows,
+                    ..default()
+                });
+            }
+        } else if present {
+            commands.entity(id).remove::<DirectionalLight>();
+        }
     }
 }
 
@@ -242,6 +281,24 @@ pub(super) fn beside_camera(orbit: &crate::OrbitCamera, camera: &Transform) -> T
     Transform::from_translation(at).looking_at(orbit.target, Vec3::Y)
 }
 
+fn highest_id(world: &mut World) -> u32 {
+    use bevy::ecs::entity_disabling::Disabled;
+    // Deleted lights can return through history.
+    world
+        .query::<(&SceneLight, Has<Disabled>)>()
+        .iter(world)
+        .map(|(l, _)| l.id)
+        .max()
+        .unwrap_or(0)
+}
+
+pub(super) fn check_ids(world: &mut World, count: usize) -> Result<(), String> {
+    if count > 0 && count >= (u32::MAX - highest_id(world)) as usize {
+        return Err("No light identifiers remain in this project".into());
+    }
+    Ok(())
+}
+
 /// Add a light to the scene. Its number is unique among the lights there are.
 pub(super) fn spawn(
     world: &mut World,
@@ -250,10 +307,7 @@ pub(super) fn spawn(
     name: String,
     place: Transform,
 ) -> Entity {
-    use bevy::ecs::entity_disabling::Disabled;
-    // A light that was deleted may come back with its number.
-    let mut lights = world.query::<(&SceneLight, Has<Disabled>)>();
-    let id = 1 + lights.iter(world).map(|(l, _)| l.id).max().unwrap_or(0);
+    let id = highest_id(world) + 1;
     let selectable = SceneLight::selection_id(id);
     let entity = world
         .spawn((
@@ -273,7 +327,7 @@ pub(super) fn spawn(
 /// Focus on what the next click meets, instead of selecting it.
 pub(super) fn pick_focus(
     mut look: ResMut<SceneLook>,
-    mut clicks: ResMut<Messages<bevy::picking::prelude::PointerClick>>,
+    mut clicks: ResMut<Messages<crate::picking::clicks::SceneClick>>,
     cameras: Query<&GlobalTransform, With<MainCamera>>,
     gizmo: Res<GizmoState>,
     mut commands: Commands,
@@ -282,10 +336,7 @@ pub(super) fn pick_focus(
         look.picking_focus = false;
         return;
     }
-    let met = clicks
-        .drain()
-        .filter(|click| click.button == bevy::picking::prelude::PointerButton::Primary)
-        .find_map(|click| click.hit.position);
+    let met = clicks.drain().find_map(|click| click.position);
     let (Some(met), Ok(camera)) = (met, cameras.single()) else {
         return;
     };

@@ -137,3 +137,50 @@ fn damaged_patterns_are_refused_when_a_project_is_opened() {
         assert!(read(&damaged).is_err(), "{damaged}");
     }
 }
+
+#[test]
+fn a_project_can_have_more_distinct_slides_than_a_single_binding_array() {
+    let folder = Folder::new();
+    let mut app = studio();
+    for i in 0..12u8 {
+        let light = add(&mut app, LightKind::Spot);
+        let file = folder.file(
+            &format!("slide-{i}.png"),
+            png(5, 3, |_, _| [i * 19, i, 80, 255]),
+        );
+        load(&mut app, light.id, &file);
+        std::fs::remove_file(&file).unwrap();
+    }
+    let before = capture(app.world_mut()).unwrap();
+    assert_eq!(
+        state(&mut app)
+            .lights
+            .iter()
+            .filter(|l| l.picture.is_some())
+            .count(),
+        12
+    );
+    let path = folder.0.join("many-slides.pentimento");
+    assert!(save(&mut app, &path));
+    drop(app);
+    let mut other = studio();
+    assert!(open(&mut other, &path));
+    let reopened = capture(other.world_mut()).unwrap();
+    assert_eq!(
+        serde_json::to_value(before).unwrap(),
+        serde_json::to_value(reopened).unwrap()
+    );
+    let last = state(&mut other).lights.pop().unwrap();
+    let mut light = last.light.clone();
+    light.pattern.as_mut().unwrap().turn = -30.;
+    send(
+        &mut other,
+        LookCommand::SetLight {
+            id: last.id,
+            light: light.clone(),
+        },
+    );
+    assert_eq!(state(&mut other).lights.last().unwrap().light, light);
+    object(&mut other, SceneObjectCommand::Undo);
+    assert_eq!(state(&mut other).lights.last().unwrap().light, last.light);
+}

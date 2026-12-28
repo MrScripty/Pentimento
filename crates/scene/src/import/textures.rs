@@ -8,15 +8,6 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::Cursor;
 
-/// Longest edge of a texture in a project. Larger images are made smaller.
-const MOST_EDGE: u32 = 4096;
-/// Longest edge of an image that is read at all.
-const MOST_READ_EDGE: u32 = 16384;
-/// Decoded textures of one model together, which is what a project can hold.
-const MOST_BYTES: u64 = 2 << 30;
-/// Images worked on together. One of the largest takes a gigabyte while it is read.
-const TOGETHER: usize = 4;
-
 pub(super) type File<'a> = Cow<'a, [u8]>;
 
 /// How to make a texture from image files.
@@ -58,7 +49,7 @@ impl<'a> Texture<'a> {
         }
     }
 
-    fn make(&self) -> Option<Image> {
+    fn make(&self) -> Result<Image, DecodeError> {
         let pixels = match self {
             Self::Color { image, alpha } => {
                 let mut pixels = decode(image)?;
@@ -97,14 +88,15 @@ impl<'a> Texture<'a> {
             } => {
                 let read = |file: &Option<File>| match file {
                     Some(file) => decode(file).map(Some),
-                    None => Some(None),
+                    None => Ok(None),
                 };
                 let (roughness, metallic) = (read(roughness)?, read(metallic)?);
                 let size = [&roughness, &metallic]
                     .into_iter()
                     .flatten()
                     .map(|i| i.dimensions())
-                    .max()?;
+                    .max()
+                    .ok_or(DecodeError::Unreadable)?;
                 let mut pixels = RgbaImage::from_pixel(size.0, size.1, image::Rgba([255; 4]));
                 for (channel, from) in [(1, roughness), (2, metallic)] {
                     if let Some(from) = from.map(|i| fit(i, size)) {
@@ -119,7 +111,7 @@ impl<'a> Texture<'a> {
             Self::Color { .. } => TextureFormat::Rgba8UnormSrgb,
             _ => TextureFormat::Rgba8Unorm,
         };
-        Some(texture(pixels, format))
+        Ok(texture(pixels, format))
     }
 }
 
@@ -143,40 +135,60 @@ fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
 
 fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let size = reader(bytes)?.into_dimensions().ok()?;
-    (size.0.min(size.1) > 0 && size.0.max(size.1) <= MOST_READ_EDGE).then_some(size)
+    painting::valid_extent(size.0, size.1).then_some(size)
 }
 
-/// Read an image and bring it to a size that a project can hold.
-fn decode(bytes: &[u8]) -> Option<RgbaImage> {
-    let (width, height) = dimensions(bytes)?;
-    let mut reader = reader(bytes)?;
+enum DecodeError {
+    Unreadable,
+    Resource(String),
+}
+
+impl DecodeError {
+    /// Missing or damaged maps are reported with the model's import notes.
+    /// Resource errors must abort the import before publishing any objects.
+    fn optional<T>(result: Result<T, Self>) -> Result<Option<T>, String> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(Self::Unreadable) => Ok(None),
+            Err(Self::Resource(problem)) => Err(problem),
+        }
+    }
+}
+
+/// Preserve the source resolution. Only explicit operations, such as
+/// creating a slide or matching a separate opacity map, resize the pixels.
+fn decode(bytes: &[u8]) -> Result<RgbaImage, DecodeError> {
+    let (width, height) = dimensions(bytes).ok_or(DecodeError::Unreadable)?;
+    let mut reader = reader(bytes).ok_or(DecodeError::Unreadable)?;
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MOST_READ_EDGE);
-    limits.max_image_height = Some(MOST_READ_EDGE);
-    // Room for 16 bits per channel at the largest size.
-    limits.max_alloc = Some(u64::from(MOST_READ_EDGE).pow(2) * 8);
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    // Source samples may be RGBA32F. Include scratch space for decoding.
+    let workspace = u64::from(width) * u64::from(height) * 20 + (1 << 20);
+    painting::memory::room_for(workspace).map_err(|e| {
+        DecodeError::Resource(format!("Cannot decode the {width} × {height} texture. {e}"))
+    })?;
+    limits.max_alloc = Some(workspace);
     reader.limits(limits);
-    let pixels = reader.decode().ok()?.into_rgba8();
-    Some(fit(pixels, reduced((width, height))))
+    reader
+        .decode()
+        .map(|pixels| pixels.into_rgba8())
+        .map_err(|error| match error {
+            image::ImageError::Limits(limit) => DecodeError::Resource(format!(
+                "Cannot decode the {width} × {height} texture at full resolution. {limit}"
+            )),
+            _ => DecodeError::Unreadable,
+        })
 }
 
 /// Read an image that belongs to no model, with edges of at most this length.
 #[cfg(feature = "atmosphere")]
 pub(crate) fn read_picture(bytes: &[u8], most_edge: u32) -> Option<RgbaImage> {
-    let pixels = decode(bytes)?;
+    let pixels = decode(bytes).ok()?;
     let (width, height) = pixels.dimensions();
     let longest = width.max(height).max(most_edge);
     let edge = |v: u32| (u64::from(v) * u64::from(most_edge) / u64::from(longest)).max(1) as u32;
     Some(fit(pixels, (edge(width), edge(height))))
-}
-
-fn reduced((width, height): (u32, u32)) -> (u32, u32) {
-    let longest = width.max(height);
-    if longest <= MOST_EDGE {
-        return (width, height);
-    }
-    let edge = |v: u32| (u64::from(v) * u64::from(MOST_EDGE) / u64::from(longest)).max(1) as u32;
-    (edge(width), edge(height))
 }
 
 fn fit(pixels: RgbaImage, size: (u32, u32)) -> RgbaImage {
@@ -190,34 +202,49 @@ fn fit(pixels: RgbaImage, size: (u32, u32)) -> RgbaImage {
 /// Make all textures of a model. An image that cannot be read gives none.
 pub(super) fn make_all(textures: &[Texture]) -> Result<Vec<Option<Image>>, String> {
     let sizes = textures.par_iter().map(|t| {
-        let sizes = t.files().into_iter().filter_map(|f| dimensions(f));
-        let sizes = sizes.map(|size| {
-            let (width, height) = reduced(size);
-            u64::from(width) * u64::from(height) * 4
-        });
-        sizes.max().unwrap_or(0)
+        t.files()
+            .into_iter()
+            .filter_map(|f| dimensions(f))
+            .map(|(width, height)| u64::from(width) * u64::from(height) * 4)
+            .max()
+            .unwrap_or(0)
     });
-    if sizes.sum::<u64>() > MOST_BYTES {
-        return Err(format!(
-            "The model's textures need more than {} GB. Make them smaller and import it again.",
-            MOST_BYTES >> 30
-        ));
+    let (bytes, largest) = sizes
+        .map(|n| Some((n, n)))
+        .try_reduce(
+            || (0, 0),
+            |(a, first), (b, second)| Some((a.checked_add(b)?, first.max(second))),
+        )
+        .ok_or("Model texture size overflow")?;
+    let scratch = largest.saturating_mul(6).saturating_add(1 << 20);
+    if largest != 0 {
+        painting::memory::room_for(bytes.saturating_add(scratch))
+            .map_err(|e| format!("Cannot load the model's textures at source resolution. {e}"))?;
     }
+    // Limit concurrent decoders when each has a large temporary image.
+    let parallel = rayon::current_num_threads();
+    let together = painting::memory::room().map_or(parallel, |free| {
+        ((free.saturating_sub(bytes) / scratch) as usize).clamp(1, parallel)
+    });
     let mut made = Vec::with_capacity(textures.len());
-    for part in textures.chunks(TOGETHER) {
-        made.par_extend(part.par_iter().map(Texture::make));
+    for part in textures.chunks(together) {
+        let batch: Result<Vec<_>, String> = part
+            .par_iter()
+            .map(|texture| DecodeError::optional(texture.make()))
+            .collect();
+        made.extend(batch?);
     }
     Ok(made)
 }
 
 /// Whether an image holds directions, as opposed to gray heights.
-pub(super) fn is_normal_map(bytes: &[u8]) -> bool {
-    let Some(pixels) = decode(bytes) else {
-        return false;
+pub(super) fn is_normal_map(bytes: &[u8]) -> Result<bool, String> {
+    let Some(pixels) = DecodeError::optional(decode(bytes))? else {
+        return Ok(false);
     };
     let gray = |p: &image::Rgba<u8>| p[0].abs_diff(p[2]) < 8 && p[1].abs_diff(p[2]) < 8;
     let total = pixels.pixels().len();
-    pixels.pixels().filter(|p| !gray(p)).count() * 2 > total
+    Ok(pixels.pixels().filter(|p| !gray(p)).count() > total / 2)
 }
 
 #[cfg(test)]
@@ -264,7 +291,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn large_images_shrink_and_broken_or_huge_ones_are_left_out() {
+    fn wide_images_keep_their_resolution_and_damaged_inputs_are_left_out() {
         let wide = png(8192, 2, |_, _| [10, 20, 30, 255]);
         let mut huge = png(1, 1, |_, _| [0; 4]);
         // The header claims a size that would take gigabytes.
@@ -275,7 +302,7 @@ pub(super) mod tests {
             [wide, huge, cut, b"no image".to_vec()].map(|b| Texture::Data(Cow::Owned(b)));
         let made = make_all(&textures).unwrap();
         let first = made[0].as_ref().unwrap();
-        assert_eq!((first.width(), first.height()), (4096, 1));
+        assert_eq!((first.width(), first.height()), (8192, 2));
         assert!(made[1..].iter().all(Option::is_none));
     }
 }

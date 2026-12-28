@@ -44,7 +44,9 @@ pub enum BevyToUi {
     },
 
     /// A depth-view request could not be applied; state is unchanged.
-    DepthViewRejected { reason: String },
+    DepthViewRejected {
+        reason: String,
+    },
 
     /// Initial state sync when UI loads
     Initialize {
@@ -55,8 +57,21 @@ pub enum BevyToUi {
     /// Scene state updates
     SceneUpdated(SceneInfo),
 
+    /// A subscribed list starts with a full replacement, then only changes.
+    /// Selection is omitted when it has not changed. IDs are opaque and
+    /// scoped to the open document, including when another file reuses them.
+    ObjectsChanged {
+        generation: String,
+        reset: bool,
+        updated: Vec<SceneObject>,
+        removed: Vec<String>,
+        selected_ids: Option<Vec<String>>,
+    },
+
     /// Object selection changed
-    SelectionChanged { selected_ids: Vec<String> },
+    SelectionChanged {
+        selected_ids: Vec<String>,
+    },
 
     /// Material property update
     MaterialUpdated {
@@ -72,7 +87,10 @@ pub enum BevyToUi {
     },
 
     /// Diffusion generation complete
-    DiffusionComplete { task_id: String, texture_id: String },
+    DiffusionComplete {
+        task_id: String,
+        texture_id: String,
+    },
 
     /// Render statistics
     RenderStats {
@@ -83,13 +101,20 @@ pub enum BevyToUi {
     },
 
     /// Mouse entered a UI region
-    MouseEnter { region_id: String },
+    MouseEnter {
+        region_id: String,
+    },
 
     /// Mouse left a UI region
-    MouseLeave { region_id: String },
+    MouseLeave {
+        region_id: String,
+    },
 
     /// Error notification
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
 
     /// Show/hide add object menu (triggered by Shift+A)
     ShowAddObjectMenu {
@@ -99,19 +124,29 @@ pub enum BevyToUi {
     },
 
     /// Object was added to scene
-    ObjectAdded { object: SceneObject },
+    ObjectAdded {
+        object: SceneObject,
+    },
 
     /// Gizmo mode changed (for UI sync)
-    GizmoModeChanged { mode: GizmoMode },
+    GizmoModeChanged {
+        mode: GizmoMode,
+    },
 
     /// Ambient occlusion settings changed
-    AmbientOcclusionChanged { settings: AmbientOcclusionSettings },
+    AmbientOcclusionChanged {
+        settings: AmbientOcclusionSettings,
+    },
 
     /// Edit mode changed (paint mode, etc.)
-    EditModeChanged { mode: EditMode },
+    EditModeChanged {
+        mode: EditMode,
+    },
 
     /// Projection mode changed
-    ProjectionModeChanged { live_projection: bool },
+    ProjectionModeChanged {
+        live_projection: bool,
+    },
 
     /// Authoritative settings and supported paint presets.
     PaintBrushStateChanged {
@@ -134,7 +169,9 @@ pub enum BevyToUi {
         settings: Option<SculptBrushSettings>,
     },
     /// Size and state of the sculpted object; None outside sculpt mode.
-    SculptMeshChanged { mesh: Option<SculptMeshInfo> },
+    SculptMeshChanged {
+        mesh: Option<SculptMeshInfo>,
+    },
     /// Tools this build offers. Sent on request, before the brush states.
     ToolCatalog {
         sculpt_tools: Vec<SculptToolInfo>,
@@ -198,7 +235,9 @@ pub enum BevyToUi {
     CloseMenus,
 
     /// Layer state changed (full layer stack info for UI sync)
-    LayerStateChanged { layers: Vec<LayerInfo> },
+    LayerStateChanged {
+        layers: Vec<LayerInfo>,
+    },
 
     /// Complete state of modeling in mesh edit mode
     ModelingStateChanged(ModelingState),
@@ -208,6 +247,8 @@ pub enum BevyToUi {
 
     /// Lights and look of the scene, once the UI has asked for them.
     LookStateChanged(Box<LookState>),
+    TimelineChanged(Option<Box<crate::TimelineState>>),
+    SequenceClips(crate::SequenceClips),
 
     /// Everything a live layer can be made of, and the materials to start from.
     /// Sent when an interface asks for its state or for the materials.
@@ -216,9 +257,13 @@ pub enum BevyToUi {
         materials: Vec<MaterialInfo>,
     },
     /// Pictures of the materials to start from, once they are drawn.
-    MaterialPictures { pictures: Vec<MaterialPicture> },
+    MaterialPictures {
+        pictures: Vec<MaterialPicture>,
+    },
     /// The live part of the active layer of the painted object, if it has one.
-    LiveLayerChanged { layer: Option<LiveLayerState> },
+    LiveLayerChanged {
+        layer: Option<LiveLayerState>,
+    },
     /// New pictures for nodes of the graph an editor shows; other nodes keep theirs.
     NodePictures {
         layer_id: u32,
@@ -227,17 +272,30 @@ pub enum BevyToUi {
     },
 
     /// The height painted on the current object. None without a single painted one.
-    PaintedHeightChanged { object: Option<PaintedHeightInfo> },
+    PaintedHeightChanged {
+        object: Option<PaintedHeightInfo>,
+    },
     /// How many of the objects that an export writes are displayed in another shape than
     /// their own, because their painted height displaces them: of all, and of the
     /// selected ones. Answers `ModelCommand::GetDisplaced`.
-    DisplacedObjects { all: usize, selected: usize },
+    DisplacedObjects {
+        all: usize,
+        selected: usize,
+    },
     /// New pictures for nodes that make the material of the selected object, after
     /// `LookCommand::ShowSurface`; other nodes keep theirs.
-    SurfacePictures { pictures: Vec<NodePicture> },
+    SurfacePictures {
+        /// Opaque handle from SelectedMaterial. Old senders may omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        pictures: Vec<NodePicture>,
+    },
     /// How many of the materials that an object cannot show yet are there by now, as after
     /// opening a project, which stores only how they are made. Both are 0 once all are there.
-    MaterialProgress { done: usize, total: usize },
+    MaterialProgress {
+        done: usize,
+        total: usize,
+    },
 }
 
 impl BevyToUi {
@@ -309,6 +367,16 @@ pub enum UiToBevy {
 
     /// Object manipulation
     ObjectCommand(ObjectCommand),
+
+    /// Subscribe while displaying the searchable scene list.
+    WatchObjects {
+        enabled: bool,
+    },
+    /// Edit a selection from ObjectsChanged only while its project is current.
+    EditObjects {
+        expected_generation: String,
+        command: ObjectCommand,
+    },
 
     /// Material editing
     MaterialCommand(MaterialCommand),
@@ -383,6 +451,15 @@ pub enum UiToBevy {
 
     /// Lights, surroundings, camera, materials, and undo in object mode.
     LookCommand(LookCommand),
+    Timeline {
+        object: String,
+        action: crate::TimelineAction,
+    },
+    GetSequenceClips {
+        object: String,
+    },
+    RenderSequence(crate::SequenceRequest),
+    CancelSequence,
 
     /// How the height painted on an object is shown, and baking it into geometry.
     PaintedHeight(PaintedHeightCommand),

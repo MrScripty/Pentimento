@@ -5,7 +5,13 @@ use bevy::prelude::*;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+
+#[path = "glb_finishes.rs"]
+mod finishes;
+#[path = "glb_motion.rs"]
+mod motion;
 
 const FLOAT: u32 = 5126;
 const UNSIGNED: u32 = 5125;
@@ -41,30 +47,61 @@ impl Data {
         self.accessors.len() - 1
     }
 
-    fn mesh(&mut self, piece: &Piece) -> Value {
+    fn attribute(&mut self, bytes: &[u8], kind: u32, shape: &str, count: usize) -> usize {
+        let at = self.accessor(bytes, kind, shape, count);
+        self.views.last_mut().unwrap()["target"] = 34962u32.into();
+        at
+    }
+    fn mesh(&mut self, piece: &Piece, needs_tangents: bool) -> Value {
         let count = piece.positions.len();
         let floats = bytemuck::cast_slice::<[f32; 3], u8>;
-        let position = self.accessor(floats(&piece.positions), FLOAT, "VEC3", count);
-        let (mut low, mut high) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for p in &piece.positions {
-            (low, high) = (low.min((*p).into()), high.max((*p).into()));
-        }
-        self.accessors[position]["min"] = json!(low.to_array());
-        self.accessors[position]["max"] = json!(high.to_array());
+        let positions = piece
+            .animation
+            .as_ref()
+            .map_or(piece.positions.as_slice(), |a| a.bind.as_slice());
+        let normals = piece
+            .animation
+            .as_ref()
+            .and_then(|a| a.normals.as_deref())
+            .unwrap_or(&piece.normals);
         let mut attributes = json!({
-            "POSITION": position,
-            "NORMAL": self.accessor(floats(&piece.normals), FLOAT, "VEC3", count),
+            "POSITION": self.position(positions),
+            "NORMAL": self.attribute(floats(normals), FLOAT, "VEC3", count),
         });
-        if !piece.tangents.is_empty() {
-            let tangents = bytemuck::cast_slice(&piece.tangents);
-            attributes["TANGENT"] = self.accessor(tangents, FLOAT, "VEC4", count).into();
+        if !piece.colors.is_empty() {
+            let colors = bytemuck::cast_slice(&piece.colors);
+            attributes["COLOR_0"] = self.attribute(colors, FLOAT, "VEC4", count).into();
+        }
+        if needs_tangents && !piece.uvs.is_empty() {
+            // Rigged geometry is exported in its bind pose. Its displayed
+            // tangents would refer to the current animation frame.
+            let generated;
+            let tangents = if piece.animation.is_some() || piece.tangents.is_empty() {
+                generated = painting::relief::tangents(
+                    positions,
+                    normals,
+                    &piece.uvs,
+                    piece.indices.as_chunks::<3>().0.iter().copied(),
+                );
+                &generated
+            } else {
+                &piece.tangents
+            };
+            attributes["TANGENT"] = self
+                .attribute(bytemuck::cast_slice(tangents), FLOAT, "VEC4", count)
+                .into();
+        }
+        if !piece.uv1.is_empty() {
+            let uv1 = bytemuck::cast_slice(&piece.uv1);
+            attributes["TEXCOORD_1"] = self.attribute(uv1, FLOAT, "VEC2", count).into();
         }
         if !piece.uvs.is_empty() {
             let uvs = bytemuck::cast_slice(&piece.uvs);
-            attributes["TEXCOORD_0"] = self.accessor(uvs, FLOAT, "VEC2", count).into();
+            attributes["TEXCOORD_0"] = self.attribute(uvs, FLOAT, "VEC2", count).into();
         }
         let indices = bytemuck::cast_slice(&piece.indices);
         let indices = self.accessor(indices, UNSIGNED, "SCALAR", piece.indices.len());
+        self.views.last_mut().unwrap()["target"] = 34963u32.into();
         json!({
             "name": piece.name,
             "primitives": [{
@@ -76,7 +113,7 @@ impl Data {
     }
 }
 
-fn material(look: &Look) -> Value {
+fn material(look: &Look, pictures: &[Picture], extra: &mut Vec<Picture>) -> Value {
     let from = &look.from;
     let texture = |at: usize| json!({ "index": at });
     let mut surface = json!({
@@ -113,7 +150,23 @@ fn material(look: &Look) -> Value {
         _ => material["alphaMode"] = "BLEND".into(),
     }
     let mut extensions = json!({});
-    let light = Vec3::new(from.emissive.red, from.emissive.green, from.emissive.blue);
+    let [glass, coat, emission, sheen] = if look.finish.map.is_some() {
+        [0.; 4]
+    } else {
+        look.finish.amounts
+    };
+    let tint = Vec3::from_array(from.base_color.to_linear().to_f32_array_no_alpha());
+    if glass > 0.0 {
+        extensions["KHR_materials_transmission"] = json!({"transmissionFactor": glass});
+    }
+    if sheen > 0.0 {
+        extensions["KHR_materials_sheen"] = json!({
+            "sheenColorFactor": (tint.map(f32::sqrt) * sheen).to_array(),
+            "sheenRoughnessFactor": from.perceptual_roughness
+        });
+    }
+    let light = Vec3::new(from.emissive.red, from.emissive.green, from.emissive.blue)
+        + tint * (4.0 * emission);
     if light != Vec3::ZERO {
         // The factor ends at one; brighter light needs an extension.
         let strength = light.max_element().max(1.0);
@@ -122,12 +175,13 @@ fn material(look: &Look) -> Value {
             extensions["KHR_materials_emissive_strength"] = json!({ "emissiveStrength": strength });
         }
     }
-    if from.clearcoat > 0.0 {
+    if from.clearcoat.max(coat) > 0.0 {
         extensions["KHR_materials_clearcoat"] = json!({
-            "clearcoatFactor": from.clearcoat,
-            "clearcoatRoughnessFactor": from.clearcoat_perceptual_roughness,
+            "clearcoatFactor": from.clearcoat.max(coat),
+            "clearcoatRoughnessFactor": if coat > from.clearcoat {0.12} else {from.clearcoat_perceptual_roughness},
         });
     }
+    finishes::textures(look, pictures, extra, &mut material, &mut extensions);
     // Nothing says yet how light spreads below a surface, only how it goes through.
     #[cfg(feature = "mesh_painting")]
     if let Some((amount, color)) = crate::surface_shading::sheet(from) {
@@ -145,11 +199,42 @@ fn material(look: &Look) -> Value {
     material
 }
 
-pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), String> {
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn write(
+    scene: &Scene,
+    path: &Path,
+    replace: bool,
+) -> Result<(), super::PublicationError> {
+    let container = build(scene)?;
+    super::write_file(path, replace, |file| container.write(file))
+}
+
+pub(super) struct Container {
+    length: u32,
+    text: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+pub(super) fn build(scene: &Scene) -> Result<Container, String> {
     let mut data = Data::default();
-    let meshes: Vec<Value> = scene.pieces.iter().map(|p| data.mesh(p)).collect();
-    let pictures = scene
-        .pictures
+    let mut motion = motion::Motion::default();
+    let mut meshes = Vec::with_capacity(scene.pieces.len());
+    for (i, piece) in scene.pieces.iter().enumerate() {
+        if let Some(animation) = &piece.animation {
+            animation.check_mesh(&piece.positions)?;
+        }
+        let mut mesh = data.mesh(piece, scene.looks[piece.material].normal.is_some());
+        motion.add(&mut data, i, piece, &mut mesh)?;
+        meshes.push(mesh);
+    }
+    let mut extra = Vec::new();
+    let materials: Vec<_> = scene
+        .looks
+        .iter()
+        .map(|look| material(look, &scene.pictures, &mut extra))
+        .collect();
+    let all: Vec<_> = scene.pictures.iter().chain(&extra).collect();
+    let pictures = all
         .par_iter()
         .map(|picture| picture.png(&picture.rgba))
         .collect::<Result<Vec<_>, _>>()?;
@@ -157,25 +242,16 @@ pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), Str
         .iter()
         .map(|png| json!({ "bufferView": data.view(png), "mimeType": "image/png" }))
         .collect();
-    let wrap = |p: &Picture| usize::from(p.repeats);
-    let textures: Vec<Value> = scene
-        .pictures
+    let clamped = all.iter().any(|p| !p.repeats);
+    let repeated = all.iter().any(|p| p.repeats);
+    let wrap = |p: &Picture| usize::from(clamped && p.repeats);
+    let textures: Vec<Value> = all
         .iter()
         .enumerate()
         .map(|(i, p)| json!({ "source": i, "sampler": wrap(p) }))
         .collect();
     let sampler =
         |mode: u32| json!({ "magFilter": 9729, "minFilter": 9729, "wrapS": mode, "wrapT": mode });
-    let nodes = scene.pieces.iter().enumerate().map(|(i, piece)| {
-        json!({
-            "name": piece.name,
-            "mesh": i,
-            "translation": piece.place.translation.to_array(),
-            "rotation": piece.place.rotation.normalize().to_array(),
-            "scale": piece.place.scale.to_array(),
-        })
-    });
-    let materials: Vec<Value> = scene.looks.iter().map(material).collect();
     let mut used: Vec<&str> = materials
         .iter()
         .filter_map(|m| m["extensions"].as_object())
@@ -187,19 +263,26 @@ pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), Str
     let mut root = json!({
         "asset": { "version": "2.0", "generator": "Pentimento" },
         "scene": 0,
-        "scenes": [{ "nodes": (0..scene.pieces.len()).collect::<Vec<_>>() }],
-        "nodes": nodes.collect::<Vec<_>>(),
+        "scenes": [{ "nodes": motion.roots }],
+        "nodes": motion.nodes,
         "meshes": meshes,
         "materials": materials,
         "buffers": [{ "byteLength": data.bytes.len() }],
         "bufferViews": data.views,
         "accessors": data.accessors,
     });
+    motion.finish(&mut root);
     // Empty lists are not allowed.
     if !textures.is_empty() {
         root["images"] = images.into();
         root["textures"] = textures.into();
-        root["samplers"] = json!([sampler(33071), sampler(10497)]);
+        root["samplers"] = Value::Array(
+            clamped
+                .then(|| sampler(33071))
+                .into_iter()
+                .chain(repeated.then(|| sampler(10497)))
+                .collect(),
+        );
     }
     if !used.is_empty() {
         root["extensionsUsed"] = json!(used);
@@ -209,15 +292,28 @@ pub(super) fn write(scene: &Scene, path: &Path, replace: bool) -> Result<(), Str
     let length = 12 + 8 + text.len() as u64 + 8 + data.bytes.len() as u64;
     let length = u32::try_from(length)
         .map_err(|_| "This is too large for one .glb file. Export fewer objects, or .obj.")?;
-    super::write_file(path, replace, |file| {
+    Ok(Container {
+        length,
+        text,
+        bytes: data.bytes,
+    })
+}
+
+impl Container {
+    pub(super) fn write(self, mut file: impl Write) -> std::io::Result<()> {
+        let Self {
+            length,
+            text,
+            bytes,
+        } = self;
         file.write_all(b"glTF")?;
         file.write_all(&2u32.to_le_bytes())?;
         file.write_all(&length.to_le_bytes())?;
-        for (kind, bytes) in [(b"JSON", &text), (b"BIN\0", &data.bytes)] {
+        for (kind, bytes) in [(b"JSON", &text), (b"BIN\0", &bytes)] {
             file.write_all(&(bytes.len() as u32).to_le_bytes())?;
             file.write_all(kind)?;
             file.write_all(bytes)?;
         }
         Ok(())
-    })
+    }
 }

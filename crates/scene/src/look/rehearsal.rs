@@ -15,7 +15,7 @@ use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
 use bevy::prelude::*;
 use bevy::render::RenderApp;
 use bevy::render::render_resource::TextureFormat;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// Frames without anything left to make before a camera is taken to be ready. What a
 /// frame asks for is known only some frames later.
@@ -215,4 +215,55 @@ pub(super) fn rehearse(
         camera.insert(background);
     }
     stage.ready = stage.quiet >= READY_FRAMES || since.elapsed() > LONGEST_WAIT;
+}
+
+/// The first irradiance volume changes the shaders of all visible materials.
+/// Try it behind the eye, seen by a second camera a little further back.
+pub(super) fn practise_volume(world: &mut World) -> Option<(Entity, Transform)> {
+    let (seen, place, projection, smooth, exposure, shading, _, light) = world
+        .query_filtered::<Seen, With<MainCamera>>()
+        .single(world)
+        .ok()?;
+    let size = seen.physical_viewport_size().unwrap_or(UVec2::splat(512));
+    let size = (size / 8).clamp(UVec2::splat(32), UVec2::splat(512));
+    let volume = Transform::from_translation(place.translation + place.back() * 0.5)
+        .with_scale(Vec3::splat(0.05));
+    let mut place = *place;
+    place.translation += place.back() * 1.;
+    let settings = (
+        *smooth,
+        place,
+        projection.clone(),
+        exposure.copied().unwrap_or_default(),
+    );
+    let shading = shading.cloned();
+    let light = light.cloned();
+    let target = world
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new_target_texture(
+            size.x,
+            size.y,
+            TextureFormat::Rgba8UnormSrgb,
+            None,
+        ));
+    let mut camera = world.spawn((
+        OnStage,
+        Camera3d::default(),
+        Camera {
+            order: -4,
+            ..default()
+        },
+        RenderTarget::Image(target.into()),
+        Hdr,
+        Tonemapping::None,
+        DebandDither::Disabled,
+        settings,
+    ));
+    if let Some(shading) = shading {
+        camera.insert(shading);
+    }
+    if let Some(light) = light {
+        camera.insert(light);
+    }
+    Some((camera.id(), volume))
 }

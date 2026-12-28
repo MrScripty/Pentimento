@@ -17,6 +17,14 @@ fn take_surface(
     var reach = three_bytes(packed);
     var glow = own.lightmap_exposure;
     var through = own.diffuse_transmission;
+    var finish = vec4<f32>(own.specular_transmission, 0.0, 0.0, 0.0);
+    if (glow < 0.0) {
+        let weights = u32(-glow) - 1u;
+        finish.y = f32((weights >> 18u) & 63u) / 63.0;
+        finish.z = f32((weights >> 12u) & 63u) / 63.0;
+        finish.w = f32((weights >> 6u) & 63u) / 63.0;
+        glow = f32(weights & 63u) / 63.0;
+    }
     // Dark colors keep more steps as roots.
     var far_color = three_bytes(far) * three_bytes(far);
     var thickness = own.thickness;
@@ -24,7 +32,8 @@ fn take_surface(
     @if(VERTEX_UVS_A)
     if ((own.flags & pbr_types::STANDARD_MATERIAL_FLAGS_DEPTH_MAP_BIT) != 0u) {
         let tiles = packed >> 24u;
-        let count = 1u + (tiles & 1u) + (tiles >> 1u);
+        // WebGL 2 has no bitCount intrinsic. Only these three tile flags exist.
+        let count = 1u + (tiles & 1u) + ((tiles >> 1u) & 1u) + ((tiles >> 2u) & 1u);
         let first = surface_tile(slot, uv, 0u, count);
         scatter = first.r;
         glow = saturate(first.g / max(first.r, 0.002));
@@ -35,12 +44,25 @@ fn take_surface(
             reach = saturate(surface_tile(slot, uv, 1u, count).rgb / max(scatter, 0.002));
         }
         if ((tiles & 2u) != 0u) {
-            let behind = surface_tile(slot, uv, count - 1u, count);
+            let behind = surface_tile(slot, uv, 1u + (tiles & 1u), count);
             far_color = saturate(behind.rgb / max(through, 0.002));
             thickness *= saturate(behind.a / max(through, 0.002));
         }
+        if ((tiles & 4u) != 0u) {
+            finish = surface_tile(slot, uv, count - 1u, count);
+        }
     }
 
+    (*pbr_input).material.specular_transmission = finish.x;
+    // Approximate the polished layer with a narrower, stronger highlight.
+    let rough = (*pbr_input).material.perceptual_roughness;
+    (*pbr_input).material.perceptual_roughness = mix(rough, min(rough, 0.12), finish.y);
+    (*pbr_input).material.reflectance *= 1.0 + 0.3 * finish.y;
+    let base = max((*pbr_input).material.base_color.rgb, vec3<f32>(0.0));
+    let rim = 1.0 - saturate(dot((*pbr_input).N, (*pbr_input).V));
+    let fibers = sqrt(base) * rim * rim * finish.w;
+    (*pbr_input).material.base_color += vec4<f32>(fibers, 0.0);
+    (*pbr_input).material.emissive += vec4<f32>(base * (4.0 * finish.z), 0.0);
     (*pbr_input).scatter = scatter;
     (*pbr_input).reach = reach * own.parallax_depth_scale;
     (*pbr_input).glow = glow;

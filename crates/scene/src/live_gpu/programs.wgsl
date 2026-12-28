@@ -672,8 +672,14 @@ fn ramp() -> vec3<f32> {
     let v = input(0u);
     let count = variant();
     var after = 0u;
-    while after < count && bitcast<f32>(words[other() + after * 4u]) <= v {
-        after++;
+    var limit = count;
+    while after < limit {
+        let middle = after + (limit - after) / 2u;
+        if bitcast<f32>(words[other() + middle * 4u]) <= v {
+            after = middle + 1u;
+        } else {
+            limit = middle;
+        }
     }
     if after == 0u {
         return stop_color(0u);

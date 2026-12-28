@@ -280,6 +280,35 @@ fn a_texture_seam_keeps_flat_triangles_apart() {
 }
 
 #[test]
+fn project_validation_rejects_short_surplus_and_invalid_triangle_streams() {
+    use super::document::{Polygons, matches_triangles};
+    let shape = Shape::new(cube());
+    let shown = render(shape.topology());
+    let indices = || shown.indices.iter().map(|&i| i as usize);
+    assert!(!matches_triangles(
+        &shape.mesh,
+        &shown.positions,
+        indices().skip(1)
+    ));
+    assert!(!matches_triangles(
+        &shape.mesh,
+        &shown.positions,
+        indices().chain([0])
+    ));
+    assert!(!matches_triangles(
+        &shape.mesh,
+        &shown.positions,
+        std::iter::repeat(usize::MAX)
+    ));
+    let stored = Polygons::Saved(PolygonDocument::new(&shape.mesh));
+    assert!(
+        stored.restore_workspace().retained
+            >= (shape.mesh.corner_count() * size_of::<Corner>()) as u64
+    );
+    assert_eq!(Polygons::Mesh(shape.mesh).restore_workspace().bytes(), 0);
+}
+
+#[test]
 fn what_is_shown_comes_back_as_the_same_polygons() {
     for mesh in [cube(), grid(5)] {
         let shape = Shape::new(mesh);

@@ -5,9 +5,12 @@
 //! sheet of rays is folded. The waves fit the tile a whole number of times, so the net
 //! has no seam, and every ray arrives somewhere, so its average is one.
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::super::environment;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use rayon::prelude::*;
 use std::f32::consts::TAU;
@@ -85,45 +88,57 @@ fn places_start(row: usize) -> Vec2 {
     Vec2::new(0.5, row as f32 + 0.5) / RAYS as f32
 }
 
-/// Blur along the rows of a tile without an edge, and exchange rows and columns.
-fn blurred(texels: &[f32], radius: f32) -> Vec<f32> {
-    let reach = (radius * 3.0).ceil() as usize;
-    let weight = |i: usize| (-0.5 * (i as f32 / radius).powi(2)).exp();
-    let weights: Vec<f32> = (0..=reach).map(weight).collect();
-    let whole = weights[0] + 2.0 * weights[1..].iter().sum::<f32>();
-    let at = |x: usize, y: usize| texels[y * EDGE + x % EDGE];
-    let mut turned = vec![0.0; EDGE * EDGE];
-    let rows = turned.par_chunks_exact_mut(EDGE).enumerate();
-    rows.for_each(|(x, row)| {
-        for (y, texel) in row.iter_mut().enumerate() {
-            let beside = weights.iter().enumerate().skip(1);
-            let beside = beside.map(|(i, w)| w * (at(x + i, y) + at(x + EDGE - i, y)));
-            *texel = (weights[0] * at(x, y) + beside.sum::<f32>()) / whole;
-        }
-    });
-    turned
+/// Share the exact same lens, deposition order and wraparound filter
+/// between background workers and single-threaded WebAssembly.
+struct Lens {
+    waves: Vec<Wave>,
+    depth: f32,
+    weights: Vec<f32>,
+    whole: f32,
 }
 
-/// Light that arrives on each texel of the tile. It is one on average.
-pub(super) fn net(sharpness: f32) -> Vec<f32> {
-    // Dull light comes from water that is nearly flat and through something hazy.
-    let focus = 0.35 + 0.65 * sharpness;
-    let blur = 5.0 * (1.0f32 / 5.0).powf(sharpness);
-    let waves = waves();
-    let curves = waves.iter().map(|w| {
-        let curve = w.height * TAU * TAU * w.turns.length_squared();
-        curve * curve * 0.5
-    });
-    // As deep below the surface as its middle curve needs to gather the light.
-    let depth = focus / curves.sum::<f32>().sqrt();
-    let rows: Vec<Vec<Vec2>> = (0..RAYS)
-        .into_par_iter()
-        .map(|row| arrivals(&waves, depth, row))
-        .collect();
-    let mut texels = vec![0.0f32; EDGE * EDGE];
+impl Lens {
+    fn new(sharpness: f32) -> Self {
+        // Dull light comes from nearly flat water and haze.
+        let focus = 0.35 + 0.65 * sharpness;
+        let radius = 5.0 * (1.0f32 / 5.0).powf(sharpness);
+        let waves = waves();
+        let curves = waves.iter().map(|w| {
+            let curve = w.height * TAU * TAU * w.turns.length_squared();
+            curve * curve * 0.5
+        });
+        let depth = focus / curves.sum::<f32>().sqrt();
+        let reach = (radius * 3.0).ceil() as usize;
+        let weight = |i: usize| (-0.5 * (i as f32 / radius).powi(2)).exp();
+        let weights: Vec<f32> = (0..=reach).map(weight).collect();
+        let whole = weights[0] + 2.0 * weights[1..].iter().sum::<f32>();
+        Self {
+            waves,
+            depth,
+            weights,
+            whole,
+        }
+    }
+
+    fn row(&self, row: usize) -> Vec<Vec2> {
+        arrivals(&self.waves, self.depth, row)
+    }
+
+    /// Blur one column into a row. The second pass returns to the original orientation.
+    fn blur(&self, texels: &[f32], x: usize, row: &mut [f32]) {
+        let at = |x: usize, y: usize| texels[y * EDGE + x % EDGE];
+        for (y, texel) in row.iter_mut().enumerate() {
+            let beside = self.weights.iter().enumerate().skip(1);
+            let beside = beside.map(|(i, w)| w * (at(x + i, y) + at(x + EDGE - i, y)));
+            *texel = (self.weights[0] * at(x, y) + beside.sum::<f32>()) / self.whole;
+        }
+    }
+}
+
+fn deposit(texels: &mut [f32], row: &[Vec2]) {
     let share = (EDGE * EDGE) as f32 / (RAYS * RAYS) as f32;
     let around = |v: i32| v.rem_euclid(EDGE as i32) as usize;
-    for place in rows.iter().flatten() {
+    for place in row {
         let place = *place * EDGE as f32 - 0.5;
         let corner = place.floor();
         let part = place - corner;
@@ -135,11 +150,87 @@ pub(super) fn net(sharpness: f32) -> Vec<f32> {
         texels[below + left] += share * (1.0 - part.x) * part.y;
         texels[below + right] += share * part.x * part.y;
     }
-    drop(rows);
-    blurred(&blurred(&texels, blur), blur)
+}
+
+/// Light that arrives on each texel of the tile. It is one on average.
+pub(super) fn net(sharpness: f32) -> Vec<f32> {
+    let lens = Lens::new(sharpness);
+    let mut texels = vec![0.0; EDGE * EDGE];
+    // Only keep one strip of rays in memory. The old full tile cost 32 MiB.
+    for first in (0..RAYS).step_by(64) {
+        let rows: Vec<_> = (first..(first + 64).min(RAYS))
+            .into_par_iter()
+            .map(|row| lens.row(row))
+            .collect();
+        for row in rows {
+            deposit(&mut texels, &row);
+        }
+    }
+    let mut turned = vec![0.0; EDGE * EDGE];
+    for _ in 0..2 {
+        turned
+            .par_chunks_exact_mut(EDGE)
+            .enumerate()
+            .for_each(|(x, row)| lens.blur(&texels, x, row));
+        std::mem::swap(&mut turned, &mut texels);
+    }
+    texels
+}
+
+/// A browser has to return to the event loop to process the next input.
+/// Keep just the current tile and one scratch plane between slices.
+pub(super) struct Progressive {
+    lens: Lens,
+    texels: Vec<f32>,
+    turned: Vec<f32>,
+    row: usize,
+}
+
+impl Progressive {
+    pub fn new(sharpness: f32) -> Result<Self, String> {
+        let plane = || {
+            let mut data = Vec::new();
+            data.try_reserve_exact(EDGE * EDGE)
+                .map_err(|e| format!("Cannot allocate a caustic texture. {e}"))?;
+            data.resize(EDGE * EDGE, 0.);
+            Ok::<_, String>(data)
+        };
+        Ok(Self {
+            lens: Lens::new(sharpness),
+            texels: plane()?,
+            turned: plane()?,
+            row: 0,
+        })
+    }
+
+    pub fn advance(&mut self, mut yield_now: impl FnMut() -> bool) -> bool {
+        while self.row < RAYS + 2 * EDGE {
+            if self.row < RAYS {
+                deposit(&mut self.texels, &self.lens.row(self.row));
+            } else {
+                let x = (self.row - RAYS) % EDGE;
+                self.lens
+                    .blur(&self.texels, x, &mut self.turned[x * EDGE..][..EDGE]);
+                if x + 1 == EDGE {
+                    std::mem::swap(&mut self.turned, &mut self.texels);
+                }
+            }
+            self.row += 1;
+            if yield_now() {
+                break;
+            }
+        }
+        self.row == RAYS + 2 * EDGE
+    }
+
+    pub fn finish(self) -> Vec<f32> {
+        assert_eq!(self.row, RAYS + 2 * EDGE);
+        self.texels
+    }
 }
 
 /// The net as a texture, with smaller versions for where it is far away.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn image(sharpness: f32) -> Image {
     let mut level = net(sharpness);
     let mut edge = EDGE;
@@ -186,6 +277,17 @@ mod tests {
         let brightest = &sorted[sorted.len() * 19 / 20..];
         let sum = brightest.iter().sum::<f32>() / texels.len() as f32;
         (sum, sorted[sorted.len() / 2])
+    }
+
+    #[test]
+    fn a_single_row_per_frame_matches_the_parallel_result() {
+        let mut tile = Progressive::new(0.6).unwrap();
+        let mut frames = 1;
+        while !tile.advance(|| true) {
+            frames += 1;
+        }
+        assert_eq!(frames, RAYS + 2 * EDGE);
+        assert!(tile.finish() == net(0.6));
     }
 
     #[test]

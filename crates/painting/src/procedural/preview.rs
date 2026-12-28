@@ -269,6 +269,7 @@ struct Below {
     /// The part that goes through a sheet, and its colour there times that part.
     through: f32,
     far_side: Vec3,
+    finish: [f32; 4],
 }
 
 impl Below {
@@ -284,6 +285,7 @@ impl Below {
             glow: around * of(Property::Glow),
             through: of(Property::Through),
             far_side: all(Property::THROUGH_COLOR),
+            finish: Property::FINISH.map(of),
         }
     }
     /// The part of a lamp's light that shows, from `catches` as the surface turns to it.
@@ -339,6 +341,15 @@ fn studio(n: Vec3, view: Vec3, color: Vec3, rough: f32, metal: f32, below: &Belo
     sum += below.far_side * (1.0 - metal) * room(-n, 1.0) * 0.7;
     sum += body * PI * below.glow * (1.0 - facing).powi(2) * 0.6;
     sum += edge * room(mirrored, alpha.sqrt()) * 0.8;
+    let [glass, coat, emission, sheen] = below.finish;
+    let rim = (1.0 - facing).powi(5);
+    let fresnel = 0.04 + 0.96 * rim;
+    let reflected = room(mirrored, 0.06);
+    let refracted = room((-view).refract(n, 1.0 / 1.5), rough);
+    sum = sum.lerp((color * refracted).lerp(reflected, fresnel), glass);
+    sum = sum.lerp(reflected, coat * fresnel);
+    sum += color.sqrt() * room(n, 1.0) * sheen * (1.0 - facing).powi(2);
+    sum += color * emission * 4.0;
     // Bright spots keep some of their color.
     sum / (Vec3::ONE + sum * 0.22)
 }

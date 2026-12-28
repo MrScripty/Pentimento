@@ -94,6 +94,40 @@ fn entered_at(texel: vec2<i32>, object: u32) -> Entered {
     return entered;
 }
 
+/// The screen copy is always at the origin. The width's low bits specify
+/// the presence of front light, back light, scene color and horizontal
+/// packing. See Layout in pass.rs. A missing plane is marked by (-1,-1).
+@if(RELIEF_MAPPING && VIEW_TRANSMISSION_TEXTURE && !SCATTER_LIGHT)
+fn light_offset(back: bool) -> vec2<i32> {
+    let size = vec2<i32>(textureDimensions(view_bindings::view_transmission_texture));
+    let near = size.x & 1;
+    let far = (size.x >> 1) & 1;
+    let screen = (size.x >> 2) & 1;
+    let horizontal = (size.x & 8) != 0;
+    if (select(near, far, back) == 0) { return vec2<i32>(-1); }
+    let count = near + far + screen;
+    let padded = size.x - (size.x & 15);
+    let tile = select(vec2<i32>(padded, size.y / count), vec2<i32>(padded / count, size.y), horizontal);
+    let view = view_bindings::view.viewport;
+    if (any(tile < vec2<i32>(view.xy + view.zw))) { return vec2<i32>(-1); }
+    let step = select(vec2<i32>(0, tile.y), vec2<i32>(tile.x, 0), horizontal);
+    return step * (screen + select(0, near, back));
+}
+
+/// Depth of the opposing face measured along the refracted direction.
+/// An open pane without a matching back face keeps its sheet thickness.
+@if(RELIEF_MAPPING && VIEW_TRANSMISSION_TEXTURE && !SCATTER_LIGHT && STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+fn glass_distance(in: pbr_types::PbrInput) -> f32 {
+    let offset = light_offset(true);
+    if (offset.x < 0) { return in.material.thickness; }
+    let far = entered_at(vec2<i32>(in.frag_coord.xy) + offset, in.object);
+    let gap = far.depth - depth_before(in.world_position.xyz);
+    if (far.weight <= 0.0 || gap <= 0.0) { return in.material.thickness; }
+    let into = refract(-in.V, in.N, 1.0 / max(in.material.ior, 1.0));
+    let forward = -vec3<f32>(view_bindings::view.world_from_view[2].xyz);
+    return gap / max(0.1, dot(into, forward));
+}
+
 /// Light that comes out at some distance from where it entered, for each color, without
 /// what all of them have in common. After Christensen and Burley 2015, "Approximate
 /// Reflectance Profiles for Efficient Subsurface Scattering".
@@ -143,14 +177,10 @@ fn light_from_below(in: pbr_types::PbrInput) -> vec4<f32> {
     let slack = pixel * sqrt(1.0 - facing * facing) / facing;
     let forward = -vec3<f32>(view.world_from_view[2].xyz);
 
-    let size = vec2<i32>(textureDimensions(view_bindings::view_transmission_texture));
-    // Nothing was drawn for this view.
-    if (f32(size.y) < view.viewport.y + view.viewport.w) {
-        return vec4<f32>(0.0);
-    }
-    // The far side lies below the near one if anything glows, which an odd width tells.
-    let has_far = in.glow > 0.0 && (size.x & 1) == 1;
-    let far_rows = vec2<i32>(0, size.y / 2);
+    let near_offset = light_offset(false);
+    if (near_offset.x < 0) { return vec4<f32>(0.0); }
+    let far_offset = light_offset(true);
+    let has_far = in.glow > 0.0 && far_offset.x >= 0;
 
     let turn = utils::interleaved_gradient_noise(in.frag_coord.xy, 0u);
     // 32 for each color in the viewport, and more where a camera asks for quality.
@@ -179,7 +209,7 @@ fn light_from_below(in: pbr_types::PbrInput) -> vec4<f32> {
         let ray = select((there - view.world_position) / there_depth, forward, in.is_orthographic);
         let chance = dot(coming_out(distance, width), vec3<f32>(1.0 / 3.0));
 
-        let near = entered_at(texel, in.object);
+        let near = entered_at(texel + near_offset, in.object);
         if (near.weight > 0.0) {
             let off = near.depth - there_depth;
             let real = sign(off) * max(abs(off) - slack, 0.0);
@@ -189,7 +219,7 @@ fn light_from_below(in: pbr_types::PbrInput) -> vec4<f32> {
             weights += weight;
         }
         if (has_far) {
-            let far = entered_at(texel + far_rows, in.object);
+            let far = entered_at(texel + far_offset, in.object);
             if (far.weight > 0.0) {
                 let off = far.depth - there_depth;
                 let apart = max(length(there + ray * off - here), 0.02 * pixel);

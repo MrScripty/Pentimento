@@ -17,6 +17,7 @@ pub enum EditMode {
 }
 
 /// Sub-object selection mode for mesh editing.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MeshSelectionMode {
     /// Select individual vertices

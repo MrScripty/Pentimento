@@ -7,7 +7,9 @@ use crate::blend::LayerBlend;
 use crate::pixel_filter::{self, PixelFilter, likeness};
 
 /// How a fill or gradient lands on the active layer.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct CanvasFill {
     pub opacity: f32,
     pub blend: LayerBlend,
@@ -17,6 +19,18 @@ pub struct CanvasFill {
     pub contiguous: bool,
     /// Judge colours by the whole picture instead of the active layer.
     pub sample_all: bool,
+}
+
+impl Default for CanvasFill {
+    fn default() -> Self {
+        Self {
+            opacity: 1.,
+            blend: LayerBlend::Normal,
+            tolerance: 0.1,
+            contiguous: true,
+            sample_all: false,
+        }
+    }
 }
 
 impl PaintingPipeline {

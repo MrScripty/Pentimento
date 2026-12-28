@@ -11,7 +11,7 @@ use std::hash::{BuildHasher, BuildHasherDefault};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImportError {
-    #[error("only indexed triangle meshes with positions can be sculpted")]
+    #[error("only complete triangle lists with positions can be sculpted")]
     Unsupported,
     #[error(transparent)]
     Build(#[from] BuildError),
@@ -83,6 +83,10 @@ impl SurfaceMesh {
                 .collect(),
             Some(Indices::U32(indices)) if indices.len() % 3 == 0 => {
                 bytemuck::cast_slice(indices).to_vec()
+            }
+            None if positions.len().is_multiple_of(3) => {
+                let count = u32::try_from(positions.len()).map_err(|_| ImportError::Unsupported)?;
+                (0..count).step_by(3).map(|i| [i, i + 1, i + 2]).collect()
             }
             _ => return Err(ImportError::Unsupported),
         };
@@ -254,6 +258,19 @@ mod tests {
     }
 
     #[test]
+    fn triangle_soup_keeps_its_corner_uvs_and_welds_for_sculpting() {
+        let mut mesh = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
+        let indexed = SurfaceMesh::from_bevy_mesh(&mesh, true).unwrap();
+        mesh.duplicate_vertices();
+        assert!(mesh.indices().is_none());
+        let unindexed = SurfaceMesh::from_bevy_mesh(&mesh, true).unwrap();
+        assert_eq!(unindexed.uvs, indexed.uvs);
+        let sculpt = ChunkedMesh::from_bevy_mesh(&mesh).unwrap();
+        assert_eq!(sculpt.total_face_count(), 12);
+        assert_eq!(sculpt.total_vertex_count(), 8);
+    }
+
+    #[test]
     fn malformed_meshes_are_refused() {
         let good = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
         let mut no_area = good.clone();
@@ -273,7 +290,7 @@ mod tests {
             ChunkedMesh::from_bevy_mesh(&bad_index).unwrap_err(),
             ImportError::Build(BuildError::Attributes)
         );
-        let mut points = good;
+        let mut points = Mesh::from(bevy::prelude::Rectangle::new(1.0, 1.0));
         points.remove_indices();
         assert_eq!(
             ChunkedMesh::from_bevy_mesh(&points).unwrap_err(),

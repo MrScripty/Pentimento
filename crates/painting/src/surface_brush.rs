@@ -1,6 +1,6 @@
 //! Brush that paints directly on a 3D surface.
 //!
-//! Dabs are laid flat on the object with [`crate::surface_patch`] and every
+//! Dabs are laid flat on the object with `surface_patch` and every
 //! atlas texel under them is evaluated at its own place on the brush. The UV
 //! layout therefore decides only where paint is stored, never the shape of the
 //! stroke, and strokes continue across UV seams.
@@ -96,7 +96,7 @@ fn border_texels(
 impl SurfaceAtlas {
     /// Returns `None` when the mesh has no UVs or the atlas is empty.
     pub fn new(mesh: Arc<SurfaceMesh>, width: u32, height: u32) -> Option<Self> {
-        if !mesh.has_uvs() || width == 0 || height == 0 {
+        if !mesh.has_uvs() || !crate::valid_extent(width, height) {
             return None;
         }
         let work = width as usize * height as usize + mesh.face_count();
@@ -482,6 +482,14 @@ impl SurfaceStroke {
         }
     }
 
+    /// Choose a repeatable random sequence for textured and scattered tips.
+    pub fn with_seed(axis: Vec3, seed: u32) -> Self {
+        Self {
+            random: BrushRandom::seeded(seed),
+            ..Self::new(axis)
+        }
+    }
+
     /// Lift the brush: the next input starts with a fresh dab.
     pub fn lift(&mut self) {
         self.last = None;
@@ -549,15 +557,38 @@ impl SurfaceStroke {
         pressure: f32,
         mut emit: impl FnMut(SurfaceDab),
     ) {
+        // An interactive stroke can end at the last representable dab.
+        if self
+            .try_extend(mesh, linear, preset, point, pressure, |dab| {
+                emit(dab);
+                Ok(())
+            })
+            .is_err()
+        {
+            self.lift();
+        }
+    }
+
+    /// As `extend`, allowing a caller to interrupt a long segment between dabs.
+    /// Discard a partially drawn stroke if this returns an error.
+    pub fn try_extend(
+        &mut self,
+        mesh: &SurfaceMesh,
+        linear: Mat3,
+        preset: &BrushPreset,
+        point: SurfacePoint,
+        pressure: f32,
+        mut emit: impl FnMut(SurfaceDab) -> Result<(), String>,
+    ) -> Result<(), String> {
         let pressure = pressure.clamp(0.0, 1.0);
         let Some((from, from_pressure)) = self.last.replace((point, pressure)) else {
             self.travelled = 0.0;
             if preset.dynamics.follow_path {
                 self.waiting = Some((point, pressure));
             } else {
-                emit(self.dab(mesh, linear, preset, point, pressure, Vec3::ZERO));
+                emit(self.dab(mesh, linear, preset, point, pressure, Vec3::ZERO))?;
             }
-            return;
+            return Ok(());
         };
         let mut path = vec![from];
         follow_surface(mesh, linear, from, point, 0, &mut path);
@@ -567,7 +598,7 @@ impl SurfaceStroke {
             .collect();
         let total: f32 = lengths.iter().sum();
         if !(total > 0.0) || !total.is_finite() {
-            return;
+            return Ok(());
         }
         let mut done = 0.0;
         for (pair, length) in path.windows(2).zip(&lengths) {
@@ -576,7 +607,7 @@ impl SurfaceStroke {
             }
             let direction = linear * (pair[1].position - pair[0].position);
             if let Some((point, pressure)) = self.waiting.take() {
-                emit(self.dab(mesh, linear, preset, point, pressure, direction));
+                emit(self.dab(mesh, linear, preset, point, pressure, direction))?;
             }
             let mut at = 0.0;
             loop {
@@ -585,7 +616,7 @@ impl SurfaceStroke {
                 let size = preset.size_for_pressure(pressure_at(done + at)) * SURFACE_BRUSH_UNIT;
                 // A zero-width tip at zero pressure still has to make progress.
                 let spacing = (size * preset.spacing).max(1.0e-5);
-                let next = at + (spacing - self.travelled).max(0.0);
+                let next = next_dab(at, spacing, self.travelled)?;
                 if next > *length {
                     self.travelled += length - at;
                     break;
@@ -594,11 +625,22 @@ impl SurfaceStroke {
                 self.travelled = 0.0;
                 let center = between(mesh, linear, &pair[0], &pair[1], at / length);
                 let pressure = pressure_at(done + at);
-                emit(self.dab(mesh, linear, preset, center, pressure, direction));
+                emit(self.dab(mesh, linear, preset, center, pressure, direction))?;
             }
             done += length;
         }
+        Ok(())
     }
+}
+
+// A narrower tip can need a dab at the very start of a segment. Once the
+// accumulated travel is consumed, a second dab must advance, even on long paths.
+fn next_dab(at: f32, spacing: f32, travelled: f32) -> Result<f32, String> {
+    let next = at + (spacing - travelled).max(0.);
+    if next == at && travelled == 0. {
+        return Err("Brush spacing is below the precision of this segment. Increase radius or split the path.".into());
+    }
+    Ok(next)
 }
 
 fn world_normal(mesh: &SurfaceMesh, linear: Mat3, face: u32) -> Vec3 {
@@ -752,6 +794,13 @@ mod tests {
     use crate::tiles::TiledSurface;
     use crate::tip::{BrushDynamics, BrushTip};
     use std::f32::consts::{PI, TAU};
+
+    #[test]
+    fn tiny_spacing_cannot_repeat_the_same_dab_forever() {
+        assert_eq!(next_dab(0., 0.1, 0.3).unwrap(), 0.);
+        assert_eq!(next_dab(0., 0.1, 0.).unwrap(), 0.1);
+        assert!(next_dab(512., 1.0e-5, 0.).is_err());
+    }
 
     const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 

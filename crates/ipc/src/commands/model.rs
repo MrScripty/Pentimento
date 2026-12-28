@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum ModelCommand {
     /// Add the objects of a .glb, .gltf, .obj, .stl or .ply file to the scene.
     Import { path: String },
+    /// Keep file coordinates so that separately imported parts line up.
+    ImportAtSource { path: String },
     /// Write objects with their current textures to a .glb or .obj file.
     Export {
         path: String,
@@ -29,6 +31,7 @@ pub enum FileUse {
     OpenProject,
     SaveProject,
     ImportModel,
+    ImportModelAtSource,
     ExportModel,
     /// A panorama that lights the scene.
     OpenPanorama,

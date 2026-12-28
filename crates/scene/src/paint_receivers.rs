@@ -13,8 +13,7 @@ use painting::MeshStorageMode;
 use crate::{MeshIdGenerator, MeshPaintingResource, PaintableMesh};
 
 /// Atlas edge for objects without their own texture.
-const RESOLUTION: u32 = 1024;
-const MAX_RESOLUTION: u32 = painting::MAX_CANVAS_SIZE;
+pub(crate) const RESOLUTION: u32 = 1024;
 
 /// Whether an object may be painted, now or after preparation.
 pub(crate) fn eligible(world: &World, entity: Entity) -> bool {
@@ -142,27 +141,23 @@ fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
             let size = image.texture_descriptor.size;
             if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb
                 || image.data.is_none()
-                || size.width.max(size.height) > MAX_RESOLUTION
             {
                 return Err(format!(
-                    "This object's {}x{} texture cannot be painted. Use an RGBA8 sRGB texture up to {MAX_RESOLUTION} pixels.",
+                    "This object's {}x{} texture cannot be painted. Use an RGBA8 sRGB texture.",
                     size.width, size.height
                 ));
             }
             (size.width, size.height)
         }
     };
-    if resolution.0.max(resolution.1) > MAX_RESOLUTION {
-        return Err(format!(
-            "This object's {}x{} canvas paint is too large for 3D painting (limit {MAX_RESOLUTION}).",
-            resolution.0, resolution.1
-        ));
-    }
+    crate::graphics_limits::texture(resolution, crate::graphics_limits::texture_edge(world))?;
+    painting::memory::room_for(u64::from(resolution.0) * u64::from(resolution.1) * 64)
+        .map_err(|e| format!("Cannot prepare this object for painting. {e}"))?;
     let mut redrawn = false;
     if !projected {
         let changed;
         (resolution, changed) =
-            crate::uv_layout::separate_textured(world, entity, &material, resolution)?;
+            crate::uv_layout::separate_textured(world, entity, &material, resolution, None)?;
         if let Some(changed) = changed {
             material = changed;
             redrawn = true;

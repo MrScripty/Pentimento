@@ -22,7 +22,7 @@ use sculpting::{ChunkedMesh, Displacement};
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 /// Texels that are worked out while the editor waits.
 const QUICK: usize = 1 << 18;
@@ -126,8 +126,7 @@ impl SculptHeight {
         if texels <= QUICK {
             work();
         } else {
-            let thread = std::thread::Builder::new().name("sculpt height".into());
-            if let Err(error) = thread.spawn(work) {
+            if let Err(error) = crate::background::start("sculpt height", work) {
                 warn!("Cannot show painted height: {error}");
             }
         }

@@ -31,6 +31,7 @@ pub struct Piece {
     pub normals: Vec<Vec3>,
     pub tangents: Vec<[f32; 4]>,
     pub uvs: Vec<Vec2>,
+    pub uv1: Vec<Vec2>,
     /// Empty for a mesh without colours.
     pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u16>,
@@ -321,6 +322,10 @@ impl Piece {
             normals: vertices.iter().map(|&v| all.normals[v]).collect(),
             tangents: vertices.iter().map(|&v| all.tangents[v]).collect(),
             uvs: vertices.iter().map(|&v| all.uvs[v]).collect(),
+            uv1: vertices
+                .iter()
+                .filter_map(|&v| all.uv1.get(v).copied())
+                .collect(),
             colors: vertices
                 .iter()
                 .filter_map(|&v| all.colors.get(v).copied())

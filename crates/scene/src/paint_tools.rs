@@ -124,14 +124,12 @@ impl PaintTools {
         };
         // Holding Ctrl turns raising into digging.
         let sign = if self.keys.control { -1.0 } else { 1.0 };
-        let height = m.height.map(|height| painting::HeightPaint {
-            height: height * sign * SURFACE_BRUSH_UNIT,
-            level: m.level,
-        });
         crate::mesh_painting_system::PaintChannels {
-            color: m.color || material.is_empty() && height.is_none(),
-            material,
-            height,
+            color: m.color || material.is_empty() && m.height.is_none(),
+            roughness: m.roughness,
+            metallic: m.metallic,
+            height: m.height.map(|h| h * sign * SURFACE_BRUSH_UNIT),
+            level: m.level && m.height.is_some(),
         }
     }
 
@@ -428,6 +426,12 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
             }
         }
         PaintCommand::ExportImages { folder } => {
+            #[cfg(target_arch = "wasm32")]
+            let message = {
+                let _ = folder;
+                "Use Export images in the browser to download the PNG files.".to_owned()
+            };
+            #[cfg(not(target_arch = "wasm32"))]
             let message = match crate::paint_export::export(world, folder) {
                 Ok(message) | Err(message) => message,
             };
@@ -564,7 +568,7 @@ fn sculpted_height(
 
 #[cfg(feature = "mesh_painting")]
 fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<(), String> {
-    use painting::uv_layers::{UvLayerOp, UvPaintTarget};
+    use painting::surface_tools::{FillRegion, HeightEdit, SurfaceTools, clear};
     use pentimento_ipc::PaintHeightEdit;
     let entity = world
         .get_resource::<crate::PaintMode>()
@@ -587,82 +591,44 @@ fn operate_on_object(world: &mut World, operation: &PaintOperation) -> Result<()
         _ => Vec::new(),
     };
     let tools = &world.resource::<crate::PaintMode>().tools;
-    let (blend, channels) = (tools.blend(), tools.channels().on_object(linear));
+    let style = world
+        .resource::<crate::MeshPaintingResource>()
+        .fill_style(id, tools);
     let mut r = world.resource_mut::<crate::MeshPaintingResource>();
-    let layer = r
-        .uv_layers(id)
-        .ok_or("This object's paint has no layers")?
-        .active();
-    let (layer_id, locked) = (layer.meta.id, layer.meta.alpha_lock);
-    let on_mask = layer.meta.paint_target == UvPaintTarget::Mask;
-    let locked = locked && !on_mask;
-    let mut color = r.brush_color;
-    color[3] *= r.brush_preset.opacity;
-    match operation {
-        PaintOperation::Clear => {
-            // A mask without paint shows its whole layer.
-            let empty = if on_mask { [1.0; 4] } else { [0.0; 4] };
-            let all = crate::mesh_painting_system::PaintChannels::default();
-            let clear = |pixels: &mut [[f32; 4]], _, _| pixels.fill(empty);
-            r.fill_layer(id, BrushEffect::Erase, all, |_| 1.0, clear)?;
-        }
-        PaintOperation::FillLayer => {
-            let fill = |pixels: &mut [[f32; 4]], _, _| {
-                painting::pixel_filter::fill(pixels, None, blend, locked, |_| color);
-            };
-            r.fill_layer(id, BrushEffect::Paint, channels, |_| color[3], fill)?;
-        }
-        PaintOperation::Filter { filter } => {
-            let filter = engine_filter(*filter);
-            let spreads = matches!(
-                filter,
-                PixelFilter::Blur { .. } | PixelFilter::Sharpen { .. } | PixelFilter::Noise { .. }
-            );
-            // Neighbours in the texture are neighbours on the object only within
-            // one chart.
-            let within = spreads.then(|| painting::surface_fill::chart_coverage(&atlas));
-            r.edit_layer_pixels(id, |pixels, width, height| {
-                painting::pixel_filter::apply(pixels, width, height, filter, within.as_deref());
-                if spreads {
-                    painting::surface_fill::refresh_gutters(&atlas, pixels);
-                }
-            })?;
-        }
-        PaintOperation::FillSurface { mask } => {
-            let mask = painting::surface_fill::mask_coverage(&atlas, linear, &engine_mask(mask));
-            let fill = |pixels: &mut [[f32; 4]], _, _| {
-                painting::pixel_filter::fill(pixels, Some(&mask), blend, locked, |_| color);
-            };
-            let covered = |i: usize| mask[i] * color[3];
-            r.fill_layer(id, BrushEffect::Paint, channels, covered, fill)?;
-        }
-        PaintOperation::MaskSurface { mask } => {
-            let mask = painting::surface_fill::mask_coverage(&atlas, linear, &engine_mask(mask));
-            r.edit_uv_layer(id, UvLayerOp::SetMask(layer_id, mask))?;
-        }
+    let color = r.fill_color();
+    let surface = SurfaceTools {
+        atlas: &atlas,
+        linear,
+    };
+    r.edit_layer(id, |layers| match operation {
+        PaintOperation::Clear => clear(layers),
+        PaintOperation::FillLayer => surface.fill(layers, FillRegion::Layer, color, style),
+        PaintOperation::Filter { filter } => surface.filter(layers, engine_filter(*filter)),
+        PaintOperation::FillSurface { mask } => surface.fill(
+            layers,
+            FillRegion::Mask {
+                mask: engine_mask(mask),
+            },
+            color,
+            style,
+        ),
+        PaintOperation::MaskSurface { mask } => surface.mask_surface(layers, engine_mask(mask)),
         PaintOperation::Height { edit } => {
-            let scale = linear.determinant().abs().cbrt().max(f32::MIN_POSITIVE);
-            r.edit_layer_height(id, |height, layer| match *edit {
-                PaintHeightEdit::FromColor { height: most } if most.is_finite() => {
-                    let most = most * SURFACE_BRUSH_UNIT / scale;
-                    for (h, p) in height.iter_mut().zip(&layer.pixels) {
-                        *h = painting::pixel_filter::encode(painting::uv_layers::uv_luminance(*p))
-                            * most;
-                    }
-                }
-                PaintHeightEdit::Scale { factor } if factor.is_finite() => {
-                    height.iter_mut().for_each(|h| *h *= factor);
-                }
-                PaintHeightEdit::Smooth { radius } if radius.is_finite() => {
-                    painting::relief::smooth(&atlas, height, radius.clamp(0.0, 256.0));
-                }
-                PaintHeightEdit::FromSculpt => height.copy_from_slice(&sculpted),
-                PaintHeightEdit::Clear => height.fill(0.0),
-                _ => {}
-            })?;
+            let edit = match *edit {
+                PaintHeightEdit::FromColor { height } => HeightEdit::FromColor {
+                    height: height * SURFACE_BRUSH_UNIT,
+                },
+                PaintHeightEdit::Scale { factor } => HeightEdit::Scale { factor },
+                PaintHeightEdit::Smooth { radius } => HeightEdit::Smooth {
+                    radius: radius.clamp(0., 256.),
+                },
+                PaintHeightEdit::FromSculpt => HeightEdit::FromSculpt,
+                PaintHeightEdit::Clear => HeightEdit::Clear,
+            };
+            surface.height(layers, edit, &sculpted)
         }
         PaintOperation::Resize { .. } => unreachable!("handled above"),
-    }
+    })?;
     Ok(())
 }
 
