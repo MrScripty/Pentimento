@@ -1,4 +1,8 @@
 //! Small pictures that the renderer sends as the address of a PNG image.
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use std::{io::Cursor, sync::Arc};
 
 /// Larger pictures than this are not from the renderer.
@@ -9,6 +13,8 @@ const MAX_SIDE: u32 = 1024;
 pub struct Picture {
     pub size: [u32; 2],
     pub rgba: Arc<[u8]>,
+    /// The original validated PNG for controls backed by native HTML image elements.
+    pub address: Arc<str>,
 }
 
 /// Reads `data:image/png;base64,...`. None for anything else, also for the empty
@@ -24,31 +30,41 @@ pub fn read_picture(address: &str) -> Option<Picture> {
     Some(Picture {
         size: [image.width(), image.height()],
         rgba: image.into_raw().into(),
+        address: address.into(),
     })
 }
 
 fn base64(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim_end_matches('=').as_bytes();
-    let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut held, mut bits) = (0u32, 0);
-    for digit in text {
-        let value = match digit {
-            b'A'..=b'Z' => digit - b'A',
-            b'a'..=b'z' => digit - b'a' + 26,
-            b'0'..=b'9' => digit - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        held = held << 6 | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            bytes.push((held >> bits) as u8);
-            held &= (1 << bits) - 1;
-        }
+    let engine = if text.ends_with('=') {
+        STANDARD
+    } else {
+        STANDARD_NO_PAD
+    };
+    engine.decode(text).ok()
+}
+
+/// The renderer gives brush previews as linear coverage. Let the native
+/// image compositor apply the coverage once as the alpha of the swatch.
+pub fn brush_sample([width, height]: [u32; 2], coverage: &[u8]) -> Option<String> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    if width == 0 || height == 0 || (width as usize).checked_mul(height as usize)? != coverage.len()
+    {
+        return None;
     }
-    Some(bytes)
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(coverage.len().checked_mul(2)?)
+        .ok()?;
+    for &alpha in coverage {
+        pixels.extend_from_slice(&[222, alpha]);
+    }
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(&pixels, width, height, ExtendedColorType::La8)
+        .ok()?;
+    let mut address = String::from("data:image/png;base64,");
+    STANDARD.encode_string(&png, &mut address);
+    Some(address)
 }
 
 #[cfg(test)]
@@ -64,7 +80,11 @@ mod tests {
             .unwrap()
             .write_to(&mut Cursor::new(&mut file), image::ImageFormat::Png)
             .unwrap();
-        let picture = read_picture(&format!("data:image/png;base64,{}", encode(&file))).unwrap();
+        let picture = read_picture(&format!(
+            "data:image/png;base64,{}",
+            STANDARD_NO_PAD.encode(&file)
+        ))
+        .unwrap();
         assert_eq!(picture.size, [2, 1]);
         assert_eq!(*picture.rgba, [255, 0, 0, 255, 0, 0, 255, 128]);
     }
@@ -83,13 +103,14 @@ mod tests {
         assert_eq!(base64("aGk="), Some(b"hi".to_vec()));
     }
 
-    fn encode(bytes: &[u8]) -> String {
-        const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let digits = bytes.chunks(3).flat_map(|chunk| {
-            let all = chunk.iter().fold(0u32, |all, b| all << 8 | u32::from(*b))
-                << (8 * (3 - chunk.len()));
-            (0..=chunk.len()).map(move |i| DIGITS[(all >> (18 - 6 * i) & 63) as usize] as char)
-        });
-        digits.collect()
+    #[test]
+    fn preview_keeps_the_exact_sample_coverage() {
+        let data = brush_sample([2, 1], &[14, 235]).unwrap();
+        assert_eq!(
+            *read_picture(&data).unwrap().rgba,
+            [222, 222, 222, 14, 222, 222, 222, 235]
+        );
+        assert!(brush_sample([u32::MAX, 2], &[1, 2]).is_none());
+        assert!(brush_sample([2, 1], &[1]).is_none());
     }
 }

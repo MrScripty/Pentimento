@@ -1,8 +1,8 @@
 use crate::{
-    add_menu::AddMenu, brushes::BrushNames, file_dialog::FileDialog, graph::Editor, height::Height,
-    modeling::OpenMenu, notices, object::Object, paint::Paint, pictures::Pictures, sculpt::Sculpt,
+    add_menu::AddMenu, brushes::BrushNames, graph::Editor, height::Height, modeling::OpenMenu,
+    notices, object::Object, paint::Paint, pictures::Pictures, sculpt::Sculpt,
 };
-use pentimento_frontend_core::{NativeUiState, apply_native_ui_message};
+use pentimento_frontend_core::{NativeUiState, apply_native_ui_message, file_dialog::FileDialog};
 use pentimento_ipc::{BevyToUi, EditMode};
 
 pub type EguiUiSnapshot = NativeUiState;
@@ -29,9 +29,51 @@ pub struct EguiUiRuntime {
     pub(crate) model_menu: Option<OpenMenu>,
     pub(crate) ui_regions: Vec<egui::Rect>,
     last_generation: Option<String>,
+    /// Motion and further actions arriving after a completed click.
+    after_click: Vec<egui::Event>,
 }
 
 impl EguiUiRuntime {
+    /// Call once on each raw input batch before the host starts the egui pass.
+    ///
+    /// egui chooses one hit position for the entire pass. If the pointer
+    /// has already moved away after a release, a quick click can land on the
+    /// wrong control. Keep the release at its own position and deliver any
+    /// subsequent gesture on the next pass, in order. The workspace requests
+    /// a repaint for deferred events, including when the pointer comes to rest.
+    pub fn prepare_input(&mut self, input: &mut egui::RawInput) {
+        use egui::Event;
+        if !input.focused
+            || input
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(false)))
+        {
+            self.after_click.clear();
+            return;
+        }
+        if !self.after_click.is_empty() {
+            self.after_click.append(&mut input.events);
+            std::mem::swap(&mut input.events, &mut self.after_click);
+        }
+        let mut released = false;
+        let next = input.events.iter().position(|event| match event {
+            Event::PointerButton { pressed: false, .. } => {
+                released = true;
+                false
+            }
+            Event::PointerMoved(_) | Event::PointerButton { pressed: true, .. } => released,
+            _ => false,
+        });
+        if let Some(next) = next {
+            self.after_click.extend(input.events.drain(next..));
+        }
+    }
+
+    pub(crate) fn has_deferred_input(&self) -> bool {
+        !self.after_click.is_empty()
+    }
+
     /// Actual panel/modal rectangles in egui points; the Bevy adapter converts to window coordinates.
     pub fn ui_regions(&self) -> &[egui::Rect] {
         &self.ui_regions

@@ -389,6 +389,16 @@ fn whole_layer_work_sends_one_operation_with_the_prepared_values() {
         operated(h.choose("Texture", "2048 × 2048 pixels")),
         PaintOperation::Resize { size: 2048 }
     );
+    h.choose("Texture", "Custom size...");
+    h.click("Longest side");
+    h.frame(vec![]);
+    assert!(h.enter("0").is_empty());
+    h.click("Longest side");
+    h.frame(vec![]);
+    assert_eq!(
+        operated(h.enter("1537")),
+        PaintOperation::Resize { size: 1537 }
+    );
     h.choose("Texture", "Export images...");
     assert!(h.click("Export").is_empty(), "no folder yet");
     h.click("Folder");

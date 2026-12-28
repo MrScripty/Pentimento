@@ -117,18 +117,21 @@ pub fn curve([from, to]: [Point; 2]) -> [Point; 4] {
     let reach = (across.abs() * 0.5 + back).clamp(30.0, 160.0);
     [from, [from[0] + reach, from[1]], [to[0] - reach, to[1]], to]
 }
-/// Whether a straight cut crosses a link.
-pub fn cuts(cut: [Point; 2], ends: [Point; 2]) -> bool {
-    let bends = curve(ends);
+/// Sample a curved link for picking and cutting.
+pub(crate) fn samples(bends: [Point; 4]) -> [Point; 25] {
     let at = |t: f32| -> Point {
         let s = 1.0 - t;
         let share = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
         std::array::from_fn(|i| (0..4).map(|k| share[k] * bends[k][i]).sum())
     };
+    std::array::from_fn(|step| at(step as f32 / 24.0))
+}
+/// Whether a straight cut crosses a link.
+pub fn cuts(cut: [Point; 2], ends: [Point; 2]) -> bool {
     let side = |p: Point, q: Point, r: Point| {
         (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
     };
-    let points: Vec<Point> = (0..=24).map(|step| at(step as f32 / 24.0)).collect();
+    let points = samples(curve(ends));
     points.windows(2).any(|part| {
         side(cut[0], cut[1], part[0]) * side(cut[0], cut[1], part[1]) <= 0.0
             && side(part[0], part[1], cut[0]) * side(part[0], part[1], cut[1]) < 0.0

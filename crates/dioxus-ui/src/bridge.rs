@@ -20,6 +20,7 @@ pub type SharedUiState = NativeUiState;
 /// Bridge for sending messages from Dioxus UI to Bevy
 #[derive(Clone)]
 pub struct DioxusBridge {
+    started: std::time::Instant,
     to_bevy: mpsc::Sender<UiToBevy>,
     from_bevy: Arc<Mutex<mpsc::Receiver<BevyToUi>>>,
     /// Flag indicating messages are pending from Bevy.
@@ -48,6 +49,7 @@ impl DioxusBridge {
         let shared_state = Arc::new(Mutex::new(SharedUiState::default()));
 
         let bridge = Self {
+            started: std::time::Instant::now(),
             to_bevy: to_bevy_tx,
             from_bevy: Arc::new(Mutex::new(from_bevy_rx)),
             pending_messages: pending_messages.clone(),
@@ -77,6 +79,15 @@ impl DioxusBridge {
     /// Call this after processing all messages.
     pub fn clear_pending(&self) {
         self.pending_messages.store(false, Ordering::Release);
+    }
+
+    /// For coalescing consecutive changes to a graph property into one undo.
+    pub(crate) fn elapsed(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    pub(crate) fn read(&self) -> std::sync::MutexGuard<'_, SharedUiState> {
+        self.shared_state.lock().unwrap()
     }
 
     /// Get the shared UI state.
@@ -111,7 +122,36 @@ impl DioxusBridge {
         guard.try_recv().ok()
     }
 
-    fn send(&self, msg: UiToBevy) {
+    /// Graph edits update the native preview immediately. Engine replies carry
+    /// edit numbers so an old preview cannot replace a newer local edit.
+    pub(crate) fn edit_graphs(&self, edit: impl FnOnce(&mut NativeUiState)) {
+        edit(&mut self.shared_state.lock().unwrap());
+        self.flush_graphs();
+        dioxus::prelude::dioxus_core::needs_update_any(dioxus::prelude::ScopeId::APP);
+    }
+
+    pub(crate) fn flush_graphs(&self) {
+        let mut state = self.shared_state.lock().unwrap();
+        if state.edit_mode != EditMode::None {
+            state.surface.close();
+        }
+        if state.live.editing().is_some()
+            && (state.edit_mode != EditMode::Paint
+                || (state.live.graph().is_some()
+                    && state.live.catalog.is_some()
+                    && pentimento_frontend_core::graph_editor::Open::layer(&state).is_none()))
+        {
+            state.live.close();
+        }
+        for command in state.live.take_commands() {
+            self.paint(command);
+        }
+        for command in state.surface.take_commands() {
+            self.send(UiToBevy::LookCommand(command));
+        }
+    }
+
+    pub(crate) fn send(&self, msg: UiToBevy) {
         let _ = self.to_bevy.send(msg);
     }
 
@@ -269,14 +309,7 @@ impl DioxusBridge {
 
     /// Undo or redo in the mode being used
     pub fn undo(&self, mode: EditMode, redo: bool) {
-        match (mode, redo) {
-            (EditMode::Sculpt, false) => self.sculpt(SculptCommand::Undo),
-            (EditMode::Sculpt, true) => self.sculpt(SculptCommand::Redo),
-            (EditMode::Paint, false) => self.paint(PaintCommand::Undo),
-            (EditMode::Paint, true) => self.paint(PaintCommand::Redo),
-            // The scene reads the keys of mesh edit mode itself.
-            _ => {}
-        }
+        self.send(pentimento_frontend_core::editor::history_step(mode, redo));
     }
 
     // ========================================================================
@@ -349,6 +382,25 @@ impl DioxusBridgeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_toolbar_follows_reported_material_progress_and_frame_timing() {
+        let (bridge, handle) = DioxusBridge::new();
+        handle.send(BevyToUi::MaterialProgress { done: 3, total: 29 });
+        handle.send(BevyToUi::RenderStats {
+            fps: 60.,
+            frame_time_ms: 16.7,
+            draw_calls: 42,
+            triangles: 100,
+        });
+        assert_eq!(bridge.read().materials, [3, 29]);
+        assert_eq!(bridge.read().render_stats, Some([60., 16.7]));
+        handle.send(BevyToUi::MaterialProgress {
+            done: 29,
+            total: 29,
+        });
+        assert_eq!(bridge.read().materials, [29, 29]);
+    }
 
     #[test]
     fn depth_view_starts_disabled_and_queries_backend() {

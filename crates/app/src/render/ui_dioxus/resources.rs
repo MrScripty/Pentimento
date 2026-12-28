@@ -11,11 +11,22 @@ use pentimento_dioxus_ui::Scene;
 
 /// UI state that gets extracted to the render world each frame.
 /// This contains viewport dimensions needed for Vello rendering.
-#[derive(Resource, Clone, ExtractResource, Default)]
+#[derive(Resource, Clone, Copy, PartialEq, ExtractResource, Default)]
 #[extract_app(bevy::render::RenderApp)]
 pub struct DioxusUiState {
     pub width: u32,
     pub height: u32,
+    pub scale: f32,
+}
+
+impl From<&Window> for DioxusUiState {
+    fn from(window: &Window) -> Self {
+        Self {
+            width: window.physical_width(),
+            height: window.physical_height(),
+            scale: window.scale_factor(),
+        }
+    }
 }
 
 /// Handle to the render target texture (extracted to render world via AssetId).

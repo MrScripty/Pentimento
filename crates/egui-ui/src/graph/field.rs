@@ -10,11 +10,12 @@ use crate::{
     },
 };
 use pentimento_frontend_core::{
+    colors::{to_linear, to_srgb},
     material_graph::{ChoiceOption, Control, ParamValue, Setting},
     numbers::Range,
 };
 
-const SEEDS: f32 = 100_000.0;
+const SEEDS: f32 = 16_777_215.0;
 
 /// Gives the value that the user asked for.
 pub(super) fn show(ui: &mut Ui, setting: &Setting, value: ParamValue) -> Option<ParamValue> {
@@ -46,8 +47,8 @@ fn field(ui: &mut Ui, setting: &Setting, value: ParamValue) -> Option<ParamValue
             check(ui, label, on, hint).map(ParamValue::Toggle)
         }
         (Control::Color { .. }, ParamValue::Triple(color)) => {
-            let swatch = Swatch::new(label, color).with_field();
-            swatch.show(ui).map(ParamValue::Triple)
+            let swatch = Swatch::new(label, to_srgb(color)).with_field();
+            swatch.show(ui).map(to_linear).map(ParamValue::Triple)
         }
         (Control::Ramp { .. }, ParamValue::Ramp(stops)) => {
             ramp::show(ui, label, &stops).map(ParamValue::Ramp)
@@ -125,11 +126,7 @@ fn seed(ui: &mut Ui, label: &str, seed: f32) -> Option<f32> {
             asked = range.typed(&text);
         }
         if IconButton::new(Mark::Reset, "Another variation").clicked(ui) {
-            // Any number does, and no two presses happen at the same time.
-            let time = ui.input(|i| i.time);
-            let next = (time * 7919.0).fract() * 1000.0;
-            let next = next.floor() as f32;
-            asked = Some(if next == seed { next + 1.0 } else { next });
+            asked = Some((seed + 1.0) % (SEEDS + 1.0));
         }
     });
     asked

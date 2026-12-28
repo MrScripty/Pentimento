@@ -86,13 +86,7 @@ pub(super) fn show(
         if masked {
             switch(ui, &mut settings.finer_in_mask, "Smaller on the mask", "");
         }
-        let asked_for = {
-            let mut settings = *settings;
-            settings.finer_in_mask &= masked;
-            settings.finer_at_edges &= settings.sharp_edges;
-            settings.deviation = by_distance.then_some(goal.distance / 100.0);
-            settings
-        };
+        let asked_for = goal.flow(*settings, masked);
         let rebuild = SculptRebuild::Flow {
             settings: asked_for,
         };

@@ -3,16 +3,20 @@
 use dioxus::prelude::*;
 use pentimento_frontend_core::NativePaintState;
 use pentimento_ipc::{
-    ColorSampleSource, PAINT_TEXTURE_SIZES, PaintCommand, PaintDynamics, PaintFillArea,
-    PaintFillSettings, PaintFilter, PaintMaterial, PaintOperation, PaintTarget, PaintTip,
-    PaintTool, SurfaceMaskKind, SurfaceMaskSettings, UvLayerBlendMode,
+    ColorSampleSource, PaintCommand, PaintDynamics, PaintFillArea, PaintFillSettings,
+    PaintMaterial, PaintTarget, PaintTip, PaintTool, UvLayerCommand,
 };
 
 use crate::bridge::DioxusBridge;
-use crate::components::ChoiceButton;
 use crate::components::color_picker::ColorPicker;
 use crate::components::layers_panel::LayersPanel;
-use crate::components::panel::{Choices, Mirror, Number, PANEL_CSS, Percent, Section, Toggle};
+use crate::components::panel::{Choices, Number, PANEL_CSS, Percent, Section, Toggle};
+use crate::components::{
+    Slider,
+    dock::{Group, Menu},
+    paint_actions::PaintActions,
+    workspace::{Mirror, current},
+};
 
 #[derive(Props, Clone, PartialEq)]
 pub struct PaintSidePanelProps {
@@ -22,9 +26,17 @@ pub struct PaintSidePanelProps {
 #[component]
 pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
     // The backend owns brush settings; shortcuts and presets change them too.
-    let state = props.bridge.get_shared_state();
+    let state = props.bridge.read();
     let bridge = props.bridge.clone();
-    let Some(paint) = state.paint.clone() else {
+    let send = use_callback(move |command: PaintCommand| bridge.paint(command));
+    use_hook(move || {
+        send(PaintCommand::UvLayers {
+            command: pentimento_ipc::UvLayerCommand::Live {
+                command: pentimento_ipc::LiveLayerCommand::ShowMaterials,
+            },
+        })
+    });
+    let Some(paint) = &state.paint else {
         return rsx! {
             style { {PANEL_CSS} }
             aside { class: "paint-side-panel panel",
@@ -33,96 +45,71 @@ pub fn PaintSidePanel(props: PaintSidePanelProps) -> Element {
         };
     };
     let settings = paint.settings.clone();
-    let send = use_callback(move |command: PaintCommand| bridge.paint(command));
-    let saved = state.saved_brushes.clone();
     rsx! {
         style { {PANEL_CSS} }
         aside { class: "paint-side-panel panel",
-            Section { title: "Paint on",
-                for (target, label) in [(PaintTarget::DirectUv, "3D surface"), (PaintTarget::Canvas, "Canvas")] {
-                    ChoiceButton {
-                        selected: paint.target.mode == target,
-                        label,
-                        on_choose: move |_| send(PaintCommand::SetTarget { target }),
-                    }
-                }
-                ChoiceButton { selected: false, label: "Undo", on_choose: move |_| send(PaintCommand::Undo) }
-                ChoiceButton { selected: false, label: "Redo", on_choose: move |_| send(PaintCommand::Redo) }
-                for message in [paint.target.notice.clone(), state.error.clone()].into_iter().flatten() {
-                    p { class: "swatches-label", "{message}" }
-                }
+            for message in [paint.target.notice.clone(), state.error.clone()].into_iter().flatten() {
+                p { class: "section swatches-label", role:"status", "{message}" }
             }
-            Section { title: "Tools",
-                for tool in PaintTool::STRIP {
-                    ChoiceButton {
-                        selected: settings.tools.tool == tool,
-                        label: tool.info().label,
-                        title: tool.info().hint,
-                        on_choose: move |_| send(PaintCommand::SelectTool { tool }),
-                    }
-                }
-                ToolOptions { paint: paint.clone(), source: state.color_sampling.source, send }
-            }
-            Section { title: "Color",
+            Group { title:if paint.paints_mask() {"Mask"} else {"Color"},
                 ColorPicker {
                     color: settings.color,
-                    on_change: move |color| send(PaintCommand::SetBrushColor { color }),
-                }
-                ChoiceButton { selected: false, label: "Swap colors", on_choose: move |_| send(PaintCommand::SwapColors) }
-                if paint.paints_mask() {
-                    p { class: "swatches-label", "You are painting a mask: white shows the layer, black hides it." }
+                    secondary: settings.tools.secondary,
+                    mask: paint.paints_mask(),
+                    locked: paint.target.active,
+                    send,
                 }
             }
             Section { title: "Brushes",
-                for preset in paint.presets.clone() {
-                    ChoiceButton {
-                        selected: saved.selected_paint.is_none() && !settings.customized && settings.preset_id == preset.id,
-                        label: preset.name,
-                        on_choose: move |_| send(PaintCommand::SelectBrushPreset { preset_id: preset.id }),
-                    }
-                }
-                for preset in saved.paint.clone() {
-                    ChoiceButton {
-                        selected: saved.selected_paint == Some(preset.id),
-                        label: preset.name,
-                        on_choose: move |_| send(PaintCommand::SelectSavedBrushPreset { preset_id: preset.id }),
-                    }
-                }
+                super::brushes::Brushes {bridge:props.bridge.clone(),sculpting:false}
+            }
+            Group { title:"Brush settings", open:false,
                 TipSettings { dynamics: settings.dynamics, hardness: settings.hardness, spacing: settings.spacing, send }
             }
-            Section { title: "Layers",
-                LayersPanel { bridge: props.bridge.clone() }
-            }
             if paint.on_object() {
-                Section { title: "Material",
+                Group { title: "Material",open:false,
                     Material { material: settings.tools.material, send }
                 }
             } else {
-                Section { title: "Canvas",
-                    ChoiceButton { selected: false, label: "Project onto objects", on_choose: move |_| send(PaintCommand::ProjectToScene) }
-                    Toggle {
-                        label: "Project while painting",
-                        on: state.live_projection,
-                        on_change: move |enabled| send(PaintCommand::SetLiveProjection { enabled }),
+                Section { title: "Projection",
+                    button { class:"selected wide",disabled: (paint.target.active).then_some(true),onclick:move |_|send(PaintCommand::ProjectToScene),"Project onto objects" }
+                    if let Some(object)=paint.target.uv_layers.as_ref() {
+                        if object.projection_preview {
+                            button {class:"wide",onclick:move |_|send(PaintCommand::CancelUvProjection),"Discard preview"}
+                        } else if object.can_undo {
+                            button {class:"wide",disabled: (paint.target.active || object.active).then_some(true),
+                                onclick:move |_|send(PaintCommand::UvLayers{command:UvLayerCommand::Undo}),"Undo last change on the object"}
+                        }
+                    }
+                    if !paint.target.uv_layers.as_ref().is_some_and(|o|o.conflicted) && !paint.target.active {
+                        Toggle {label:"Project while painting",on:state.live_projection,on_change:move |enabled|send(PaintCommand::SetLiveProjection{enabled})}
                     }
                     Toggle {
                         label: "Show canvas",
                         on: paint.source_visible,
                         on_change: move |visible| send(PaintCommand::SetSourceVisible { visible }),
                     }
+                    button {class:"wide",disabled: (paint.target.active).then_some(true),onclick:{
+                        let bridge=props.bridge.clone();
+                        move |_| bridge.add_paint_canvas(None,None)
+                    },"New canvas in this view"}
+                    p {"Projected paint lands on the active layer of each object the canvas covers."}
                 }
             }
-            Section { title: "Whole layer",
-                Operations { on_object: paint.on_object(), send }
+            LayersPanel { bridge: props.bridge.clone() }
+            if let Some(info)=state.painted_height.as_ref().filter(|h|paint.on_object() && h.painted) {
+                super::height::PaintedHeight { key:"{info.object}", object:info.clone(), disabled:paint.target.active,send:{let bridge=props.bridge.clone(); move |command| bridge.send(pentimento_ipc::UiToBevy::PaintedHeight(command))} }
             }
         }
     }
 }
 
 #[component]
-fn ToolOptions(
+pub(super) fn PaintOptions(
     paint: NativePaintState,
     source: ColorSampleSource,
+    catalog: std::sync::Arc<pentimento_frontend_core::NativeToolCatalog>,
+    short: bool,
     send: Callback<PaintCommand>,
 ) -> Element {
     let settings = paint.settings.clone();
@@ -131,90 +118,83 @@ fn ToolOptions(
     let flat = !paint.on_object();
     let fill = tools.fill;
     let set_fill = move |fill: PaintFillSettings| send(PaintCommand::SetFill { fill });
-    let areas: Vec<_> = PaintFillArea::ALL
-        .into_iter()
-        .filter(|a| !flat || a.on_canvas())
+    let object = paint.target.uv_layers.as_ref();
+    let direct = paint.target.direct_available && !object.is_some_and(|o| o.projection_preview);
+    let areas: Vec<_> = catalog
+        .fill_areas
+        .iter()
+        .filter(|a| !flat || a.on_canvas)
         .collect();
+    let opacity_label = if tool.is_brush() && !tool.uses_color() && tool != PaintTool::Eraser {
+        "Strength"
+    } else {
+        "Opacity"
+    };
+    let dynamics = settings.dynamics;
     rsx! {
-        if tool.is_brush() {
-            Number {
-                label: "Size",
-                value: settings.size,
-                min: 1.0,
-                max: 200.0,
-                unit: if flat { "px" } else { "cm" },
-                on_change: move |size| send(PaintCommand::SetBrushSize { size }),
+        div {class:"choice",role:"group",aria_label:"Paint on",
+            for (target,label) in [(PaintTarget::DirectUv,"3D surface"),(PaintTarget::Canvas,"Canvas")] {
+                button {class:if paint.target.mode==target {"selected"},disabled: (target==PaintTarget::DirectUv && !direct).then_some(true),
+                    aria_pressed:"{paint.target.mode==target}",onclick:move |_|send(PaintCommand::SetTarget{target}),"{label}"}
             }
         }
-        if tool != PaintTool::Picker {
-            Percent {
-                label: "Opacity",
-                value: settings.opacity,
-                on_change: move |opacity| send(PaintCommand::SetBrushOpacity { opacity }),
-            }
+        {current(&catalog.paint_strip(),tool,short)}
+        if tool.is_brush() {
+            Slider { label:"Size",value:settings.size,min:1.,max:512.,step:if settings.size<10. {0.1} else {1.},power:2.5,
+                unit:if flat {"px"} else {"cm"},on_change:move |size|send(PaintCommand::SetBrushSize{size}) }
+        }
+        if tool!=PaintTool::Picker {
+            Percent {label:opacity_label,value:settings.opacity,on_change:move |opacity|send(PaintCommand::SetBrushOpacity{opacity})}
         }
         if tool.is_brush() {
-            Percent {
-                label: "Steady",
-                value: tools.stabilizer,
-                on_change: move |amount| send(PaintCommand::SetStabilizer { amount }),
+            Percent {label:"Flow",value:dynamics.flow,min:0.01,
+                on_change:move |flow|send(PaintCommand::SetDynamics{dynamics:PaintDynamics{flow,..dynamics}})}
+        }
+        if tool==PaintTool::Fill {
+            div { class:"option-select",
+                Menu {label:"Fill area",compact:true,names:areas.iter().map(|a|a.label.clone()).collect::<Vec<_>>(),
+                    selected:areas.iter().position(|a|a.area==fill.area),pick:{
+                        let areas:Vec<_>=areas.iter().map(|a|a.area).collect();
+                        move |i:usize|if let Some(&area)=areas.get(i){set_fill(PaintFillSettings{area,..fill});}
+                    }}
             }
-            Mirror {
-                axes: tools.symmetry,
-                flat,
-                on_change: move |axes| send(PaintCommand::SetSymmetry { axes }),
+            if fill.area==PaintFillArea::Similar {
+                Percent {label:"Tolerance",value:fill.tolerance,on_change:move |tolerance|set_fill(PaintFillSettings{tolerance,..fill})}
+                Toggle {label:"Judge all layers",on:fill.sample_all,on_change:move |sample_all|set_fill(PaintFillSettings{sample_all,..fill})}
             }
         }
-        if tool == PaintTool::Fill {
-            Choices {
-                label: "Fill",
-                options: areas.iter().map(|a| a.label().to_string()).collect::<Vec<_>>(),
-                current: areas.iter().position(|a| *a == fill.area),
-                on_choose: move |index: usize| set_fill(PaintFillSettings { area: areas[index], ..fill }),
+        if tool==PaintTool::Gradient {
+            div { class:"choice",role:"group",aria_label:"Gradient shape",
+                for (radial,label) in [(false,"Straight"),(true,"Round")] {
+                    button {class:if radial==fill.radial {"selected"},aria_pressed:"{radial==fill.radial}",onclick:move |_|set_fill(PaintFillSettings{radial,..fill}),"{label}"}
+                }
             }
-            Percent {
-                label: "Tolerance",
-                value: fill.tolerance,
-                on_change: move |tolerance| set_fill(PaintFillSettings { tolerance, ..fill }),
-            }
-            Toggle {
-                label: "Judge all layers",
-                on: fill.sample_all,
-                on_change: move |sample_all| set_fill(PaintFillSettings { sample_all, ..fill }),
-            }
+            Toggle {label:"Fade out",on:fill.fade,on_change:move |fade|set_fill(PaintFillSettings{fade,..fill})}
         }
-        if tool == PaintTool::Gradient {
-            Toggle {
-                label: "Round",
-                on: fill.radial,
-                on_change: move |radial| set_fill(PaintFillSettings { radial, ..fill }),
-            }
-            Toggle {
-                label: "Fade out",
-                on: fill.fade,
-                on_change: move |fade| set_fill(PaintFillSettings { fade, ..fill }),
-            }
-        }
-        if tool == PaintTool::Picker {
-            for (choice, label) in [(ColorSampleSource::VisibleLayers, "All layers"), (ColorSampleSource::ActiveLayer, "Active layer")] {
-                ChoiceButton {
-                    selected: source == choice,
-                    label,
-                    on_choose: move |_| send(PaintCommand::SetColorSampleSource { source: choice }),
+        if tool==PaintTool::Picker {
+            div {class:"choice",role:"group",aria_label:"Pick from",
+                for (choice,label) in [(ColorSampleSource::VisibleLayers,"All layers"),(ColorSampleSource::ActiveLayer,"Active layer")] {
+                    button {class:if source==choice {"selected"},aria_pressed:"{source==choice}",onclick:move |_|send(PaintCommand::SetColorSampleSource{source:choice}),"{label}"}
                 }
             }
         }
-        if tool == PaintTool::Clone && !tools.clone_source {
-            p { class: "swatches-label", "Ctrl-click where to copy from." }
-        }
         if tool.uses_color() {
-            Choices {
-                label: "Mix",
-                options: UvLayerBlendMode::ALL.map(|m| m.label().to_string()).to_vec(),
-                current: UvLayerBlendMode::ALL.iter().position(|m| *m == tools.blend),
-                on_choose: move |index: usize| send(PaintCommand::SetBrushBlend { mode: UvLayerBlendMode::ALL[index] }),
+            div {class:"option-select",
+                Menu {label:"Brush blending",compact:true,names:catalog.blend_modes.iter().map(|m|m.label.clone()).collect::<Vec<_>>(),
+                    selected:catalog.blend_modes.iter().position(|m|m.mode==tools.blend),pick:{
+                        let catalog=catalog.clone();
+                        move |i:usize| if let Some(info)=catalog.blend_modes.get(i){send(PaintCommand::SetBrushBlend{mode:info.mode});}
+                    }}
             }
         }
+        if tool.is_brush() {
+            Percent {label:"Steady",value:tools.stabilizer,on_change:move |amount|send(PaintCommand::SetStabilizer{amount})}
+            Mirror {axes:tools.symmetry,flat,short,change:move |axes|send(PaintCommand::SetSymmetry{axes})}
+        }
+        if tool==PaintTool::Clone && !tools.clone_source {span{class:"tool-note","Ctrl-click where to copy from."}}
+        span {class:"gap"}
+        {rsx!{PaintActions {key:"{flat}",catalog:catalog.clone(),on_object:!flat, finer:object.is_some_and(|o|o.finer_levels),
+            size:object.filter(|o|o.enabled).map(|o|o.size),send}}}
     }
 }
 
@@ -236,7 +216,6 @@ fn TipSettings(
         }
         Percent { label: "Hardness", value: hardness, on_change: move |hardness| send(PaintCommand::SetBrushHardness { hardness }) }
         Percent { label: "Spacing", value: spacing, min: 0.01, on_change: move |spacing| send(PaintCommand::SetBrushSpacing { spacing }) }
-        Percent { label: "Flow", value: d.flow, min: 0.01, on_change: move |flow| set(PaintDynamics { flow, ..d }) }
         Percent { label: "Roundness", value: d.roundness, min: 0.05, on_change: move |roundness| set(PaintDynamics { roundness, ..d }) }
         Number { label: "Angle", value: d.angle, min: -180.0, max: 180.0, unit: "°", on_change: move |angle| set(PaintDynamics { angle, ..d }) }
         Percent { label: "Scatter", value: d.scatter, max: 4.0, on_change: move |scatter| set(PaintDynamics { scatter, ..d }) }
@@ -271,102 +250,15 @@ fn Material(material: PaintMaterial, send: Callback<PaintCommand>) -> Element {
         if let Some(value) = m.metallic {
             Percent { label: "Metal", value, on_change: move |v| set(PaintMaterial { metallic: Some(v), ..m }) }
         }
-    }
-}
-
-/// Adjustments at a useful fixed strength; the other frontends offer sliders.
-const FILTERS: [(&str, PaintFilter); 9] = [
-    ("Invert", PaintFilter::Invert),
-    (
-        "Brighter",
-        PaintFilter::BrightnessContrast {
-            brightness: 0.1,
-            contrast: 0.0,
-        },
-    ),
-    (
-        "Darker",
-        PaintFilter::BrightnessContrast {
-            brightness: -0.1,
-            contrast: 0.0,
-        },
-    ),
-    (
-        "More contrast",
-        PaintFilter::BrightnessContrast {
-            brightness: 0.0,
-            contrast: 0.2,
-        },
-    ),
-    (
-        "More color",
-        PaintFilter::HueSaturation {
-            hue: 0.0,
-            saturation: 0.2,
-            lightness: 0.0,
-        },
-    ),
-    (
-        "Less color",
-        PaintFilter::HueSaturation {
-            hue: 0.0,
-            saturation: -0.2,
-            lightness: 0.0,
-        },
-    ),
-    ("Blur", PaintFilter::Blur { radius: 4.0 }),
-    (
-        "Sharpen",
-        PaintFilter::Sharpen {
-            amount: 1.0,
-            radius: 2.0,
-        },
-    ),
-    (
-        "Add noise",
-        PaintFilter::Noise {
-            amount: 0.2,
-            size: 1.0,
-        },
-    ),
-];
-
-#[component]
-fn Operations(on_object: bool, send: Callback<PaintCommand>) -> Element {
-    let operate = move |operation: PaintOperation| send(PaintCommand::Operation { operation });
-    let shape = |index: usize| SurfaceMaskSettings {
-        kind: SurfaceMaskKind::ALL[index],
-        ..Default::default()
-    };
-    let shapes = SurfaceMaskKind::ALL.map(|k| k.label().to_string()).to_vec();
-    rsx! {
-        ChoiceButton { selected: false, label: "Fill layer", on_choose: move |_| operate(PaintOperation::FillLayer) }
-        ChoiceButton { selected: false, label: "Clear layer", on_choose: move |_| operate(PaintOperation::Clear) }
-        Choices {
-            label: "Adjust",
-            options: FILTERS.map(|(name, _)| name.to_string()).to_vec(),
-            current: None,
-            on_choose: move |index: usize| operate(PaintOperation::Filter { filter: FILTERS[index].1 }),
-        }
-        if on_object {
-            Choices {
-                label: "Paint by shape",
-                options: shapes.clone(),
-                current: None,
-                on_choose: move |index| operate(PaintOperation::FillSurface { mask: shape(index) }),
+        Toggle {label:"Paint height",on:m.height.is_some(),on_change:move |on:bool|set(PaintMaterial{height:on.then_some(0.5),..m})}
+        if let Some(height)=m.height {
+            Slider {label:"Height",value:height*10.,min:-100.,max:100.,unit:"mm",step:0.1,on_change:move |n|set(PaintMaterial{height:Some(n/10.),..m})}
+            div {class:"row",
+                for (level,label) in [(false,"Add up"),(true,"Make level")] {
+                    button {class:if level==m.level {"selected"},aria_pressed:"{level==m.level}",onclick:move |_|set(PaintMaterial{level,..m}),"{label}"}
+                }
             }
-            Choices {
-                label: "Mask by shape",
-                options: shapes,
-                current: None,
-                on_choose: move |index| operate(PaintOperation::MaskSurface { mask: shape(index) }),
-            }
-            Choices {
-                label: "Texture size",
-                options: PAINT_TEXTURE_SIZES.map(|size| size.to_string()).to_vec(),
-                current: None,
-                on_choose: move |index: usize| operate(PaintOperation::Resize { size: PAINT_TEXTURE_SIZES[index] }),
-            }
+            p {"Smudge, Blur, Sharpen and Clone work on height too."}
         }
     }
 }

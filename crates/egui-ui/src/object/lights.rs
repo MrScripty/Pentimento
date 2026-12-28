@@ -3,7 +3,7 @@ use super::Object;
 use crate::{
     asks::Asks,
     egui::{self, Sense, Ui, WidgetInfo, WidgetType},
-    file_dialog::FileDialog,
+    file_dialog,
     icons::Mark,
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::{self, ACTIVE, HOVER, ROUND, ROW, STRONG, TEXT},
@@ -84,7 +84,7 @@ pub(super) fn show(
         asks.look(LookCommand::AddLight { kind });
     }
     if let Some(light) = picture_of {
-        FileDialog::ask_picture_of(light, state, runtime);
+        file_dialog::ask_picture_of(light, state, runtime);
     }
 }
 

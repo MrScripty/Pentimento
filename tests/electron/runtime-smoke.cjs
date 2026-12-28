@@ -8,7 +8,7 @@ const { pathToFileURL } = require('node:url');
 const { inspectScene, measureScene, locateRedObject, inspectSelectionOutline } = require('./frame-evidence.cjs');
 const { createSandboxObserver } = require('./sandbox-observer.cjs');
 const { isFatalConsoleMessage } = require('./runtime-errors.cjs');
-const { inspectUnavailableDepth } = require('./depth-evidence.cjs');
+const { inspectReadyDepth } = require('./depth-evidence.cjs');
 const root = path.resolve(__dirname, '../..');
 const preflight = process.argv.includes('--preflight');
 const phase = preflight ? 'environment' : 'production';
@@ -97,6 +97,21 @@ if (preflight) {
         });
         contents.on('preload-error', (_event, preload, error) => fail(new Error(`preload ${preload}: ${error}`)));
         contents.on('render-process-gone', (_event, details) => fail(new Error(`renderer terminated: ${JSON.stringify(details)}`)));
+        contents.once('did-finish-load', async () => {
+            try {
+                result.startup = await contents.executeJavaScript(`({
+                    electron: window.__ELECTRON__ === true,
+                    policy: document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content,
+                    canvas: document.querySelector('#bevy-canvas')?.style.display,
+                    alert: document.querySelector('[role=alert]')?.textContent,
+                    scripts: [...document.scripts].map(script => script.src),
+                })`);
+                save();
+                assert.match(result.startup.policy, /script-src 'self' 'wasm-unsafe-eval'/);
+                assert.doesNotMatch(result.startup.policy, /'unsafe-eval'/);
+                if (result.startup.alert) fail(new Error(result.startup.alert));
+            } catch (error) { fail(error); }
+        });
         let inspected = false;
         contents.on('console-message', async ({ message, level }) => {
             result.console.push({ level, message });
@@ -111,8 +126,7 @@ if (preflight) {
                         const control = document.querySelector('[aria-label="Toggle depth view"]');
                         return control ? {disabled: control.disabled, reason: control.title} : null;
                     })()`);
-                    if (result.depthReadiness && (!result.depthReadiness.disabled ||
-                        /unavailable.*(?:OpenGL\/WebGL|WebGL\/OpenGL)/i.test(result.depthReadiness.reason))) break;
+                    if (result.depthReadiness?.disabled === false) break;
                     await new Promise(resolve => setTimeout(resolve, 100));
                 }
                 assert.equal(contents.getURL(), pathToFileURL(expectedDocument).href);
@@ -140,7 +154,7 @@ if (preflight) {
                 assert.equal(result.renderer.require, 'undefined');
                 assert.ok(result.renderer.elements > 0);
                 assert.ok(result.renderer.canvasVisible && result.renderer.canvasWidth > 0 && result.renderer.canvasHeight > 0);
-                result.depthView = inspectUnavailableDepth(await contents.executeJavaScript(`(() => {
+                result.depthView = inspectReadyDepth(await contents.executeJavaScript(`(() => {
                     const button = document.querySelector('button[aria-label="Toggle depth view"]');
                     const status = document.getElementById('depth-view-status');
                     return { disabled: button?.disabled, pressed: button?.getAttribute('aria-pressed'),

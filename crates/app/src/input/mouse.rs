@@ -69,8 +69,7 @@ pub struct NativeInputState {
     ui_buttons: ButtonInput<bevy::input::mouse::MouseButton>,
     scene_buttons: ButtonInput<bevy::input::mouse::MouseButton>,
     alt_graph: ButtonInput<KeyCode>,
-    egui_keys: ButtonInput<KeyCode>,
-    egui_alt_graph: ButtonInput<KeyCode>,
+    held_keys: ButtonInput<KeyCode>,
     egui_active: bool,
     layout_reported: bool,
     focus_suspended: bool,
@@ -78,6 +77,10 @@ pub struct NativeInputState {
     scene_cursor: Option<Vec2>,
     cursor_seen: bool,
     touch: Option<NativeTouch>,
+    touch_mode: Option<(
+        pentimento_ipc::EditMode,
+        Option<pentimento_ipc::PaintTarget>,
+    )>,
 }
 
 struct NativeTouch {
@@ -178,9 +181,15 @@ pub fn forward_native_input(
     let scene_ready = !region_frontend || layout.received;
     let mut scene_events = Vec::new();
     let mut canvas_history = Vec::new();
-    let direct = paint_mode.active && paint_mode.target == pentimento_ipc::PaintTarget::DirectUv;
-    if !direct {
+    let mode = (
+        edit_mode
+            .as_ref()
+            .map_or(pentimento_ipc::EditMode::None, |edit| edit.mode),
+        paint_mode.active.then_some(paint_mode.target),
+    );
+    if state.touch_mode != Some(mode) {
         close_scene_touch(&mut state, true, &mut scene_events);
+        state.touch_mode = Some(mode);
     }
     // A first/stationary button can arrive without CursorMoved. Only use the
     // window cursor when this batch has no later move that could change origin.
@@ -199,25 +208,9 @@ pub fn forward_native_input(
             mouse.webview_y = y;
         }
     }
-    let focus_lost = batch.iter().any(|event| match event {
-        WindowEvent::KeyboardFocusLost(_) => true,
-        WindowEvent::WindowFocused(event) => event.window == window_id && !event.focused,
-        _ => false,
-    });
-    let keys: Vec<_> = batch
-        .iter()
-        .filter_map(|event| match event {
-            WindowEvent::KeyboardInput(event) if event.window == window_id => Some(event.clone()),
-            _ => None,
-        })
-        .collect();
+    let resume = super::keyboard::after_focus_loss(&batch, window_id);
+    let focus_lost = resume.is_some();
     let egui = config.composite_mode == crate::config::CompositeMode::Egui;
-    let translated = super::keyboard::translate_keyboard_events(
-        &keys,
-        &key_input,
-        &mut state.alt_graph,
-        focus_lost,
-    );
     let focus_transition = batch.iter().find_map(|event| match event {
         WindowEvent::WindowFocused(event) if event.window == window_id => Some(event.focused),
         _ => None,
@@ -229,14 +222,17 @@ pub fn forward_native_input(
         state.focus_suspended = true;
     }
     if egui != state.egui_active {
-        state.egui_keys.reset_all();
-        state.egui_alt_graph.reset_all();
+        state.held_keys.reset_all();
+        state.alt_graph.reset_all();
         state.egui_active = egui;
     }
-    if egui && !focus_lost && !state.focus_suspended {
-        state.egui_keys = super::keyboard::keyboard_state_before_batch(&keys, &key_input);
+    if !focus_lost && !state.focus_suspended {
+        let keys = batch.iter().filter_map(|event| match event {
+            WindowEvent::KeyboardInput(key) if key.window == window_id => Some(key),
+            _ => None,
+        });
+        state.held_keys = super::keyboard::keyboard_state_before_batch(keys, &key_input);
     }
-    let mut translated = translated.into_iter();
     scene_keyboard.set_pointer_origin(
         !state.focus_suspended,
         state
@@ -257,7 +253,7 @@ pub fn forward_native_input(
         );
         state.layout_reported = true;
     }
-    for event in batch {
+    for (index, event) in batch.into_iter().enumerate() {
         match event {
             WindowEvent::CursorMoved(event) if event.window == window_id => {
                 if state.touch.is_some() {
@@ -369,7 +365,7 @@ pub fn forward_native_input(
                 flush_move(&mut state, &mut mouse, &mut backend);
                 forward_touch(
                     *event,
-                    direct && scene_ready,
+                    scene_ready,
                     &mut state,
                     &mut mouse,
                     &mut backend,
@@ -398,19 +394,18 @@ pub fn forward_native_input(
                     scene_events.push(WindowEvent::KeyboardInput(event.clone()));
                 }
                 flush_move(&mut state, &mut mouse, &mut backend);
-                let keyboard_event = if egui {
+                // The scene's egui route keeps the chronology of the prefix
+                // (including accepted history actions). Text adapters only
+                // accept keys from the current focus period.
+                let fresh = index >= resume.unwrap_or(0);
+                if !state.focus_suspended && (egui || fresh) {
                     let NativeInputState {
-                        egui_keys,
-                        egui_alt_graph,
+                        held_keys,
+                        alt_graph,
                         ..
                     } = &mut *state;
                     let translated =
-                        super::keyboard::translate_keyboard_event(event, egui_keys, egui_alt_graph);
-                    (!state.focus_suspended).then_some(translated)
-                } else {
-                    translated.next()
-                };
-                if let Some(translated) = keyboard_event {
+                        super::keyboard::translate_keyboard_event(event, held_keys, alt_graph);
                     if egui && admitted && !event.repeat {
                         scene_keyboard.push(
                             translated.clone(),
@@ -432,7 +427,7 @@ pub fn forward_native_input(
                                 super::hotkeys::PaintHistoryAction::Undo
                             });
                         }
-                        if !focus_lost
+                        if fresh
                             && paint_mode.active
                             && paint_mode.target == pentimento_ipc::PaintTarget::Canvas
                             && let Some(plane_entity) = active_canvas.entity
@@ -454,8 +449,8 @@ pub fn forward_native_input(
                 }
             }
             WindowEvent::KeyboardFocusLost(_) => {
-                state.egui_keys.reset_all();
-                state.egui_alt_graph.reset_all();
+                state.held_keys.reset_all();
+                state.alt_graph.reset_all();
                 close_scene_buttons(&mut state, window_id, &mut scene_events);
                 close_scene_touch(&mut state, true, &mut scene_events);
                 scene_events.push(WindowEvent::WindowFocused(bevy::window::WindowFocused {
@@ -465,8 +460,8 @@ pub fn forward_native_input(
                 release_on_focus_loss(&mut state, &mut mouse, &mut backend);
             }
             WindowEvent::WindowFocused(event) if event.window == window_id => {
-                state.egui_keys.reset_all();
-                state.egui_alt_graph.reset_all();
+                state.held_keys.reset_all();
+                state.alt_graph.reset_all();
                 scene_events.push(WindowEvent::WindowFocused(event.clone()));
                 if event.focused {
                     flush_move(&mut state, &mut mouse, &mut backend);
@@ -550,7 +545,7 @@ pub fn forward_native_input(
 /// contact or companion mouse event cannot promote, steal, or close that owner.
 fn forward_touch(
     event: bevy::input::touch::TouchInput,
-    direct_ready: bool,
+    scene_ready: bool,
     state: &mut NativeInputState,
     mouse: &mut MouseState,
     backend: &mut FrontendBackend,
@@ -568,7 +563,7 @@ fn forward_touch(
         let valid = position.is_finite() && x.is_finite() && y.is_finite();
         let ui = valid && !state.focus_suspended && over_ui(layout, Vec2::new(x, y));
         let owns_scene = valid
-            && direct_ready
+            && scene_ready
             && !ui
             && !state.focus_suspended
             && state.ui_buttons.get_pressed().next().is_none()
@@ -607,7 +602,7 @@ fn forward_touch(
     } else if state.touch.as_ref().unwrap().scene {
         if pentimento_scene::touch_pressure(event.force).is_none() {
             close_scene_touch(state, true, scene);
-        } else if !direct_ready || over_ui(layout, Vec2::new(x, y)) {
+        } else if !scene_ready || over_ui(layout, Vec2::new(x, y)) {
             close_scene_touch(state, false, scene);
         } else {
             scene.push(WindowEvent::TouchInput(event));
@@ -638,6 +633,11 @@ fn close_scene_touch(state: &mut NativeInputState, cancel: bool, events: &mut Ve
     if let Some(t) = state.touch.as_mut() {
         if t.scene {
             let mut end = t.last;
+            // A brush can finish at the panel boundary. Selection requires
+            // an actual release over the same object.
+            events.push(WindowEvent::CursorLeft(bevy::window::CursorLeft {
+                window: end.window,
+            }));
             end.phase = if cancel {
                 bevy::input::touch::TouchPhase::Canceled
             } else {
@@ -654,6 +654,10 @@ fn close_scene_buttons(
     window: Entity,
     events: &mut Vec<WindowEvent>,
 ) {
+    if state.scene_buttons.pressed(MouseButton::Left) {
+        events.push(WindowEvent::CursorLeft(bevy::window::CursorLeft { window }));
+        state.scene_cursor = None;
+    }
     for button in state.scene_buttons.get_pressed().copied() {
         events.push(WindowEvent::MouseButtonInput(
             bevy::input::mouse::MouseButtonInput {

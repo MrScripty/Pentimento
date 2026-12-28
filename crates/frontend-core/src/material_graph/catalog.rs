@@ -178,8 +178,8 @@ pub struct Catalog {
     pub masks: Vec<MaskInfo>,
     /// Settings that every mask has: how it is shaped and joined to those below.
     pub mask_shape: Vec<Setting>,
-    pub max_nodes: usize,
-    pub max_masks: usize,
+    pub max_nodes: Option<usize>,
+    pub max_masks: Option<usize>,
 }
 impl Catalog {
     pub fn node(&self, kind: &str) -> Option<&NodeInfo> {
@@ -214,6 +214,23 @@ impl Catalog {
                     .all(|s| s.socket != Some(SocketType::Surface))
         };
         self.nodes.iter().filter(whole)
+    }
+    /// Start a surface without changing the material settings that its node supports.
+    pub fn from_material(
+        &self,
+        kind: &str,
+        now: &pentimento_ipc::ObjectMaterial,
+    ) -> Option<MaterialGraph> {
+        let values = Values::from([
+            (
+                "color".into(),
+                ParamValue::Triple(crate::colors::to_linear(now.color)),
+            ),
+            ("roughness".into(), ParamValue::Number(now.roughness)),
+            ("metallic".into(), ParamValue::Number(now.metallic)),
+            ("reflections".into(), ParamValue::Number(now.reflectance)),
+        ]);
+        self.surface_graph(kind, &values)
     }
     /// A graph with one node that is a whole surface. It takes over the values given for
     /// settings that it has.

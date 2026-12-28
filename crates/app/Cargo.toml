@@ -31,6 +31,11 @@ raw-window-handle = { workspace = true }
 # Embed UI assets (web-backed frontends only)
 rust-embed = { version = "8.7", features = ["debug-embed", "compression"], optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-core-services = { version = "0.3.2", default-features = false, features = ["AE", "AppleEvents"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSObject", "NSString", "NSURL", "objc2-core-services"] }
+
 [dev-dependencies]
 serde_json = { workspace = true }
 

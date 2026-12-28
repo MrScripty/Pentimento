@@ -1,12 +1,12 @@
-//! Choosing a color by hue, saturation and brightness, or as hex. The parts work in
-//! sRGB; a `Swatch` takes and gives light, as the renderer keeps it.
+//! Swatches and hex fields take and return sRGB. Callers that own linear
+//! values convert at the boundary, including graph nodes and paint brushes.
 use super::{Slider, TextAnswer, focus_ring, text_field};
 use crate::{
     egui::{self, Color32, Key, Rect, Sense, Ui, WidgetInfo, WidgetType},
     theme::{self, EDGE, ROUND, ROW, TEXT, WELL},
 };
 use pentimento_frontend_core::{
-    colors::{Hsv, Rgb, from_hsv, hsv_after, parse_hex, to_bytes, to_hex, to_linear, to_srgb},
+    colors::{ColorField, Hsv, Rgb, from_hsv, hsv_after, parse_hex, to_bytes, to_hex},
     numbers::Range,
 };
 
@@ -64,8 +64,8 @@ pub(crate) struct Swatch<'a> {
     field: bool,
 }
 impl<'a> Swatch<'a> {
-    pub(crate) fn new(label: &'a str, light: Rgb) -> Self {
-        let (color, field) = (to_srgb(light), false);
+    pub(crate) fn new(label: &'a str, color: Rgb) -> Self {
+        let field = false;
         Self {
             label,
             color,
@@ -125,7 +125,7 @@ impl<'a> Swatch<'a> {
                     asked = Some(from_hsv(picked));
                 }
             }
-            asked.map(to_linear)
+            asked
         })
         .inner
     }
@@ -168,21 +168,20 @@ pub(crate) fn hue_field(ui: &mut Ui, hsv: Hsv) -> (Option<Hsv>, bool) {
         hsv[2] * 100.0
     );
     let on_field = drag_area(ui, field, "Saturation and brightness", &name, hsv[1]);
-    if let Some([x, y]) = on_field.at {
-        (next[1], next[2]) = (x, 1.0 - y);
+    if let Some(at) = on_field.at {
+        next = ColorField::SaturationBrightness.pick(next, at);
     }
-    if let Some([x, y]) = on_field.keys {
-        next[1] = (next[1] + x * 0.01).clamp(0.0, 1.0);
-        next[2] = (next[2] + y * 0.01).clamp(0.0, 1.0);
+    if let Some(keys) = on_field.keys {
+        next = ColorField::SaturationBrightness.nudge(next, keys);
     }
     let (_, bar) = ui.allocate_space(egui::vec2(width, 14.0));
     let name = format!("{:.0} degrees", hsv[0]);
     let on_bar = drag_area(ui, bar, "Hue", &name, hsv[0]);
-    if let Some([x, _]) = on_bar.at {
-        next[0] = (x * 360.0).min(359.9);
+    if let Some(at) = on_bar.at {
+        next = ColorField::Hue.pick(next, at);
     }
-    if let Some([x, y]) = on_bar.keys {
-        next[0] = (next[0] + x + y).rem_euclid(360.0);
+    if let Some(keys) = on_bar.keys {
+        next = ColorField::Hue.nudge(next, keys);
     }
 
     let painter = ui.painter();

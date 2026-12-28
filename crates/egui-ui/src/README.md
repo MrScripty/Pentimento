@@ -1,15 +1,15 @@
 # crates/egui-ui/src
 
 ## Purpose
-This directory contains the native egui presentation layer for Pentimento's
-experimental Bevy-integrated frontend path.
+Pentimento’s primary editor and an embeddable workspace for Rust applications
+that own an egui context. The standalone example runs without Bevy.
 
 ## Contents
 | File/Folder | Description |
 |-------------|-------------|
 | `lib.rs` | Public facade for the egui UI crate and its exported state types. |
 | `app.rs` | Arrangement of the window, keyboard ownership, and the areas that strokes keep off. |
-| `state.rs` | What the interface remembers itself, and the snapshot of the renderer's reports. |
+| `state.rs` | Local UI state, ordered input batches and the renderer’s reported state. |
 | `asks.rs` | Collects the commands of one frame. |
 | `toolbar.rs`, `add_menu.rs`, `file_dialog.rs`, `notices.rs` | Menus and modes, adding objects, all file work, errors and notices. |
 | `object/`, `paint/`, `sculpt/`, `modeling/` | One mode each. |
@@ -30,8 +30,8 @@ composition root.
   native-only vocabulary.
 - Must remain presentation-focused; Bevy resource ownership and startup/resize
   lifecycles stay in `crates/app`.
-- Must stay small enough that parity work can decompose panels instead of
-  growing a second large monolith beside Dioxus.
+- Other hosts must be able to reuse the workspace and route input without
+  depending on Bevy or Pentimento’s desktop event loop.
 
 ## Decision
 Keep the egui widget tree and UI-local runtime state in a dedicated crate that

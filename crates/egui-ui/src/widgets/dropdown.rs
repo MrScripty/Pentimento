@@ -127,7 +127,7 @@ impl<'a> Dropdown<'a> {
         let width = self.width.unwrap_or_else(|| {
             let line = ui.layout().is_horizontal();
             if self.actions || line {
-                galley.size().x + if self.plain { 20.0 } else { 34.0 }
+                galley.size().x + if self.plain { 24.0 } else { 34.0 }
             } else {
                 ui.available_width()
             }
@@ -155,7 +155,7 @@ impl<'a> Dropdown<'a> {
                 painter.rect_filled(rect, ROUND, HOVER);
             }
             let words = egui::Rect::from_min_max(
-                rect.min + egui::vec2(if self.plain { 10.0 } else { 8.0 }, 0.0),
+                rect.min + egui::vec2(if self.plain { 12.0 } else { 8.0 }, 0.0),
                 rect.max - egui::vec2(if self.plain { 0.0 } else { 20.0 }, 0.0),
             );
             let at = egui::pos2(words.left(), words.center().y - galley.size().y / 2.0);

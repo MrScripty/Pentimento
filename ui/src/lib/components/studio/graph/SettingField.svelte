@@ -13,7 +13,7 @@
     const control = $derived(setting.control);
     const hint = $derived(setting.hint || undefined);
     const triple = $derived(value as Triple);
-    const seeds = 100000;
+    const seeds = 16_777_215;
     function typed(event: Event) {
         const input = event.currentTarget as HTMLInputElement;
         const next = Math.round(input.valueAsNumber);
@@ -24,7 +24,7 @@
 {#if control === 'Seed'}
     <div class="line">
         <label><span>{setting.label}</span><input class="text" type="number" min="0" max={seeds} step="1" value={value as number} onchange={typed} /></label>
-        <button type="button" class="tool" aria-label="Another variation" use:tooltip={{ title: 'Another variation' }} onclick={() => onchange(Math.floor(Math.random() * 1000))}><Icon name="reset" size={16} /></button>
+        <button type="button" class="tool" aria-label="Another variation" use:tooltip={{ title: 'Another variation' }} onclick={() => onchange(((value as number) + 1) % (seeds + 1))}><Icon name="reset" size={16} /></button>
     </div>
 {:else if 'Number' in control}
     {@const n = control.Number}

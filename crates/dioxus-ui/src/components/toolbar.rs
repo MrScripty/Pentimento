@@ -1,11 +1,12 @@
 //! Toolbar component - replicates the Svelte Toolbar.svelte
 
 use dioxus::prelude::*;
-use pentimento_ipc::{EditMode, MeshSelectionMode};
+use pentimento_frontend_core::editor::{MODES, Menu};
+use pentimento_ipc::{ProjectCommand, UiToBevy};
 
-use crate::bridge::{DioxusBridge, SharedUiState};
+use crate::bridge::DioxusBridge;
 use crate::components::ChoiceButton;
-use crate::state::RenderStats;
+use crate::components::files::Prompts;
 
 const TOOLBAR_CSS: &str = r#"
 .toolbar {
@@ -16,9 +17,8 @@ const TOOLBAR_CSS: &str = r#"
     align-items: center;
     justify-content: space-between;
     padding: 0 16px;
-    background: rgba(30, 30, 30, 0.95);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    background: #1e1e1e;
+    flex-shrink: 0;
 }
 
 .toolbar-left,
@@ -52,8 +52,8 @@ const TOOLBAR_CSS: &str = r#"
 }
 
 .nav-button {
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: transparent;
+    border: none;
     color: rgba(255, 255, 255, 0.8);
     padding: 6px 12px;
     border-radius: 4px;
@@ -77,9 +77,8 @@ const TOOLBAR_CSS: &str = r#"
     top: 100%;
     left: 0;
     margin-top: 4px;
-    min-width: 160px;
-    background: rgba(30, 30, 30, 0.95);
-    backdrop-filter: blur(10px);
+    width: 245px;
+    background: #1e1e1e;
     border: 1px solid rgba(255, 255, 255, 0.1);
     border-radius: 6px;
     padding: 4px;
@@ -87,7 +86,8 @@ const TOOLBAR_CSS: &str = r#"
 }
 
 .dropdown-item {
-    display: block;
+    display: flex;
+    justify-content: space-between;
     width: 100%;
     padding: 8px 12px;
     background: transparent;
@@ -100,6 +100,9 @@ const TOOLBAR_CSS: &str = r#"
     transition: background 0.1s;
 }
 
+.dropdown-key, .dropdown-note { color: #a9a9a9; font-size: 12px; }
+.dropdown-note { padding: 10px; }
+.dropdown-item:disabled { color: #939393; }
 .dropdown-item:hover {
     background: rgba(255, 255, 255, 0.1);
 }
@@ -130,7 +133,7 @@ const TOOLBAR_CSS: &str = r#"
     display: flex;
     align-items: center;
     justify-content: center;
-    transition: all 0.15s;
+    transition: background 0.15s;
     font-size: 16px;  /* Icon styling moved here */
 }
 
@@ -140,9 +143,9 @@ const TOOLBAR_CSS: &str = r#"
 }
 
 .tool-button-selected {
-    background: rgba(100, 150, 255, 0.3);
+    background: #a9bf93;
     border: none;
-    color: white;
+    color: #161a13;
     width: 32px;
     height: 32px;
     border-radius: 4px;
@@ -165,7 +168,11 @@ const TOOLBAR_CSS: &str = r#"
     color: rgba(255, 255, 255, 0.7);
 }
 
-/* .icon class removed - icons styled directly on .tool-button */
+.material-progress {
+    white-space: nowrap;
+    font-size: 12px;
+    color: rgba(255, 255, 255, 0.8);
+}
 
 .stats {
     display: flex;
@@ -186,80 +193,27 @@ const TOOLBAR_CSS: &str = r#"
     z-index: 100;  /* Above normal content, below dropdowns (z-index: 200) */
 }
 
-/* Edit mode indicator */
-.edit-mode-indicator {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 12px;
-    background: rgba(255, 150, 50, 0.2);
-    border: 1px solid rgba(255, 150, 50, 0.4);
-    border-radius: 4px;
-    font-size: 12px;
-    color: rgba(255, 200, 150, 0.9);
-}
-
-.edit-mode-label {
-    font-weight: 600;
-}
-
-/* Selection mode buttons */
-.selection-mode-group {
-    display: flex;
-    gap: 2px;
-    background: rgba(0, 0, 0, 0.3);
-    padding: 2px;
-    border-radius: 4px;
-    margin-left: 8px;
-}
-
-.selection-mode-button {
-    background: transparent;
-    border: none;
-    color: rgba(255, 255, 255, 0.6);
-    padding: 4px 8px;
-    border-radius: 3px;
-    cursor: pointer;
-    font-size: 11px;
-    transition: all 0.15s;
-}
-
-.selection-mode-button:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: white;
-}
-
-.selection-mode-button-selected {
-    background: rgba(255, 150, 50, 0.3);
-    border: none;
-    color: white;
-    padding: 4px 8px;
-    border-radius: 3px;
-    cursor: pointer;
-    font-size: 11px;
-}
-
-.selection-count {
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.5);
-    margin-left: 8px;
+@media (max-width: 999px) {
+    .toolbar .title { display: none; }
+    .toolbar-left, .toolbar-right { gap: 5px; }
+    .nav-button { padding: 6px; }
 }
 "#;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct ToolbarProps {
-    pub render_stats: RenderStats,
     pub bridge: DioxusBridge,
     /// Menu state - controlled by parent for cross-component coordination
-    pub open_menu: Signal<Option<String>>,
-    /// Shared UI state from Bevy (edit mode, selection, etc.)
-    pub shared_state: SharedUiState,
+    pub open_menu: Signal<Option<Menu>>,
 }
 
 #[component]
 pub fn Toolbar(props: ToolbarProps) -> Element {
     let mut open_menu = props.open_menu;
-    let shared_state = props.shared_state.clone();
+    let shared_state = props.bridge.read();
+    let [done, total] = shared_state.materials;
+    let stats = shared_state.render_stats.filter(|[fps, _]| *fps > 0.);
+    let depth = shared_state.depth_view_enabled;
     let depth_view_reason = shared_state.depth_view_reason.clone().or_else(|| {
         (!shared_state.depth_view_available).then(|| "Depth view is unavailable.".to_string())
     });
@@ -273,22 +227,8 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
         bridge_for_reset.camera_reset();
     };
 
-    let in_mesh_edit = shared_state.edit_mode == EditMode::MeshEdit;
-
-    // Selection count text
-    let selection_count = if in_mesh_edit {
-        let total = shared_state.selected_vertex_count
-            + shared_state.selected_edge_count
-            + shared_state.selected_face_count;
-        if total > 0 {
-            format!("{} selected", total)
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
+    let prompts = use_context::<Prompts>();
+    let selected = open_menu();
     rsx! {
         style { {TOOLBAR_CSS} }
         // Backdrop to catch clicks outside menu
@@ -302,147 +242,55 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
             div { class: "toolbar-left",
                 h1 { class: "title", "Pentimento" }
                 nav { class: "nav",
-                    // File menu
-                    div { class: "menu-container",
-                        button {
-                            class: if open_menu() == Some("file".to_string()) { "nav-button active" } else { "nav-button" },
-                            onclick: move |_| {
-                                tracing::info!("File button clicked, current: {:?}", open_menu());
-                                if open_menu() == Some("file".to_string()) {
-                                    open_menu.set(None);
-                                } else {
-                                    open_menu.set(Some("file".to_string()));
-                                }
-                            },
-                            "File"
-                        }
-                        if open_menu() == Some("file".to_string()) {
-                            div {
-                                class: "dropdown",
-                                onclick: move |e| e.stop_propagation(),
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "New Project" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Open..." }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Save" }
-                                div { class: "dropdown-divider" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Export..." }
+                    for menu in Menu::ALL {
+                        div { class: "menu-container",
+                            button {
+                                class: if selected == Some(menu) { "nav-button active" } else { "nav-button" },
+                                aria_expanded: selected == Some(menu),
+                                aria_haspopup: "menu",
+                                onclick: {
+                                    let bridge = bridge.clone();
+                                    move |_| {
+                                        if selected == Some(menu) {
+                                            open_menu.set(None);
+                                        } else {
+                                            if menu == Menu::File {
+                                                bridge.send(UiToBevy::ProjectCommand(ProjectCommand::GetState));
+                                            }
+                                            open_menu.set(Some(menu));
+                                        }
+                                    }
+                                },
+                                {menu.title()}
                             }
-                        }
-                    }
-                    // Edit menu
-                    div { class: "menu-container",
-                        button {
-                            class: if open_menu() == Some("edit".to_string()) { "nav-button active" } else { "nav-button" },
-                            onclick: move |_| {
-                                tracing::info!("Edit button clicked, current: {:?}", open_menu());
-                                if open_menu() == Some("edit".to_string()) {
-                                    open_menu.set(None);
-                                } else {
-                                    open_menu.set(Some("edit".to_string()));
-                                }
-                            },
-                            "Edit"
-                        }
-                        if open_menu() == Some("edit".to_string()) {
-                            div {
-                                class: "dropdown",
-                                onclick: move |e| e.stop_propagation(),
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Undo" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Redo" }
-                                div { class: "dropdown-divider" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Cut" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Copy" }
-                                button { class: "dropdown-item", onclick: move |_| open_menu.set(None), "Paste" }
-                            }
-                        }
-                    }
-                    // View menu
-                    div { class: "menu-container",
-                        button {
-                            class: if open_menu() == Some("view".to_string()) { "nav-button active" } else { "nav-button" },
-                            onclick: move |_| {
-                                if open_menu() == Some("view".to_string()) {
-                                    open_menu.set(None);
-                                } else {
-                                    open_menu.set(Some("view".to_string()));
-                                }
-                            },
-                            "View"
-                        }
-                        if open_menu() == Some("view".to_string()) {
-                            div {
-                                class: "dropdown",
-                                onclick: move |e| e.stop_propagation(),
-                                button { class: "dropdown-item", onclick: { let bridge = bridge.clone(); move |_| { bridge.camera_zoom(2.0); open_menu.set(None); } }, "Zoom In" }
-                                button { class: "dropdown-item", onclick: { let bridge = bridge.clone(); move |_| { bridge.camera_zoom(-2.0); open_menu.set(None); } }, "Zoom Out" }
-                                button { class: "dropdown-item", onclick: { let bridge = bridge.clone(); move |_| { bridge.camera_frame(); open_menu.set(None); } }, "Frame Object" }
-                            }
-                        }
-                    }
-                }
-
-                // Edit mode indicator (show when not in object mode)
-                if in_mesh_edit {
-                    div { class: "edit-mode-indicator",
-                        span { class: "edit-mode-label", "Edit Mode" }
-
-                        // Selection mode buttons
-                        div { class: "selection-mode-group",
-                            if shared_state.mesh_selection_mode == MeshSelectionMode::Vertex {
-                                button {
-                                    class: "selection-mode-button-selected",
-                                    title: "Vertex Mode (1)",
-                                    "Vert"
-                                }
-                            } else {
-                                button {
-                                    class: "selection-mode-button",
-                                    title: "Vertex Mode (1)",
-                                    onclick: {
-                                        let bridge = bridge.clone();
-                                        move |_| bridge.set_mesh_selection_mode(MeshSelectionMode::Vertex)
-                                    },
-                                    "Vert"
+                            if selected == Some(menu) {
+                                div { class: "dropdown", role: "menu", aria_label: menu.title(),
+                                    for item in menu.items(&shared_state) {
+                                        if item.divider {
+                                            div { class: "dropdown-divider" }
+                                        }
+                                        button {
+                                            role: "menuitem", class: "dropdown-item", disabled: (!item.enabled).then_some(true),
+                                            onclick: {
+                                                let bridge = bridge.clone();
+                                                move |_| {
+                                                    if item.enabled {
+                                                        open_menu.set(None);
+                                                        prompts.run(&bridge, item.action);
+                                                    }
+                                                }
+                                            },
+                                            "{item.label}"
+                                            span { class: "dropdown-key", "{item.key}" }
+                                        }
+                                    }
+                                    if menu == Menu::File {
+                                        if let Some(note) = &shared_state.project.notice {
+                                            p { role: "status", class: "dropdown-note", "{note}" }
+                                        }
+                                    }
                                 }
                             }
-                            if shared_state.mesh_selection_mode == MeshSelectionMode::Edge {
-                                button {
-                                    class: "selection-mode-button-selected",
-                                    title: "Edge Mode (2)",
-                                    "Edge"
-                                }
-                            } else {
-                                button {
-                                    class: "selection-mode-button",
-                                    title: "Edge Mode (2)",
-                                    onclick: {
-                                        let bridge = bridge.clone();
-                                        move |_| bridge.set_mesh_selection_mode(MeshSelectionMode::Edge)
-                                    },
-                                    "Edge"
-                                }
-                            }
-                            if shared_state.mesh_selection_mode == MeshSelectionMode::Face {
-                                button {
-                                    class: "selection-mode-button-selected",
-                                    title: "Face Mode (3)",
-                                    "Face"
-                                }
-                            } else {
-                                button {
-                                    class: "selection-mode-button",
-                                    title: "Face Mode (3)",
-                                    onclick: {
-                                        let bridge = bridge.clone();
-                                        move |_| bridge.set_mesh_selection_mode(MeshSelectionMode::Face)
-                                    },
-                                    "Face"
-                                }
-                            }
-                        }
-
-                        // Selection count
-                        if !selection_count.is_empty() {
-                            span { class: "selection-count", "{selection_count}" }
                         }
                     }
                 }
@@ -450,12 +298,7 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
 
             div { class: "toolbar-center",
                 div { class: "tool-group",
-                    for (mode, label, title) in [
-                        (EditMode::None, "Object", "Select, move and add objects"),
-                        (EditMode::Paint, "Paint", "Paint on objects or a canvas (Shift+Tab)"),
-                        (EditMode::Sculpt, "Sculpt", "Shape the selected object (Ctrl+Tab)"),
-                        (EditMode::MeshEdit, "Edit mesh", "Edit the selected object (Tab)"),
-                    ] {
+                    for (mode, label, title) in MODES {
                         {
                             let bridge = props.bridge.clone();
                             rsx! {
@@ -472,17 +315,29 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
             }
 
             div { class: "toolbar-right",
+                if done < total {
+                    span {
+                        class: "material-progress",
+                        role: "progressbar",
+                        aria_label: "Working out materials",
+                        aria_valuemin: "0",
+                        aria_valuemax: "{total}",
+                        aria_valuenow: "{done}",
+                        title: "You can go on working. Pictures wait for the materials.",
+                        "Working out materials: {done} of {total}"
+                    }
+                }
                 // State changes only after a backend acknowledgement.
                 button {
                     class: if shared_state.depth_view_enabled { "tool-button-selected" } else { "tool-button" },
                     title: depth_view_title,
-                    disabled: !shared_state.depth_view_available,
+                    disabled: (!shared_state.depth_view_available).then_some(true),
                     aria_label: "Toggle depth view",
                     aria_pressed: shared_state.depth_view_enabled,
                     aria_describedby: "depth-view-status",
                     onclick: {
                         let bridge = bridge.clone();
-                        move |_| bridge.set_depth_view(!shared_state.depth_view_enabled)
+                        move |_| bridge.set_depth_view(!depth)
                     },
                     "D"
                 }
@@ -499,9 +354,9 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
                     "Reset Camera"
                 }
                 div { class: "stats",
-                    if props.render_stats.fps > 0.0 {
-                        span { class: "stat", "{props.render_stats.fps:.0} FPS" }
-                        span { class: "stat", "{props.render_stats.frame_time:.1}ms" }
+                    if let Some([fps, ms]) = stats {
+                        span { class: "stat", "{fps:.0} FPS" }
+                        span { class: "stat", "{ms:.1}ms" }
                     }
                 }
             }

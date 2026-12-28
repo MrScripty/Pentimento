@@ -5,15 +5,16 @@
 import { bridge } from './bridge';
 import { surface } from './object-surface.svelte';
 import { studio } from './studio.svelte';
-import type { LookCommand, LookState, SceneObjectCommand } from './types';
+import type { LookCommand, LookState, SceneObjectCommand, TimelineState } from './types';
 
 class Look {
-    /** Null until the renderer reports it. Browser builds never do. */
+    timeline = $state.raw<TimelineState | null>(null);
     state = $state.raw<LookState | null>(null);
 
     connect(): () => void {
         const stop = bridge.subscribe(message => {
             surface.receive(message);
+            if (message.type === 'TimelineChanged') this.timeline = message.data;
             if (message.type !== 'LookStateChanged') return;
             this.state = message.data;
             // A refused value makes its control show the accepted one again.

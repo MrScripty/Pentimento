@@ -36,7 +36,7 @@ export interface NodeInfo { kind: string; label: string; hint: string; group: st
 export interface MaskInfo { kind: string; label: string; hint: string; settings: Setting[] }
 export interface MaterialCatalog {
     groups: [string, string][]; nodes: NodeInfo[]; masks: MaskInfo[]; mask_shape: Setting[];
-    max_nodes: number; max_masks: number;
+    max_nodes: number | null; max_masks: number | null;
 }
 
 export interface GraphNode { id: number; kind: string; values?: Values; at: [number, number] }
@@ -84,15 +84,24 @@ export function withValue(values: Values | undefined, setting: Setting, value: P
     return next;
 }
 
-const freeId = (items: { id: number }[]) => items.reduce((most, item) => Math.max(most, item.id), 0) + 1;
+// Preserve positive u32 identities from imported projects. Allocate above
+// the high-water mark first, then fill holes if it has already reached u32::MAX.
+function* freeIds(items: { id: number }[]): Generator<number, undefined> {
+    const last = items.reduce((most, item) => Math.max(most, item.id), 0);
+    for (let id = last + 1; id <= 0xffff_ffff; id++) yield id;
+    const taken = new Set(items.map(item => item.id));
+    for (let id = 1; id <= last; id++) if (!taken.has(id)) yield id;
+    return undefined;
+}
 
 /** The Material node ends every graph: there is always exactly one. */
 export const isEnd = (catalog: MaterialCatalog, node: GraphNode) => nodeInfo(catalog, node.kind)?.group === 'Output';
 
 export function addNode(graph: MaterialGraph, catalog: MaterialCatalog, kind: string, at: [number, number]): { graph: MaterialGraph; id: number } | null {
     const info = nodeInfo(catalog, kind);
-    if (!info || info.group === 'Output' || graph.nodes.length >= catalog.max_nodes) return null;
-    const id = freeId(graph.nodes);
+    if (!info || info.group === 'Output' || (catalog.max_nodes !== null && graph.nodes.length >= catalog.max_nodes)) return null;
+    const id = freeIds(graph.nodes).next().value;
+    if (id === undefined) return null;
     return { graph: { ...graph, nodes: [...graph.nodes, { id, kind, at: round(at) }] }, id };
 }
 
@@ -177,9 +186,14 @@ export function copyNodes(graph: MaterialGraph, catalog: MaterialCatalog, ids: R
 }
 
 export function pasteNodes(graph: MaterialGraph, catalog: MaterialCatalog, copied: MaterialGraph, by: [number, number]): { graph: MaterialGraph; ids: Set<number> } | null {
-    if (!copied.nodes.length || graph.nodes.length + copied.nodes.length > catalog.max_nodes) return null;
-    const first = freeId(graph.nodes);
-    const renamed = new Map(copied.nodes.map((n, i) => [n.id, first + i]));
+    if (!copied.nodes.length || (catalog.max_nodes !== null && graph.nodes.length + copied.nodes.length > catalog.max_nodes)) return null;
+    const free = freeIds(graph.nodes);
+    const renamed = new Map<number, number>();
+    for (const node of copied.nodes) {
+        const id = free.next().value;
+        if (id === undefined || renamed.has(node.id)) return null;
+        renamed.set(node.id, id);
+    }
     const nodes = copied.nodes.map(n => ({ ...structuredClone(n), id: renamed.get(n.id)!, at: round([n.at[0] + by[0], n.at[1] + by[1]]) }));
     const links = copied.links.map(l => ({ ...l, from: renamed.get(l.from)!, to: renamed.get(l.to)! }));
     return { graph: { nodes: [...graph.nodes, ...nodes], links: [...graph.links, ...links] }, ids: new Set(nodes.map(n => n.id)) };
@@ -212,8 +226,9 @@ export function cuts(cut: [[number, number], [number, number]], from: [number, n
 // Mask stacks. The last mask of a stack is applied last and shown on top.
 
 export function addMask(stack: MaskStack, catalog: MaterialCatalog, kind: string, graph?: MaterialGraph): { stack: MaskStack; id: number } | null {
-    if (!maskInfo(catalog, kind) || stack.length >= catalog.max_masks) return null;
-    const id = freeId(stack);
+    if (!maskInfo(catalog, kind) || (catalog.max_masks !== null && stack.length >= catalog.max_masks)) return null;
+    const id = freeIds(stack).next().value;
+    if (id === undefined) return null;
     return { stack: [...stack, { id, kind, ...(graph ? { graph } : {}) }], id };
 }
 export function changeMask(stack: MaskStack, id: number, change: Partial<MaskLayer>): MaskStack {

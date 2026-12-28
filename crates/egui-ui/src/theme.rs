@@ -19,6 +19,7 @@ pub(crate) const TEXT: Color32 = Color32::from_rgb(0xe2, 0xe2, 0xe2);
 pub(crate) const STRONG: Color32 = Color32::WHITE;
 pub(crate) const MUTED: Color32 = Color32::from_rgb(0xa9, 0xa9, 0xa9);
 pub(crate) const TOOLTIP: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
+pub(crate) const MODE_GROUP: Color32 = Color32::from_gray(0x15);
 pub(crate) const TOOLBAR: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e);
 pub(crate) const ERROR: Color32 = Color32::from_rgb(0xff, 0xb0, 0xa8);
 

@@ -6,7 +6,8 @@
 use rust_embed::RustEmbed;
 
 #[derive(RustEmbed)]
-#[folder = "../../dist/ui"]
+#[cfg_attr(feature = "cef", folder = "../../dist/cef-ui")]
+#[cfg_attr(not(feature = "cef"), folder = "../../dist/ui")]
 #[prefix = "ui/"]
 pub struct UiAssets;
 
@@ -36,7 +37,13 @@ impl UiAssets {
             }
         };
 
-        // Get the CSS and JS assets to inline them
+        // Vite embeds CEF assets and hashes the exact script for the CSP.
+        // Changing its bytes here would invalidate that hash.
+        if cfg!(feature = "cef") {
+            return html;
+        }
+
+        // Legacy WebKit still loads the external assets here.
         let css = Self::get("ui/assets/index.css")
             .map(|f| String::from_utf8(f.data.to_vec()).unwrap_or_default())
             .unwrap_or_default();

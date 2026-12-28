@@ -2,17 +2,17 @@
 use crate::{
     asks::Asks,
     egui::{self, Ui},
-    file_dialog::FileDialog,
+    file_dialog,
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::ROW,
     widgets::{Alternative, Dropdown, Entry, Section, Slider, Tip, check, choice, wide_action},
 };
 use pentimento_frontend_core::{
     files::FileOperation,
-    look::{SHADE_QUALITIES, TONES, field_of_view, focal_length},
+    look::{BOUNCE_HINT, SHADE_QUALITIES, TONES, bounce_notice, field_of_view, focal_length},
     numbers::Range,
 };
-use pentimento_ipc::{LookCommand, LookState, UiToBevy};
+use pentimento_ipc::{BounceChange, LookCommand, LookState, Renderer, UiToBevy};
 
 pub(super) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
     Section::new("Camera").show(ui, |ui| {
@@ -84,7 +84,38 @@ pub(super) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
             asks.look(LookCommand::SetView(next));
         }
         corners(ui, look, asks);
+        bounce(ui,look,asks);
     });
+}
+
+fn bounce(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
+    let setting = look.bounce;
+    if let Some(enabled) = check(ui, "Bounced light", setting.enabled, BOUNCE_HINT) {
+        asks.look(LookCommand::AdjustBounce(BounceChange::Enabled(enabled)));
+    }
+    if look.bounce.enabled {
+        let resolution: fn(u32) -> BounceChange = BounceChange::Resolution;
+        for (label, value, min, max, change) in [
+            ("Grid resolution", setting.resolution, 4., 40., resolution),
+            ("Rays per probe", setting.rays, 8., 256., BounceChange::Rays),
+        ] {
+            if let Some(v) = Slider::new(label, value as f32, Range::new(min, max, 1.)).show(ui) {
+                asks.look(LookCommand::AdjustBounce(change(v.round() as u32)));
+            }
+        }
+        if let Some(v) = Slider::new(
+            "Bounce strength",
+            setting.strength,
+            Range::new(0., 4., 0.01),
+        )
+        .show(ui)
+        {
+            asks.look(LookCommand::AdjustBounce(BounceChange::Strength(v)));
+        }
+        if let Some(text) = bounce_notice(look.bounce_status) {
+            ui.label(text);
+        }
+    }
 }
 
 fn corners(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
@@ -143,6 +174,29 @@ pub(super) fn present(
                 asks.look(LookCommand::SetTurntable(Some(next)));
             }
         }
+        let mut output = look.render;
+        let methods = [
+            Alternative::new(Renderer::Viewport, "Viewport"),
+            Alternative::new(Renderer::PathTracer, "Path tracer"),
+        ];
+        if let Some(renderer) = choice(ui, "Renderer", Some(output.renderer), &methods) {
+            output.renderer = renderer;
+        }
+        if output.renderer == Renderer::PathTracer {
+            for (label, value, min, max, power) in [
+                ("Samples", &mut output.samples, 1., 1024., 3.),
+                ("Bounces", &mut output.bounces, 0., 32., 1.),
+                ("Seed", &mut output.seed, 0., 65535., 1.),
+            ] {
+                let range = Range::new(min, max, 1.).power(power);
+                if let Some(next) = Slider::new(label, *value as f32, range).show(ui) {
+                    *value = next.round() as u32;
+                }
+            }
+        }
+        if output != look.render {
+            asks.look(LookCommand::SetRender(output));
+        }
         let ready = state.project.available && !state.project.active;
         let label = if look.busy {
             "Making the picture…"
@@ -150,7 +204,7 @@ pub(super) fn present(
             "Save picture…"
         };
         if wide_action(ui, ready && !look.busy, label) {
-            FileDialog::ask(FileOperation::Render, state, runtime);
+            file_dialog::ask(FileOperation::Render, state, runtime);
         }
     });
 }

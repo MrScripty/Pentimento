@@ -2,7 +2,7 @@
 //! `PENTIMENTO_EGUI_EVIDENCE_DIR` names.
 use super::{layers::with_material, *};
 
-fn save(h: &mut Harness, name: &str, size: [f32; 2]) {
+pub(super) fn save(h: &mut Harness, name: &str, size: [f32; 2]) {
     let Ok(folder) = std::env::var("PENTIMENTO_EGUI_EVIDENCE_DIR") else {
         return;
     };

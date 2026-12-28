@@ -1,3 +1,4 @@
+import { browserHost } from './browser-files.ts';
 /**
  * IPC Bridge for communication between Svelte UI and Bevy backend
  *
@@ -6,7 +7,7 @@
  * - WASM modes (Tauri/Electron): Uses CustomEvents for WASM <-> JS communication
  */
 
-import type { BevyToUi, UiToBevy, EditMode, LayoutInfo, MeshEditCommand, ModelingCommand, PaintCommand, PaintedHeightCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse, LookCommand, LightingSettings, AmbientOcclusionSettings } from './types';
+import type { BevyToUi, UiToBevy, TimelineAction, EditMode, LayoutInfo, MeshEditCommand, ModelingCommand, PaintCommand, PaintedHeightCommand, SculptCommand, ProjectCommand, ModelCommand, FileUse, LookCommand, LightingSettings, AmbientOcclusionSettings } from './types';
 
 // Declare the IPC interface injected by Rust (native modes)
 declare global {
@@ -42,13 +43,6 @@ function parseBevyMessage(raw: unknown): BevyToUi | null {
     return candidate as BevyToUi;
 }
 
-/** Check if running in WASM mode (Tauri or Electron with Bevy WASM) */
-function isWasmMode(): boolean {
-    return '__TAURI__' in window ||
-           '__TAURI_INTERNALS__' in window ||
-           '__ELECTRON__' in window;
-}
-
 function getNativeIpc(): { postMessage: (msg: string) => void } | null {
     if (window.__PENTIMENTO_IPC__) {
         return window.__PENTIMENTO_IPC__;
@@ -74,7 +68,7 @@ class BevyBridge {
     private readonly previousNativeMessageReceiver: ((msg: string) => void) | undefined;
 
     constructor() {
-        this.wasmMode = isWasmMode();
+        this.wasmMode = browserHost();
 
         if (this.wasmMode) {
             // WASM mode (Tauri/Electron): Listen for CustomEvents from Bevy WASM
@@ -311,6 +305,10 @@ class BevyBridge {
 
     ambientOcclusion(settings: AmbientOcclusionSettings): void {
         this.send({ type: 'UpdateAmbientOcclusion', data: settings });
+    }
+
+    timeline(object: string, action: TimelineAction): void {
+        this.send({ type: 'Timeline', data: { object, action } });
     }
 
     lookCommand(command: LookCommand): void {

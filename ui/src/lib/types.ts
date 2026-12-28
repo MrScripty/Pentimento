@@ -35,9 +35,10 @@ export interface MaterialProgress { done: number; total: number }
 // Messages from Bevy to UI
 export type BevyToUi =
     | { type:'ProjectStateChanged';data:ProjectState }
-    | { type:'ProjectOperationFinished';data:{operation:'Save'|'Open'|'New'|'Import'|'Export';success:boolean;message:string} }
+    | { type:'ProjectOperationFinished';data:{operation:'Save'|'Open'|'New'|'Import'|'ImportAtSource'|'Export';success:boolean;message:string} }
     | { type: 'Initialize'; data: { scene_info: SceneInfo; settings: AppSettings } }
     | { type: 'SceneUpdated'; data: SceneInfo }
+    | { type: 'ObjectsChanged'; data: { generation: string; reset: boolean; updated: SceneObject[]; removed: string[]; selected_ids: string[] | null } }
     | { type: 'SelectionChanged'; data: { selected_ids: string[] } }
     | { type: 'MaterialUpdated'; data: { material_id: string; properties: MaterialProperties } }
     | { type: 'DiffusionProgress'; data: { task_id: string; progress: number; preview_available: boolean } }
@@ -69,10 +70,12 @@ export type BevyToUi =
     | { type: 'MaterialPictures'; data: { pictures: { key: string; image: string }[] } }
     | { type: 'LiveLayerChanged'; data: { layer: LiveLayerState | null } }
     | { type: 'NodePictures'; data: { layer_id: number; mask: number | null; pictures: { node: number; image: string }[] } }
-    | { type: 'SurfacePictures'; data: { pictures: { node: number; image: string }[] } }
+    | { type: 'SurfacePictures'; data: { owner?: string; pictures: { node: number; image: string }[] } }
     | { type: 'SavedBrushPresetsChanged'; data: SavedBrushPresetsState }
     | { type: 'ModelingStateChanged'; data: ModelingState }
     | { type: 'FileChosen'; data: FileChoice }
+    | { type: 'TimelineChanged'; data: TimelineState | null }
+    | { type: 'SequenceClips'; data: SequenceClips }
     | { type: 'LookStateChanged'; data: LookState }
     | { type: 'PaintedHeightChanged'; data: { object: PaintedHeightInfo | null } }
     | { type: 'DisplacedObjects'; data: { all: number; selected: number } }
@@ -92,6 +95,8 @@ export type UiToBevy =
     | { type: 'SetUiInputCapture'; data: { keyboard: boolean } }
     | { type: 'CameraCommand'; data: CameraCommand }
     | { type: 'ObjectCommand'; data: ObjectCommand }
+    | { type: 'WatchObjects'; data: { enabled: boolean } }
+    | { type: 'EditObjects'; data: { expected_generation: string; command: ObjectCommand } }
     | { type: 'MaterialCommand'; data: MaterialCommand }
     | { type: 'StartDiffusion'; data: DiffusionRequest }
     | { type: 'CancelDiffusion'; data: { task_id: string } }
@@ -112,6 +117,10 @@ export type UiToBevy =
     | { type: 'Modeling'; data: ModelingCommand }
     | { type: 'ModelCommand'; data: ModelCommand }
     | { type: 'ChooseFile'; data: { purpose: FileUse; current: string } }
+    | { type: 'GetSequenceClips'; data: { object: string } }
+    | { type: 'RenderSequence'; data: SequenceRequest }
+    | { type: 'CancelSequence' }
+    | { type: 'Timeline'; data: { object: string; action: TimelineAction } }
     | { type: 'LookCommand'; data: LookCommand }
     | { type: 'PaintedHeight'; data: PaintedHeightCommand };
 
@@ -128,6 +137,7 @@ export interface ProjectState {generation:string;path:string|null;available:bool
 // Models of other programs, and the file chooser of the desktop
 export type ModelCommand =
     | { Import: { path: string } }
+    | { ImportAtSource: { path: string } }
     | {
         Export: {
             path: string; selected_only: boolean; replace: boolean;
@@ -136,7 +146,7 @@ export type ModelCommand =
         };
     }
     | 'GetDisplaced';
-export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ExportModel' | 'OpenPanorama' | 'SavePicture' | 'OpenLightPicture';
+export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ImportModelAtSource' | 'ExportModel' | 'OpenPanorama' | 'SavePicture' | 'OpenLightPicture';
 export interface FileChoice {
     purpose: FileUse;
     /** Null if the user closed the chooser. */
@@ -209,6 +219,26 @@ export interface Surroundings {
     background_color: Rgb;
 }
 export type ToneMapping = 'Aces' | 'AgX' | 'Neutral' | 'Filmic' | 'Reinhard' | 'None';
+export interface BounceSettings {
+    enabled: boolean;
+    resolution: number;
+    rays: number;
+    strength: number;
+    seed: number;
+}
+
+export type BounceStatus = 'Off' | 'Baking' | 'Ready' | 'Unavailable' | 'Failed';
+
+export interface RenderProfile {
+    renderer: 'Viewport' | 'PathTracer';
+    width: number;
+    height: number;
+    transparent: boolean;
+    samples: number;
+    bounces: number;
+    seed: number;
+}
+
 export interface ViewSettings {
     exposure: number;
     tone: ToneMapping;
@@ -233,7 +263,10 @@ export interface ObjectMaterial {
 }
 export interface Turntable { lights: boolean; seconds: number }
 export interface PictureRequest { path: string; width: number; height: number; transparent: boolean; replace: boolean }
-export type SceneObjectCommand = 'Delete' | 'Duplicate' | 'Undo' | 'Redo';
+export type SceneObjectCommand = 'Delete' | 'Duplicate' | 'EditableCopy' | 'Undo' | 'Redo';
+export type BounceChange = {
+    [Field in keyof BounceSettings]: Pick<BounceSettings, Field>
+}[keyof BounceSettings];
 export type LookCommand =
     | 'GetState'
     | { AddLight: { kind: LightKind } }
@@ -244,18 +277,23 @@ export type LookCommand =
     | { LoadSurroundings: { path: string } }
     | { ShowGround: { visible: boolean } }
     | { SetView: ViewSettings }
+    | { SetRender: RenderProfile }
+    | { SetBounce: BounceSettings }
+    | { AdjustBounce: BounceChange }
     | { PickFocus: { active: boolean } }
     | { SetMaterial: ObjectMaterial }
     | { SetTurntable: Turntable | null }
     | { SavePicture: PictureRequest }
     | { Object: SceneObjectCommand }
     /** The nodes of the selected object's material. Null leaves its values as they are. */
-    | { SetSurface: { graph: MaterialGraph | null; edit: number } }
+    | { SetSurface: { owner?: string; graph: MaterialGraph | null; edit: number } }
     | { ShowSurface: { shown: boolean } }
     | { LoadLightPicture: { id: number; path: string } }
     | { SetMedium: Medium | null }
     | { StartMedium: MediumKind };
 export interface SelectedMaterial {
+    /** Session handle for editing the selected object across name changes. */
+    owner?: string;
     name: string;
     material: ObjectMaterial;
     /** Nodes that decide about color, roughness, metal and reflections, with the last edit they include. */
@@ -269,6 +307,9 @@ export interface LookState {
     panorama: string | null;
     ground: boolean;
     view: ViewSettings;
+    render: RenderProfile;
+    bounce: BounceSettings;
+    bounce_status: BounceStatus;
     sky: LightingSettings;
     ambient_occlusion: AmbientOcclusionSettings;
     /** Of the selected object, if there is exactly one. */
@@ -771,3 +812,66 @@ export interface PaintedHeightInfo {
 
 export type ColorSampleSource = 'VisibleLayers' | 'ActiveLayer';
 export interface PaintColorSamplingState { enabled: boolean; source: ColorSampleSource; active: boolean }
+
+
+type Triple = [number, number, number];
+export type AnimationTarget = { property: 'translation' | 'scale' | 'rotation'; bone: number } | { property: 'weights' };
+export type AnimationCurve = 'step' | 'linear' | 'cubic_spline' | null;
+export interface WeightBrush {
+    source: number; destination: number; center: Triple;
+    amount: number; radius: number; hardness: number;
+}
+export type WeightRegion =
+    | { kind: 'sphere'; center: Triple; radius: number; hardness?: number }
+    | { kind: 'vertices'; indices: number[] };
+export type AnimationEdit =
+    | { op: 'joint'; name: string; parent: number | null; position: Triple; radius: number }
+    | { op: 'transfer_weights'; source: number; destination: number; amount: number; region: WeightRegion }
+    | { op: 'shape'; name: string; center: Triple; radius: number; offset: Triple }
+    | { op: 'key'; clip: string; seconds: number; target: AnimationTarget; values: number[]; interpolation: AnimationCurve }
+    | { op: 'set_interpolation'; clip: string; target: AnimationTarget; interpolation: NonNullable<AnimationCurve> }
+    | { op: 'set_tangents'; clip: string; seconds: number; target: AnimationTarget; incoming: number[]; outgoing: number[] }
+    | { op: 'smooth_curve'; clip: string; target: AnimationTarget }
+    | { op: 'delete_key'; clip: string; seconds: number; target: AnimationTarget | null }
+    | { op: 'move_key' | 'copy_key'; clip: string; seconds: number; to_seconds: number; target?: AnimationTarget | null }
+    | { op: 'retime_clip'; clip: string; duration: number }
+    | { op: 'copy_clip'; clip: string; name: string }
+    | { op: 'rename_clip'; clip: string; name: string }
+    | { op: 'remove_clip'; clip: string }
+    | { op: 'freeze' };
+export interface SequenceClips {
+    generation: string;
+    object: string;
+    others: Array<{
+        id: string;
+        name: string;
+        current: string | null;
+        clips: Array<{ name: string; end: number }>;
+    }>;
+}
+export interface SequenceRequest {
+    additional?: Array<{ id: string; clip: string }>;
+    expected_generation: string;
+    object: string;
+    clip: string;
+    range: { start_seconds: number; fps: number; frames: number };
+    path: string;
+    profile: RenderProfile;
+}
+export type TimelineAction =
+    | { op: 'preview_weights'; brush: WeightBrush | null }
+    | { op: 'seek'; clip: string; seconds: number }
+    | { op: 'rest' | 'pause' }
+    | { op: 'play'; clip: string }
+    | { op: 'edit'; edit: AnimationEdit };
+export interface TimelineState {
+    weight_preview?: { brush: WeightBrush; vertices: number; affected: number;
+        mean_transfer: number; max_transfer: number };
+    object: string; unavailable: string | null;
+    bones: { name: string; parent: number | null; translation: Triple; rotation: [number, number, number, number]; scale: Triple }[];
+    shapes: { name: string; weight: number }[];
+    clips: { name: string; keys: number[];
+        tracks?: { target: AnimationTarget; interpolation: NonNullable<AnimationCurve>; keys: number[];
+            tangents?: { incoming: number[]; outgoing: number[] } }[] }[];
+    clip: string | null; seconds: number; playing: boolean; center: Triple; extent: Triple;
+}

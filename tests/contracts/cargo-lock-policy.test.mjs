@@ -5,16 +5,23 @@ import fs from 'node:fs';
 const read = (path) => fs.readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
 
 test('repository Cargo build and verification commands enforce the application lock', () => {
-    let checked = 0;
-    for (const path of ['launcher.sh', '.github/workflows/verify.yml']) {
-        for (const line of read(path).split('\n')) {
-            if (/\bcargo (build|test|check|rustc|clippy)\b/.test(line)) {
-                assert.match(line, /\bcargo (build|test|check|rustc|clippy) --locked\b/, `${path}: ${line.trim()}`);
-                checked += 1;
-            }
+    const files = (dir, pattern) => fs.readdirSync(new URL(`../../${dir}/`, import.meta.url))
+        .filter(file => pattern.test(file)).map(file => `${dir}/${file}`);
+    const paths = ['launcher.sh', ...files('scripts', /\.sh$/), ...files('.github/workflows', /\.ya?ml$/)];
+    const checked = new Set();
+    for (const path of paths) {
+        // Inspect the actual invocations even when a workflow delegates to a
+        // shared script. A flag passed to a binary after -- has no effect on Cargo.
+        const script = read(path).replace(/\\\r?\n/g, ' ');
+        for (const [command, action] of script.matchAll(/\bcargo\s+(?:\+\S+\s+)?(build|test|check|rustc|clippy|run|doc|metadata|tree|fetch|bench)\b[^\n|;&]*/g)) {
+            const options = command.split(/\s+--(?:\s|$)/, 1)[0];
+            assert.match(options, /\s--locked(?:\s|$)/, `${path}: ${command.trim()}`);
+            checked.add(action);
         }
     }
-    assert.ok(checked >= 20, 'inspect the expected repository command set');
+    for (const action of ['build', 'test', 'check', 'rustc', 'run', 'doc', 'metadata', 'tree']) {
+        assert.ok(checked.has(action), `no cargo ${action} invocations inspected`);
+    }
 });
 
 test('only the root application lock is exempted from the global lock ignore', () => {

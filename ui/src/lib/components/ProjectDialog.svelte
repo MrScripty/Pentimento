@@ -1,5 +1,7 @@
 <script lang="ts">
     import { onMount,tick } from 'svelte';
+    import { browserHost, browserRender, cancelBrowserRender } from '$lib/browser-files';
+    import { look } from '$lib/look.svelte';
     import { bridge } from '$lib/bridge';
     import { files, fileUses } from '$lib/files.svelte';
     import type { FileOperation } from '$lib/files.svelte';
@@ -13,9 +15,12 @@
         Surroundings: { title: 'Choose a panorama', action: 'Use', example: '/home/me/studio.hdr', about: 'Light the scene with a picture of real surroundings. It is a .hdr or .exr file, twice as wide as it is high, and becomes part of the project.' },
         LightPicture: { title: 'Choose a picture for the light', action: 'Use', example: '/home/me/leaves.png', about: 'The light shines through the picture, like a slide in a projector. It is a .png, .jpg, .webp, .tga or .bmp file and becomes part of the project.' },
         Render: { title: 'Save picture', action: 'Save', example: '/home/me/chair.png', about: 'Save what the camera sees, without handles and signs of lights. A .png file looks as it does here; an .exr file holds the light itself in 16-bit floating point, before the tone curve, for grading.' },
+        ImportAtSource: { title: 'Import at file coordinates', action: 'Import', example: '/home/me/part.glb', about: 'Keep the file’s scale, origins and placement so parts of an assembly line up. Objects can overlap.' },
         Export: { title: 'Export model', action: 'Export', example: '/home/me/chair.glb', about: 'Write objects as they look now. A .glb file holds everything; .obj is written with a material file and images beside it.' },
     };
     const sizes = [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160], [2048, 2048], [1080, 1350]];
+    const download = $derived(browserHost() && operation === 'Render');
+    let progress = $state(0);
     let text = $derived(texts[operation]);
     // Freeze the owner at confirmation creation; later state receipts cannot retarget it.
     let generation="";
@@ -33,8 +38,6 @@
     let width=$state(1920);
     let height=$state(1080);
     let transparent=$state(false);
-    /** A path whose replacement the user agreed to in the chooser. */
-    let agreed:string|null=null;
     let choosing=$state(false);
     let pending=$state(false);
     let error=$state<string|null>(null);
@@ -44,11 +47,15 @@
         const previous=document.activeElement;
         generation=project.generation;
         light=files.light;
+        if (operation === 'Render') {
+            if (look.state?.render) ({width, height, transparent} = look.state.render);
+            if (download) path = 'picture.png';
+        }
         if(operation==='Save'||operation==='Open')path=project.path ?? '';
         if(operation==='New')dialog.querySelector<HTMLButtonElement>('button')?.focus();else input?.focus();
         const unsubscribe=bridge.subscribe(message=>{
             if(message.type==='DisplacedObjects')displaced=message.data;
-            if(message.type==='ProjectOperationFinished' && message.data.operation===operation){
+            if(pending && message.type==='ProjectOperationFinished' && message.data.operation===operation){
                 pending=false;
                 if(message.data.success) onclose(); else error=message.data.message;
             }
@@ -60,8 +67,11 @@
                     void tick().then(()=>input?.focus());
                 }else if(message.data.path){
                     path=message.data.path;
-                    agreed=message.data.replace?path:null;
-                    send();
+                    if(path.trim()!==path){
+                        error='Choose a path without leading or trailing whitespace.';
+                        return;
+                    }
+                    send(message.data.replace);
                 }
             }
         });
@@ -87,16 +97,24 @@
         // The disabled button gives up the keyboard, and Escape has to reach the dialog.
         void tick().then(()=>{if(choosing)dialog.focus();});
     }
-    function send(){
+    // Chooser consent covers this submission only. A retry needs fresh consent.
+    function send(over=false){
         const file=path.trim();
         if(!ready || (operation!=='New' && !file))return;
         pending=true;error=null;
         void tick().then(()=>{if(pending)dialog.focus();});
-        const over=agreed===path;
+        if (download) {
+            progress = 0;
+            void browserRender(file, width, height, transparent, value => progress = value)
+                .then(onclose)
+                .catch(reason => { error = String(reason); pending = false; });
+            return;
+        }
         if(operation==='New')bridge.projectCommand({New:{expected_generation:generation,confirm_discard:true}});
         else if(operation==='Open')bridge.projectCommand({Open:{path:file}});
         else if(operation==='Save')bridge.projectCommand(over?{SaveOver:{path:file}}:{Save:{path:file}});
         else if(operation==='Import')bridge.modelCommand({Import:{path:file}});
+        else if(operation==='ImportAtSource')bridge.modelCommand({ImportAtSource:{path:file}});
         else if(operation==='Surroundings')bridge.lookCommand({LoadSurroundings:{path:file}});
         else if(operation==='LightPicture')bridge.lookCommand({LoadLightPicture:{id:light,path:file}});
         else if(operation==='Render')bridge.lookCommand({SavePicture:{path:file,width,height,transparent,replace:replace||over}});
@@ -108,9 +126,9 @@
         <h2 id="project-title">{text.title}</h2>
         <p>{text.about}</p>
         <form onsubmit={event=>{event.preventDefault();send();}}>
-            {#if operation!=='New'}<label for="project-path">Absolute local file path</label>
+            {#if operation!=='New'}<label for="project-path">{download ? 'Download name' : 'Absolute local file path'}</label>
             <div class="path"><input id="project-path" bind:this={input} bind:value={path} placeholder={text.example} required disabled={pending||choosing} />
-            {#if files.chooser}<button type="button" title="Choose the file in a window of the desktop" onclick={browse} disabled={!ready}>{choosing?'Choosing…':'Browse…'}</button>{/if}</div>{/if}
+            {#if files.chooser && !download}<button type="button" title="Choose the file in a window of the desktop" onclick={browse} disabled={!ready}>{choosing?'Choosing…':'Browse…'}</button>{/if}</div>{/if}
             {#if operation==='Export'}
                 <label class="option"><input type="checkbox" bind:checked={selectedOnly} disabled={pending} />Only selected objects</label>
                 {#if (selectedOnly?displaced.selected:displaced.all)>0}
@@ -124,12 +142,13 @@
                 <div class="size"><label>Width<input type="number" min="16" max="8192" step="1" required bind:value={width} disabled={pending} /></label><label>Height<input type="number" min="16" max="8192" step="1" required bind:value={height} disabled={pending} /></label></div>
                 <div class="sizes" role="group" aria-label="Usual sizes">{#each sizes as [w,h]}<button type="button" aria-pressed={width===w&&height===h} disabled={pending} onclick={()=>{width=w;height=h;}}>{w} × {h}</button>{/each}</div>
                 <label class="option"><input type="checkbox" bind:checked={transparent} disabled={pending} />Transparent background, without the ground</label>
-                <label class="option"><input type="checkbox" bind:checked={replace} disabled={pending} />Replace an existing file</label>
+                {#if !download}<label class="option"><input type="checkbox" bind:checked={replace} disabled={pending} />Replace an existing file</label>{/if}
+                {#if download && pending}<p class="progress" role="status">Rendering on this device {Math.floor(100 * progress)}%</p>{/if}
             {/if}
             {#if pending && project.notice}<p role="status" class="progress">{project.notice}</p>{/if}
             {#if error}<p role="alert" class="error">{error}</p>{/if}
             <div class="actions">
-                <button type="button" onclick={onclose} disabled={pending}>Cancel</button>
+                <button type="button" onclick={() => pending && download ? cancelBrowserRender() : onclose()} disabled={pending && !download}>Cancel</button>
                 <button type="submit" disabled={!ready || (operation!=='New' && !path.trim())}>{pending ? 'Working…' : text.action}</button>
             </div>
         </form>

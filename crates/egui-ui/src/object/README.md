@@ -1,13 +1,15 @@
 # crates/egui-ui/src/object
 
 ## Purpose
-The dock of object mode: the selected material, lights, surroundings, water and haze,
-camera and presentation.
+The Object dock lets artists arrange and animate objects, edit materials and
+lights, set up the environment and use the camera.
 
 ## Contents
 | File/Folder | Description |
 |-------------|-------------|
 | `mod.rs` | The order of the sections, and the turntable that is set before it runs. |
+| `browser.rs` | Search, selection and visibility, with a virtualized list and a local transform draft. |
+| `timeline.rs`, `timeline/` | Rig and shape keys, clip selection, key timing, playback and the frame export dialog for the selected object. |
 | `material.rs` | Material of the one selected object. |
 | `lights.rs` | List of lights, and all settings of the selected one. |
 | `surroundings.rs` | Sky, studio light or a panorama, and the ground. |
@@ -22,9 +24,15 @@ The look of a scene is one report with many settings that depend on each other.
 - Several interfaces and the scene itself may change the look at any time.
 
 ## Decision
-Each section copies its part of `LookState`, lets the controls change the copy, and
+Each lighting section copies its part of `LookState`, lets the controls change the copy, and
 sends it whole when it differs. Units, words and ranges come from
 `frontend_core::look`.
+
+Opening Objects subscribes to scene changes. Closing it releases the list.
+The search index changes only when names, IDs or the query change.
+A draft belongs to the selected object in one document generation. Scene
+updates replace the draft when its original transform changes. Apply sends
+one command for the engine to validate and record in history.
 
 ## Alternatives Rejected
 - A command for each field: the contract has whole parts, which also keeps related values together.

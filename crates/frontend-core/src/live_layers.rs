@@ -6,7 +6,7 @@
 //! are numbered, and reports from before the last one are left out. A report with its
 //! number is the last word, also when the renderer refused the edit.
 use crate::material_graph::{Catalog, MaskStack, MaterialGraph};
-use crate::pictures::{read_picture, Picture};
+use crate::pictures::{Picture, read_picture};
 use pentimento_ipc::{
     BevyToUi, LiveLayerCommand, LiveLayerState, MaterialInfo, PaintCommand, UvLayerCommand,
 };
@@ -328,9 +328,11 @@ mod tests {
         layers.set_graph(edited.clone(), None, 0.0);
         assert_eq!(*layers.graph().unwrap(), edited);
         assert!(layers.layer(3, 7).unwrap().working);
-        let [LiveLayerCommand::SetGraph {
-            edit: 1, run: 0, ..
-        }] = sent(&mut layers)[..]
+        let [
+            LiveLayerCommand::SetGraph {
+                edit: 1, run: 0, ..
+            },
+        ] = sent(&mut layers)[..]
         else {
             panic!("one numbered edit is sent");
         };
@@ -426,6 +428,7 @@ mod tests {
         let picture = Picture {
             size: [1, 1],
             rgba: [0; 4].into(),
+            address: "".into(),
         };
         layers.pictures.insert(1, picture);
         let empty = |layer_id| BevyToUi::NodePictures {

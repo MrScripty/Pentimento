@@ -7,6 +7,7 @@
     import CameraSection from './studio/CameraSection.svelte';
     import GraphPane from './studio/GraphPane.svelte';
     import HeightSection from './studio/HeightSection.svelte';
+    import TimelineSection from './studio/TimelineSection.svelte';
     import LightsSection from './studio/LightsSection.svelte';
     import MaterialSection from './studio/MaterialSection.svelte';
     import MediumSection from './studio/MediumSection.svelte';
@@ -20,13 +21,14 @@
 <aside class="dock interactive object" data-ui-region="dock" aria-label="Scene controls">
     {#if look.state}<MaterialSection />{/if}
     <HeightSection />
+    {#if look.timeline}{#key look.timeline.object}<TimelineSection current={look.timeline} />{/key}{/if}
     {#if look.state}<LightsSection />{/if}
     <SurroundingsSection />
     {#if look.state}<MediumSection />{/if}
     <CameraSection />
 </aside>
 {#if surface.open && surface.graph && live.catalog}
-    <GraphPane wide title={`Material of ${surface.object}`} subject={surface.object} catalog={live.catalog} graph={surface.graph} pictures={surface.pictures}
+    <GraphPane wide title={`Material of ${surface.object}`} subject={surface.owner ?? surface.object} catalog={live.catalog} graph={surface.graph} pictures={surface.pictures}
         onchange={graph => surface.set(graph)} onundo={() => objectsWith('Undo')} onredo={() => objectsWith('Redo')} onclose={() => surface.close()} />
 {/if}
 </div>

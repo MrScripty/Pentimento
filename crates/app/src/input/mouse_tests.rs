@@ -763,7 +763,7 @@ fn native_paint_fixture() -> (App, Entity) {
     app.world_mut().spawn((
         Camera {
             computed: ComputedCameraValues {
-                clip_from_view: Mat4::perspective_infinite_reverse_rh(
+                clip_from_view: bevy::math::proj::perspective_infinite_reverse(
                     std::f32::consts::FRAC_PI_4,
                     1.,
                     0.1,
@@ -859,6 +859,7 @@ fn history_key(window: Entity, key_code: KeyCode, pressed: bool) -> WindowEvent 
         logical_key: match key_code {
             KeyCode::ControlLeft => Key::Control,
             KeyCode::ShiftLeft => Key::Shift,
+            KeyCode::KeyS => Key::Character("s".into()),
             _ => Key::Character("z".into()),
         },
         state: if pressed {
@@ -1918,4 +1919,40 @@ fn native_paint_history_before_color_sample_reads_the_restored_canvas() {
     );
     native_batch(&mut app, &[]);
     assert_native_paint_complete(&app, 1);
+}
+
+#[test]
+fn save_after_a_dialog_closes_in_the_same_batch_starts_with_fresh_modifiers() {
+    let (mut app, window, recorded) = fixture();
+    let focus =
+        |focused| WindowEvent::WindowFocused(bevy::window::WindowFocused { window, focused });
+    let key = |code, pressed| history_key(window, code, pressed);
+    native_batch(
+        &mut app,
+        &[
+            key(KeyCode::ShiftLeft, true),
+            text(window, "old"),
+            focus(false),
+            WindowEvent::KeyboardFocusLost(bevy::input::keyboard::KeyboardFocusLost),
+            text(window, "outside"),
+            focus(true),
+            key(KeyCode::ControlLeft, true),
+            key(KeyCode::KeyS, true),
+            key(KeyCode::KeyS, false),
+            key(KeyCode::ControlLeft, false),
+        ],
+    );
+    let trace = recorded.borrow();
+    let keys: Vec<_> = trace
+        .iter()
+        .filter_map(|event| match event {
+            Recorded::Keyboard(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 4, "{keys:?}");
+    assert_eq!(keys[1].code, "KeyS");
+    assert!(keys[1].pressed && keys[1].modifiers.ctrl);
+    assert!(keys.iter().all(|k| !k.modifiers.shift));
+    assert!(!keys[3].modifiers.ctrl);
 }

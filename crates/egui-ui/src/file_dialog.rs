@@ -7,120 +7,23 @@ use crate::{
     theme::{self, ERROR, MUTED, STRONG},
     widgets::{check, hint, name_field, toggle_action},
 };
-use pentimento_frontend_core::files::{
-    DisplacedObjects, FileOperation, FileOptions, PICTURE_SIDE, PICTURE_SIZES, SHAPES,
-};
-use pentimento_ipc::{ModelCommand, UiToBevy};
+use pentimento_frontend_core::file_dialog::FileDialog;
+use pentimento_frontend_core::files::{FileOperation, PICTURE_SIDE, PICTURE_SIZES, SHAPES};
 
-const NO_CHOOSER: &str = "This desktop offers no file chooser. Type the path instead.";
+use crate::companions;
 
-#[derive(Debug, Clone)]
-pub(crate) struct FileDialog {
-    operation: FileOperation,
-    /// The project that the user is asked about; later ones are not discarded.
-    generation: String,
-    path: String,
-    options: FileOptions,
-    /// A path whose replacement the user agreed to in the chooser.
-    agreed: Option<String>,
-    /// Number of the last receipt before the command that is being worked on.
-    pending: Option<u64>,
-    /// Number of the last answer of the chooser before it was opened.
-    choosing: Option<u64>,
-    error: Option<String>,
-    /// Gives the keyboard to the first control.
-    start: bool,
-    /// Whether the renderer still has to be asked what there is to choose.
-    unasked: bool,
+pub(crate) fn ask(operation: FileOperation, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime) {
+    if runtime.file_dialog.is_none() {
+        runtime.file_dialog = FileDialog::new(operation, state);
+    }
 }
 
-impl FileDialog {
-    /// Opens the dialog unless other file work is under way.
-    pub(crate) fn ask(
-        operation: FileOperation,
-        state: &EguiUiSnapshot,
-        runtime: &mut EguiUiRuntime,
-    ) {
-        if !state.project.available || state.project.active || runtime.file_dialog.is_some() {
-            return;
-        }
-        let known = matches!(operation, FileOperation::Save | FileOperation::Open);
-        let path = state.project.path.clone().filter(|_| known);
-        runtime.file_dialog = Some(Self {
-            operation,
-            generation: state.project.generation.clone(),
-            path: path.unwrap_or_default(),
-            options: FileOptions::default(),
-            agreed: None,
-            pending: None,
-            choosing: None,
-            error: None,
-            start: true,
-            unasked: operation == FileOperation::Export,
-        });
-    }
-
-    /// Opens the dialog for a picture that a light shines through.
-    pub(crate) fn ask_picture_of(light: u32, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime) {
-        let open = runtime.file_dialog.is_some();
-        Self::ask(FileOperation::LightPicture, state, runtime);
-        if let Some(dialog) = runtime.file_dialog.as_mut().filter(|_| !open) {
-            dialog.options.light = light;
-        }
-    }
-
-    fn ready(&self, state: &EguiUiSnapshot) -> bool {
-        let idle = self.pending.is_none() && self.choosing.is_none();
-        idle && state.project.available && !state.project.active
-    }
-    fn complete(&self) -> bool {
-        self.operation == FileOperation::New || !self.path.trim().is_empty()
-    }
-    fn send(&mut self, state: &EguiUiSnapshot, asks: &mut Asks) {
-        if !self.ready(state) || !self.complete() {
-            return;
-        }
-        self.pending = Some(self.last_receipt(state));
-        self.error = None;
-        let agreed = self.agreed.as_ref() == Some(&self.path);
-        asks.send(
-            self.operation
-                .command(&self.path, &self.generation, &self.options, agreed),
-        );
-    }
-    fn last_receipt(&self, state: &EguiUiSnapshot) -> u64 {
-        let receipt = state.project_receipts.get(&self.operation);
-        receipt.map_or(0, |r| r.sequence)
-    }
-
-    /// Takes the answers of the renderer. Gives whether the work is done.
-    fn answers(&mut self, state: &EguiUiSnapshot, no_chooser: &mut bool, asks: &mut Asks) -> bool {
-        if let Some(before) = self.pending
-            && let Some(receipt) = state.project_receipts.get(&self.operation)
-            && receipt.sequence > before
-        {
-            if receipt.success {
-                return true;
-            }
-            self.pending = None;
-            self.error = Some(receipt.message.clone());
-        }
-        if let (Some(before), Some((number, choice))) = (self.choosing, &state.file_choice)
-            && *number > before
-            && Some(choice.purpose) == self.operation.chooser()
-        {
-            self.choosing = None;
-            if !choice.available {
-                *no_chooser = true;
-                self.error = Some(NO_CHOOSER.into());
-                self.start = true;
-            } else if let Some(path) = &choice.path {
-                self.path = path.clone();
-                self.agreed = choice.replace.then(|| path.clone());
-                self.send(state, asks);
-            }
-        }
-        false
+pub(crate) fn ask_picture_of(light: u32, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime) {
+    if runtime.file_dialog.is_none()
+        && let Some(mut dialog) = FileDialog::new(FileOperation::LightPicture, state)
+    {
+        dialog.options.light = light;
+        runtime.file_dialog = Some(dialog);
     }
 }
 
@@ -133,10 +36,9 @@ pub(crate) fn show(
     let Some(dialog) = runtime.file_dialog.as_mut() else {
         return;
     };
-    if std::mem::take(&mut dialog.unasked) {
-        asks.send(UiToBevy::ModelCommand(ModelCommand::GetDisplaced));
-    }
-    let mut close = dialog.answers(state, &mut runtime.no_file_chooser, asks);
+    let mut close = dialog.answers(state, &mut runtime.no_file_chooser, |message| {
+        asks.send(message)
+    });
     let window = ctx.content_rect();
     let frame = egui::Frame::window(&ctx.global_style())
         .fill(theme::PANEL)
@@ -153,7 +55,7 @@ pub(crate) fn show(
                     close |= contents(ui, dialog, state, !runtime.no_file_chooser, asks)
                 });
         });
-    let working = dialog.pending.is_some();
+    let working = dialog.working();
     close |= !working && ctx.input(|i| i.key_pressed(Key::Escape));
     if close {
         runtime.file_dialog = None;
@@ -168,24 +70,34 @@ fn contents(
     chooser: bool,
     asks: &mut Asks,
 ) -> bool {
-    let words = dialog.operation.words();
-    let working = dialog.pending.is_some();
+    let sequence = dialog.options.sequence.is_some();
+    let words = if sequence {
+        pentimento_frontend_core::files::FileWords {
+            title: "Render animation",
+            about: "The CPU path tracer saves a numbered sequence. A name like lift.png writes lift-000001.png and onward. Choose .exr for linear light.",
+            example: "/home/me/lift.png",
+            action: "Render frames",
+        }
+    } else {
+        dialog.operation.words()
+    };
+    let working = dialog.working();
     let mut send = false;
     let start = std::mem::take(&mut dialog.start);
     ui.spacing_mut().item_spacing.y = 10.0;
     ui.label(egui::RichText::new(words.title).size(20.0).color(STRONG));
     ui.label(words.about);
-    if let Some(purpose) = dialog.operation.chooser() {
+    if dialog.operation.chooser().is_some() {
         ui.label("Absolute local file path");
         ui.horizontal(|ui| {
             let room = if chooser { 93.0 } else { 0.0 };
             let id = ui.make_persistent_id("path");
+            let free = !working && !dialog.choosing();
             let field = egui::TextEdit::singleline(&mut dialog.path)
                 .id(id)
                 .hint_text(words.example)
                 .margin(egui::Margin::symmetric(8, 7))
                 .desired_width(ui.available_width() - room);
-            let free = !working && dialog.choosing.is_none();
             let response = ui.add_enabled(free, field);
             name_field(ui, id, "Absolute local file path");
             if start {
@@ -193,7 +105,7 @@ fn contents(
             }
             send |= response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if chooser {
-                let label = if dialog.choosing.is_some() {
+                let label = if dialog.choosing() {
                     "Choosing…"
                 } else {
                     "Browse…"
@@ -201,16 +113,15 @@ fn contents(
                 let button = egui::Button::new(label).min_size(egui::vec2(88.0, 30.0));
                 let browse = ui.add_enabled(dialog.ready(state), button);
                 let browse = browse.on_hover_text("Choose the file in a window of the desktop");
-                if browse.clicked() {
-                    dialog.choosing = Some(state.file_choice.as_ref().map_or(0, |c| c.0));
-                    dialog.error = None;
-                    let current = dialog.path.clone();
-                    asks.send(UiToBevy::ChooseFile { purpose, current });
+                if browse.clicked()
+                    && let Some(command) = dialog.browse(state)
+                {
+                    asks.send(command);
                 }
             }
         });
     }
-    ui.add_enabled_ui(!working, |ui| options(ui, dialog, state.displaced));
+    ui.add_enabled_ui(!working, |ui| options(ui, dialog, state));
     if let Some(notice) = state.project.notice.as_ref().filter(|_| working) {
         ui.colored_label(MUTED, notice);
     }
@@ -228,19 +139,29 @@ fn contents(
         let go = egui::Button::new(label).min_size(size);
         let go = ui.add_enabled(ready, go).clicked();
         send |= go;
-        let cancel = ui.add_enabled(!working, egui::Button::new("Cancel").min_size(size));
+        let stop = working && sequence;
+        let label = if stop { "Stop rendering" } else { "Cancel" };
+        let cancel = ui.add_enabled(!working || stop, egui::Button::new(label).min_size(size));
         if start && dialog.operation == FileOperation::New {
             cancel.request_focus();
         }
-        close = cancel.clicked();
+        if cancel.clicked() {
+            if stop {
+                asks.send(pentimento_ipc::UiToBevy::CancelSequence);
+            } else {
+                close = true;
+            }
+        }
     });
     if send {
-        dialog.send(state, asks);
+        dialog.send(state, |message| asks.send(message));
     }
     close
 }
 
-fn options(ui: &mut Ui, dialog: &mut FileDialog, displaced: DisplacedObjects) {
+fn options(ui: &mut Ui, dialog: &mut FileDialog, state: &EguiUiSnapshot) {
+    let displaced = state.displaced;
+    let actors = dialog.other_actors(state);
     let options = &mut dialog.options;
     let set = |ui: &mut Ui, label, on: &mut bool| {
         *on = check(ui, label, *on, "").unwrap_or(*on);
@@ -266,7 +187,10 @@ fn options(ui: &mut Ui, dialog: &mut FileDialog, displaced: DisplacedObjects) {
         }
         FileOperation::Render => {
             ui.spacing_mut().interact_size.y = 30.0;
-            ui.horizontal(|ui| {
+            if let Some(sequence) = &mut options.sequence {
+                frames(ui, sequence, actors);
+            }
+            ui.horizontal_wrapped(|ui| {
                 for (side, name) in ["Width", "Height"].into_iter().enumerate() {
                     ui.label(name);
                     let value = &mut options.size[side];
@@ -287,8 +211,90 @@ fn options(ui: &mut Ui, dialog: &mut FileDialog, displaced: DisplacedObjects) {
             });
             let ground = "Transparent background, without the ground";
             set(ui, ground, &mut options.transparent);
-            set(ui, "Replace an existing file", &mut options.replace);
+            if options.sequence.is_none() {
+                set(ui, "Replace an existing file", &mut options.replace);
+            }
         }
         _ => {}
     }
+}
+
+fn frames(
+    ui: &mut Ui,
+    sequence: &mut pentimento_frontend_core::files::SequenceOptions,
+    actors: &[pentimento_ipc::AnimatedObject],
+) {
+    ui.label(
+        egui::RichText::new(format!("{}  ·  {:.3} s", sequence.clip, sequence.end)).color(STRONG),
+    );
+    if !actors.is_empty()
+        && companions::render(ui, &mut sequence.additional, actors)
+        && sequence.follow_last_key
+    {
+        sequence.range.frames = sequence.through_end();
+    }
+    let field = |ui: &mut Ui, name: &str, value: egui::DragValue<'_>| {
+        ui.label(name);
+        let r = ui.add_sized([85., 30.], value.update_while_editing(false));
+        name_field(ui, r.id, name);
+        r.changed()
+    };
+    ui.horizontal_wrapped(|ui| {
+        let start = field(
+            ui,
+            "Start (s)",
+            egui::DragValue::new(&mut sequence.range.start_seconds)
+                .range(0.0..=f32::MAX as f64)
+                .speed(0.01)
+                .max_decimals(6),
+        );
+        let fps = field(
+            ui,
+            "FPS",
+            egui::DragValue::new(&mut sequence.range.fps)
+                .range(f64::MIN_POSITIVE..=f64::MAX)
+                .speed(0.1)
+                .max_decimals(6),
+        );
+        if sequence.follow_last_key && (start || fps) {
+            sequence.range.frames = sequence.through_end();
+        }
+        if field(
+            ui,
+            "Frames",
+            egui::DragValue::new(&mut sequence.range.frames).range(1..=u32::MAX),
+        ) {
+            sequence.follow_last_key = false;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Through last key")
+            .on_hover_text(
+                "Keep the frame count in sync with clip lengths, start time and frame rate",
+            )
+            .clicked()
+        {
+            sequence.follow_last_key = true;
+            sequence.range.frames = sequence.through_end();
+        }
+        match sequence.range.validate() {
+            Ok(()) => {
+                let last = sequence.range.time_at(sequence.range.frames - 1);
+                ui.colored_label(MUTED, format!("Last sample at {last:.3} s"));
+            }
+            Err(message) => {
+                ui.colored_label(ERROR, message);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        field(
+            ui,
+            "Samples",
+            egui::DragValue::new(&mut sequence.samples).range(1..=u32::MAX),
+        );
+        field(ui, "Bounces", egui::DragValue::new(&mut sequence.bounces));
+        field(ui, "Seed", egui::DragValue::new(&mut sequence.seed));
+    });
 }

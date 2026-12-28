@@ -7,6 +7,13 @@
 pub type Hsv = [f32; 3];
 pub type Rgb = [f32; 3];
 
+/// Built-in color swatches, left to right.
+pub const PALETTE: [&str; 18] = [
+    "#f4e3c1", "#d9a441", "#c8692e", "#a63a24", "#6e2b1f", "#8f2f58", "#4b3a86", "#24569c",
+    "#1f8a9c", "#2f7d4f", "#8a9a3b", "#5b4630", "#ffffff", "#c6c6c6", "#8e8e8e", "#5a5a5a",
+    "#2c2c2c", "#000000",
+];
+
 pub fn to_srgb(linear: Rgb) -> Rgb {
     linear.map(|v| {
         let v = v.clamp(0.0, 1.0);
@@ -79,6 +86,48 @@ pub fn hsv_after(before: Hsv, color: Rgb) -> Hsv {
     [hue, saturation, next[2]]
 }
 
+/// The hue strip and the two-dimensional field above it. A point is a
+/// fraction of the field measured from its top left corner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ColorField {
+    Hue,
+    SaturationBrightness,
+}
+
+impl ColorField {
+    pub fn pick(self, [h, s, v]: Hsv, [x, y]: [f32; 2]) -> Hsv {
+        let [x, y] = [x, y].map(|v| v.clamp(0., 1.));
+        match self {
+            Self::Hue => [(x * 360.).min(359.9), s, v],
+            Self::SaturationBrightness => [h, x, 1. - y],
+        }
+    }
+
+    /// Arrow keys adjust degrees or percentage points. Up increases brightness.
+    pub fn nudge(self, [h, s, v]: Hsv, [right, up]: [f32; 2]) -> Hsv {
+        match self {
+            Self::Hue => [(h + right + up).rem_euclid(360.), s, v],
+            Self::SaturationBrightness => [
+                h,
+                (s + right * 0.01).clamp(0., 1.),
+                (v + up * 0.01).clamp(0., 1.),
+            ],
+        }
+    }
+}
+
+/// The paint command takes opaque linear RGB. The palette and typed hex take sRGB.
+pub fn opaque_paint(srgb: Rgb) -> pentimento_ipc::PaintCommand {
+    let [r, g, b] = to_linear(srgb);
+    pentimento_ipc::PaintCommand::SetBrushColor {
+        color: [r, g, b, 1.],
+    }
+}
+
+pub fn mask_brightness([r, g, b, _]: [f32; 4]) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// Colors used lately, newest first, as hex.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RecentColors(Vec<String>);
@@ -101,6 +150,24 @@ impl RecentColors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paint_fields_agree_on_coordinates_keys_and_color_space() {
+        let start = [60., 0.5, 0.5];
+        let hue = ColorField::Hue;
+        let sv = ColorField::SaturationBrightness;
+        assert_eq!(hue.pick(start, [0.5, 0.3]), [180., 0.5, 0.5]);
+        assert_eq!(hue.nudge(start, [-60., -1.]), [359., 0.5, 0.5]);
+        assert_eq!(sv.pick(start, [1.3, 0.25]), [60., 1., 0.75]);
+        assert_eq!(sv.nudge(start, [-50., 10.]), [60., 0., 0.6]);
+        let pentimento_ipc::PaintCommand::SetBrushColor { color } =
+            opaque_paint(parse_hex("#808080").unwrap())
+        else {
+            unreachable!()
+        };
+        assert_eq!(color[3], 1.0);
+        assert!((mask_brightness(color) - 0.21586).abs() < 1e-5);
+    }
 
     #[test]
     fn hex_is_read_in_its_usual_spellings_only() {

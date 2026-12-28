@@ -7,13 +7,35 @@ Native window RGB readback is compared before/after strokes and written as JPEG
 quality 85. JSON result markers, engine stroke-start logs, screenshots, source
 commit and environment information are retained outside the repository.
 
-The bounded `native-cef-qualification` hosted job installs official Ubuntu
-packages, uses the checked npm lockfile, builds only CEF and its helper through
-the launcher, and runs under Xvfb with Mesa's software Vulkan driver. The job
-retains its generated Cargo.lock for exact dependency reproduction; Rust's lock
-policy is unchanged. Unconditional WebKitGTK dependencies require the development
-package even when selecting CEF. The old separately version-pinned setup-cef.sh
-is not used: cef-dll-sys selects the runtime matching its Rust binding.
+The hosted job builds the host and helper together and runs the existing
+binary under Xvfb with Mesa software Vulkan. Set
+`PENTIMENTO_CEF_PREBUILT=1` after a local `./launcher.sh --build --frontend cef`
+to test that exact executable. Otherwise the test builds before launching.
+
+## Runtime verification
+
+The launcher checks the adjacent archive identity against the single CEF
+binding in Cargo.lock and verifies 231 SHA-256 hashes in the
+[runtime manifest](../../scripts/cef-runtime-linux64.json). These include
+the shared libraries, sandbox helper, runtime data, credits and translations.
+On a binding update, compare the archive name and published SHA-1 to the
+[CEF builds index](https://cef-builds.spotifycdn.com/index.html) and obtain the
+archive through the reviewed distributor. Generate the candidate manifest
+with Python 3.11 or newer and review it alongside the lock change.
+
+```sh
+python3 scripts/cef-manifest.py "$CEF_ARCHIVE" > scripts/cef-runtime-linux64.json
+node scripts/cef-runtime.mjs target/debug Cargo.lock
+node --test tests/ui/cef-*.test.mjs
+```
+
+The test asks Chromium for renderer process IDs. It checks each belongs to
+the current app, has a nested PID namespace, zero effective capabilities,
+no new privileges and an additional seccomp filter compared with the host.
+It rejects sandbox bypass flags. See
+[Chromium’s Linux sandbox](https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/linux/README.md).
+These checks cover renderers on this Linux host. They do not measure hardware
+graphics performance or verify a different operating system.
 
 CEF's existing `--remote-debugging-port=0` option is enabled only on the test
 process. The port is ephemeral and loopback bindings are verified with `ss`
@@ -24,7 +46,7 @@ by default and no security flags are weakened by the harness.
 References checked for this path:
 - [Official CEF binary distribution documentation](https://chromiumembedded.github.io/cef/general_usage#using-a-binary-distribution) links the Spotify CEF build CDN used by download-cef.
 - [Chromium remote debugging socket implementation](https://github.com/chromium/chromium/blob/main/chrome/browser/devtools/remote_debugging_server.cc) binds 127.0.0.1 or ::1.
-- The installed cef-dll-sys 143.7.1 binding documents port zero as ephemeral.
+- The local CEF 154.0.34 run verified an ephemeral listener bound to loopback.
 
 The test covers startup/bootstrap, actual Grab selection and radius update,
 widget-drag capture, a visible sculpt stroke, Tab ownership, Exit/reentry,
@@ -46,9 +68,12 @@ as an interaction pass just because the window appeared.
 
 This gate does not prove layered-stroke self-intersection freedom, all sculpt
 tools, every imported mesh, scaled-object gizmo accuracy or historical replay.
-Those require their own qualified tests. The manual acceptance checklist remains
-in docs/paint-sculpt-qualification.md. Until hosted execution is inspected, this
-harness is prepared source, not completed native acceptance.
+Those require their own qualified tests. The [manual checklist](../../docs/paint-sculpt-qualification.md#native-cef-gate)
+covers additional cases. The local software-rendered Linux run on 28 December
+2026 passed all 29 checks with 418 native inputs. It verified that typing a
+decimal radius kept the sphere under the brush and that a manual projection
+left painted receivers even when live projection already showed the result. Repeat the full workflow on the release revision
+and inspect the retained evidence before claiming hosted coverage.
 
 ## Software-rendered diagnostic qualification
 

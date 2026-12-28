@@ -10,12 +10,14 @@ frontend implementations depend on at runtime.
 | `lib.rs` | Public facade for shared frontend abstractions and contracts. |
 | `cef_keyboard.rs` | Framework-independent Linux CEF virtual-key and UTF-16 text encoding. |
 | `native_state.rs` | Shared native frontend snapshot state and backend message application helpers. |
+| `objects.rs` | Object list updates, selection and commands scoped to one open project. |
 | `layers.rs` | One layer list and its commands for canvases and objects. |
 | `live_layers.rs` | Layers that fill themselves: edits that show at once, their numbers, and the graph being edited. |
 | `object_surface.rs` | The nodes of the selected object's own material, edited the same way. |
 | `material_graph.rs`, `material_graph/` | Documents of material graphs and mask stacks with every edit of them, and the catalog of nodes, masks and settings that the renderer sends. |
 | `graph_layout.rs` | Sizes of nodes, places of sockets, link curves, and panning and zooming of a graph. |
-| `files.rs` | File work: its words, options and commands. |
+| `files.rs`, `file_dialog.rs` | File options and commands, chooser responses, frame ranges and completion receipts. |
+| `timeline.rs` | Selection of animation channels and local drafts for keys, joints and shape edits. |
 | `painted_height.rs` | Ways to show painted height, and the details that baking offers. |
 | `look.rs` | Names and units of lights, surroundings and the camera. |
 | `modeling.rs` | Menus and adjustable numbers of mesh operations. |

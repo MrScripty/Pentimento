@@ -38,7 +38,13 @@
         // The renderer undoes. The browser would also take back what was last typed into a
         // field, and give that field the keyboard.
         const typing = document.activeElement instanceof HTMLElement && document.activeElement.matches('input:not([type=range], [type=checkbox], [type=radio]), textarea');
-        if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase()) && !typing) e.preventDefault();
+        if (typing || e.defaultPrevented || e.isComposing || document.activeElement?.closest('[data-takes-keys], [role="dialog"], [contenteditable="true"]')) return;
+        if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) e.preventDefault();
+        if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
+            && (e.key === '.' || e.code === 'NumpadDecimal')) {
+            e.preventDefault();
+            bridge.cameraFrame();
+        }
         // Shift+A opens the add object menu at last known cursor position
         // Note: key is lowercase 'a' because the Bevy keyboard forwarding uses lowercase letters
         if (e.shiftKey && e.key.toLowerCase() === 'a') {

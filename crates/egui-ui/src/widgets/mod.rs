@@ -164,7 +164,7 @@ fn paint_state(ui: &Ui, response: &Response, on: bool) -> egui::Color32 {
     theme::faded(ui, response.enabled(), color)
 }
 /// Shows which control has the keyboard.
-fn focus_ring(ui: &Ui, response: &Response) {
+pub(crate) fn focus_ring(ui: &Ui, response: &Response) {
     if response.has_focus() {
         let stroke = egui::Stroke::new(1.5, ACCENT);
         let inside = egui::StrokeKind::Inside;

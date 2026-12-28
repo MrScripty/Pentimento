@@ -1,275 +1,129 @@
-//! Modeling panel: tools, selection, actions and the numbers of the last operation.
-
-use dioxus::prelude::*;
-use pentimento_ipc::{
-    MeshEditCommand, MeshEditTool, ModelAction, ModelMenu, ModelOperation, ModelingCommand,
+//! Mesh actions, context menu and editable settings of the last operation.
+use super::{
+    Slider,
+    dock::{Check, Group, Menu},
+    panel::PANEL_CSS,
 };
+use crate::{bridge::DioxusBridge, document::WindowSize};
+use dioxus::prelude::*;
+use pentimento_frontend_core::{
+    modeling::{ALONG, RowValue, menu_items, operation_rows, sections},
+    numbers::grouped,
+};
+use pentimento_ipc::{MeshEditCommand, ModelMenu, ModelOperation, ModelingCommand};
 
-use crate::bridge::DioxusBridge;
-use crate::components::ChoiceButton;
-use crate::components::panel::{Number, PANEL_CSS, Section, Toggle};
-
-const SELECT: [(MeshEditCommand, &str); 3] = [
-    (MeshEditCommand::SelectAll, "All"),
-    (MeshEditCommand::DeselectAll, "None"),
-    (MeshEditCommand::InvertSelection, "Invert"),
-];
-const BUILD: [(ModelingCommand, &str); 6] = [
-    (
-        ModelingCommand::Run(ModelOperation::Subdivide { cuts: 1 }),
-        "Subdivide",
-    ),
-    (
-        ModelingCommand::Run(ModelOperation::Bridge {
-            segments: 1,
-            twist: 0,
-        }),
-        "Bridge",
-    ),
-    (ModelingCommand::Act(ModelAction::Fill), "Fill"),
-    (ModelingCommand::Act(ModelAction::Connect), "Connect"),
-    (
-        ModelingCommand::Act(ModelAction::ShadeSmooth),
-        "Smooth shading",
-    ),
-    (ModelingCommand::Act(ModelAction::ShadeFlat), "Flat shading"),
-];
-const REMOVE: [(ModelAction, &str); 6] = [
-    (ModelAction::DeleteVertices, "Delete vertices"),
-    (ModelAction::DeleteEdges, "Delete edges"),
-    (ModelAction::DeleteFaces, "Delete faces"),
-    (ModelAction::DissolveVertices, "Dissolve vertices"),
-    (ModelAction::DissolveEdges, "Dissolve edges"),
-    (ModelAction::DissolveFaces, "Dissolve faces"),
-];
-const MERGE: [(ModelAction, &str); 4] = [
-    (ModelAction::MergeAtCenter, "Merge at center"),
-    (ModelAction::MergeAtFirst, "Merge at first"),
-    (ModelAction::MergeAtLast, "Merge at last"),
-    (ModelAction::Collapse, "Collapse parts"),
-];
-
-#[derive(Props, Clone, PartialEq)]
-pub struct ModelingSidePanelProps {
-    pub bridge: DioxusBridge,
+const CSS: &str = r#"
+.model-actions { display:grid; gap:3px; }
+.model-actions button { width:100%; margin:0; padding:3px; }
+.model-menu { position:fixed; pointer-events:auto; z-index:98; border-radius:4px; width:176px; background:#3a3a3a; padding:3px; box-shadow:0 4px 10px #0006; overflow-y:auto; }
+.model-menu button { width:100%; display:flex; justify-content:space-between; align-items:center; }
+.model-menu button span { color:#aaa; }
+"#;
+#[component]
+pub fn ModelingSidePanel(bridge: DioxusBridge) -> Element {
+    let send = use_callback({
+        let bridge = bridge.clone();
+        move |command| bridge.model(command)
+    });
+    let select = use_callback({
+        let bridge = bridge.clone();
+        move |command| bridge.mesh_edit(command)
+    });
+    let state = bridge.read();
+    let picked = [
+        state.selected_vertex_count,
+        state.selected_edge_count,
+        state.selected_face_count,
+    ];
+    let [some, edges, _] = picked.map(|n| n > 0);
+    let names = ["Vertices", "Edges", "Faces"];
+    let actions = sections(state.mesh_selection_mode, picked);
+    rsx! {
+        style {{PANEL_CSS}}
+        style {{CSS}}
+        aside { class:"paint-side-panel panel",
+            if let Some(message)=&state.error {p{class:"section swatches-label",role:"alert","{message}"}}
+            Group { title:"Selection",
+                for ((label,n),total) in names.into_iter().zip(picked).zip(state.modeling.totals) {
+                    div { style:"display:flex;justify-content:space-between;line-height:17px;",
+                        span {style:"color:#aaa;","{label}"}
+                        span {"{grouped(n as u64)} of {grouped(total as u64)}"}
+                    }
+                }
+                div { class:"model-actions",style:"grid-template-columns:repeat(3,1fr);",
+                    for (label,enabled,command) in [("All",true,MeshEditCommand::SelectAll),("None",some,MeshEditCommand::DeselectAll),("Invert",true,MeshEditCommand::InvertSelection)] {
+                        button {disabled: (!enabled).then_some(true), onclick:move |_|if enabled {select.call(command.clone());},"{label}"}
+                    }
+                    for (label,enabled,command) in [("Grow",some,ModelingCommand::SelectMore),("Shrink",some,ModelingCommand::SelectLess),
+                        ("Linked",some,ModelingCommand::SelectLinked),("Loop",edges,ModelingCommand::SelectLoop)] {
+                        button {disabled: (!enabled).then_some(true), onclick:move |_|if enabled{send.call(command);},"{label}"}
+                    }
+                }
+                p { "Alt click picks a loop, L what is linked." }
+            }
+            for group in actions {
+                Group { key:"{group.label}", title:group.label,
+                    div { class:"model-actions",style:"grid-template-columns:repeat({group.columns},1fr);",
+                        for (label,enabled,command) in group.entries {
+                            button {disabled: (!enabled).then_some(true),onclick:move |_| if enabled {send.call(command);},"{label}"}
+                        }
+                    }
+                    if !group.hint.is_empty() {p {"{group.hint}"}}
+                }
+            }
+            if let Some(last)=state.modeling.last { LastOperation {last, send} }
+        }
+    }
 }
 
 #[component]
-pub fn ModelingSidePanel(props: ModelingSidePanelProps) -> Element {
-    let state = props.bridge.get_shared_state();
-    let modeling = state.modeling.clone();
-    let bridge = props.bridge.clone();
-    let send = use_callback(move |command: ModelingCommand| bridge.model(command));
-    let bridge = props.bridge.clone();
-    let select = use_callback(move |command: MeshEditCommand| bridge.mesh_edit(command));
-    let counts = format!(
-        "{} vertices, {} edges and {} faces selected",
-        state.selected_vertex_count, state.selected_edge_count, state.selected_face_count
-    );
-    let open = |menu| modeling.menu.is_none() || modeling.menu == Some(menu);
+fn LastOperation(last: ModelOperation, send: EventHandler<ModelingCommand>) -> Element {
+    let changed = move |next| {
+        if next != last {
+            send.call(ModelingCommand::Adjust(next));
+        }
+    };
     rsx! {
-        style { {PANEL_CSS} }
-        aside { class: "paint-side-panel panel",
-            Section { title: "Tools",
-                for tool in MeshEditTool::SHELF {
-                    ChoiceButton {
-                        selected: state.mesh_edit_tool == tool,
-                        label: tool.info().label,
-                        title: tool.info().hint,
-                        on_choose: move |_| select(MeshEditCommand::SetTool(tool)),
-                    }
-                }
-                if let Some(running) = modeling.running.clone() {
-                    p { class: "property-label", "{running}" }
-                }
-                if let Some(message) = state.error.clone() {
-                    p { class: "property-label", "{message}" }
-                }
-                if modeling.can_undo {
-                    ChoiceButton { selected: false, label: "Undo", on_choose: move |_| send(ModelingCommand::Undo) }
-                }
-                if modeling.can_redo {
-                    ChoiceButton { selected: false, label: "Redo", on_choose: move |_| send(ModelingCommand::Redo) }
-                }
-            }
-            if let Some(last) = modeling.last {
-                Section { title: last.label(),
-                    for (index, number) in numbers(last).into_iter().enumerate() {
-                        Number {
-                            label: number.label,
-                            value: number.value,
-                            min: number.min,
-                            max: number.max,
-                            step: number.step,
-                            on_change: move |value| send(ModelingCommand::Adjust(with(last, index, value))),
+        Group {title:"{last.label()}    last operation",
+            for row in operation_rows(&last) {
+                match row.value {
+                    RowValue::Number{value,range,unit,set}=>rsx!{
+                        Slider {label:row.label, value, min:range.min,max:range.max,step:range.step,power:range.power,unit,
+                            on_change:move |v|{let mut next=last;set(&mut next,v);changed(next);} }
+                    },
+                    RowValue::Switch{value,set}=>rsx!{
+                        Check {label:row.label,value,change:move |v|{let mut next=last;set(&mut next,v);changed(next);}}
+                    },
+                    RowValue::Along(current)=>rsx!{
+                        Menu {label:row.label, names:ALONG.map(|(_,l)|l.to_string()).to_vec(),
+                            selected:ALONG.iter().position(|(a,_)|*a==current),
+                            pick:move |i:usize|if let ModelOperation::Extrude{distance,..}=last && let Some(&(along,_))=ALONG.get(i) {
+                                changed(ModelOperation::Extrude{distance,along});
+                            }
                         }
-                    }
-                }
-            }
-            Section { title: "Selection",
-                p { class: "property-label", "{counts}" }
-                for (command, label) in SELECT {
-                    ChoiceButton { selected: false, label, on_choose: move |_| select(command.clone()) }
-                }
-                for (command, label) in [
-                    (ModelingCommand::SelectMore, "Grow"),
-                    (ModelingCommand::SelectLess, "Shrink"),
-                    (ModelingCommand::SelectLinked, "Linked"),
-                    (ModelingCommand::SelectLoop, "Loop"),
-                ] {
-                    ChoiceButton { selected: false, label, on_choose: move |_| send(command) }
-                }
-                Toggle {
-                    label: "See through",
-                    on: modeling.see_through,
-                    on_change: move |on| send(ModelingCommand::SetSeeThrough(on)),
-                }
-            }
-            Section { title: "Build",
-                for (command, label) in BUILD {
-                    ChoiceButton { selected: false, label, on_choose: move |_| send(command) }
-                }
-            }
-            if open(ModelMenu::Merge) {
-                Section { title: "Merge",
-                    for (action, label) in MERGE {
-                        ChoiceButton { selected: false, label, on_choose: move |_| send(ModelingCommand::Act(action)) }
-                    }
-                }
-            }
-            if open(ModelMenu::Delete) {
-                Section { title: "Remove",
-                    for (action, label) in REMOVE {
-                        ChoiceButton { selected: false, label, on_choose: move |_| send(ModelingCommand::Act(action)) }
-                    }
+                    },
                 }
             }
         }
     }
 }
 
-/// A number of the last operation.
-struct Shown {
-    label: &'static str,
-    value: f32,
-    min: f32,
-    max: f32,
-    step: f32,
-}
-
-fn numbers(operation: ModelOperation) -> Vec<Shown> {
-    let length = |label, value: f32| Shown {
-        label,
-        value,
-        min: value.min(-2.0),
-        max: value.max(2.0),
-        step: 0.01,
-    };
-    let count = |label, value: u32, max: u32| Shown {
-        label,
-        value: value as f32,
-        min: 1.0,
-        max: value.max(max) as f32,
-        step: 1.0,
-    };
-    let axes = |[x, y, z]: [f32; 3]| vec![length("X", x), length("Y", y), length("Z", z)];
-    match operation {
-        ModelOperation::Move { offset, .. } | ModelOperation::ExtrudeEdges { offset } => {
-            axes(offset)
-        }
-        ModelOperation::Scale { factors, .. } => axes(factors),
-        ModelOperation::Rotate { angle, .. } => vec![Shown {
-            label: "Degrees",
-            value: angle,
-            min: angle.min(-180.0),
-            max: angle.max(180.0),
-            step: 1.0,
-        }],
-        ModelOperation::Extrude { distance, .. } => vec![length("Distance", distance)],
-        ModelOperation::Inset { width, depth, .. } => {
-            vec![length("Width", width), length("Depth", depth)]
-        }
-        ModelOperation::Bevel { width, segments } => {
-            vec![length("Width", width), count("Segments", segments, 16)]
-        }
-        ModelOperation::LoopCut { cuts, slide } => vec![
-            count("Cuts", cuts, 32),
-            Shown {
-                min: -1.0,
-                max: 1.0,
-                ..length("Slide", slide)
-            },
-        ],
-        ModelOperation::Subdivide { cuts } => vec![count("Cuts", cuts, 10)],
-        ModelOperation::MergeByDistance { distance } => vec![Shown {
-            min: 0.0,
-            max: distance.max(0.5),
-            ..length("Distance", distance)
-        }],
-        ModelOperation::Bridge { segments, .. } => vec![count("Segments", segments, 32)],
-    }
-}
-
-/// The operation with another value for one of its [`numbers`].
-fn with(mut operation: ModelOperation, index: usize, new: f32) -> ModelOperation {
-    let whole = new.round().max(1.0) as u32;
-    match &mut operation {
-        ModelOperation::Move { offset, .. } | ModelOperation::ExtrudeEdges { offset } => {
-            offset[index] = new;
-        }
-        ModelOperation::Scale { factors, .. } => factors[index] = new,
-        ModelOperation::Rotate { angle, .. } => *angle = new,
-        ModelOperation::Extrude { distance, .. } | ModelOperation::MergeByDistance { distance } => {
-            *distance = new;
-        }
-        ModelOperation::Inset { width, depth, .. } => {
-            *(if index == 0 { width } else { depth }) = new;
-        }
-        ModelOperation::Bevel { width, segments } => match index {
-            0 => *width = new,
-            _ => *segments = whole,
-        },
-        ModelOperation::LoopCut { cuts, slide } => match index {
-            0 => *cuts = whole,
-            _ => *slide = new,
-        },
-        ModelOperation::Subdivide { cuts } => *cuts = whole,
-        ModelOperation::Bridge { segments, .. } => *segments = whole,
-    }
-    operation
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_shown_number_changes_its_own_part_of_the_operation() {
-        for operation in [
-            ModelOperation::Move {
-                offset: [1.0, 2.0, 3.0],
-                soft: 0.0,
-            },
-            ModelOperation::Inset {
-                width: 0.1,
-                depth: 0.2,
-                each: true,
-            },
-            ModelOperation::Bevel {
-                width: 0.1,
-                segments: 3,
-            },
-            ModelOperation::LoopCut {
-                cuts: 2,
-                slide: 0.5,
-            },
-        ] {
-            let before = numbers(operation);
-            for index in 0..before.len() {
-                let after = numbers(with(operation, index, 1.0));
-                for (i, (before, after)) in before.iter().zip(&after).enumerate() {
-                    let expected = if i == index { 1.0 } else { before.value };
-                    assert_eq!(after.value, expected, "{operation:?} {}", before.label);
+#[component]
+pub(crate) fn CommandMenu(bridge: DioxusBridge, menu: ModelMenu, position: (f32, f32)) -> Element {
+    // Hold the location of the opening keystroke while the pointer moves.
+    let (x, y) = use_hook(|| position);
+    let [w, h] = use_context::<WindowSize>().0.get();
+    let items = menu_items(menu, bridge.read().mesh_selection_mode);
+    let height = items.len() as f32 * 26. + 6.;
+    let top = (y - 14.).clamp(8., (h - height - 8.).max(8.));
+    let left = (x - 20.).clamp(8., (w - 184.).max(8.));
+    let send = use_callback(move |command| bridge.model(command));
+    rsx! {
+        div {class:"model-menu panel dock-group",role:"menu",aria_label:"Mesh actions",
+            style:"left:{left}px;top:{top}px;max-height:{h-16.}px;",
+            for (label,key,command) in items {
+                button { role:"menuitem", onclick:move |_|send.call(command),
+                    "{label}" span {"{key}"}
                 }
             }
         }

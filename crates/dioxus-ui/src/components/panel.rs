@@ -2,41 +2,29 @@
 
 use dioxus::prelude::*;
 
-use crate::components::{ChoiceButton, Slider};
+use crate::components::{
+    Slider,
+    dock::{Check, Group, Menu},
+};
 
 pub(crate) const PANEL_CSS: &str = r#"
 .paint-side-panel {
-    /* Normal flow layout - Blitz hit testing doesn't work with position:fixed */
-    /* Use flexbox layout from parent to position on right side */
-    width: 300px;
-    margin: 8px;
-    border-radius: 8px;
-    overflow-y: auto;
-    background: rgba(30, 30, 30, 0.95);
-    backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    pointer-events: auto;
-    /* position:relative + z-index ensures this is above the keyboard-focus-trap overlay */
-    position: relative;
-    z-index: 10;
+    width:min(304px,60%);
+    background:#303030;
+    color:#e2e2e2;
+    font-size:13px;
+    overflow-y:auto;
+    min-height:0;
+    flex-shrink:0;
+    pointer-events:auto;
+    position:relative;
+    z-index:10;
 }
-
-.section {
-    padding: 16px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-}
-
-.section:last-child {
-    border-bottom: none;
-}
-
-.section-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.75);
-    margin: 0 0 12px 0;
-}
-
+.paint-side-panel .dock-body { display:block; padding-bottom:6px; }
+.paint-side-panel .dock-body > * { margin-bottom:5px; }
+.paint-side-panel .dock-body > .row { margin:0 0 5px; }
+.paint-side-panel .dock-body > .slider-track { margin-bottom:5px; }
+.section { padding:10px; }
 .property-group {
     margin-bottom: 16px;
 }
@@ -90,8 +78,8 @@ pub(crate) const PANEL_CSS: &str = r#"
 }
 
 .swatches-label {
-    font-size: 10px;
-    color: rgba(255, 255, 255, 0.35);
+    font-size:12px;
+    color:#a9a9a9;
     margin-top: 8px;
     margin-bottom: 4px;
 }
@@ -106,10 +94,7 @@ pub(crate) struct SectionProps {
 #[component]
 pub(crate) fn Section(props: SectionProps) -> Element {
     rsx! {
-        section { class: "section",
-            h2 { class: "section-title", "{props.title}" }
-            {props.children}
-        }
+        Group { title:props.title, {props.children} }
     }
 }
 
@@ -123,28 +108,18 @@ pub(crate) struct NumberProps {
     pub step: f32,
     #[props(default)]
     pub unit: String,
+    #[props(default)]
+    pub disabled: bool,
     pub on_change: EventHandler<f32>,
 }
 
 /// A labelled slider with its value.
 #[component]
 pub(crate) fn Number(props: NumberProps) -> Element {
-    let places = if props.step < 0.1 {
-        2
-    } else {
-        usize::from(props.step < 1.0)
-    };
     rsx! {
-        div { class: "property",
-            label { class: "property-label", "{props.label}" }
-            Slider {
-                value: props.value,
-                min: props.min,
-                max: props.max,
-                step: props.step,
-                on_change: props.on_change,
-            }
-            span { class: "property-value", "{props.value:.places$}{props.unit}" }
+        Slider {
+            label:props.label, value:props.value, min:props.min, max:props.max, step:props.step,
+            unit:props.unit, disabled:props.disabled, on_change:props.on_change,
         }
     }
 }
@@ -158,6 +133,8 @@ pub(crate) struct PercentProps {
     pub min: f32,
     #[props(default = 1.0)]
     pub max: f32,
+    #[props(default)]
+    pub disabled: bool,
     pub on_change: EventHandler<f32>,
 }
 
@@ -170,7 +147,7 @@ pub(crate) fn Percent(props: PercentProps) -> Element {
             value: props.value * 100.0,
             min: props.min * 100.0,
             max: props.max * 100.0,
-            unit: "%",
+            unit: "%", disabled:props.disabled,
             on_change: move |value: f32| on_change.call(value / 100.0),
         }
     }
@@ -185,15 +162,7 @@ pub(crate) struct ToggleProps {
 
 #[component]
 pub(crate) fn Toggle(props: ToggleProps) -> Element {
-    let ToggleProps { on, on_change, .. } = props;
-    let state = if on { "on" } else { "off" };
-    rsx! {
-        ChoiceButton {
-            selected: false,
-            label: "{props.label}: {state}",
-            on_choose: move |_| on_change.call(!on),
-        }
-    }
+    rsx! { Check { label:props.label, value:props.on, change:props.on_change } }
 }
 
 #[derive(Props, Clone, PartialEq)]
@@ -207,62 +176,5 @@ pub(crate) struct ChoicesProps {
 /// A list that unfolds in place, because Blitz has no native menus.
 #[component]
 pub(crate) fn Choices(props: ChoicesProps) -> Element {
-    let mut open = use_signal(|| false);
-    let on_choose = props.on_choose;
-    let current = props.current.and_then(|i| props.options.get(i).cloned());
-    let current = current.unwrap_or_default();
-    rsx! {
-        div {
-            ChoiceButton {
-                selected: false,
-                label: "{props.label}: {current}",
-                on_choose: move |_| open.toggle(),
-            }
-            if open() {
-                div {
-                    for (index, option) in props.options.iter().cloned().enumerate() {
-                        ChoiceButton {
-                            selected: props.current == Some(index),
-                            label: option,
-                            on_choose: move |_| {
-                                open.set(false);
-                                on_choose.call(index);
-                            },
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Props, Clone, PartialEq)]
-pub(crate) struct MirrorProps {
-    pub axes: [bool; 3],
-    /// A canvas has no depth to mirror across.
-    #[props(default)]
-    pub flat: bool,
-    pub on_change: EventHandler<[bool; 3]>,
-}
-
-#[component]
-pub(crate) fn Mirror(props: MirrorProps) -> Element {
-    let MirrorProps {
-        axes,
-        flat,
-        on_change,
-    } = props;
-    rsx! {
-        for (axis, name) in ["X", "Y", "Z"].into_iter().enumerate().take(if flat { 2 } else { 3 }) {
-            Toggle {
-                label: "Mirror {name}",
-                on: axes[axis],
-                on_change: move |on| {
-                    let mut axes = axes;
-                    axes[axis] = on;
-                    on_change.call(axes);
-                },
-            }
-        }
-    }
+    rsx! { Menu { label:props.label, names:props.options, selected:props.current, pick:props.on_choose } }
 }

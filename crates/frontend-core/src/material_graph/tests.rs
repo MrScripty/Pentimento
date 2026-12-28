@@ -54,11 +54,24 @@ fn a_new_node_gets_a_free_number_and_a_second_end_is_refused() {
     assert_eq!(empty.nodes.len(), 1);
     assert!(empty.with_node(&catalog, "Material", [0.0; 2]).is_none());
     assert!(empty.with_node(&catalog, "Nonsense", [0.0; 2]).is_none());
-    let mut full = empty.clone();
-    while full.nodes.len() < catalog.max_nodes {
-        full = full.with_node(&catalog, "Value", [0.0; 2]).unwrap().0;
-    }
-    assert!(full.with_node(&catalog, "Noise", [0.0; 2]).is_none());
+    assert_eq!(catalog.max_nodes, None);
+    let mut imported = empty.clone();
+    imported.nodes[0].id = u32::MAX;
+    let (graph, id) = imported.with_node(&catalog, "Noise", [0.; 2]).unwrap();
+    assert_eq!(id, 1);
+    let (_, ids) = graph
+        .with_copies(
+            &catalog,
+            &grown(&catalog, &["Math", "Value"]).copied(&catalog, &NodeIds::from([2, 3])),
+            [1.; 2],
+        )
+        .unwrap();
+    assert_eq!(ids, NodeIds::from([2, 3]));
+    let older = Catalog {
+        max_nodes: Some(2),
+        ..catalog
+    };
+    assert!(graph.with_node(&older, "Noise", [0.; 2]).is_none());
 }
 
 #[test]
@@ -110,7 +123,18 @@ fn a_surface_joins_only_an_input_for_a_surface() {
 fn an_object_begins_with_one_surface_that_has_its_present_looks() {
     let (catalog, _) = fixture();
     let kinds: Vec<_> = catalog.surfaces().map(|n| &*n.kind).collect();
-    assert_eq!(kinds, ["StandardSurface", "SkinSurface", "LeafSurface"]);
+    assert_eq!(
+        kinds,
+        [
+            "StandardSurface",
+            "SkinSurface",
+            "LeafSurface",
+            "GlassSurface",
+            "ClearCoatSurface",
+            "GlowSurface",
+            "VelvetSurface"
+        ]
+    );
     let skin = catalog.node("SkinSurface").unwrap();
     let color = ParamValue::Triple([1.0, 0.0, 0.0]);
     let values = Values::from([
@@ -170,9 +194,11 @@ fn deleting_keeps_the_end_and_a_copy_brings_its_inner_links_along() {
     assert_eq!(numbers.len(), pasted.nodes.len());
     let links = &pasted.links[worn.links.len()..];
     assert_eq!(links.len(), copied.links.len());
-    assert!(links
-        .iter()
-        .all(|l| new.contains(&l.from) && new.contains(&l.to)));
+    assert!(
+        links
+            .iter()
+            .all(|l| new.contains(&l.from) && new.contains(&l.to))
+    );
     let nothing = MaterialGraph::default();
     assert!(worn.with_copies(&catalog, &nothing, [0.0; 2]).is_none());
 }
@@ -199,10 +225,21 @@ fn masks_are_added_on_top_and_moved_within_the_stack() {
     assert!(written[0].get("on").is_none(), "what is usual is left out");
     let (stack, id) = with_mask(&stack, &catalog, "Graph").unwrap();
     assert_eq!(stack[id as usize - 1].graph, catalog.empty_graph());
-    let full = (stack.len()..catalog.max_masks).fold(stack, |stack, _| {
-        with_mask(&stack, &catalog, "Edges").unwrap().0
-    });
-    assert!(with_mask(&full, &catalog, "Edges").is_none());
+    assert_eq!(catalog.max_masks, None);
+    let mut many = stack;
+    many[0].id = u32::MAX;
+    for _ in 0..64 {
+        many = with_mask(&many, &catalog, "Edges").unwrap().0;
+    }
+    assert_eq!(
+        many.len(),
+        many.iter().map(|m| m.id).collect::<NodeIds>().len()
+    );
+    let older = Catalog {
+        max_masks: Some(32),
+        ..catalog
+    };
+    assert!(with_mask(&many, &older, "Edges").is_none());
 }
 
 #[test]

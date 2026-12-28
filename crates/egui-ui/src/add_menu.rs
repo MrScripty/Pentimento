@@ -2,7 +2,7 @@
 use crate::{
     asks::Asks,
     egui::{self, Key},
-    file_dialog::FileDialog,
+    file_dialog,
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::{MUTED, RAISED, ROW},
 };
@@ -101,7 +101,7 @@ pub(crate) fn show(
         ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
     }
     if import {
-        FileDialog::ask(FileOperation::Import, state, runtime);
+        file_dialog::ask(FileOperation::Import, state, runtime);
     }
 }
 

@@ -16,6 +16,16 @@ try {
     await page.getByText('This build has no sculpting engine.').waitFor();
     await reportSculpt(); await history(1, 0); await mesh();
 
+    const frames = () => page.evaluate(() => window.commands.filter(
+        m => m.type === 'CameraCommand' && m.data && 'Frame' in m.data).length);
+    await page.keyboard.press('.');
+    assert.equal(await frames(), 1);
+    const radius = page.getByRole('spinbutton', {name: 'Radius value', exact: true});
+    await radius.fill('0');
+    await radius.pressSequentially('.8');
+    await radius.press('Enter');
+    assert.deepEqual(await sent(), { SetRadius: { radius: 0.8 } });
+    assert.equal(await frames(), 1, 'typing a decimal must keep the camera still');
     const strip = page.getByRole('toolbar', { name: 'Sculpt tools', exact: true });
     assert.equal(await strip.getByRole('button').count(), 20);
     for (const { label, tool } of catalog.sculpt_tools) {

@@ -6,7 +6,6 @@
     import Icon from '../Icon.svelte';
     import Slider from '../Slider.svelte';
     import ColorField from './ColorField.svelte';
-    const MOST = 16;
     let { label, value, onchange }: { label: string; value: RampStop[]; onchange: (value: RampStop[]) => void } = $props();
     let chosen = $state(0);
     let bar: HTMLElement;
@@ -35,7 +34,6 @@
         return clamp((event.clientX - box.left) / box.width);
     };
     function add(place: number) {
-        if (value.length >= MOST) return;
         const index = value.filter(s => s.at <= place).length;
         chosen = index;
         onchange([...value.slice(0, index), { at: Number(place.toFixed(3)), color: colorAt(place) }, ...value.slice(index)]);
@@ -66,7 +64,7 @@
 </script>
 <div class="ramp" role="group" aria-label={label}>
     <div class="head"><span>{label}</span>
-        <button type="button" class="tool" aria-label="Add a color" disabled={value.length >= MOST} use:tooltip={{ title: 'Add a color', hint: 'Or click on the bar.' }} onclick={() => add((stop.at + (value[at + 1]?.at ?? (stop.at < 1 ? 1 : 0))) / 2)}><Icon name="add" size={16} /></button>
+        <button type="button" class="tool" aria-label="Add a color" use:tooltip={{ title: 'Add a color', hint: 'Or click on the bar.' }} onclick={() => add((stop.at + (value[at + 1]?.at ?? (stop.at < 1 ? 1 : 0))) / 2)}><Icon name="add" size={16} /></button>
         <button type="button" class="tool" aria-label="Remove this color" disabled={value.length <= 1} use:tooltip={{ title: 'Remove this color' }} onclick={remove}><Icon name="trash" size={16} /></button>
     </div>
     <!-- Adding by keyboard is what the button above does. -->

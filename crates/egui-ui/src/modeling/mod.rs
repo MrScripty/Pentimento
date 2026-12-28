@@ -1,7 +1,7 @@
 //! The modeling workspace: what is selected, what can be done with it, and the numbers
 //! of the last operation.
 use crate::{
-    app::{Tool, spring, tool_strip},
+    app::{spring, tool_strip},
     asks::Asks,
     egui::{self, Sense, Ui, WidgetInfo, WidgetType},
     paint::{current_tool, wide},
@@ -13,12 +13,11 @@ use crate::{
     },
 };
 use pentimento_frontend_core::{
-    modeling::{ALONG, MERGE_BY_DISTANCE, MERGING, RowValue, deleting, operation_rows},
+    modeling::{ALONG, RowValue, menu_items, operation_rows, sections},
     numbers::{Range, grouped},
 };
 use pentimento_ipc::{
-    MeshEditCommand, MeshSelectionMode, ModelAction, ModelMenu, ModelOperation, ModelingCommand,
-    UiToBevy,
+    MeshEditCommand, MeshSelectionMode, ModelMenu, ModelOperation, ModelingCommand, UiToBevy,
 };
 
 fn pick(asks: &mut Asks, command: MeshEditCommand) {
@@ -26,19 +25,7 @@ fn pick(asks: &mut Asks, command: MeshEditCommand) {
 }
 
 pub(crate) fn strip(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
-    let tools: Vec<_> = state
-        .catalog
-        .model_tools
-        .iter()
-        .map(|t| Tool {
-            tool: t.tool,
-            label: &t.label,
-            hint: &t.hint,
-            key: t.shortcut.as_deref(),
-            icon: &t.icon,
-            group: t.group as u8,
-        })
-        .collect();
+    let tools = state.catalog.modeling_strip();
     if let Some(tool) = tool_strip(ui, state.mesh_edit_tool, true, &tools) {
         pick(asks, MeshEditCommand::SetTool(tool));
     }
@@ -92,7 +79,7 @@ pub(crate) fn dock(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
         state.selected_edge_count,
         state.selected_face_count,
     ];
-    let [some, edges, faces] = picked.map(|count| count > 0);
+    let [some, edges, _] = picked.map(|count| count > 0);
     Section::new("Selection").show(ui, |ui| {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -130,45 +117,21 @@ pub(crate) fn dock(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
         hint(ui, "Alt click picks a loop, L what is linked.");
     });
 
-    use ModelingCommand::{Act, Run};
-    let mut section = |ui: &mut Ui, title, columns, about: &str, does: &[(&str, bool, _)]| {
-        Section::new(title).show(ui, |ui| {
-            let shown: Vec<_> = does.iter().map(|(label, on, _)| (*label, *on)).collect();
-            if let Some(pressed) = action_grid(ui, columns, &shown) {
-                asks.modeling(does[pressed].2);
+    for group in sections(state.mesh_selection_mode, picked) {
+        Section::new(group.label).show(ui, |ui| {
+            let shown: Vec<_> = group
+                .entries
+                .iter()
+                .map(|(label, on, _)| (*label, *on))
+                .collect();
+            if let Some(pressed) = action_grid(ui, group.columns, &shown) {
+                asks.modeling(group.entries[pressed].2);
             }
-            if !about.is_empty() {
-                hint(ui, about);
+            if !group.hint.is_empty() {
+                hint(ui, group.hint);
             }
         });
-    };
-    let subdivide = ModelOperation::Subdivide { cuts: 1 };
-    let bridge = ModelOperation::Bridge {
-        segments: 1,
-        twist: 0,
-    };
-    let build = [
-        ("Subdivide", edges, Run(subdivide)),
-        ("Fill", some, Act(ModelAction::Fill)),
-        ("Connect", some, Act(ModelAction::Connect)),
-        ("Bridge", some, Run(bridge)),
-    ];
-    section(ui, "Build", 3, "", &build);
-    let mut merge = MERGING.map(|m| (m.label, some, Act(m.action))).to_vec();
-    merge.push(("By distance", some, Run(MERGE_BY_DISTANCE)));
-    section(ui, "Merge", 3, "", &merge);
-    let remove = deleting(state.mesh_selection_mode).map(|m| (m.label, some, Act(m.action)));
-    let about = "Deleting leaves a hole. Dissolving joins the faces around it.";
-    section(ui, "Remove", 2, about, &remove);
-    let surface = [
-        ("Smooth shading", faces, Act(ModelAction::ShadeSmooth)),
-        ("Flat shading", faces, Act(ModelAction::ShadeFlat)),
-        ("Hard edges", edges, Act(ModelAction::MarkHard)),
-        ("Soft edges", edges, Act(ModelAction::ClearHard)),
-        ("Turn faces over", faces, Act(ModelAction::FlipNormals)),
-        ("Face outside", faces, Act(ModelAction::FaceOutside)),
-    ];
-    section(ui, "Surface", 2, "", &surface);
+    }
     // At the end, so that the buttons above keep their places.
     if let Some(last) = &modeling.last {
         Section::new(last.label())
@@ -241,20 +204,7 @@ pub(crate) fn menu(
     });
     runtime.model_menu = Some(open);
 
-    use ModelingCommand::{Act, Run, SetMenu};
-    let delete = deleting(state.mesh_selection_mode);
-    let named: &[_] = match menu {
-        ModelMenu::Delete => &delete,
-        ModelMenu::Merge => &MERGING,
-    };
-    let mut items: Vec<(&str, &str, ModelingCommand)> = named
-        .iter()
-        .map(|item| (item.label, item.key.unwrap_or_default(), Act(item.action)))
-        .collect();
-    if menu == ModelMenu::Merge {
-        items.push(("By distance", "B", Run(MERGE_BY_DISTANCE)));
-    }
-    items.push(("Cancel", "Esc", SetMenu(None)));
+    let items = menu_items(menu, state.mesh_selection_mode);
     let last = items.len() - 1;
     egui::Area::new(egui::Id::new("model menu"))
         .order(egui::Order::Foreground)

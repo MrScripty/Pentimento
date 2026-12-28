@@ -1,0 +1,26 @@
+.graph-pane { position: relative; flex: none; display:flex; flex-direction:column; font-size:13px; pointer-events:auto; }
+.graph-grip { flex:none; cursor:ns-resize; border-top:1px solid #1b1b1b; }
+.graph-grip:hover, .graph-grip:focus-visible { background:#a9bf93; }
+.graph-bar { flex:none; display:flex; align-items:center; gap:4px; padding:0 8px; color:#a9a9a9; border-bottom:1px solid #1b1b1b; }
+.graph-bar span { white-space:nowrap; overflow:hidden; }
+.graph-bar button { background:#3a3a3a; color:#e2e2e2; font-size:14px; border:none; border-radius:3px; min-width:26px; height:26px; padding:0 6px; }
+.graph-bar button:hover { background:#4a4a4a; }
+.graph-bar button:disabled {color:#858585;}
+.graph-interior { display:flex; flex:1; min-height:0; }
+.graph-canvas { position:relative; flex:1; min-width:0; overflow:hidden; background:#232323; outline:none; }
+.graph-wires { position:absolute; left:0; top:0; pointer-events:none; }
+.graph-card { position:absolute; border-radius:5px; background:#303030; box-shadow:0 3px 5px #0006; }
+.graph-card button { display:flex; width:100%; align-items:center; background:transparent; color:#e2e2e2; border:none; margin:0; padding:0 8px; font-size:inherit; }
+.graph-card button:focus-visible { outline:1px solid #a9bf93; }
+.graph-card span { overflow:hidden; white-space:nowrap; }
+.graph-card .node-picture { background:#232323; display:flex; justify-content:center; align-items:center; }
+.graph-card .port { display:flex; position:relative; align-items:center; }
+.graph-card .port i { position:absolute; border-radius:50%; }
+.graph-settings { flex:none; overflow-y:scroll; border-left:1px solid #1b1b1b; }
+.graph-preview { display:block; width:128px; height:128px; align-self:center; }
+.graph-add { position:absolute; width:230px; display:flex; flex-direction:column; background:#3a3a3a; padding:6px; border:1px solid #1b1b1b; border-radius:4px; z-index:20; }
+.graph-add input { flex:0 0 26px; }
+.graph-add p { flex:0 0 36px; overflow:hidden; }
+.graph-suggestions { flex:1; overflow-y:scroll; min-height:0; }
+.graph-suggestions button { width:100%; text-align:left; }
+.graph-suggestions button[aria-selected=true] { color:#161a13; background:#a9bf93; }

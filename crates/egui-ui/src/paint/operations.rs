@@ -21,6 +21,10 @@ enum Open {
     /// Which adjustment, and its numbers as they are shown.
     Adjustment(usize, Vec<f32>),
     Shape,
+    Resize {
+        text: String,
+        started: bool,
+    },
     Export {
         started: bool,
     },
@@ -113,21 +117,34 @@ pub(super) fn menus(
         None => {}
     }
 
-    // No size stands for the export.
-    let mut texture = vec![Entry::new(None, "Export images...")];
+    #[derive(Clone, Copy, PartialEq)]
+    enum Texture {
+        Export,
+        Preset(u32),
+        Custom,
+    }
+    let mut texture = vec![Entry::new(Texture::Export, "Export images...")];
+    let current = object.map_or([0; 2], |o| o.size);
     if on_object {
-        let size = object.map_or(0, |o| o.size[0]);
         let enabled = object.is_some_and(|o| o.enabled);
         for (index, side) in state.catalog.texture_sizes.iter().enumerate() {
-            let mark = if size == *side { "✓ " } else { "" };
-            let label = format!("{mark}{side} × {side} pixels");
-            let entry = Entry::new(Some(*side), label).line(index == 0);
-            texture.push(entry.enabled(enabled && size != *side));
+            let size = PaintOperation::texture_size(current, *side);
+            let mark = if size == current { "✓ " } else { "" };
+            let label = format!("{mark}{} × {} pixels", size[0], size[1]);
+            let entry = Entry::new(Texture::Preset(*side), label).line(index == 0);
+            texture.push(entry.enabled(enabled && size != current));
         }
+        texture.push(Entry::new(Texture::Custom, "Custom size...").enabled(enabled));
     }
     match Dropdown::actions("Texture").show(ui, None, &texture) {
-        Some(Some(size)) => asks.paint_operation(PaintOperation::Resize { size }),
-        Some(None) => operations.open = Some(Open::Export { started: false }),
+        Some(Texture::Preset(size)) => asks.paint_operation(PaintOperation::Resize { size }),
+        Some(Texture::Custom) => {
+            operations.open = Some(Open::Resize {
+                text: current[0].max(current[1]).to_string(),
+                started: false,
+            })
+        }
+        Some(Texture::Export) => operations.open = Some(Open::Export { started: false }),
         None => {}
     }
 }
@@ -163,6 +180,7 @@ pub(super) fn card(
         Open::Adjustment(index, _) => ADJUSTMENTS[*index].label,
         Open::Shape => "Follow the shape",
         Open::Export { .. } => "Export images",
+        Open::Resize { .. } => "Resize texture",
     };
     let free = !paint.target.active;
     let width = WIDTH;
@@ -190,6 +208,36 @@ pub(super) fn card(
                 } else {
                     PaintOperation::FillSurface { mask }
                 });
+            }
+        }
+        Open::Resize { text, started } => {
+            let Some(object) = paint.target.uv_layers.as_ref().filter(|o| o.enabled) else {
+                done = true;
+                return;
+            };
+            hint(ui, "Longest side in pixels. Keeps the aspect ratio.");
+            let id = ui.make_persistent_id("Longest side");
+            let response = ui.add(
+                egui::TextEdit::singleline(text)
+                    .id(id)
+                    .margin(egui::Margin::symmetric(6, 5))
+                    .desired_width(ui.available_width()),
+            );
+            name_field(ui, id, "Longest side");
+            if !std::mem::replace(started, true) {
+                response.request_focus();
+            }
+            let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let size = PaintOperation::custom_size(text, object.size);
+            if let Some(size) = size {
+                let [w, h] = PaintOperation::texture_size(object.size, size);
+                hint(ui, format!("{w} × {h} pixels"));
+            }
+            if (strong_action(ui, free && size.is_some(), "Resize") || entered && free)
+                && let Some(size) = size
+            {
+                asks.paint_operation(PaintOperation::Resize { size });
+                done = true;
             }
         }
         Open::Export { started } => {

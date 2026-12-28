@@ -1,8 +1,11 @@
 # pentimento-egui-ui
 
-The Pentimento workspace drawn with egui inside the Bevy window. It is started with
-`./launcher.sh --run --frontend egui` and offers the same work as the Svelte
-workspace in `ui/`, which is the reference for arrangement, wording and behavior.
+Pentimento’s primary editor runs in the Bevy window with
+`./launcher.sh --run --frontend egui`. Other Rust hosts can embed the
+[workspace](examples/embedded.rs) in their own egui event loop. Keep one
+runtime per view. Call `runtime.prepare_input(&mut input)` before each egui
+pass, even on idle frames, to keep quick clicks on their original targets.
+Forward the workspace commands after drawing and honor repaint requests.
 
 The renderer owns the state. Both workspaces send the same `pentimento-ipc` commands
 and draw the same reports; nothing here changes a scene, a layer or a brush by itself.

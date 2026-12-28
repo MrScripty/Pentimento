@@ -63,7 +63,7 @@
     }
 </script>
 <div class="masks">
-    <Menu label="Add mask" actions value={null} options={catalog.masks.map(m => ({ value: m.kind as string | null, label: m.label }))} disabled={stack.length >= catalog.max_masks} onchange={kind => kind && add(kind)} />
+    <Menu label="Add mask" actions value={null} options={catalog.masks.map(m => ({ value: m.kind as string | null, label: m.label }))} disabled={catalog.max_masks !== null && stack.length >= catalog.max_masks} onchange={kind => kind && add(kind)} />
     {#if rows.length}
         <ul bind:this={list} aria-label="Masks">
             {#each rows as mask (mask.id)}

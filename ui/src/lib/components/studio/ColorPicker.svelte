@@ -21,7 +21,9 @@
     const shown = $derived(hsvToHex(hsv));
     function choose(hex: string, keep = true) {
         if (locked) return;
-        sent = hex;
+        // A drag has already set HSV. A swatch or typed hex still needs
+        // the accepted value, even when the engine returns the exact request.
+        sent = keep ? '' : hex;
         paintWith({ SetBrushColor: { color: hexToColor(hex) } });
         if (keep) studio.remember(hex);
     }

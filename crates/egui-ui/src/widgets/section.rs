@@ -11,6 +11,7 @@ pub(crate) struct Section<'a> {
     title: &'a str,
     note: &'a str,
     open: bool,
+    reveal: bool,
 }
 impl<'a> Section<'a> {
     pub(crate) fn new(title: &'a str) -> Self {
@@ -18,6 +19,7 @@ impl<'a> Section<'a> {
             title,
             note: "",
             open: true,
+            reveal: false,
         }
     }
     /// Starts folded.
@@ -26,6 +28,10 @@ impl<'a> Section<'a> {
             open: false,
             ..self
         }
+    }
+    /// Open even if folded earlier, for a shortcut that focuses a child.
+    pub(crate) fn reveal(self, reveal: bool) -> Self {
+        Self { reveal, ..self }
     }
     pub(crate) fn note(self, note: &'a str) -> Self {
         Self { note, ..self }
@@ -44,6 +50,9 @@ impl<'a> Section<'a> {
         ui.push_id(self.title, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let state = ui.make_persistent_id("open");
+            if self.reveal {
+                ui.data_mut(|d| d.insert_temp(state, true));
+            }
             let mut open = ui.data(|d| d.get_temp(state)).unwrap_or(self.open);
             let (_, head) = ui.allocate_space(egui::vec2(ui.available_width(), 31.0));
             // Below the buttons, which are added later.

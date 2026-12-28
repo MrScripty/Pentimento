@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const { inspectScene, measureScene, locateRedObject, inspectSelectionOutline } = createRequire(import.meta.url)('../electron/frame-evidence.cjs');
 const { isFatalConsoleMessage } = createRequire(import.meta.url)('../electron/runtime-errors.cjs');
-const { inspectUnavailableDepth } = createRequire(import.meta.url)('../electron/depth-evidence.cjs');
+const { inspectReadyDepth } = createRequire(import.meta.url)('../electron/depth-evidence.cjs');
 function pixels(fn) {
     const buffer = Buffer.alloc(100 * 100 * 4);
     for (let i = 0; i < 10000; i++) buffer.set(fn(i), i * 4);
@@ -44,19 +44,14 @@ test('renderer warnings do not stand in for actual render failure evidence', () 
     assert.equal(isFatalConsoleMessage('info', 'Scene initialized with test objects'), false);
 });
 
-test('depth capability evidence requires the actual backend reason and accessible disabled state', () => {
-    const reason = 'Depth view is unavailable with the current OpenGL/WebGL renderer';
-    const state = { disabled: true, pressed: 'false', title: reason, status: reason,
-        describedBy: 'depth-view-status', statusHidden: false };
-    assert.equal(inspectUnavailableDepth(state), state);
-    assert.throws(() => inspectUnavailableDepth({ ...state, disabled: false }), /GL depth control must be disabled/);
-    assert.throws(() => inspectUnavailableDepth({ ...state, statusHidden: true }), /unavailability must be visible/);
-});
-
-test('still-waiting depth bootstrap cannot satisfy production capability qualification', () => {
-    const reason = 'Checking depth view availability…';
-    assert.throws(() => inspectUnavailableDepth({ disabled: true, pressed: 'false', title: reason,
-        status: reason, describedBy: 'depth-view-status', statusHidden: false }), /resolve to the actual GL limitation/);
+test('depth needs a real backend response and an accessible control before production capture', () => {
+    const state = { disabled: false, pressed: 'false', status: '',
+        describedBy: 'depth-view-status', statusHidden: true };
+    assert.equal(inspectReadyDepth(state), state);
+    assert.throws(() => inspectReadyDepth({ ...state, disabled: true }), /pipeline must be ready/);
+    assert.throws(() => inspectReadyDepth({ ...state, pressed: 'true' }), /must start off/);
+    assert.throws(() => inspectReadyDepth({ ...state, statusHidden: false }), /waiting message/);
+    assert.throws(() => inspectReadyDepth({ ...state, status: 'Checking availability' }));
 });
 
 function selectionFixture() {

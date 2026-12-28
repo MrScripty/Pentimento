@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 egui = { workspace = true }
+glam = { workspace = true }
 pentimento-frontend-core = { path = "../frontend-core" }
 pentimento-ipc = { path = "../ipc" }
 

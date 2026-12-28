@@ -3,7 +3,7 @@ name = "pentimento-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Pentimento Bevy app compiled to WASM for Tauri mode"
+description = "Pentimento Bevy app compiled to WASM for browsers and Electron"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -15,7 +15,7 @@ selection = ["pentimento-scene/selection"]
 
 [dependencies]
 pentimento-config = { path = "../config" }
-pentimento-scene = { path = "../scene" }
+pentimento-scene = { path = "../scene", features = ["mesh_editing", "sculpting", "mesh_painting", "atmosphere"] }
 pentimento-ipc = { path = "../ipc" }
 
 bevy = { workspace = true, default-features = false, features = [
@@ -29,6 +29,7 @@ bevy = { workspace = true, default-features = false, features = [
     "bevy_ui",  # Required for ImageNode outline overlay
     "std",
     "webgl2",
+    "tonemapping_luts",
 ] }
 
 wasm-bindgen = "0.2"
@@ -48,3 +49,4 @@ serde_json = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
+zip = { version = "9.10.1", default-features = false }

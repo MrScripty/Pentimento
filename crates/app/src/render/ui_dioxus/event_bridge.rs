@@ -59,6 +59,7 @@ pub struct DioxusRendererResource {
     mouse_x: f32,
     mouse_y: f32,
     buttons_pressed: MouseEventButtons,
+    modifiers: BlitzModifiers,
     /// Position where the mouse button was pressed (for click vs drag detection)
     mousedown_x: f32,
     mousedown_y: f32,
@@ -71,6 +72,7 @@ impl DioxusRendererResource {
             mouse_x: 0.0,
             mouse_y: 0.0,
             buttons_pressed: MouseEventButtons::empty(),
+            modifiers: BlitzModifiers::empty(),
             mousedown_x: 0.0,
             mousedown_y: 0.0,
         }
@@ -137,7 +139,7 @@ impl DioxusRendererResource {
                         client_y: y,
                     },
                     buttons: self.buttons_pressed,
-                    mods: BlitzModifiers::empty(),
+                    mods: self.modifiers,
                     element: Default::default(),
                 })
             }
@@ -165,8 +167,18 @@ impl DioxusRendererResource {
             mods.insert(BlitzModifiers::META);
         }
 
+        self.modifiers = mods;
+
         // Convert key string to Blitz Key type
-        let key = self.convert_key(&event.key);
+        // Physical names cannot represent keyboard layouts or shifted text.
+        let text = event.text.as_deref().filter(|text| {
+            event.pressed
+                && (!event.modifiers.ctrl || event.modifiers.alt_graph)
+                && !event.modifiers.meta
+                && !text.is_empty()
+                && !text.chars().any(char::is_control)
+        });
+        let key = self.convert_key(text.unwrap_or(&event.key));
         let code = self.convert_code(&event.key);
 
         let key_event = BlitzKeyEvent {
@@ -174,18 +186,14 @@ impl DioxusRendererResource {
             code,
             modifiers: mods,
             location: BlitzKeyLocation::Standard,
-            is_auto_repeating: false,
             is_composing: false,
             state: if event.pressed {
                 KeyState::Pressed
             } else {
                 KeyState::Released
             },
-            text: if event.pressed && event.key.len() == 1 {
-                Some(event.key.clone().into())
-            } else {
-                None
-            },
+            is_auto_repeating: false,
+            text: text.map(Into::into),
         };
 
         let ui_event = if event.pressed {
@@ -258,6 +266,7 @@ impl DioxusRendererResource {
             "7" => BlitzKeyCode::Digit7,
             "8" => BlitzKeyCode::Digit8,
             "9" => BlitzKeyCode::Digit9,
+            "." => BlitzKeyCode::Period,
             " " => BlitzKeyCode::Space,
             "enter" => BlitzKeyCode::Enter,
             "escape" => BlitzKeyCode::Escape,
@@ -299,7 +308,7 @@ impl DioxusRendererResource {
             },
             button,
             buttons,
-            mods: BlitzModifiers::empty(),
+            mods: self.modifiers,
             details: PointerDetails::default(),
             element: Default::default(),
             // This bridge emits mouse events; Blitz tracks non-mouse contacts here.

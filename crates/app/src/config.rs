@@ -35,7 +35,11 @@ impl CompositeMode {
             Ok("tauri") => Self::Tauri,
             Ok("dioxus") => Self::Dioxus,
             Ok("egui") => Self::Egui,
-            Ok("capture") | _ => Self::Capture,
+            Ok("capture") => Self::Capture,
+            _ if cfg!(feature = "egui") => Self::Egui,
+            _ if cfg!(feature = "dioxus") => Self::Dioxus,
+            _ if cfg!(feature = "cef") => Self::Cef,
+            _ => Self::Capture,
         }
     }
 }

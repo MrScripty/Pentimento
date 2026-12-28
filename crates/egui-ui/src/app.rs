@@ -11,29 +11,71 @@ use crate::{
 };
 use pentimento_ipc::{EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, UiToBevy};
 
-const OPTIONS_HEIGHT: f32 = 40.0;
-const STRIP_WIDTH: f32 = 44.0;
-const DOCK_WIDTH: f32 = 304.0;
+use pentimento_frontend_core::workspace::{
+    DOCK_WIDTH, OPTIONS_HEIGHT, STRIP_WIDTH, Tool, tool_height,
+};
 
+/// Commands and the space left for the host's scene in logical egui points.
+pub struct WorkspaceOutput {
+    pub commands: Vec<UiToBevy>,
+    pub scene: egui::Rect,
+}
+
+/// Use the full viewport and configure the context with Pentimento's theme.
 pub fn show_root_ui(
     ctx: &egui::Context,
     snapshot: &mut EguiUiSnapshot,
     runtime: &mut EguiUiRuntime,
 ) -> Vec<UiToBevy> {
-    let mut asks = Asks::default();
-    runtime.start_frame(ctx, snapshot, &mut asks);
-    keyboard(ctx, runtime);
-
-    let state = &*snapshot;
-    // bevy_egui owns the frame. Panels share one viewport Ui, and each takes its part
-    // of what the ones before it left.
-    let mut ui = Ui::new(
+    if !runtime.started {
+        theme::apply(ctx);
+    }
+    let ui = Ui::new(
         ctx.clone(),
         egui::Id::new("pentimento_viewport"),
         egui::UiBuilder::new()
             .layer_id(egui::LayerId::background())
             .max_rect(ctx.viewport_rect()),
     );
+    workspace_panels(ui, snapshot, runtime).commands
+}
+
+/// Occupy the remaining area of an existing UI, leaving the host's theme
+/// and input preferences intact. Mount one editor per context. Menus, modal
+/// dialogs and shortcuts belong to the whole viewport. The host can consume
+/// its own shortcuts before calling this function. Use [EguiUiRuntime::ui_regions]
+/// to keep scene input out of the controls and floating windows.
+pub fn show_workspace(
+    parent: &mut Ui,
+    snapshot: &mut EguiUiSnapshot,
+    runtime: &mut EguiUiRuntime,
+) -> WorkspaceOutput {
+    let area = parent.available_rect_before_wrap();
+    let mut child = parent.new_child(
+        egui::UiBuilder::new()
+            .id_salt("pentimento_workspace")
+            .layout(egui::Layout::top_down(egui::Align::Min))
+            .max_rect(area),
+    );
+    child.shrink_clip_rect(area);
+    parent.advance_cursor_after_rect(area);
+    workspace_panels(child, snapshot, runtime)
+}
+
+fn workspace_panels(
+    mut ui: Ui,
+    snapshot: &mut EguiUiSnapshot,
+    runtime: &mut EguiUiRuntime,
+) -> WorkspaceOutput {
+    let context = ui.ctx().clone();
+    let ctx = &context;
+    let mut asks = Asks::default();
+    if runtime.has_deferred_input() {
+        ctx.request_repaint();
+    }
+    runtime.start_frame(ctx, snapshot, &mut asks);
+    keyboard(ctx, runtime);
+    let state = &*snapshot;
     let bar = Panel::top("toolbar")
         .exact_size(toolbar::HEIGHT)
         .frame(egui::Frame::NONE.fill(theme::TOOLBAR));
@@ -78,8 +120,10 @@ pub fn show_root_ui(
     if dismissed {
         snapshot.error = None;
     }
+    runtime.object.browser.end_frame(snapshot, &mut asks);
     let now = ctx.input(|i| i.time);
-    asks.finish(&mut snapshot.live, &mut snapshot.surface, now)
+    let commands = asks.finish(&mut snapshot.live, &mut snapshot.surface, now);
+    WorkspaceOutput { commands, scene }
 }
 
 /// Tab belongs to the scene as long as no control has the keyboard: the renderer enters
@@ -216,16 +260,6 @@ pub(crate) fn spring(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
     }
 }
 
-/// The names of the tools, as buttons in groups.
-pub(crate) struct Tool<'a, T> {
-    pub(crate) tool: T,
-    pub(crate) label: &'a str,
-    pub(crate) hint: &'a str,
-    pub(crate) key: Option<&'a str>,
-    pub(crate) icon: &'a str,
-    /// Tools of the same group stand together.
-    pub(crate) group: u8,
-}
 pub(crate) fn tool_strip<T: Copy + PartialEq>(
     ui: &mut Ui,
     current: T,
@@ -233,12 +267,7 @@ pub(crate) fn tool_strip<T: Copy + PartialEq>(
     tools: &[Tool<T>],
 ) -> Option<T> {
     let mut chosen = None;
-    // Lower buttons on low windows, so that few have to be scrolled to.
-    let height = if ui.ctx().content_rect().height() <= 780.0 {
-        27.0
-    } else {
-        32.0
-    };
+    let height = tool_height(ui.ctx().content_rect().height());
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -277,7 +306,6 @@ impl EguiUiRuntime {
     /// Asks once for what is only sent on request, and follows what the renderer did.
     fn start_frame(&mut self, ctx: &egui::Context, snapshot: &mut EguiUiSnapshot, asks: &mut Asks) {
         if !self.started {
-            theme::apply(ctx);
             asks.send(UiToBevy::GetDepthViewState);
             asks.look(LookCommand::GetState);
             asks.send(UiToBevy::ProjectCommand(ProjectCommand::GetState));

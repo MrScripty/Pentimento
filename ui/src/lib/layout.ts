@@ -32,7 +32,7 @@ export function setupInputLayout(root: HTMLElement): () => void {
         // shortcuts keep working. Typing and keyboard navigation claim it, and so does
         // an editor with shortcuts of its own.
         const element = document.activeElement;
-        bridge.setUiInputCapture(!!element && element !== root && root.contains(element) && element.matches(':focus-visible, [data-takes-keys] *'));
+        bridge.setUiInputCapture(!!element && element !== root && root.contains(element) && element.matches(':focus-visible, input:not([type=range], [type=checkbox], [type=radio]), textarea, [contenteditable="true"], [data-takes-keys] *'));
     });
     const blur = () => { bridge.setUiInputCapture(false); };
     const observer = new MutationObserver(schedule);

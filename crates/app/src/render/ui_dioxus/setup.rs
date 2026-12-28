@@ -45,35 +45,17 @@ pub fn deferred_setup_dioxus_texture(world: &mut World) {
 /// Initialize the Dioxus UI texture, BlitzDocument, and overlay node.
 /// This is an exclusive system because BlitzDocumentResource is NonSend.
 pub fn setup_dioxus_texture(world: &mut World) {
-    // Get window dimensions in LOGICAL pixels
-    // We use logical coordinates throughout to match Bevy's mouse event coordinates
-    let (width, height) = {
-        let mut window_query = world.query::<&Window>();
-        let Some(window) = window_query.iter(world).next() else {
-            error!("No window found for Dioxus UI setup");
-            return;
-        };
-        (
-            window.resolution.width() as u32,  // logical width
-            window.resolution.height() as u32, // logical height
-        )
+    let Some(window) = world.query::<&Window>().iter(world).next() else {
+        error!("No window found for Dioxus UI setup");
+        return;
     };
-    // Use scale_factor of 1.0 since we're working in logical pixels
-    let scale_factor = 1.0_f64;
-
-    // Get the actual scale factor for logging
-    let actual_scale = {
-        let mut window_query = world.query::<&Window>();
-        window_query
-            .iter(world)
-            .next()
-            .map(|w| w.resolution.scale_factor())
-            .unwrap_or(1.0)
-    };
-    info!(
-        "Setting up Dioxus UI texture: {}x{} logical (device scale={}, using scale=1.0)",
-        width, height, actual_scale
-    );
+    let viewport = DioxusUiState::from(window);
+    let DioxusUiState {
+        width,
+        height,
+        scale,
+    } = viewport;
+    info!("Setting up Dioxus UI texture at {width}x{height} physical pixels, scale {scale}");
 
     // Create the IPC bridge (non-send due to mpsc::Receiver)
     let (bridge, bridge_handle) = DioxusBridge::new();
@@ -85,7 +67,7 @@ pub fn setup_dioxus_texture(world: &mut World) {
     world.insert_non_send(event_receiver);
 
     // Create the BlitzDocument with our Dioxus UI components
-    let document = BlitzDocument::new(width, height, scale_factor, bridge);
+    let document = BlitzDocument::new(width, height, f64::from(scale), bridge);
     world.insert_non_send(BlitzDocumentResource { document });
 
     // Create a Bevy Image for the UI texture
@@ -114,7 +96,7 @@ pub fn setup_dioxus_texture(world: &mut World) {
         handle: handle.clone(),
     });
     world.insert_resource(DioxusRenderTargetId(handle.id()));
-    world.insert_resource(DioxusUiState { width, height });
+    world.insert_resource(viewport);
 
     // Create the blend material for proper alpha compositing
     let material_handle = world

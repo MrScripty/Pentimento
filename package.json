@@ -6,6 +6,9 @@
     "scripts": {
         "dev": "vite",
         "build": "vite build",
+        "build:cef": "vite build --mode cef",
+        "build:web": "bash scripts/build-web.sh",
+        "test:web": "node tests/browser/workflow.mjs",
         "preview": "vite preview",
         "check": "svelte-check --tsconfig ./tsconfig.json",
         "lint:a11y": "svelte-check --fail-on-warnings --tsconfig ./tsconfig.json",
@@ -13,7 +16,7 @@
         "lint": "./scripts/rustfmt-active.sh --check",
         "test": "node --test --experimental-strip-types tests/contracts/*.test.mjs tests/ui/*.test.ts tests/ui/*.test.mjs",
         "verify": "npm run lint && npm run lint:a11y && npm run typecheck && npm run test",
-        "test:ui:browser": "node tests/ui/shell-interactions.mjs && node tests/ui/paint-workspace.mjs && node tests/ui/live-layers.mjs && node tests/ui/sculpt-workspace.mjs && node tests/ui/mesh-edit-workspace.mjs && node tests/ui/history-menu-interactions.mjs && node tests/ui/custom-brush-presets.mjs && node tests/ui/project-file-operations.mjs && node tests/ui/model-files.mjs && node tests/ui/look-development.mjs && node tests/ui/painted-height.mjs && node tests/ui/material-editor.mjs"
+        "test:ui:browser": "node tests/ui/shell-interactions.mjs && node tests/ui/paint-workspace.mjs && node tests/ui/live-layers.mjs && node tests/ui/sculpt-workspace.mjs && node tests/ui/mesh-edit-workspace.mjs && node tests/ui/history-menu-interactions.mjs && node tests/ui/custom-brush-presets.mjs && node tests/ui/project-file-operations.mjs && node tests/ui/model-files.mjs && node tests/ui/look-development.mjs && node tests/ui/painted-height.mjs && node tests/ui/material-editor.mjs && node tests/ui/timeline.mjs"
     },
     "devDependencies": {
         "@sveltejs/vite-plugin-svelte": "^5.0.0",

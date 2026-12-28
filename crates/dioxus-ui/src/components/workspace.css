@@ -1,0 +1,29 @@
+.tool-strip { width:44px; overflow-y:auto; padding:4px 0; flex:none; pointer-events:auto; z-index:10; position:relative; }
+.tool-strip button { display:flex; justify-content:center; align-items:center; border:0; margin:0 5px 1px; width:34px; border-radius:3px; background:transparent; }
+.tool-strip .tool-gap { margin:4px 0; border-top:1px solid #1b1b1b; }
+.tool-strip button:hover, .tool-options button:hover { background:#4a4a4a; }
+.tool-strip button:focus-visible, .tool-options button:focus-visible { outline:1px solid #a9bf93; }
+.tool-options { display:flex; align-items:center; gap:8px; position:relative; padding:0 10px; flex:none; z-index:14; font-size:13px; }
+.tool-options .current-tool { display:flex; align-items:center; gap:6px; font-weight:600; flex:none; }
+.tool-options .choice { display:flex; align-items:center; gap:1px; background:#171717; padding:2px; flex:none; border-radius:4px; }
+.tool-options .choice button { background:transparent; flex:none; height:24px; min-height:24px; border:0; padding:0 8px; }
+.tool-options .choice button:hover {background:#484848;}
+.tool-options button { flex:none; padding:3px 7px; }
+.tool-options .row {flex:none;}
+.tool-options .row .menu-value {flex:1; min-width:80px; gap:8px;}
+.tool-options .choice button.selected, .tool-strip button.selected { background:#a9bf93; color:#161a13; }
+.tool-options button.check { flex:none; width:auto; }
+.tool-options .slider-track { flex:none; }
+.tool-options .option-select { position:relative; flex:none; }
+.tool-options .option-select .options, .tool-options .card { position:absolute; top:34px; left:0; z-index:30; width:210px; padding:5px; background:#3a3a3a; box-shadow:0 4px 10px #0006; border-radius:4px; max-height:55vh; overflow-y:auto; }
+.tool-options .options button { text-align:left; }
+.tool-options .card { top:38px; right:68px; left:auto; width:250px; padding:10px; }
+.tool-options .card button { text-align:left; }
+.tool-options .card .slider-track {width:100%;}
+.tool-options .card input {width:100%;}
+.tool-options .card .options { max-height:185px; overflow-y:auto; }
+.tool-options .card .row button {flex:1;}
+.tool-options .tool-note {color:#aaa;overflow:hidden;white-space:nowrap;}
+.tool-options .gap {flex:1;min-width:0;}
+.tool-options .history { display:flex; gap:4px; flex:none; }
+.tool-options .history button { font-size:16px; width:27px; padding:0; }

@@ -303,14 +303,24 @@ pub struct CefWebview {
 impl CefWebview {
     /// Create a new CEF offscreen webview with the given HTML content
     pub fn new(html_content: &str, size: (u32, u32)) -> Result<Self, WebviewError> {
+        Self::with_scale(html_content, size, 1.)
+    }
+
+    /// Create a physical backing surface with a logical Chromium viewport.
+    pub fn with_scale(
+        html_content: &str,
+        size: (u32, u32),
+        scale: f64,
+    ) -> Result<Self, WebviewError> {
         let dirty = Arc::new(AtomicBool::new(false));
         let (to_ui_tx, to_ui_rx) = mpsc::unbounded_channel();
         let (from_ui_tx, from_ui_rx) = mpsc::unbounded_channel();
 
         #[cfg(target_os = "linux")]
-        let inner = platform_linux_cef::LinuxCefWebview::new(
+        let inner = platform_linux_cef::LinuxCefWebview::with_scale(
             html_content,
             size,
+            scale,
             dirty.clone(),
             from_ui_tx,
         )?;
@@ -330,7 +340,13 @@ impl CefWebview {
     pub fn poll(&mut self) {
         self.inner.poll();
 
-        // Inject any pending messages into JavaScript via the bridge's receiver function
+        // Loading can take several frames. Keep initial project state in
+        // order until Svelte can receive it, including explicit file opens.
+        if !self.inner.is_ready() {
+            return;
+        }
+
+        // Inject pending messages into JavaScript via the bridge's receiver function
         while let Ok(msg) = self.to_ui_rx.try_recv() {
             if let Ok(json) = serde_json::to_string(&msg) {
                 tracing::debug!("CEF: Injecting message to JS: {}", json);
@@ -625,6 +641,12 @@ impl CompositeBackend for CefWebview {
 
     fn resize(&mut self, width: u32, height: u32) {
         self.resize(width, height);
+    }
+
+    fn set_viewport(&mut self, width: u32, height: u32, scale: f64) {
+        self.size = (width, height);
+        self.inner.set_viewport(width, height, scale);
+        self.mark_dirty();
     }
 
     fn send_mouse_event(&mut self, event: MouseEvent) {

@@ -64,6 +64,42 @@ function assertBevyToUiMessage(message) {
       assert.ok(message.data.path === null || typeof message.data.path === 'string');
       for (const flag of ['replace', 'available']) assert.equal(typeof message.data[flag], 'boolean');
       return;
+    case 'ObjectsChanged': {
+      const { generation, reset, updated, removed, selected_ids } = message.data;
+      assert.equal(generation, '9007199254740993');
+      if (reset) {
+        assert.deepEqual(selected_ids, ['object-1']);
+        assert.deepEqual(removed, []);
+        assert.equal(updated[0].id, 'object-1');
+        assert.deepEqual(updated[0].transform, {
+          position: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1]
+        });
+      } else {
+        assert.equal(selected_ids, null);
+        assert.deepEqual(updated, []);
+        assert.deepEqual(removed, ['object-2']);
+      }
+      return;
+    }
+    case 'SequenceClips':
+      assert.deepEqual(message.data, {
+        generation: '9007199254740993', object: 'box',
+        others: [{ id: 'lamp', name: 'Lamp', current: 'Turn', clips: [{ name: 'Turn', end: 1.5 }] }]
+      });
+      return;
+    case 'TimelineChanged': {
+      const state = message.data;
+      if (state === null) return;
+      assert.equal(state.object, 'box');
+      assert.deepEqual(state.clips[0], {
+        name: 'Lift', keys: [0, 1],
+        tracks: [{ target: { property: 'translation', bone: 0 }, interpolation: 'linear', keys: [0, 1] }]
+      });
+      assert.deepEqual(state.bones[0].rotation, [0, 0, 0, 1]);
+      assert.deepEqual(state.shapes[0], { name: 'Stretch', weight: 0.5 });
+      assert.equal(state.seconds, 0.5);
+      return;
+    }
     case 'LookStateChanged': {
       const [light] = message.data.lights;
       assert.equal(light.light.kind, 'Spot');
@@ -78,9 +114,15 @@ function assertBevyToUiMessage(message) {
       assert.equal(message.data.view.tone, 'Aces');
       assert.equal(message.data.view.focus, null);
       assert.equal(typeof message.data.material.material.roughness, 'number');
+      assert.equal(message.data.material.owner, '4294967331');
       assert.equal(message.data.material.surface.edit, 7);
       assert.equal(message.data.material.surface.graph.links[0].input, 'surface');
       assert.deepEqual(message.data.turntable, { lights: false, seconds: 20 });
+      assert.deepEqual(message.data.bounce, {enabled:false, resolution:16, rays:64, strength:1, seed:1});
+      assert.equal(message.data.bounce_status,'Off');
+      assert.deepEqual(message.data.render, {
+        renderer: 'Viewport', width: 1920, height: 1080, transparent: false, samples: 8, bounces: 3, seed: 1,
+      });
       for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy', 'light_patterns']) assert.equal(typeof message.data[flag], 'boolean');
       return;
     }
@@ -203,6 +245,7 @@ function assertBevyToUiMessage(message) {
       assert.equal(typeof message.data.pictures[0].node, 'number');
       return;
     case 'SurfacePictures':
+      assert.equal(message.data.owner, '4294967331');
       assert.equal(typeof message.data.pictures[0].node, 'number');
       return;
     case 'BrushPreviews':
@@ -249,7 +292,7 @@ function assertUiToBevyMessage(message) {
       assert.equal(typeof (message.data.Save??message.data.Open??message.data.SaveOver)?.path,'string');return;
     case 'ModelCommand':
       if (message.data === 'GetDisplaced') return;
-      assert.equal(typeof (message.data.Import ?? message.data.Export).path, 'string');
+      assert.equal(typeof (message.data.Import ?? message.data.ImportAtSource ?? message.data.Export).path, 'string');
       if (message.data.Export) for (const flag of ['selected_only', 'replace', 'own_geometry']) assert.equal(typeof message.data.Export[flag], 'boolean');
       return;
     case 'PaintedHeight':
@@ -257,11 +300,38 @@ function assertUiToBevyMessage(message) {
       if (message.data.Set) { assertPaintedHeightSettings(message.data.Set); return; }
       assert.deepEqual(message.data, { Bake: { splits: 1, keep_height: false } });
       return;
+    case 'WatchObjects':
+      assert.deepEqual(message.data, { enabled: true });
+      return;
+    case 'EditObjects':
+      assert.equal(message.data.expected_generation, '9007199254740993');
+      assert.deepEqual(message.data.command, { Rename: { id: 'object-1', name: 'Panel' } });
+      return;
+    case 'GetSequenceClips':
+      assert.deepEqual(message.data, { object: 'box' });
+      return;
+    case 'RenderSequence':
+      assert.deepEqual(message.data.additional, [{ id: 'lamp', clip: 'Turn' }]);
+      assert.equal(message.data.object, 'box');
+      assert.equal(message.data.clip, 'Lift');
+      assert.equal(message.data.expected_generation, '9007199254740993');
+      assert.equal(message.data.path, '/tmp/lift.exr');
+      assert.equal(message.data.profile.renderer, 'PathTracer');
+      assert.deepEqual(message.data.range, { start_seconds: 0.5, fps: 23.976, frames: 48 });
+      return;
+    case 'Timeline': {
+      const { action, object } = message.data;
+      assert.equal(object, 'box');
+      if (action.op === 'play') assert.equal(action.clip, 'Lift');
+      else assert.deepEqual(action.edit, {op: 'key', clip: 'Lift', seconds: 1, target: {property: 'translation', bone: 0}, values: [0, 1, 0], interpolation: null});
+      return;
+    }
     case 'LookCommand':
       if (message.data === 'GetState') return;
-      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
+      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetRender|SetBounce|AdjustBounce|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
       if (message.data.SetSurface) {
         const { graph, edit } = message.data.SetSurface;
+        assert.equal(message.data.SetSurface.owner, '4294967331');
         assert.equal(typeof edit, 'number');
         assert.ok(graph === null || graph.nodes.length === 2);
       }
@@ -314,6 +384,7 @@ function assertUiToBevyMessage(message) {
       if (message.data.Preview?.command.Show) assert.ok(['Flow', 'Reduce'].includes(Object.keys(message.data.Preview.command.Show.rebuild)[0]));
       if (message.data.Level) assert.deepEqual(message.data.Level.change, { Show: { level: 1 } });
       return;
+    case 'CancelSequence':
     case 'RequestBrushState':
       assert.equal(message.data, undefined);
       return;
@@ -355,6 +426,9 @@ test('rust ipc samples cover the active frontend contract surface', () => {
   assert.ok(inboundTypes.has('LayerStateChanged'));
   assert.ok(inboundTypes.has('MeshEditModeChanged'));
   assert.ok(inboundTypes.has('ModelingStateChanged'));
+  assert.ok(inboundTypes.has('ObjectsChanged'));
+  assert.ok(outboundTypes.has('WatchObjects'));
+  assert.ok(outboundTypes.has('EditObjects'));
   assert.ok(outboundTypes.has('Modeling'));
   assert.ok(outboundTypes.has('UpdateLighting'));
   assert.ok(outboundTypes.has('SetDepthView'));

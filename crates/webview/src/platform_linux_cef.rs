@@ -35,8 +35,8 @@ use cef::{
     App, Browser, BrowserSettings, CefString, CefStringUtf16, Client, DisplayHandler, ImplApp,
     ImplBrowser, ImplBrowserHost, ImplClient, ImplDisplayHandler, ImplFrame, ImplRenderHandler,
     KeyEvent, KeyEventType, LogSeverity, MouseButtonType, PaintElementType, Rect, RenderHandler,
-    Settings, WindowInfo, WrapApp, WrapClient, WrapDisplayHandler, WrapRenderHandler, api_hash,
-    sys, wrap_app, wrap_client, wrap_display_handler, wrap_render_handler,
+    ScreenInfo, Settings, WindowInfo, WrapApp, WrapClient, WrapDisplayHandler, WrapRenderHandler,
+    api_hash, sys, wrap_app, wrap_client, wrap_display_handler, wrap_render_handler,
 };
 use pentimento_ipc::{KeyboardEvent, MouseButton, MouseEvent, UiToBevy};
 use std::ffi::c_int;
@@ -57,16 +57,46 @@ pub enum CefState {
     Ready,
 }
 
-/// Shared framebuffer state between RenderHandler and LinuxCefWebview
+/// CEF hit testing and view rectangles use logical coordinates. Paint
+/// callbacks carry the physical pixel dimensions instead.
+#[derive(Clone, Copy, PartialEq)]
+struct Viewport {
+    physical: (u32, u32),
+    scale: f32,
+}
+
+impl Viewport {
+    fn new(physical: (u32, u32), scale: f64) -> Self {
+        let scale = scale as f32;
+        Self {
+            physical,
+            scale: if scale.is_finite() && scale > 0. {
+                scale
+            } else {
+                1.
+            },
+        }
+    }
+
+    fn rect(self) -> Rect {
+        let logical = |pixels| (pixels as f32 / self.scale).round().max(1.) as c_int;
+        Rect {
+            x: 0,
+            y: 0,
+            width: logical(self.physical.0),
+            height: logical(self.physical.1),
+        }
+    }
+}
+
+type Frame = (Arc<Vec<u8>>, u32, u32);
+
 pub(crate) struct SharedState {
-    /// Raw BGRA pixel data wrapped in Arc for zero-copy sharing between threads.
-    /// The Arc allows capture() to clone just the pointer (~20ns) instead of
-    /// copying the entire 18MB buffer (~6-12ms at HiDPI).
-    framebuffer: Mutex<Option<Arc<Vec<u8>>>>,
-    /// Dimensions of the framebuffer
-    framebuffer_size: Mutex<(u32, u32)>,
+    // Publish pixels and their actual dimensions atomically across resizes.
+    framebuffer: Mutex<Option<Frame>>,
+    receiver: AtomicBool,
     dirty: Arc<AtomicBool>,
-    size: Mutex<(u32, u32)>,
+    viewport: Mutex<Viewport>,
     /// Channel for sending UI messages to Bevy (for IPC via console messages)
     from_ui_tx: mpsc::UnboundedSender<UiToBevy>,
 }
@@ -82,7 +112,6 @@ const IPC_PREFIX: &str = "__PENTIMENTO_IPC__:";
 /// - More consistent rendering across platforms
 /// - GPU-accelerated compositing options
 pub struct LinuxCefWebview {
-    size: (u32, u32),
     state: CefState,
     shared: Arc<SharedState>,
     browser: Option<Browser>,
@@ -112,12 +141,17 @@ wrap_render_handler! {
     impl RenderHandler {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
-                let size = self.handler.shared.size.lock().unwrap();
-                rect.x = 0;
-                rect.y = 0;
-                rect.width = size.0 as c_int;
-                rect.height = size.1 as c_int;
+                *rect = self.handler.shared.viewport.lock().unwrap().rect();
             }
+        }
+
+        fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> c_int {
+            let Some(info) = info else { return 0; };
+            let viewport = *self.handler.shared.viewport.lock().unwrap();
+            info.device_scale_factor = viewport.scale;
+            info.rect = viewport.rect();
+            info.available_rect = viewport.rect();
+            1
         }
 
         fn on_paint(
@@ -140,19 +174,26 @@ wrap_render_handler! {
 
             let width = width as u32;
             let height = height as u32;
-            let buffer_size = (width * height * 4) as usize;
+            let Some(buffer_size) = (width as usize).checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .filter(|bytes| *bytes <= isize::MAX as usize)
+            else {
+                tracing::error!("The CEF frame is too large to address");
+                return;
+            };
 
             // Safety: CEF guarantees the buffer is valid for the duration of on_paint
             let bgra = unsafe { std::slice::from_raw_parts(buffer, buffer_size) };
 
-            // Copy the BGRA buffer and wrap in Arc for zero-copy sharing.
-            // The to_vec() copy is unavoidable (CEF owns the buffer), but wrapping
-            // in Arc allows capture() to share without another copy.
-            let buffer_copy = Arc::new(bgra.to_vec());
-
-            // Store the Arc-wrapped buffer
-            *self.handler.shared.framebuffer.lock().unwrap() = Some(buffer_copy);
-            *self.handler.shared.framebuffer_size.lock().unwrap() = (width, height);
+            // CEF owns the buffer. Keep the last good frame if a larger
+            // window cannot be backed by a new allocation.
+            let mut pixels = Vec::new();
+            if let Err(error) = pixels.try_reserve_exact(buffer_size) {
+                tracing::error!("Cannot store {width} × {height} CEF frame: {error}");
+                return;
+            }
+            pixels.extend_from_slice(bgra);
+            *self.handler.shared.framebuffer.lock().unwrap() = Some((Arc::new(pixels), width, height));
             self.handler.shared.dirty.store(true, Ordering::SeqCst);
         }
     }
@@ -189,6 +230,7 @@ wrap_display_handler! {
             if let Some(msg) = message {
                 let msg_str = msg.to_string();
                 if msg_str == "__PENTIMENTO_UI_RECEIVER_READY__" {
+                    self.handler.shared.receiver.store(true, Ordering::Release);
                     // A new document or remounted UI has installed its receiver.
                     // Re-bootstrap without replaying user mutation commands.
                     if let Some(frame) = browser.and_then(|browser| browser.main_frame()) {
@@ -333,7 +375,7 @@ fn ensure_cef_initialized() -> Result<(), WebviewError> {
         // Set up CEF settings for offscreen rendering
         let mut settings = Settings::default();
         settings.windowless_rendering_enabled = 1;
-        settings.no_sandbox = 1; // Disable sandbox for simpler setup
+        settings.no_sandbox = 0;
         settings.external_message_pump = 1; // We'll pump messages ourselves
         settings.multi_threaded_message_loop = 0;
 
@@ -402,16 +444,28 @@ fn ensure_cef_initialized() -> Result<(), WebviewError> {
 }
 
 impl LinuxCefWebview {
-    /// Create a new CEF offscreen webview
-    ///
-    /// # Arguments
-    /// * `html_content` - HTML to load (via data: URL)
-    /// * `size` - Initial viewport size
-    /// * `dirty` - Shared flag for dirty tracking
-    /// * `from_ui_tx` - Channel for UI -> Bevy messages
+    /// Create an offscreen webview at one device pixel per CSS pixel.
     pub fn new(
         html_content: &str,
         size: (u32, u32),
+        dirty: Arc<AtomicBool>,
+        from_ui_tx: mpsc::UnboundedSender<UiToBevy>,
+    ) -> Result<Self, WebviewError> {
+        Self::with_scale(html_content, size, 1., dirty, from_ui_tx)
+    }
+
+    /// Create a CEF offscreen webview at the given display scale.
+    ///
+    /// # Arguments
+    /// * `html_content` - HTML to load (via data: URL)
+    /// * `size` - Initial physical framebuffer size
+    /// * `scale` - Physical pixels per CSS pixel
+    /// * `dirty` - Shared flag for dirty tracking
+    /// * `from_ui_tx` - Channel for UI -> Bevy messages
+    pub(crate) fn with_scale(
+        html_content: &str,
+        size: (u32, u32),
+        scale: f64,
         dirty: Arc<AtomicBool>,
         from_ui_tx: mpsc::UnboundedSender<UiToBevy>,
     ) -> Result<Self, WebviewError> {
@@ -419,11 +473,12 @@ impl LinuxCefWebview {
         ensure_cef_initialized()?;
 
         // Create shared state for communication between handlers and this struct
+        let viewport = Viewport::new(size, scale);
         let shared = Arc::new(SharedState {
             framebuffer: Mutex::new(None),
-            framebuffer_size: Mutex::new((0, 0)),
+            receiver: AtomicBool::new(false),
             dirty,
-            size: Mutex::new(size),
+            viewport: Mutex::new(viewport),
             from_ui_tx: from_ui_tx.clone(),
         });
 
@@ -433,8 +488,7 @@ impl LinuxCefWebview {
         // Configure window info for offscreen rendering
         let mut window_info = WindowInfo::default();
         window_info.windowless_rendering_enabled = 1;
-        window_info.bounds.width = size.0 as c_int;
-        window_info.bounds.height = size.1 as c_int;
+        window_info.bounds = viewport.rect();
 
         // Browser settings
         let mut browser_settings = BrowserSettings::default();
@@ -466,7 +520,6 @@ impl LinuxCefWebview {
         tracing::info!("CEF browser created successfully");
 
         Ok(Self {
-            size,
             state: CefState::Loading,
             shared,
             browser,
@@ -482,16 +535,14 @@ impl LinuxCefWebview {
         // Process CEF message loop work
         cef::do_message_loop_work();
 
-        // Check if we've received our first paint (framebuffer has data)
-        if self.state == CefState::Loading {
-            let has_framebuffer = self.shared.framebuffer.lock().unwrap().is_some();
-            if has_framebuffer {
-                self.state = CefState::Ready;
-                tracing::info!("CEF webview ready");
-
-                // Inject the IPC bridge into the page
-                self.inject_ipc_bridge();
-            }
+        // Chromium can paint a transparent page before Svelte starts.
+        if self.state == CefState::Loading
+            && self.shared.receiver.load(Ordering::Acquire)
+            && self.shared.framebuffer.lock().unwrap().is_some()
+        {
+            self.state = CefState::Ready;
+            tracing::info!("CEF webview ready");
+            self.inject_ipc_bridge();
         }
     }
 
@@ -517,27 +568,24 @@ impl LinuxCefWebview {
     /// The Arc allows zero-copy sharing - cloning is just a pointer copy (~20ns).
     /// The data is in BGRA format as provided by CEF - no conversion is performed.
     pub fn capture(&mut self) -> Option<(Arc<Vec<u8>>, u32, u32)> {
-        // Arc clone is instant (~20ns) vs Vec clone (~6-12ms for 18MB)
-        let buffer = self.shared.framebuffer.lock().unwrap().clone()?;
-        let (width, height) = *self.shared.framebuffer_size.lock().unwrap();
-        Some((buffer, width, height))
+        self.shared.framebuffer.lock().unwrap().clone()
     }
 
-    /// Resize the webview
     pub fn resize(&mut self, width: u32, height: u32) {
-        if self.size == (width, height) {
-            return;
-        }
+        let scale = self.shared.viewport.lock().unwrap().scale;
+        self.set_viewport(width, height, f64::from(scale));
+    }
 
-        self.size = (width, height);
-        *self.shared.size.lock().unwrap() = (width, height);
-        tracing::info!("CEF webview resized to {}x{}", width, height);
-
-        // Notify CEF of resize
-        if let Some(browser) = &self.browser {
-            if let Some(host) = browser.host() {
-                host.was_resized();
-            }
+    pub fn set_viewport(&mut self, width: u32, height: u32, scale: f64) {
+        let next = Viewport::new((width, height), scale);
+        // Drop this lock before notifying Chromium, which can synchronously
+        // request both the view rectangle and the current screen information.
+        let previous = std::mem::replace(&mut *self.shared.viewport.lock().unwrap(), next);
+        if previous != next
+            && let Some(host) = self.browser.as_ref().and_then(|b| b.host())
+        {
+            host.notify_screen_info_changed();
+            host.was_resized();
         }
     }
 
@@ -679,5 +727,37 @@ impl Drop for LinuxCefWebview {
 
         // Note: CefShutdown() should only be called when the app exits,
         // not when individual webviews are dropped
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::Viewport;
+
+    #[test]
+    fn cef_reports_logical_coordinates_across_monitor_changes() {
+        for (size, scale) in [((1920, 1080), 1.), ((2880, 1620), 1.5), ((3840, 2160), 2.)] {
+            let view = Viewport::new(size, scale);
+            let rect = view.rect();
+            assert_eq!((rect.width, rect.height), (1920, 1080));
+            assert_eq!(view.physical, size);
+        }
+        let size = (1920, 1080);
+        let new_monitor = Viewport::new(size, 1.5);
+        assert!(new_monitor != Viewport::new(size, 1.));
+        let rect = new_monitor.rect();
+        assert_eq!((rect.width, rect.height), (1280, 720));
+    }
+
+    #[test]
+    fn cef_always_has_a_nonempty_view_during_resizes() {
+        for scale in [0., f64::NAN, f64::INFINITY, -1.] {
+            let view = Viewport::new((0, 73), scale);
+            let rect = view.rect();
+            assert_eq!(view.scale, 1.);
+            assert_eq!((rect.width, rect.height), (1, 73));
+        }
+        let rect = Viewport::new((1700, 1000), 1.5).rect();
+        assert_eq!((rect.width, rect.height), (1133, 667));
     }
 }

@@ -16,10 +16,12 @@ mod height;
 mod layers;
 mod modeling;
 mod object;
+mod objects;
 mod paint;
 mod pictures;
 mod sculpt;
 mod shell;
+mod timeline;
 mod widgets;
 
 /// A control as assistive technology sees it.
@@ -90,12 +92,13 @@ impl Harness {
             self.told_modifiers = self.modifiers;
             events.insert(0, egui::Event::ModifiersChanged(self.modifiers));
         }
-        let input = egui::RawInput {
+        let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             ..Default::default()
         };
+        self.runtime.prepare_input(&mut input);
         let mut commands = Vec::new();
         let mut output = self.ctx.run_ui(input, |ui| {
             commands.extend(show_root_ui(

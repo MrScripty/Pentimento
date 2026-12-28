@@ -1,6 +1,6 @@
 //! The sculpting workspace: its options, its tools, and the dock with brush and mesh.
 use crate::{
-    app::{Tool, spring, tool_strip},
+    app::{spring, tool_strip},
     asks::Asks,
     brushes,
     egui::{self, Ui},
@@ -15,8 +15,7 @@ use crate::{
 };
 use pentimento_frontend_core::numbers::Range;
 use pentimento_ipc::{
-    SculptAlpha, SculptAxis, SculptBrushSettings, SculptCommand, SculptFalloff, SculptFilter,
-    SculptFlowSettings, SculptOperation, SculptRebuild, SculptShading, SculptTool, SculptToolGroup,
+    SculptAlpha, SculptBrushSettings, SculptCommand, SculptOperation, SculptTool, SculptToolGroup,
 };
 
 mod flow;
@@ -24,92 +23,25 @@ mod levels;
 mod mesh;
 mod preview;
 
-/// Numbers of operations that were not sent yet.
-pub(crate) struct Sculpt {
-    faces: f32,
-    keep: f32,
-    side: (SculptAxis, bool),
-    filter: SculptFilter,
-    amount: f32,
-    flow: SculptFlowSettings,
-    flow_goal: Goal,
-    /// Quads or triangles, if the user chose. Quads stay quads otherwise.
-    into_quads: Option<bool>,
-    reduce_goal: Goal,
-    /// The rebuild that was sent to be tried last, for each kind.
-    tried: [Option<SculptRebuild>; 2],
-}
+pub(crate) use pentimento_frontend_core::sculpt::Sculpt;
+use pentimento_frontend_core::sculpt::{FALLOFFS, FILTERS, Goal, SHADINGS, mask_actions};
 
-/// Whether the distance from the shape decides how many faces are made.
-struct Goal {
-    by_distance: bool,
-    /// In percent of the longest side of the object.
-    distance: f32,
-}
-impl Default for Goal {
-    fn default() -> Self {
-        Self {
-            by_distance: false,
-            distance: 0.1,
-        }
-    }
-}
 fn distance_slider(label: &str, distance: f32) -> Slider<'_> {
     let range = Range::new(0.001, 5.0, 0.001).power(3.0);
     Slider::new(label, distance, range).unit("%").hint(
         "How far the new surface may be from the old one anywhere, as a part of the object’s longest side.",
     )
 }
-impl Default for Sculpt {
-    fn default() -> Self {
-        Self {
-            faces: 100_000.0,
-            keep: 0.5,
-            side: (SculptAxis::X, true),
-            filter: SculptFilter::Smooth,
-            amount: 0.5,
-            flow: SculptFlowSettings::default(),
-            flow_goal: Goal::default(),
-            into_quads: None,
-            reduce_goal: Goal::default(),
-            tried: [None; 2],
-        }
-    }
-}
-
 pub(crate) fn strip(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
     let Some(brush) = &state.sculpt else { return };
-    let tools: Vec<_> = state
-        .catalog
-        .sculpt_tools
-        .iter()
-        .map(|t| Tool {
-            tool: t.tool,
-            label: &t.label,
-            hint: &t.hint,
-            key: t.shortcut.as_deref(),
-            icon: &t.icon,
-            group: t.group as u8,
-        })
-        .collect();
+    let tools = state.catalog.sculpt_strip();
     let busy = state.sculpt_mesh.as_ref().is_some_and(|m| m.busy.is_some());
     if let Some(tool) = tool_strip(ui, brush.tool, !busy, &tools) {
         asks.sculpt(SculptCommand::SetTool { tool });
     }
 }
 
-/// What a tool does, and its opposite. Tools that move or even out have none.
-fn directions(brush: &SculptBrushSettings, moves: bool) -> Option<[&'static str; 2]> {
-    match brush.tool {
-        SculptTool::Mask => Some(["Protect", "Release"]),
-        SculptTool::Pinch => Some(["Gather", "Spread"]),
-        SculptTool::Crease => Some(["Groove", "Ridge"]),
-        SculptTool::Smooth | SculptTool::Flatten | SculptTool::Fill | SculptTool::Scrape => None,
-        _ if moves => None,
-        _ => Some(["Raise", "Carve"]),
-    }
-}
-
+use pentimento_frontend_core::workspace::directions;
 pub(crate) fn options(
     ui: &mut Ui,
     state: &EguiUiSnapshot,
@@ -213,15 +145,7 @@ pub(crate) fn dock(
         ""
     };
     Section::new("Mask").note(note).show(ui, |ui| {
-        let actions = [
-            ("Clear", masked, SculptOperation::ClearMask),
-            ("Invert", true, SculptOperation::InvertMask),
-            ("Mask all", true, SculptOperation::FillMask),
-            ("Soften", masked, SculptOperation::BlurMask),
-            ("Sharpen", masked, SculptOperation::SharpenMask),
-            ("Grow", masked, SculptOperation::GrowMask),
-            ("Shrink", masked, SculptOperation::ShrinkMask),
-        ];
+        let actions = mask_actions(masked);
         let shown = actions.map(|(label, on, _)| (label, on && free));
         if let Some(pressed) = action_grid(ui, 3, &shown) {
             asks.sculpt_operation(actions[pressed].2);
@@ -229,13 +153,7 @@ pub(crate) fn dock(
     });
     Section::new("Whole object").show(ui, |ui| {
         ui.add_enabled_ui(free, |ui| {
-            let filters = [
-                Entry::new(SculptFilter::Smooth, "Smooth"),
-                Entry::new(SculptFilter::Sharpen, "Sharpen"),
-                Entry::new(SculptFilter::Inflate, "Inflate"),
-                Entry::new(SculptFilter::Relax, "Even out triangles"),
-                Entry::new(SculptFilter::Noise, "Roughen"),
-            ];
+            let filters = FILTERS.map(|(value, label)| Entry::new(value, label));
             let filter = Dropdown::new("Filter").show(ui, Some(sculpt.filter), &filters);
             sculpt.filter = filter.unwrap_or(sculpt.filter);
             let whole = Range::new(0.0, 100.0, 1.0);
@@ -250,13 +168,7 @@ pub(crate) fn dock(
         hint(ui, "Masked areas stay as they are.");
     });
     Section::new("Display").show(ui, |ui| {
-        let shadings = [
-            Entry::new(SculptShading::Object, "Own material"),
-            Entry::new(SculptShading::Clay, "Clay"),
-            Entry::new(SculptShading::Wax, "Red wax"),
-            Entry::new(SculptShading::Metal, "Dark metal"),
-            Entry::new(SculptShading::Normals, "Surface direction"),
-        ];
+        let shadings = SHADINGS.map(|(value,label)|Entry::new(value,label));
         if let Some(shading) = Dropdown::new("Shading").show(ui, Some(brush.shading), &shadings) {
             asks.sculpt(SculptCommand::SetShading { shading });
         }
@@ -270,35 +182,6 @@ pub(crate) fn dock(
     });
     height::show(ui, state, &mut runtime.height, free, asks);
 }
-
-/// Shapes of the falloff in a box of 30 by 20.
-const FALLOFFS: [(SculptFalloff, &str, &str); 5] = [
-    (
-        SculptFalloff::Smooth,
-        "Smooth falloff",
-        "M2 17 C9 17 9 3 15 3 C21 3 21 17 28 17",
-    ),
-    (
-        SculptFalloff::Sphere,
-        "Round falloff",
-        "M2 17 C2 -1.5 28 -1.5 28 17",
-    ),
-    (
-        SculptFalloff::Linear,
-        "Straight falloff",
-        "M2 17 L15 3 L28 17",
-    ),
-    (
-        SculptFalloff::Sharp,
-        "Sharp falloff",
-        "M2 17 C12 16 14 10 15 3 C16 10 18 16 28 17",
-    ),
-    (
-        SculptFalloff::Constant,
-        "No falloff",
-        "M2 17 L4 17 L4 4 L26 4 L26 17 L28 17",
-    ),
-];
 
 fn brush_settings(
     ui: &mut Ui,

@@ -208,7 +208,7 @@ pub fn create_frontend(
         #[cfg(feature = "cef")]
         CompositeMode::Cef => {
             // CEF mode - BGRA format (native Chromium format)
-            let webview = pentimento_webview::CefWebview::new(&config.html, config.size)
+            let webview = pentimento_webview::CefWebview::with_scale(&config.html, config.size, config.scale_factor)
                 .map_err(|e| FrontendError::Backend(e.to_string()))?;
 
             Ok(FrontendResource {
@@ -562,7 +562,7 @@ pub fn handle_frontend_resize(
     last_size.scale_factor = scale_factor;
 
     // Resize the backend
-    frontend.backend.resize(width, height);
+    frontend.backend.set_viewport(width, height, scale_factor);
 
     // Resize the texture (only if using capture-based mode)
     if !matches!(status.mode, CompositeMode::Overlay) {

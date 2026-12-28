@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { chromium } from 'playwright-core';
+import { rendererIsolation } from './cef-isolation.mjs';
 import { deformationRegion, assertRegionRestored } from './sculpt-history-pixels.mjs';
 import { assertNativeScene, assertNativeDepthScene } from './depth-view-pixels.mjs';
 import { assertContinuousPaint } from './paint-stroke-pixels.mjs';
@@ -72,8 +73,8 @@ async function parkPointer(name, { synchronize = true, uiOwned = false } = {}) {
     // Move to empty viewport so brush gizmos/hover highlights cannot masquerade
     // as a geometry change in before/after viewport comparisons.
     const parkedLogOffset = log().length;
-    xdo('mousemove', '--window', windowId, 20, height - 30);
-    if (synchronize) await until(() => parkedPointerFrames(log().slice(parkedLogOffset), 20, height - 30, { uiOwned }),
+    xdo('mousemove', '--window', windowId, 72, height - 30);
+    if (synchronize) await until(() => parkedPointerFrames(log().slice(parkedLogOffset), 72, height - 30, { uiOwned }),
         `${name}: off-target hover through gizmo/presentation update frames`, 30000);
 }
 async function capture(name, { synchronize = true, uiOwned = false } = {}) {
@@ -96,13 +97,11 @@ function difference(a, b) {
 }
 async function clickAt(x, y) {
     xdo('mousemove', '--window', windowId, Math.round(x), Math.round(y));
-    // Bevy Click targets the previous hover frame. Give native picking time to
-    // establish hover and keep the press across frames on software-rendered CI.
-    await pause(1000);
+    // On software rendering the entire click can arrive between redraws.
     let primaryError;
     try {
         xdo('mousedown', '1');
-        await pause(1000);
+        await pause(75);
     } catch (error) {
         primaryError = error;
         throw error;
@@ -117,15 +116,15 @@ async function clickAt(x, y) {
 async function nativeClick(locator) {
     await locator.waitFor({ state: 'visible' });
     let box = await locator.boundingBox(); assert.ok(box);
-    if (box.y < 60 || box.y + box.height > height - 12) {
+    if (box.y < 0 || box.y + box.height > height - 12) {
         // Read bounds only; scrolling is genuine X11 wheel input on the panel.
-        const panel = await page.locator('[data-ui-region="brush-panel"]').boundingBox();
+        const panel = await page.locator('[data-ui-region="dock"]:visible').boundingBox();
         assert.ok(panel, 'Off-screen native control has no scrollable brush panel');
         await until(async () => {
             box = await locator.boundingBox();
-            if (box.y >= 60 && box.y + box.height <= height - 12) return true;
+            if (box.y >= 0 && box.y + box.height <= height - 12) return true;
             xdo('mousemove', '--window', windowId, Math.round(panel.x + panel.width / 2), Math.round(panel.y + panel.height / 2));
-            xdo('click', box.y < 60 ? '4' : '5');
+            xdo('click', box.y < 0 ? '4' : '5');
             await pause(400); return false;
         }, 'native wheel scroll to requested brush control');
     }
@@ -187,8 +186,8 @@ async function failureDiagnostics() {
                 sculpt_hit_element: point ? describe(document.elementFromPoint(point.x, point.y)) : null,
                 headings: [...document.querySelectorAll('h1,h2,h3')].map(element => element.textContent),
                 alerts: [...document.querySelectorAll('[role="alert"]')].map(element => element.textContent),
-                brush_panels: [...document.querySelectorAll('.brush-panel')].map(element => element.textContent),
-                regions: [...document.querySelectorAll('.toolbar,.side-panel,.brush-panel,.add-menu-backdrop')].map(element => {
+                brush_panels: [...document.querySelectorAll('.dock, .options')].map(element => element.textContent),
+                regions: [...document.querySelectorAll('.toolbar,.dock,.options,.add-menu-backdrop')].map(element => {
                     const rect = element.getBoundingClientRect();
                     return { ...describe(element), x: rect.x, y: rect.y, width: rect.width, height: rect.height,
                         scroll_top: element.scrollTop, scroll_height: element.scrollHeight, client_height: element.clientHeight };
@@ -207,7 +206,8 @@ try {
     // CEF documents port=0 as ephemeral. Chromium's production socket factory
     // binds loopback only; verify that at runtime before using the endpoint.
     console.log(JSON.stringify({ type: 'pentimento.cef.configuration', cef_rendering: cefRendering, cef_args: cefRenderingArgs }));
-    app = spawn('./launcher.sh', ['--run', '--frontend', 'cef', '--', '--remote-debugging-port=0', ...cefRenderingArgs], {
+    const launch = process.env.PENTIMENTO_CEF_PREBUILT === '1' ? '--run-built' : '--run';
+    app = spawn('./launcher.sh', [launch, '--frontend', 'cef', '--', '--remote-debugging-port=0', ...cefRenderingArgs], {
         cwd: root, detached: true, stdio: ['ignore', logFd, logFd],
         env: { ...process.env, RUST_LOG: 'info,pentimento::input::mouse=debug,pentimento_scene::native_history=debug', PENTIMENTO_NATIVE_DIAGNOSTICS: '1', PENTIMENTO_LAUNCHER_STATE_ROOT: `${out}/state`, GDK_BACKEND: 'x11', LIBGL_ALWAYS_SOFTWARE: '1', WGPU_BACKEND: 'vulkan' },
     });
@@ -226,6 +226,8 @@ try {
     browser = await chromium.connectOverCDP(endpoint);
     page = await until(() => browser.contexts().flatMap(context => context.pages()).find(page => page.url().startsWith('data:text/html')), 'actual CEF UI page');
     await page.getByRole('button', { name: 'Reset Camera', exact: true }).waitFor();
+    stage = 'renderer-isolation';
+    record('renderer-isolation', await until(() => rendererIsolation(browser, app.pid), 'sandboxed CEF renderer', 5000));
     // Read-only trace: no input dispatch, focus changes, or backend commands.
     await page.evaluate(() => {
         const evidence = { time_origin_ms: performance.timeOrigin, keys: [], focus: [], wheel: [] };
@@ -334,7 +336,7 @@ try {
         'native mesh selection');
     await key('ctrl+Tab', () => log().includes('Entered sculpt mode for entity'), 'native sculpt mode entry');
     stage = 'sculpt_panel';
-    await page.getByRole('heading', { name: 'Sculpt brushes' }).waitFor();
+    await page.getByRole('toolbar', { name: 'Sculpt tools', exact: true }).waitFor();
     await nativeClick(page.getByRole('button', { name: 'Grab', exact: true }));
     await until(() => page.getByRole('button', { name: 'Grab', exact: true }).getAttribute('aria-pressed').then(value => value === 'true'), 'backend Grab selection');
     stage = 'sculpt_clamped_number_commit';
@@ -342,25 +344,25 @@ try {
     await fill(clampedRadius, '10');
     const clampLogOffset = log().length;
     await fill(clampedRadius, '100', '10');
-    await until(async () => Number(await page.locator('#sculpt-radius').inputValue()) === 10
+    await until(async () => Number(await page.getByRole('slider', { name: 'Radius', exact: true }).getAttribute('aria-valuetext')) === 10
         && /Sculpt radius accepted: value=10(?:\.0)? pipeline=Some\(10(?:\.0)?\)/.test(log().slice(clampLogOffset)),
     'clamped number, slider and actual sculpt preset radius agree');
     record('sculpt_clamped_number_commit', { draft: 100, committed_number: 10, accepted_pipeline_radius: 10 });
     await fill(page.getByRole('spinbutton', { name: 'Radius value', exact: true }), '0.8');
-    await clickAt(35, height - 35); // Misses the sculpt target and clears widget focus.
+    await clickAt(72, height - 35); // Misses the sculpt target and clears widget focus.
     record('sculpt_panel_settings', { tool: 'Grab', radius: .8 });
     const panelFrame = await capture('sculpt-panel-painted');
-    const panelPixels = assertPaintedUiRegion(panelFrame, width, height, await page.locator('[data-ui-region="brush-panel"]').boundingBox(), 'sculpt controls');
+    const panelPixels = assertPaintedUiRegion(panelFrame, width, height, await page.locator('[data-ui-region="dock"]:visible').boundingBox(), 'sculpt controls');
     record('sculpt_panel_painted', { ...panelPixels, screenshot: panelFrame.screenshot });
 
     stage = 'sculpt_widget_capture';
     const radiusLogOffset = log().length;
     const controlStarts = starts(); const beforeControl = await capture('sculpt-before-widget');
-    const slider = await page.locator('#sculpt-radius').boundingBox();
+    const slider = await page.getByRole('slider', { name: 'Radius', exact: true }).boundingBox();
     await drag(slider.x + slider.width / 2, slider.y + slider.height / 2, sx - slider.x - slider.width / 2, sy - slider.y - slider.height / 2);
     assert.deepEqual(starts(), controlStarts, 'UI widget drag started an underlying brush stroke');
     const acceptedRadius = await until(async () => {
-        const radius = Number(await page.locator('#sculpt-radius').inputValue());
+        const radius = Number(await page.getByRole('slider', { name: 'Radius', exact: true }).getAttribute('aria-valuetext'));
         const number = Number(await page.getByRole('spinbutton', { name: 'Radius value', exact: true }).inputValue());
         const receipt = [...log().slice(radiusLogOffset).matchAll(/Sculpt radius accepted: value=([\d.e+-]+) pipeline=Some\(([\d.e+-]+)\)/g)].at(-1);
         if (receipt && Math.abs(Number(receipt[1]) - radius) < 0.00001
@@ -372,12 +374,15 @@ try {
     assert.ok(controlDelta.mean_max_channel_difference < 2, 'Sculpt geometry changed during UI drag');
     record('sculpt_widget_no_stroke', { ...controlDelta, accepted_radius: acceptedRadius, stroke_starts: starts(), screenshot: afterControl.screenshot, native_pointer_trace: pointerTrace() });
     await fill(page.getByRole('spinbutton', { name: 'Radius value', exact: true }), '0.8');
-    await clickAt(35, height - 35);
+    await clickAt(72, height - 35);
     const beforeSculpt = await capture('sculpt-before-stroke'); const beforeStarts = starts();
+    const sample = 3 * (Math.round(sy) * width + Math.round(sx));
+    const [r, , b] = beforeSculpt.pixels.subarray(sample, sample + 3);
+    assert.ok(b > r + 50, 'typing a decimal in Radius moved the sphere out from under the brush');
     const beforeSculptFrames = [beforeSculpt, await capture('sculpt-before-noise-1'), await capture('sculpt-before-noise-2')];
     stage = 'sculpt_stroke';
-    const sculptUndo = page.getByRole('button', { name: 'Undo sculpt stroke', exact: true });
-    const sculptRedo = page.getByRole('button', { name: 'Redo sculpt stroke', exact: true });
+    const sculptUndo = page.getByRole('button', { name: 'Undo', exact: true });
+    const sculptRedo = page.getByRole('button', { name: 'Redo', exact: true });
     const sculptLogOffset = log().length;
     await drag(sx, sy, 24, -12);
     await until(() => starts().sculpt > beforeStarts.sculpt, 'native sculpt stroke start');
@@ -453,27 +458,27 @@ try {
     assert.ok(difference(beforeSculpt, branchedSculpt).changed_pixels > 25, 'New sculpt branch has no visible deformation');
     record('sculpt_new_branch', { screenshot: branchedSculpt.screenshot });
 
-    await key('Tab'); assert.equal(await page.getByRole('heading', { name: 'Sculpt brushes' }).count(), 1);
+    await key('Tab'); assert.equal(await page.getByRole('toolbar', { name: 'Sculpt tools', exact: true }).count(), 1);
     // Tab may focus a browser widget. Return keyboard ownership to the viewport
     // before its Ctrl+Tab shortcut; a miss in sculpt mode preserves selection.
-    await clickAt(35, height - 35);
+    await clickAt(72, height - 35);
     stage = 'sculpt_mode_ownership';
     const exitLogOffset = log().length;
     await key('ctrl+Tab', () => log().slice(exitLogOffset).includes('Exited sculpt mode'), 'native sculpt exit receipt');
-    await until(() => page.getByRole('heading', { name: 'Sculpt brushes' }).count().then(n => n === 0), 'sculpt exit');
+    await until(() => page.getByRole('toolbar', { name: 'Sculpt tools', exact: true }).count().then(n => n === 0), 'sculpt exit');
     const reentryLogOffset = log().length;
     await key('ctrl+Tab', () => log().slice(reentryLogOffset).includes('Entered sculpt mode for entity'), 'native sculpt reentry receipt');
-    await page.getByRole('heading', { name: 'Sculpt brushes' }).waitFor();
-    await until(async () => Number(await page.locator('#sculpt-radius').inputValue()) === .8
+    await page.getByRole('toolbar', { name: 'Sculpt tools', exact: true }).waitFor();
+    await until(async () => Number(await page.getByRole('slider', { name: 'Radius', exact: true }).getAttribute('aria-valuetext')) === .8
         && Number(await page.getByRole('spinbutton', { name: 'Radius value', exact: true }).inputValue()) === .8,
     'backend sculpt radius persists through exit and reentry');
     const finalExitLogOffset = log().length;
     await key('ctrl+Tab', () => log().slice(finalExitLogOffset).includes('Exited sculpt mode'), 'native final sculpt exit receipt');
-    await until(() => page.getByRole('heading', { name: 'Sculpt brushes' }).count().then(n => n === 0), 'final sculpt exit');
+    await until(() => page.getByRole('toolbar', { name: 'Sculpt tools', exact: true }).count().then(n => n === 0), 'final sculpt exit');
     record('sculpt_mode_ownership', { plain_tab_preserved_sculpt: true, exit_reentry: true, screenshot: (await capture('sculpt-after-exit')).screenshot });
 
     stage = 'paint_entry';
-    await clickAt(35, height - 35); await key('shift+a');
+    await clickAt(72, height - 35); await key('shift+a');
     await page.getByRole('dialog', { name: 'Add Object', exact: true }).waitFor();
     // The modal backdrop intentionally owns the parked pointer across the whole
     // viewport. Require that ownership for this UI frame; geometry captures
@@ -482,16 +487,16 @@ try {
     const menuBounds = await page.locator('.add-menu').boundingBox();
     assertNativeClickBounds(menuBounds, width, height);
     record('native_open_menu', { ...assertPaintedUiRegion(menuFrame, width, height, menuBounds, 'Add Object menu'), bounds: menuBounds, screenshot: menuFrame.screenshot });
-    await nativeClick(page.getByRole('button', { name: 'Paint', exact: true }));
-    await page.getByRole('heading', { name: 'Canvas paint' }).waitFor();
+    await nativeClick(page.getByRole('dialog', { name: 'Add Object' }).getByRole('button', { name: 'Paint', exact: true }));
+    await page.getByRole('toolbar', { name: 'Paint tools', exact: true }).waitFor();
     await fill(page.getByRole('textbox', { name: 'Hex color', exact: true }), '#ff00ff');
-    await fill(page.getByRole('spinbutton', { name: 'Radius value', exact: true }), '24');
-    await clickAt(35, height - 35); // Outside canvas bounds and any panel.
-    const undo = page.getByRole('button', { name: 'Undo canvas stroke', exact: true });
+    await fill(page.getByRole('spinbutton', { name: 'Size value', exact: true }), '24');
+    await clickAt(72, height - 35); // Outside canvas bounds and any panel.
+    const undo = page.getByRole('button', { name: 'Undo', exact: true });
     assert.equal(await undo.isDisabled(), true);
     stage = 'paint_widget_capture';
     const paintControlStarts = starts(); const paintBeforeControl = await capture('paint-before-widget');
-    const paintSlider = await page.locator('#paint-radius').boundingBox();
+    const paintSlider = await page.getByRole('slider', { name: 'Size', exact: true }).boundingBox();
     await drag(paintSlider.x + paintSlider.width / 2, paintSlider.y + paintSlider.height / 2,
         width * .43 - paintSlider.x - paintSlider.width / 2, height * .52 - paintSlider.y - paintSlider.height / 2);
     assert.deepEqual(starts(), paintControlStarts, 'Paint widget drag started an underlying brush stroke');
@@ -499,8 +504,8 @@ try {
     const paintAfterControl = await capture('paint-after-widget'); const paintControlDelta = difference(paintBeforeControl, paintAfterControl);
     assert.ok(paintControlDelta.mean_max_channel_difference < 2, 'Canvas pixels changed during UI drag');
     record('paint_widget_no_stroke', { ...paintControlDelta, stroke_starts: starts(), screenshot: paintAfterControl.screenshot });
-    await fill(page.getByRole('spinbutton', { name: 'Radius value', exact: true }), '24');
-    await clickAt(35, height - 35);
+    await fill(page.getByRole('spinbutton', { name: 'Size value', exact: true }), '24');
+    await clickAt(72, height - 35);
     stage = 'paint_stroke';
     const beforePaint = await capture('paint-before-stroke'); const paintStarts = starts();
     await drag(width * .43, height * .52, 90, -25);
@@ -563,16 +568,21 @@ try {
     const projectionSource = await capture('paint-projection-source');
     assertContinuousPaint(afterUndo, projectionSource, width, height,
         { x: width * .43, y: height * .52 }, { x: width * .43 + 90, y: height * .52 - 25 });
-    await nativeClick(page.getByRole('checkbox', { name: 'Live projection', exact: true }));
-    await until(() => page.getByRole('checkbox', { name: 'Live projection', exact: true }).isChecked(), 'live projection backend state');
-    await nativeClick(page.getByRole('button', { name: 'Project canvas onto objects', exact: true }));
-    await until(() => log().includes('Live projection enabled') && log().includes('Project to scene requested'), 'production projection event handlers');
+    const liveOffset = log().length;
+    await nativeClick(page.getByRole('checkbox', { name: 'Project while painting', exact: true }));
+    await until(() => page.getByRole('checkbox', { name: 'Project while painting', exact: true }).isChecked(), 'live projection backend state');
+    await until(() => log().slice(liveOffset).includes('Live projection enabled'), 'live projection handler');
+    const projectOffset = log().length;
+    await nativeClick(page.getByRole('button', { name: 'Project onto objects', exact: true }));
+    const projected = () => log().slice(projectOffset).match(/Manual projection processed: requests=1 painted_canvas_receivers=([1-9]\d*)/);
+    await until(projected, 'manual projection processed with painted receivers');
     const projectionFrame = await capture('paint-after-projection');
     record('projection_controls', { live_projection: true, applied: true, engine_event_log: true,
-        nonempty_source: true, source_screenshot: projectionSource.screenshot, screenshot: projectionFrame.screenshot });
+        painted_canvas_receivers: Number(projected()[1]), nonempty_source: true,
+        source_screenshot: projectionSource.screenshot, screenshot: projectionFrame.screenshot });
 
     stage = 'projection_receiver_history';
-    const redo = page.getByRole('button', { name: 'Redo canvas stroke', exact: true });
+    const redo = page.getByRole('button', { name: 'Redo', exact: true });
     const receiver = () => projectionReceipts(log()).at(-1);
     async function inspectReceiver(name) {
         const frame = await capture(name);
@@ -581,21 +591,21 @@ try {
     }
     async function returnToCanvas() {
         // Hidden source stays the active editable canvas; no synthetic mode change.
-        assert.equal(await page.getByRole('heading', { name: 'Canvas paint' }).count(), 1);
+        assert.equal(await page.getByRole('toolbar', { name: 'Paint tools', exact: true }).count(), 1);
     }
-    await nativeClick(page.getByRole('checkbox', { name: 'Show source canvas', exact: true }));
-    await until(() => page.getByRole('checkbox', { name: 'Show source canvas', exact: true }).isChecked().then(v => !v), 'backend source visibility');
+    await nativeClick(page.getByRole('checkbox', { name: 'Show canvas', exact: true }));
+    await until(() => page.getByRole('checkbox', { name: 'Show canvas', exact: true }).isChecked().then(v => !v), 'backend source visibility');
     // Remove the earlier source stroke. The atlas must clear before baseline capture.
     await nativeClick(undo);
     await until(() => receiver()?.painted_texels === 0 && !receiver()?.active, 'actual receiver atlas cleared by source Undo');
     const pristineTarget = await inspectReceiver('projection-target-before');
     await returnToCanvas();
-    await fill(page.getByRole('spinbutton', { name: 'Radius value', exact: true }), '14');
+    await fill(page.getByRole('spinbutton', { name: 'Size value', exact: true }), '14');
     // This metallic receiver produced only16RGBunits of change at45%opacity.
     // Use a real opaque brush commit for visible inspection; keep the strict
     // receiver mask, magenta threshold and calibrated history oracle unchanged.
     await fill(page.getByRole('spinbutton', { name: 'Opacity value', exact: true }), '100');
-    await clickAt(35, height - 35);
+    await clickAt(72, height - 35);
     // Paint over the real sphere, rather than an arbitrary background location.
     await drag(sculptPoint.x - 35, sculptPoint.y - 10, 70, 0);
     await until(() => receiver()?.painted_texels > 100 && receiver()?.texture_bound && !receiver()?.active, 'actual UV target image after first stroke');
@@ -604,11 +614,11 @@ try {
     const firstRendered = assertRenderedTarget(pristineTarget.frame, firstTarget.frame, width, height, firstTarget.state);
     record('projection_target_pixels', { ...firstRendered, engine: firstTarget.state, screenshot: firstTarget.frame.screenshot });
     await returnToCanvas();
-    const once = receiver(); await nativeClick(page.getByRole('button', { name: 'Project canvas onto objects', exact: true }));
+    const once = receiver(); await nativeClick(page.getByRole('button', { name: 'Project onto objects', exact: true }));
     await capture('projection-repeat-apply');
     assert.equal(receiver().atlas, once.atlas, 'Repeat Apply accumulated paint');
     assert.equal(receiver().image, once.image, 'Repeat Apply changed target image');
-    await clickAt(35, height - 35);
+    await clickAt(72, height - 35);
     await drag(sculptPoint.x - 35, sculptPoint.y + 4, 70, 0);
     await until(() => receiver()?.image !== firstTarget.state.image && !receiver()?.active, 'second layered stroke changed actual target image');
     const secondTarget = await inspectReceiver('projection-target-layered');
@@ -617,7 +627,7 @@ try {
     const layeredRegion = receiverHistoryRegion(deformationRegion(firstTarget.frames, secondTarget.frames, width, height), [firstTarget.state, secondTarget.state]);
     assert.ok(layeredRegion.pixels.length > 100, 'Second stroke produced no independent rendered target change');
     await returnToCanvas();
-    await clickAt(35, height - 35);
+    await clickAt(72, height - 35);
     xdo('mousemove', '--window', windowId, Math.round(sculptPoint.x), Math.round(sculptPoint.y - 30));
     await pause(400); xdo('mousedown', '1');
     try {
@@ -652,7 +662,7 @@ try {
 
     await returnToCanvas(); await nativeClick(undo);
     await until(() => receiver()?.image === firstTarget.state.image && receiver()?.redo === 1, 'Undo before native Redo shortcut');
-    await clickAt(35, height - 35);
+    await clickAt(72, height - 35);
     await key('ctrl+shift+z', () => receiver()?.image === secondTarget.state.image && receiver()?.redo === 0, 'native paint Redo shortcut');
     const shortcutTarget = await inspectReceiver('projection-target-redo-shortcut');
     assertReceiverEndpoint(layeredRegion, secondTarget.frame, shortcutTarget.frame, shortcutTarget.state);

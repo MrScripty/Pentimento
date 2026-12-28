@@ -1,0 +1,50 @@
+.file-backdrop {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, .44);
+    z-index: 400;
+    pointer-events: auto;
+}
+.file-prompt {
+    display: flex;
+    flex-direction: column;
+    width: 558px;
+    max-width: 90%;
+    max-height: 92%;
+    overflow-y: auto;
+    gap: 10px;
+    padding: 24px;
+    border-radius: 7px;
+    color: #e2e2e2;
+    background: #303030;
+    font-size: 14px;
+}
+.file-prompt h2 { font-size: 20px; color: white; }
+.file-prompt p { line-height: 1.4; }
+.file-row { display: flex; align-items: center; gap: 10px; }
+.file-row.end { justify-content: flex-end; }
+.file-row.wrap { flex-wrap: wrap; }
+.file-prompt #project-path, .file-prompt input[type="number"] {
+    padding: 6px;
+    flex: 1;
+    min-width: 0;
+    border: 1px solid #5a5a5a;
+    background: #232323;
+    color: white;
+    border-radius: 4px;
+}
+.file-prompt button {
+    padding: 7px 15px;
+    border: none;
+    background: #3a3a3a;
+    color: #e2e2e2;
+    border-radius: 4px;
+}
+.file-prompt button:hover { background: #4a4a4a; }
+.file-prompt button.selected { background: #a9bf93; color: #161a13; }
+.file-prompt button:disabled { background: #383838; color: #a9a9a9; }
+.file-prompt :focus-visible { outline: 2px solid #a9bf93; }
+.file-error { color: #ffb0a8; }
