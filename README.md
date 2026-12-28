@@ -1,6 +1,6 @@
 # Pentimento
 
-**Sculpt, texture, light and render 3D art.** Pentimento is a desktop app, free and open source under the permissive [Apache 2.0 license](LICENSE).
+**Model, sculpt, paint, animate and render 3D art.** Pentimento combines a reusable Rust engine, a [headless agent API](docs/agent-api.md), four editor implementations and a browser build under the [Apache 2.0 license](LICENSE).
 
 ![The Paint workspace with a lit reef scene: an octopus on a mossy rock, with corals, kelp and a crab around it, and brushes, colors and layers in the dock](docs/images/painting.jpg)
 
@@ -8,7 +8,7 @@
 
 The usual route goes through several programs: one to sculpt, one to texture, one to render, with an export at every step. Pentimento keeps it in one scene, where you switch between four modes and nothing has to be exported or baked in between. Sculpt an object that is already painted and its paint and materials come along.
 
-A *pentimento* is an earlier idea that shows through a finished painting. Here too, earlier decisions stay within reach: paint sits on layers, materials stay editable, and height stays separate from the shape until you bake it in.
+Pentimento takes its name from the different implementations of the editor. All four share the same scene and editing tools. Paint sits on layers, materials stay editable, and height stays separate from the shape until you bake it in.
 
 ## Four modes, one scene
 
@@ -18,6 +18,10 @@ A *pentimento* is an earlier idea that shows through a finished painting. Here t
 | **Paint** | Paint on the model or on a flat canvas, and build materials |
 | **Sculpt** | Shape the surface with brushes, like clay |
 | **Edit mesh** | Model with vertices, edges and faces |
+
+In egui, open **Objects** with **Ctrl+F** or **⌘F** in Object mode.
+[Find a part by name or ID](docs/getting-started.md#arrange-a-scene-in-egui),
+hide it, frame it or enter an exact position, rotation and scale.
 
 ### Paint
 
@@ -33,9 +37,13 @@ The brush lies on the surface and follows its curves, so strokes don't stretch o
 
 ### Materials
 
-Fill a layer with one of fifteen built-in materials, such as marble, mossy rock or skin, then open it as a node graph and change it. 44 kinds of node cover patterns, colors, math, shading and the shape itself: worn edges, dirty creases, hidden corners and thin parts are found on the object rather than painted by hand. Materials follow the shape when you sculpt, and you can turn them into ordinary paint whenever you like.
+Fill a layer with one of fifteen built-in materials, such as marble, mossy rock or skin, then open it as a node graph and change it. Nodes cover patterns, colors, math, shading and the shape itself: worn edges, dirty creases, hidden corners and thin parts are found on the object rather than painted by hand. Materials follow the shape when you sculpt, and you can turn them into ordinary paint whenever you like.
 
-Shading is part of the graph too. Light spreads below the surface of skin and wax and glows through thin parts, and leaves let it through from behind. Mix two of these surfaces with a mask, or with anything else a node gives.
+Shading is part of the graph too. Light spreads below the surface of skin and wax and glows through thin parts, and leaves let it through from behind. Mix two of these surfaces with a mask or a pattern. [Glass, clear coat, glow and velvet](docs/plans/surface-nodes/plan.md) can share the same painted surface.
+
+![Six spheres with a painted strip through glass, clear coat, glow, velvet, leaf and skin](docs/images/surface-finishes.png)
+
+*One mask reveals the pale base across each sphere. The WebGL renderer produced this image from a saved project.*
 
 ![An octopus with orange skin and blue rings holds a paintbrush, with a crab and corals around it](docs/images/octopus.jpg)
 
@@ -56,14 +64,23 @@ Twenty brushes, among them clay, crease, grab, snake hook, pinch, scrape and twi
 
 Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selection. Operations stay adjustable after you apply them, until you start the next one.
 
+### Animate
+
+In egui, select a triangle mesh and press **Ctrl+K** or **⌘K** to
+[build a rig or animate shape keys](docs/getting-started.md#animate-a-part-in-egui).
+Preview and transfer skin weights between joints, scrub the ruler, edit
+cubic tangents and make alternate takes with different timing. Render several
+actors together, save editable clips in the project or export them to GLB.
+
 ### Light and render
 
 - Point, spot, sun and area lights with shadows, soft ones from area lights
 - Light patterns: the moving net of light below waves, or your own picture as a slide in front of the lamp
 - Water and haze that take light away with distance, with light shafts and drifting particles
+- **Camera → Bounced light** for a diffuse lighting grid that follows edits, with adjustable resolution, ray count and reflected strength
 - A sky, built-in studio setups, or your own HDR panorama
 - Exposure, five kinds of tone mapping, depth of field, bloom and ambient occlusion
-- Pictures of up to 8192 pixels a side, with a transparent background if you want one
+- Choose **Present → Viewport** for the current look or **Path tracer** for CPU rendering. Save a PNG or linear EXR with optional transparency. The picture dialog accepts up to 8192 pixels per side.
 
 ### Files
 
@@ -77,25 +94,27 @@ Move, extrude, inset, bevel, loop cut, knife, bridge and fill, with soft selecti
 
 ## Try it
 
-There are no ready-made downloads yet, so you build it yourself. You need Linux on x86-64, a graphics card with Vulkan, Rust stable, Node.js 22.12 or newer, and a few [system packages](docs/getting-started.md#prerequisites).
+Build the egui desktop editor on Linux x86-64 with Rust stable, Vulkan and the [system packages](docs/getting-started.md#prerequisites). The [agent CLI](docs/agent-api.md) runs without a display or GPU.
 
 ```sh
 git clone https://github.com/MrScripty/Pentimento.git
 cd Pentimento
-./launcher.sh --install
-./launcher.sh --build-release --frontend cef
-./launcher.sh --run-release --frontend cef
+./launcher.sh --build-release --frontend egui
+./launcher.sh --run-release --frontend egui
 ```
 
-The first build takes a while, because it compiles the engine and fetches the matching browser runtime. [Setup, other builds and troubleshooting](docs/getting-started.md).
+The first build compiles the engine and its dependencies. To launch the installed editor with an existing project, run `pentimento --open "My sketch.pentimento"`. [Setup, other builds and troubleshooting](docs/getting-started.md).
 
 ## Where it stands
 
 Pentimento is in active development. Expect rough edges, and keep backups of work you care about.
 
-- Linux on x86-64 is the only supported platform. Windows and macOS don't run yet.
-- There is no animation. Imports leave out skeletons, animation, shape keys and vertex colors.
-- Pictures come from the same real-time renderer as the viewport. There is no path tracer.
+The [project goal](docs/goal.md) explains where we're heading, why we maintain four interfaces and how agents and other applications should be able to use the engine headlessly.
+
+- Linux x86-64 is the tested desktop platform. [Release candidates](docs/releases.md) target egui on Linux, Windows x86-64 and Apple silicon. Windows and macOS still need native verification.
+- The [headless agent](docs/agent-api.md) can edit and save projects, render deterministic CPU previews with indirect lighting and export models. Use `render_viewport` for an offscreen picture with the desktop renderer. The other commands work without a graphics device. Camera, lighting and sampling settings travel with a project.
+- Vertex colors survive supported OBJ, PLY and glTF imports and GLB export. The [timeline](docs/agent-api.md#rigging-and-animation) edits skeletal clips and shape keys. GLB carries them between applications. egui and the agent can [render numbered PNG or EXR frames](docs/agent-api.md#render-an-animation).
+- The [browser build](docs/releases.md#web-distribution) runs the WASM engine with WebGL 2. Every editor can save a viewport picture or trace paths on the CPU. WebGL previews include depth view, lens blur, ambient occlusion, water, projected lights and a diffuse light grid.
 
 ## Work on the code
 
@@ -103,10 +122,10 @@ The engine is written in Rust on [Bevy](https://bevyengine.org). Four interfaces
 
 | `--frontend` | What it is |
 | --- | --- |
-| `cef` | The main desktop app, with a Svelte interface |
+| `cef` | Native desktop with a Svelte interface |
 | `electron` | The same interface, with the engine compiled to WebAssembly |
-| `egui` | An all-Rust interface with the full set of tools. Experimental |
-| `dioxus` | A lighter Rust interface, without the node editor, lights and import |
+| `egui` | Priority Rust frontend and reusable UI crate |
+| `dioxus` | Native Rust interface with Dioxus components for materials, lights, import and editing |
 
 | Where | What |
 | --- | --- |
@@ -114,6 +133,8 @@ The engine is written in Rust on [Bevy](https://bevyengine.org). Four interfaces
 | [`crates/painting`](crates/painting), [`crates/sculpting`](crates/sculpting) | The paint, material and sculpt engines |
 | [`crates/ipc`](crates/ipc) | The messages between the engine and the interfaces |
 | [`ui`](ui) | The Svelte interface |
+
+To embed the interface in another Rust host, see the [standalone egui example](crates/egui-ui/examples/embedded.rs). Run it with `cargo run --locked -p pentimento-egui-ui --example embedded`.
 
 Run the checks with `./launcher.sh --test`. Good places to start reading are the [architecture](docs/adr/ADR-001-active-frontends-and-contract-ownership.md), [workspaces and shortcuts](docs/brush_panels.md) and [how materials are computed](docs/performance/live-materials.md). Keep the committed Cargo and npm lockfiles; the launcher installs from them. Interfaces that are no longer developed are in [`legacy`](legacy/README.md).
 
