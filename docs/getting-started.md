@@ -1,57 +1,165 @@
 # Running Pentimento from source
 
-The supported target is Linux x86_64. CEF is the primary native editor; Electron uses the Svelte interface with the WASM engine, and Dioxus provides a native Rust interface. The egui frontend is experimental. Windows and macOS are currently unsupported.
+The launcher defaults to egui. All four frontends share the Rust scene engine.
+The tested desktop platform is Linux x86-64. The [release workflow](releases.md)
+also targets Windows x86-64 and Apple silicon Macs. Check the release notes
+for evidence from each operating system.
 
 ## Prerequisites
 
-Install Rust stable through rustup and Node.js 22.12 or newer. The Ubuntu verification workflows install these frontend development packages:
+Install stable Rust with rustup. On Ubuntu the native tools need these packages.
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y \
-  libasound2-dev libgtk-3-dev libudev-dev libwayland-dev \
-  libwebkit2gtk-4.1-dev libxkbcommon-dev pkg-config
+sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev libfontconfig1-dev zenity pkg-config
 ```
 
-The native CEF workflow also installs `cmake` and `ninja-build`. Running the desktop editor needs a working display and Vulkan-capable renderer. Headless CI's software graphics and X11 test tools are qualification infrastructure, not a hardware recommendation.
+For egui, run `./launcher.sh --run` from the repository root. For Dioxus,
+use `./launcher.sh --run --frontend dioxus`. Neither build needs Node or
+a browser runtime. Running the editor needs a display and graphics support.
+The [agent CLI](agent-api.md) and reusable session run headlessly.
 
-From the repository root:
+## Arrange a scene in egui
+
+1. In **Object** mode press **Shift+A** over the viewport to add a primitive.
+   Press **Ctrl+F** (**⌘F** on macOS) to focus **Objects** in the right dock.
+2. Type part of a name or ID, in any letter case. **Enter** selects the first
+   match. IDs distinguish parts with identical names. **Select matches**
+   selects every result, including rows outside the visible list.
+3. Click a row to select it, or Shift-click to add or remove it from the
+   selection. Double-click a row to frame it. Click its eye to hide or show it.
+   Hidden parts remain searchable.
+4. Select one object to edit its name. Press **Enter** to commit the name.
+   Drag an axis value or click it, type a number and press **Enter**. Position
+   is in metres. Rotation uses XYZ Euler angles in degrees. Scale factors
+   must be nonzero and can be negative to mirror an axis.
+5. **Apply transform** commits the whole transform as one undo step.
+   **Revert** restores the fields from the object. Unapplied values are drafts.
+   Apply them before changing the selection, leaving the panel or saving.
+
+## Animate a part in egui
+
+Select a triangle mesh in Object mode. Open **Animation** with **Ctrl+K**
+(**⌘K** on macOS). For a first clip, add a root joint at the suggested
+center and press **Set key** at zero seconds. Set **Time (s)** to 1, enter
+a higher Y value for **Position (m)** and press **Set key** again. Press
+**Play** to see the movement. **Rest pose** returns to the bind shape.
+
+- Click or drag on the ruler to scrub. Green diamonds show keys on the
+  selected channel. Small grey diamonds show times keyed elsewhere. Hold
+  Shift to skip snapping. Left and Right step through keys on the focused
+  ruler. You can enter an exact time beyond the end to extend a clip.
+- In **Key timing**, choose one channel or all channels with keys at that
+  time. Set **To (s)** to move or copy keys. Occupied destinations disable
+  the affected actions. Delete affects only the chosen scope.
+- In **Clip settings**, enter a new name to copy or rename a take. Change
+  **Length (s)** and press **Retime clip** to stretch the entire motion.
+  To start a fresh take, choose **New clip…** in the clip menu.
+- With a channel selected, open **Curve** and choose Step, Linear or
+  Cubic. On a cubic key, enter incoming and outgoing speeds per second
+  and press **Apply tangents**. **Link tangents** matches both sides.
+  **Smooth curve** adjusts the whole channel for translation, scale or
+  shape weights. Undo restores the earlier speeds.
+- Use **Rig and shapes** for child joints and soft displacements. Joint
+  positions use local metres and rotations use XYZW quaternions. **Freeze
+  pose** removes the rig and clips and keeps the visible mesh. Save an
+  editable project before freezing or use undo to restore the rig.
+- With at least two joints, pause playback and open **Skin weights**.
+  Choose **From joint** (blue) and **To joint** (amber). Move **Region**
+  to the bind position you want to adjust and change **Reach (m)** to
+  size the green outline. **Hardness** sets how far the full **Amount**
+  applies before it fades. Check the affected vertex count. Press
+  **Transfer weights** to redistribute influence across all clips.
+  Undo reverses the transfer. Closing the section hides the guides.
+
+In **Play together**, choose clips for other visible objects. **Use active
+clips** picks the clips already in use. Play or drag the ruler to move those
+actors together. Shorter clips hold their last pose. Undo restores the
+previous poses in one step. These choices last until you change selection.
+
+Pause playback and choose **Render frames…** in egui. The selected clip,
+the actors chosen for preview and moving lights animate. Other objects hold
+their current poses by default.
+Expand **Other objects** to choose a clip for each visible actor or choose
+**Use active clips** to include every actor with an active clip. **Hold all
+poses** resets those choices. All clips use the same clock.
+
+Set the start time, frame rate and count. The default is 24 fps through
+the last key of the longest chosen clip. Enter a frame count to render a
+shorter or longer range. **Through last key** restores the automatic count.
+Type an absolute name like `/tmp/lift.png` or choose a path with **Browse…**,
+then click **Render frames**. The CPU path tracer writes `lift-000001.png`,
+`lift-000002.png` and so on. Choose `.exr` for linear light. You can stop
+before publication and adjust settings without changing the project.
+
+The [animation API](agent-api.md#rigging-and-animation) uses the same edits.
+Use GLB to exchange animated meshes with other tools.
+
+## Save a still image in egui
+
+Choose **Viewport** or **Path tracer** in **Present**. Use **File → Save
+picture...** to set the output dimensions and choose an absolute destination.
+PNG includes the display tone curve. EXR stores linear light. The viewport
+checks the graphics device's texture and copy buffer limits. If a large
+image exceeds them, use the CPU path tracer. Either renderer keeps the
+size and background setting in the project.
+
+The editor checks an existing destination before rendering. If you approved
+replacement and another program changed the contents while it was drawing,
+the save stops. Review the file before retrying or choose another name.
+
+## Browser hosts
+
+Install Node.js 22.12 or newer. For CEF, install `cmake`, `ninja-build`,
+`libgtk-3-dev` and `libxkbcommon-x11-0` on Ubuntu. Run the following
+commands at the repository root.
 
 ```sh
-./launcher.sh --install
+npm ci
 ./launcher.sh --run --frontend cef
 ```
 
-`--run` builds development artifacts before starting the selected app. A separate `--build` step is unnecessary for that flow.
+The launcher builds the host and helper together, verifies the installed
+distribution and starts the editor with Chromium sandboxing. Linux needs
+working unprivileged user namespaces or a correctly installed system sandbox.
+Use the distribution selected by Cargo.lock. If the launcher reports a
+mismatch, unset `CEF_PATH` and rebuild. See [runtime verification](../tests/native/README.md).
 
-The install action uses `npm ci` for the root and Electron packages, explicitly installs Electron's runtime, adds the WASM target and installs the `wasm-bindgen-cli` version matching the workspace dependency. It asks you to install missing Rust/Node tools rather than installing those system tools for you. It does not install OS packages.
-
-CEF builds provision the distribution, helper and resources matching the locked bindings. Do not point `CEF_PATH` at an older installation; incomplete or mismatched adjacent resources are rejected. [Browser runtime details and dated evidence](plans/browser-runtime-upgrade/plan.md).
-
-## Other frontends
+For Electron or the standalone [browser build](releases.md#web-distribution),
+`./launcher.sh --install` installs the locked npm packages, Electron runtime,
+WASM target and matching wasm-bindgen CLI. Install system packages separately.
 
 ```sh
+./launcher.sh --install
 ./launcher.sh --run --frontend electron
-./launcher.sh --run --frontend dioxus
-./launcher.sh --run --frontend egui
+npm run build:web
 ```
-
-Each command selects a separate interface. Feature parity and runtime acceptance differ; egui remains experimental. The [architecture decision](adr/ADR-001-active-frontends-and-contract-ownership.md) records these boundaries.
-
-Development, test and smoke actions use isolated state under `.launcher-state/` by default. Set `PENTIMENTO_LAUNCHER_STATE_ROOT` to choose another location, or `PENTIMENTO_LAUNCHER_ISOLATE_STATE=0` to use host state.
 
 ## Builds and checks
 
 ```sh
-./launcher.sh --build --frontend cef
-./launcher.sh --build-release --frontend cef
-./launcher.sh --run-release --frontend cef
-./launcher.sh --test
+./launcher.sh --build --frontend egui
+./launcher.sh --run-built --frontend egui
+./launcher.sh --build-release --frontend egui
+./launcher.sh --run-release --frontend egui
 ```
 
-`--run-release` requires an existing release build; `--release-smoke` builds and briefly launches one. See `./launcher.sh --help` for all options.
+The launcher keeps separate native binaries named `pentimento-egui`,
+`pentimento-dioxus` and `pentimento-cef` under the Cargo output directory.
+`--run` builds and launches. `--run-built` requires an existing development
+binary and `--run-release` requires a release build. Use `--release-smoke`
+for a short startup check. See `./launcher.sh --help` for all options.
 
-Keep root `Cargo.lock`, root `package-lock.json` and `src-electron/package-lock.json` tracked. Routine bootstrap preserves them. Review dependency and lockfile changes together; deleting a lockfile is not an installation fix. [Dependency provenance and known audit findings](cargo-lock-baseline.md).
+Development, test and smoke actions isolate state in `.launcher-state/`.
+Set `PENTIMENTO_LAUNCHER_STATE_ROOT` to choose another location or
+`PENTIMENTO_LAUNCHER_ISOLATE_STATE=0` to use host state.
 
-The aggregate suite checks active frontends, shared contracts and engine behavior. It is separate from [rendered native painting/sculpting acceptance](paint-sculpt-qualification.md) and does not by itself establish a hardware performance or security guarantee.
+Keep the root Cargo and npm lockfiles and `src-electron/package-lock.json`
+tracked. Review dependency and lockfile changes together. See
+[dependency provenance](cargo-lock-baseline.md).
 
+Run `./scripts/test-paint-sculpt-tools.sh --engine-only` to test the Rust
+engine without installing browser runtimes. After the full install,
+`./launcher.sh --test` checks the interfaces and shared contracts as well.
+[Native qualification](../tests/native/README.md) exercises real input and
+checks the rendered artwork.

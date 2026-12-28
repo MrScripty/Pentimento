@@ -1,9 +1,10 @@
 # Surfaces as nodes
 
-- Status: Active. Stage 1 is written; its checks are listed under Progress.
-- Objective: how an object takes light is made of nodes in the same graphs as its patterns:
-  a surface can be skin, a leaf, glass or plain, mixed by any mask, layered, painted and live.
-- Base: `b4e7157` on `work/integration`. Integration owner: the main session.
+Glass, Clear coat, Glow and Velvet are in the shared catalog. A surface
+can be skin, a leaf, glass or plain, mixed by a mask, layered and painted.
+The same graph supplies CPU rendering, editable layers and the viewport.
+The [agent example](../../agent-api.md#editable-glass) builds an editable
+glass material. The checks below cover the Linux renderer and Chromium.
 
 ## How it works for the artist
 
@@ -39,17 +40,52 @@ without patterns needs no texture.
   with a sentence that points to Paint. Making a layer there silently would give an object a
   texture, a UV layout and a history that nobody asked for.
 
-## Acceptance
+## What the renderers do
 
-Tests at the owning crates, scene tests through the commands with undo and Save/Open,
-pictures from the renderer against known cases (a lit edge that bleeds, a sheet lit from
-behind, no change of total light, no light across a gap between objects), times at 5 million
-faces and 4096 texels, clippy, the Svelte checks, and a session in the running application.
+Glass in the viewport uses the opposing face for thickness and samples
+the picture behind the object in the refracted direction. An open pane
+keeps its sheet thickness. Objects outside the picture and deeper layers
+can be missing. Use the path tracer for light paths through multiple
+closed surfaces. Give a ray at least two bounces to enter and exit.
 
-## Progress
+Coat narrows and strengthens the highlight. Velvet adds light along the
+rim of a surface. Glow emits up to four times the base colour. These are
+approximations. A mixed surface can combine all four properties. A uniform
+graph uses material fields. A painted graph adds one four-channel tile
+for the new finishes when needed. GLB carries the values or masks in its
+transmission, clearcoat, emissive strength and sheen extensions. Keep a
+Pentimento project to edit the nodes again.
 
-Stage 1 is written and checked, apart from a session in the running application. Stage 2 is
-not begun.
+## Image and round trip checks
+
+The [surface study](../../../tests/agent/finishes.py) builds and saves six
+spheres, opens each scene in a new process and takes real PNG pictures.
+A painted mask cuts a pale stripe through every finish. The test checks
+the mask at the UVs hit by the camera, the rendered stripe, the colour
+of an unmasked patch and the difference from a plain material. A second
+scene places a glowing strip behind a glass sphere next to wax. It checks
+both refraction and reflections against a transparent background.
+
+With the agent, web distribution, Pillow and Chromium installed, run from
+the workspace root using empty output directories.
+
+```sh
+python3 -B tests/agent/finishes.py target/release/pentimento-agent target/native-study
+CHROMIUM_PATH="$(command -v chromium)" HEADED=1 xvfb-run -a python3 -B tests/agent/finishes.py target/release/pentimento-agent target/web-study --render browser --compare target/native-study
+python3 -B tests/agent/layers.py target/release/pentimento-agent
+cargo test --locked -p pentimento-scene --all-features --lib look::scattering:: -- --include-ignored --test-threads=1 --nocapture
+cargo test --locked -p pentimento-scene --all-features --lib look::area_shadows::tests::scattering:: -- --include-ignored --test-threads=1 --nocapture
+```
+
+On 27 December 2026 both Vulkan on the RTX 5090 Laptop and Chromium
+SwiftShader enlarged a 20-pixel stripe to 48 pixels. Across five images
+the largest mean absolute difference for one channel was 0.57 on a scale
+of 0 to 255. Up to 46 pixels per channel differed by more than 16. The
+test allows some variation in antialiasing along the outline. Separate
+[layer tests](../../../tests/agent/layers.py) check the channels after
+GLB export, fresh import, save, reopen and another export.
+
+## Physical reference checks
 
 | Check | Result |
 | --- | --- |
@@ -60,30 +96,39 @@ not begun.
 | EXR pictures, in air and in water | Agree with the viewport within 0.3 %; values above 1 are kept |
 | Card beside processor | All built-in materials, with their shading |
 
-Time of the graphics card for a frame of 1920x1080 on an RTX 5090 Laptop, in milliseconds,
-seen from 3 metres. Other programs used the machine meanwhile.
+## Cost of spreading light
 
-| Surface | Ball | 5 million faces |
-| --- | --- | --- |
-| Ordinary | 0.37 | 1.7 |
-| Light spreads 1 cm | 0.80 | 3.3 |
-| Light spreads 20 cm | 2.8 | 10.2 |
-| The same, and thin parts glow | 3.9 | 11.1 |
+The table gives the sum of timed GPU passes in milliseconds at 1920 × 1080.
+It excludes CPU work and presentation. The earlier measurements used
+the same model of graphics card. They were taken under different loads,
+so the columns show the range of observed costs. The current run used
+the `time_of_scattering` test above on 27 December 2026.
 
-Most of it is the gathering while the scene is drawn. The landscape of 5 million faces covers
-more of the picture than the ball, and many of its faces are smaller than a pixel, for which a
-card works on more pixels than are seen. How much each adds was not measured. Leaving out what
-is hidden behind the same object was tried and gained nothing.
+| Surface | Earlier sphere | Sphere | Earlier 5M faces | 5M faces |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 0.37 | 0.62 | 1.7 | 2.91 |
+| Spread 1 cm | 0.80 | 1.37 | 3.3 | 4.04 |
+| Spread 20 cm | 2.8 | 4.70 | 10.2 | 9.83 |
+| Spread 20 cm with thin parts glowing | 3.9 | 5.74 | 11.1 | 12.46 |
 
-Live layers of 4096 texels, from a change to the time at which it shows (median, in
-milliseconds). Skin and leaf work out their shading as well, wood has none. The time is that of
-a debug build beside other programs.
+For the last row, the main opaque pass took 10.15 ms and the two
+additional light passes together took 0.98 ms. The largest cost is
+gathering neighbouring samples when shading the visible surface.
 
-| Material | All settings | One setting of a pattern | A setting near the end | Longest frame |
-| --- | --- | --- | --- | --- |
-| Wood | 452 | 497 | 44 | 62 |
-| Leaf | 688 | 307 | 65 | 92 |
-| Skin | 1007 | 296 | 48 | 138 |
+## Cost of live layers
 
-At this size 2 to 3 pictures a second follow a slider that is dragged, with all three. At
-2048 texels it is 13 with the leaf.
+The [latency benchmark](../../performance/live-materials.md) used a 4096 ×
+4096 texture, 316 sectors, the ACES camera and the same graphics device.
+The first three columns are median milliseconds to a visible update.
+The last two describe sustained dragging. Peak process memory over all
+three materials was 5,919,492 KiB. The run used the development profile.
+
+| Material | All settings | Early setting | Late setting | Longest frame while dragging | Updates per second |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wood | 269 | 281 | 29 | 49 ms | 3.5 |
+| Leaf | 434 | 196 | 27 | 58 ms | 5.1 |
+| Skin | 592 | 182 | 23 | 28 ms | 5.2 |
+
+```sh
+LIVE_TEXELS=4096 LIVE_SECTORS=316 LIVE_REPEATS=3 LIVE_MATERIALS=skin,leaf,wood cargo test --locked -p pentimento-scene --all-features --lib live_latency::benchmark_changed_materials -- --ignored --test-threads=1 --nocapture
+```

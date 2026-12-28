@@ -146,8 +146,44 @@ triangles" were measured before several threads shared that work; the times abov
 - Memory. Opening asks for 350 bytes for each triangle, writing the object back for 90 bytes
   for each corner, and a new sculpted surface for 450 bytes for each face. If that is not
   free, the work is refused before it begins, with both amounts.
-- One gigabyte of memory always stays free for the rest of the computer.
+- The memory check sets aside one eighth of free system memory, up to 1 GiB.
+  On Linux, a smaller process or container budget also applies.
 - The largest buffer of the graphics card (`max_buffer_size`), because Bevy keeps all
   vertices of an object in one buffer.
-- Numbers of 32 bits: about 1.07 billion corners of polygons, or sculpted faces, in one
-  object.
+- A sculpted triangle needs three 32-bit corner indices. A 32-bit index count
+  can describe at most 1,431,655,765 such faces. Memory and graphics buffer
+  sizes can impose a smaller limit on an operation.
+
+## A single face with many corners
+
+A comb outline exposes two problems on large faces. A fan from the first
+corner fills the cutouts, and testing every other corner for every new
+triangle makes accurate clipping slow. OBJ and PLY now share the editor's
+search for nearby corners. Import checks the polygon in double precision.
+Editing preserves the triangle order used by saved meshes.
+
+Run the following from the repository root to time both paths. Each tooth
+adds four corners. Optional arguments after `--outlines` set the tooth counts.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo +1.99.1 run --locked --release -p painting --example poly_mesh_profile -- --outlines
+```
+
+These are median CPU times across five runs on the 24-thread Linux laptop
+on 2026-12-28. The measurements cover triangulation alone. The example
+also checks the triangle count, winding and exact area of every outline.
+
+| Corners in one face | Import (ms) | Edit (ms) |
+| ---: | ---: | ---: |
+| 2,052 | 0.48 | 0.31 |
+| 8,196 | 2.59 | 1.68 |
+| 32,772 | 14.93 | 10.49 |
+| 65,540 | 40.89 | 31.51 |
+
+In a separate comparison at 8,196 corners, the old editing path took
+49.32 ms and the new one took 1.53 ms. The old importer switched to a
+fan above 4,096 corners, so its results on the larger shapes would
+represent different artwork. The [modeling acceptance test](../tests/agent/modeling.py)
+imports a 4,100-corner face in both windings and exercises project storage
+and export.

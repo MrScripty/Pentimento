@@ -17,6 +17,11 @@ round, unstretched dabs as one facing it.
    [the workspaces](brush_panels.md) for every tool. Escape cancels the current
    stroke. Ctrl+Z and Ctrl+Shift+Z undo and redo.
 
+A pen supplies pressure from the first dab on the canvas, on objects and in
+Sculpt. The first contact owns the stroke until it ends. A second finger
+cannot take it over. A mouse or a device without pressure uses full pressure.
+The pressure controls in the brush settings determine what changes.
+
 The canvas and the 3D brush share one color. Each keeps its own size and tip, since
 one is measured in pixels and the other in centimetres.
 

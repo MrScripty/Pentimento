@@ -1,11 +1,11 @@
 # Canonical project v2: owned DirectUV data
 
-The canonical JSON codec writes `version: 2` for documents without shared UV
-layers. The editor reads versions 1, 2 and 3; shared-layer documents write v3
-using [the shared UV representation](shared-uv-layers-v3.md). It preserves all v1 geometry, sculpt topology/global identities, layer
-identities, projection layers, views, brushes, and owned-file conflict semantics.
-It adds one representation: the existing DirectUV CPU authoring surface. There
-is no alternate serializer, texture baking conversion, or GPU readback.
+The current editor writes [v4](project-format-v4.md). The original JSON codec
+wrote v2 for documents without shared UV layers. Shared layers arrived in
+[v3](shared-uv-layers-v3.md). Version 2 preserves v1 geometry, sculpt topology
+and identities, layer identities, projection layers, views, brushes and file
+conflict handling. It adds the DirectUV CPU authoring surface.
+Saving needs no texture baking or GPU readback.
 
 Each v2 UV-atlas PaintableMesh requires `mesh_uv`, its stable mesh ID and actual
 mesh UV0, plus document `mesh_brush`. The surface includes exact finite RGBA f32
@@ -26,11 +26,11 @@ meaningful DirectUV and canvas-projected layers on one receiver. These restricti
 match the legacy single-surface renderer's ownership and compositor; they do not convert or
 silently omit authored work. The compositor's existing formulas are unchanged.
 
-The v1 aggregate decoded pixel budget (4,194,304) also counts DirectUV pixels.
-The existing 64 MiB file, 256-object, mesh/topology and embedded-image budgets
+The v1 aggregate decoded pixel budget (16,777,216) also counts DirectUV pixels.
+The existing 64 MiB file, mesh/topology and embedded-image budgets
 remain. V2 UV surfaces are required; omission cannot be interpreted as unpainted.
 V1 extension fields are refused, while actual unpainted v1 UV components can
-Open, initialize a fresh surface, accept real edits, and Save as v2. Builds
+Open, initialize a fresh surface, accept real edits, and save as v4. Builds
 without mesh painting reject v2 DirectUV fields explicitly.
 
 ## Local stroke history and editor routing
