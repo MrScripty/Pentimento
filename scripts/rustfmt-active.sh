@@ -33,7 +33,7 @@ ACTIVE_DIRS=(
 
 # Cargo resolves both explicit editions and edition.workspace inheritance.
 # Keep checking every source file in ACTIVE_DIRS, including unreferenced files.
-METADATA="$(cargo metadata --manifest-path "${PROJECT_ROOT}/Cargo.toml" --no-deps --format-version 1)"
+METADATA="$(cargo metadata --locked --manifest-path "${PROJECT_ROOT}/Cargo.toml" --no-deps --format-version 1)"
 EDITIONS="$(printf '%s' "$METADATA" | node --input-type=module -e '
     import { readFileSync } from "node:fs";
     const metadata = JSON.parse(readFileSync(0, "utf8"));

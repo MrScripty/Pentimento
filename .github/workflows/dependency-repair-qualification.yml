@@ -1,9 +1,17 @@
 name: Dependency repair qualification
 
 on:
-  pull_request:
   workflow_dispatch:
-
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**/Cargo.toml'
+      - 'vendor/**'
+      - 'crates/dependency-regressions/**'
+      - 'scripts/*dependency*'
+      - '**/package-lock.json'
+      - '.github/workflows/dependency-repair-qualification.yml'
 permissions:
   contents: read
 

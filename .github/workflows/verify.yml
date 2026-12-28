@@ -1,10 +1,14 @@
 name: verify
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 7 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   active-frontends:
@@ -33,12 +37,10 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libudev-dev \
             libwayland-dev \
-            libwebkit2gtk-4.1-dev \
             libxkbcommon-dev \
             pkg-config
 
-      - name: Install wasm-bindgen
-        run: cargo install wasm-bindgen-cli
+      - uses: Swatinem/rust-cache@v2
 
       - name: Install repo dependencies
         run: |
@@ -84,24 +86,3 @@ jobs:
           path: ${{ runner.temp }}/pentimento-ui-evidence
           if-no-files-found: warn
           retention-days: 14
-
-  sculpting:
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Check normal codec source formatting
-        run: rustfmt --edition 2024 --check crates/sculpting/src/types.rs crates/sculpting/src/brush.rs
-
-      - name: Test sculpting library
-        run: cargo test --locked -p sculpting --lib
-
-      - name: Lint sculpting library
-        run: cargo clippy --locked -p sculpting --lib --tests

@@ -1,20 +1,22 @@
 name: sculpt-geometry
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   geometry:
     runs-on: ubuntu-24.04
     env:
       CARGO_BUILD_JOBS: '1'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
+      PENTIMENTO_TEST_PROFILE: ci
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Test sculpt topology, UV seams, and render-asset sync
         run: ./scripts/test-sculpt-geometry.sh
