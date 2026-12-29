@@ -476,6 +476,8 @@ entire `rig` returned by `geometry`, or null to freeze the current pose.
 Sculpting and operations that replace the topology require a detached mesh.
 Use GLB for animation interchange. Its nodes and weights hold the rest pose,
 wherever the cursor stands. OBJ exports the displayed geometry.
+Live recipes are evaluated on the rest pose, so a pose never moves a pattern
+over the surface. Bake a layer before freezing a pose to keep its pattern.
 
 ### Editing skin weights
 

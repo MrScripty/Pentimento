@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 
+from layers import layers
 from workflow import Client
 
 
@@ -89,6 +90,44 @@ def sample(binary, root, *, reimport=True):
             client.send("open", path=str(root / "reimported.pentimento"))
             client.send("edit", edits=[dict(pose, id=obj["id"])])
             assert client.send("geometry", id=obj["id"])["positions"] == geometry["positions"]
+
+
+def materials(binary, root):
+    """A pattern keeps its place on a surface that a pose moves."""
+    clouds = dict(nodes=[dict(id=1, kind="Material"), dict(id=2, kind="Noise", values=dict(size=20))],
+                  links=[dict(output="color", input="color", **{"from": 2, "to": 1})])
+    clip = "Move"
+    pose = dict(op="pose", id="1", cursor=dict(clip=clip, seconds=1))
+    uvs = [[u / 8, v / 8] for u in range(1, 8) for v in range(1, 8)]
+    with Client(binary) as client:
+        client.send("edit", edits=[
+            dict(op="add", kind="Cube", position=[0, 0, 0], name="Block"),
+            layers(dict(op="create", name="Clouds", live=dict(graph=clouds)), size=[64, 64])])
+        bind = client.send("geometry", id="1")["positions"]
+        rig = dict(
+            bones=[dict(name="base")], joints=[[0, 0, 0, 0]] * len(bind),
+            weights=[[1, 0, 0, 0]] * len(bind),
+            clips=[dict(name=clip, tracks=[
+                dict(target=dict(property="translation", bone=0), times=[0, 1], values=[0, 0, 0, 0, 2, 0])])])
+
+        def colors():
+            return [client.send("sample_paint", id="1", uv=uv)["rgba"] for uv in uvs]
+
+        def picture(name):
+            client.send("render_project", path=str(root / name))
+            return (root / name).read_bytes()
+
+        rest = colors()
+        assert len({tuple(c) for c in rest}) > 10
+        still = picture("rest.png")
+        client.send("edit", edits=[dict(op="rig", id="1", rig=rig), pose])
+        assert colors() == rest
+        assert picture("moved.png") != still
+        # The joint lifts what stands lower, so nothing has moved in the end.
+        client.send("edit", edits=[dict(op="move", id="1", position=[0, -2, 0])])
+        assert picture("same.png") == still
+        client.send("edit", edits=[layers(dict(op="bake", layer=1))])
+        assert colors() == rest
 
 
 def authoring(binary, root):
@@ -487,5 +526,6 @@ if __name__ == "__main__":
         pose_queries(sys.argv[1], Path(folder).resolve())
         curves(sys.argv[1], Path(folder).resolve())
         authoring(sys.argv[1], Path(folder).resolve())
+        materials(sys.argv[1], Path(folder).resolve())
         timing(sys.argv[1], Path(folder).resolve())
     print("Rigging, shape keys, animation, frame sequences, export and reimport passed")

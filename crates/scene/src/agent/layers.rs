@@ -172,6 +172,7 @@ impl ObjectDocument {
             object: self,
             placement: self.placement(id, sun),
             atlas: None,
+            resting: None,
             signal,
         }
         .resolve(&mut stack)?;
@@ -227,6 +228,8 @@ struct LayerBatch<'a> {
     object: &'a ObjectDocument,
     placement: Placement,
     atlas: Option<painting::SurfaceAtlas>,
+    /// Live layers need another one while the object is posed.
+    resting: Option<painting::SurfaceAtlas>,
     signal: &'a AtomicBool,
 }
 
@@ -247,7 +250,18 @@ impl LayerBatch<'_> {
     fn resolve(&mut self, stack: &mut UvLayers) -> Result<(), String> {
         if stack.document().layers.iter().any(|l| l.live.is_some()) {
             let (placement, signal) = (self.placement, self.signal);
-            let inputs = SurfaceInputs::of_atlas(self.surface(stack)?.atlas, placement);
+            let animation = self.object.animation.as_deref();
+            let atlas = if animation.is_some_and(|a| a.cursor.is_some()) {
+                if self.resting.is_none() {
+                    let mesh = self.object.triangles()?.restore();
+                    let mesh = crate::rest_shape::at_rest(animation, &mesh)?;
+                    self.resting = Some(super::super::output::surfaces::atlas(stack, &mesh)?);
+                }
+                self.resting.as_ref().expect("prepared above")
+            } else {
+                self.surface(stack)?.atlas
+            };
+            let inputs = SurfaceInputs::of_atlas(atlas, placement);
             stack.evaluate_live(&inputs, signal)?;
         }
         Ok(())
@@ -412,6 +426,7 @@ impl ProjectDocument {
             object,
             placement: object.placement(id, sun),
             atlas: None,
+            resting: None,
             signal,
         };
         for (i, edit) in edits.into_iter().enumerate() {

@@ -900,6 +900,108 @@ mod with_live_layers {
         assert_eq!(told(&s), None);
     }
 
+    /// Show the cube in another pose, as the timeline does.
+    #[cfg(feature = "atmosphere")]
+    fn pose(s: &mut Studio, seconds: Option<f32>) {
+        use crate::animation::{Animation, Cursor};
+        let (world, cube) = (s.app.world_mut(), s.cube);
+        let mut animation = world.get::<Animation>(cube).unwrap().clone();
+        animation.cursor = seconds.map(|seconds| Cursor {
+            clip: "Stretch".into(),
+            seconds,
+        });
+        let mesh = world.get::<Mesh3d>(cube).unwrap().0.id();
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
+        let shown = meshes.get(mesh).unwrap();
+        let mut shown = crate::project_assets::MeshDocument::capture(shown).unwrap();
+        shown.pose(&animation).unwrap();
+        let mut asset = meshes.get_mut(mesh).unwrap();
+        *asset = shown.restore();
+        drop(asset);
+        world.entity_mut(cube).insert(animation);
+    }
+
+    #[cfg(feature = "atmosphere")]
+    #[test]
+    fn a_material_stays_where_it_is_on_a_surface_that_a_pose_moves() {
+        use crate::animation::{Animation, Clip, Interpolation, Rig, ShapeKey, Target, Track};
+        let colors = |s: &Studio| {
+            let document = document(s);
+            let live = document.layers.last().unwrap();
+            assert!(live.live.is_some());
+            (live.pixels.clone(), live.height.clone())
+        };
+        let add = |s: &mut Studio| {
+            let material = "bricks".into();
+            live(s, LiveLayerCommand::CreateMaterial { material });
+            finish(s);
+        };
+        let mut s = painted();
+        add(&mut s);
+        let still = colors(&s);
+
+        let world = s.app.world_mut();
+        let mesh = &world.get::<Mesh3d>(s.cube).unwrap().0;
+        let mesh = world.resource::<Assets<Mesh>>().get(mesh).unwrap();
+        let mesh = crate::project_assets::MeshDocument::capture(mesh).unwrap();
+        let bind = mesh.positions;
+        // The upper half moves up and to the side.
+        let moves = |p: &[f32; 3]| if p[1] > 0. { [1.3, 0.8, 0.] } else { [0.; 3] };
+        let rig = Rig {
+            shapes: vec![ShapeKey {
+                name: "Stretch".into(),
+                deltas: bind.iter().map(moves).collect(),
+                normals: Vec::new(),
+            }],
+            clips: vec![Clip {
+                name: "Stretch".into(),
+                tracks: vec![Track {
+                    target: Target::Weights,
+                    times: vec![0., 1.],
+                    values: vec![0., 1.],
+                    interpolation: Interpolation::Linear,
+                }],
+            }],
+            ..default()
+        };
+        world.entity_mut(s.cube).insert(Animation {
+            rig,
+            cursor: None,
+            bind: bind.clone(),
+            normals: None,
+        });
+        finish(&mut s);
+        assert!(colors(&s) == still);
+
+        // Playback and a rest after it leave the layer alone.
+        let mut messages = s.app.world_mut().resource_mut::<OutboundUiMessages>();
+        messages.drain();
+        for step in 1..=10 {
+            pose(&mut s, Some(step as f32 / 10.));
+            s.app.update();
+        }
+        finish(&mut s);
+        for _ in 0..30 {
+            s.app.update();
+        }
+        let mesh = &s.app.world().get::<Mesh3d>(s.cube).unwrap().0;
+        let mesh = s.app.world().resource::<Assets<Mesh>>().get(mesh).unwrap();
+        let mesh = crate::project_assets::MeshDocument::capture(mesh).unwrap();
+        assert_ne!(mesh.positions, bind);
+        assert!(told(&s).is_none(), "nothing was worked out again");
+        assert!(colors(&s) == still);
+
+        // One that is made in a pose lies as if it had been made at rest.
+        let layer_id = document(&s).active_layer;
+        layers(&mut s, UvLayerCommand::Delete { layer_id });
+        s.settle();
+        add(&mut s);
+        assert!(colors(&s) == still);
+        pose(&mut s, None);
+        finish(&mut s);
+        assert!(colors(&s) == still);
+    }
+
     #[test]
     fn a_material_shows_its_height_and_gloss_until_it_is_deleted() {
         let mut s = painted();
