@@ -63,6 +63,11 @@ def sample(binary, root, *, reimport=True):
         assert len(info["skins"][0]["joints"]) == 2
         assert info["meshes"][0]["extras"]["targetNames"] == ["Lean"]
         assert len(info["animations"][0]["channels"]) == 2
+        # The timeline stands in the middle of the clip. Other programs would take
+        # that for the rest pose, and so would every channel that a clip leaves out.
+        assert info["meshes"][0]["weights"] == [0]
+        top = info["nodes"][info["skins"][0]["joints"][1]]
+        assert top["translation"] == [0, 0, 0], top
         client.send("edit", edits=[dict(op="rig", id="1", rig=None)])
         frozen = client.send("geometry", id="1")
         assert frozen["rig"] is None and frozen["positions"] == geometry["positions"]
@@ -73,7 +78,9 @@ def sample(binary, root, *, reimport=True):
             assert obj["clips"] == [clip], obj
             restored = client.send("geometry", id=obj["id"])
             assert restored["rig"]["shapes"][0]["name"] == "Lean"
-            assert restored["positions"] == geometry["positions"]
+            assert restored["positions"] == bind
+            client.send("edit", edits=[dict(pose, id=obj["id"])])
+            assert client.send("geometry", id=obj["id"])["positions"] == geometry["positions"]
             client.send("edit", edits=[dict(end, id=obj["id"])])
             assert client.send("geometry", id=obj["id"])["positions"] == final
             client.send("save", path=str(root / "reimported.pentimento"))
@@ -82,7 +89,6 @@ def sample(binary, root, *, reimport=True):
             client.send("open", path=str(root / "reimported.pentimento"))
             client.send("edit", edits=[dict(pose, id=obj["id"])])
             assert client.send("geometry", id=obj["id"])["positions"] == geometry["positions"]
-
 
 
 def authoring(binary, root):
@@ -304,7 +310,8 @@ def skinning(binary, root):
         assert sample(c, list(range(n))) == after
         c.send("export", path=str(glb))
     with Client(binary) as c:
-        c.send("edit", edits=[dict(op="import", path=str(glb))])
+        c.send("edit", edits=[dict(op="import", path=str(glb)),
+                              dict(op="pose", id="1", cursor=dict(clip="Bend", seconds=1))])
         assert sample(c, list(range(n))) == after
 
 
@@ -396,6 +403,8 @@ def curves(binary, root):
         c.send("export", path=str(glb))
     with Client(binary) as c:
         c.send("edit", edits=[dict(op="import", path=str(glb))])
+        check(c, 0)
+        c.send("edit", edits=[dict(op="pose", id="1", cursor=dict(clip="Lift", seconds=0.25))])
         assert check(c, 0.921875)["rig"]["clips"] == edited["rig"]["clips"]
 
 

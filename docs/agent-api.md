@@ -474,7 +474,8 @@ name with its sampled weight.
 Use `pose` with a null `cursor` for the rest pose. The `rig` edit takes the
 entire `rig` returned by `geometry`, or null to freeze the current pose.
 Sculpting and operations that replace the topology require a detached mesh.
-Use GLB for animation interchange. OBJ exports the displayed geometry.
+Use GLB for animation interchange. Its nodes and weights hold the rest pose,
+wherever the cursor stands. OBJ exports the displayed geometry.
 
 ### Editing skin weights
 
