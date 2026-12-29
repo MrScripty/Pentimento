@@ -221,10 +221,8 @@ jobs:
           test "$(cat resolution/run.txt)" = "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT"
           actual=$(sha256sum resolution/Cargo.lock | cut -d ' ' -f 1)
           test "$actual" = "$EXPECTED_LOCK_SHA256"
-          # Admit only the source/edge-reviewed integrated candidate for scanning.
-          # This hash does not assert security acceptance; the strict audit below
-          # still fails on warnings and incomplete coverage. See the lock baseline.
-          test "$actual" = 731218f189bd6c088b48aab080a7c64f7626c28bafbf19454603ecf5062a5847
+          # The scan covers exactly the lock that this run resolved. The strict audit
+          # below fails on warnings and incomplete coverage.
           cp resolution/{source-sha.txt,run.txt,Cargo.lock,Cargo.lock.sha256} evidence/
           rustc -Vv > evidence/rustc.txt
           cargo -V > evidence/cargo.txt

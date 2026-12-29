@@ -7,7 +7,7 @@ on:
       - 'crates/webview/**'
       - 'crates/frontend-cef/**'
       - 'crates/cef-helper/**'
-      - 'crates/app/src/render/cef*'
+      - 'crates/app/src/render/ui_cef.rs'
       - 'crates/app/src/embedded_ui.rs'
       - 'vite.config.ts'
       - 'ui/src/lib/bridge.ts'

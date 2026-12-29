@@ -2,6 +2,8 @@ name: verify
 
 on:
   workflow_dispatch:
+  # No path filter: every change passes here, whatever the narrower checks look at.
+  pull_request:
   schedule:
     - cron: '17 7 * * 1'
 permissions:
