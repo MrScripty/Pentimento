@@ -158,6 +158,14 @@ fn image_download(world: &mut World) -> Result<JsValue, String> {
     Ok(Uint8Array::from(&bytes[..]).into())
 }
 
+/// Remember the first scene, so that the page can close without a question until
+/// something is changed in it.
+pub(super) fn begin(world: &mut World, mut done: Local<bool>) {
+    if !*done {
+        *done = pentimento_scene::begin_project(world).is_some();
+    }
+}
+
 pub(super) fn finish(world: &mut World) {
     if let Some((request, job)) = RENDER.with_borrow_mut(Option::take) {
         return step(request, job);
