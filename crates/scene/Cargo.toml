@@ -70,6 +70,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 same-file = "1.0"
+tempfile = { version = "3.27", default-features = false }
 # The file chooser of the desktop.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 

@@ -46,7 +46,7 @@ jobs:
         with:
           cache-on-failure: false
       - name: Install Linux build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev python3-jsonschema
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev python3-jsonschema
       - name: Test combined projection, brush, and sculpt engine contracts
         run: ./scripts/test-paint-sculpt-tools.sh --engine-only
       - name: Exercise the agent protocol in fresh processes

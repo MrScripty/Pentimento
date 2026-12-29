@@ -2,7 +2,7 @@
 //! A journal only fingerprints names the caller already supplied. Neither a
 //! damaged journal nor a staged link can select another destination.
 use super::{Output, identity};
-use crate::project_file::{FileIdentity, open_regular, sync_directory};
+use crate::project_file::{FileIdentity, open_regular, publish_new, sync_directory};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,13 @@ fn linked(left: &Path, right: &Path) -> bool {
 #[cfg(target_arch = "wasm32")]
 fn linked(_: &Path, _: &Path) -> bool {
     false
+}
+
+/// Whether the file at a destination is the one that this export put there. The staged
+/// file is gone after that, or it is a second name for the same file.
+fn published(output: &Output, new: [u8; 32]) -> Result<bool, String> {
+    let moved = missing(&output.staged) || linked(&output.path, &output.staged);
+    Ok(moved && digest(&output.path)? == Some(new))
 }
 
 fn io(e: std::io::Error) -> String {
@@ -245,13 +252,13 @@ impl Action {
         if backup.is_some() && linked(path, &output.backup) {
             return Ok(keep);
         }
-        if linked(path, &output.staged) && digest(path)? == Some(new) {
+        if published(output, new)? {
             return Ok(Self {
                 remove: Some(new),
                 restore: backup,
             });
         }
-        if backup.is_none() && !linked(path, &output.staged) {
+        if backup.is_none() && !missing(&output.staged) && !linked(path, &output.staged) {
             return Ok(keep);
         }
         Err(format!(
@@ -262,7 +269,7 @@ impl Action {
 
     fn undo(self, output: &Output) -> Result<(), String> {
         if let Some(new) = self.remove {
-            if !linked(&output.path, &output.staged) || digest(&output.path)? != Some(new) {
+            if !published(output, new)? {
                 return Err(format!("{} changed during recovery", output.path.display()));
             }
             fs::remove_file(&output.path).map_err(io)?;
@@ -271,7 +278,7 @@ impl Action {
             if digest(&output.backup)? != Some(old) {
                 return Err("An export backup changed during recovery".into());
             }
-            fs::hard_link(&output.backup, &output.path).map_err(io)?;
+            publish_new(&output.backup, &output.path).map_err(io)?;
         }
         Ok(())
     }
