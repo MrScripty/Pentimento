@@ -131,15 +131,12 @@ export class BrowserSession {
     ) {
         const verify = async () => {
             const before = this.version;
-            try {
-                const dirty = await check();
-                if (this.version !== before) return;
-                if (dirty === undefined) {
-                    this.checkTimer = window.setTimeout(verify, 750);
-                } else this.confirm(dirty);
-            } catch {
-                // A stroke, pending work or a failed capture cannot clear the warning.
-            }
+            // A stroke, pending work or a failed capture cannot clear the warning.
+            const dirty = await check().catch(() => undefined);
+            if (this.version !== before) return;
+            // Ask again, or the warning would stay for a click that changed nothing.
+            if (dirty === undefined) this.checkTimer = window.setTimeout(verify, 750);
+            else this.confirm(dirty);
         };
         const checkpoint = async () => {
             if (!this.needsCopy) return;
