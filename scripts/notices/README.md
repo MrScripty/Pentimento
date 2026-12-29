@@ -13,7 +13,7 @@ other license files from the locked sources and the repository.
 
 - [taffy 0.14.0](https://github.com/DioxusLabs/taffy/blob/77f385683c1d698c91a23a259f87fdddf26925fb/LICENSE)
   supplies the project MIT notice in its source repository.
-- [clipboard-win 5.4.1](https://github.com/DoumanAsh/clipboard-win/blob/3b27cf2bfd1adcfa6e0264eb51c1025ddaf0f342/LICENSE)
+- [clipboard-win 5.5.1](https://github.com/DoumanAsh/clipboard-win/blob/f5c82a7986ab40b61fc11969cdc10a243e73c175/LICENSE)
   supplies the Boost Software License in its source repository.
 - [Steven Sheldon's MIT text](https://github.com/madsmtm/objc2/blob/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt)
   accompanies the Objective-C bindings and the
