@@ -555,13 +555,16 @@ fn begin(world: &mut World, entity: Entity, opened: Opened) {
     }
 }
 
-/// The edited polygons, if their object does not have them yet. Ends the running tool.
+/// The edited polygons, if their object does not have them yet. Ends the running tool,
+/// unless that still waits for its first click.
 fn unpublished(world: &mut World) -> Result<Option<Publication>, String> {
     let state = &mut *world.resource_mut::<MeshEditState>();
     let Some(session) = &mut state.session else {
         return Ok(None);
     };
-    state.controls.cancel(session);
+    if !state.controls.is_waiting() {
+        state.controls.cancel(session);
+    }
     if !session.edited {
         return Ok(None);
     }
@@ -573,11 +576,13 @@ fn unpublished(world: &mut World) -> Result<Option<Publication>, String> {
 /// Give the finished asset to the object and tell the session about it.
 fn install(world: &mut World, finished: Finished) -> Result<(), String> {
     let published = finished.install(world)?;
-    if let Some(session) = &mut world.resource_mut::<MeshEditState>().session {
+    let state = &mut *world.resource_mut::<MeshEditState>();
+    if let Some(session) = &mut state.session {
         match published {
             Published::Kept(mesh) => session.published(mesh, false),
             Published::LaidOut(mesh) => session.published(mesh, true),
         }
+        state.controls.look_again(session);
     }
     Ok(())
 }

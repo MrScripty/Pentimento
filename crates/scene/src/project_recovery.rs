@@ -146,44 +146,84 @@ pub(super) fn checkpoint(world: &mut World) {
     if idle(world).is_err() || save_ready(world).is_err() {
         return;
     }
+    // A large mesh that is being modeled is brought up to date in the background first.
+    #[cfg(feature = "mesh_editing")]
+    if crate::mesh_edit::delays_save(world) {
+        return;
+    }
     world
         .resource_mut::<Desktop>()
         .recovery
         .as_mut()
         .unwrap()
         .next = Instant::now() + INTERVAL;
-    let snapshot = capture(world).and_then(|(doc, _)| {
-        let revision = doc.revision(project_generation(world))?;
-        Ok((doc, revision))
-    });
-    let (doc, revision) = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(message) => return report(world, "Autosave", Err(message)),
+    let document = match capture(world) {
+        Ok((document, _)) => document,
+        Err(message) => return report(world, AUTOSAVE, Err(message)),
     };
-    if world.resource::<ProjectState>().saved_revision() == Some(revision) {
-        discard_snapshot(world);
-        return;
-    }
-    if last.is_some_and(|(prior, _)| prior == revision) {
-        return;
-    }
-    let expected = last.map(|(_, file)| file);
-    run_file_work(world, "Autosave", "Writing a recovery copy.", move || {
+    let generation = project_generation(world);
+    let saved = world.resource::<ProjectState>().saved_revision();
+    // Comparing visits all geometry and paint of the project, and often finds nothing
+    // new. Neither may hold up the window, so only the capture happens here.
+    let work = move || {
         let _lease = lease;
-        let file = write_project(&doc, &path, expected.as_ref())?;
-        Ok(Box::new(move |world| {
-            let mut desktop = world.resource_mut::<Desktop>();
-            let session = desktop
-                .recovery
-                .as_mut()
-                .ok_or("Recovery session unavailable")?;
+        painting::threads::calmly();
+        let revision = document.revision(generation)?;
+        if saved == Some(revision) {
+            return Ok(Checked::Saved);
+        }
+        if last.is_some_and(|(prior, _)| prior == revision) {
+            return Ok(Checked::Same);
+        }
+        let expected = last.map(|(_, file)| file);
+        let file = write_project(&document, &path, expected.as_ref())?;
+        Ok(Checked::Written(revision, file))
+    };
+    let notice = world.resource::<ProjectState>().notice.clone();
+    let started = run_in_background(world, AUTOSAVE, "", move || Finished::Checked(work()));
+    world.resource_mut::<ProjectState>().notice = notice;
+    if let Err(message) = started {
+        report(world, AUTOSAVE, Err(message));
+    }
+}
+
+/// Write a recovery copy below this folder now, as if it was due.
+#[cfg(test)]
+pub(crate) fn autosave_into(world: &mut World, folder: &Path) {
+    world.init_resource::<Desktop>();
+    if world.resource::<Desktop>().recovery.is_none() {
+        let session = Session::create(folder).unwrap();
+        world.resource_mut::<Desktop>().recovery = Some(session);
+    }
+    checkpoint(world);
+}
+
+pub(crate) const AUTOSAVE: &str = "Autosave";
+
+/// What an autosave found.
+pub(crate) enum Checked {
+    /// The project is as in its own file.
+    Saved,
+    /// The project is as in the last recovery copy.
+    Same,
+    Written(ProjectRevision, FileIdentity),
+}
+
+pub(crate) fn checked(world: &mut World, outcome: Checked) {
+    let Some(session) = &mut world.resource_mut::<Desktop>().recovery else {
+        return;
+    };
+    match outcome {
+        Checked::Saved => session.discard(),
+        Checked::Same => {}
+        Checked::Written(revision, file) => {
             session.written = Some((revision, file));
-            Ok(format!(
-                "Recovery copy written to {}. Save to update your project.",
-                path.display()
-            ))
-        }))
-    });
+            let place = session.path.display().to_string();
+            world.resource_mut::<ProjectState>().notice = Some(format!(
+                "Recovery copy written to {place}. Save to update your project."
+            ));
+        }
+    }
 }
 
 pub(super) fn restore(world: &mut World, path: PathBuf) {
@@ -254,6 +294,7 @@ mod tests {
         assert!(save(&mut app, &original));
         let bytes = fs::read(&original).unwrap();
         checkpoint(app.world_mut());
+        wait_for_project_operation(app.world_mut());
         assert!(!path.exists());
         for x in [13., 47.] {
             app.world_mut()
@@ -287,6 +328,37 @@ mod tests {
         assert_eq!(project_file_as_json(&recovered).unwrap(), expected);
         assert!(!path.exists());
         assert_eq!(fs::read(&original).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_autosave_says_nothing_if_nothing_changed_and_lets_a_save_follow_it() {
+        let folder = Folder::new();
+        let (mut app, target) = editor();
+        let path = session(&mut app, &folder);
+        let own = folder.0.join("own.pentimento");
+        assert!(save(&mut app, &own));
+        let world = app.world_mut();
+        let notice = world.resource::<ProjectState>().notice.clone();
+        checkpoint(world);
+        wait_for_project_operation(world);
+        assert_eq!(world.resource::<ProjectState>().notice, notice);
+        world.get_mut::<Transform>(target).unwrap().translation.x = 5.;
+        checkpoint(world);
+        assert!(world.resource::<ProjectState>().file_operation_pending());
+        let command = ProjectCommand::Save {
+            path: own.to_str().unwrap().to_owned(),
+        };
+        dispatch(world, &command);
+        wait_for_project_operation(world);
+        assert!(!project_has_unsaved_changes(world).unwrap());
+        assert!(!path.exists(), "the saved file is newer than the copy");
+        // The copy is there again after the next change, and stays as it is without one.
+        world.get_mut::<Transform>(target).unwrap().translation.x = 6.;
+        for _ in 0..2 {
+            checkpoint(world);
+            wait_for_project_operation(world);
+        }
+        assert!(path.exists());
     }
 
     #[test]

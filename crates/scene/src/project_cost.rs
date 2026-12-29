@@ -161,7 +161,26 @@ fn time_and_memory_of_a_project() {
     tell(&mut app, "all rest", spent);
     if let Some(copy) = &copy {
         save(&mut app, copy);
+        autosave(&mut app, copy, "autosaved, nothing new");
+        let mut objects = app.world_mut().query::<(&PaintableMesh, &mut Transform)>();
+        let moved = objects.iter_mut(app.world_mut()).next();
+        moved.expect("no object is there").1.translation.x += 0.01;
+        autosave(&mut app, copy, "autosaved after an edit");
+        until(&mut app, is_idle);
     }
+}
+
+/// How long an autosave holds up the window: the call itself, and frames until its end.
+fn autosave(app: &mut App, copy: &std::path::Path, step: &str) {
+    let folder = copy.with_extension("recovery");
+    let started = Instant::now();
+    crate::project::autosave_into(app.world_mut(), &folder);
+    println!(
+        "the window waited {:.0} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    let spent = until(app, is_idle);
+    tell(app, step, spent);
 }
 
 fn save(app: &mut App, copy: &std::path::Path) {

@@ -2100,11 +2100,11 @@ fn background_save_acknowledges_only_its_captured_revision() {
     let revision = project_revision(world).unwrap();
     let destination = path.clone();
     run_in_background(world, "Save", "Saving", move || Finished::Saved {
-        file: write_project(&snapshot, &destination, None),
+        file: write_project(&snapshot, &destination, None).map(|file| (file, revision)),
         path: destination,
-        revision,
         assigned,
         next_object_id: snapshot.next_object_id,
+        in_background: true,
     })
     .unwrap();
     let original = *world.get::<Transform>(target).unwrap();
@@ -2129,7 +2129,7 @@ fn background_open_does_not_erase_an_edit_made_during_read() {
     let (mut app, target) = editor();
     assert!(save(&mut app, &path));
     let world = app.world_mut();
-    let replacing = Some(project_revision(world).unwrap());
+    let replacing = Some(project_revision(world));
     run_in_background(world, "Open", "Opening", move || Finished::Opened {
         project: read_project(&path).map(|(project, file)| (Box::new(project), file)),
         path,
@@ -2160,11 +2160,11 @@ fn dropping_the_project_owner_finishes_a_pending_write() {
     let revision = project_revision(world).unwrap();
     let destination = path.clone();
     run_in_background(world, "Save", "Saving", move || Finished::Saved {
-        file: write_project(&snapshot, &destination, None),
+        file: write_project(&snapshot, &destination, None).map(|file| (file, revision)),
         path: destination,
-        revision,
         assigned,
         next_object_id: snapshot.next_object_id,
+        in_background: true,
     })
     .unwrap();
     drop(app);
@@ -2251,4 +2251,35 @@ fn a_display_component_cannot_dirty_a_project_or_renumber_unsaved_objects() {
     assert_eq!(before, project_revision(world).unwrap());
     world.get_mut::<Transform>(first).unwrap().translation.x = 0.5;
     assert_ne!(before, project_revision(world).unwrap());
+}
+
+#[test]
+fn looking_around_and_choosing_a_brush_are_no_edits() {
+    let (mut app, target) = editor();
+    let world = app.world_mut();
+    let first = begin_project(world).unwrap();
+    assert!(!project_has_unsaved_changes(world).unwrap());
+    let camera = world.query_filtered::<Entity, With<crate::MainCamera>>();
+    let camera = { camera }.iter(world).next();
+    let camera = camera.unwrap_or_else(|| {
+        let parts = (crate::MainCamera, crate::OrbitCamera::default());
+        world.spawn(parts).id()
+    });
+    world.entity_mut(camera).insert(crate::OrbitCamera {
+        yaw: 1.25,
+        distance: 7.,
+        ..default()
+    });
+    world.resource_mut::<PaintingResource>().brush_color = [0.1, 0.2, 0.3, 1.];
+    assert_eq!(project_revision(world).unwrap(), first);
+    assert!(!project_has_unsaved_changes(world).unwrap());
+    // They are still part of what a save writes.
+    let (saved, _) = capture(world).unwrap();
+    assert_eq!(saved.view.unwrap().yaw, 1.25);
+    assert_eq!(saved.brush.color, [0.1, 0.2, 0.3, 1.]);
+    world.get_mut::<Transform>(target).unwrap().translation.x += 1.;
+    assert!(project_has_unsaved_changes(world).unwrap());
+    // Only the scene as it was at first is taken for unchanged.
+    assert_ne!(begin_project(world), Some(first));
+    assert!(project_has_unsaved_changes(world).unwrap());
 }

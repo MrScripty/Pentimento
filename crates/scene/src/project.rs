@@ -24,6 +24,8 @@ use std::{
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "project_desktop.rs"]
 mod desktop;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use desktop::autosave_into;
 #[cfg(not(target_arch = "wasm32"))]
 pub use desktop::{DesktopOpen, DesktopProjectPlugin};
 
@@ -42,7 +44,7 @@ mod sequence;
 mod revision;
 #[path = "project_workspace.rs"]
 mod workspace;
-pub use revision::{ProjectRevision, project_has_unsaved_changes, project_revision};
+pub use revision::{ProjectRevision, begin_project, project_has_unsaved_changes, project_revision};
 
 /// The newest version that this editor reads.
 const VERSION: u32 = 5;
@@ -119,14 +121,19 @@ impl Drop for Running {
 }
 enum Finished {
     Saved {
-        revision: ProjectRevision,
         path: PathBuf,
-        file: Result<FileIdentity, String>,
+        /// The file, and what of the project is in it.
+        file: Result<(FileIdentity, ProjectRevision), String>,
         assigned: Vec<(Entity, u64)>,
         next_object_id: u64,
+        /// The user could go on editing while it was written.
+        in_background: bool,
     },
+    /// The project was compared with its recovery copy, and written if it differs.
+    #[cfg(not(target_arch = "wasm32"))]
+    Checked(Result<desktop::Checked, String>),
     Opened {
-        replacing: Option<ProjectRevision>,
+        replacing: Option<Result<ProjectRevision, String>>,
         path: PathBuf,
         project: Result<(Box<PreparedProject>, FileIdentity), String>,
     },
@@ -145,6 +152,8 @@ impl Finished {
         match self {
             Self::Saved { .. } => "Save",
             Self::Opened { .. } => "Open",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Checked(_) => desktop::AUTOSAVE,
             #[cfg(not(target_arch = "wasm32"))]
             Self::Other { operation, .. } => operation,
         }
@@ -2064,8 +2073,10 @@ pub(crate) fn cancel_sequence(world: &World) {
 /// Complete a save or open that ran in the background.
 pub fn finish_project_operation(world: &mut World) {
     use std::sync::mpsc::TryRecvError;
+    // A save that came during an autosave waits for its end.
     let waiting = world
         .get_resource_mut::<ProjectState>()
+        .filter(|s| s.running.is_none())
         .and_then(|mut s| s.waiting.take());
     if let Some(waiting) = waiting {
         save_when_ready(world, waiting);
@@ -2079,6 +2090,12 @@ pub fn finish_project_operation(world: &mut World) {
     };
     let received = running.task.lock().unwrap().try_recv();
     match received {
+        #[cfg(not(target_arch = "wasm32"))]
+        Ok(Finished::Checked(Ok(found @ (desktop::Checked::Same | desktop::Checked::Saved)))) => {
+            // Nothing was written, so there is nothing to tell.
+            desktop::checked(world, found);
+            send_state(world);
+        }
         Ok(finished) => {
             // A stroke that began meanwhile ends first. Its document is replaced as a
             // whole, exactly as if the project had opened at once.
@@ -2086,6 +2103,8 @@ pub fn finish_project_operation(world: &mut World) {
                 Finished::Opened { project, .. } => project.is_ok(),
                 #[cfg(not(target_arch = "wasm32"))]
                 Finished::Other { result, .. } => result.is_ok(),
+                #[cfg(not(target_arch = "wasm32"))]
+                Finished::Checked(_) => false,
                 Finished::Saved { .. } => false,
             };
             if changes_scene && idle(world).is_err() {
@@ -2140,13 +2159,13 @@ pub(crate) fn wait_for_project_operation(world: &mut World) {
 fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
     match finished {
         Finished::Saved {
-            revision,
             path,
             file,
             assigned,
             next_object_id,
+            in_background,
         } => {
-            let file = file.inspect_err(|e| {
+            let (file, revision) = file.inspect_err(|e| {
                 if e.contains("outside this editor") {
                     let mut state = world.resource_mut::<ProjectState>();
                     state.blocked |= state.path.as_ref() == Some(&path);
@@ -2164,17 +2183,19 @@ fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
             s.saved_revision = Some(revision);
             s.next_object_id = s.next_object_id.max(next_object_id);
             s.blocked = false;
-            let unchanged = project_revision(world).is_ok_and(|current| current == revision);
+            s.notice = Some(
+                match in_background {
+                    false => "Project saved losslessly. Undo history is local to this editing session.",
+                    true => "Project saved as it was when you asked. Changes made since then are still unsaved.",
+                }
+                .into(),
+            );
+            // No recovery copy is written during a save, so the saved file is newer.
             #[cfg(not(target_arch = "wasm32"))]
-            if unchanged {
-                desktop::discard_snapshot(world);
-            }
-            world.resource_mut::<ProjectState>().notice = Some(if unchanged {
-                "Project saved losslessly. Undo history is local to this editing session.".into()
-            } else {
-                "Snapshot saved. The current project may contain newer unsaved changes.".into()
-            });
+            desktop::discard_snapshot(world);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Finished::Checked(outcome) => desktop::checked(world, outcome?),
         Finished::Opened {
             path,
             project,
@@ -2182,7 +2203,7 @@ fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
         } => {
             let (prepared, file) = project?;
             if let Some(revision) = replacing
-                && project_revision(world)? != revision
+                && project_revision(world)? != revision?
             {
                 return Err("The project changed while opening. Your edits are intact. Save them before reopening.".into());
             }
@@ -2229,7 +2250,12 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
         return;
     }
     let state = world.resource::<ProjectState>();
-    let free = state.running.is_none() && state.waiting.is_none();
+    // An autosave begins by itself. The user does not have to know about it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let blocks = |running: &Running| running.operation != desktop::AUTOSAVE;
+    #[cfg(target_arch = "wasm32")]
+    let blocks = |_: &Running| true;
+    let free = !state.running.as_ref().is_some_and(blocks) && state.waiting.is_none();
     match command {
         ProjectCommand::GetState => send_state(world),
         ProjectCommand::Save { path } | ProjectCommand::SaveOver { path } if free => {
@@ -2245,6 +2271,11 @@ pub(crate) fn dispatch(world: &mut World, command: &ProjectCommand) {
 }
 /// Save now, or in a later frame if commands sent before are still to be carried out.
 fn save_when_ready(world: &mut World, save: WaitingSave) {
+    if world.resource::<ProjectState>().running.is_some() {
+        let since = web_time::Instant::now();
+        world.resource_mut::<ProjectState>().waiting = Some(WaitingSave { since, ..save });
+        return;
+    }
     let pending = pending_document_commands(world);
     if pending && save.since.elapsed() < LONGEST_SAVE_WAIT {
         world.resource_mut::<ProjectState>().waiting = Some(save);
@@ -2321,7 +2352,7 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                     );
                 }
                 let (document, assigned) = capture(world)?;
-                let revision = document.revision(project_generation(world))?;
+                let generation = project_generation(world);
                 let quick = document.is_quick();
                 let next_object_id = document.next_object_id;
                 let write = move |path: &Path| {
@@ -2334,10 +2365,11 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                             Some(FileIdentity::of(&mut file).map_err(|e| e.to_string())?)
                         }
                     };
-                    write_project(&document, path, expected.as_ref())
+                    let file = write_project(&document, path, expected.as_ref())?;
+                    Ok((file, document.revision(generation)?))
                 };
                 let work = move || Finished::Saved {
-                    revision,
+                    in_background: !quick,
                     file: write(&path),
                     next_object_id,
                     path,
@@ -2355,13 +2387,16 @@ fn perform(world: &mut World, command: &ProjectCommand) {
                     return Err("Use an absolute local project path.".into());
                 }
                 let quick = std::fs::metadata(&path).is_ok_and(|m| m.len() <= QUICK_BYTES);
-                let replacing = if quick {
+                let generation = project_generation(world);
+                let current = if quick {
                     None
                 } else {
-                    Some(project_revision(world)?)
+                    save_ready(world)?;
+                    Some(capture(world)?.0)
                 };
                 let work = move || Finished::Opened {
-                    replacing,
+                    // This lets go of the captured project before the other is read.
+                    replacing: current.map(|document| document.revision(generation)),
                     project: read_project(&path).map(|(project, file)| (Box::new(project), file)),
                     path,
                 };
