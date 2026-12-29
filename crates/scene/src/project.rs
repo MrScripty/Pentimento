@@ -2186,7 +2186,7 @@ fn complete(world: &mut World, finished: Finished) -> Result<(), String> {
             s.notice = Some(
                 match in_background {
                     false => "Project saved losslessly. Undo history is local to this editing session.",
-                    true => "Project saved as it was when you asked. Changes made since then are still unsaved.",
+                    true => "Project saved as it was when you asked. Any later changes are still unsaved.",
                 }
                 .into(),
             );
