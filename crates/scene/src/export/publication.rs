@@ -1,6 +1,6 @@
 //! Prepare the complete set beside the destination. Publish the model last,
 //! restoring earlier files if a later operation fails.
-use crate::project_file::{FileIdentity, open_regular};
+use crate::project_file::{FileIdentity, open_regular, publish_new};
 use bevy::prelude::Resource;
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind};
@@ -219,8 +219,7 @@ impl Output {
             }
         }
         // Atomic create-if-absent. A newly appeared file is never overwritten.
-        fs::hard_link(&self.staged, &self.path).map_err(failed)?;
-        Ok(())
+        publish_new(&self.staged, &self.path).map_err(failed)
     }
 }
 

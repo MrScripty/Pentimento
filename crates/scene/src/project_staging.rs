@@ -82,7 +82,8 @@ fn reclaim(project: &Path, path: &Path) -> Result<(), String> {
     }
     let mut file = super::open_regular(path)?;
     let stage = Stage::identify(path.to_owned(), &file)?;
-    // A crash between hard_link and unlink can leave a second name for
+    // Where a rename cannot refuse to replace, publishing links and unlinks.
+    // A crash between those two can leave a second name for
     // an already published project. Removing that name preserves the file.
     #[cfg(not(target_arch = "wasm32"))]
     if same_file::Handle::from_path(project).is_ok_and(|other| stage.handle == other) {
