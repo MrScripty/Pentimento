@@ -1,0 +1,251 @@
+name: Release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a prerelease from the matching version tag
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CARGO_PROFILE_RELEASE_LTO: 'false'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev desktop-file-utils shared-mime-info
+      - if: runner.os == 'macOS'
+        run: test "$(uname -m)" = arm64
+      - name: Test the editor, engine and agent with the package features
+        run: cargo test --locked --profile ci -p pentimento -p pentimento-scene --features pentimento/egui,pentimento-scene/agent --lib --bins
+      - name: Build editor and agent
+        run: cargo build --locked --release -p pentimento -p pentimento-scene --features pentimento/egui,pentimento-scene/agent --bins
+      - name: Build installer and test its payload
+        env:
+          PENTIMENTO_INSTALL_ON_RUNNER: '1'
+        run: python scripts/package-release.py
+      - name: Create a portable project without its source files
+        run: python -B tests/agent/portable.py target/release/pentimento-agent${{ runner.os == 'Windows' && '.exe' || '' }} --step prepare --folder exchange
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scene-${{ runner.os }}
+          path: |
+            exchange/expected.json
+            exchange/portable.pentimento
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ runner.os }}
+          path: dist/releases/*
+          if-no-files-found: error
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci --include=optional
+      - name: Match the WASM bindings in the application lock
+        run: |
+          version="$(cargo pkgid --locked -p wasm-bindgen)"
+          cargo install --locked wasm-bindgen-cli --version "=${version##*@}"
+      - run: npm run build:web
+      - name: Bundle web files and workspace sources
+        run: |
+          mkdir -p dist/releases
+          tar -czf dist/releases/pentimento-web.tar.gz -C dist/web .
+          git archive --format=tar.gz --prefix=pentimento/ -o dist/releases/pentimento-source.tar.gz HEAD
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-Web
+          path: dist/releases/*
+          if-no-files-found: error
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk
+      - name: Package the library crates and verify both independent hosts
+        run: |
+          python3 -B scripts/package-sdk.py
+          tar -xzf dist/releases/pentimento-sdk.tar.gz -C "$RUNNER_TEMP"
+          export CARGO_TARGET_DIR="$PWD/target"
+          mkdir -p dist/releases
+          (
+            cd "$RUNNER_TEMP/pentimento-sdk"
+            unset DISPLAY WAYLAND_DISPLAY
+            cargo run --locked --manifest-path examples/rust-agent/Cargo.toml -- "$RUNNER_TEMP/agent-example"
+            cargo run --locked --manifest-path examples/rust-agent/Cargo.toml --features editor --example embedded
+            cargo doc --locked --workspace --no-deps --features pentimento-scene/agent
+          )
+          test -s target/doc/pentimento_scene/agent/index.html
+          test -s target/doc/pentimento_egui_ui/index.html
+          tar -czf dist/releases/pentimento-api.tar.gz -C target/doc .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-SDK
+          path: dist/releases/*
+          if-no-files-found: error
+  interchange:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-${{ runner.os }}
+          path: packages
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: scene-*
+          path: exchange
+      - name: Revise and reopen both foreign projects with this installer
+        run: python -B scripts/check-interchange.py packages exchange
+  verify:
+    needs: [interchange, web, sdk]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: artifacts
+          merge-multiple: true
+      - name: Check complete artifact set
+        working-directory: artifacts
+        run: |
+          test "$(find . -type f | wc -l)" -eq 7
+          for item in *.deb *.exe *.pkg pentimento-{api,sdk,source,web}.tar.gz; do test -s "$item"; done
+          sha256sum * > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - name: Install software rendering and desktop test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool zenity dbus-x11 mesa-vulkan-drivers libvulkan1 libxkbcommon0
+          python3 -m venv "$RUNNER_TEMP/desktop"
+          "$RUNNER_TEMP/desktop/bin/pip" install pillow python-xlib==0.33
+      - name: Round trip artwork through both packages in Chromium
+        run: |
+          npm ci --ignore-scripts --include=optional
+          mkdir -p dist/web
+          tar -xzf artifacts/pentimento-web.tar.gz -C dist/web
+          dpkg-deb --extract artifacts/*.deb "$RUNNER_TEMP/package"
+          python3 -B scripts/release_notices.py --verify dist/web/DEPENDENCY_NOTICES.json --platform browser
+          python3 -B scripts/release_notices.py --verify "$RUNNER_TEMP/package/usr/lib/pentimento/DEPENDENCY_NOTICES.json" --platform linux
+          CHROMIUM_PATH="$(command -v google-chrome)" HEADED=1 xvfb-run -a python3 tests/agent/browser_roundtrip.py "$RUNNER_TEMP/package/usr/bin/pentimento-agent"
+      - name: Open, edit, save and render through the packaged egui editor
+        env:
+          WGPU_BACKEND: vulkan
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          bin="$RUNNER_TEMP/package/usr/bin"
+          "$RUNNER_TEMP/desktop/bin/python" -B tests/agent/viewport.py "$bin/pentimento-agent"
+          "$RUNNER_TEMP/desktop/bin/python" -B tests/agent/desktop_roundtrip.py "$bin/pentimento-agent" --egui "$bin/pentimento" --startup --close --batch --evidence "$RUNNER_TEMP/results"
+          for task in objects tools animation; do
+            "$RUNNER_TEMP/desktop/bin/python" -B "tests/agent/egui_$task.py" "$bin/pentimento-agent" \
+              --egui "$bin/pentimento" --evidence "$RUNNER_TEMP/results/egui-$task"
+          done
+      - name: Compare glass, coat, glow, velvet and scattering in both packages
+        env:
+          WGPU_BACKEND: vulkan
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          agent="$RUNNER_TEMP/package/usr/bin/pentimento-agent"
+          python="$RUNNER_TEMP/desktop/bin/python"
+          results="$RUNNER_TEMP/results"
+          "$python" -B tests/agent/finishes.py "$agent" "$results/mesa"
+          CHROMIUM_PATH="$(command -v google-chrome)" HEADED=1 xvfb-run -a \
+            "$python" -B tests/agent/finishes.py "$agent" "$results/web" --render browser --compare "$results/mesa"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: editor-verification
+          path: ${{ runner.temp }}/results
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: artifacts/*
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: artifacts
+      - name: Verify version and content before publication
+        working-directory: artifacts
+        run: |
+          sha256sum --check SHA256SUMS
+          version="$(tar -xOf pentimento-source.tar.gz pentimento/Cargo.toml | python3 -c 'import sys,tomllib;print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')"
+          test "$GITHUB_REF_NAME" = "v$version"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/*
+      - name: Publish the tested bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes
