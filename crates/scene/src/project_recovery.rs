@@ -302,9 +302,20 @@ mod tests {
                 .unwrap()
                 .translation
                 .x = x;
+            app.world_mut().resource_mut::<OutboundUiMessages>().drain();
             checkpoint(app.world_mut());
             wait_for_project_operation(app.world_mut());
             assert!(path.exists());
+            // The File menu tells of the copy. Nothing appears over the scene.
+            let told = app.world_mut().resource_mut::<OutboundUiMessages>().drain();
+            assert!(told.iter().any(|m| matches!(m,
+                BevyToUi::ProjectStateChanged { notice: Some(text), .. }
+                    if text.starts_with("Recovery copy written"))));
+            assert!(
+                !told
+                    .iter()
+                    .any(|m| matches!(m, BevyToUi::ProjectOperationFinished { .. }))
+            );
             assert_eq!(previous(&folder.0), None);
             assert_eq!(fs::read(&original).unwrap(), bytes);
             assert!(project_has_unsaved_changes(app.world_mut()).unwrap());

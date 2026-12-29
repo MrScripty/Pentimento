@@ -2091,8 +2091,9 @@ pub fn finish_project_operation(world: &mut World) {
     let received = running.task.lock().unwrap().try_recv();
     match received {
         #[cfg(not(target_arch = "wasm32"))]
-        Ok(Finished::Checked(Ok(found @ (desktop::Checked::Same | desktop::Checked::Saved)))) => {
-            // Nothing was written, so there is nothing to tell.
+        Ok(Finished::Checked(Ok(found))) => {
+            // Nobody asked for this copy. A message over the scene would end a brush
+            // stroke that runs below it, so only the File menu mentions the copy.
             desktop::checked(world, found);
             send_state(world);
         }
