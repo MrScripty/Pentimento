@@ -8,6 +8,7 @@
 //! A layer keeps its properties as a [`Shading`]. Most of them are the same everywhere,
 //! and those are one number instead of a plane.
 
+use crate::plane::Plane;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -79,7 +80,7 @@ pub const ORDINARY: Shades = {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Spread {
     Even(f32),
-    Texels(#[serde(with = "crate::pixel_codec")] Vec<f32>),
+    Texels(Plane<f32>),
 }
 
 impl Spread {
@@ -100,19 +101,21 @@ impl Spread {
         let valid = |v: &f32| v.is_finite() && (0.0..=1.0).contains(v);
         match self {
             Self::Even(v) => valid(v),
-            Self::Texels(plane) => plane.len() == count && plane.iter().all(valid),
+            Self::Texels(plane) => {
+                plane.len() == count && plane.all(|values| values.iter().all(valid))
+            }
         }
     }
-    fn plane(&self) -> Option<&Vec<f32>> {
+    fn plane(&self) -> Option<&Plane<f32>> {
         match self {
             Self::Even(_) => None,
             Self::Texels(plane) => Some(plane),
         }
     }
     /// The plane, which is made if all texels had the same number.
-    pub fn plane_mut(&mut self, count: usize) -> &mut Vec<f32> {
+    pub fn plane_mut(&mut self, count: usize) -> &mut Plane<f32> {
         if let Self::Even(v) = self {
-            *self = Self::Texels(vec![*v; count]);
+            *self = Self::Texels(Plane::even(*v, count));
         }
         match self {
             Self::Texels(plane) => plane,
@@ -175,12 +178,12 @@ impl Shading {
     pub fn planes(&self) -> usize {
         self.held().count()
     }
-    fn held(&self) -> impl Iterator<Item = &Vec<f32>> {
+    pub(crate) fn held(&self) -> impl Iterator<Item = &Plane<f32>> {
         let all = self.channels.iter().chain([&self.coverage]);
         all.filter_map(Spread::plane)
     }
     /// Every plane it holds.
-    pub fn planes_mut(&mut self) -> impl Iterator<Item = &mut Vec<f32>> {
+    pub fn planes_mut(&mut self) -> impl Iterator<Item = &mut Plane<f32>> {
         let all = self.channels.iter_mut().chain([&mut self.coverage]);
         all.filter_map(|c| match c {
             Spread::Even(_) => None,
@@ -228,7 +231,7 @@ pub fn merged(
         let plane = crate::threads::each(count, |i| value(i as usize));
         match plane.first() {
             Some(one) if plane.iter().all(|v| v == one) => Spread::Even(*one),
-            _ => Spread::Texels(plane),
+            _ => Spread::Texels(plane.into()),
         }
     };
     let coverage = plane(&|i| shares(i).1);
@@ -538,7 +541,7 @@ mod tests {
     #[test]
     fn files_name_only_what_is_not_ordinary() {
         let mut shading = Shading::even(skin(0.5, [0.02, 0.01, 0.004], 1.0));
-        *shading.channels[SCATTER].plane_mut(3) = vec![0.0, 0.5, 1.0];
+        *shading.channels[SCATTER].plane_mut(3) = vec![0.0, 0.5, 1.0].into();
         let text = serde_json::to_string(&shading).unwrap();
         assert!(text.contains("scatter") && text.contains("reach_red"));
         assert!(!text.contains("reflections") && !text.contains("thickness"));

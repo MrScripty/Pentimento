@@ -58,7 +58,8 @@ other programs were running.
 
 - Not every material reached ten times. The next step would be to work them out on the
   graphics card, estimated at 50 to 70 ms for a change.
-- A painted object keeps about 44 bytes for each texel. Channels of 16 bits would bring
-  that to about 24.
+- The object that is being painted keeps about 44 bytes for each texel. The others rest in
+  a small form, see [projects](../../performance/projects.md). Channels of 16 bits would
+  bring the 44 to about 24.
 - Memory stays the limit of what an object can hold. Work that needs more is refused with
   a message.

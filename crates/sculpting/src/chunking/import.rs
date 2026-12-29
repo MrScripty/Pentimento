@@ -23,18 +23,26 @@ impl ChunkedMesh {
     /// Prepare a render mesh for sculpting.
     ///
     /// Vertices at the same place are joined, so the surface is continuous across
-    /// texture seams and hard edges. Where that would make the surface invalid,
-    /// for example where two parts touch, the connections of the mesh are kept as
-    /// they are.
+    /// texture seams and hard edges. Parts that only touch, along an edge or at a
+    /// point, stay separate there. Where the surface would still be invalid, the
+    /// connections of the mesh are kept as they are.
     pub fn from_bevy_mesh(mesh: &Mesh) -> Result<Self, ImportError> {
-        Self::import(mesh, true).or_else(|joined| match joined {
-            ImportError::Unsupported => Err(joined),
-            _ => Self::import(mesh, false),
-        })
+        let mut result = Self::import(mesh, true, false);
+        // Few meshes need the other ways, so they are only tried when the usual one fails.
+        for (weld, part) in [(true, true), (false, false), (false, true)] {
+            if !matches!(&result, Err(error) if *error != ImportError::Unsupported) {
+                break;
+            }
+            result = Self::import(mesh, weld, part);
+        }
+        result
     }
 
-    fn import(mesh: &Mesh, weld: bool) -> Result<Self, ImportError> {
-        let surface = SurfaceMesh::from_bevy_mesh(mesh, weld)?;
+    fn import(mesh: &Mesh, weld: bool, part: bool) -> Result<Self, ImportError> {
+        let mut surface = SurfaceMesh::from_bevy_mesh(mesh, weld)?;
+        if part {
+            surface.part_touching_sheets();
+        }
         let config = ChunkConfig::for_faces(surface.triangles.len());
         let mesh = surface.into_chunks(config)?;
         validate_sculpt_surface(&mesh)?;

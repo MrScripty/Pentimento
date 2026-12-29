@@ -349,7 +349,22 @@ fn advance(world: &mut World) {
         && area_shadows::ready_for_picture(world)
         && light_pattern::ready_for_picture(world)
         && !crate::edit_mode::is_between(world);
+    #[cfg(feature = "mesh_painting")]
+    let filled = crate::live_layers::ready_for_picture(world);
+    #[cfg(not(feature = "mesh_painting"))]
+    let filled: Result<bool, String> = Ok(true);
+    let filled = match filled {
+        Ok(filled) => filled,
+        Err(message) => {
+            end(world);
+            return finish(world, Err(message));
+        }
+    };
     let mut task = world.resource_mut::<Task>();
+    if !filled && !task.taken {
+        // Materials come one after the other, however long all of them take.
+        task.since = Instant::now();
+    }
     if task.since.elapsed() > LONGEST_WAIT {
         end(world);
         let message = "The picture could not be drawn. Try a smaller one.";
@@ -362,7 +377,11 @@ fn advance(world: &mut World) {
         let (camera, transparent) = (task.camera, task.request.transparent);
         return light(world, camera, transparent);
     }
-    task.ready = if prepared { task.ready + 1 } else { 0 };
+    task.ready = if prepared && filled {
+        task.ready + 1
+    } else {
+        0
+    };
     if task.ready < READY_FRAMES {
         // The engine sorts lights with numbers that come back from the graphics card. A
         // slow card is some frames behind, and the picture would lack the lights.

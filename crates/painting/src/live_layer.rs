@@ -287,7 +287,9 @@ impl LivePlanes {
                 Shading {
                     channels: even.map(|v| match v {
                         Some(v) => Spread::Even(v.clamp(0.0, 1.0)),
-                        None => Spread::Texels(planes.next().expect("one for each that varies")),
+                        None => {
+                            Spread::Texels(planes.next().expect("one for each that varies").into())
+                        }
                     }),
                     coverage: Spread::Even(1.0),
                 }
@@ -336,7 +338,10 @@ impl LivePlanes {
 pub(crate) fn recycle_shading(shading: Option<Shading>, spare: &Spare) {
     for channel in shading.into_iter().flat_map(|s| s.channels) {
         if let Spread::Texels(plane) = channel {
-            spare.keep_value(plane);
+            plane
+                .into_spare()
+                .into_iter()
+                .for_each(|p| spare.keep_value(p));
         }
     }
 }
@@ -477,6 +482,7 @@ fn lay_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plane::Plane;
     use crate::procedural::{
         GraphLink, GraphNode, MaskKind, MaskLayer, NodeKind, Placement, Values,
     };
@@ -621,6 +627,65 @@ mod tests {
         assert_eq!(serde_json::to_string(layers.document()).unwrap(), text);
     }
 
+    #[test]
+    fn a_recipe_leaves_out_what_follows_from_it_and_gives_the_same_again() {
+        let inputs = surface(1.0);
+        let mut layers = UvLayers::new(SIZE, SIZE).unwrap();
+        layers.paint(0, vec![[0.5; 4]; COUNT]).unwrap();
+        let mask = masked(MaskKind::Facing, &[]);
+        let live = UvLayerOp::SetLive {
+            id: 0,
+            live: mask,
+            run: 0,
+        };
+        layers.edit(live).unwrap();
+        settle(&mut layers, &inputs, WHOLE);
+        layers
+            .edit(UvLayerOp::CreateLive("Stone".into(), material(None)))
+            .unwrap();
+        settle(&mut layers, &inputs, WHOLE);
+        paint_mask(&mut layers, 0.25);
+        let full = layers.document().clone();
+        assert!(!full.is_unfinished());
+
+        let recipe = full.recipes(|_| false);
+        assert!(recipe.is_unfinished() && recipe.has_recipes());
+        // The room for what fills the layer counts, although the file does not take it.
+        assert_eq!(recipe.value_count(), full.value_count());
+        // The colour of the painted layer, and the painted mask of the other one.
+        assert_eq!(recipe.stored_count(), COUNT * 4 + COUNT);
+        let [paint, stone] = &recipe.layers[..] else {
+            panic!("both layers stay");
+        };
+        assert_eq!(paint.pixels, full.layers[0].pixels, "paint is kept");
+        assert_eq!(stone.mask, full.layers[1].mask, "and painted masks");
+        let text = serde_json::to_string(&recipe).unwrap();
+        assert!(!text.contains("live_mask") && !text.contains("material\":\""));
+
+        let read: UvLayersDocument = serde_json::from_str(&text).unwrap();
+        assert_eq!(read, recipe);
+        let mut again = UvLayers::restore(read).unwrap();
+        assert!(again.document().layers[1].is_unfinished());
+        again.document().validate().unwrap();
+        for id in [0, 1] {
+            again.edit(UvLayerOp::Select(id)).unwrap();
+            settle(&mut again, &inputs, WHOLE);
+        }
+        assert_eq!(again.document(), &full);
+
+        // A layer that would not come back keeps what fills it.
+        let kept = full.recipes(|id| id == 1);
+        assert_eq!(kept.layers[1], full.layers[1]);
+        assert!(kept.layers[0].live_mask.is_none());
+        // Painted layers have nothing that their pixels could come from.
+        let mut broken = recipe.clone();
+        broken.layers[0].pixels = Plane::default();
+        assert!(broken.validate().is_err());
+        let mut half = recipe;
+        half.layers[1].height = full.layers[1].height.clone();
+        assert!(half.validate().is_err());
+    }
+
     /// Skin whose amount is patterned, or the same everywhere.
     fn skin(patterned: bool) -> LiveLayer {
         let node = |id, kind| GraphNode {
@@ -668,21 +733,21 @@ mod tests {
         settle(&mut layers, &inputs, WHOLE);
         assert_eq!(layers.active().shading.as_ref().unwrap().planes(), 0);
         let stack = layers.document().stack();
-        let sole = stack.sole_shading(None, ORDINARY).unwrap();
+        let sole = stack.sole_shading(ORDINARY).unwrap();
         assert_eq!(sole[Property::Scatter as usize], 1.0);
         assert_eq!(shades(&layers)[inside(&layers)], sole);
         // Half of it is half skin, and a mask makes it differ from place to place.
         layers.edit(UvLayerOp::Opacity(1, 0.5)).unwrap();
         let stack = layers.document().stack();
-        let half = stack.sole_shading(None, ORDINARY).unwrap();
+        let half = stack.sole_shading(ORDINARY).unwrap();
         assert_eq!(half[Property::Scatter as usize], 0.5);
         paint_mask(&mut layers, 0.5);
         let stack = layers.document().stack();
-        assert!(stack.has_shading() && stack.sole_shading(None, ORDINARY).is_none());
+        assert!(stack.has_shading() && stack.sole_shading(ORDINARY).is_none());
         layers.edit(UvLayerOp::Visible(1, false)).unwrap();
         let stack = layers.document().stack();
         assert!(!stack.has_shading());
-        assert_eq!(stack.sole_shading(None, ORDINARY), Some(ORDINARY));
+        assert_eq!(stack.sole_shading(ORDINARY), Some(ORDINARY));
     }
 
     #[test]
@@ -702,7 +767,7 @@ mod tests {
         assert_eq!(&read, layers.document());
         let mut broken = read.clone();
         let own = broken.layers[1].shading.as_mut().unwrap();
-        own.channels[scatter] = Spread::Texels(vec![0.5; COUNT - 1]);
+        own.channels[scatter] = Spread::Texels(vec![0.5; COUNT - 1].into());
         assert!(broken.validate().is_err());
 
         layers.edit(UvLayerOp::Bake(1)).unwrap();
@@ -933,8 +998,8 @@ mod tests {
         type Harm = fn(&mut UvLayersDocument);
         let harms: [Harm; 4] = [
             |d| d.layers[1].live = Some(LiveLayer::default()),
-            |d| d.layers[0].live_mask = Some(vec![1.0; COUNT]),
-            |d| d.layers[1].live_mask = Some(vec![2.0; COUNT]),
+            |d| d.layers[0].live_mask = Some(vec![1.0; COUNT].into()),
+            |d| d.layers[1].live_mask = Some(vec![2.0; COUNT].into()),
             |d| d.compositor = crate::uv_layers::UV_COMPOSITOR.into(),
         ];
         for harm in harms {

@@ -4,7 +4,7 @@
     import { studio } from '$lib/studio.svelte';
     import { connectDepthView, initialDepthViewState } from '$lib/depth-view';
     import type { DepthViewController } from '$lib/depth-view';
-    import type { EditMode, SculptHistoryState } from '$lib/types';
+    import type { EditMode, MaterialProgress, SculptHistoryState } from '$lib/types';
     import { files } from '$lib/files.svelte';
     import { look, objectsWith } from '$lib/look.svelte';
     import ProjectDialog from './ProjectDialog.svelte';
@@ -20,6 +20,7 @@
     let { renderStats, mode }: Props = $props();
     let project = $derived(files.project);
     let projectOperation = $derived(files.operation);
+    let materials = $state.raw<MaterialProgress>({ done: 0, total: 0 });
     let paintUndo = $state(false);
     let paintRedo = $state(false);
     let sculptHistory = $state<SculptHistoryState>({ undo_strokes: 0, redo_strokes: 0, active: false, notice: null });
@@ -35,6 +36,8 @@
             sculptHistory = message.data;
         } else if(message.type==='ProjectStateChanged'){
             files.project = message.data;
+        } else if (message.type === 'MaterialProgress') {
+            materials = message.data;
         }
     }));
 
@@ -223,6 +226,17 @@
     </div>
 
     <div class="toolbar-right">
+        {#if materials.done < materials.total}
+            <span
+                class="material-progress"
+                role="progressbar"
+                aria-label="Working out materials"
+                aria-valuemin="0"
+                aria-valuemax={materials.total}
+                aria-valuenow={materials.done}
+                title="You can go on working. Pictures wait for the materials."
+            >Working out materials: {materials.done} of {materials.total}</span>
+        {/if}
         <button
             type="button"
             class="tool-button"
@@ -259,6 +273,12 @@
         max-width: 220px;
         font-size: 11px;
         color: rgba(255, 255, 255, 0.7);
+    }
+
+    .material-progress {
+        white-space: nowrap;
+        font-size: 12px;
+        color: rgba(255, 255, 255, 0.8);
     }
 
     .toolbar {

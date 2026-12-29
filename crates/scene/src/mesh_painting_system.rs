@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use painting::BrushPreset;
 use painting::mesh_surface::{MeshPtexSurface, MeshUvSurface};
+use painting::plane::Plane;
 use painting::types::{BlendMode, MeshHit, MeshStorageMode};
 use painting::uv_layers::UvPaintTarget;
 use painting::{
@@ -98,6 +99,32 @@ struct ActiveMeshStroke {
     blend: BlendMode,
 }
 
+/// The paint of an object with everything that can rest.
+pub(crate) struct AwakePaint {
+    pub layers: painting::uv_layers::UvLayersDocument,
+    pub surface: Plane<[f32; 4]>,
+    shown: Option<Plane<u8>>,
+}
+impl AwakePaint {
+    /// Make the small form of everything. Returns whether the surface for brushes holds
+    /// the active layer, which then need not be kept twice.
+    pub(crate) fn pack(&self) -> bool {
+        self.layers.pack();
+        self.shown.iter().for_each(Plane::pack);
+        let mut layers = self.layers.layers.iter();
+        let active = layers.find(|l| l.meta.id == self.layers.active_layer);
+        let shares = active.is_some_and(|l| {
+            l.meta.paint_target == UvPaintTarget::Color
+                && (l.pixels.shares(&self.surface)
+                    || painting::uv_layers::same_uv_pixels(&l.pixels, &self.surface))
+        });
+        if !shares {
+            self.surface.pack();
+        }
+        shares
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct MeshOwner {
     entity: Entity,
@@ -118,8 +145,8 @@ pub struct MeshPaintingResource {
     /// UV-based surfaces indexed by mesh_id
     uv_surfaces: HashMap<u32, MeshUvSurface>,
     pub(crate) uv_layers: HashMap<u32, painting::uv_layers::UvLayers>,
-    pub(crate) shared_display_bytes: HashMap<u32, Vec<u8>>,
-    pub(crate) shared_original_bytes: HashMap<u32, Option<Vec<u8>>>,
+    pub(crate) shared_display_bytes: HashMap<u32, Plane<u8>>,
+    pub(crate) shared_original_bytes: HashMap<u32, Option<Plane<u8>>>,
     /// Ptex-based surfaces indexed by mesh_id
     ptex_surfaces: HashMap<u32, MeshPtexSurface>,
     /// Current brush color
@@ -345,11 +372,7 @@ impl MeshPaintingResource {
             return;
         };
         let surface = self.uv_surfaces.get_mut(&id).unwrap();
-        surface
-            .atlas
-            .surface_mut()
-            .pixels_mut()
-            .copy_from_slice(&layers.active().working_pixels());
+        layers.active().show_on(surface.atlas.surface_mut());
         let (w, h) = surface.dimensions();
         surface.atlas.mark_region_dirty(0, 0, w, h);
     }
@@ -407,7 +430,7 @@ impl MeshPaintingResource {
             if let Some((_, own)) = self.installed_owners.get_mut(&id) {
                 *own = Some(image);
             }
-            self.shared_original_bytes.insert(id, Some(bytes));
+            self.shared_original_bytes.insert(id, Some(bytes.into()));
         }
     }
     /// Whether a live layer must wait before it changes under the user's hand.
@@ -456,15 +479,13 @@ impl MeshPaintingResource {
             && !self.preview_owned(id)
             && !self.blocked.contains(&id)
     }
-    /// Lay a result into a live layer whose look was prepared elsewhere. `working` is
-    /// its colour for the surface that brushes work on, if they do.
+    /// Lay a result into a live layer whose look was prepared elsewhere.
     pub(crate) fn lay_shown(
         &mut self,
         id: u32,
         layer: u32,
         planes: painting::LivePlanes,
         witness: Option<Vec<u8>>,
-        working: Option<Vec<[f32; 4]>>,
         spare: &painting::spare::Spare,
     ) -> bool {
         let laid = self
@@ -475,15 +496,76 @@ impl MeshPaintingResource {
             return false;
         }
         if let Some(witness) = witness
-            && let Some(old) = self.shared_display_bytes.insert(id, witness)
+            && let Some(old) = self.shared_display_bytes.insert(id, witness.into())
+            && let Some(old) = old.into_spare()
         {
             spare.keep_byte(old);
         }
-        if let (Some(working), Some(surface)) = (working, self.uv_surfaces.get_mut(&id)) {
-            let work = surface.atlas.surface_mut();
-            spare.keep_color(work.swap_pixels(working));
+        let active = self.uv_layers[&id].active();
+        if active.meta.id == layer
+            && active.meta.paint_target == UvPaintTarget::Color
+            && let Some(surface) = self.uv_surfaces.get_mut(&id)
+        {
+            active.show_on(surface.atlas.surface_mut());
         }
         true
+    }
+    /// Whether any of an object's paint lies open in memory.
+    pub(crate) fn is_awake(&self, id: u32) -> bool {
+        let layers = self.uv_layers.get(&id);
+        let surface = self.uv_surfaces.get(&id).map(|s| s.atlas.surface());
+        let shown = self.shared_display_bytes.get(&id);
+        layers.is_some_and(|l| l.document().is_open())
+            || surface.is_some_and(|s| s.plane().is_none_or(Plane::is_open))
+            || shown.is_some_and(Plane::is_open)
+    }
+    /// The paint of an object for a thread that makes its small form, if any of it lies
+    /// open.
+    pub(crate) fn awake(&mut self, id: u32) -> Option<AwakePaint> {
+        if !self.is_awake(id) {
+            return None;
+        }
+        let surface = self.uv_surfaces.get_mut(&id)?.atlas.surface_mut();
+        Some(AwakePaint {
+            layers: self.uv_layers.get(&id)?.document().clone(),
+            surface: surface.as_plane(),
+            shown: self.shared_display_bytes.get(&id).cloned(),
+        })
+    }
+    /// Keep only the small form of an object's paint. `shares` says that the surface for
+    /// brushes holds the active layer.
+    pub(crate) fn rest(&mut self, id: u32, shares: bool) {
+        let Some(layers) = self.uv_layers.get_mut(&id) else {
+            return;
+        };
+        layers.rest();
+        if let Some(surface) = self.uv_surfaces.get_mut(&id) {
+            let surface = surface.atlas.surface_mut();
+            match shares {
+                true => layers.active().show_on(surface),
+                false => surface.rest(),
+            }
+        }
+        if let Some(shown) = self.shared_display_bytes.get_mut(&id) {
+            shown.rest();
+        }
+    }
+    /// The pixels that the next stroke on an object would have to copy first.
+    pub(crate) fn pixels_to_own(&self, id: u32) -> Option<Plane<[f32; 4]>> {
+        let active = self.uv_layers.get(&id)?.active();
+        let shown = self.uv_surfaces.get(&id)?.atlas.surface().plane()?;
+        let takes_paint = active.meta.paint_target == UvPaintTarget::Color && !active.is_filled();
+        (takes_paint && shown.shares(&active.pixels)).then(|| shown.clone())
+    }
+    /// Give the surface for brushes pixels of its own, which are those it shows, so that
+    /// the first stroke need not wait for them.
+    pub(crate) fn own_pixels(&mut self, id: u32, of: &Plane<[f32; 4]>, pixels: Vec<[f32; 4]>) {
+        if let Some(surface) = self.uv_surfaces.get_mut(&id) {
+            let surface = surface.atlas.surface_mut();
+            if surface.plane().is_some_and(|plane| plane.shares(of)) {
+                surface.swap_pixels(pixels);
+            }
+        }
     }
     fn show_region(&mut self, id: u32, (x, y, width, height): Region) {
         if let Some(surface) = self.uv_surfaces.get_mut(&id) {
@@ -761,6 +843,28 @@ impl MeshPaintingResource {
     }
     pub fn has_active_stroke(&self) -> bool {
         self.active_stroke.is_some()
+    }
+    /// Bytes of all layers, of the surfaces that brushes work on, and of the copies by
+    /// which changes from outside are found.
+    #[cfg(test)]
+    pub(crate) fn memory(&self) -> [usize; 3] {
+        let layers = self.uv_layers.values().map(|l| l.document().held());
+        let surfaces = self.uv_surfaces.iter().map(|(id, s)| {
+            let surface = s.atlas.surface();
+            let active = self.uv_layers.get(id).map(|l| &l.active().pixels);
+            match (surface.plane(), active) {
+                (Some(plane), Some(active)) if plane.shares(active) => 0,
+                (Some(plane), _) => plane.held(),
+                (None, _) => surface.pixel_count() * 16,
+            }
+        });
+        let shown = self.shared_display_bytes.values().map(Plane::held);
+        let own = self
+            .shared_original_bytes
+            .values()
+            .flatten()
+            .map(Plane::held);
+        [layers.sum(), surfaces.sum(), shown.chain(own).sum()]
     }
     /// Actual retained pixel snapshot bytes; live authoring surfaces are separate.
     pub fn history_bytes(&self) -> usize {
@@ -1087,6 +1191,7 @@ impl Plugin for MeshPaintingSystemPlugin {
         app.init_resource::<MeshPaintingResource>()
             .init_resource::<SurfaceCache>()
             .init_resource::<crate::live_layers::LiveLayers>()
+            .init_resource::<crate::resting::Resting>()
             .init_resource::<crate::live_gpu::LiveCard>()
             .init_resource::<crate::live_pictures::LivePictures>()
             .init_resource::<crate::surface_shading::Abilities>()
@@ -1104,6 +1209,7 @@ impl Plugin for MeshPaintingSystemPlugin {
                     crate::surface_shading::show_shading,
                     crate::painted_height::show_displaced,
                     upload_mesh_dirty_tiles,
+                    crate::resting::rest_objects,
                 )
                     .chain(),
             );
@@ -1432,14 +1538,16 @@ pub(crate) fn setup_mesh_paint_textures(
             images
                 .get(&image_handle)
                 .and_then(|i| i.data.clone())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into(),
         );
         painting_res.shared_original_bytes.insert(
             paintable.mesh_id,
             original_texture
                 .as_ref()
                 .and_then(|h| images.get(h))
-                .and_then(|i| i.data.clone()),
+                .and_then(|i| i.data.clone())
+                .map(Plane::from),
         );
         if let Some(mesh) = mesh {
             painting_res.record_installed_owner(
@@ -2046,7 +2154,10 @@ pub(crate) fn upload_mesh_dirty_tiles(
         bytes.resize(display.byte_count, 0);
         // The witness is patched alongside so outside edits are still detected.
         let witness = painting_res.shared_display_bytes.entry(id).or_default();
-        witness.resize(display.byte_count, 0);
+        if witness.len() != display.byte_count {
+            *witness = Plane::even(0, display.byte_count);
+        }
+        let witness = &mut witness[..];
         for (region, patch) in &display.patches {
             copy_region(bytes, display.width, *region, patch);
             copy_region(witness, display.width, *region, patch);
@@ -2155,16 +2266,18 @@ fn compose_uv_tiles(
         .as_ref()
         .and_then(|handle| images.get(handle))
         .and_then(|image| image.data.as_deref());
-    let active = surface.atlas.surface().pixels();
-    let document = painting.uv_layers.get(&mesh_id).map(|l| l.document());
+    let work = surface.atlas.surface();
+    let layers = painting.uv_layers.get(&mesh_id);
+    let active = layers.map_or_else(|| Some(work.pixels()), |l| l.at_work(work));
+    let document = layers.map(|l| l.document().apart());
     let compose = |region: Region| {
         let (x, y, w, h) = region;
-        let pixels = match document {
-            Some(document) => document.composite_active_region(Some(active), x, y, w, h),
+        let pixels = match &document {
+            Some(document) => document.composite_active_region(active, x, y, w, h),
             None => (y..y + h)
                 .flat_map(|y| {
                     let start = y as usize * width as usize + x as usize;
-                    active[start..start + w as usize].iter().copied()
+                    work.pixels()[start..start + w as usize].iter().copied()
                 })
                 .collect(),
         };
@@ -2180,10 +2293,10 @@ fn compose_uv_tiles(
     let patches =
         crate::projection_mapping::in_parallel(regions.len(), |i| vec![compose(regions[i])]);
     let mut painted_texel = None;
-    let bound = match document {
+    let bound = match &document {
         Some(document) => {
             let before = painting.painted_texel.get(&mesh_id).copied();
-            painted_texel = document.painted_texel(Some(active), before);
+            painted_texel = document.painted_texel(active, before);
             painted_texel.is_some()
         }
         None => painting
@@ -2191,7 +2304,7 @@ fn compose_uv_tiles(
             .get(&mesh_id)
             .copied()
             // Until the first stroke ends, what is there decides.
-            .unwrap_or_else(|| active.iter().any(|p| *p != [0.0; 4])),
+            .unwrap_or_else(|| work.pixels().iter().any(|p| *p != [0.0; 4])),
     };
     Some(UvDisplay {
         patches,
@@ -2468,8 +2581,8 @@ mod incremental_upload_tests {
         assert_eq!(
             world
                 .resource::<MeshPaintingResource>()
-                .shared_display_bytes[&44],
-            expected
+                .shared_display_bytes[&44][..],
+            *expected
         );
     }
 

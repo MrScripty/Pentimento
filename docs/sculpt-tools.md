@@ -80,6 +80,13 @@ Every change of level is one undo step. Going straight back to the level just le
 history instead of adding to it, so looking at another level costs no memory. The engine is
 described in `crates/sculpting/src/levels/README.md`.
 
+## Models from other programs
+
+An object needs edges with at most two faces to be sculpted. Where parts of a model only
+touch, along an edge or at a point, they get vertices of their own when it is opened. The
+shape stays the same, but a stroke over such a place can move the parts away from each
+other. A model whose faces disagree about their front side may still be refused.
+
 ## Operations
 
 Each operation is one undo step. It works on a copy in the background. The view stays

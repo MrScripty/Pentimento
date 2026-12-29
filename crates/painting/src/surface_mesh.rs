@@ -534,6 +534,7 @@ fn build_bvh(positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Node>, Vec<u32>
     // Up to eight threads.
     let shape = (positions, triangles, &centers[..]);
     build_node(shape, &mut order, 0, &mut nodes, 3);
+    nodes.shrink_to_fit();
     (nodes, order)
 }
 

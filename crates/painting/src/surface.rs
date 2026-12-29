@@ -1,13 +1,18 @@
 //! CPU surface for painting - 16-bit RGBA compatible storage
 
+use crate::plane::Plane;
+
 /// A 16-bit RGBA CPU surface for painting
 /// Stores pixels as [f32; 4] (Rgba16Float compatible)
 pub struct CpuSurface {
     /// Surface dimensions
     pub width: u32,
     pub height: u32,
-    /// Pixel data in row-major order, each pixel is [r, g, b, a] as f32
+    /// Pixel data in row-major order, each pixel is [r, g, b, a] as f32. Empty while
+    /// they lie in `plane`.
     pixels: Vec<[f32; 4]>,
+    /// Pixels that are not changed yet. They may belong to others, too, or rest.
+    plane: Option<Plane<[f32; 4]>>,
 }
 
 impl CpuSurface {
@@ -17,13 +22,52 @@ impl CpuSurface {
         Self {
             width,
             height,
-            pixels: vec![[0.0, 0.0, 0.0, 0.0]; pixel_count],
+            pixels: Vec::new(),
+            plane: Some(Plane::even([0.0; 4], pixel_count)),
         }
     }
 
     /// Clear the surface to a solid color
     pub fn clear(&mut self, color: [f32; 4]) {
-        self.pixels.fill(color);
+        self.show(Plane::even(color, self.pixel_count()));
+    }
+
+    /// Show the pixels of a plane, which are copied once somebody changes them here.
+    /// Returns whether they fit.
+    pub fn show(&mut self, plane: Plane<[f32; 4]>) -> bool {
+        let fits = plane.len() == self.pixel_count();
+        if fits {
+            self.pixels = Vec::new();
+            self.plane = Some(plane);
+        }
+        fits
+    }
+
+    /// The pixels as a plane, which this surface shows from now on.
+    pub fn as_plane(&mut self) -> Plane<[f32; 4]> {
+        let own = || Plane::from(std::mem::take(&mut self.pixels));
+        self.plane.get_or_insert_with(own).clone()
+    }
+
+    /// The plane that this surface shows, unless it has pixels of its own.
+    pub fn plane(&self) -> Option<&Plane<[f32; 4]>> {
+        self.plane.as_ref()
+    }
+
+    /// Keep only the small form of a shown plane, if there is one.
+    pub fn rest(&mut self) {
+        if let Some(plane) = &mut self.plane {
+            plane.rest();
+        }
+    }
+
+    /// The pixels to be changed here.
+    #[inline]
+    fn own(&mut self) -> &mut [[f32; 4]] {
+        if let Some(plane) = self.plane.take() {
+            self.pixels = plane.into_vec();
+        }
+        &mut self.pixels
     }
 
     /// Get a pixel at the given coordinates
@@ -34,7 +78,7 @@ impl CpuSurface {
             return None;
         }
         let index = (y as usize) * (self.width as usize) + (x as usize);
-        Some(self.pixels[index])
+        Some(self.pixels()[index])
     }
 
     /// Set a pixel at the given coordinates
@@ -45,7 +89,7 @@ impl CpuSurface {
             return;
         }
         let index = (y as usize) * (self.width as usize) + (x as usize);
-        self.pixels[index] = color;
+        self.own()[index] = color;
     }
 
     /// Blend a color onto an existing pixel using alpha compositing
@@ -56,14 +100,15 @@ impl CpuSurface {
             return;
         }
         let index = (y as usize) * (self.width as usize) + (x as usize);
-        let dst = self.pixels[index];
+        let pixels = self.own();
+        let dst = pixels[index];
 
         // Source alpha is the color's alpha multiplied by opacity
         let src_alpha = color[3] * opacity;
         let inv_src_alpha = 1.0 - src_alpha;
 
         // Standard alpha compositing (premultiplied would be different)
-        self.pixels[index] = [
+        pixels[index] = [
             color[0] * src_alpha + dst[0] * inv_src_alpha,
             color[1] * src_alpha + dst[1] * inv_src_alpha,
             color[2] * src_alpha + dst[2] * inv_src_alpha,
@@ -79,12 +124,13 @@ impl CpuSurface {
             return;
         }
         let index = (y as usize) * (self.width as usize) + (x as usize);
-        let dst = self.pixels[index];
+        let pixels = self.own();
+        let dst = pixels[index];
 
         // Reduce alpha by the erase amount
         // Also fade the color to transparent (destination-out compositing)
         let remaining = (1.0 - erase_amount).max(0.0);
-        self.pixels[index] = [
+        pixels[index] = [
             dst[0] * remaining,
             dst[1] * remaining,
             dst[2] * remaining,
@@ -95,34 +141,39 @@ impl CpuSurface {
     /// Get raw pixel data for GPU upload
     /// Returns the pixel data as a byte slice suitable for wgpu texture upload
     pub fn as_bytes(&self) -> &[u8] {
-        bytemuck::cast_slice(&self.pixels)
+        bytemuck::cast_slice(self.pixels())
     }
 
     /// Get the total number of pixels
     #[inline]
     pub fn pixel_count(&self) -> usize {
-        self.pixels.len()
+        self.width as usize * self.height as usize
     }
 
     /// Get direct access to pixel data (for advanced operations)
     #[inline]
     pub fn pixels(&self) -> &[[f32; 4]] {
-        &self.pixels
+        match &self.plane {
+            Some(plane) => plane,
+            None => &self.pixels,
+        }
     }
 
     /// Take other pixels of the same size without copying them. Returns the old ones,
     /// or the new ones if they do not fit.
     pub fn swap_pixels(&mut self, pixels: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
-        if pixels.len() != self.pixels.len() {
+        if pixels.len() != self.pixel_count() {
             return pixels;
         }
-        std::mem::replace(&mut self.pixels, pixels)
+        let shown = self.plane.take().and_then(Plane::into_spare);
+        let own = std::mem::replace(&mut self.pixels, pixels);
+        shown.unwrap_or(own)
     }
 
     /// Get mutable access to pixel data (for advanced operations)
     #[inline]
     pub fn pixels_mut(&mut self) -> &mut [[f32; 4]] {
-        &mut self.pixels
+        self.own()
     }
 }
 
@@ -179,6 +230,27 @@ mod tests {
         assert!((result[0] - 1.0).abs() < 0.01);
         assert!((result[1] - 0.5).abs() < 0.01);
         assert!((result[2] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_shown_plane_is_copied_only_when_the_surface_changes() {
+        let plane = Plane::from(vec![[0.5; 4]; 100]);
+        let mut surface = CpuSurface::new(10, 10);
+        assert!(
+            surface.plane().is_some_and(|p| !p.is_open()),
+            "nothing is made yet"
+        );
+        assert!(surface.show(plane.clone()));
+        assert!(!surface.show(Plane::from(vec![[0.5; 4]; 99])));
+        assert_eq!(surface.pixels().as_ptr(), plane.as_ptr());
+        surface.set_pixel(3, 0, [1.0; 4]);
+        assert_eq!((plane[3], surface.pixels()[3]), ([0.5; 4], [1.0; 4]));
+        assert!(surface.plane().is_none());
+        let place = surface.pixels().as_ptr();
+        assert_eq!(surface.as_plane().as_ptr(), place, "its own are moved");
+        assert_eq!(surface.get_pixel(3, 0), Some([1.0; 4]));
+        surface.clear([0.25; 4]);
+        assert_eq!(surface.get_pixel(9, 9), Some([0.25; 4]));
     }
 
     #[test]

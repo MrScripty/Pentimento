@@ -467,6 +467,10 @@ run_native_binary() {
         setup_cef_runtime_env "$profile"
     fi
 
+    # Give blocks from 8 MiB on back to the system as soon as they are free. Otherwise the C
+    # library keeps gigabytes of textures that are no longer there (docs/performance/projects.md).
+    export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-8388608}"
+
     exec "$binary" "${RUN_ARGS[@]}"
 }
 

@@ -235,6 +235,9 @@ pub enum BevyToUi {
     /// New pictures for nodes that make the material of the selected object, after
     /// `LookCommand::ShowSurface`; other nodes keep theirs.
     SurfacePictures { pictures: Vec<NodePicture> },
+    /// How many of the materials that an object cannot show yet are there by now, as after
+    /// opening a project, which stores only how they are made. Both are 0 once all are there.
+    MaterialProgress { done: usize, total: usize },
 }
 
 impl BevyToUi {

@@ -102,23 +102,21 @@ impl Studio {
     }
     /// Send a command that must not be refused.
     pub fn paint(&mut self, command: PaintCommand) {
+        let name = format!("{command:?}");
+        assert_eq!(self.refusal(command), None, "{name}");
+    }
+    /// Send a command. Returns why it was refused, if it was.
+    pub fn refusal(&mut self, command: PaintCommand) -> Option<String> {
         self.app
             .world_mut()
             .resource_mut::<OutboundUiMessages>()
             .drain();
-        let name = format!("{command:?}");
         self.send(UiToBevy::PaintCommand(command));
-        let refusal = self
-            .app
-            .world()
-            .resource::<OutboundUiMessages>()
-            .messages
-            .iter()
-            .find_map(|m| match m {
-                BevyToUi::Error { message, .. } => Some(message.clone()),
-                _ => None,
-            });
-        assert_eq!(refusal, None, "{name}");
+        let messages = &self.app.world().resource::<OutboundUiMessages>().messages;
+        messages.iter().find_map(|m| match m {
+            BevyToUi::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        })
     }
     pub fn settle(&mut self) {
         for _ in 0..4 {
@@ -712,7 +710,7 @@ fn a_press_on_the_floor_paints_the_object_the_drag_reaches() {
 
 mod with_live_layers {
     use super::*;
-    use pentimento_ipc::{LiveLayerCommand, LiveLayerState, UvLayerCommand};
+    use pentimento_ipc::{LiveLayerCommand, LiveLayerState, ModelCommand, UvLayerCommand};
     use serde_json::json;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -999,6 +997,262 @@ mod with_live_layers {
         let layer = opened.layers.iter().find(|l| l.meta.id == layer_id);
         assert_eq!(layer.unwrap().live.as_ref().unwrap().masks.masks.len(), 1);
         assert_eq!([TOP, BOTTOM].map(|p| s.color_at(p)), [BLUE, WHITE]);
+    }
+
+    /// A folder of its own for the files of one test.
+    struct Folder(std::path::PathBuf);
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let name = format!("pentimento-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+        fn file(&self, name: &str) -> String {
+            self.0.join(name).to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn open(s: &mut Studio, path: &str) {
+        s.succeeded(ProjectCommand::Open { path: path.into() })
+            .unwrap();
+        let world = s.app.world_mut();
+        let mut names = world.query::<(Entity, &Name)>();
+        let cube = names.iter(world).find(|(_, n)| n.as_str() == "Cube");
+        s.cube = cube.unwrap().0;
+    }
+    fn json(path: &str) -> serde_json::Value {
+        crate::project::project_file_as_json(path.as_ref()).unwrap()
+    }
+    /// Paint, a material with relief and a painted mask, and a mask from the shape.
+    fn varied() -> Studio {
+        let mut s = painted();
+        masks(&mut s, 0, json!([{ "id": 1, "kind": "Facing" }]));
+        let material = "bricks".into();
+        live(&mut s, LiveLayerCommand::CreateMaterial { material });
+        let layer_id = document(&s).active_layer;
+        layers(&mut s, UvLayerCommand::AddMask { layer_id });
+        color(&mut s, [0.3, 0.3, 0.3, 1.]);
+        s.drag(480.);
+        finish(&mut s);
+        s
+    }
+
+    /// Leave the cube alone until only the small form of its paint is there.
+    fn rest(s: &mut Studio) {
+        s.app.world_mut().resource_mut::<PaintMode>().direct_target = None;
+        let started = std::time::Instant::now();
+        while {
+            s.app.update();
+            let painting = s.app.world().resource::<MeshPaintingResource>();
+            painting.is_awake(object(s))
+        } {
+            assert!(started.elapsed().as_secs() < 60, "the paint never rests");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn paint_that_rests_is_the_same_for_whoever_comes_back_to_it() {
+        // Every step looks at one that rested and at one that nobody let rest.
+        let [mut rested, mut other] = [varied(), varied()];
+        let bytes = |s: &Studio| s.app.world().resource::<MeshPaintingResource>().memory();
+        let before = bytes(&rested)[0];
+        rest(&mut rested);
+        assert!(bytes(&rested)[0] < before / 2, "resting saves memory");
+        let folder = Folder::new("rest");
+        let path = folder.file("rest.pentimento");
+        let saved = rested.succeeded(ProjectCommand::Save { path: path.clone() });
+        saved.unwrap();
+        let painting = rested.app.world().resource::<MeshPaintingResource>();
+        assert!(!painting.is_awake(object(&rested)), "saving opens nothing");
+        assert!(document(&rested) == document(&other));
+
+        rest(&mut rested);
+        for s in [&mut rested, &mut other] {
+            s.app.world_mut().resource_mut::<PaintMode>().direct_target = Some(s.cube);
+            s.drag(520.);
+            finish(s);
+        }
+        assert!(document(&rested) == document(&other), "a stroke on both");
+        rest(&mut rested);
+        rested
+            .app
+            .world_mut()
+            .resource_mut::<PaintMode>()
+            .direct_target = Some(rested.cube);
+        for s in [&mut rested, &mut other] {
+            s.paint(PaintCommand::Undo);
+            finish(s);
+        }
+        assert!(document(&rested) == document(&other), "and undone again");
+        for point in [Vec3::new(0., 0., 0.75), TOP, BOTTOM] {
+            assert_eq!(rested.color_at(point), other.color_at(point));
+        }
+    }
+
+    #[test]
+    fn brushes_have_pixels_of_their_own_before_a_stroke_begins() {
+        let mut s = painted();
+        let wait = |s: &mut Studio| {
+            let started = std::time::Instant::now();
+            loop {
+                s.app.update();
+                let painting = s.app.world().resource::<MeshPaintingResource>();
+                let layers = painting.uv_layers(object(s));
+                if layers.is_some() && painting.pixels_to_own(object(s)).is_none() {
+                    return;
+                }
+                assert!(
+                    started.elapsed().as_secs() < 60,
+                    "a stroke would have to copy"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        wait(&mut s);
+        // Another texture size is another set of pixels.
+        let operation = pentimento_ipc::PaintOperation::Resize { size: 512 };
+        s.paint(PaintCommand::Operation { operation });
+        finish(&mut s);
+        wait(&mut s);
+    }
+
+    #[test]
+    fn a_file_holds_how_a_material_is_made_and_opening_makes_the_same() {
+        let mut s = varied();
+        let before = document(&s);
+        let filled = |document: &painting::uv_layers::UvLayersDocument| {
+            let layer = document.layers.last().unwrap();
+            (layer.material.is_some(), layer.height.is_some())
+        };
+        assert_eq!(filled(&before), (true, true));
+        let folder = Folder::new("recipe");
+        let [first, second] = ["first.pentimento", "second.pentimento"].map(|n| folder.file(n));
+        let path = first.clone();
+        s.succeeded(ProjectCommand::Save { path }).unwrap();
+        let saved = json(&first);
+        assert_eq!(saved["version"], 5);
+        let objects = saved["objects"].as_array().unwrap().iter();
+        let mut stored = objects.filter_map(|o| o["uv_layers"]["layers"].as_array());
+        let stored = stored.next().unwrap();
+        assert!(stored[0]["pixels"].is_string(), "paint is stored");
+        assert!(stored[1]["mask"].is_string(), "and so are painted masks");
+        for layer in stored {
+            assert!(layer["live"].is_object());
+            assert!(layer.get("live_mask").is_none());
+        }
+        for plane in ["pixels", "material", "height", "shading"] {
+            assert!(stored[1].get(plane).is_none(), "{plane}");
+        }
+
+        open(&mut s, &first);
+        assert!(document(&s).is_unfinished());
+        // Nothing half finished leaves the program, and saving loses nothing.
+        let export = ModelCommand::Export {
+            path: folder.file("cube.glb"),
+            selected_only: false,
+            own_geometry: true,
+            replace: false,
+        };
+        s.send(UiToBevy::ModelCommand(export));
+        crate::project::wait_for_project_operation(s.app.world_mut());
+        let messages = &s.app.world().resource::<OutboundUiMessages>().messages;
+        let refused = messages.iter().rev().find_map(|m| match m {
+            BevyToUi::ProjectOperationFinished {
+                operation, message, ..
+            } if operation == "Export" => Some(message.clone()),
+            _ => None,
+        });
+        let refused = refused.unwrap();
+        assert!(refused.contains("still being worked out"), "{refused}");
+        assert!(!folder.0.join("cube.glb").exists());
+        let path = second.clone();
+        s.succeeded(ProjectCommand::Save { path }).unwrap();
+        assert_eq!(json(&second), saved);
+
+        s.app.update();
+        finish(&mut s);
+        let after = document(&s);
+        assert!(after.layers == before.layers, "the same to the last bit");
+    }
+
+    #[test]
+    fn a_file_with_the_maps_of_materials_opens_and_shows_them_at_once() {
+        let mut s = varied();
+        let before = document(&s);
+        let shown = s.color_at(TOP);
+        let folder = Folder::new("maps");
+        let path = folder.file("new.pentimento");
+        let save = ProjectCommand::Save { path: path.clone() };
+        s.succeeded(save).unwrap();
+        let mut old = json(&path);
+        old["version"] = json!(4);
+        let objects = old["objects"].as_array_mut().unwrap().iter_mut();
+        let mut painted = objects.filter(|o| o["uv_layers"].is_object());
+        painted.next().unwrap()["uv_layers"] = serde_json::to_value(&before).unwrap();
+        let path = folder.file("old.pentimento.json");
+        std::fs::write(&path, old.to_string()).unwrap();
+        open(&mut s, &path);
+        assert!(document(&s) == before);
+        assert_eq!(s.color_at(TOP), shown);
+        s.app.update();
+        finish(&mut s);
+        assert!(document(&s) == before);
+
+        // Without the maps, that version would not say what is missing.
+        let objects = old["objects"].as_array_mut().unwrap().iter_mut();
+        let mut painted = objects.filter(|o| o["uv_layers"].is_object());
+        let layers = &mut painted.next().unwrap()["uv_layers"]["layers"];
+        let layer = layers[1].as_object_mut().unwrap();
+        for plane in ["pixels", "material", "height", "live_mask"] {
+            layer.remove(plane);
+        }
+        std::fs::write(&path, old.to_string()).unwrap();
+        assert!(s.succeeded(ProjectCommand::Open { path }).is_err());
+        assert!(document(&s) == before, "the scene stays as it was");
+    }
+
+    #[test]
+    fn everything_can_be_done_while_materials_are_still_missing() {
+        let mut s = varied();
+        let before = document(&s);
+        let folder = Folder::new("missing");
+        let path = folder.file("a.pentimento");
+        let save = ProjectCommand::Save { path: path.clone() };
+        s.succeeded(save).unwrap();
+        open(&mut s, &path);
+        let layer_id = before.active_layer;
+        let error = |s: &mut Studio, command| s.refusal(PaintCommand::UvLayers { command });
+        // What would freeze a layer waits for it. No frame has passed yet.
+        let world = s.app.world_mut();
+        let mode = world.resource::<crate::PaintMode>().direct_target;
+        assert_eq!(mode, Some(s.cube));
+        let merged = error(&mut s, UvLayerCommand::MergeDown { layer_id });
+        assert!(merged.is_none_or(|e| e.contains("still being worked out")));
+        // The rest works as always, whatever is there by now.
+        let copy = UvLayerCommand::Duplicate { layer_id };
+        assert_eq!(error(&mut s, copy), None);
+        let copy = document(&s).active_layer;
+        let opacity = UvLayerCommand::Opacity {
+            layer_id: copy,
+            opacity: 0.5,
+        };
+        assert_eq!(error(&mut s, opacity), None);
+        finish(&mut s);
+        let now = document(&s);
+        let find = |id: u32| now.layers.iter().find(|l| l.meta.id == id).unwrap();
+        let old = before
+            .layers
+            .iter()
+            .find(|l| l.meta.id == layer_id)
+            .unwrap();
+        assert!(find(layer_id) == old);
+        assert!(find(copy).height == old.height && find(copy).pixels == old.pixels);
     }
 
     #[cfg(feature = "sculpting")]

@@ -363,6 +363,7 @@ fn main() {
                     image: "data:image/png;base64,AA==".into(),
                 }],
             },
+            BevyToUi::MaterialProgress { done: 3, total: 29 },
             BevyToUi::LiveLayerChanged {
                 layer: Some(pentimento_ipc::LiveLayerState {
                     mesh_id: 12,
