@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { browserHost } from '$lib/browser-files';
     // Lights of the scene: the list, and the settings of the selected one.
     import { files } from '$lib/files.svelte';
     import { look, lookWith } from '$lib/look.svelte';
@@ -94,7 +95,8 @@
         {/if}
         {#if light.kind === 'Spot' || light.kind === 'Directional'}
             {@const pattern = light.pattern ?? null}
-            {#if look.state?.light_patterns}
+            {#if look.state?.light_patterns || browserHost()}
+                {#if !look.state?.light_patterns}<p class="hint">Preview unavailable. Patterns appear in path-traced pictures.</p>{/if}
                 <Menu label="Pattern" value={pattern?.kind ?? 'None'} options={patterns} onchange={shine} />
                 <button type="button" class="action" disabled={!files.ready} onclick={choosePicture}>{one.picture ? 'Choose another picture…' : 'Choose a picture…'}</button>
                 {#if pattern}

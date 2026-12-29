@@ -10,7 +10,7 @@ use bevy::math::Affine3A;
 use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::PrimitiveTopology;
-use painting::poly_mesh::document::{Polygons, is_shown_by};
+use painting::poly_mesh::document::{Polygons, try_matches_triangles};
 use painting::poly_mesh::import::{Triangles, polygons};
 use painting::poly_mesh::search::Finder;
 use painting::poly_mesh::shading::{RenderMesh, Shown, render, render_again, render_with_tangents};
@@ -99,8 +99,19 @@ impl ModelPolygons {
     /// Read saved polygons back, which must be those that `asset` shows.
     pub(crate) fn restore(document: &Polygons, asset: &Mesh) -> Result<Self, String> {
         let mesh = document.restore()?;
-        let shown = from_asset(asset).ok_or("a mesh without triangles")?;
-        if !is_shown_by(&mesh, &shown) {
+        let Some(VertexAttributeValues::Float32x3(positions)) =
+            asset.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return Err("a mesh without positions".into());
+        };
+        if asset.primitive_topology() != PrimitiveTopology::TriangleList {
+            return Err("a mesh without triangles".into());
+        }
+        let matches = match asset.indices() {
+            Some(indices) => try_matches_triangles(&mesh, positions, indices.iter()),
+            None => try_matches_triangles(&mesh, positions, 0..positions.len()),
+        }?;
+        if !matches {
             return Err("polygons and triangles that disagree".into());
         }
         Ok(Self {
@@ -170,7 +181,7 @@ fn copy(asset: &Mesh) -> Option<Mesh> {
 }
 
 /// The triangles of an asset. Attributes of another kind are left out.
-fn from_asset(mesh: &Mesh) -> Option<RenderMesh> {
+pub(super) fn from_asset(mesh: &Mesh) -> Option<RenderMesh> {
     if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
         return None;
     }
@@ -435,7 +446,7 @@ pub(super) struct Finished {
 
 /// Where the texels of a new layout come from.
 #[cfg(feature = "mesh_painting")]
-enum Moved {
+pub(crate) enum Moved {
     /// Some texels, each with the place in the layout before that its paint is at.
     Few(Vec<(u32, Vec2)>),
     /// That place for every texel, with the size of the texture.
@@ -636,7 +647,7 @@ fn is_mirror(world: &World, entity: Entity) -> bool {
 /// Give faces without a place on the texture one, and find out where their paint comes
 /// from. `before` is the mesh that the texture belongs to.
 #[cfg(feature = "mesh_painting")]
-fn fit_texture(
+pub(super) fn fit_texture(
     topology: Topology,
     size: (u32, u32),
     before: &PolyMesh,

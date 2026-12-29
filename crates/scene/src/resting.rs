@@ -11,7 +11,7 @@ use painting::plane::Plane;
 use painting::relief::Relief;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 use crate::background::{Job, discard};
 use crate::live_layers::LiveLayers;

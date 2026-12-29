@@ -16,8 +16,13 @@ test('a new node gets a free number, and a second Material is refused', () => {
     assert.equal(empty.nodes.length, 1);
     assert.equal(addNode(empty, catalog, 'Material', [0, 0]), null);
     assert.equal(addNode(empty, catalog, 'Nonsense', [0, 0]), null);
-    const full = { nodes: Array.from({ length: catalog.max_nodes }, (_, id) => ({ id, kind: 'Value', at: [0, 0] as [number, number] })), links: [] };
-    assert.equal(addNode(full, catalog, 'Noise', [0, 0]), null);
+    assert.equal(catalog.max_nodes, null);
+    const imported = { nodes: [{...empty.nodes[0], id: 0xffff_ffff}], links: [] };
+    const sparse = addNode(imported, catalog, 'Noise', [0, 0])!;
+    assert.equal(sparse.id, 1);
+    const copied = copyNodes(grown('Noise', 'Math'), catalog, new Set([2, 3]));
+    assert.deepEqual(pasteNodes(sparse.graph, catalog, copied, [0, 0])?.ids, new Set([2, 3]));
+    assert.equal(addNode(sparse.graph, {...catalog, max_nodes: 2}, 'Noise', [0, 0]), null);
 });
 
 test('links replace each other at an input and never lead in a circle', () => {
@@ -46,7 +51,7 @@ test('a surface joins only an input for a surface', () => {
 });
 
 test('an object begins with one surface that has its present looks', () => {
-    assert.deepEqual(surfaces(catalog).map(n => n.kind), ['StandardSurface', 'SkinSurface', 'LeafSurface']);
+    assert.deepEqual(surfaces(catalog).map(n => n.kind), ['StandardSurface', 'SkinSurface', 'LeafSurface', 'GlassSurface', 'ClearCoatSurface', 'GlowSurface', 'VelvetSurface']);
     const start = valueOf(undefined, setting('SkinSurface', 'roughness'));
     const graph = surfaceGraph(catalog, 'SkinSurface', { color: [1, 0, 0], roughness: start, metallic: 1 })!;
     assert.deepEqual(graph.nodes[1].values, { color: [1, 0, 0] }, 'only what the node has and what differs');

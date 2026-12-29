@@ -19,7 +19,11 @@ pub(super) const MOST_WIDTH: u32 = 4096;
 /// Widest panorama that is read at all.
 const MOST_READ_WIDTH: u32 = 16384;
 /// Largest edge of the cube behind the scene.
-const MOST_EDGE: u32 = 1024;
+const MOST_EDGE: u32 = if cfg!(target_arch = "wasm32") {
+    256
+} else {
+    1024
+};
 /// Brightest value a pixel can hold.
 const BRIGHTEST: f32 = 65408.0;
 
@@ -88,20 +92,33 @@ impl Level {
     }
 
     pub fn at(&self, direction: Vec3) -> Vec3 {
-        let u = 0.5 + direction.x.atan2(-direction.z) / TAU;
-        let v = direction.y.clamp(-1.0, 1.0).acos() / PI;
-        let (x, y) = (u * self.width as f32 - 0.5, v * self.height as f32 - 0.5);
-        let (part_x, part_y) = (x - x.floor(), y - y.floor());
-        let (x, y) = (x.floor() as i64, y.floor() as i64);
-        let texel = |x: i64, y: i64| {
-            let x = x.rem_euclid(self.width as i64) as usize;
-            let y = y.clamp(0, self.height as i64 - 1) as usize;
-            self.pixels[y * self.width + x]
-        };
-        let top = texel(x, y).lerp(texel(x + 1, y), part_x);
-        let bottom = texel(x, y + 1).lerp(texel(x + 1, y + 1), part_x);
-        top.lerp(bottom, part_y)
+        sample(self.width, self.height, direction, |i| self.pixels[i])
     }
+}
+
+impl Environment {
+    /// Interpolate packed pixels in linear light without expanding the entire panorama.
+    pub(super) fn at(&self, direction: Vec3) -> Vec3 {
+        sample(self.width as usize, self.height as usize, direction, |i| {
+            unpack(self.pixels[i])
+        })
+    }
+}
+
+fn sample(width: usize, height: usize, direction: Vec3, read: impl Fn(usize) -> Vec3) -> Vec3 {
+    let u = 0.5 + direction.x.atan2(-direction.z) / TAU;
+    let v = direction.y.clamp(-1.0, 1.0).acos() / PI;
+    let (x, y) = (u * width as f32 - 0.5, v * height as f32 - 0.5);
+    let (part_x, part_y) = (x - x.floor(), y - y.floor());
+    let (x, y) = (x.floor() as i64, y.floor() as i64);
+    let texel = |x: i64, y: i64| {
+        let x = x.rem_euclid(width as i64) as usize;
+        let y = y.clamp(0, height as i64 - 1) as usize;
+        read(y * width + x)
+    };
+    let top = texel(x, y).lerp(texel(x + 1, y), part_x);
+    let bottom = texel(x, y + 1).lerp(texel(x + 1, y + 1), part_x);
+    top.lerp(bottom, part_y)
 }
 
 /// Where a texel of a cube texture is on its cube.

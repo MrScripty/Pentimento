@@ -28,7 +28,11 @@ use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
 use painting::poly_mesh::search::Order;
 use rayon::prelude::*;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, TryRecvError};
+#[cfg(target_arch = "wasm32")]
+use std::sync::mpsc::{Sender as BatchSender, channel};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{SyncSender as BatchSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 /// Groups that are made and uploaded within a frame.
@@ -211,7 +215,7 @@ fn draw_all(picture: &Picture, tasks: &[Task], lens: Option<&Lens>) -> Vec<(usiz
 
 /// Draw groups in batches until nobody wants them any more.
 fn send(
-    sender: &SyncSender<Sent>,
+    sender: &BatchSender<Sent>,
     picture: &Picture,
     tasks: &[Task],
     way: Way,
@@ -237,11 +241,14 @@ fn send(
     }
 }
 
-fn spawn(work: impl FnOnce(SyncSender<Sent>) + Send + 'static) -> Mutex<Receiver<Sent>> {
+fn spawn(work: impl FnOnce(BatchSender<Sent>) + Send + 'static) -> Mutex<Receiver<Sent>> {
     // One batch waits while the next one is made. More would only fill the memory.
+    #[cfg(not(target_arch = "wasm32"))]
     let (sender, parts) = sync_channel(1);
-    let thread = std::thread::Builder::new().name("mesh display".into());
-    if let Err(error) = thread.spawn(move || work(sender)) {
+    // Without a worker the plan and all batches must fit before the next poll.
+    #[cfg(target_arch = "wasm32")]
+    let (sender, parts) = channel();
+    if let Err(error) = crate::background::start("mesh display", move || work(sender)) {
         error!("Cannot start a thread: {error}");
     }
     Mutex::new(parts)

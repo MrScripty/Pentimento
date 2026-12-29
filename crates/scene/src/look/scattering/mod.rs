@@ -16,12 +16,17 @@ use bevy::pbr::{ScreenSpaceTransmission, ScreenSpaceTransmissionQuality};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::RenderApp;
+use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::extract_resource::ExtractResource;
 use bevy::render::renderer::RenderDevice;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-/// Materials read about two dozen textures at most, with those of lights. Simple cards
-/// allow 16, and there surfaces do without.
-const TEXTURES: u32 = 32;
+/// The WebGL mesh pipeline omits the texture arrays used for native
+/// lighting. Surface maps use the material's existing depth slot.
+const TEXTURES: u32 = if cfg!(target_arch = "wasm32") { 16 } else { 32 };
 
 pub(crate) struct ScatteringPlugin;
 
@@ -31,16 +36,17 @@ impl Plugin for ScatteringPlugin {
         if app.get_sub_app(RenderApp).is_none() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let change = engine::change_shaders.after(super::area_shadows::engine::change_shaders);
+        #[cfg(target_arch = "wasm32")]
+        let change = engine::change_shaders;
         app.init_resource::<engine::Shaders>()
             .init_resource::<Scattering>()
-            .add_plugins(pass::PassPlugin)
-            .add_systems(
-                Last,
-                (
-                    engine::change_shaders.after(super::area_shadows::engine::change_shaders),
-                    follow_materials::<StandardMaterial>,
-                ),
-            );
+            .add_plugins((
+                ExtractComponentPlugin::<PicturePlanes>::default(),
+                pass::PassPlugin,
+            ))
+            .add_systems(Last, (change, follow_materials::<StandardMaterial>));
         #[cfg(feature = "sculpting")]
         app.add_systems(
             Last,
@@ -90,31 +96,45 @@ fn allow(
     }
 }
 
-/// The renderer has a place for the light in cameras that could show what is behind
-/// glass. Every camera is one from the start, as all its materials are prepared anew
-/// when that changes. Without steps nothing is drawn for it.
+/// The view binding is present from the first frame so newly assigned
+/// surfaces don't need to specialize every other material. The engine
+/// copies scene color only for visible glass.
 fn prepare_cameras(
     mut commands: Commands,
     cameras: Query<Entity, (With<Camera3d>, Without<ScreenSpaceTransmission>)>,
 ) {
     for camera in &cameras {
         commands.entity(camera).insert(ScreenSpaceTransmission {
-            steps: 0,
+            steps: 2,
             ..default()
         });
     }
+}
+
+/// The render world alone knows which surfaces are visible in this
+/// picture. Keep its answer with the camera so a cancelled picture or
+/// another view cannot invalidate a later capture.
+#[derive(Component, Clone, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
+struct PicturePlanes(Arc<AtomicBool>);
+
+pub(super) fn missing_planes(world: &World, camera: Entity) -> bool {
+    world
+        .get::<PicturePlanes>(camera)
+        .is_some_and(|report| report.0.load(Ordering::Relaxed))
 }
 
 /// Look for light at more places around each point, for a picture that is drawn once.
 /// `scale` is how many times larger it is drawn, which smooths grain by itself. Without
 /// anything that scatters the camera keeps the programs that the viewport has.
 pub(super) fn sharpen(world: &mut World, camera: Entity, scale: u32) {
+    world.entity_mut(camera).insert(PicturePlanes::default());
     let some = world.get_resource::<Scattering>();
     if some.is_none_or(|scattering| scattering.0.is_empty()) {
         return;
     }
     world.entity_mut(camera).insert(ScreenSpaceTransmission {
-        steps: 0,
+        steps: 2,
         quality: match scale {
             1 => ScreenSpaceTransmissionQuality::Ultra,
             _ => ScreenSpaceTransmissionQuality::High,
@@ -122,10 +142,32 @@ pub(super) fn sharpen(world: &mut World, camera: Entity, scale: u32) {
     });
 }
 
-/// Materials that scatter, and whether light shines through their thin parts.
+/// Skin needs front illumination and sometimes back illumination. Glass
+/// needs the opposing face's depth even when it doesn't scatter light.
+#[derive(Clone, Copy, PartialEq)]
+struct Sides {
+    front: bool,
+    back: bool,
+}
+
+impl Sides {
+    fn of(material: &StandardMaterial) -> Option<Self> {
+        let scatter = scatters(material);
+        let glass = material.specular_transmission > 0.
+            && matches!(
+                material.parallax_mapping_method,
+                bevy::pbr::ParallaxMappingMethod::Relief { .. }
+            );
+        (glass || scatter.is_some()).then_some(Self {
+            front: scatter.is_some(),
+            back: glass || scatter == Some(true),
+        })
+    }
+}
+
 #[derive(Resource, Clone, Default, ExtractResource)]
 #[extract_app(bevy::render::RenderApp)]
-struct Scattering(HashMap<UntypedAssetId, bool>);
+struct Scattering(HashMap<UntypedAssetId, Sides>);
 
 /// A material with the fields that carry the shading.
 trait Shaded: Asset {
@@ -155,13 +197,13 @@ fn follow_materials<M: Shaded>(
         else {
             continue;
         };
-        let now = materials.get(*id).and_then(|m| scatters(m.shaded()));
+        let now = materials.get(*id).and_then(|m| Sides::of(m.shaded()));
         let id = id.untyped();
         if scattering.0.get(&id).copied() == now {
             continue;
         }
         match now {
-            Some(glows) => scattering.0.insert(id, glows),
+            Some(sides) => scattering.0.insert(id, sides),
             None => scattering.0.remove(&id),
         };
     }

@@ -1,16 +1,17 @@
 # Project format v5
 
-A layer that fills itself is stored as its recipe: the nodes of its material, its masks and
-their settings. What comes out of them, a set of maps as large as the texture, is not in the
-file. Opening works it out again. A material is a few kilobytes that way instead of tens of
-megabytes.
+A live layer can store a recipe containing material nodes, masks and settings.
+Opening regenerates the maps. This can reduce a material from tens of megabytes
+to a few kilobytes.
 
-Everything else is as in [v4](project-format-v4.md): the same container, the same document
-and the same limits. The limit on pixels counts the maps that the recipes will fill.
+The [v4 container and capacity rules](project-format-v4.md#capacity-and-compatibility)
+still apply. There is no project-wide pixel quota. Opening checks the memory
+needed for the working surfaces, including maps the recipes regenerate.
+A small file can still require considerable memory to edit.
 
 ## What is left out
 
-For a layer in `uv_layers.layers` with `live`:
+The following rules apply to each entry in `uv_layers.layers`.
 
 | The layer | Left out | Stored |
 | --- | --- | --- |
@@ -39,24 +40,23 @@ An editor from before v5 looks at the number before anything else. It answers
 file as they are. It never shows an object without its materials. To open a project there,
 bake its material layers and masks first.
 
-A v4 file with maps opens as before and shows them at once. The next save leaves them out.
+A v4 file with maps opens as before and shows them at once. The next save
+can omit the maps of live layers that the editor can rebuild.
 
 ## Opening
 
-The scene shows as soon as the file is read. Materials then fill in one after the other: first
-the object that is being painted, then what the view shows, then the rest. The bar at the top
-says how many are there. `MaterialProgress` carries the two numbers to every interface.
-
-During that time:
+After the file opens, the editor fills in materials for the object being
+painted first, followed by other visible objects and then the rest.
+`MaterialProgress` supplies the counts for the progress bar.
 
 - Painting, sculpting and changing layers work. A layer that is still empty shows what lies
   below it.
-- Saving works and loses nothing, because the file holds no maps.
+- Saving preserves recipes and any maps that must be kept.
 - Exporting a model or images, baking and merging a layer that is not finished are refused
   with its name. Nothing is written.
 - **Save picture** waits until all materials are there.
-- Closing the editor loses nothing.
+- Unsaved edits still require a save or an explicit discard.
 
-The first result comes from the graphics card where that is possible. The processor confirms
-it, and its numbers are the same on every machine: a confirmed material is the same to the
-last bit as before it was saved.
+The graphics card can provide an early preview. The CPU evaluator confirms
+the result. See the [project measurements](performance/projects.md) and
+[live material checks](performance/live-materials.md).

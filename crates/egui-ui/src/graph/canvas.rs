@@ -1,7 +1,7 @@
 //! The canvas of a graph: drawing it, and turning the pointer and the keys into edits.
 use super::{
     add_node::AddNode,
-    editor::{Edit, Editor, Gesture, Under, Work},
+    editor::{Edit, Editor, Gesture, Work},
     node::{self, Card, Fit, REACH, Socket},
 };
 use crate::{
@@ -15,21 +15,12 @@ use crate::{
 };
 use pentimento_frontend_core::{
     graph_layout::{Area, HEAD, Point, Shapes, View, curve, ends_of, shapes},
-    material_graph::{GraphLink, MaterialGraph},
+    material_graph::MaterialGraph,
 };
 
 const DOTS: Color32 = Color32::from_rgb(0x34, 0x34, 0x34);
 const CUT: Color32 = Color32::from_rgb(0xe0, 0x7a, 0x6a);
-/// How far the pointer has to go before a press moves a node, in points.
-const STILL: f32 = 3.0;
-
-/// The nodes in the order they are drawn: chosen ones on top.
-fn stacked(graph: &MaterialGraph, editor: &Editor) -> Vec<u32> {
-    let mut ids: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
-    ids.sort_by_key(|id| editor.chosen.contains(id));
-    ids
-}
-
+use pentimento_frontend_core::graph_editor::stacked;
 /// Where units of the canvas lie in the window.
 struct Place {
     rect: Rect,
@@ -81,19 +72,11 @@ impl Editor {
         self.pointer(ui, &response, work, &graph, &found);
 
         // What is shown: the graph with a move or a lifted link that is still going on.
-        let going_on = match &self.gesture {
-            Some(Gesture::Move { by, moved, .. }) if *moved => {
-                Some(work.graph.moved(&self.chosen, *by))
-            }
-            Some(Gesture::Link {
-                lifted: Some(link), ..
-            }) => Some(work.graph.without_links(std::slice::from_ref(link))),
-            _ => None,
-        };
+        let going_on = self.state.preview(work.graph);
         let graph = work.graph.clone();
         let graph = going_on.as_ref().unwrap_or(&graph);
         let shapes = shapes(graph, work.shown.catalog, true);
-        let view = self.view;
+        let view = self.state.view;
         let place = Place { rect, view };
         let old_clip = ui.clip_rect();
         ui.set_clip_rect(rect.intersect(old_clip));
@@ -129,11 +112,11 @@ impl Editor {
         let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
         let under = (pointer - response.rect.min).into();
         if scroll.x != 0.0 {
-            self.look(self.view.panned([scroll.x, 0.0]));
+            self.state.look(self.state.view.panned([scroll.x, 0.0]));
         }
         let by = (scroll.y * 0.004).exp() * zoom;
         if by != 1.0 {
-            self.look(self.view.zoomed(by, under));
+            self.state.look(self.state.view.zoomed(by, under));
         }
     }
 
@@ -145,7 +128,7 @@ impl Editor {
         graph: &MaterialGraph,
         shapes: &Shapes,
     ) {
-        let (rect, view) = (response.rect, self.view);
+        let (rect, view) = (response.rect, self.state.view);
         let place = Place { rect, view };
         let input = ui.input(|i| i.clone_for_canvas());
         let Some(pointer) = input.at else {
@@ -158,33 +141,18 @@ impl Editor {
             self.press(ui, response, &input, start, &place, graph, shapes);
         }
         let (at, local) = (place.canvas(pointer), place.local(pointer));
-        let zoom = self.view.zoom;
-        match &mut self.gesture {
-            None => return,
-            Some(Gesture::Pan { from, view }) => {
-                let view = view.panned([local[0] - from[0], local[1] - from[1]]);
-                self.look(view);
-                ui.set_cursor_icon(egui::CursorIcon::Grabbing);
-            }
-            Some(Gesture::Move { from, by, moved }) => {
-                *by = [at[0] - from[0], at[1] - from[1]];
-                *moved |= (by[0].hypot(by[1])) * zoom > STILL;
-            }
-            Some(Gesture::Cut { to, .. } | Gesture::Link { to, .. }) => *to = at,
-            Some(Gesture::Box { from, to, keep }) => {
-                *to = at;
-                let area = Area::between(*from, at);
-                let small = (0..2).all(|i| area.max[i] - area.min[i] < 2.0);
-                self.chosen = keep.clone();
-                if !small {
-                    let touched = shapes.iter().filter(|(_, s)| s.area().touches(&area));
-                    self.chosen.extend(touched.map(|(id, _)| *id));
-                }
-            }
+        if self.state.gesture.is_none() {
+            return;
+        }
+        self.state.drag(local, shapes);
+        if matches!(self.state.gesture, Some(Gesture::Pan { .. })) {
+            ui.set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if !input.down {
-            let under = under(pointer, &place, &stacked(graph, self), graph, shapes);
-            self.finish(work, shapes, under, at);
+            let under = self.state.under(at, graph, shapes);
+            if let Some(from) = self.state.finish(work, shapes, under) {
+                self.menu = Some(AddNode::new(at, None, Some(from)));
+            }
         }
     }
 
@@ -201,19 +169,19 @@ impl Editor {
     ) {
         response.request_focus();
         self.by_pointer = true;
-        self.pending = None;
+        self.state.pending = None;
         let button = input.pressed;
         let at = place.canvas(pointer);
         if button == Some(PointerButton::Secondary) {
-            self.gesture = None;
+            self.state.gesture = None;
             self.menu = Some(AddNode::new(at, Some(pointer), None));
             return;
         }
         let held = ui.input(|i| i.key_down(Key::Space)) || input.modifiers.alt;
         let primary = button == Some(PointerButton::Primary);
         if button == Some(PointerButton::Middle) || primary && held {
-            let (from, view) = (place.local(pointer), self.view);
-            self.gesture = Some(Gesture::Pan { from, view });
+            let (from, view) = (place.local(pointer), self.state.view);
+            self.state.gesture = Some(Gesture::Pan { from, view });
             return;
         }
         if !primary {
@@ -221,57 +189,11 @@ impl Editor {
         }
         let shift = input.modifiers.shift;
         let cut = input.modifiers.command;
-        self.gesture = match under(pointer, place, &stacked(graph, self), graph, shapes) {
-            Under::Socket(socket) => {
-                let link = graph.link_into(socket.node, &socket.key);
-                let lifted = link.filter(|_| !socket.output).cloned();
-                // A linked input gives its link, which goes on from the other end.
-                let from = lifted.as_ref().and_then(|link| {
-                    let sockets = Socket::all(shapes.get(&link.from)?);
-                    let mut sockets = sockets.into_iter();
-                    sockets.find(|s| s.output && s.key == link.output)
-                });
-                let from = from.unwrap_or(socket);
-                Some(Gesture::Link {
-                    from,
-                    to: at,
-                    lifted,
-                })
-            }
-            Under::Node(id) => {
-                if shift || !self.chosen.contains(&id) {
-                    self.choose(id, shift);
-                }
-                self.chosen_link = None;
-                Some(Gesture::Move {
-                    from: at,
-                    by: [0.0; 2],
-                    moved: false,
-                })
-            }
-            _ if cut => Some(Gesture::Cut { from: at, to: at }),
-            Under::Link(link) => {
-                self.chosen.clear();
-                self.chosen_link = Some(link);
-                None
-            }
-            Under::Nothing => {
-                self.chosen_link = None;
-                if !shift {
-                    self.chosen.clear();
-                }
-                let keep = self.chosen.clone();
-                Some(Gesture::Box {
-                    from: at,
-                    to: at,
-                    keep,
-                })
-            }
-        };
+        self.state.press(graph, shapes, at, shift, cut);
     }
 
     fn paint_links(&self, ui: &Ui, place: &Place, graph: &MaterialGraph, shapes: &Shapes) {
-        let zoom = self.view.zoom;
+        let zoom = self.state.view.zoom;
         for link in &graph.links {
             let Some(ends) = ends_of(link, shapes) else {
                 continue;
@@ -282,7 +204,7 @@ impl Editor {
             }
             let output = shapes[&link.from].info.output(&link.output);
             let color = output.map_or(Color32::GRAY, |o| node::socket_color(o.socket));
-            let chosen = self.chosen_link.as_ref() == Some(link);
+            let chosen = self.state.chosen_link.as_ref() == Some(link);
             let (width, color) = if chosen {
                 (4.0, color)
             } else {
@@ -302,18 +224,18 @@ impl Editor {
         shapes: &Shapes,
         textures: &mut Pictures,
     ) -> Focused {
-        let zoom = self.view.zoom;
+        let zoom = self.state.view.zoom;
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let pointer = pointer.filter(|p| place.rect.contains(*p));
         let mut focused = Focused::Elsewhere;
         let mut reveal = None;
-        let linking = self.linking().cloned();
-        for id in stacked(graph, self) {
+        let linking = self.state.linking().cloned();
+        for id in stacked(graph, &self.state) {
             let Some(shape) = shapes.get(&id) else {
                 continue;
             };
             let rect = place.area(shape.area());
-            let chosen = self.chosen.contains(&id);
+            let chosen = self.state.chosen.contains(&id);
             let seen = rect.expand(REACH * zoom).intersects(place.rect);
             if seen {
                 Card {
@@ -332,7 +254,7 @@ impl Editor {
             response.widget_info(|| {
                 WidgetInfo::selected(WidgetType::Button, true, chosen, format!("Node {label}"))
             });
-            if self.gesture.is_none() && self.menu.is_none() {
+            if self.state.gesture.is_none() && self.menu.is_none() {
                 Tip::new(label).hint(&shape.info.hint).on(&response);
             }
             if response.has_focus() {
@@ -390,7 +312,7 @@ impl Editor {
                     0.0
                 }
             };
-            self.view = self.view.panned([
+            self.state.view = self.state.view.panned([
                 shift(rect.left(), rect.right(), window.left(), window.right()),
                 shift(rect.top(), rect.bottom(), window.top(), window.bottom()),
             ]);
@@ -400,7 +322,7 @@ impl Editor {
 
     fn paint_gesture(&self, ui: &Ui, place: &Place, shapes: &Shapes) {
         let painter = ui.painter();
-        match &self.gesture {
+        match &self.state.gesture {
             Some(Gesture::Box { from, to, .. }) => {
                 let area = place.area(Area::between(*from, *to));
                 let stroke = egui::Stroke::new(1.0, ACCENT);
@@ -440,8 +362,8 @@ impl Editor {
 
     fn keys(&mut self, ui: &Ui, canvas: Id, focused: Focused, work: &mut Work, shapes: &Shapes) {
         let on_canvas = focused == Focused::Canvas;
-        let busy = self.gesture.is_some() || self.pending.is_some();
-        let something = busy || !self.chosen.is_empty() || self.chosen_link.is_some();
+        let busy = self.state.gesture.is_some() || self.state.pending.is_some();
+        let something = busy || !self.state.chosen.is_empty() || self.state.chosen_link.is_some();
         // What the canvas takes for itself; the rest of the keys move the focus.
         if let Some(id) = ui.memory(|m| m.focused()) {
             let filter = egui::EventFilter {
@@ -479,47 +401,47 @@ impl Editor {
                 Key::Z if command && shift => work.edits.push(Edit::Redo),
                 Key::Z if command => work.edits.push(Edit::Undo),
                 Key::Y if command => work.edits.push(Edit::Redo),
-                Key::C if command => self.copy(work),
+                Key::C if command => self.state.copy(work),
                 Key::X if command => {
-                    self.copy(work);
-                    self.chosen_link = None;
-                    self.remove(work);
+                    self.state.copy(work);
+                    self.state.chosen_link = None;
+                    self.state.remove(work);
                 }
-                Key::V if command => self.paste(work),
-                Key::D if command || shift => self.duplicate(work),
+                Key::V if command => self.state.paste(work),
+                Key::D if command || shift => self.state.duplicate(work),
                 Key::A if command => {
-                    self.chosen_link = None;
-                    self.chosen = work.graph.nodes.iter().map(|n| n.id).collect();
+                    self.state.chosen_link = None;
+                    self.state.chosen = work.graph.nodes.iter().map(|n| n.id).collect();
                 }
                 _ if command => {}
                 Key::A if shift => self.menu_at(ui, canvas, pointer),
                 Key::Tab if on_canvas && self.by_pointer && !shift => {
                     self.menu_at(ui, canvas, pointer);
                 }
-                Key::Delete | Key::Backspace => self.remove(work),
-                Key::F => self.frame(shapes, self.chosen.len() > 1),
-                Key::Home => self.frame(shapes, false),
+                Key::Delete | Key::Backspace => self.state.remove(work),
+                Key::F => self.state.frame(shapes, self.state.chosen.len() > 1),
+                Key::Home => self.state.frame(shapes, false),
                 Key::Escape if busy => {
-                    self.gesture = None;
-                    self.pending = None;
-                    self.notice.clear();
+                    self.state.gesture = None;
+                    self.state.pending = None;
+                    self.state.notice.clear();
                 }
                 Key::Escape => {
-                    self.chosen.clear();
-                    self.chosen_link = None;
-                    self.notice.clear();
+                    self.state.chosen.clear();
+                    self.state.chosen_link = None;
+                    self.state.notice.clear();
                 }
                 Key::Enter | Key::Space => match &focused {
-                    Focused::Node(id) => self.choose(*id, shift),
-                    Focused::Socket(socket) => self.socket_key(work, socket.clone()),
+                    Focused::Node(id) => self.state.choose(*id, shift),
+                    Focused::Socket(socket) => self.state.socket_key(work, socket.clone()),
                     _ => {}
                 },
                 _ => {
                     let Some(arrow) = arrow else { continue };
-                    if self.chosen.is_empty() {
-                        self.view = self.view.panned(arrow.map(|a: f32| -40.0 * a));
+                    if self.state.chosen.is_empty() {
+                        self.state.view = self.state.view.panned(arrow.map(|a: f32| -40.0 * a));
                     } else {
-                        self.nudge(work, arrow.map(|a: f32| step * a));
+                        self.state.nudge(work, arrow.map(|a: f32| step * a));
                     }
                 }
             }
@@ -531,7 +453,7 @@ impl Editor {
         let Some(rect) = ui.ctx().read_response(canvas).map(|r| r.rect) else {
             return;
         };
-        let view = self.view;
+        let view = self.state.view;
         let middle = egui::pos2(rect.center().x - 118.0, rect.top() + 60.0);
         let at = pointer.filter(|p| rect.contains(*p)).unwrap_or(middle);
         let place = Place { rect, view };
@@ -543,7 +465,7 @@ impl Editor {
         let Some(mut menu) = self.menu.take() else {
             return;
         };
-        let view = self.view;
+        let view = self.state.view;
         let place = Place { rect: canvas, view };
         let at = menu.window.unwrap_or_else(|| place.show(menu.at));
         match menu.show(ui.ctx(), at, work.shown.catalog) {
@@ -551,7 +473,7 @@ impl Editor {
             super::add_node::Answer::Closed => self.back(ui),
             super::add_node::Answer::Picked(kind) => {
                 self.back(ui);
-                self.add(work, &kind, menu.at, menu.link);
+                self.state.add(work, &kind, menu.at, menu.link);
             }
         }
     }
@@ -591,59 +513,6 @@ impl ForCanvas for egui::InputState {
             modifiers: self.modifiers,
         }
     }
-}
-
-/// What lies under a place in the window.
-fn under(
-    pointer: Pos2,
-    place: &Place,
-    stacked: &[u32],
-    graph: &MaterialGraph,
-    shapes: &Shapes,
-) -> Under {
-    let at = place.canvas(pointer);
-    for shape in stacked.iter().rev().filter_map(|id| shapes.get(id)) {
-        let near = |row: &usize| {
-            let socket = node::place(shape, *row);
-            (at[0] - socket[0]).hypot(at[1] - socket[1]) <= REACH
-        };
-        let rows = shape.info.outputs.len() + shape.inputs.len();
-        if let Some(row) = (0..rows).find(near) {
-            return Under::Socket(Socket::all(shape).swap_remove(row));
-        }
-        let area = shape.area();
-        if (0..2).all(|i| (area.min[i]..=area.max[i]).contains(&at[i])) {
-            return Under::Node(shape.node.id);
-        }
-    }
-    let reach = 5.5_f32.max(4.0 / place.view.zoom) * place.view.zoom;
-    let close = |link: &&GraphLink| {
-        let Some(ends) = ends_of(link, shapes) else {
-            return false;
-        };
-        let points = place.curve(ends);
-        if !Rect::from_points(&points).expand(reach).contains(pointer) {
-            return false;
-        }
-        let curve = CubicBezierShape::from_points_stroke(
-            points,
-            false,
-            Color32::TRANSPARENT,
-            egui::Stroke::NONE,
-        );
-        let line: Vec<Pos2> = (0..=24).map(|i| curve.sample(i as f32 / 24.0)).collect();
-        line.windows(2)
-            .any(|part| distance(pointer, part[0], part[1]) <= reach)
-    };
-    match graph.links.iter().rev().find(close) {
-        Some(link) => Under::Link(link.clone()),
-        None => Under::Nothing,
-    }
-}
-fn distance(point: Pos2, from: Pos2, to: Pos2) -> f32 {
-    let along = to - from;
-    let share = (point - from).dot(along) / along.length_sq().max(1e-6);
-    point.distance(from + along * share.clamp(0.0, 1.0))
 }
 
 fn wire(ui: &Ui, points: [Pos2; 4], stroke: egui::Stroke) {

@@ -5,6 +5,8 @@
 //! Other large objects get a search tree, which is made in the background. An object
 //! displaced by painted height is picked where it is seen.
 
+pub(crate) mod clicks;
+
 use bevy::camera::visibility::RenderLayers;
 use bevy::picking::PickingSystems;
 use bevy::picking::backend::ray::RayMap;
@@ -109,8 +111,7 @@ fn index_large_objects(
             // Without a receiver the object is gone or has changed again.
             let _ = sender.send(crate::surface_cache::build(&mesh));
         };
-        let thread = std::thread::Builder::new().name("search tree".into());
-        if thread.spawn(work).is_ok() {
+        if crate::background::start("search tree", work).is_ok() {
             commands.entity(entity).insert(SearchTree {
                 mesh: id,
                 made: None,
@@ -231,23 +232,29 @@ impl Moved<'_, '_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pick_objects(
-    rays: Res<RayMap>,
-    cameras: Query<(&Camera, Option<&RenderLayers>)>,
-    pickables: Query<&Pickable>,
-    layers: Query<&RenderLayers>,
-    sculpted: Query<Sculpted>,
-    indexed: Query<Indexed, Without<SculptSurface>>,
-    signs: Signs,
-    moved: Moved,
-    mut ray_cast: MeshRayCast,
-    mut hits: MessageWriter<PointerHits>,
-) {
-    for (&id, &ray) in rays.iter() {
-        let Ok((camera, camera_layers)) = cameras.get(id.camera) else {
-            continue;
-        };
+/// Hover and event-time picking share the same geometry and visibility rules.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ObjectPicker<'w, 's> {
+    pickables: Query<'w, 's, &'static Pickable>,
+    layers: Query<'w, 's, &'static RenderLayers>,
+    sculpted: Query<'w, 's, Sculpted<'static>>,
+    indexed: Query<'w, 's, Indexed<'static>, Without<SculptSurface>>,
+    signs: Signs<'w, 's>,
+    moved: Moved<'w, 's>,
+    ray_cast: MeshRayCast<'w, 's>,
+}
+
+impl ObjectPicker<'_, '_> {
+    fn hits(&mut self, ray: Ray3d, camera_layers: Option<&RenderLayers>) -> Vec<Pick> {
+        let Self {
+            pickables,
+            layers,
+            sculpted,
+            indexed,
+            signs,
+            moved,
+            ray_cast,
+        } = self;
         let camera_layers = camera_layers.cloned().unwrap_or_default();
         let seen = |layers: Option<&RenderLayers>| {
             camera_layers.intersects(&layers.cloned().unwrap_or_default())
@@ -270,7 +277,7 @@ fn pick_objects(
             .map(|(entity, hit)| (*entity, hit.distance, hit.point, hit.normal))
             .collect();
         #[cfg(feature = "sculpting")]
-        for (entity, surface, transform, visible, layers, pickable) in &sculpted {
+        for (entity, surface, transform, visible, layers, pickable) in sculpted.iter() {
             if visible.get() && seen(layers) && hoverable(pickable) && !moved.has(entity) {
                 let hit = crate::sculpt_picking::pick(&ray, surface.mesh(), None, transform);
                 picks.extend(hit.map(|hit| {
@@ -279,7 +286,7 @@ fn pick_objects(
                 }));
             }
         }
-        for (entity, tree, transform, visible, layers, pickable) in &indexed {
+        for (entity, tree, transform, visible, layers, pickable) in indexed.iter() {
             let Some(surface) = tree.made.as_ref().filter(|_| visible.get()) else {
                 continue;
             };
@@ -300,6 +307,21 @@ fn pick_objects(
         }
         moved.pick(&ray, seen, &mut picks);
         signs.pick(&ray, &mut picks);
+        picks
+    }
+}
+
+fn pick_objects(
+    rays: Res<RayMap>,
+    cameras: Query<(&Camera, Option<&RenderLayers>)>,
+    mut picker: ObjectPicker,
+    mut hits: MessageWriter<PointerHits>,
+) {
+    for (&id, &ray) in rays.iter() {
+        let Ok((camera, camera_layers)) = cameras.get(id.camera) else {
+            continue;
+        };
+        let picks = picker.hits(ray, camera_layers);
         if !picks.is_empty() {
             let picks = picks.into_iter().map(|(entity, distance, at, normal)| {
                 let hit = HitData::new(id.camera, distance, Some(at), Some(normal));

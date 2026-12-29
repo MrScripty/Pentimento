@@ -10,25 +10,17 @@ use crate::{
 };
 use pentimento_frontend_core::{
     NativePaintState,
-    colors::{RecentColors, Rgb, from_hsv, parse_hex, to_hex, to_linear, to_srgb},
+    colors::{
+        RecentColors, Rgb, from_hsv, mask_brightness, opaque_paint, parse_hex, to_hex, to_srgb,
+    },
     numbers::Range,
 };
 use pentimento_ipc::PaintCommand;
 
 /// A small working palette: earths and strong pigments, then neutral steps.
-const PALETTE: [&str; 18] = [
-    "#f4e3c1", "#d9a441", "#c8692e", "#a63a24", "#6e2b1f", "#8f2f58", "#4b3a86", "#24569c",
-    "#1f8a9c", "#2f7d4f", "#8a9a3b", "#5b4630", "#ffffff", "#c6c6c6", "#8e8e8e", "#5a5a5a",
-    "#2c2c2c", "#000000",
-];
+use pentimento_frontend_core::colors::PALETTE;
 const COLUMNS: usize = 9;
 
-fn opaque(srgb: Rgb) -> PaintCommand {
-    let [r, g, b] = to_linear(srgb);
-    PaintCommand::SetBrushColor {
-        color: [r, g, b, 1.0],
-    }
-}
 fn seen([r, g, b, _]: [f32; 4]) -> Rgb {
     to_srgb([r, g, b])
 }
@@ -47,7 +39,7 @@ pub(super) fn picker(
         let (picked, done) = hue_field(ui, hsv);
         if let Some(picked) = picked {
             remember_hsv(ui, id, picked, accepted);
-            asks.paint(opaque(from_hsv(picked)));
+            asks.paint(opaque_paint(from_hsv(picked)));
         }
         if done {
             recent.remember(&to_hex(from_hsv(picked.unwrap_or(hsv))));
@@ -65,7 +57,7 @@ pub(super) fn picker(
             let width = ui.available_width();
             if let Some(color) = hex_field(ui, "Hex color", color, width) {
                 recent.remember(&to_hex(color));
-                asks.paint(opaque(color));
+                asks.paint(opaque_paint(color));
             }
         });
         let recent_ones: Vec<String> = recent.newest().iter().take(COLUMNS).cloned().collect();
@@ -79,7 +71,7 @@ pub(super) fn picker(
             if let Some(hex) = swatches(ui, line) {
                 recent.remember(hex);
                 if let Some(color) = parse_hex(hex) {
-                    asks.paint(opaque(color));
+                    asks.paint(opaque_paint(color));
                 }
             }
         }
@@ -134,9 +126,7 @@ fn swatches<'a>(ui: &mut Ui, colors: &[(&'a str, String)]) -> Option<&'a str> {
 
 /// A mask takes shades of grey instead of colors.
 pub(super) fn shade(ui: &mut Ui, paint: &NativePaintState, asks: &mut Asks) {
-    let [r, g, b, _] = paint.settings.color;
-    // The renderer reads a color on a mask as its brightness.
-    let shade = (0.2126 * r + 0.7152 * g + 0.0722 * b) * 100.0;
+    let shade = mask_brightness(paint.settings.color) * 100.0;
     ui.add_enabled_ui(!paint.target.active, |ui| {
         let pressed = action_grid(ui, 2, &[("Hide", true), ("Show", true)]);
         let pressed = pressed.map(|column| column as f32 * 100.0);

@@ -15,6 +15,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+#[path = "gltf_motion.rs"]
+mod motion;
+
 /// Memory for each letter of the description of a scene, once it is taken apart.
 const TEXT_BYTES: u64 = 10;
 /// Extensions a file may demand although the reader does not list them. Quantized
@@ -43,7 +46,7 @@ pub(super) fn read<'a>(bytes: &'a [u8], source: &Source) -> Result<Draft<'a>, St
     let mut draft = Draft::default();
     let materials = Materials::read(&document, &buffers, source, &mut draft);
     let places = places(&document);
-    check_size(&document, &places)?;
+    super::check_memory(placed_bytes(&document, &places)?)?;
 
     let mut jobs = Vec::new();
     for (node, place) in &places {
@@ -56,27 +59,27 @@ pub(super) fn read<'a>(bytes: &'a [u8], source: &Source) -> Result<Draft<'a>, St
                 draft.note("Points and lines were left out.");
                 continue;
             }
-            if primitive.morph_targets().next().is_some() {
-                draft.note("Shape keys were left out.");
+            if primitive
+                .morph_targets()
+                .any(|target| target.tangents().is_some())
+            {
+                draft.note("Tangents will be regenerated for shape keys.");
             }
-            if primitive.get(&Semantic::Colors(0)).is_some() {
-                draft.note(super::VERTEX_COLORS);
+            if primitive
+                .attributes()
+                .any(|(s, _)| matches!(s,Semantic::Colors(index) if index>0))
+            {
+                draft.note("Only the first vertex color set was imported.");
             }
             jobs.push((name, node, *place, primitive));
         }
     }
-    let joints: HashMap<usize, Mat4> = places.iter().map(|(n, m)| (n.index(), *m)).collect();
+    let hierarchy = motion::Hierarchy::new(&document, &places);
     let parts = jobs.into_par_iter().map(|(name, node, place, primitive)| {
         let material = primitive.material().index();
         let layout = material.map(|m| materials.layouts[m]).unwrap_or_default();
         let mut surface = triangles(&buffers, &primitive, layout)?;
-        let mut place = place;
-        if let Some(skin) = node.skin()
-            && pose(&buffers, &primitive, &skin, &joints, &mut surface)?
-        {
-            // The skeleton, not the node, places such a mesh.
-            place = Mat4::IDENTITY;
-        }
+        let place = hierarchy.attach(&document, &buffers, node, &primitive, &mut surface, place)?;
         Ok(Part {
             name: name.to_owned(),
             place,
@@ -245,30 +248,31 @@ fn placed(info: Option<Info<'_>>, to: Use) -> Option<(gltf::Texture<'_>, Layout,
     info.map(|i| (i.texture(), Layout::of(&i), to))
 }
 
-/// A mesh may be shown any number of times, so the sum is what counts.
-fn check_size(document: &Document, places: &[(Node, Mat4)]) -> Result<(), String> {
-    let sizes: Vec<(usize, usize)> = document
+/// Each glTF primitive becomes an independently indexed object. Multiple
+/// nodes sharing a mesh need memory for each copy they place in the scene.
+fn placed_bytes(document: &Document, places: &[(Node, Mat4)]) -> Result<u64, &'static str> {
+    let sizes: Vec<Result<u64, &'static str>> = document
         .meshes()
         .map(|mesh| {
-            let sizes = mesh.primitives().map(|p| {
+            mesh.primitives().try_fold(0u64, |bytes, p| {
                 let vertices = p.get(&Semantic::Positions).map_or(0, |a| a.count());
                 let corners = p.indices().map_or(vertices, |a| a.count());
-                match p.mode() {
-                    Mode::Triangles => (vertices, corners / 3),
-                    _ => (vertices, corners),
-                }
-            });
-            sizes.fold((0usize, 0usize), |a, b| {
-                (a.0.saturating_add(b.0), a.1.saturating_add(b.1))
+                let triangles = match p.mode() {
+                    Mode::Triangles => corners / 3,
+                    Mode::TriangleStrip | Mode::TriangleFan => corners.saturating_sub(2),
+                    _ => return Ok(bytes),
+                };
+                super::check_indices(vertices, triangles)?;
+                Ok(bytes.saturating_add(super::geometry_bytes(vertices, triangles)))
             })
         })
         .collect();
-    let (mut vertices, mut triangles) = (0usize, 0usize);
-    for mesh in places.iter().filter_map(|(n, _)| n.mesh()) {
-        vertices = vertices.saturating_add(sizes[mesh.index()].0);
-        triangles = triangles.saturating_add(sizes[mesh.index()].1);
-    }
-    super::room_for(vertices, triangles)
+    places
+        .iter()
+        .filter_map(|(node, _)| node.mesh())
+        .try_fold(0u64, |bytes, mesh| {
+            Ok(bytes.saturating_add(sizes[mesh.index()]?))
+        })
 }
 
 /// Which texture coordinates a material uses, and how it moves them.
@@ -349,14 +353,19 @@ impl<'a, 'b> Materials<'a, 'b> {
             made: HashMap::new(),
         };
         for material in document.materials() {
-            let (layout, material) = materials.convert(&material, draft);
+            let (layout, material) = materials.convert(document, &material, draft);
             materials.layouts.push(layout);
             draft.materials.push(material);
         }
         materials
     }
 
-    fn convert(&mut self, from: &gltf::Material, draft: &mut Draft<'a>) -> (Layout, Material) {
+    fn convert<'c>(
+        &mut self,
+        document: &'c Document,
+        from: &gltf::Material<'c>,
+        draft: &mut Draft<'a>,
+    ) -> (Layout, Material) {
         let pbr = from.pbr_metallic_roughness();
         let gloss = from.pbr_specular_glossiness();
         let color = gloss
@@ -376,12 +385,38 @@ impl<'a, 'b> Materials<'a, 'b> {
             let layout = Layout::of_value(t.tex_coord(), t.extension_value(MOVED));
             (t.texture(), layout, Use::Occlusion(t.strength()))
         });
+        // The desktop renderer also enables the typed glTF transmission
+        // extension. It then disappears from the untyped extension map.
+        let glass = from.transmission();
+        let varnish = from.extension_value("KHR_materials_clearcoat");
+        let sheen = from.extension_value("KHR_materials_sheen");
+        let mut map = |extension: Option<&Value>, name: &str, usage| {
+            let info = extension?.get(name)?;
+            let index = info.get("index")?.as_u64()?;
+            let texture = document.textures().nth(usize::try_from(index).ok()?);
+            let Some(texture) = texture else {
+                draft.note("A finish refers to a missing texture.");
+                return None;
+            };
+            let set = info.get("texCoord").and_then(Value::as_u64).unwrap_or(0);
+            let layout = Layout::of_value(
+                u32::try_from(set).ok()?,
+                info.get("extensions").and_then(|e| e.get(MOVED)),
+            );
+            Some((texture, layout, usage))
+        };
         let all = [
             placed(color, Use::Color),
             placed(surface, Use::Data),
             normal,
             placed(emissive, Use::Color),
             occlusion,
+            placed(
+                glass.as_ref().and_then(|t| t.transmission_texture()),
+                Use::Data,
+            ),
+            map(varnish, "clearcoatTexture", Use::Data),
+            map(sheen, "sheenColorTexture", Use::Color),
         ];
         // Paint needs one layout per object, so the first texture decides.
         let layout = all
@@ -407,14 +442,25 @@ impl<'a, 'b> Materials<'a, 'b> {
         {
             draft.note("Glossiness textures were left out.");
         }
-        let [color, surface, normal, emissive, occlusion] = textures;
+        let [
+            color,
+            surface,
+            normal,
+            emissive,
+            occlusion,
+            glass_map,
+            coat_map,
+            sheen_map,
+        ] = textures;
         let [r, g, b, a] = gloss
             .as_ref()
             .map_or(pbr.base_color_factor(), |g| g.diffuse_factor());
         let glow = Vec3::from(from.emissive_factor()) * from.emissive_strength().unwrap_or(1.0);
         let coat = |name: &str| {
-            let coat = from.extension_value("KHR_materials_clearcoat")?;
-            coat.get(name)?.as_f64().map(|v| (v as f32).clamp(0.0, 1.0))
+            varnish?
+                .get(name)?
+                .as_f64()
+                .map(|v| (v as f32).clamp(0.0, 1.0))
         };
         let unit = |v: f32| {
             if v.is_finite() {
@@ -422,6 +468,20 @@ impl<'a, 'b> Materials<'a, 'b> {
             } else {
                 1.0
             }
+        };
+        let factor = |v: Option<&Value>| unit(v.and_then(Value::as_f64).unwrap_or_default() as f32);
+        let sheen_color = sheen.and_then(|s| s.get("sheenColorFactor"));
+        let finish = super::finish::Inputs {
+            maps: [glass_map, coat_map, sheen_map],
+            glass: glass.map_or(0., |t| unit(t.transmission_factor())),
+            coat: if coat_map.is_some() {
+                coat("clearcoatFactor").unwrap_or_default()
+            } else {
+                0.
+            },
+            sheen: Vec3::from_array(std::array::from_fn(|i| {
+                factor(sheen_color.and_then(|v| v.get(i)))
+            })),
         };
         let normal_material = StandardMaterial::default();
         let standard = StandardMaterial {
@@ -442,7 +502,11 @@ impl<'a, 'b> Materials<'a, 'b> {
                 true => LinearRgba::rgb(glow.x, glow.y, glow.z),
                 false => LinearRgba::BLACK,
             },
-            clearcoat: coat("clearcoatFactor").unwrap_or(0.0),
+            clearcoat: if coat_map.is_some() {
+                0.
+            } else {
+                coat("clearcoatFactor").unwrap_or(0.0)
+            },
             clearcoat_perceptual_roughness: match coat("clearcoatFactor") {
                 Some(_) => coat("clearcoatRoughnessFactor").unwrap_or(0.0),
                 None => normal_material.clearcoat_perceptual_roughness,
@@ -463,6 +527,7 @@ impl<'a, 'b> Materials<'a, 'b> {
             ..default()
         };
         let material = Material {
+            finish,
             standard,
             color,
             surface,
@@ -535,6 +600,13 @@ fn triangles(buffers: &Buffers, primitive: &Primitive, layout: Layout) -> Result
         Some(uvs) => buffers.read::<2>(&uvs)?,
         None => Vec::new(),
     };
+    // A material's selected layout is always primary in the editor. Keep
+    // the other standard layout as secondary data when both are present.
+    let other = if layout.set == 0 { 1 } else { 0 };
+    let uv1 = match primitive.get(&Semantic::TexCoords(other)) {
+        Some(uvs) => buffers.read::<2>(&uvs)?,
+        None => Vec::new(),
+    };
     let corners = match primitive.indices() {
         Some(indices) => buffers.read_integers(&indices)?,
         None => (0..positions.len() as u32).collect(),
@@ -553,10 +625,22 @@ fn triangles(buffers: &Buffers, primitive: &Primitive, layout: Layout) -> Result
             .collect(),
         _ => corners.as_chunks::<3>().0.to_vec(),
     };
+    let colors = match primitive.get(&Semantic::Colors(0)) {
+        Some(c) if c.dimensions() == gltf::accessor::Dimensions::Vec3 => buffers
+            .read::<3>(&c)?
+            .into_iter()
+            .map(|[r, g, b]| [r, g, b, 1.])
+            .collect(),
+        Some(c) => buffers.read::<4>(&c)?,
+        None => Vec::new(),
+    };
     let mut surface = Surface {
+        animation: None,
+        colors,
         positions,
         normals,
         uvs,
+        uv1,
         triangles,
     };
     if layout.change != Affine2::IDENTITY {
@@ -564,71 +648,6 @@ fn triangles(buffers: &Buffers, primitive: &Primitive, layout: Layout) -> Result
         uvs.for_each(|uv| *uv = layout.change.transform_point2((*uv).into()).to_array());
     }
     Ok(surface)
-}
-
-/// Bring a mesh that follows a skeleton into the pose of the file. Returns whether
-/// the skeleton was usable.
-fn pose(
-    buffers: &Buffers,
-    primitive: &Primitive,
-    skin: &gltf::Skin,
-    places: &HashMap<usize, Mat4>,
-    surface: &mut Surface,
-) -> Result<bool, String> {
-    let (Some(joints), Some(weights)) = (
-        primitive.get(&Semantic::Joints(0)),
-        primitive.get(&Semantic::Weights(0)),
-    ) else {
-        return Ok(false);
-    };
-    let joints = buffers.read_joints(&joints)?;
-    let weights = buffers.read::<4>(&weights)?;
-    let bind = match skin.inverse_bind_matrices() {
-        Some(matrices) => buffers.read::<16>(&matrices)?,
-        None => Vec::new(),
-    };
-    let matrices: Option<Vec<Mat4>> = skin
-        .joints()
-        .enumerate()
-        .map(|(i, joint)| {
-            let bind = bind.get(i).map_or(Mat4::IDENTITY, Mat4::from_cols_array);
-            Some(*places.get(&joint.index())? * bind)
-        })
-        .collect();
-    let count = surface.positions.len();
-    let Some(matrices) = matrices else {
-        return Ok(false);
-    };
-    let known = |j: &[u32; 4]| j.iter().all(|j| (*j as usize) < matrices.len());
-    if joints.len() != count || weights.len() != count || !joints.iter().all(known) {
-        return Err("This glTF file has a mesh that does not fit its skeleton.".into());
-    }
-    let blend = |i: usize| {
-        let sum: f32 = weights[i].iter().sum();
-        let mut matrix = Mat4::ZERO;
-        for (joint, weight) in joints[i].iter().zip(weights[i]) {
-            matrix += matrices[*joint as usize] * (weight / sum);
-        }
-        // Without weights the first joint holds the vertex.
-        if sum > 0.0 {
-            matrix
-        } else {
-            matrices[joints[i][0] as usize]
-        }
-    };
-    if surface.normals.len() == count {
-        let normals = surface.normals.par_iter_mut().enumerate();
-        normals.for_each(|(i, n)| {
-            let linear = Mat3::from_mat4(blend(i));
-            *n = (linear * Vec3::from(*n)).normalize_or_zero().to_array();
-        });
-    }
-    let positions = surface.positions.par_iter_mut().enumerate();
-    positions.for_each(|(i, p)| *p = blend(i).transform_point3((*p).into()).to_array());
-    if matrices.iter().all(|m| m.determinant() < 0.0) {
-        surface.triangles.par_iter_mut().for_each(|t| t.swap(1, 2));
-    }
-    Ok(true)
 }
 
 #[cfg(test)]

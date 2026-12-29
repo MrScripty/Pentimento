@@ -25,7 +25,8 @@ pub enum FillArea {
     Similar(f32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SurfaceMaskKind {
     Edges,
     Cavities,
@@ -34,7 +35,9 @@ pub enum SurfaceMaskKind {
     Noise,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SurfaceMask {
     pub kind: SurfaceMaskKind,
     /// Reach in world units; patch size for noise.
@@ -45,6 +48,19 @@ pub struct SurfaceMask {
     pub invert: bool,
 }
 
+impl Default for SurfaceMask {
+    fn default() -> Self {
+        Self {
+            kind: SurfaceMaskKind::Edges,
+            size: 0.03,
+            amount: 0.5,
+            contrast: 0.5,
+            breakup: 0.4,
+            invert: false,
+        }
+    }
+}
+
 /// Evaluate every charted texel, in parallel. Texels off the object stay `NaN`.
 pub fn map_texels(
     atlas: &SurfaceAtlas,
@@ -53,39 +69,24 @@ pub fn map_texels(
 ) -> Vec<f32> {
     let (width, height) = atlas.dimensions();
     let mut out = vec![f32::NAN; width as usize * height as usize];
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8);
-    let share = faces.len().div_ceil(threads * 4).max(1);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, Vec<(u32, f32)>)>> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(part) = faces.chunks(share).nth(i) else {
-                            break done;
-                        };
-                        let mut texels = Vec::new();
-                        for &face in part {
-                            atlas.visit_face(face, |t, w| texels.push((t, value(face, w))));
-                        }
-                        done.push((i, texels));
-                    }
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|w| w.join().expect("texel worker panicked"))
-            .collect()
+    let workers = threads::for_work(faces.len(), 1);
+    if workers == 1 {
+        for &face in faces {
+            atlas.visit_face(face, |t, w| out[t as usize] = value(face, w));
+        }
+        return out;
+    }
+    let share = faces.len().div_ceil(workers * 4).max(1);
+    // Where charts overlap, the order of the triangles decides.
+    let parts = threads::in_order(workers, faces.len().div_ceil(share), |part| {
+        let mut texels = Vec::new();
+        let start = part * share;
+        for &face in &faces[start..(start + share).min(faces.len())] {
+            atlas.visit_face(face, |t, w| texels.push((t, value(face, w))));
+        }
+        texels
     });
-    let mut parts: Vec<_> = parts.into_iter().flatten().collect();
-    // Where charts overlap, the order of the triangles decides, not of threads.
-    parts.sort_unstable_by_key(|(i, _)| *i);
-    for (texel, v) in parts.into_iter().flat_map(|(_, texels)| texels) {
+    for (texel, v) in parts.into_iter().flatten() {
         out[texel as usize] = v;
     }
     out
@@ -145,7 +146,15 @@ pub fn refresh_gutters(atlas: &SurfaceAtlas, pixels: &mut [[f32; 4]]) {
 
 /// Color of a texture between its texels.
 fn between<const N: usize>(old: &[[f32; N]], (width, height): (u32, u32), uv: Vec2) -> [f32; N] {
-    let at = uv * Vec2::new(width as f32, height as f32) - 0.5;
+    interpolate((width, height), uv, |i| old[i])
+}
+
+fn interpolate<const N: usize>(
+    (width, height): (u32, u32),
+    uv: Vec2,
+    texel: impl Fn(usize) -> [f32; N],
+) -> [f32; N] {
+    let at = uv.clamp(Vec2::ZERO, Vec2::ONE) * Vec2::new(width as f32, height as f32) - 0.5;
     let (base, part) = (at.floor(), at - at.floor());
     let mut sum = [0.0; N];
     for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -153,11 +162,54 @@ fn between<const N: usize>(old: &[[f32; N]], (width, height): (u32, u32), uv: Ve
         let y = (base.y as i32 + dy).clamp(0, height as i32 - 1) as usize;
         let k = (if dx == 1 { part.x } else { 1.0 - part.x })
             * (if dy == 1 { part.y } else { 1.0 - part.y });
-        for (s, v) in sum.iter_mut().zip(old[y * width as usize + x]) {
+        for (s, v) in sum.iter_mut().zip(texel(y * width as usize + x)) {
             *s += v * k;
         }
     }
     sum
+}
+
+/// The sampling footprint of one new texel. Shrinking a 65536 by 1 strip
+/// needs 65536 horizontal taps and just one vertical tap.
+#[derive(Clone, Copy)]
+pub struct Resampler {
+    source: (u32, u32),
+    cell: Vec2,
+    taps: glam::UVec2,
+}
+
+impl Resampler {
+    pub fn new(source: (u32, u32), target: (u32, u32)) -> Option<Self> {
+        let (w, h) = target;
+        if !crate::valid_extent(source.0, source.1) || !crate::valid_extent(w, h) {
+            return None;
+        }
+        Some(Self {
+            source,
+            cell: Vec2::new(1. / w as f32, 1. / h as f32),
+            taps: glam::UVec2::new(source.0.div_ceil(w), source.1.div_ceil(h)),
+        })
+    }
+
+    /// Read source values by linear index. For colors supply premultiplied
+    /// linear components and quantize only after filtering.
+    pub fn sample<const N: usize>(&self, at: Vec2, texel: impl Fn(usize) -> [f32; N]) -> [f32; N] {
+        if self.taps == glam::UVec2::ONE {
+            return interpolate(self.source, at, texel);
+        }
+        let mut sum = [0f64; N];
+        for y in 0..self.taps.y {
+            for x in 0..self.taps.x {
+                let offset = (Vec2::new(x as f32, y as f32) + 0.5) / self.taps.as_vec2() - 0.5;
+                let p = interpolate(self.source, at + offset * self.cell, &texel);
+                for (s, v) in sum.iter_mut().zip(p) {
+                    *s += f64::from(v);
+                }
+            }
+        }
+        let count = f64::from(self.taps.x) * f64::from(self.taps.y);
+        sum.map(|v| (v / count) as f32)
+    }
 }
 
 /// For every texel of `atlas`, the place in the layout of `source` that holds the
@@ -233,12 +285,9 @@ pub fn resample<const N: usize>(
     if height == 0 {
         return out;
     }
-    let sample = |uv: Vec2| between(old, (width, height), uv);
-    // Shrinking averages every old texel under the new one.
-    let taps = (width.div_ceil(to_width))
-        .max(height.div_ceil(to_height))
-        .max(1);
-    let cell = glam::Vec2::new(1.0 / to_width as f32, 1.0 / to_height as f32);
+    let Some(sampler) = Resampler::new((width, height), (to_width, to_height)) else {
+        return out;
+    };
     let mesh = atlas.mesh();
     for face in 0..mesh.face_count() as u32 {
         let Some(uv) = mesh.face_uvs(face) else {
@@ -246,16 +295,7 @@ pub fn resample<const N: usize>(
         };
         atlas.visit_face(face, |t, w| {
             let at = uv[0] * w.x + uv[1] * w.y + uv[2] * w.z;
-            let mut sum = [0.0; N];
-            for y in 0..taps {
-                for x in 0..taps {
-                    let offset = (glam::Vec2::new(x as f32, y as f32) + 0.5) / taps as f32 - 0.5;
-                    for (s, v) in sum.iter_mut().zip(sample(at + offset * cell)) {
-                        *s += v;
-                    }
-                }
-            }
-            out[t as usize] = sum.map(|v| v / (taps * taps) as f32);
+            out[t as usize] = sampler.sample(at, |i| old[i]);
         });
     }
     out
@@ -293,7 +333,15 @@ pub fn fill_coverage(
         }
         FillArea::Similar(tolerance) => return similar(atlas, at, look, tolerance),
     };
-    let mut out = map_texels(atlas, &faces, |_, _| 1.0);
+    faces_coverage(atlas, &faces)
+}
+
+pub(super) fn object_coverage(atlas: &SurfaceAtlas) -> Vec<f32> {
+    faces_coverage(atlas, &all_faces(atlas.mesh()))
+}
+
+fn faces_coverage(atlas: &SurfaceAtlas, faces: &[u32]) -> Vec<f32> {
+    let mut out = map_texels(atlas, faces, |_, _| 1.0);
     for v in &mut out {
         if v.is_nan() {
             *v = 0.0;
@@ -589,6 +637,21 @@ mod tests {
                 assert_eq!(value(&atlas, &c, at), 1.0, "{area:?} {at}");
             }
         }
+    }
+
+    #[test]
+    fn a_narrow_image_takes_only_the_needed_taps_along_each_axis() {
+        for size in [(65_536, 1), (1, 65_536)] {
+            let sampler = Resampler::new(size, (1, 1)).unwrap();
+            let calls = std::cell::Cell::new(0);
+            let [average] = sampler.sample(Vec2::splat(0.5), |i| {
+                calls.set(calls.get() + 1);
+                [(i & 1) as f32]
+            });
+            assert_eq!(calls.get(), 4 * 65_536);
+            assert!((average - 0.5).abs() < 1e-6);
+        }
+        assert!(Resampler::new((1, 2), (0, 1)).is_none());
     }
 
     #[test]

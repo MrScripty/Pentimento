@@ -16,6 +16,7 @@ class ObjectSurface {
     open = $state(false);
     /** Name of the object. */
     object = $state('');
+    owner = $state<string | undefined>();
     pictures = $state.raw<Record<number, string>>({});
 
     #edit = 0;
@@ -26,13 +27,19 @@ class ObjectSurface {
 
     receive(message: BevyToUi): void {
         if (message.type === 'LookStateChanged') this.#report(message.data.material);
-        else if (message.type === 'SurfacePictures' && this.open)
+        else if (message.type === 'SurfacePictures' && this.open && (message.data.owner === undefined || message.data.owner === this.owner))
             this.pictures = { ...this.pictures, ...Object.fromEntries(message.data.pictures.map(p => [p.node, p.image])) };
     }
 
     #report(material: SelectedMaterial | null): void {
         const name = material?.name ?? '';
-        if (this.object !== name) { this.object = name; this.#opening = false; }
+        if (this.owner !== material?.owner || (this.owner === undefined && this.object !== name)) {
+            this.owner = material?.owner;
+            this.#opening = false;
+            this.#awaited = false;
+            this.pictures = {};
+        }
+        this.object = name;
         const state = material?.surface;
         if (!state) { this.graph = null; this.close(); return; }
         if (this.#awaited && state.edit !== this.#edit) return;
@@ -45,7 +52,7 @@ class ObjectSurface {
     #send(graph: MaterialGraph | null): void {
         this.#edit = (this.#edit + 1) % 2 ** 32;
         this.#awaited = true;
-        bridge.lookCommand({ SetSurface: { graph, edit: this.#edit } });
+        bridge.lookCommand({ SetSurface: { owner: this.owner, graph, edit: this.#edit } });
     }
 
     /** Give a material without nodes its first ones, and open them. */

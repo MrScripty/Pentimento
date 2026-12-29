@@ -12,7 +12,7 @@ use sculpting::{Cancel, GuideCurve, Original, Rebuild, flow_from};
 use std::time::{Duration, Instant};
 
 /// A ball with enough faces to remesh, whose previews are followed.
-fn preview_app() -> (App, Entity) {
+pub(super) fn preview_app() -> (App, Entity) {
     let (mut app, window) = guide_app();
     app.add_systems(
         Update,
@@ -35,7 +35,7 @@ fn preview(app: &mut App, command: SculptPreviewCommand) {
     app.update();
 }
 
-fn quads(faces: u32) -> SculptRebuild {
+pub(super) fn quads(faces: u32) -> SculptRebuild {
     SculptRebuild::Flow {
         settings: SculptFlowSettings {
             faces,
@@ -96,7 +96,11 @@ fn assert_ended(app: &mut App) {
     assert!(shown.iter().all(|shown| *shown != Visibility::Hidden));
 }
 
-fn single(mesh: &ChunkedMesh, rebuild: SculptRebuild, guides: Vec<GuideCurve>) -> ChunkedMesh {
+pub(super) fn single(
+    mesh: &ChunkedMesh,
+    rebuild: SculptRebuild,
+    guides: Vec<GuideCurve>,
+) -> ChunkedMesh {
     let Some(Rebuild::Flow(settings, guides)) = operations::rebuild(rebuild, guides) else {
         panic!("a remesh");
     };

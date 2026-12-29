@@ -15,7 +15,7 @@ use painting::types::{BlendMode, MeshHit, MeshStorageMode};
 use painting::uv_layers::UvPaintTarget;
 use painting::{
     BrushEffect, ChangedBlock, LayerBlend, StrokePaint, StrokeStyle, SurfaceAtlas, SurfaceBrush,
-    SurfaceDab, SurfacePoint, SurfaceStroke, SurfaceTracker, mirrored_dabs,
+    SurfacePoint, SurfaceStroke, SurfaceTracker,
 };
 use std::sync::Arc;
 
@@ -46,38 +46,8 @@ struct StrokeSetup {
     channels: PaintChannels,
 }
 
-/// What a stroke lays down.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PaintChannels {
-    pub color: bool,
-    pub material: painting::MaterialPaint,
-    /// Height in world units.
-    pub height: Option<painting::HeightPaint>,
-}
-impl PaintChannels {
-    /// Height as a length in an object's own units.
-    pub(crate) fn on_object(mut self, linear: Mat3) -> Self {
-        let scale = linear.determinant().abs().cbrt();
-        if let Some(paint) = &mut self.height {
-            paint.height = if scale > 0.0 {
-                paint.height / scale
-            } else {
-                0.0
-            };
-        }
-        self
-    }
-}
-
-impl Default for PaintChannels {
-    fn default() -> Self {
-        Self {
-            color: true,
-            material: painting::MaterialPaint::default(),
-            height: None,
-        }
-    }
-}
+pub(crate) use painting::surface_tools::PaintChannels;
+use painting::surface_tools::stamp;
 
 struct ActiveMeshStroke {
     entity: Entity,
@@ -158,6 +128,7 @@ pub struct MeshPaintingResource {
     active_stroke: Option<ActiveMeshStroke>,
     projection_preview: Option<UvProjectionPreview>,
     history: UvHistory,
+    pub(crate) sizes: HashMap<u32, crate::uv_layer_scene::resize_history::Sizes>,
     owners: HashMap<u32, MeshOwner>,
     installed_owners: HashMap<u32, (MeshOwner, Option<bevy::asset::AssetId<Image>>)>,
     blocked: HashSet<u32>,
@@ -204,6 +175,7 @@ impl MeshPaintingResource {
             active_stroke: None,
             projection_preview: None,
             history: UvHistory::default(),
+            sizes: HashMap::new(),
             owners: HashMap::new(),
             installed_owners: HashMap::new(),
             blocked: HashSet::new(),
@@ -255,6 +227,7 @@ impl MeshPaintingResource {
         self.uv_surfaces.get_mut(&mesh_id)
     }
     fn invalidate_mesh(&mut self, id: u32) {
+        self.sizes.remove(&id);
         self.settled.remove(&id);
         if self
             .projection_preview
@@ -336,6 +309,9 @@ impl MeshPaintingResource {
     }
     /// New work on an object replaces what could be redone on it.
     fn discard_uv_redo(&mut self, id: u32) {
+        if let Some(history) = self.sizes.get_mut(&id) {
+            history.clear_redo();
+        }
         self.history.redo.retain(|e| e.mesh_id != id);
         if let Some(layers) = self.uv_layers.get_mut(&id) {
             layers.clear_redo();
@@ -343,21 +319,33 @@ impl MeshPaintingResource {
     }
     /// Forget the oldest steps while there are too many or they take too much. The last
     /// one stays, however large.
-    fn trim_shared_history(&mut self, keep: u32) {
+    pub(crate) fn trim_shared_history(&mut self, keep: u32) {
         let steps = |r: &Self| {
             let layers = r.uv_layers.values();
             let layers = layers.map(|l| l.undo_count() + l.redo_count());
-            r.history.undo.len() + r.history.redo.len() + layers.sum::<usize>()
+            r.history.undo.len()
+                + r.history.redo.len()
+                + layers.sum::<usize>()
+                + r.sizes
+                    .values()
+                    .map(|h| h.steps(false) + h.steps(true))
+                    .sum::<usize>()
         };
         while steps(self) > 128 || steps(self) > 1 && self.history_bytes() > self.history_limit {
             if self.history.undo.pop_front().is_some() || self.history.redo.pop_front().is_some() {
                 self.history.evicted_strokes += 1;
                 continue;
             }
-            let other = self.uv_layers.iter().find_map(|(&id, l)| {
-                (id != keep && l.undo_count() + l.redo_count() > 0).then_some(id)
-            });
+            let other = self
+                .uv_layers
+                .keys()
+                .copied()
+                .find(|&id| id != keep && self.undo_count(id) + self.redo_count(id) > 0);
             let id = other.unwrap_or(keep);
+            if self.sizes.get_mut(&id).is_some_and(|s| s.evict_oldest()) {
+                self.history.evicted_strokes += 1;
+                continue;
+            }
             if !self
                 .uv_layers
                 .get_mut(&id)
@@ -413,13 +401,13 @@ impl MeshPaintingResource {
         id: u32,
         moves: &[(u32, Vec2)],
         original: Option<(bevy::asset::AssetId<Image>, Vec<u8>)>,
-    ) {
+    ) -> Result<(), String> {
         self.invalidate_mesh(id);
         let layers = self.uv_layers.get_mut(&id);
         let (Some(layers), Some(surface)) = (layers, self.uv_surfaces.get_mut(&id)) else {
-            return;
+            return Ok(());
         };
-        layers.move_texels(moves);
+        layers.move_texels(moves)?;
         let (active, width) = (layers.active(), surface.dimensions().0);
         for (texel, _) in moves {
             let pixels = surface.atlas.surface_mut().pixels_mut();
@@ -432,6 +420,7 @@ impl MeshPaintingResource {
             }
             self.shared_original_bytes.insert(id, Some(bytes.into()));
         }
+        Ok(())
     }
     /// Whether a live layer must wait before it changes under the user's hand.
     pub(crate) fn is_busy_with(&self, id: u32, layer: u32) -> bool {
@@ -610,15 +599,6 @@ impl MeshPaintingResource {
         }
         Ok(changed)
     }
-    /// Rework the active layer, or its mask when that is being painted, as one
-    /// undoable step.
-    pub(crate) fn edit_layer_pixels(
-        &mut self,
-        id: u32,
-        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
-    ) -> Result<bool, String> {
-        self.edit_layer(id, |layers| layers.edit_pixels(change))
-    }
     /// Take height off layers or give it back, away from the paint's own history.
     pub(crate) fn change_height(
         &mut self,
@@ -630,19 +610,13 @@ impl MeshPaintingResource {
         }
         let layers = self.uv_layers.get_mut(&id);
         change(layers.ok_or("This object's paint has no layers")?)?;
+        self.sizes.remove(&id);
         self.history.clear_mesh(id);
         self.sync_active_layer(id);
         Ok(())
     }
-    /// Rework the height of the active layer as one undoable step.
-    pub(crate) fn edit_layer_height(
-        &mut self,
-        id: u32,
-        change: impl FnOnce(&mut [f32], &painting::uv_layers::UvLayerDocument),
-    ) -> Result<bool, String> {
-        self.edit_layer(id, |layers| layers.edit_height(change))
-    }
-    fn edit_layer(
+    /// Commit a whole-layer operation, including redo invalidation and display.
+    pub(crate) fn edit_layer(
         &mut self,
         id: u32,
         change: impl FnOnce(&mut painting::uv_layers::UvLayers) -> Result<bool, String>,
@@ -739,12 +713,7 @@ impl MeshPaintingResource {
         }
         let layers = self.uv_layers.get(&id).ok_or("Enable UV layers first")?;
         layers.paintable()?;
-        if layers.active().pixels.len() * 16 > painting::uv_layers::UV_PENDING_BYTES {
-            return Err(
-                "This texture is too large for a live projection preview. Choose a smaller size."
-                    .into(),
-            );
-        }
+        painting::uv_layers::check_room(layers.active().pixels.len().saturating_mul(4))?;
         self.projection_preview = Some(UvProjectionPreview {
             mesh_id: id,
             layer: layers.document().active_layer,
@@ -869,6 +838,7 @@ impl MeshPaintingResource {
     /// Actual retained pixel snapshot bytes; live authoring surfaces are separate.
     pub fn history_bytes(&self) -> usize {
         self.history.bytes()
+            + self.sizes.values().map(|s| s.bytes()).sum::<usize>()
             + self
                 .uv_layers
                 .values()
@@ -895,13 +865,13 @@ impl MeshPaintingResource {
         self.uv_layers.get(&id).map_or_else(
             || self.history.undo.iter().filter(|e| e.mesh_id == id).count(),
             |l| l.undo_count(),
-        )
+        ) + self.sizes.get(&id).map_or(0, |s| s.steps(false))
     }
     pub fn redo_count(&self, id: u32) -> usize {
         self.uv_layers.get(&id).map_or_else(
             || self.history.redo.iter().filter(|e| e.mesh_id == id).count(),
             |l| l.redo_count(),
-        )
+        ) + self.sizes.get(&id).map_or(0, |s| s.steps(true))
     }
     fn undo(&mut self, id: u32) -> bool {
         self.exchange(id, false)
@@ -974,8 +944,8 @@ impl MeshPaintingResource {
             blend: setup.blend,
             alpha_lock: layer.is_some_and(|l| l.active().meta.alpha_lock),
             color: channels.color,
-            material: channels.material,
-            height: channels.height,
+            material: channels.material(),
+            height: channels.relief(),
         }
     }
     fn begin(
@@ -1250,7 +1220,17 @@ fn exchange_mesh_paint(world: &mut World, entity: Entity, redo: bool) -> bool {
         return false;
     }
     let changed = if redo { r.redo(id) } else { r.undo(id) };
-    changed || crate::painted_height::exchange_bake(world, entity, redo)
+    if changed {
+        return true;
+    }
+    match crate::uv_layer_scene::resize_history::exchange(world, entity, id, redo) {
+        Some(Ok(())) => true,
+        Some(Err(why)) => {
+            crate::direct_uv_tool::error(world, why);
+            false
+        }
+        None => crate::painted_height::exchange_bake(world, entity, redo),
+    }
 }
 
 /// Objects whose geometry or UVs no longer match their undo history. Bevy marks
@@ -1586,9 +1566,14 @@ pub(crate) fn setup_mesh_paint_textures(
 
 /// Process mesh paint events and apply dabs to surfaces.
 pub(crate) fn process_mesh_paint_events(world: &mut World) {
-    world
+    // A size or height exchange needs exclusive access to the world. Resume
+    // at the next unread message so later strokes use the restored bindings.
+    while let Some((entity, redo)) = world
         .run_system_cached(apply_mesh_paint_events)
-        .expect("DirectUV owner resources available");
+        .expect("DirectUV owner resources available")
+    {
+        exchange_mesh_paint(world, entity, redo);
+    }
 }
 
 type StrokeWorld<'w, 's> = (
@@ -1606,7 +1591,7 @@ fn apply_mesh_paint_events(
     mut cache: ResMut<SurfaceCache>,
     mut mode: Option<ResMut<crate::PaintMode>>,
     mut outbound: Option<ResMut<crate::OutboundUiMessages>>,
-) {
+) -> Option<(Entity, bool)> {
     let mut refuse = |message: String| {
         if let Some(outbound) = outbound.as_mut() {
             outbound.send(pentimento_ipc::BevyToUi::Error {
@@ -1802,18 +1787,13 @@ fn apply_mesh_paint_events(
                 }
             }
             MeshPaintEvent::History { mesh_entity, redo } => {
-                if let Ok((p, _)) = mesh_query.get(*mesh_entity)
-                    && !painting_res.blocked.contains(&p.mesh_id)
-                    && matches!(p.storage_mode, MeshStorageMode::UvAtlas { .. })
-                {
-                    let _ = painting_res.exchange(p.mesh_id, *redo);
-                }
+                return Some((*mesh_entity, *redo));
             }
         }
     }
+    None
 }
 
-/// The point of a hit on the welded mesh that paint is laid out on.
 fn surface_point(mesh: &painting::SurfaceMesh, hit: &MeshHit) -> Option<SurfacePoint> {
     if hit.face_id as usize >= mesh.face_count() || !hit.barycentric.is_finite() {
         return None;
@@ -1862,39 +1842,29 @@ fn displayed_color(
 }
 
 impl MeshPaintingResource {
-    /// Colour and layer settings for work on a whole layer.
-    fn whole_layer(&self, id: u32) -> Result<([f32; 4], bool, bool), String> {
-        let layer = self
+    pub(crate) fn fill_style(
+        &self,
+        id: u32,
+        tools: &crate::paint_tools::PaintTools,
+    ) -> painting::surface_tools::FillStyle {
+        let on_mask = self
             .uv_layers
             .get(&id)
-            .ok_or("This object's paint has no layers")?
-            .active();
-        let on_mask = layer.meta.paint_target == UvPaintTarget::Mask;
-        let mut color = self.brush_color;
-        color[3] *= self.brush_preset.opacity;
-        Ok((color, layer.meta.alpha_lock && !on_mask, on_mask))
+            .is_some_and(|layers| layers.active().meta.paint_target == UvPaintTarget::Mask);
+        painting::surface_tools::FillStyle {
+            blend: tools.blend(),
+            channels: if on_mask {
+                PaintChannels::default()
+            } else {
+                tools.channels()
+            },
+        }
     }
 
-    /// Lay the chosen colour and material over the active layer in one step.
-    /// `coverage` is how far the material covers each texel; `change` lays colour.
-    pub(crate) fn fill_layer(
-        &mut self,
-        id: u32,
-        effect: BrushEffect,
-        channels: PaintChannels,
-        coverage: impl Fn(usize) -> f32,
-        change: impl FnOnce(&mut [[f32; 4]], u32, u32),
-    ) -> Result<bool, String> {
-        let setup = StrokeSetup {
-            channels,
-            ..Default::default()
-        };
-        let style = StrokeStyle {
-            // A brush set to erase does not turn fills into erasing.
-            effect,
-            ..self.stroke_style(id, &setup)
-        };
-        self.edit_layer(id, |layers| layers.fill(&style, coverage, change))
+    pub(crate) fn fill_color(&self) -> [f32; 4] {
+        let mut color = self.brush_color;
+        color[3] *= self.brush_preset.opacity;
+        color
     }
 
     fn fill_surface(
@@ -1905,26 +1875,19 @@ impl MeshPaintingResource {
         linear: Mat3,
         point: &SurfacePoint,
     ) -> Result<bool, String> {
-        let (color, inside, on_mask) = self.whole_layer(id)?;
-        let area = tools.fill_area();
-        let look = match area {
-            painting::FillArea::Similar(_) if tools.settings.fill.sample_all && !on_mask => {
-                self.uv_layers[&id].document().composite()
-            }
-            painting::FillArea::Similar(_) => self.uv_layers[&id].active().working_pixels(),
-            _ => Vec::new(),
-        };
-        let coverage = painting::surface_fill::fill_coverage(atlas, linear, area, point, &look);
-        self.fill_layer(
-            id,
-            BrushEffect::Paint,
-            tools.channels().on_object(linear),
-            |i| coverage[i] * color[3],
-            |pixels, _, _| {
-                let blend = tools.blend();
-                painting::pixel_filter::fill(pixels, Some(&coverage), blend, inside, |_| color);
-            },
-        )
+        let style = self.fill_style(id, tools);
+        let color = self.fill_color();
+        let surface = painting::surface_tools::SurfaceTools { atlas, linear };
+        self.edit_layer(id, |layers| {
+            surface.fill_at(
+                layers,
+                tools.fill_area(),
+                point,
+                tools.settings.fill.sample_all,
+                color,
+                style,
+            )
+        })
     }
 
     /// Lay a gradient between two world points through the whole object.
@@ -1939,37 +1902,25 @@ impl MeshPaintingResource {
         if from.distance(to) < 1.0e-4 {
             return Ok(false);
         }
-        let (color, inside, _) = self.whole_layer(id)?;
-        let opacity = self.brush_preset.opacity;
-        let colors = tools.gradient_colors([color[0], color[1], color[2], self.brush_color[3]]);
-        let mesh = atlas.mesh();
-        let faces: Vec<u32> = (0..mesh.face_count() as u32).collect();
-        let place = painting::surface_fill::map_texels(atlas, &faces, |face, w| {
-            let p = mesh.face_positions(face);
-            let at = transform.transform_point3(p[0] * w.x + p[1] * w.y + p[2] * w.z);
-            painting::gradient_position(at, from, to, tools.settings.fill.radial)
-        });
-        let coverage: Vec<f32> = place
-            .iter()
-            .map(|t| if t.is_nan() { 0.0 } else { 1.0 })
-            .collect();
-        let color_at = |i: usize| painting::gradient_color(colors, place[i], opacity);
-        self.fill_layer(
-            id,
-            BrushEffect::Paint,
-            tools.channels().on_object(Mat3::from(transform.matrix3)),
-            |i| {
-                if coverage[i] > 0.0 {
-                    color_at(i)[3]
-                } else {
-                    0.0
-                }
-            },
-            |pixels, _, _| {
-                let blend = tools.blend();
-                painting::pixel_filter::fill(pixels, Some(&coverage), blend, inside, color_at);
-            },
-        )
+        let style = self.fill_style(id, tools);
+        let mut colors = tools.gradient_colors(self.brush_color);
+        for color in &mut colors {
+            color[3] *= self.brush_preset.opacity;
+        }
+        let surface = painting::surface_tools::SurfaceTools {
+            atlas,
+            linear: Mat3::from(transform.matrix3),
+        };
+        self.edit_layer(id, |layers| {
+            surface.gradient(
+                layers,
+                transform.translation.into(),
+                [from, to],
+                colors,
+                tools.settings.fill.radial,
+                style,
+            )
+        })
     }
 
     /// Extend the active stroke to a surface point.
@@ -2019,7 +1970,16 @@ impl MeshPaintingResource {
                 .as_mut()
                 .map(|s| s.follow(atlas.mesh(), linear, &dab));
             stamp(
-                brush, paint, surface, height, &atlas, linear, &dab, from, *symmetry, *color,
+                brush,
+                paint,
+                &mut surface.atlas,
+                height,
+                &atlas,
+                linear,
+                &dab,
+                from,
+                *symmetry,
+                *color,
             );
         });
     }
@@ -2043,7 +2003,7 @@ impl MeshPaintingResource {
             stamp(
                 &mut self.surface_brush,
                 &mut active.paint,
-                surface,
+                &mut surface.atlas,
                 height_plane(&self.uv_layers, active.mesh_id),
                 &atlas,
                 linear,
@@ -2062,41 +2022,6 @@ fn height_plane(layers: &HashMap<u32, painting::uv_layers::UvLayers>, id: u32) -
         .get(&id)
         .and_then(|l| l.active().height.as_deref())
         .unwrap_or(&[])
-}
-
-/// Lay one dab and its mirrored copies.
-#[allow(clippy::too_many_arguments)]
-fn stamp(
-    brush: &mut SurfaceBrush,
-    paint: &mut StrokePaint,
-    surface: &mut MeshUvSurface,
-    height: &[f32],
-    atlas: &SurfaceAtlas,
-    linear: Mat3,
-    dab: &SurfaceDab,
-    source: Option<SurfaceDab>,
-    symmetry: [bool; 3],
-    color: [f32; 4],
-) {
-    let color = dab.variation.color(color);
-    let dabs = mirrored_dabs(atlas.mesh(), linear, dab, symmetry);
-    let sources = source.map(|s| mirrored_dabs(atlas.mesh(), linear, &s, symmetry));
-    for (copy, dab) in dabs.iter().enumerate() {
-        let Some(dab) = dab else {
-            continue;
-        };
-        let from = match &sources {
-            Some(sources) => match &sources[copy] {
-                Some(source) => brush.cover(atlas, linear, source).to_vec(),
-                None => continue,
-            },
-            None => Vec::new(),
-        };
-        let texels = brush.cover(atlas, linear, dab);
-        let (target, flow) = (&mut surface.atlas, dab.variation.flow);
-        paint.dab(target, texels, color, flow, copy, &from);
-        paint.dab_height(target, height, texels, flow, copy, &from);
-    }
 }
 
 /// Show changed paint on the objects, compositing it over their original look.

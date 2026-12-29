@@ -1,6 +1,21 @@
 //! Words and numbers of lights, surroundings and the camera.
 use pentimento_ipc::{LightKind, MediumKind, SceneLightInfo, SurroundingsKind, ToneMapping};
 
+pub const BOUNCE_HINT: &str =
+    "Preview one diffuse bounce between surfaces. Rebuilds after edits stop.";
+
+pub fn bounce_notice(status: pentimento_ipc::BounceStatus) -> Option<&'static str> {
+    use pentimento_ipc::BounceStatus::*;
+    match status {
+        Baking => Some("Calculating bounced light…"),
+        Failed => Some("Could not update bounced light. Try a smaller grid."),
+        Unavailable => Some(
+            "This device cannot preview bounced light. Use the path tracer for indirect lighting.",
+        ),
+        Off | Ready => None,
+    }
+}
+
 /// Height in millimetres of a 35 mm film picture, which focal lengths refer to.
 const FILM: f32 = 24.0;
 

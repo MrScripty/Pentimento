@@ -14,7 +14,7 @@ thread_local! {
 
 /// Threads worth starting for this many steps of `share` or more work each.
 pub fn for_work(work: usize, share: usize) -> usize {
-    if work < share {
+    if cfg!(target_arch = "wasm32") || work < share {
         return 1;
     }
     std::thread::available_parallelism()
@@ -26,7 +26,7 @@ pub fn for_work(work: usize, share: usize) -> usize {
 /// Threads for a whole layer that someone waits for, away from the main thread. What
 /// draws the interface keeps a few cores, and most of them after [`calmly`].
 pub fn for_layers(work: usize, share: usize) -> usize {
-    if work < share {
+    if cfg!(target_arch = "wasm32") || work < share {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -63,7 +63,7 @@ pub fn in_bands<T: Send>(
 
 /// The results of numbered jobs, in their order whatever the threads do.
 pub fn in_order<T: Send>(threads: usize, jobs: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if threads <= 1 || jobs <= 1 {
+    if cfg!(target_arch = "wasm32") || threads <= 1 || jobs <= 1 {
         return (0..jobs).map(work).collect();
     }
     let next = AtomicUsize::new(0);

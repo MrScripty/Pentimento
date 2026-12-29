@@ -155,142 +155,54 @@ impl HalfEdgeMesh {
         Some([a.origin, b.origin, c.origin])
     }
 
-    /// Get the vertices of a face in order
+    /// The vertices in boundary order. Removed or damaged faces give an empty list.
     pub fn get_face_vertices(&self, face_id: FaceId) -> Vec<VertexId> {
-        // Maximum edges per face - prevents infinite loops on corrupted mesh
-        const MAX_FACE_EDGES: usize = 100;
-
-        let mut vertices = Vec::new();
-        let face = match self.face(face_id) {
-            Some(f) => f,
-            None => return vertices,
-        };
-
-        let start_he = face.half_edge;
-
-        // CONSISTENCY CHECK: Verify face's half_edge actually belongs to this face
-        if let Some(he) = self.half_edge(start_he) {
-            if he.face != Some(face_id) {
-                // Check if this is expected (face was collapsed) vs unexpected (topology bug)
-                if he.face.is_none() {
-                    // Face was "removed" by edge collapse - half-edges are orphaned (face = None)
-                    // This is expected; the face should be skipped during mesh iteration
-                    // Files of earlier versions may contain such faces
-                    tracing::trace!(
-                        "Face {:?} was removed by collapse (half_edge {:?} is orphaned)",
-                        face_id,
-                        start_he
-                    );
-                } else {
-                    // Half-edge belongs to a different face - this is a topology bug
-                    tracing::warn!(
-                        "Face {:?} has stale half_edge {:?} (belongs to face {:?}).",
-                        face_id,
-                        start_he,
-                        he.face
-                    );
-                }
-                return vertices; // Return empty rather than garbage
-            }
-        } else {
-            tracing::warn!("Face {:?} has invalid half_edge {:?}", face_id, start_he);
-            return vertices;
-        }
-
-        let mut current = start_he;
-        let mut iterations = 0;
-
-        loop {
-            iterations += 1;
-            if iterations > MAX_FACE_EDGES {
-                tracing::warn!(
-                    "Face {:?} traversal exceeded {} iterations, possible mesh corruption",
-                    face_id,
-                    MAX_FACE_EDGES
-                );
-                break;
-            }
-
-            if let Some(he) = self.half_edge(current) {
-                vertices.push(he.origin);
-                current = he.next;
-            } else {
-                break;
-            }
-
-            if current == start_he {
-                break;
-            }
-        }
-
-        vertices
+        self.face_loop(face_id, |edge| edge.origin)
     }
 
-    /// Get the half-edges forming the boundary of a face
+    /// The half-edges in boundary order. Removed or damaged faces give an empty list.
     pub fn get_face_half_edges(&self, face_id: FaceId) -> Vec<HalfEdgeId> {
-        // Maximum edges per face - prevents infinite loops on corrupted mesh
-        const MAX_FACE_EDGES: usize = 100;
+        self.face_loop(face_id, |edge| edge.id)
+    }
 
-        let mut edges = Vec::new();
-        let face = match self.face(face_id) {
-            Some(f) => f,
-            None => return edges,
+    /// Each step must point back to its predecessor. A loop that enters a
+    /// different cycle will fail that check on its first repeated edge.
+    /// Never return the prefix of a broken ring as a smaller polygon.
+    fn face_loop<T>(&self, id: FaceId, item: impl Fn(&HalfEdge) -> T) -> Vec<T> {
+        let Some(face) = self.face(id) else {
+            return Vec::new();
         };
-
-        let start_he = face.half_edge;
-
-        // CONSISTENCY CHECK: Verify face's half_edge actually belongs to this face
-        if let Some(he) = self.half_edge(start_he) {
-            if he.face != Some(face_id) {
-                // Check if this is expected (face was collapsed) vs unexpected (topology bug)
-                if he.face.is_none() {
-                    // Face was removed by collapse - expected during tessellation
-                    tracing::trace!(
-                        "get_face_half_edges: Face {:?} was removed by collapse",
-                        face_id
-                    );
-                } else {
-                    // Half-edge belongs to different face - topology bug
-                    tracing::warn!(
-                        "get_face_half_edges: Face {:?} has stale half_edge {:?} (belongs to face {:?})",
-                        face_id,
-                        start_he,
-                        he.face
-                    );
+        let start = face.half_edge;
+        let Some(first) = self.half_edge(start) else {
+            return Vec::new();
+        };
+        // Edge collapse leaves an orphan as the marker for a removed face.
+        if first.face.is_none() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        let mut current = start;
+        let mut previous = first.prev;
+        while let Some(edge) = self.half_edge(current) {
+            if edge.id != current
+                || edge.face != Some(id)
+                || edge.prev != previous
+                || self.vertex(edge.origin).is_none()
+            {
+                break;
+            }
+            items.push(item(edge));
+            previous = current;
+            current = edge.next;
+            if current == start {
+                if previous == first.prev && items.len() >= 3 {
+                    return items;
                 }
-                return edges;
-            }
-        } else {
-            return edges;
-        }
-
-        let mut current = start_he;
-        let mut iterations = 0;
-
-        loop {
-            iterations += 1;
-            if iterations > MAX_FACE_EDGES {
-                tracing::warn!(
-                    "Face {:?} half-edge traversal exceeded {} iterations, possible mesh corruption",
-                    face_id,
-                    MAX_FACE_EDGES
-                );
-                break;
-            }
-
-            edges.push(current);
-            if let Some(he) = self.half_edge(current) {
-                current = he.next;
-            } else {
-                break;
-            }
-
-            if current == start_he {
                 break;
             }
         }
-
-        edges
+        tracing::warn!("Face {id:?} has a broken boundary at {current:?}");
+        Vec::new()
     }
 
     /// Get the destination vertex of a half-edge

@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+schema = ["dep:schemars"]
 bevy = ["dep:bevy"]
 
 [dependencies]
+schemars = { workspace = true, optional = true }
 serde = { workspace = true }
 bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 thiserror = { workspace = true }

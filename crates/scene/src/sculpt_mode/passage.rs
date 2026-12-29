@@ -78,6 +78,13 @@ struct Opening {
 pub(super) enum Asked {
     Event(SculptEvent),
     Command(SculptCommand),
+    /// Resolve the shortcut against the mode in effect when it reaches the
+    /// front of the queue, including after a large object opens or closes.
+    Shortcut {
+        code: KeyCode,
+        shift: bool,
+        cursor: Option<Vec2>,
+    },
 }
 
 /// An object as it is sculpted, with everything that shows it first.
@@ -263,6 +270,21 @@ pub(super) fn advance(world: &mut World) -> (Option<SculptEvent>, VecDeque<Asked
 /// Begin the long way for an event that enters or leaves sculpt mode with a large
 /// object. `false` if the event can be carried out at once.
 pub(super) fn begin(world: &mut World, event: &SculptEvent) -> bool {
+    if let SculptEvent::Enter { entity }
+    | SculptEvent::KeyboardToggle {
+        entity: Some(entity),
+    } = event
+        && !world.resource::<SculptState>().active
+    {
+        if world.get::<crate::animation::Animation>(*entity).is_some() {
+            session::refuse_target(world, crate::animation::DETACH.into());
+            return true;
+        }
+        if crate::editable::protected(world, *entity) {
+            session::refuse_target(world, crate::editable::PROTECTED.into());
+            return true;
+        }
+    }
     if !world.contains_resource::<Passage>() {
         return false;
     }
@@ -296,8 +318,8 @@ fn place(world: &World, entity: Entity) -> Option<[usize; 4]> {
 fn open(world: &mut World, entity: Entity) -> Option<()> {
     let handle = world.get::<Mesh3d>(entity)?;
     let asset = world.resource::<Assets<Mesh>>().get(&handle.0)?;
-    let indices = asset.indices()?;
-    let (faces, vertices) = (indices.len() / 3, asset.count_vertices());
+    let vertices = asset.count_vertices();
+    let faces = asset.indices().map_or(vertices, |indices| indices.len()) / 3;
     let affine = world.get::<GlobalTransform>(entity)?.affine();
     let is_flat = !affine.is_finite() || affine.matrix3.determinant().abs() < 1e-10;
     if faces <= world.resource::<Passage>().quick_faces
@@ -391,8 +413,9 @@ fn go_on_opening(world: &mut World, mut opening: Opening) -> Option<SculptEvent>
         Ok(None) => {
             let handle = &world.get::<Mesh3d>(entity)?.0;
             let asset = world.resource::<Assets<Mesh>>().get(handle)?;
-            let faces = asset.indices().map_or(0, |indices| indices.len() / 3);
-            let size = (faces, asset.count_vertices());
+            let vertices = asset.count_vertices();
+            let faces = asset.indices().map_or(vertices, |indices| indices.len()) / 3;
+            let size = (faces, vertices);
             tell_opening(world, &mut opening, size);
             world.resource_mut::<Passage>().work = Some(Work::Opening(opening));
             return None;

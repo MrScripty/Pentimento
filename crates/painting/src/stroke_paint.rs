@@ -15,6 +15,7 @@ use crate::relief::{HeightPaint, valid_height};
 use crate::threads;
 use crate::tiles::TiledSurface;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrushEffect {
     #[default]

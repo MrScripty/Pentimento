@@ -1,6 +1,8 @@
 //! Names of modeling actions, and the numbers of an operation that can be changed.
 use crate::numbers::Range;
-use pentimento_ipc::{ExtrudeAlong, MeshSelectionMode, ModelAction, ModelOperation};
+use pentimento_ipc::{
+    ExtrudeAlong, MeshSelectionMode, ModelAction, ModelMenu, ModelOperation, ModelingCommand,
+};
 
 /// The letter chooses the action while its menu is open; the renderer reads the key.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,6 +47,78 @@ pub fn deleting(elements: MeshSelectionMode) -> [NamedAction; 6] {
         },
         ..item
     })
+}
+
+/// Commands are enabled from the current selection, not from local button state.
+pub struct Actions {
+    pub label: &'static str,
+    pub columns: usize,
+    pub hint: &'static str,
+    pub entries: Vec<(&'static str, bool, ModelingCommand)>,
+}
+
+pub fn sections(elements: MeshSelectionMode, selected: [usize; 3]) -> Vec<Actions> {
+    use ModelingCommand::{Act, Run};
+    let [some, edges, faces] = selected.map(|n| n > 0);
+    let mut groups = Vec::new();
+    let mut section = |label, columns, hint, entries: &[(&'static str, bool, ModelingCommand)]| {
+        groups.push(Actions {
+            label,
+            columns,
+            hint,
+            entries: entries.to_vec(),
+        });
+    };
+    let subdivide = ModelOperation::Subdivide { cuts: 1 };
+    let bridge = ModelOperation::Bridge {
+        segments: 1,
+        twist: 0,
+    };
+    let build = [
+        ("Subdivide", edges, Run(subdivide)),
+        ("Fill", some, Act(ModelAction::Fill)),
+        ("Connect", some, Act(ModelAction::Connect)),
+        ("Bridge", some, Run(bridge)),
+    ];
+    section("Build", 3, "", &build);
+    let mut merge = MERGING.map(|m| (m.label, some, Act(m.action))).to_vec();
+    merge.push(("By distance", some, Run(MERGE_BY_DISTANCE)));
+    section("Merge", 3, "", &merge);
+    let remove = deleting(elements).map(|m| (m.label, some, Act(m.action)));
+    let about = "Deleting leaves a hole. Dissolving joins the faces around it.";
+    section("Remove", 2, about, &remove);
+    let surface = [
+        ("Smooth shading", faces, Act(ModelAction::ShadeSmooth)),
+        ("Flat shading", faces, Act(ModelAction::ShadeFlat)),
+        ("Hard edges", edges, Act(ModelAction::MarkHard)),
+        ("Soft edges", edges, Act(ModelAction::ClearHard)),
+        ("Turn faces over", faces, Act(ModelAction::FlipNormals)),
+        ("Face outside", faces, Act(ModelAction::FaceOutside)),
+    ];
+    section("Surface", 2, "", &surface);
+    groups
+}
+
+/// The command menu raised by a keyboard shortcut.
+pub fn menu_items(
+    menu: ModelMenu,
+    elements: MeshSelectionMode,
+) -> Vec<(&'static str, &'static str, ModelingCommand)> {
+    use ModelingCommand::{Act, Run, SetMenu};
+    let delete = deleting(elements);
+    let named: &[_] = match menu {
+        ModelMenu::Delete => &delete,
+        ModelMenu::Merge => &MERGING,
+    };
+    let mut items: Vec<(&str, &str, ModelingCommand)> = named
+        .iter()
+        .map(|item| (item.label, item.key.unwrap_or_default(), Act(item.action)))
+        .collect();
+    if menu == ModelMenu::Merge {
+        items.push(("By distance", "B", Run(MERGE_BY_DISTANCE)));
+    }
+    items.push(("Cancel", "Esc", SetMenu(None)));
+    items
 }
 
 /// One line of the panel that changes the last operation.

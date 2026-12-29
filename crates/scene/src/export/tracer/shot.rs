@@ -1,0 +1,490 @@
+//! A render owns a snapshot. Native callers can prepare it on a worker.
+//! Browser callers can budget paths per frame and drop unfinished work.
+use super::*;
+use crate::look::{SceneLook, illumination::Setup};
+use bevy::camera::Exposure;
+use exr::prelude::f16;
+use pentimento_ipc::{ToneMapping, ViewSettings};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+
+struct Lens {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    scale: f32,
+    aperture: f32,
+    focus: f32,
+}
+
+impl Lens {
+    fn new(s: &RenderSettings, view: Option<&ViewSettings>) -> Result<Self, String> {
+        let eye = Vec3::from_array(s.eye);
+        let aim = Vec3::from_array(s.target) - eye;
+        let forward = aim.try_normalize().ok_or("Invalid camera direction")?;
+        let right = forward
+            .cross(Vec3::Y)
+            .try_normalize()
+            .ok_or("Camera direction parallel to up")?;
+        let up = right.cross(forward);
+        let tangent = (0.5 * s.vertical_fov.to_radians()).tan();
+        let scale = 2. * tangent / s.height as f32;
+        // 24 mm sensor height. The aperture radius is half the focal length
+        // divided by the f-number. Rays converge on a plane, not a sphere.
+        let aperture = view
+            .filter(|v| v.depth_of_field)
+            .map_or(0., |v| 0.006 / (tangent * v.aperture));
+        let focus = view.and_then(|v| v.focus).unwrap_or_else(|| aim.length());
+        Ok(Self {
+            eye,
+            forward,
+            right,
+            up,
+            scale,
+            aperture,
+            focus,
+        })
+    }
+
+    fn ray(&self, pixel: Vec2, random: &mut Random) -> (Vec3, Vec3) {
+        let p = (pixel + random.pair()) * self.scale;
+        let toward = self.forward + self.right * p.x - self.up * p.y;
+        if self.aperture == 0. {
+            return (self.eye, toward.normalize());
+        }
+        let (sn, cs) = (random.next() * TAU).sin_cos();
+        let offset = (self.right * cs + self.up * sn) * self.aperture * random.next().sqrt();
+        (
+            self.eye + offset,
+            (toward * self.focus - offset).normalize(),
+        )
+    }
+}
+
+pub(crate) struct Snapshot {
+    scene: Scene,
+    lights: Setup,
+    settings: RenderSettings,
+    view: Option<ViewSettings>,
+    lens: Lens,
+    count: usize,
+}
+
+impl Snapshot {
+    pub(crate) fn project(world: &mut World) -> Result<Self, String> {
+        let profile = world
+            .get_resource::<SceneLook>()
+            .ok_or("There are no render settings")?
+            .render;
+        Self::with_profile(world, profile)
+    }
+
+    pub(crate) fn with_profile(
+        world: &mut World,
+        profile: pentimento_ipc::RenderProfile,
+    ) -> Result<Self, String> {
+        Self::with_profile_at(world, profile, 0.)
+    }
+
+    pub(crate) fn with_profile_at(
+        world: &mut World,
+        profile: pentimento_ipc::RenderProfile,
+        seconds: f32,
+    ) -> Result<Self, String> {
+        let camera = world
+            .query_filtered::<&crate::OrbitCamera, With<crate::MainCamera>>()
+            .iter(world)
+            .next()
+            .ok_or("There is no camera")?;
+        let look = world
+            .get_resource::<SceneLook>()
+            .ok_or("There are no render settings")?;
+        let view = look.view.clone();
+        let settings = RenderSettings {
+            width: profile.width,
+            height: profile.height,
+            transparent: profile.transparent,
+            samples: profile.samples,
+            bounces: profile.bounces,
+            seed: profile.seed,
+            eye: camera.calculate_position().to_array(),
+            target: camera.target.to_array(),
+            vertical_fov: view.field_of_view,
+            exposure: Exposure {
+                ev100: view.exposure,
+            }
+            .exposure(),
+            seconds,
+        };
+        Self::capture(world, settings, Some(view))
+    }
+
+    fn capture(
+        world: &mut World,
+        settings: RenderSettings,
+        view: Option<ViewSettings>,
+    ) -> Result<Self, String> {
+        let s = &settings;
+        if s.width == 0
+            || s.height == 0
+            || s.samples == 0
+            || !(1.0..179.0).contains(&s.vertical_fov)
+            || !s.exposure.is_finite()
+            || s.exposure <= 0.
+            || !s.seconds.is_finite()
+        {
+            return Err("Invalid dimensions, sample count, field of view, time or exposure".into());
+        }
+        let count = (s.width as usize)
+            .checked_mul(s.height as usize)
+            .ok_or("Image size overflow")?;
+        let bytes = count.checked_mul(36).ok_or("Image size overflow")?;
+        painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
+        let lens = Lens::new(s, view.as_ref())?;
+        let choice = Choice {
+            selected_only: false,
+            own_geometry: false,
+        };
+        let mut objects = exported(world, false);
+        if settings.transparent {
+            objects.retain(|entity| world.get::<crate::Ground>(*entity).is_none());
+        }
+        let scene = if objects.is_empty() {
+            Scene::default()
+        } else {
+            copy_entities(world, choice, objects)?
+        };
+        let lights = Setup::capture(world);
+        Ok(Self {
+            scene,
+            lights,
+            settings,
+            view,
+            lens,
+            count,
+        })
+    }
+
+    pub(crate) fn start(self) -> Result<OfflineRender, String> {
+        let lights = self
+            .lights
+            .prepare(self.settings.seconds, self.view.is_some());
+        let studio = Studio::new(self.scene, lights)?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(self.count)
+            .map_err(|e| format!("Insufficient memory for the render: {e}"))?;
+        pixels.resize(self.count, Vec4::ZERO);
+        Ok(OfflineRender {
+            studio,
+            settings: self.settings,
+            lens: self.lens,
+            tone: self.view.as_ref().map(|v| v.tone),
+            bloom: self.view.map_or(0., |v| v.bloom),
+            pixels,
+            first: 0,
+            partial: 0,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_exr(path: &Path) -> Result<bool, String> {
+        let exr = path
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("exr"));
+        if !path.is_absolute()
+            || (!exr
+                && !path
+                    .extension()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("png")))
+        {
+            return Err("Supply an absolute .png or .exr path".into());
+        }
+        Ok(exr)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save(
+        self,
+        path: &Path,
+        replace: bool,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<bool, String> {
+        let exr = Self::is_exr(path)?;
+        let total = self.settings.height as usize;
+        if !progress(0, total) {
+            return Ok(false);
+        }
+        // Establish the complete destination contract before doing expensive work.
+        let publication = publication::Batch::prepare(path, [], replace, None)?;
+        let Some(bytes) = self.encode(exr, progress)? else {
+            return Ok(false);
+        };
+        publication.write(0, |file| file.write_all(&bytes))?;
+        publication.publish()?;
+        Ok(true)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn encode(
+        self,
+        exr: bool,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let total = self.settings.height as usize;
+        let mut job = self.start()?;
+        let work = (job.settings.width as usize)
+            .saturating_mul(16)
+            .saturating_mul(job.settings.samples as usize)
+            .min(65536);
+        loop {
+            let complete = job.advance(work);
+            if !progress(job.rows(), total) {
+                return Ok(None);
+            }
+            if complete {
+                break;
+            }
+        }
+        Ok(Some(if exr { job.exr()? } else { job.png()? }))
+    }
+}
+
+/// A deterministic, incremental CPU path tracer for the project's active camera.
+pub struct OfflineRender {
+    studio: Studio,
+    lens: Lens,
+    settings: RenderSettings,
+    tone: Option<ToneMapping>,
+    bloom: f32,
+    pixels: Vec<Vec4>,
+    first: usize,
+    partial: u32,
+}
+
+impl OfflineRender {
+    /// Capture the current project. Edits after capture cannot alter the result.
+    pub fn project(world: &mut World) -> Result<Self, String> {
+        Snapshot::project(world)?.start()
+    }
+
+    /// Use the active camera with a new output size and alpha setting.
+    /// The dimensions become editable project settings in the same undo step.
+    pub fn with_output(
+        world: &mut World,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    ) -> Result<Self, String> {
+        let profile = world
+            .get_resource::<SceneLook>()
+            .ok_or("There are no render settings")?
+            .render;
+        let next = pentimento_ipc::RenderProfile {
+            width,
+            height,
+            transparent,
+            ..profile
+        };
+        let job = Snapshot::with_profile(world, next)?.start()?;
+        crate::look::set_render(world, next)?;
+        Ok(job)
+    }
+
+    pub fn rows(&self) -> usize {
+        self.first / self.settings.width as usize
+    }
+    pub fn height(&self) -> usize {
+        self.settings.height as usize
+    }
+
+    /// Trace at most this many paths. The result is true once all pixels are ready.
+    /// Each path has its own random stream, independent of chunking and thread count.
+    pub fn advance(&mut self, paths: usize) -> bool {
+        if self.first == self.pixels.len() || paths == 0 {
+            return self.first == self.pixels.len();
+        }
+        let s = &self.settings;
+        let width = s.width as usize;
+        let budget = (paths as u64).saturating_add(self.partial as u64);
+        let samples = s.samples as u64;
+        let complete = (budget / samples).min((self.pixels.len() - self.first) as u64) as usize;
+        let remainder = (budget % samples) as u32;
+        let end = (self.first + complete + usize::from(remainder != 0)).min(self.pixels.len());
+        self.pixels[self.first..end]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(offset, output)| {
+                let i = self.first + offset;
+                let pixel = Vec2::new(
+                    (i % width) as f32 - s.width as f32 * 0.5,
+                    (i / width) as f32 - s.height as f32 * 0.5,
+                );
+                let start = if offset == 0 { self.partial } else { 0 };
+                let stop = if offset == complete {
+                    remainder
+                } else {
+                    s.samples
+                };
+                let stream = (i as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ ((s.seed as u64) << 32);
+                for n in start..stop {
+                    let mut random = Random(stream ^ (n as u64).wrapping_mul(0xd1b54a32d192ed03));
+                    let (eye, dir) = self.lens.ray(pixel, &mut random);
+                    *output += self
+                        .studio
+                        .trace(eye, dir, s.bounces, s.transparent, &mut random);
+                }
+            });
+        self.first += complete;
+        self.partial = remainder;
+        self.first == self.pixels.len()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.first == self.pixels.len() {
+            Ok(())
+        } else {
+            Err("The picture is still being made".into())
+        }
+    }
+
+    /// Straight-alpha sRGB picture, after the camera's exposure and tone curve.
+    pub fn png(&self) -> Result<Vec<u8>, String> {
+        self.check()?;
+        let s = &self.settings;
+        let bloom = (self.bloom > 0.).then(|| Bloom::new(&self.pixels, s));
+        let mut bytes = vec![0u8; 4 * self.pixels.len()];
+        bytes
+            .par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(i, pixel)| {
+                let sum = self.pixels[i];
+                if sum.w <= 0. {
+                    return;
+                }
+                let mut rgb = sum.truncate() * (s.exposure / sum.w);
+                if let Some(halo) = &bloom {
+                    rgb += self.bloom * halo.at(i, s.width as usize);
+                }
+                let mapped = tone::display(rgb, self.tone);
+                pixel[..3].copy_from_slice(&mapped.to_array().map(painting::srgb::linear_to_srgb));
+                pixel[3] = (sum.w * 255. / s.samples as f32).round() as u8;
+            });
+        crate::look::png_file(&bytes, s.width, s.height)
+    }
+
+    /// Scene-linear, premultiplied RGBA half floats, for compositing.
+    pub fn exr(&self) -> Result<Vec<u8>, String> {
+        self.check()?;
+        let s = &self.settings;
+        let pixels = self
+            .pixels
+            .par_iter()
+            .map(|sum| {
+                (*sum / s.samples as f32)
+                    .to_array()
+                    .map(|v| f16::from_f32(v.clamp(0., 65504.)))
+            })
+            .collect::<Vec<_>>();
+        crate::look::exr_file(&pixels, s.width, s.height)
+    }
+}
+
+/// Filter highlights at an eighth of the picture resolution.
+struct Bloom {
+    light: Vec<Vec3>,
+    width: usize,
+    height: usize,
+}
+impl Bloom {
+    fn new(pixels: &[Vec4], s: &RenderSettings) -> Self {
+        let side = s.width as usize;
+        let width = side.div_ceil(8);
+        let height = (s.height as usize).div_ceil(8);
+        let mut light = vec![Vec3::ZERO; width * height];
+        for (i, pixel) in pixels.iter().enumerate() {
+            let color = pixel.truncate() * (s.exposure / s.samples as f32);
+            let strength = (1. - 1. / color.max_element().max(1.)) / 64.;
+            light[i / side / 8 * width + i % side / 8] += color * strength;
+        }
+        for stride in [1, width] {
+            let old = light.clone();
+            for (i, p) in light.iter_mut().enumerate() {
+                let along = if stride == 1 { i % width } else { i / width };
+                let limit = if stride == 1 { width } else { height };
+                *p = old[i] * 0.375;
+                for (r, w) in [(1, 0.25), (2, 0.0625)] {
+                    *p += w
+                        * (old[i - r.min(along) * stride]
+                            + old[i + r.min(limit - 1 - along) * stride]);
+                }
+            }
+        }
+        Self {
+            light,
+            width,
+            height,
+        }
+    }
+
+    fn at(&self, i: usize, width: usize) -> Vec3 {
+        let xy = Vec2::new((i % width) as f32, (i / width) as f32) / 8. - 0.4375;
+        let weight = xy - xy.floor();
+        let pos = xy.floor().as_ivec2();
+        let index = |v: i32, n: usize| (v.max(0) as usize).min(n - 1);
+        let row = |y| {
+            let base = index(y, self.height) * self.width;
+            self.light[base + index(pos.x, self.width)]
+                .lerp(self.light[base + index(pos.x + 1, self.width)], weight.x)
+        };
+        row(pos.y).lerp(row(pos.y + 1), weight.y)
+    }
+}
+
+#[cfg(feature = "agent")]
+impl Snapshot {
+    pub(crate) fn preview(world: &mut World, settings: RenderSettings) -> Result<Self, String> {
+        Self::capture(world, settings, None)
+    }
+
+    pub(crate) fn height(&self) -> usize {
+        self.settings.height as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sky() -> World {
+        let mut world = World::new();
+        let mut look = SceneLook::default();
+        look.render.width = 21;
+        look.render.height = 19;
+        look.render.samples = 3;
+        look.view.bloom = 0.25;
+        world.insert_resource(look);
+        world.spawn((crate::MainCamera, crate::OrbitCamera::default()));
+        world
+    }
+
+    #[test]
+    fn frame_budget_and_edits_after_capture_do_not_change_a_picture() {
+        let mut world = sky();
+        let mut one = OfflineRender::project(&mut world).unwrap();
+        let mut sliced = OfflineRender::project(&mut world).unwrap();
+        world.resource_mut::<SceneLook>().render.transparent = true;
+        assert!(!sliced.advance(0));
+        assert!(sliced.png().is_err());
+        assert!(one.advance(usize::MAX));
+        while !sliced.advance(53) {}
+        assert_eq!(sliced.rows(), sliced.height());
+        assert_eq!(sliced.png().unwrap(), one.png().unwrap());
+        let mut clear = OfflineRender::project(&mut world).unwrap();
+        assert!(clear.advance(usize::MAX));
+        assert!(clear.pixels.iter().all(|p| *p == Vec4::ZERO));
+        assert_ne!(sliced.png().unwrap(), clear.png().unwrap());
+        assert!(one.exr().unwrap().starts_with(&[0x76, 0x2f, 0x31, 0x01]));
+    }
+}

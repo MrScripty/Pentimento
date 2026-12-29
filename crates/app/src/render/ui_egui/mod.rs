@@ -9,7 +9,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{
-    EguiGlobalSettings, EguiPlugin, EguiPostUpdateSet, EguiPrimaryContextPass, PrimaryEguiContext,
+    EguiGlobalSettings, EguiInput, EguiInputSet, EguiInputSystemSettings, EguiPlugin,
+    EguiPostUpdateSet, EguiPreUpdateSet, EguiPrimaryContextPass, PrimaryEguiContext,
 };
 use pentimento_scene::FrontendInputBlockState;
 
@@ -26,9 +27,25 @@ impl Plugin for EguiRenderPlugin {
         app.add_plugins(EguiPlugin::default())
             .insert_resource(EguiGlobalSettings {
                 auto_create_primary_context: false,
+                input_system_settings: EguiInputSystemSettings {
+                    run_write_keyboard_input_messages_system: false,
+                    ..default()
+                },
                 ..default()
             })
+            .add_systems(
+                PreUpdate,
+                crate::input::egui_keyboard::send
+                    .after(bevy::input::InputSystems)
+                    .in_set(EguiInputSet::ReadBevyMessages),
+            )
             .init_resource::<EguiFrontendState>()
+            .add_systems(
+                PreUpdate,
+                prepare_input
+                    .after(EguiPreUpdateSet::ProcessInput)
+                    .before(EguiPreUpdateSet::BeginPass),
+            )
             .add_systems(Startup, setup_egui_overlay_camera)
             .add_systems(
                 EguiPrimaryContextPass,
@@ -44,7 +61,16 @@ impl Plugin for EguiRenderPlugin {
                 sync_egui_input_blocks.after(EguiPostUpdateSet::ProcessOutput),
             );
 
-        info!("Render plugin initialized with EGUI mode (experimental native UI)");
+        info!("Render plugin initialized with egui");
+    }
+}
+
+fn prepare_input(
+    mut frontend: ResMut<EguiFrontendState>,
+    mut input: Query<&mut EguiInput, With<PrimaryEguiContext>>,
+) {
+    if let Ok(mut input) = input.single_mut() {
+        frontend.runtime.prepare_input(&mut input);
     }
 }
 

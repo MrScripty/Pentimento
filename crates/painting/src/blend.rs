@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 /// How a layer or a brush mixes with what lies below it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerBlend {
     #[default]

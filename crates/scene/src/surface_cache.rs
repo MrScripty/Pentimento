@@ -317,8 +317,9 @@ pub(crate) fn make(mesh: &Mesh, (width, height): (u32, u32)) -> Option<Making> {
         // Nobody listens any more if the mesh changed meanwhile.
         let _ = sender.send((surface, atlas.map(Arc::new)));
     };
-    let thread = std::thread::Builder::new().name("painted surface".into());
-    thread.spawn(work).ok().map(|_| Mutex::new(result))
+    crate::background::start("painted surface", work)
+        .ok()
+        .map(|_| Mutex::new(result))
 }
 
 pub(crate) fn build(mesh: &Mesh) -> Option<Arc<SurfaceMesh>> {

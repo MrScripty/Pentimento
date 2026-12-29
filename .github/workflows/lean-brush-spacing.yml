@@ -1,17 +1,11 @@
 name: Lean brush spacing
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'proofs/brush-spacing/**'
       - '.github/workflows/lean-brush-spacing.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'proofs/brush-spacing/**'
-      - '.github/workflows/lean-brush-spacing.yml'
-  workflow_dispatch:
-
 permissions:
   contents: read
 

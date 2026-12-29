@@ -856,7 +856,7 @@ impl Input {
     }
 }
 
-fn act(stage: &Stage, action: ModelAction) -> Result<Patch, Refusal> {
+pub(super) fn act(stage: &Stage, action: ModelAction) -> Result<Patch, Refusal> {
     let topology = stage.topology();
     let selection = &stage.selection;
     match action {
@@ -992,7 +992,7 @@ pub(super) fn direction(stage: &Stage, space: &Space) -> Option<Vec3> {
 
 const HUGE: f32 = 1.0e6;
 
-fn patch(stage: &Stage, space: &Space, order: Order) -> Result<Patch, Refusal> {
+pub(super) fn patch(stage: &Stage, space: &Space, order: Order) -> Result<Patch, Refusal> {
     const TOO_LARGE: Refusal = Refusal(std::borrow::Cow::Borrowed(
         "Enter a number of a reasonable size.",
     ));

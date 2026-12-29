@@ -1,11 +1,15 @@
 //! Pictures that lights shine through, like slides in a projector.
 
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::asset::RenderAssetUsages;
 use bevy::color::Srgba;
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 /// Longest edge of a picture in a project. Larger ones are made smaller.
@@ -23,11 +27,12 @@ pub(crate) struct Slide {
     pub height: u32,
     /// Red, green, blue and one unused byte of each pixel, as sRGB.
     #[serde(with = "painting::pixel_codec")]
-    pixels: Vec<u32>,
+    pub(super) pixels: Vec<u32>,
 }
 
 impl Slide {
     /// Read a picture. Light passes freely where it is transparent.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn read(path: &Path) -> Result<Self, String> {
         if !path.is_absolute() {
             return Err("Enter the full path of the file, starting with /.".into());
@@ -42,19 +47,44 @@ impl Slide {
             .take(MOST_BYTES)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("Cannot read the picture: {e}"))?;
-        let picture = crate::import::read_picture(&bytes, MOST_EDGE)
+        Self::decode(
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            &bytes,
+        )
+    }
+
+    pub fn decode(name: String, bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > MOST_BYTES {
+            return Err("This picture is larger than 256 MB. Use a smaller version of it.".into());
+        }
+        let picture = crate::import::read_picture(bytes, MOST_EDGE)
             .ok_or("This is not a picture that can be read. Use a PNG, JPEG or WebP file.")?;
         let (width, height) = picture.dimensions();
         let pixels = picture.pixels().map(|pixel| clear(pixel.0)).collect();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
         let slide = Self {
-            name: name.into_owned(),
+            name,
             width,
             height,
             pixels,
         };
         slide.validate()?;
         Ok(slide)
+    }
+
+    /// Slides are stored in display space. Average transmitted power in linear light.
+    pub(in crate::look) fn mean(&self) -> Vec3 {
+        let sum: Vec3 = self
+            .pixels
+            .iter()
+            .map(|p| {
+                let [r, g, b, _] = p.to_le_bytes();
+                Vec3::from_array([r, g, b].map(|c| Srgba::gamma_function(c as f32 / 255.)))
+            })
+            .sum();
+        sum / self.pixels.len() as f32
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -74,6 +104,7 @@ impl Slide {
     }
 
     /// The picture as a texture, with smaller versions for where it is far away.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn image(&self) -> Image {
         let (mut width, mut height) = (self.width as usize, self.height as usize);
         let mut data: Vec<u8> = bytemuck::cast_slice(&self.pixels).to_vec();
@@ -125,8 +156,9 @@ fn clear([r, g, b, a]: [u8; 4]) -> u32 {
     u32::from_le_bytes([over(r), over(g), over(b), 255])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn coded(light: &Vec3) -> [u8; 4] {
-    let byte = |v: f32| (Srgba::gamma_function_inverse(v) * 255.0).round() as u8;
+    use painting::srgb::linear_to_srgb as byte;
     [byte(light.x), byte(light.y), byte(light.z), 255]
 }
 

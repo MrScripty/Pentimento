@@ -108,8 +108,7 @@ mod tests {
     use super::*;
     use crate::selection::{Selected, SelectionState};
 
-    #[test]
-    fn transform_keys_belong_to_object_mode() {
+    fn selected_object() -> App {
         let mut app = App::new();
         app.init_resource::<GizmoState>()
             .init_resource::<EditModeState>()
@@ -130,6 +129,113 @@ mod tests {
                     .chain(),
             );
         app.world_mut().spawn((Transform::default(), Selected));
+        app
+    }
+
+    use crate::frontend_input::native_press;
+
+    #[test]
+    fn completed_save_shortcuts_cannot_start_a_transform() {
+        for ctrl in [true, false] {
+            for shift in [true, false] {
+                let mut app = selected_object();
+                native_press(
+                    &mut app,
+                    &[(
+                        KeyCode::KeyS,
+                        pentimento_ipc::Modifiers {
+                            ctrl,
+                            meta: !ctrl,
+                            shift,
+                            ..default()
+                        },
+                    )],
+                );
+                assert!(
+                    !app.world().resource::<GizmoState>().is_active,
+                    "ctrl={ctrl}, shift={shift}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_or_stale_native_keys_cannot_fall_back_to_raw_keys() {
+        for generation in [0, 1] {
+            let mut app = selected_object();
+            let mut native = crate::FrontendSceneKeyboardInput::default();
+            native.begin_frame(generation, true);
+            if generation != 0 {
+                native.push(
+                    pentimento_ipc::KeyboardEvent {
+                        code: "KeyS".into(),
+                        key: "s".into(),
+                        text: None,
+                        pressed: true,
+                        modifiers: default(),
+                    },
+                    None,
+                );
+            }
+            app.world_mut().insert_resource(native);
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .press(KeyCode::KeyS);
+            app.update();
+            assert!(!app.world().resource::<GizmoState>().is_active);
+        }
+    }
+
+    #[test]
+    fn native_transforms_use_each_events_modifiers_and_order() {
+        let mut app = selected_object();
+        native_press(
+            &mut app,
+            &[
+                (
+                    KeyCode::KeyS,
+                    pentimento_ipc::Modifiers {
+                        ctrl: true,
+                        ..default()
+                    },
+                ),
+                (KeyCode::KeyG, default()),
+                (
+                    KeyCode::KeyZ,
+                    pentimento_ipc::Modifiers {
+                        shift: true,
+                        ..default()
+                    },
+                ),
+                (
+                    KeyCode::KeyX,
+                    pentimento_ipc::Modifiers {
+                        ctrl: true,
+                        ..default()
+                    },
+                ),
+            ],
+        );
+        let gizmo = app.world().resource::<GizmoState>();
+        assert_eq!(gizmo.mode, pentimento_ipc::GizmoMode::Translate);
+        assert_eq!(gizmo.axis_constraint, pentimento_ipc::GizmoAxis::XY);
+        native_press(
+            &mut app,
+            &[
+                (KeyCode::Escape, default()),
+                (KeyCode::KeyR, default()),
+                (KeyCode::KeyR, default()),
+            ],
+        );
+        assert_eq!(
+            app.world().resource::<GizmoState>().mode,
+            pentimento_ipc::GizmoMode::Trackball
+        );
+    }
+
+    #[test]
+    fn transform_keys_belong_to_object_mode() {
+        let mut app = selected_object();
         let press = |app: &mut App| {
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.release_all();

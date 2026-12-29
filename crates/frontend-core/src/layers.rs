@@ -179,7 +179,7 @@ fn object_command(layer_id: u32, edit: LayerEdit) -> UvLayerCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{apply_native_ui_message, NativePaintState};
+    use crate::{NativePaintState, apply_native_ui_message};
     use pentimento_ipc::{BevyToUi, LayerInfo, PaintTargetState, UvLayerInfo, UvLayerState};
 
     #[test]

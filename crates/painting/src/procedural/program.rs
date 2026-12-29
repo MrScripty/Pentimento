@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use super::catalog::{Control, MASK_SHAPE, MaskKind, NodeKind, Setting, SocketType};
 use super::document::{
-    DocumentError, GraphNode, MaskLayer, MaskStack, MaterialGraph, RampStop, Settings,
+    DocumentError, GraphLink, GraphNode, MaskLayer, MaskStack, MaterialGraph, RampStop, Settings,
 };
 use super::noise::{Metric, Style};
 use crate::blend::LayerBlend;
@@ -764,7 +764,7 @@ impl Builder {
     fn material(&mut self, graph: &MaterialGraph) -> Result<Channels, DocumentError> {
         let made = self.nodes(graph)?;
         let node = graph.material().ok_or(DocumentError::NoMaterial)?;
-        let at = Node::new(graph, node, &made);
+        let at = Node::new(node, graph.links.iter().filter(|l| l.to == node.id), &made);
         let lay = |key| at.set.on(key);
         let depth = at.set.number("depth") * CENTIMETRE;
         let mut channels = match at.look("surface", self) {
@@ -870,10 +870,27 @@ impl Builder {
     /// Every node's outputs, in an order where links lead forward. What turns out
     /// not to be needed is dropped at the end.
     fn nodes(&mut self, graph: &MaterialGraph) -> Result<Made, DocumentError> {
+        // Resolve each link once. Scanning every link and node per operation
+        // made long chains quadratic even though their evaluation is linear.
+        let mut nodes = HashMap::new();
+        nodes
+            .try_reserve(graph.nodes.len())
+            .map_err(|_| DocumentError::TooLarge)?;
+        for node in &graph.nodes {
+            nodes.insert(node.id, (node, Vec::new()));
+        }
+        for link in &graph.links {
+            let (_, inputs) = nodes
+                .get_mut(&link.to)
+                .ok_or(DocumentError::Link(link.to))?;
+            inputs.push(link);
+        }
         let mut made = Made::new();
+        made.try_reserve(graph.nodes.len())
+            .map_err(|_| DocumentError::TooLarge)?;
         for id in graph.order()? {
-            let node = graph.node(id).ok_or(DocumentError::Link(id))?;
-            let outputs = self.node(&Node::new(graph, node, &made));
+            let (node, inputs) = nodes.get(&id).ok_or(DocumentError::Link(id))?;
+            let outputs = self.node(&Node::new(node, inputs.iter().copied(), &made));
             for (key, lanes) in outputs {
                 let output = node.output(key).expect("the catalog names every output");
                 made.insert((id, output.key), (lanes, output.socket));
@@ -1237,6 +1254,13 @@ impl Builder {
             NodeKind::StandardSurface => {
                 let mut look = self.plain_look(n);
                 look.metallic = n.value(self, "metallic");
+                for (property, key) in
+                    Property::FINISH
+                        .into_iter()
+                        .zip(["transmission", "coat", "emission", "sheen"])
+                {
+                    look.set(property, self.share(n, key));
+                }
                 self.gives(n, look)
             }
             NodeKind::SkinSurface => {
@@ -1245,6 +1269,26 @@ impl Builder {
             }
             NodeKind::LeafSurface => {
                 let look = self.leaf(n);
+                self.gives(n, look)
+            }
+            NodeKind::GlassSurface => {
+                let mut look = self.plain_look(n);
+                look.set(Property::Transmission, self.share(n, "amount"));
+                self.gives(n, look)
+            }
+            NodeKind::ClearCoatSurface => {
+                let mut look = self.plain_look(n);
+                look.set(Property::Coat, self.share(n, "amount"));
+                self.gives(n, look)
+            }
+            NodeKind::GlowSurface => {
+                let mut look = self.plain_look(n);
+                look.set(Property::Emission, self.share(n, "amount"));
+                self.gives(n, look)
+            }
+            NodeKind::VelvetSurface => {
+                let mut look = self.plain_look(n);
+                look.set(Property::Sheen, self.share(n, "amount"));
                 self.gives(n, look)
             }
             NodeKind::MixSurfaces => {
@@ -1592,12 +1636,14 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
-    fn new(graph: &'a MaterialGraph, node: &'a GraphNode, made: &Made) -> Self {
-        let into = graph.links.iter().filter(|l| l.to == node.id);
+    fn new(
+        node: &'a GraphNode,
+        into: impl Iterator<Item = &'a GraphLink> + Clone,
+        made: &Made,
+    ) -> Self {
         let from = into.clone().map(|l| (l.input.as_str(), l.from)).collect();
         let links = into.filter_map(|l| {
-            let output = graph.node(l.from)?.output(&l.output)?;
-            let (lanes, socket) = made.get(&(l.from, output.key))?;
+            let (lanes, socket) = made.get(&(l.from, l.output.as_str()))?;
             Some((l.input.as_str(), *lanes, *socket))
         });
         Self {
@@ -1717,6 +1763,38 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op.code, Code::Noise { .. }))
         );
+    }
+
+    #[test]
+    fn new_surfaces_mix_their_properties_and_accept_pattern_inputs() {
+        use NodeKind as N;
+        for (node, property) in [
+            (N::GlassSurface, Property::Transmission),
+            (N::ClearCoatSurface, Property::Coat),
+            (N::GlowSurface, Property::Emission),
+            (N::VelvetSurface, Property::Sheen),
+        ] {
+            let kinds = [
+                N::Material,
+                node,
+                N::StandardSurface,
+                N::MixSurfaces,
+                N::Noise,
+            ];
+            let mut links = vec![
+                (1, "surface", 3, "a"),
+                (2, "surface", 3, "b"),
+                (3, "surface", 0, "surface"),
+            ];
+            let mixed = Program::material(&graph(&kinds, &links)).unwrap();
+            assert_eq!(
+                mixed.even().unwrap().shading.unwrap()[property as usize],
+                0.5
+            );
+            links.push((4, "value", 1, "amount"));
+            let patterned = Program::material(&graph(&kinds, &links)).unwrap();
+            assert!(patterned.even().is_none() && patterned.makes().shading);
+        }
     }
 
     #[test]
@@ -1859,5 +1937,41 @@ mod tests {
             }
         }
         assert!(Program::node(&graph(&[NodeKind::Material], &[]), 0, "x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::super::document::Values;
+    use super::*;
+    #[test]
+    fn thousands_of_linked_nodes_compile_iteratively() {
+        let mut graph = MaterialGraph::default();
+        for id in 1..=4097 {
+            let end = id == 4097;
+            graph.nodes.push(GraphNode {
+                id,
+                kind: if end {
+                    NodeKind::Material
+                } else {
+                    NodeKind::Math
+                },
+                values: Values::new(),
+                at: [0.; 2],
+            });
+            if id > 1 {
+                graph.links.push(GraphLink {
+                    from: id - 1,
+                    to: id,
+                    output: "value".into(),
+                    input: if end { "roughness" } else { "a" }.into(),
+                });
+            }
+        }
+        let bytes = serde_json::to_vec(&graph).unwrap();
+        let loaded: MaterialGraph = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(graph, loaded);
+        let program = Program::material(&loaded).unwrap();
+        assert!(program.channels.roughness.is_some());
     }
 }

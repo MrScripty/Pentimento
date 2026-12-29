@@ -2,7 +2,7 @@
 
 use super::surface::Surface;
 use super::text::{number, words};
-use super::{Draft, MOST, Part, room_for, too_large, upright};
+use super::{Draft, Part, check_indices, room_for, upright};
 use rayon::prelude::*;
 
 const HEADER: usize = 84;
@@ -13,7 +13,8 @@ pub(super) fn read(bytes: &[u8], name: &str) -> Result<Draft<'static>, String> {
         .get(80..HEADER)
         .map(|n| u32::from_le_bytes(n.try_into().unwrap()) as usize);
     // Some programs begin binary files with the word that marks text.
-    let binary = count.filter(|n| bytes.len() == HEADER + n * RECORD);
+    let binary = count
+        .filter(|n| n.checked_mul(RECORD).and_then(|n| HEADER.checked_add(n)) == Some(bytes.len()));
     let solids = match binary {
         Some(count) => vec![(name.to_owned(), read_binary(bytes, count)?)],
         None if bytes.trim_ascii_start().starts_with(b"solid") => read_text(bytes, name)?,
@@ -38,7 +39,8 @@ pub(super) fn read(bytes: &[u8], name: &str) -> Result<Draft<'static>, String> {
 }
 
 fn read_binary(bytes: &[u8], count: usize) -> Result<Vec<[f32; 3]>, String> {
-    room_for(count.saturating_mul(3), count)?;
+    check_indices(0, count)?;
+    room_for(count * 3, count)?;
     let corner = |record: &[u8], at: usize| {
         [0, 4, 8].map(|i| {
             let at = 12 + at * 12 + i;
@@ -59,7 +61,6 @@ fn read_text(bytes: &[u8], name: &str) -> Result<Vec<Solid>, String> {
     let mut solids: Vec<Solid> = Vec::new();
     // Corners of the triangle being read.
     let mut open = Vec::new();
-    let mut total = 0;
     for line in bytes.split(|c| *c == b'\n') {
         let mut words = words(line);
         match words.next() {
@@ -80,11 +81,8 @@ fn read_text(bytes: &[u8], name: &str) -> Result<Vec<Solid>, String> {
                 let (Some((_, corners)), 3) = (solids.last_mut(), open.len()) else {
                     return Err("This STL file has a facet that is no triangle.".into());
                 };
+                check_indices(0, corners.len() / 3 + 1)?;
                 corners.append(&mut open);
-                total += 1;
-                if total > MOST {
-                    return Err(too_large());
-                }
             }
             _ => {}
         }

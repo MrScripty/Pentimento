@@ -7,7 +7,24 @@
 
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
+use bevy::window::WindowEvent;
 use pentimento_ipc::{KeyboardEvent, Modifiers};
+
+/// When focus is lost, Bevy can clear held keys without a release. The
+/// prefix is then ambiguous for text entry. A later focus gain in this
+/// same batch starts a new sequence with no inherited modifiers.
+/// Return the first usable event, or None for a continuous batch.
+pub(super) fn after_focus_loss(batch: &[&WindowEvent], window: Entity) -> Option<usize> {
+    let lost = batch.iter().rposition(|event| match event {
+        WindowEvent::KeyboardFocusLost(_) => true,
+        WindowEvent::WindowFocused(focus) => focus.window == window && !focus.focused,
+        _ => false,
+    })?;
+    let regained = batch[lost + 1..].iter().position(|event| {
+        matches!(event, WindowEvent::WindowFocused(focus) if focus.window == window && focus.focused)
+    });
+    Some(regained.map_or(batch.len(), |offset| lost + 2 + offset))
+}
 
 /// Reconstruct the state before this batch from Bevy's final pressed state,
 /// then advance it for each event. A complete Ctrl+A chord can fit in one frame.
@@ -24,19 +41,19 @@ pub(super) fn translate_keyboard_events(
         alt_graph_keys.reset_all();
         return Vec::new();
     }
-    let mut pressed = keyboard_state_before_batch(events, final_pressed);
+    let mut pressed = keyboard_state_before_batch(events.iter(), final_pressed);
     events
         .iter()
         .map(|event| translate_keyboard_event(event, &mut pressed, alt_graph_keys))
         .collect()
 }
 
-pub(super) fn keyboard_state_before_batch(
-    events: &[KeyboardInput],
+pub(super) fn keyboard_state_before_batch<'a>(
+    events: impl DoubleEndedIterator<Item = &'a KeyboardInput>,
     final_pressed: &ButtonInput<KeyCode>,
 ) -> ButtonInput<KeyCode> {
     let mut pressed = final_pressed.clone();
-    for event in events.iter().rev() {
+    for event in events.rev() {
         if event.state.is_pressed() {
             if !event.repeat {
                 pressed.release(event.key_code);
@@ -55,6 +72,26 @@ pub(super) fn translate_keyboard_event(
     pressed: &mut ButtonInput<KeyCode>,
     alt_graph_keys: &mut ButtonInput<KeyCode>,
 ) -> KeyboardEvent {
+    let modifiers = advance_modifiers(event, pressed, alt_graph_keys);
+    KeyboardEvent {
+        key: bevy_keycode_to_web_key(event.key_code),
+        code: format!("{:?}", event.key_code),
+        text: event
+            .state
+            .is_pressed()
+            .then(|| event.text.as_ref().map(ToString::to_string))
+            .flatten(),
+        pressed: event.state.is_pressed(),
+        modifiers,
+    }
+}
+
+/// The shortcut modifiers at this event, before any later releases.
+pub(super) fn advance_modifiers(
+    event: &KeyboardInput,
+    pressed: &mut ButtonInput<KeyCode>,
+    alt_graph_keys: &mut ButtonInput<KeyCode>,
+) -> Modifiers {
     if event.state.is_pressed() {
         pressed.press(event.key_code);
         if event.logical_key == Key::AltGraph {
@@ -68,17 +105,7 @@ pub(super) fn translate_keyboard_event(
     modifiers.alt_graph = alt_graph_keys
         .get_pressed()
         .any(|code| pressed.pressed(*code));
-    KeyboardEvent {
-        key: bevy_keycode_to_web_key(event.key_code),
-        code: format!("{:?}", event.key_code),
-        text: event
-            .state
-            .is_pressed()
-            .then(|| event.text.as_ref().map(ToString::to_string))
-            .flatten(),
-        pressed: event.state.is_pressed(),
-        modifiers,
-    }
+    modifiers
 }
 
 /// Build the current modifier state from Bevy's ButtonInput

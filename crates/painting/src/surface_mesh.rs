@@ -5,15 +5,19 @@
 //! query is in mesh-local space; callers supply the object's linear transform
 //! where a real-world distance matters.
 
+#[path = "ray_index.rs"]
+mod ray_index;
 use crate::weld::weld;
 use glam::{Mat3, Vec2, Vec3};
+pub use ray_index::{RayIndex, RayMesh};
 
 /// Marks an edge without a neighbouring triangle.
 pub const NO_FACE: u32 = u32::MAX;
 const LEAF_TRIANGLES: usize = 4;
 
 /// Which triangle sides a query accepts, matching the material's culling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FaceSides {
     #[default]
     Both,
@@ -77,8 +81,7 @@ pub struct SurfaceMesh {
     vertex_start: Vec<u32>,
     vertex_faces: Vec<u32>,
     boundary_vertex: Vec<bool>,
-    nodes: Vec<Node>,
-    order: Vec<u32>,
+    index: RayIndex,
 }
 
 impl SurfaceMesh {
@@ -190,7 +193,7 @@ impl SurfaceMesh {
             }
         }
 
-        let (nodes, order) = build_bvh(&positions, &triangles);
+        let index = RayIndex::mesh(&positions, &triangles);
         Self {
             positions,
             triangles,
@@ -200,8 +203,7 @@ impl SurfaceMesh {
             vertex_start,
             vertex_faces,
             boundary_vertex,
-            nodes,
-            order,
+            index,
         }
     }
 
@@ -263,7 +265,7 @@ impl SurfaceMesh {
         (mean, sine)
     }
     pub fn bounds(&self) -> (Vec3, Vec3) {
-        (self.nodes[0].min, self.nodes[0].max)
+        (self.index.nodes[0].min, self.index.nodes[0].max)
     }
     /// UV at a surface point, using that triangle's own corners.
     pub fn uv(&self, point: &SurfacePoint) -> Option<Vec2> {
@@ -281,64 +283,16 @@ impl SurfaceMesh {
         max_t: f32,
         sides: FaceSides,
     ) -> Option<SurfaceHit> {
-        if !origin.is_finite() || !direction.is_finite() || direction == Vec3::ZERO {
-            return None;
-        }
-        let inverse = direction.recip();
-        let mut best: Option<SurfaceHit> = None;
-        let mut limit = max_t;
-        let mut stack = [0u32; 64];
-        let mut len = 1;
-        let enter = |index: u32, limit: f32| {
-            let node = &self.nodes[index as usize];
-            ray_box(node.min, node.max, origin, inverse, limit)
-        };
-        enter(0, limit)?;
-        while len > 0 {
-            len -= 1;
-            let index = stack[len];
-            let node = &self.nodes[index as usize];
-            if node.count > 0 {
-                let range = node.start as usize..(node.start + node.count) as usize;
-                for &face in &self.order[range] {
-                    if let Some((t, barycentric)) =
-                        ray_triangle(origin, direction, self.face_positions(face), sides)
-                        && t < limit
-                    {
-                        limit = t;
-                        best = Some(SurfaceHit {
-                            t,
-                            point: self.point(face, barycentric),
-                        });
-                    }
-                }
-                continue;
-            }
-            let (left, right) = (index + 1, node.start);
-            let a = enter(left, limit);
-            let b = enter(right, limit);
-            // Visit the nearer child first so the farther one is usually culled.
-            let (near, far) = match (a, b) {
-                (Some(a), Some(b)) if a <= b => (Some(left), Some(right)),
-                (Some(_), Some(_)) => (Some(right), Some(left)),
-                (Some(_), None) => (Some(left), None),
-                (None, Some(_)) => (Some(right), None),
-                (None, None) => (None, None),
-            };
-            for child in [far, near].into_iter().flatten() {
-                if len < stack.len() {
-                    stack[len] = child;
-                    len += 1;
-                }
-            }
-        }
-        best
+        self.index
+            .triangles(origin, direction, max_t, sides, |face| {
+                self.face_positions(face)
+            })
     }
 
     /// The boxes that rays pass through and the corners of the triangles in them, as
     /// [`Tree`](crate::procedural::measure::Tree) describes them.
     pub(crate) fn tree(&self) -> (Vec<[u32; 8]>, Vec<[f32; 4]>) {
-        let boxes = self.nodes.iter().map(|n| {
+        let boxes = self.index.nodes.iter().map(|n| {
             let ([a, b, c], [d, e, f]) = (n.min.to_array(), n.max.to_array());
             let bits = f32::to_bits;
             let (start, count) = (n.start, n.count);
@@ -353,7 +307,7 @@ impl SurfaceMesh {
                 count,
             ]
         });
-        let corners = self.order.iter().flat_map(|face| {
+        let corners = self.index.order.iter().flat_map(|face| {
             let corners = self.face_positions(*face);
             corners.map(|p| p.extend(0.0).to_array())
         });
@@ -381,14 +335,14 @@ impl SurfaceMesh {
         let mut best = None;
         let mut stack = vec![0u32];
         while let Some(index) = stack.pop() {
-            let node = &self.nodes[index as usize];
+            let node = &self.index.nodes[index as usize];
             if box_distance_squared(node, target) * scale * scale > limit {
                 continue;
             }
             if node.count == 0 {
                 let (left, right) = (index + 1, node.start);
-                let a = box_distance_squared(&self.nodes[left as usize], target);
-                let b = box_distance_squared(&self.nodes[right as usize], target);
+                let a = box_distance_squared(&self.index.nodes[left as usize], target);
+                let b = box_distance_squared(&self.index.nodes[right as usize], target);
                 if a <= b {
                     stack.extend([right, left]);
                 } else {
@@ -396,7 +350,8 @@ impl SurfaceMesh {
                 }
                 continue;
             }
-            for &face in &self.order[node.start as usize..(node.start + node.count) as usize] {
+            for &face in &self.index.order[node.start as usize..(node.start + node.count) as usize]
+            {
                 let corners = self.face_positions(face).map(|p| linear * (p - target));
                 let barycentric = closest_to_origin(corners);
                 let p = corners[0] * barycentric.x
@@ -422,7 +377,7 @@ impl SurfaceMesh {
         };
         let mut stack = vec![0u32];
         while let Some(index) = stack.pop() {
-            let node = &self.nodes[index as usize];
+            let node = &self.index.nodes[index as usize];
             if box_distance_squared(node, center) > limit {
                 continue;
             }
@@ -430,7 +385,7 @@ impl SurfaceMesh {
                 stack.extend([index + 1, node.start]);
             } else {
                 out.extend_from_slice(
-                    &self.order[node.start as usize..(node.start + node.count) as usize],
+                    &self.index.order[node.start as usize..(node.start + node.count) as usize],
                 );
             }
         }
@@ -516,98 +471,6 @@ fn adjacency(triangles: &[[u32; 3]]) -> Vec<[u32; 3]> {
         }
     }
     neighbors
-}
-
-/// Smallest part of the tree worth a thread of its own.
-const PARALLEL_TRIANGLES: usize = 1 << 15;
-
-fn build_bvh(positions: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Node>, Vec<u32>) {
-    let centers: Vec<Vec3> = triangles
-        .iter()
-        .map(|t| {
-            let p = t.map(|v| positions[v as usize]);
-            (p[0].min(p[1]).min(p[2]) + p[0].max(p[1]).max(p[2])) * 0.5
-        })
-        .collect();
-    let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
-    let mut nodes = Vec::with_capacity(triangles.len());
-    // Up to eight threads.
-    let shape = (positions, triangles, &centers[..]);
-    build_node(shape, &mut order, 0, &mut nodes, 3);
-    nodes.shrink_to_fit();
-    (nodes, order)
-}
-
-/// Corners, triangles and the centers of their boxes.
-type Shape<'a> = (&'a [Vec3], &'a [[u32; 3]], &'a [Vec3]);
-
-fn build_node(shape: Shape, order: &mut [u32], offset: usize, nodes: &mut Vec<Node>, splits: u32) {
-    let (positions, triangles, centers) = shape;
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    let mut center_min = min;
-    let mut center_max = max;
-    for &f in order.iter() {
-        for v in triangles[f as usize] {
-            min = min.min(positions[v as usize]);
-            max = max.max(positions[v as usize]);
-        }
-        center_min = center_min.min(centers[f as usize]);
-        center_max = center_max.max(centers[f as usize]);
-    }
-    let index = nodes.len();
-    nodes.push(Node {
-        min,
-        max,
-        start: offset as u32,
-        count: order.len() as u32,
-    });
-    if order.len() <= LEAF_TRIANGLES {
-        return;
-    }
-    // Median splits bound the depth at log2(n), so traversal stacks are fixed.
-    let extent = center_max - center_min;
-    let axis = if extent.x >= extent.y && extent.x >= extent.z {
-        0
-    } else if extent.y >= extent.z {
-        1
-    } else {
-        2
-    };
-    let middle = order.len() / 2;
-    order.select_nth_unstable_by(middle, |&a, &b| {
-        centers[a as usize][axis].total_cmp(&centers[b as usize][axis])
-    });
-    let order_len = order.len();
-    let (left, right) = order.split_at_mut(middle);
-    nodes[index].count = 0;
-    if splits == 0 || order_len < PARALLEL_TRIANGLES {
-        build_node(shape, left, offset, nodes, 0);
-        nodes[index].start = nodes.len() as u32;
-        build_node(shape, right, offset + middle, nodes, 0);
-        return;
-    }
-    let half = |order, offset| {
-        let mut nodes = Vec::new();
-        build_node(shape, order, offset, &mut nodes, splits - 1);
-        nodes
-    };
-    let (left, right) = std::thread::scope(|scope| {
-        let left = scope.spawn(|| half(left, offset));
-        let right = half(right, offset + middle);
-        (left.join().expect("tree worker panicked"), right)
-    });
-    for (part, side) in [left, right].into_iter().enumerate() {
-        let base = nodes.len() as u32;
-        if part == 1 {
-            nodes[index].start = base;
-        }
-        // Inner nodes name their second child by its place in the list.
-        nodes.extend(side.into_iter().map(|mut node| {
-            node.start += if node.count == 0 { base } else { 0 };
-            node
-        }));
-    }
 }
 
 /// Where a ray enters a box, if it does before `max_t`.
@@ -992,31 +855,15 @@ mod tests {
         let triangles: Vec<[u32; 3]> = remap.as_chunks::<3>().0.to_vec();
         assert_eq!(adjacency(&triangles), adjacency_reference(&triangles));
 
-        assert!(triangles.len() > PARALLEL_TRIANGLES);
-        let (nodes, order) = build_bvh(&positions, &triangles);
-        let centers: Vec<Vec3> = triangles
-            .iter()
-            .map(|t| {
-                let p = t.map(|v| positions[v as usize]);
-                (p[0].min(p[1]).min(p[2]) + p[0].max(p[1]).max(p[2])) * 0.5
-            })
-            .collect();
-        let (mut single, mut single_order) =
-            (Vec::new(), (0..triangles.len() as u32).collect::<Vec<_>>());
-        build_node(
-            (&positions, &triangles, &centers),
-            &mut single_order,
-            0,
-            &mut single,
-            0,
-        );
-        assert_eq!(order, single_order);
+        let index = RayIndex::mesh(&positions, &triangles);
+        let single = RayIndex::serial(&positions, &triangles);
+        assert_eq!(index.order, single.order);
         let plain = |nodes: &[Node]| -> Vec<_> {
             nodes
                 .iter()
                 .map(|n| (n.min, n.max, n.start, n.count))
                 .collect()
         };
-        assert_eq!(plain(&nodes), plain(&single));
+        assert_eq!(plain(&index.nodes), plain(&single.nodes));
     }
 }

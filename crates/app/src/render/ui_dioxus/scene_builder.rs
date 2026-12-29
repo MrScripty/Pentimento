@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 use bevy::render::render_resource::Extent3d;
-use pentimento_dioxus_ui::{BlitzDocument, UiEvent};
+use pentimento_dioxus_ui::UiEvent;
 use pentimento_scene::OutboundUiMessages;
 
 use super::event_bridge::{BlitzDocumentResource, DioxusEventReceiver};
@@ -69,76 +69,34 @@ pub fn build_ui_scene(world: &mut World) {
         }
     }
 
-    // Get a raw pointer to the document for painting
-    // SAFETY: We only hold an immutable reference to the document while mutating the scene buffer.
-    // The document and scene buffer are independent resources with no aliasing.
-    let doc_ptr = {
-        let Some(doc_resource) = world.get_non_send::<BlitzDocumentResource>() else {
-            return;
-        };
-        &doc_resource.document as *const BlitzDocument
-    };
-
-    let Some(mut scene_buffer) = world.get_resource_mut::<VelloSceneBuffer>() else {
-        return;
-    };
-
-    // SAFETY: doc_ptr points to valid data that outlives this scope.
-    // BlitzDocument::paint_to_scene only requires &self (immutable).
-    unsafe {
-        (*doc_ptr).paint_to_scene(&mut scene_buffer.scene);
-    }
+    world.resource_scope(|world, mut buffer: Mut<VelloSceneBuffer>| {
+        if let Some(resource) = world.get_non_send::<BlitzDocumentResource>() {
+            resource.document.paint_to_scene(&mut buffer.scene);
+        }
+    });
 }
 
 /// Handle window resize - update texture, UI state, and BlitzDocument.
 /// This is an exclusive system because BlitzDocumentResource is NonSend.
 pub fn handle_window_resize(world: &mut World) {
-    // Check if window changed
-    // Use LOGICAL dimensions to match initial setup and mouse coordinates
-    let (width, height, _changed) = {
-        let mut query = world.query_filtered::<&Window, Changed<Window>>();
-        match query.iter(world).next() {
-            Some(window) => (
-                window.resolution.width() as u32,  // logical width
-                window.resolution.height() as u32, // logical height
-                true,
-            ),
-            None => return,
-        }
+    let mut query = world.query_filtered::<&Window, Changed<Window>>();
+    let Some(window) = query.iter(world).next() else {
+        return;
     };
-
-    if width == 0 || height == 0 {
+    let viewport = DioxusUiState::from(window);
+    let DioxusUiState {
+        width,
+        height,
+        scale,
+    } = viewport;
+    if width == 0 || height == 0 || world.get_resource::<DioxusUiState>() == Some(&viewport) {
         return;
     }
-
-    // Check if size actually changed
-    let current_size = {
-        world
-            .get_resource::<DioxusUiState>()
-            .map(|s| (s.width, s.height))
+    let Some(mut doc) = world.get_non_send_mut::<BlitzDocumentResource>() else {
+        return;
     };
-
-    if let Some((cur_w, cur_h)) = current_size {
-        if cur_w == width && cur_h == height {
-            return;
-        }
-    }
-
-    info!(
-        "Window resized to {}x{} logical, updating UI texture",
-        width, height
-    );
-
-    // Update UI state
-    if let Some(mut ui_state) = world.get_resource_mut::<DioxusUiState>() {
-        ui_state.width = width;
-        ui_state.height = height;
-    }
-
-    // Resize the BlitzDocument
-    if let Some(mut doc_resource) = world.get_non_send_mut::<BlitzDocumentResource>() {
-        doc_resource.document.resize(width, height);
-    }
+    doc.document.set_viewport(width, height, f64::from(scale));
+    world.insert_resource(viewport);
 
     // Resize the Bevy Image asset
     let handle = world

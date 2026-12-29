@@ -11,80 +11,21 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
-/// Numbers of four bytes that are packed together. Every block is a job for one thread.
-const BLOCK: usize = 1 << 18;
-/// Bytes of a number. All planes are made of these, one or several to a texel.
-const LANES: usize = 4;
+use crate::block_codec::{StoredBlock, block_size};
+use crate::pixel_codec;
+use std::borrow::Cow;
 
-#[cfg(not(target_arch = "wasm32"))]
-mod codec {
-    /// The lowest effort. Higher ones take much longer and save little.
-    const EFFORT: i32 = 1;
+/// Small arrays stay open. Larger planes use the project's 1 MiB blocks.
+pub const PACK_FROM_BYTES: usize = 1 << 18;
 
-    pub(super) fn squeeze(bytes: &[u8]) -> Option<Vec<u8>> {
-        zstd::bulk::compress(bytes, EFFORT).ok()
-    }
-    pub(super) fn expand(small: &[u8], count: usize) -> Vec<u8> {
-        zstd::bulk::decompress(small, count).expect("a block that was packed here can be read")
-    }
-}
-/// The browser build goes without the compressor, so its blocks stay as they are.
-#[cfg(target_arch = "wasm32")]
-mod codec {
-    pub(super) fn squeeze(_: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-    pub(super) fn expand(small: &[u8], _: usize) -> Vec<u8> {
-        small.to_vec()
-    }
+fn per_block<T>() -> usize {
+    let stride = size_of::<T>().max(1);
+    block_size(stride) / stride
 }
 
-/// The numbers of a plane without most of their size.
 enum Packed<T> {
-    /// The same everywhere, which most planes without paint are.
     Even(T),
-    /// Compressed blocks. One that would not get smaller stays as it is.
-    Blocks(Vec<Block>),
-}
-
-enum Block {
-    Small(Vec<u8>),
-    Plain(Vec<u8>),
-}
-
-impl Block {
-    fn pack(numbers: &[[u8; LANES]]) -> Self {
-        // Neighbours share their high bytes, so those go together.
-        let mut lanes = vec![0; numbers.len() * LANES];
-        for (lane, out) in lanes.chunks_exact_mut(numbers.len()).enumerate() {
-            for (out, number) in out.iter_mut().zip(numbers) {
-                *out = number[lane];
-            }
-        }
-        match codec::squeeze(&lanes) {
-            Some(mut small) if small.len() < lanes.len() => {
-                small.shrink_to_fit();
-                Self::Small(small)
-            }
-            _ => Self::Plain(lanes),
-        }
-    }
-    fn unpack(&self, numbers: &mut [[u8; LANES]]) {
-        let lanes = match self {
-            Self::Small(small) => &codec::expand(small, numbers.len() * LANES),
-            Self::Plain(lanes) => lanes,
-        };
-        for (lane, input) in lanes.chunks_exact(numbers.len()).enumerate() {
-            for (number, input) in numbers.iter_mut().zip(input) {
-                number[lane] = *input;
-            }
-        }
-    }
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Small(bytes) | Self::Plain(bytes) => bytes.len(),
-        }
-    }
+    Blocks(Vec<StoredBlock>),
 }
 
 impl<T: Pod + Send + Sync> Packed<T> {
@@ -95,28 +36,58 @@ impl<T: Pod + Send + Sync> Packed<T> {
                 return Self::Even(values[0]);
             }
         }
-        let numbers: &[[u8; LANES]] = bytemuck::cast_slice(values);
-        let threads = threads::for_layers(numbers.len(), BLOCK);
-        let blocks = threads::in_order(threads, numbers.len().div_ceil(BLOCK), |i| {
-            Block::pack(&numbers[i * BLOCK..numbers.len().min((i + 1) * BLOCK)])
-        });
-        Self::Blocks(blocks)
+        let size = per_block::<T>();
+        let threads = threads::for_layers(values.len(), size);
+        Self::Blocks(threads::in_order(
+            threads,
+            values.len().div_ceil(size),
+            |i| {
+                let part = &values[i * size..values.len().min((i + 1) * size)];
+                StoredBlock::pack(bytemuck::cast_slice(part), size_of::<T>())
+            },
+        ))
     }
+
     fn unpack(&self, count: usize) -> Vec<T> {
         let blocks = match self {
             Self::Even(value) => return vec![*value; count],
             Self::Blocks(blocks) => blocks,
         };
         let mut values = vec![T::zeroed(); count];
-        let numbers: &mut [[u8; LANES]] = bytemuck::cast_slice_mut(&mut values);
-        let threads = threads::for_layers(numbers.len(), BLOCK);
-        threads::in_bands(threads, numbers, BLOCK, |i, band| blocks[i].unpack(band));
+        let size = per_block::<T>();
+        let threads = threads::for_layers(count, size);
+        threads::in_bands(threads, &mut values, size, |i, band| {
+            assert!(
+                blocks[i].unpack(bytemuck::cast_slice_mut(band)),
+                "validated paint block"
+            );
+        });
         values
     }
+
+    fn stored(&self, count: usize) -> Cow<'_, [StoredBlock]> {
+        let value = match self {
+            Self::Blocks(blocks) => return Cow::Borrowed(blocks),
+            Self::Even(value) => *value,
+        };
+        // Compress only one whole block and, if needed, the short tail.
+        let size = per_block::<T>();
+        let fill = |n| StoredBlock::pack(bytemuck::cast_slice(&vec![value; n]), size_of::<T>());
+        let mut blocks = if count >= size {
+            vec![fill(size); count / size]
+        } else {
+            Vec::new()
+        };
+        if !count.is_multiple_of(size) {
+            blocks.push(fill(count % size));
+        }
+        Cow::Owned(blocks)
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Self::Even(_) => size_of::<T>(),
-            Self::Blocks(blocks) => blocks.iter().map(Block::bytes).sum(),
+            Self::Blocks(blocks) => blocks.iter().map(StoredBlock::held).sum(),
         }
     }
 }
@@ -172,8 +143,8 @@ impl<T: Pod + Send + Sync> Plane<T> {
     }
     /// Whether every part of the plane passes. This leaves nothing open either.
     pub fn all(&self, valid: impl Fn(&[T]) -> bool + Sync) -> bool {
-        let share = BLOCK * LANES / size_of::<T>().max(1);
-        let threads = threads::for_layers(self.count * size_of::<T>() / LANES, BLOCK);
+        let share = per_block::<T>();
+        let threads = threads::for_layers(self.count, share);
         let every = |valid: &(dyn Fn(usize) -> bool + Sync)| {
             let found = threads::in_order(threads, self.count.div_ceil(share), valid);
             found.into_iter().all(|valid| valid)
@@ -183,8 +154,7 @@ impl<T: Pod + Send + Sync> Plane<T> {
             (None, Some(Packed::Even(value))) => self.count == 0 || valid(&[*value]),
             (None, Some(Packed::Blocks(blocks))) => every(&|i| {
                 let mut part = vec![T::zeroed(); share.min(self.count - i * share)];
-                blocks[i].unpack(bytemuck::cast_slice_mut(&mut part));
-                valid(&part)
+                blocks[i].unpack(bytemuck::cast_slice_mut(&mut part)) && valid(&part)
             }),
             _ => {
                 let values: &[T] = self;
@@ -203,7 +173,7 @@ impl<T: Pod + Send + Sync> Plane<T> {
     /// a copy of the plane.
     pub fn pack(&self) {
         // A plane of bytes may have a length that does not divide.
-        let divides = (self.count * size_of::<T>()).is_multiple_of(LANES);
+        let divides = size_of::<T>() > 0 && (self.count * size_of::<T>()).is_multiple_of(4);
         if let Some(open) = self.forms.open.get().filter(|_| divides) {
             let pack = || Arc::new(Packed::pack(open));
             self.forms.packed.get_or_init(pack);
@@ -244,6 +214,15 @@ impl<T: Pod + Send + Sync> Plane<T> {
     pub fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.forms, &other.forms)
     }
+    /// Decode a resting layer directly into the new owner's storage. An undo
+    /// snapshot or background save may share the original packed bytes.
+    fn owned_copy(&self) -> Vec<T> {
+        match (self.forms.open.get(), self.forms.packed.get()) {
+            (Some(values), _) => values.clone(),
+            (None, Some(packed)) => packed.unpack(self.count),
+            (None, None) => Vec::new(),
+        }
+    }
     /// The numbers without the plane. They are copied if others share them.
     pub fn into_vec(self) -> Vec<T> {
         match Arc::try_unwrap(self.forms) {
@@ -254,7 +233,7 @@ impl<T: Pod + Send + Sync> Plane<T> {
             },
             Err(forms) => {
                 let count = self.count;
-                Self { count, forms }.peek(<[T]>::to_vec)
+                Self { count, forms }.owned_copy()
             }
         }
     }
@@ -301,7 +280,7 @@ impl<T: Pod + Send + Sync> DerefMut for Plane<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         if Arc::get_mut(&mut self.forms).is_none() {
             // The copy goes straight to where it is changed.
-            let open = self.peek(<[T]>::to_vec);
+            let open = self.owned_copy();
             *self = Self::of(Some(open), None, self.count);
         } else if !self.is_open() {
             let _: &[T] = self;
@@ -367,7 +346,15 @@ impl<T: Pod + Send + Sync + PartialEq> PartialEq<Plane<T>> for Vec<T> {
 /// In files, a plane is an array like any other; see [`crate::pixel_codec`].
 impl<T: Pod + Send + Sync + Serialize> Serialize for Plane<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.peek(|values| crate::pixel_codec::serialize(values, serializer))
+        let stride = size_of::<T>();
+        if stride > 0
+            && self.count.saturating_mul(stride) >= PACK_FROM_BYTES
+            && let Some(packed) = self.forms.packed.get()
+            && let Some(blob) = pixel_codec::store_blocks(stride, || packed.stored(self.count))
+        {
+            return serializer.collect_map([("blob", blob.map_err(serde::ser::Error::custom)?)]);
+        }
+        self.peek(|values| pixel_codec::serialize(values, serializer))
     }
 }
 
@@ -375,12 +362,49 @@ impl<T: Pod + Send + Sync + Serialize> Serialize for Plane<T> {
 /// at together.
 impl<'de, T: Pod + Send + Sync + Deserialize<'de>> Deserialize<'de> for Plane<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut plane = Self::from(crate::pixel_codec::deserialize::<T, D>(deserializer)?);
-        if plane.len() * size_of::<T>() >= BLOCK {
-            plane.pack();
-            plane.rest();
+        match pixel_codec::decode_array(deserializer, true)? {
+            pixel_codec::Array::Values(values) => {
+                let mut plane = Self::from(values);
+                if plane.len() * size_of::<T>() >= PACK_FROM_BYTES {
+                    plane.pack();
+                    plane.rest();
+                }
+                Ok(plane)
+            }
+            pixel_codec::Array::Packed(blocks) => {
+                let stride = size_of::<T>();
+                let mut count = 0usize;
+                for (i, block) in blocks.iter().enumerate() {
+                    if block.stride() != stride
+                        || i + 1 < blocks.len() && block.byte_len() != block_size(stride)
+                    {
+                        return Err(serde::de::Error::custom("wrong paint block size"));
+                    }
+                    count = count
+                        .checked_add(block.byte_len())
+                        .filter(|v| *v <= isize::MAX as usize)
+                        .ok_or_else(|| {
+                            serde::de::Error::custom("paint layer exceeds address space")
+                        })?;
+                }
+                if stride == 0 || count == 0 {
+                    return Err(serde::de::Error::custom("empty packed plane"));
+                }
+                if let Some(value) = blocks[0].uniform()
+                    && blocks.iter().all(|b| b.uniform() == Some(value))
+                {
+                    return Ok(Self::even(
+                        bytemuck::pod_read_unaligned(value),
+                        count / stride,
+                    ));
+                }
+                Ok(Self::of(
+                    None,
+                    Some(Arc::new(Packed::Blocks(blocks))),
+                    count / stride,
+                ))
+            }
         }
-        Ok(plane)
     }
 }
 
@@ -397,7 +421,7 @@ mod tests {
     /// More than two blocks, with some numbers that do not compress.
     fn varied() -> Vec<[f32; 4]> {
         let mut bits = 1u32;
-        (0..BLOCK * 5 / 8)
+        (0..per_block::<[f32; 4]>() * 5 / 2)
             .map(|i| {
                 bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let rough = f32::from_bits(bits >> 2);
@@ -445,6 +469,23 @@ mod tests {
         let copy = plane.apart();
         assert!(bits(&copy) == bits(&values));
         assert!(copy.is_open() && !plane.is_open());
+    }
+
+    #[test]
+    fn editing_or_taking_a_shared_resting_plane_leaves_the_snapshot_closed() {
+        let mut paint = Plane::from(varied());
+        paint.pack();
+        assert!(paint.rest());
+        let saved = paint.clone();
+        let bytes = saved.held();
+        let original = paint.clone().into_vec();
+        assert!(!saved.is_open());
+        paint[7] = [0.75; 4];
+        assert!(paint.is_open());
+        assert!(!saved.is_open());
+        assert_eq!(saved.held(), bytes);
+        assert!(saved.peek(|snapshot| bits(snapshot) == bits(&original)));
+        assert_eq!(paint[7], [0.75; 4]);
     }
 
     #[test]

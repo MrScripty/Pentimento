@@ -5,10 +5,12 @@
 //! gizmos still render on top. Shadows and AO are disabled while active
 //! since the lit scene output is overwritten.
 
+#[cfg(all(target_arch = "wasm32", feature = "atmosphere"))]
+mod web;
+
 use bevy::asset::embedded_asset;
 use bevy::camera::primitives::Aabb;
 use bevy::core_pipeline::FullscreenShader;
-use bevy::core_pipeline::prepass::DepthPrepass;
 use bevy::core_pipeline::{Core3dSystems, schedule::Core3d, tonemapping::tonemapping};
 use bevy::prelude::*;
 use bevy::render::{
@@ -20,14 +22,16 @@ use bevy::render::{
         BufferBindingType, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId,
         ColorTargetState, ColorWrites, FragmentState, MultisampleState, Operations, PipelineCache,
         PrimitiveState, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
-        ShaderStages, ShaderType, SpecializedRenderPipeline, SpecializedRenderPipelines,
-        TextureFormat, TextureSampleType, TextureViewDimension, VertexState,
+        Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
+        SpecializedRenderPipeline, SpecializedRenderPipelines, TextureFormat, TextureSampleType,
+        TextureUsages, TextureViewDimension, VertexState,
     },
     renderer::{RenderAdapterInfo, RenderContext, RenderDevice, ViewQuery},
-    view::ViewTarget,
+    view::{ViewDepthStencilTexture, ViewTarget},
 };
 use bevy::shader::Shader;
 
+#[cfg(test)]
 use crate::ambient_occlusion::SceneAmbientOcclusion;
 use crate::camera::MainCamera;
 use crate::lighting::SunLight;
@@ -35,6 +39,27 @@ use crate::lighting::SunLight;
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
+
+/// WebGL lacks the compute passes and multisampled prepass used by the
+/// desktop lens and lighting. Both projections use the same depth attachment.
+/// Zero values bypass this pass entirely on other backends.
+#[derive(Resource, Clone, Copy, Default, PartialEq, ShaderType, ExtractResource)]
+#[extract_app(bevy::render::RenderApp)]
+struct DepthEffects {
+    camera: Vec4,
+    lens: Vec4,
+    extinction: Vec4,
+    haze: Vec4,
+    toward: Vec4,
+    beam: Vec4,
+    dust: Vec4,
+}
+
+impl DepthEffects {
+    fn active(&self) -> bool {
+        self.camera.z > 0. || self.lens.y > 0. || self.extinction.x > 0.
+    }
+}
 
 /// Render schedule set for the depth view pass.
 #[derive(Debug, Hash, PartialEq, Eq, Clone, SystemSet)]
@@ -53,8 +78,6 @@ pub struct DepthViewSettings {
     pub enabled: bool,
     /// Cached previous shadow state so we can restore on toggle-off.
     shadows_were_enabled: bool,
-    /// Cached previous AO state.
-    ao_was_enabled: bool,
 }
 
 impl Default for DepthViewSettings {
@@ -62,7 +85,6 @@ impl Default for DepthViewSettings {
         Self {
             enabled: false,
             shadows_were_enabled: true,
-            ao_was_enabled: false,
         }
     }
 }
@@ -85,13 +107,9 @@ impl Default for DepthViewCapability {
 impl DepthViewCapability {
     fn for_backend(backend: Option<wgpu::Backend>) -> Self {
         match backend {
-            Some(wgpu::Backend::Gl) => Self {
-                unavailable_reason: Some(
-                    "Depth view is unavailable with the current OpenGL/WebGL renderer".into(),
-                ),
-            },
             Some(
-                wgpu::Backend::Vulkan
+                wgpu::Backend::Gl
+                | wgpu::Backend::Vulkan
                 | wgpu::Backend::Metal
                 | wgpu::Backend::Dx12
                 | wgpu::Backend::BrowserWebGpu,
@@ -171,6 +189,10 @@ impl Plugin for DepthViewPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/depth_view.wesl");
 
+        #[cfg(all(target_arch = "wasm32", feature = "atmosphere"))]
+        app.init_resource::<DepthEffects>()
+            .add_plugins(ExtractResourcePlugin::<DepthEffects>::default())
+            .add_systems(Last, web::camera_effects.before(sync_depth_access));
         app.init_resource::<DepthViewSettings>();
         app.init_resource::<DepthViewCapability>();
         app.add_systems(Startup, announce_depth_view);
@@ -193,7 +215,19 @@ impl Plugin for DepthViewPlugin {
             render_depth_view
                 .in_set(Core3dSystems::PostProcess)
                 .in_set(DepthViewLabel)
-                .after(tonemapping),
+                .after(tonemapping)
+                .run_if(show_depth),
+        );
+        // Blur and scattering belong in scene-linear light. A depth image
+        // bypasses them, and is displayed after tone mapping instead.
+        #[cfg(all(target_arch = "wasm32", feature = "atmosphere"))]
+        render_app.add_systems(
+            Core3d,
+            render_depth_view
+                .in_set(Core3dSystems::PostProcess)
+                .after(bevy::post_process::bloom::bloom)
+                .before(tonemapping)
+                .run_if(not(show_depth)),
         );
 
         info!("DepthViewPlugin: per-view render system registered");
@@ -213,16 +247,12 @@ impl Plugin for DepthViewPlugin {
         if !supported {
             return;
         }
-        // Main-world systems that toggle DepthPrepass, disable costly effects,
-        // and compute scene depth bounds for gradient normalization.
         app.add_systems(
             Update,
-            (
-                compute_scene_depth_bounds,
-                sync_depth_prepass,
-                toggle_expensive_features,
-            ),
+            (compute_scene_depth_bounds, toggle_expensive_features),
         );
+        // The final camera state owns the sample count, after AO and lighting.
+        app.add_systems(Last, sync_depth_access);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -242,34 +272,62 @@ impl Plugin for DepthViewPlugin {
 // Main-world systems
 // ---------------------------------------------------------------------------
 
-/// Add or remove `DepthPrepass` on the main camera so Bevy generates a
-/// sampleable depth texture only when we need it.
-fn sync_depth_prepass(
+/// Depth is sampled after the opaque pass. WebGL cannot copy the depth
+/// prepass or bind a multisampled attachment as a texture. Use the actual
+/// camera attachment with one sample, and return it exactly as we found it.
+#[derive(Component)]
+struct DepthAccess {
+    original: TextureUsages,
+    msaa: Msaa,
+}
+
+fn show_depth(settings: Option<Res<DepthViewSettings>>) -> bool {
+    settings.is_some_and(|s| s.enabled)
+}
+
+fn sync_depth_access(
     mut commands: Commands,
+    effects: Option<Res<DepthEffects>>,
     settings: Res<DepthViewSettings>,
-    camera_query: Query<Entity, With<MainCamera>>,
-    prepass_query: Query<Entity, (With<MainCamera>, With<DepthPrepass>)>,
+    mut cameras: Query<
+        (
+            Entity,
+            &mut Camera3d,
+            &mut Msaa,
+            Option<&DepthAccess>,
+            Has<bevy::pbr::ScreenSpaceAmbientOcclusion>,
+        ),
+        With<DepthViewCamera>,
+    >,
 ) {
-    if !settings.is_changed() {
-        return;
-    }
-    for entity in camera_query.iter() {
-        if settings.enabled {
-            if !prepass_query.contains(entity) {
-                commands.entity(entity).insert(DepthPrepass);
+    for (entity, mut camera, mut msaa, access, ssao) in &mut cameras {
+        let usage = TextureUsages::from(camera.depth_texture_usages);
+        if settings.enabled || effects.as_ref().is_some_and(|e| e.active()) {
+            if access.is_none() {
+                commands.entity(entity).insert(DepthAccess {
+                    original: usage,
+                    msaa: *msaa,
+                });
             }
-        } else if prepass_query.contains(entity) {
-            commands.entity(entity).remove::<DepthPrepass>();
+            if !usage.contains(TextureUsages::TEXTURE_BINDING) {
+                camera.depth_texture_usages = (usage | TextureUsages::TEXTURE_BINDING).into();
+            }
+            msaa.set_if_neq(Msaa::Off);
+        } else if let Some(saved) = access {
+            camera.depth_texture_usages = saved.original.into();
+            // SSAO can also be turned on while the depth image is shown.
+            // Bevy rejects a multisampled camera with an active SSAO pass.
+            msaa.set_if_neq(if ssao { Msaa::Off } else { saved.msaa });
+            commands.entity(entity).remove::<DepthAccess>();
         }
     }
 }
 
-/// Disable shadows and AO while depth view is active (their output is
-/// overwritten anyway). Restores previous state when toggled off.
+/// Disable sun shadows while the view hides them. AO reads the view
+/// toggle directly, so the project's saved lighting settings stay intact.
 fn toggle_expensive_features(
     mut settings: ResMut<DepthViewSettings>,
     mut sun_query: Query<&mut DirectionalLight, With<SunLight>>,
-    mut ao_resource: ResMut<SceneAmbientOcclusion>,
 ) {
     if !settings.is_changed() {
         return;
@@ -280,23 +338,14 @@ fn toggle_expensive_features(
         for light in sun_query.iter() {
             settings.shadows_were_enabled = light.shadow_maps_enabled;
         }
-        settings.ao_was_enabled = ao_resource.settings.enabled;
 
         for mut light in sun_query.iter_mut() {
             light.shadow_maps_enabled = false;
-        }
-        if ao_resource.settings.enabled {
-            ao_resource.settings.enabled = false;
-            ao_resource.dirty = true;
         }
     } else {
         // Restore previous state.
         for mut light in sun_query.iter_mut() {
             light.shadow_maps_enabled = settings.shadows_were_enabled;
-        }
-        if settings.ao_was_enabled {
-            ao_resource.settings.enabled = true;
-            ao_resource.dirty = true;
         }
     }
 }
@@ -394,7 +443,8 @@ pub struct DepthViewUniform {
     pub scene_near: f32,
     /// Farthest scene depth in view-space units (for gradient normalization).
     pub scene_far: f32,
-    pub _padding0: f32,
+    depth_only: u32,
+    effects: DepthEffects,
 }
 
 fn render_depth_view(
@@ -406,18 +456,14 @@ fn render_depth_view(
         ),
         With<DepthViewCamera>,
     >,
-    settings: Option<Res<DepthViewSettings>>,
     pipeline: Option<Res<DepthViewPipeline>>,
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
     mut render_context: RenderContext,
 ) {
-    let (Some(settings), Some(pipeline)) = (settings, pipeline) else {
+    let Some(pipeline) = pipeline else {
         return;
     };
-    if !settings.enabled {
-        return;
-    }
     let (target, prepared_pipeline, prepared) = view.into_inner();
     let (Some(prepared_pipeline), Some(prepared)) = (prepared_pipeline, prepared) else {
         return;
@@ -436,6 +482,8 @@ fn render_depth_view(
         &BindGroupEntries::sequential((
             prepared.uniform_buffer.as_entire_binding(),
             &prepared.depth_texture_view,
+            &pipeline.nearest,
+            post_process.source,
         )),
     );
     let mut render_pass =
@@ -468,12 +516,15 @@ pub struct DepthViewPipeline {
     pub layout: BindGroupLayoutDescriptor,
     shader: Handle<Shader>,
     vertex: VertexState,
+    nearest: Sampler,
 }
 
 impl FromWorld for DepthViewPipeline {
     fn from_world(world: &mut World) -> Self {
         // @binding(0) — uniform buffer
-        // @binding(1) — depth texture (texture_depth_multisampled_2d when MSAA active)
+        // A depth32float view also permits unfilterable float access.
+        // Bind a nearest sampler explicitly. The GL texture's default filters
+        // can make an unfilterable depth attachment return only zeroes.
         let entries_vec = vec![
             BindGroupLayoutEntry {
                 binding: 0,
@@ -489,9 +540,25 @@ impl FromWorld for DepthViewPipeline {
                 binding: 1,
                 visibility: ShaderStages::FRAGMENT,
                 ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Depth,
+                    sample_type: TextureSampleType::Float { filterable: false },
                     view_dimension: TextureViewDimension::D2,
-                    multisampled: true,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 2,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::NonFiltering),
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 3,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: false },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
                 },
                 count: None,
             },
@@ -510,6 +577,9 @@ impl FromWorld for DepthViewPipeline {
             layout: layout_descriptor,
             shader,
             vertex: vertex_state,
+            nearest: world
+                .resource::<RenderDevice>()
+                .create_sampler(&SamplerDescriptor::default()),
         }
     }
 }
@@ -575,7 +645,7 @@ pub struct DepthViewPrepared {
 }
 
 /// Runs in the Render schedule's Prepare set.  Creates the uniform buffer and
-/// resolves the depth texture view from the prepass textures.
+/// resolves the main depth attachment for the current view.
 fn prepare_depth_view(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
@@ -584,16 +654,10 @@ fn prepare_depth_view(
     mut pipelines: ResMut<SpecializedRenderPipelines<DepthViewPipeline>>,
     settings: Option<Res<DepthViewSettings>>,
     bounds: Option<Res<DepthViewBounds>>,
-    views: Query<
-        (
-            Entity,
-            &ViewTarget,
-            Option<&bevy::core_pipeline::prepass::ViewPrepassTextures>,
-        ),
-        With<DepthViewCamera>,
-    >,
+    effects: Option<Res<DepthEffects>>,
+    views: Query<(Entity, &ViewTarget, Option<&ViewDepthStencilTexture>), With<DepthViewCamera>>,
 ) {
-    // Missing/disabled prepass data must not retain a previous frame's texture.
+    // Missing/disabled depth data must not retain a previous frame's texture.
     for (entity, _, _) in &views {
         commands
             .entity(entity)
@@ -602,7 +666,8 @@ fn prepare_depth_view(
     let Some(settings) = settings else {
         return;
     };
-    if !settings.enabled {
+    let effects = effects.as_deref().copied().unwrap_or_default();
+    if !settings.enabled && !effects.active() {
         return;
     }
     let Some(bounds) = bounds else {
@@ -613,7 +678,8 @@ fn prepare_depth_view(
         near_plane: bounds.near_plane,
         scene_near: bounds.scene_near,
         scene_far: bounds.scene_far,
-        _padding0: 0.0,
+        depth_only: u32::from(settings.enabled),
+        effects,
     };
 
     let mut buffer = bevy::render::render_resource::encase::UniformBuffer::new(Vec::new());
@@ -625,8 +691,14 @@ fn prepare_depth_view(
         usage: BufferUsages::UNIFORM,
     });
 
-    for (entity, target, prepass) in &views {
-        let Some(depth) = prepass.and_then(|prepass| prepass.depth_only_view()) else {
+    for (entity, target, depth) in &views {
+        let Some(depth) = depth else { continue };
+        let texture = depth.texture();
+        if texture.sample_count() != 1 || !texture.usage().contains(TextureUsages::TEXTURE_BINDING)
+        {
+            continue;
+        }
+        let Some(view) = depth.attachment.depth_stencil_views().depth_only_view() else {
             continue;
         };
         let format = target.main_texture_format();
@@ -635,7 +707,7 @@ fn prepare_depth_view(
             DepthViewPreparedPipeline { format, id },
             DepthViewPrepared {
                 uniform_buffer: uniform_buffer.clone(),
-                depth_texture_view: depth.clone(),
+                depth_texture_view: view.clone(),
             },
         ));
     }
@@ -763,12 +835,8 @@ mod capability_tests {
                 .unavailable_reason
                 .is_some()
         );
-        assert!(
-            DepthViewCapability::for_backend(Some(wgpu::Backend::Gl))
-                .unavailable_reason
-                .is_some()
-        );
         for backend in [
+            wgpu::Backend::Gl,
             wgpu::Backend::Vulkan,
             wgpu::Backend::Metal,
             wgpu::Backend::Dx12,
@@ -787,7 +855,7 @@ mod capability_tests {
         let mut world = World::new();
         world.init_resource::<DepthViewSettings>();
         world.clear_trackers();
-        let unavailable = DepthViewCapability::for_backend(Some(wgpu::Backend::Gl));
+        let unavailable = DepthViewCapability::for_backend(None);
         for enabled in [true, false, true] {
             let mut settings = world.resource_mut::<DepthViewSettings>();
             assert!(matches!(
@@ -825,11 +893,80 @@ mod capability_tests {
                 .world()
                 .contains_resource::<DepthViewPipeline>()
         );
-        let camera = app.world_mut().spawn(MainCamera).id();
+        let camera = app
+            .world_mut()
+            .spawn((
+                MainCamera,
+                Camera3d::default(),
+                DepthViewCamera,
+                Msaa::Sample4,
+            ))
+            .id();
         app.world_mut().resource_mut::<DepthViewSettings>().enabled = true;
         app.update();
-        assert!(app.world().get::<DepthPrepass>(camera).is_none());
+        assert!(app.world().get::<DepthAccess>(camera).is_none());
+        assert_eq!(app.world().get::<Msaa>(camera), Some(&Msaa::Sample4));
+        assert_eq!(
+            TextureUsages::from(
+                app.world()
+                    .get::<Camera3d>(camera)
+                    .unwrap()
+                    .depth_texture_usages
+            ),
+            TextureUsages::RENDER_ATTACHMENT
+        );
         assert!(!app.world().resource::<SceneAmbientOcclusion>().dirty);
+    }
+
+    #[test]
+    fn depth_restores_the_sample_count_required_by_current_occlusion() {
+        use bevy::pbr::ScreenSpaceAmbientOcclusion;
+        let mut app = App::new();
+        app.init_resource::<DepthViewSettings>()
+            .add_plugins(crate::AmbientOcclusionPlugin)
+            .add_systems(Last, sync_depth_access);
+        let camera = app
+            .world_mut()
+            .spawn((
+                MainCamera,
+                Camera3d::default(),
+                DepthViewCamera,
+                Msaa::Sample4,
+            ))
+            .id();
+        for (depth, occlusion) in [
+            (false, true),
+            (true, true),
+            (false, true),
+            (false, false),
+            (true, false),
+            (true, true),
+            (false, true),
+            (true, true),
+            (true, false),
+            (false, false),
+        ] {
+            app.world_mut().resource_mut::<DepthViewSettings>().enabled = depth;
+            app.world_mut()
+                .resource_mut::<SceneAmbientOcclusion>()
+                .update(pentimento_ipc::AmbientOcclusionSettings {
+                    enabled: occlusion,
+                    ..default()
+                });
+            app.update();
+            let expected = if depth || occlusion {
+                Msaa::Off
+            } else {
+                Msaa::Sample4
+            };
+            assert_eq!(app.world().get::<Msaa>(camera), Some(&expected));
+            assert_eq!(
+                app.world()
+                    .get::<ScreenSpaceAmbientOcclusion>(camera)
+                    .is_some(),
+                occlusion && !depth
+            );
+        }
     }
 
     #[test]
@@ -837,8 +974,17 @@ mod capability_tests {
         let mut app = App::new();
         app.init_resource::<DepthViewSettings>();
         app.init_resource::<SceneAmbientOcclusion>();
-        app.add_systems(Update, (sync_depth_prepass, toggle_expensive_features));
-        let camera = app.world_mut().spawn(MainCamera).id();
+        app.add_systems(Update, toggle_expensive_features);
+        app.add_systems(Last, sync_depth_access);
+        let camera = app
+            .world_mut()
+            .spawn((
+                MainCamera,
+                Camera3d::default(),
+                DepthViewCamera,
+                Msaa::Sample4,
+            ))
+            .id();
         let sun = app
             .world_mut()
             .spawn((
@@ -864,7 +1010,17 @@ mod capability_tests {
                 .is_none()
         );
         app.update();
-        assert!(app.world().get::<DepthPrepass>(camera).is_some());
+        assert!(app.world().get::<DepthAccess>(camera).is_some());
+        assert_eq!(app.world().get::<Msaa>(camera), Some(&Msaa::Off));
+        assert!(
+            TextureUsages::from(
+                app.world()
+                    .get::<Camera3d>(camera)
+                    .unwrap()
+                    .depth_texture_usages
+            )
+            .contains(TextureUsages::TEXTURE_BINDING)
+        );
         assert!(
             !app.world()
                 .get::<DirectionalLight>(sun)
@@ -872,7 +1028,7 @@ mod capability_tests {
                 .shadow_maps_enabled
         );
         assert!(
-            !app.world()
+            app.world()
                 .resource::<SceneAmbientOcclusion>()
                 .settings
                 .enabled
@@ -887,7 +1043,17 @@ mod capability_tests {
             false,
         );
         app.update();
-        assert!(app.world().get::<DepthPrepass>(camera).is_none());
+        assert!(app.world().get::<DepthAccess>(camera).is_none());
+        assert_eq!(app.world().get::<Msaa>(camera), Some(&Msaa::Sample4));
+        assert_eq!(
+            TextureUsages::from(
+                app.world()
+                    .get::<Camera3d>(camera)
+                    .unwrap()
+                    .depth_texture_usages
+            ),
+            TextureUsages::RENDER_ATTACHMENT
+        );
         assert!(
             app.world()
                 .get::<DirectionalLight>(sun)

@@ -18,7 +18,7 @@ use sculpting::{
 use sculpting::{Displacement, operations::bake_height};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 const REMESHING: &str = "Remeshing to quads";
 const REDUCING: &str = "Reducing the faces";
@@ -83,7 +83,7 @@ struct Bake {
 impl Task {
     fn apply(&self, mesh: &ChunkedMesh, cancel: &Cancel) -> Result<Made, OperationError> {
         let made = match self {
-            Self::Plain(operation) => operation.apply(mesh),
+            Self::Plain(operation) => operation.apply_with_cancel(mesh, cancel),
             Self::Rebuild(rebuild) => {
                 let original = Original::of(mesh)?;
                 let made = match rebuild {
@@ -491,12 +491,10 @@ fn begin(world: &mut World, title: &'static str, task: Task) {
     }
     let own = cancel.clone();
     let (sender, result) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("sculpt operation".into())
-        .spawn(move || {
-            // Nobody listens any more if sculpt mode ended meanwhile.
-            let _ = sender.send(perform(&task, &mesh, texture, &own));
-        });
+    let spawned = crate::background::start("sculpt operation", move || {
+        // Nobody listens any more if sculpt mode ended meanwhile.
+        let _ = sender.send(perform(&task, &mesh, texture, &own));
+    });
     match spawned {
         Ok(_) => {
             let mut data = world.resource_mut::<SculptingData>();

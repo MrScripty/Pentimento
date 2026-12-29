@@ -5,14 +5,11 @@
 //! flattened output surface for GPU upload.
 
 use crate::blend::{LayerBlend, blend_over};
-use crate::constants::{DEFAULT_TILE_SIZE, MAX_CANVAS_SIZE};
+use crate::constants::DEFAULT_TILE_SIZE;
 use crate::pipeline::CanvasLayerOp;
 use crate::tiles::TiledSurface;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-
-/// Most layers in one canvas.
-pub const MAX_CANVAS_LAYERS: usize = 64;
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -31,8 +28,7 @@ pub struct LayerDocument {
     pub locked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub alpha_lock: bool,
-    #[serde(with = "crate::pixel_codec")]
-    pub pixels: Vec<[f32; 4]>,
+    pub pixels: crate::plane::Plane<[f32; 4]>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,12 +44,8 @@ impl LayerStackDocument {
         let count = (self.width as usize)
             .checked_mul(self.height as usize)
             .ok_or("Layer dimensions overflow")?;
-        if self.width == 0
-            || self.height == 0
-            || self.width > MAX_CANVAS_SIZE
-            || self.height > MAX_CANVAS_SIZE
+        if !crate::valid_extent(self.width, self.height)
             || self.layers.is_empty()
-            || self.layers.len() > MAX_CANVAS_LAYERS
             || self.next_id == u32::MAX
         {
             return Err("Invalid or over-limit project layer dimensions/count/counter".into());
@@ -66,11 +58,9 @@ impl LayerStackDocument {
                 || layer.pixels.len() != count
                 || !layer.opacity.is_finite()
                 || !(0.0..=1.0).contains(&layer.opacity)
-                || layer
+                || !layer
                     .pixels
-                    .iter()
-                    .flatten()
-                    .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                    .all(|pixels| pixels.iter().flatten().all(|v| (0.0..=1.).contains(v)))
             {
                 return Err("Invalid project layer IDs, pixels or metadata".into());
             }
@@ -80,6 +70,31 @@ impl LayerStackDocument {
         }
         Ok(())
     }
+    /// Read one premultiplied linear texel without restoring a painting
+    /// pipeline. A layer ID reads its raw contents, ignoring visibility.
+    pub fn pixel(&self, x: u32, y: u32, layer: Option<u32>) -> Option<[f32; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let i = (y as usize)
+            .checked_mul(self.width as usize)?
+            .checked_add(x as usize)?;
+        if let Some(id) = layer {
+            return self
+                .layers
+                .iter()
+                .find(|l| l.id == id)?
+                .pixels
+                .get(i)
+                .copied();
+        }
+        let mut result = [0.; 4];
+        for l in self.layers.iter().filter(|l| l.visible && l.opacity > 0.) {
+            composite_pixel(&mut result, *l.pixels.get(i)?, l.opacity, l.blend);
+        }
+        Some(result)
+    }
+
     pub fn restore(self) -> Result<LayerStack, String> {
         self.validate()?;
         let mut stack = LayerStack {
@@ -99,11 +114,7 @@ impl LayerStackDocument {
             restored.blend = layer.blend;
             restored.locked = layer.locked;
             restored.alpha_lock = layer.alpha_lock;
-            restored
-                .surface
-                .surface_mut()
-                .pixels_mut()
-                .copy_from_slice(&layer.pixels);
+            restored.surface.surface_mut().show(layer.pixels);
             stack.layers.push(restored);
         }
         stack.composite();
@@ -266,7 +277,7 @@ impl LayerStack {
                     blend: l.blend,
                     locked: l.locked,
                     alpha_lock: l.alpha_lock,
-                    pixels: l.surface.surface().pixels().to_vec(),
+                    pixels: l.surface.surface().snapshot(),
                 })
                 .collect(),
         }
@@ -322,8 +333,26 @@ impl LayerStack {
         self.layers.iter_mut().find(|l| l.id == layer_id)
     }
 
-    /// Add a new layer above the active layer, returns its id
-    pub fn add_layer(&mut self, name: String) -> u32 {
+    fn room_for_layer(&self) -> Result<(), String> {
+        if self.next_id >= u32::MAX - 1 {
+            return Err("No more canvas layer identifiers are available".into());
+        }
+        let values = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        crate::uv_layers::check_room(values)
+    }
+
+    /// Add a new layer above the active layer and return its unique identifier.
+    /// Failure preserves the active layer, its paint and the next identifier.
+    pub fn add_layer(&mut self, name: String) -> Result<u32, String> {
+        self.room_for_layer()?;
+        if name.len() > 256 {
+            return Err("Use a layer name up to 256 bytes".into());
+        }
+        self.layers
+            .try_reserve(1)
+            .map_err(|e| format!("Cannot allocate canvas layer. {e}"))?;
         let id = self.next_id;
         self.next_id += 1;
 
@@ -347,7 +376,7 @@ impl LayerStack {
 
         self.layers.insert(insert_idx, layer);
         self.active_layer_id = id;
-        id
+        Ok(id)
     }
 
     /// Remove a layer by id (cannot remove the last layer)
@@ -467,21 +496,10 @@ impl LayerStack {
                 .position(|m| m.id == id)
                 .ok_or_else(|| "Unknown canvas layer".to_string())
         };
-        let room = || {
-            if metas.len() < MAX_CANVAS_LAYERS && self.next_id < u32::MAX - 1 {
-                Ok(())
-            } else {
-                Err(format!("A canvas holds at most {MAX_CANVAS_LAYERS} layers"))
-            }
-        };
         let mut spare = Vec::new();
         match op {
             CanvasLayerOp::Add(name) => {
-                room()?;
-                if name.len() > 256 {
-                    return Err("Use a layer name up to 256 bytes".into());
-                }
-                self.add_layer(name);
+                self.add_layer(name)?;
             }
             CanvasLayerOp::Remove(id) => {
                 let i = index(id)?;
@@ -495,7 +513,7 @@ impl LayerStack {
             }
             CanvasLayerOp::Duplicate(id) => {
                 let i = index(id)?;
-                room()?;
+                self.room_for_layer()?;
                 let source = &self.layers[i];
                 let name: String = format!("{} copy", source.name).chars().take(60).collect();
                 let mut copy = Layer::new(self.next_id, name, self.width, self.height);
@@ -504,11 +522,9 @@ impl LayerStack {
                     name: copy.name.clone(),
                     ..source.meta()
                 });
-                let from = source.surface.surface().pixels();
                 copy.surface
                     .surface_mut()
-                    .pixels_mut()
-                    .copy_from_slice(from);
+                    .show(source.surface.surface().snapshot());
                 self.next_id += 1;
                 self.active_layer_id = copy.id;
                 self.layers.insert(i + 1, copy);
@@ -522,6 +538,7 @@ impl LayerStack {
                 if lower.locked || upper.locked {
                     return Err("Unlock both layers before merging them".into());
                 }
+                self.room_for_layer()?;
                 let mut merged =
                     Layer::new(self.next_id, lower.name.clone(), self.width, self.height);
                 merged.apply(&LayerMeta {
@@ -800,6 +817,27 @@ pub struct LayerInfo {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_large_canvas_stack_can_be_saved_and_edited() {
+        use super::CanvasLayerOp;
+        let mut stack = super::LayerStack::new(3, 3);
+        for i in 1..257 {
+            stack.edit(CanvasLayerOp::Add(format!("Ink {i}"))).unwrap();
+        }
+        let mut restored = stack.document().restore().unwrap();
+        assert_eq!(restored.len(), 257);
+        restored.edit(CanvasLayerOp::Duplicate(256)).unwrap();
+        assert_eq!(restored.add_layer("Top".into()).unwrap(), 258);
+        restored.next_id = u32::MAX - 1;
+        for op in [
+            CanvasLayerOp::Add("Ink".into()),
+            CanvasLayerOp::Duplicate(2),
+            CanvasLayerOp::MergeDown(2),
+        ] {
+            assert!(restored.edit(op).is_err());
+            assert_eq!(restored.len(), 259);
+        }
+    }
+    #[test]
     fn sampling_uses_layer_composition_and_raw_active_rgb_without_mutation() {
         let mut stack = super::LayerStack::new(4, 4);
         stack
@@ -808,7 +846,7 @@ mod tests {
             .surface
             .surface_mut()
             .clear([0.5, 0., 0., 0.5]);
-        let top = stack.add_layer("top".into());
+        let top = stack.add_layer("top".into()).unwrap();
         stack
             .active_layer_mut()
             .unwrap()
@@ -878,7 +916,7 @@ mod tests {
     #[test]
     fn test_add_layer() {
         let mut stack = LayerStack::new(256, 256);
-        let id = stack.add_layer("Layer 1".to_string());
+        let id = stack.add_layer("Layer 1".to_string()).unwrap();
         assert_eq!(stack.len(), 2);
         assert_eq!(stack.active_layer_id(), id);
     }
@@ -886,7 +924,7 @@ mod tests {
     #[test]
     fn test_remove_layer() {
         let mut stack = LayerStack::new(256, 256);
-        let id = stack.add_layer("Layer 1".to_string());
+        let id = stack.add_layer("Layer 1".to_string()).unwrap();
         assert!(stack.remove_layer(id));
         assert_eq!(stack.len(), 1);
     }
@@ -901,7 +939,7 @@ mod tests {
     #[test]
     fn test_set_active() {
         let mut stack = LayerStack::new(256, 256);
-        let id = stack.add_layer("Layer 1".to_string());
+        let id = stack.add_layer("Layer 1".to_string()).unwrap();
         assert!(stack.set_active(0));
         assert_eq!(stack.active_layer_id(), 0);
         assert!(stack.set_active(id));
@@ -928,7 +966,7 @@ mod tests {
             .clear([1.0, 0.0, 0.0, 1.0]);
 
         // Add layer and paint blue
-        stack.add_layer("Blue".to_string());
+        stack.add_layer("Blue".to_string()).unwrap();
         stack
             .active_layer_mut()
             .unwrap()
@@ -997,7 +1035,7 @@ mod tests {
     #[test]
     fn test_layer_info() {
         let mut stack = LayerStack::new(256, 256);
-        stack.add_layer("Layer 1".to_string());
+        stack.add_layer("Layer 1".to_string()).unwrap();
         let info = stack.layer_info();
         assert_eq!(info.len(), 2);
         assert_eq!(info[0].name, "Background");
@@ -1009,15 +1047,15 @@ mod tests {
     #[test]
     fn test_auto_name() {
         let mut stack = LayerStack::new(256, 256);
-        let id = stack.add_layer(String::new());
+        let id = stack.add_layer(String::new()).unwrap();
         assert_eq!(stack.layer(id).unwrap().name, format!("Layer {}", id));
     }
 
     #[test]
     fn test_reorder() {
         let mut stack = LayerStack::new(256, 256);
-        let id1 = stack.add_layer("A".to_string());
-        let id2 = stack.add_layer("B".to_string());
+        let id1 = stack.add_layer("A".to_string()).unwrap();
+        let id2 = stack.add_layer("B".to_string()).unwrap();
         // Order: Background(0), A(id1), B(id2)
         // Move B to index 0 (bottom)
         stack.reorder(id2, 0);

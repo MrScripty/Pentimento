@@ -97,7 +97,7 @@ fn follow_focus(
 }
 
 /// Whether a canvas is painted, on which paint has to match its swatch.
-pub(super) fn exact_colors(paint: Option<&PaintMode>) -> bool {
+pub(crate) fn exact_colors(paint: Option<&PaintMode>) -> bool {
     paint.is_some_and(|paint| paint.active && paint.target == pentimento_ipc::PaintTarget::Canvas)
 }
 

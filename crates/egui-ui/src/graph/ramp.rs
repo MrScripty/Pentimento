@@ -5,42 +5,13 @@ use crate::{
     theme::{ACCENT, LINE},
     widgets::{IconButton, Slider, Swatch, Tip, gradient, shown},
 };
-use pentimento_frontend_core::{colors::to_srgb, material_graph::RampStop, numbers::Range};
+use pentimento_frontend_core::{
+    colors::{to_linear, to_srgb},
+    material_graph::RampStop,
+    numbers::Range,
+};
 
-const MOST: usize = 16;
-
-fn color_at(stops: &[RampStop], place: f32) -> [f32; 3] {
-    let next = stops.iter().position(|s| s.at > place);
-    match next {
-        Some(0) => stops[0].color,
-        None => stops[stops.len() - 1].color,
-        Some(next) => {
-            let (a, b) = (stops[next - 1], stops[next]);
-            let share = (place - a.at) / (b.at - a.at).max(1e-6);
-            std::array::from_fn(|i| a.color[i] + (b.color[i] - a.color[i]) * share)
-        }
-    }
-}
-fn thousandths(place: f32) -> f32 {
-    (place.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
-}
-/// Moves a stop, which keeps its place in the list and so cannot pass a neighbor.
-fn moved(stops: &[RampStop], index: usize, at: f32) -> Vec<RampStop> {
-    let low = index.checked_sub(1).map_or(0.0, |i| stops[i].at);
-    let high = stops.get(index + 1).map_or(1.0, |s| s.at);
-    let mut stops = stops.to_vec();
-    stops[index].at = thousandths(at.clamp(low, high.max(low)));
-    stops
-}
-/// Adds the color that is there already. Gives the place of the new stop in the list.
-fn added(stops: &[RampStop], at: f32) -> (Vec<RampStop>, usize) {
-    let index = stops.iter().filter(|s| s.at <= at).count();
-    let color = color_at(stops, at);
-    let mut stops = stops.to_vec();
-    let at = thousandths(at);
-    stops.insert(index, RampStop { at, color });
-    (stops, index)
-}
+use pentimento_frontend_core::material_graph::ramp::{added, color_at, moved};
 
 pub(super) fn show(ui: &mut Ui, label: &str, stops: &[RampStop]) -> Option<Vec<RampStop>> {
     if stops.is_empty() {
@@ -59,7 +30,7 @@ pub(super) fn show(ui: &mut Ui, label: &str, stops: &[RampStop]) -> Option<Vec<R
             remove = trash.enabled(stops.len() > 1).clicked(ui);
             let tip = Tip::new("Add a color").hint("Or click on the bar.");
             let add = IconButton::new(Mark::Add, "Add a color").tip(tip);
-            if add.enabled(stops.len() < MOST).clicked(ui) {
+            if add.clicked(ui) {
                 let at = stops[chosen].at;
                 let end = if at < 1.0 { 1.0 } else { 0.0 };
                 let next = stops.get(chosen + 1).map_or(end, |s| s.at);
@@ -76,7 +47,6 @@ pub(super) fn show(ui: &mut Ui, label: &str, stops: &[RampStop]) -> Option<Vec<R
     // Adding by keyboard is what the button above does.
     let response = ui.interact(bar, id, Sense::CLICK);
     if response.clicked()
-        && stops.len() < MOST
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let (next, index) = added(stops, place(pointer.x));
@@ -140,8 +110,8 @@ pub(super) fn show(ui: &mut Ui, label: &str, stops: &[RampStop]) -> Option<Vec<R
         asked = Some(moved(stops, chosen.min(stops.len() - 1), at));
     }
     let name = format!("Color {}", chosen + 1);
-    let swatch = Swatch::new(&name, stop.color).with_field();
-    if let Some(color) = swatch.show(ui) {
+    let swatch = Swatch::new(&name, to_srgb(stop.color)).with_field();
+    if let Some(color) = swatch.show(ui).map(to_linear) {
         let mut next = stops.to_vec();
         next[chosen.min(stops.len() - 1)].color = color;
         asked = Some(next);

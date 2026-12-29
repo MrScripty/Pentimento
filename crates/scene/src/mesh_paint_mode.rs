@@ -138,6 +138,7 @@ impl Plugin for MeshPaintModePlugin {
                 Update,
                 handle_mesh_paint_input
                     .after(crate::paint_mode::handle_paint_mode_toggle)
+                    .after(crate::edit_mode::choose_initial_paint_target)
                     .after(crate::mesh_painting_system::sync_mesh_paint_owners)
                     .before(crate::mesh_painting_system::process_mesh_paint_events),
             );

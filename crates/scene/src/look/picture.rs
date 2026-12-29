@@ -9,33 +9,47 @@
 //! 16-bit floating point, before the tone curve and without a limit at white, which is
 //! what a grade in another program starts from.
 
-use super::{Ground, SceneLook, area_shadows, light_pattern, medium, surroundings, tell, view};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod file_tests;
+mod job;
+use super::{Ground, SceneLook, light_pattern, surroundings, view};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{area_shadows, medium, tell};
+use super::{exr_file, png_file};
 use crate::{MainCamera, OrbitCamera};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{Exposure, RenderTarget};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
 use bevy::light::{EnvironmentMapLight, Skybox};
-use bevy::pbr::{AtmosphereSettings, ScreenSpaceAmbientOcclusion};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::pbr::AtmosphereSettings;
+use bevy::pbr::ScreenSpaceAmbientOcclusion;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
-    Extent3d, PipelineCache, PollType, TextureDimension, TextureFormat, TextureUsages,
+    Extent3d, PipelineCache, TextureDimension, TextureFormat, TextureUsages,
 };
-use bevy::render::renderer::RenderDevice;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use bevy::render::{Render, RenderApp};
-use exr::meta::attribute::Chromaticities;
-use exr::prelude::{Encoding, Image as Light, SpecificChannels, Vec2 as Place, WritableImage, f16};
-use pentimento_ipc::{BevyToUi, PictureRequest, SurroundingsKind};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::{render_resource::PollType, renderer::RenderDevice};
+use exr::prelude::f16;
+use job::Destination;
+pub use job::PictureRender;
+use pentimento_ipc::PictureRequest;
+#[cfg(not(target_arch = "wasm32"))]
+use pentimento_ipc::{BevyToUi, SurroundingsKind};
 use rayon::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
 const OPERATION: &str = "Render";
-/// Widest and highest picture that is drawn. Every graphics card can do this.
-const MOST_EDGE: u32 = 8192;
 /// Frames during which nothing was left to prepare before the picture is taken.
 const READY_FRAMES: u32 = 6;
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
@@ -104,7 +118,7 @@ pub(super) struct Drawing;
 #[derive(Resource)]
 struct Task {
     request: PictureRequest,
-    path: PathBuf,
+    destination: Destination,
     kind: Kind,
     /// How many times larger it is drawn.
     scale: u32,
@@ -118,6 +132,7 @@ struct Task {
     /// Grounds that are left out of a transparent picture.
     hidden: Vec<(Entity, Visibility)>,
     /// Whether the depth of field had to be left out.
+    #[cfg(not(target_arch = "wasm32"))]
     sharpened: bool,
     /// Whether lines such as handles were drawn before.
     lines: bool,
@@ -127,6 +142,7 @@ pub(super) fn busy(world: &World) -> bool {
     world.contains_resource::<Task>()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn check(request: &PictureRequest) -> Result<(PathBuf, Kind), String> {
     let path = PathBuf::from(request.path.trim());
     if !path.is_absolute() {
@@ -136,18 +152,13 @@ fn check(request: &PictureRequest) -> Result<(PathBuf, Kind), String> {
     if !path.parent().is_some_and(Path::is_dir) {
         return Err("The folder for the new file does not exist.".into());
     }
-    if path.exists() && !request.replace {
-        return Err("There is a file of this name already. Choose another name.".into());
-    }
-    let fits = |edge: u32| (16..=MOST_EDGE).contains(&edge);
-    if !fits(request.width) || !fits(request.height) {
-        return Err(format!(
-            "A picture is between 16 and {MOST_EDGE} pixels wide and high."
-        ));
+    if request.width == 0 || request.height == 0 {
+        return Err("Use positive picture dimensions.".into());
     }
     Ok((path, kind))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn finish(world: &mut World, result: Result<String, String>) {
     let success = result.is_ok();
     let message = result.unwrap_or_else(|message| message);
@@ -161,12 +172,54 @@ fn finish(world: &mut World, result: Result<String, String>) {
 }
 
 /// Start to make a picture of the present view.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn begin(world: &mut World, request: PictureRequest) {
     if busy(world) {
         return tell(world, "The last picture is not finished yet.".into());
     }
-    if let Err(message) = check(&request).and_then(|(path, kind)| start(world, request, path, kind))
-    {
+    if let Err(message) = check(&request).and_then(|(path, kind)| {
+        let previous = world.resource::<SceneLook>().render;
+        let profile = pentimento_ipc::RenderProfile {
+            width: request.width,
+            height: request.height,
+            transparent: request.transparent,
+            ..previous
+        };
+        profile.validate()?;
+        if profile.renderer == pentimento_ipc::Renderer::PathTracer {
+            let shot = crate::export::tracer::Snapshot::with_profile(world, profile)?;
+            super::commands::set_render(world, profile)?;
+            crate::project::run_file_work(world, OPERATION, "Tracing camera paths…", move || {
+                shot.save(&path, request.replace, |_, _| true)?;
+                Ok(Box::new(move |_| Ok(format!("Saved {}", path.display()))))
+            });
+            return Ok(());
+        }
+        crate::project::run_file_work(
+            world,
+            OPERATION,
+            "Checking picture destination…",
+            move || {
+                let output = Box::new(crate::export::Batch::prepare(
+                    &path,
+                    [],
+                    request.replace,
+                    None,
+                )?);
+                Ok(Box::new(move |world| {
+                    if busy(world) || world.resource::<SceneLook>().render != previous {
+                        return Err("The render settings changed. Check them and try again.".into());
+                    }
+                    crate::project::FileStep::begin(world, OPERATION, |world, step| {
+                        start(world, request, Destination::File { step, output }, kind)?;
+                        super::commands::set_render(world, profile)
+                    })?;
+                    Ok("Drawing the picture…".into())
+                }))
+            },
+        );
+        Ok(())
+    }) {
         finish(world, Err(message));
     }
 }
@@ -177,13 +230,11 @@ fn target(width: u32, height: u32, kind: Kind) -> Image {
         height,
         depth_or_array_layers: 1,
     };
-    let mut image = Image::new_fill(
+    // Every pixel is cleared by the camera. A full-size zero-filled CPU
+    // image would only double staging memory for a large capture.
+    let mut image = Image::new_uninit(
         size,
         TextureDimension::D2,
-        match kind {
-            Kind::Png => &[0; 4],
-            Kind::Exr => &[0; 8],
-        },
         kind.format(),
         RenderAssetUsages::RENDER_WORLD,
     );
@@ -192,30 +243,77 @@ fn target(width: u32, height: u32, kind: Kind) -> Image {
     image
 }
 
+/// A screen grab needs both a render attachment and a row-aligned copy
+/// buffer. Prefer drawing at double resolution when both fit the device.
+fn render_scale(
+    width: u32,
+    height: u32,
+    kind: Kind,
+    edge: u32,
+    buffer: u64,
+) -> Result<u32, String> {
+    let bytes = if kind == Kind::Exr { 8 } else { 4 };
+    let fits = |scale: u32| {
+        if width == 0 || height == 0 || width.max(height) > edge / scale {
+            return false;
+        }
+        let stride = (u64::from(width * scale) * bytes).next_multiple_of(256);
+        stride
+            .checked_mul(u64::from(height * scale))
+            .is_some_and(|size| size <= buffer && size <= isize::MAX as u64)
+    };
+    [2,1].into_iter().find(|&scale|fits(scale)).ok_or_else(|| format!(
+        "The {width} × {height} picture exceeds the device's {edge}-pixel texture or {buffer}-byte readback buffer. Choose a smaller size or the path tracer."
+    ))
+}
+
 fn start(
     world: &mut World,
     request: PictureRequest,
-    path: PathBuf,
+    destination: Destination,
     kind: Kind,
 ) -> Result<(), String> {
+    start_scaled(world, request, destination, kind, 2).map_err(|(_, message)| message)
+}
+
+fn start_scaled(
+    world: &mut World,
+    request: PictureRequest,
+    destination: Destination,
+    kind: Kind,
+    max_scale: u32,
+) -> Result<(), (Destination, String)> {
     let (width, height) = (request.width, request.height);
-    let scale = if width.max(height) * 2 <= MOST_EDGE {
-        2
-    } else {
-        1
+    let scale = match render_scale(
+        width,
+        height,
+        kind,
+        crate::graphics_limits::texture_edge(world),
+        crate::graphics_limits::largest_buffer(world),
+    ) {
+        Ok(scale) => scale.min(max_scale),
+        Err(message) => return Err((destination, message)),
     };
     let look = world.resource::<SceneLook>().clone();
     let view = &look.view;
+    #[cfg(not(target_arch = "wasm32"))]
     let medium = medium::Before::of(world);
     type Main<'a> = (
         &'a Transform,
         &'a OrbitCamera,
         Option<&'a ScreenSpaceAmbientOcclusion>,
+        Has<bevy::camera::Hdr>,
     );
     let mut cameras = world.query_filtered::<Main, With<MainCamera>>();
-    let main = cameras.iter(world).next().ok_or("There is no camera.")?;
+    let Some(main) = cameras.iter(world).next() else {
+        return Err((destination, "There is no camera.".into()));
+    };
     let (place, around) = (*main.0, main.1.distance);
     let shading = main.2.cloned();
+    let hdr = main.3 || cfg!(not(target_arch = "wasm32"));
+    if kind == Kind::Exr && !hdr {
+        return Err((destination,"The graphics device lacks a floating-point render target. Use the path tracer to save an EXR.".into()));
+    }
     let target =
         world
             .resource_mut::<Assets<Image>>()
@@ -240,7 +338,6 @@ fn start(
             aspect_ratio: width as f32 / height as f32,
             ..default()
         }),
-        bevy::camera::Hdr,
         Exposure {
             ev100: view.exposure,
         },
@@ -251,11 +348,16 @@ fn start(
         },
         // Edges against nothing are smoothed by the larger size alone. Otherwise the
         // colour behind them would shine through.
-        match request.transparent || shading.is_some() {
+        match cfg!(target_arch = "wasm32") || request.transparent || shading.is_some() {
             true => Msaa::Off,
             false => Msaa::default(),
         },
     ));
+    if hdr {
+        camera.insert(bevy::camera::Hdr);
+    }
+    #[cfg(target_arch = "wasm32")]
+    camera.insert(crate::depth_view::DepthViewCamera);
     if kind == Kind::Exr {
         // Noise against bands is for pictures of few steps.
         camera.insert(DebandDither::Disabled);
@@ -263,6 +365,7 @@ fn start(
     if let Some(shading) = shading {
         camera.insert(shading);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(medium) = medium {
         camera.insert(medium);
     }
@@ -285,7 +388,7 @@ fn start(
     let task = Task {
         lines: show_lines(world, false),
         request,
-        path,
+        destination,
         kind,
         scale,
         camera,
@@ -295,6 +398,7 @@ fn start(
         ready: 0,
         taken: false,
         hidden,
+        #[cfg(not(target_arch = "wasm32"))]
         sharpened,
     };
     world.insert_resource(task);
@@ -308,17 +412,21 @@ fn light(world: &mut World, camera: Entity, transparent: bool) {
     let mut cameras = world.query_filtered::<Main, With<MainCamera>>();
     let main = cameras.iter(world).next();
     let (light, background) = main.map_or((None, None), |(a, b)| (a.cloned(), b.cloned()));
+    #[cfg(not(target_arch = "wasm32"))]
     let sky = world.resource::<SceneLook>().surroundings.kind == SurroundingsKind::Sky;
     let mut camera = world.entity_mut(camera);
     camera.insert(light.unwrap_or_default());
     if let Some(mut camera) = camera.get_mut::<Camera>() {
         camera.is_active = true;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if sky {
         // The air also colours the sun. What it draws behind the objects is
         // transparent.
         camera.insert(AtmosphereSettings::default());
-    } else if let Some(background) = background.filter(|_| !transparent) {
+        return;
+    }
+    if let Some(background) = background.filter(|_| !transparent) {
         camera.insert(background);
     }
 }
@@ -342,12 +450,35 @@ fn show_lines(world: &mut World, shown: bool) -> bool {
 
 /// Take the picture as soon as everything is there.
 fn advance(world: &mut World) {
-    let surrounded = world.resource::<surroundings::Cubes>().ready();
+    use pentimento_ipc::BounceStatus;
+    if world.resource::<Task>().destination.cancelled() {
+        end(world);
+        return;
+    }
+    let bounce = super::bounce::status(world, world.resource::<SceneLook>().bounce);
+    if matches!(bounce, BounceStatus::Failed | BounceStatus::Unavailable) {
+        return fail(world,"Bounced light is unavailable. Reduce the grid size or switch off bounced light and try again.".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (surrounded, lighting) = (
+        world.resource::<surroundings::Cubes>().ready(),
+        area_shadows::ready_for_picture(world) && light_pattern::ready_for_picture(world),
+    );
+    #[cfg(target_arch = "wasm32")]
+    let (surrounded, lighting) = (true, light_pattern::packed::ready_for_picture(world));
+    #[cfg(target_arch = "wasm32")]
+    if light_pattern::packed::failed(world) {
+        return fail(
+            world,
+            "The projected lighting could not fit on this graphics device. Try the path tracer."
+                .into(),
+        );
+    }
     // An object that changes sides in the frame of the picture could be missing from it.
     let prepared = world.resource::<Prepared>().now()
+        && bounce != BounceStatus::Baking
         && surrounded
-        && area_shadows::ready_for_picture(world)
-        && light_pattern::ready_for_picture(world)
+        && lighting
         && !crate::edit_mode::is_between(world);
     #[cfg(feature = "mesh_painting")]
     let filled = crate::live_layers::ready_for_picture(world);
@@ -356,8 +487,7 @@ fn advance(world: &mut World) {
     let filled = match filled {
         Ok(filled) => filled,
         Err(message) => {
-            end(world);
-            return finish(world, Err(message));
+            return fail(world, message);
         }
     };
     let mut task = world.resource_mut::<Task>();
@@ -366,9 +496,10 @@ fn advance(world: &mut World) {
         task.since = Instant::now();
     }
     if task.since.elapsed() > LONGEST_WAIT {
-        end(world);
-        let message = "The picture could not be drawn. Try a smaller one.";
-        return finish(world, Err(message.into()));
+        return fail(
+            world,
+            "The picture could not be drawn. Try a smaller one.".into(),
+        );
     }
     if task.taken {
         return;
@@ -382,9 +513,11 @@ fn advance(world: &mut World) {
     } else {
         0
     };
+    task.destination.progress(task.ready);
     if task.ready < READY_FRAMES {
         // The engine sorts lights with numbers that come back from the graphics card. A
         // slow card is some frames behind, and the picture would lack the lights.
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(device) = world.get_resource::<RenderDevice>()
             && let Err(problem) = device.poll(PollType::wait_indefinitely())
         {
@@ -392,14 +525,49 @@ fn advance(world: &mut World) {
         }
         return;
     }
+    take(world);
+}
+
+fn take(world: &mut World) {
+    #[cfg(feature = "mesh_painting")]
+    if super::scattering::missing_planes(world, world.resource::<Task>().camera) {
+        return retry_unscaled(world);
+    }
+    let mut task = world.resource_mut::<Task>();
     task.taken = true;
     let shot = Screenshot::image(task.target.clone());
-    world
-        .spawn(shot)
-        .observe(|captured: On<ScreenshotCaptured>, mut commands: Commands| {
+    let camera = task.camera;
+    world.spawn(shot).observe(
+        move |captured: On<ScreenshotCaptured>, mut commands: Commands| {
             let image = captured.image.clone();
-            commands.queue(move |world: &mut World| save(world, image));
-        });
+            commands.queue(move |world: &mut World| {
+                // A late GPU reply to a cancelled shot must not finish a retry.
+                if world
+                    .get_resource::<Task>()
+                    .is_some_and(|t| t.camera == camera)
+                {
+                    save(world, image);
+                }
+            });
+        },
+    );
+}
+
+/// A live layer can introduce glass after the camera has started.
+/// Keep the requested output size and retry once without supersampling.
+#[cfg(feature = "mesh_painting")]
+fn retry_unscaled(world: &mut World) {
+    let Some(task) = end(world) else { return };
+    if task.scale > 1 {
+        if let Err((destination, message)) =
+            start_scaled(world, task.request, task.destination, task.kind, 1)
+        {
+            failed_destination(destination, message);
+        }
+    } else {
+        failed_destination(task.destination,
+            "This graphics device cannot fit the light and glass buffers for this picture. Choose a smaller image or the path tracer.".into());
+    }
 }
 
 /// Put the scene back as it was before the picture.
@@ -421,33 +589,71 @@ fn end(world: &mut World) -> Option<Task> {
     Some(task)
 }
 
+fn fail(world: &mut World, message: String) {
+    let Some(task) = end(world) else {
+        return;
+    };
+    failed_destination(task.destination, message);
+}
+
+fn failed_destination(destination: Destination, message: String) {
+    match destination {
+        Destination::Memory { result, .. } => {
+            let _ = result.send(Err(message));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Destination::File { step, .. } => step.fail(message),
+    }
+}
+
+fn encode(
+    image: Image,
+    request: &PictureRequest,
+    kind: Kind,
+    scale: u32,
+) -> Result<Vec<u8>, String> {
+    let (width, height) = (request.width, request.height);
+    let drawn = image.data.ok_or("The picture could not be read.")?;
+    let bytes = match kind {
+        Kind::Png => {
+            let swapped = image.texture_descriptor.format == TextureFormat::Bgra8UnormSrgb;
+            reduced(&drawn, width, height, scale, request.transparent, swapped)
+                .map(|pixels| png_file(&pixels, width, height))
+        }
+        Kind::Exr => reduced_light(&drawn, width, height, scale, request.transparent)
+            .map(|pixels| exr_file(&pixels, width, height)),
+    };
+    bytes.ok_or("The picture could not be read.")?
+}
+
 fn save(world: &mut World, image: Image) {
     let Some(task) = end(world) else {
         return;
     };
-    crate::project::run_file_work(world, OPERATION, "Saving the picture.", move || {
-        let request = &task.request;
-        let (width, height) = (request.width, request.height);
-        let drawn = image.data.ok_or("The picture could not be read.")?;
-        let bytes = match task.kind {
-            Kind::Png => {
-                let swapped = image.texture_descriptor.format == TextureFormat::Bgra8UnormSrgb;
-                let (scale, transparent) = (task.scale, request.transparent);
-                reduced(&drawn, width, height, scale, transparent, swapped)
-                    .map(|pixels| png_file(&pixels, width, height))
-            }
-            Kind::Exr => reduced_light(&drawn, width, height, task.scale, request.transparent)
-                .map(|pixels| exr_file(&pixels, width, height)),
-        };
-        let bytes = bytes.ok_or("The picture could not be read.")??;
-        crate::export::write_file(&task.path, request.replace, |file| file.write_all(&bytes))?;
-        let name = task.path.file_name().unwrap_or_default().to_string_lossy();
-        let mut message = format!("Saved {name}, {width} by {height} pixels.");
-        if task.sharpened {
-            message += " Depth of field was left out, because it needs a background.";
+    if task.destination.cancelled() {
+        return;
+    }
+    match task.destination {
+        Destination::Memory { result, .. } => {
+            let _ = result.send(encode(image, &task.request, task.kind, task.scale));
         }
-        Ok(Box::new(move |_: &mut World| Ok(message)))
-    });
+        #[cfg(not(target_arch = "wasm32"))]
+        Destination::File { step, output } => {
+            step.resume(world, "Saving the picture.", move || {
+                let request = &task.request;
+                let (width, height) = (request.width, request.height);
+                let bytes = encode(image, request, task.kind, task.scale)?;
+                output.write(0, |file| file.write_all(&bytes))?;
+                let paths = output.publish()?;
+                let name = paths[0].file_name().unwrap_or_default().to_string_lossy();
+                let mut message = format!("Saved {name}, {width} by {height} pixels.");
+                if task.sharpened {
+                    message += " Depth of field was left out, because it needs a background.";
+                }
+                Ok(Box::new(move |_: &mut World| Ok(message)))
+            });
+        }
+    }
 }
 
 /// Average groups of pixels as light, weighted by how much each covers.
@@ -544,42 +750,91 @@ fn reduced_light(
     Some(pixels)
 }
 
-fn exr_file(pixels: &[[f16; 4]], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let (width, height) = (width as usize, height as usize);
-    let channels = SpecificChannels::rgba(|at: Place<usize>| {
-        let [r, g, b, a] = pixels[at.y() * width + at.x()];
-        (r, g, b, a)
-    });
-    let mut light =
-        Light::from_encoded_channels((width, height), Encoding::SMALL_LOSSLESS, channels);
-    // Rec. 709, the colours of the renderer.
-    light.attributes.chromaticities = Some(Chromaticities {
-        red: Place(0.64, 0.33),
-        green: Place(0.30, 0.60),
-        blue: Place(0.15, 0.06),
-        white: Place(0.3127, 0.3290),
-    });
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    let written = light.write().to_buffered(&mut bytes);
-    written.map_err(|e| format!("Cannot write the picture: {e}"))?;
-    Ok(bytes.into_inner())
-}
-
-fn png_file(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    let failed = |e: png::EncodingError| format!("Cannot write the picture: {e}");
-    let mut writer = encoder.write_header().map_err(failed)?;
-    writer.write_image_data(pixels).map_err(failed)?;
-    writer.finish().map_err(failed)?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_scale_accounts_for_buffer_padding_and_format() {
+        let scale = |kind, edge, bytes| render_scale(65, 30, kind, edge, bytes);
+        assert_eq!(scale(Kind::Png, 130, 768 * 60).unwrap(), 2);
+        assert_eq!(scale(Kind::Png, 129, 768 * 60).unwrap(), 1);
+        assert_eq!(scale(Kind::Png, 130, 768 * 60 - 1).unwrap(), 1);
+        assert_eq!(scale(Kind::Exr, 130, 768 * 60).unwrap(), 1);
+        assert!(scale(Kind::Exr, 130, 768 * 30 - 1).is_err());
+        assert!(scale(Kind::Png, 64, u64::MAX).is_err());
+        assert!(render_scale(u32::MAX, u32::MAX, Kind::Exr, u32::MAX, u64::MAX).is_err());
+    }
+
+    #[cfg(feature = "mesh_painting")]
+    #[test]
+    fn lost_surface_buffers_retry_once_then_restore_the_scene_and_report_failure() {
+        let mut world = World::new();
+        world.init_resource::<SceneLook>();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<area_shadows::Shaders>();
+        world.spawn((MainCamera, OrbitCamera::default(), Transform::default()));
+        let floor = world.spawn((Ground, Visibility::Visible)).id();
+        let (result, receiver) = std::sync::mpsc::channel();
+        let frames = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let destination = Destination::Memory {
+            frames: Arc::downgrade(&frames),
+            result,
+        };
+        let request = PictureRequest {
+            path: "studio.png".into(),
+            width: 129,
+            height: 63,
+            transparent: true,
+            replace: false,
+        };
+        start(&mut world, request, destination, Kind::Png).unwrap();
+        let first = world.resource::<Task>();
+        let camera = first.camera;
+        assert_eq!(first.scale, 2);
+        first.destination.progress(4);
+        retry_unscaled(&mut world);
+        let second = world.resource::<Task>();
+        assert_eq!(second.scale, 1);
+        assert_ne!(second.camera, camera);
+        assert!(world.get_entity(camera).is_err());
+        assert_eq!(world.get::<Visibility>(floor), Some(&Visibility::Hidden));
+        let images = world.resource::<Assets<Image>>();
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            images.get(&second.target).unwrap().size(),
+            UVec2::new(129, 63)
+        );
+        second.destination.progress(1);
+        assert_eq!(frames.load(Ordering::Relaxed), 4);
+        assert!(receiver.try_recv().is_err());
+        retry_unscaled(&mut world);
+        assert!(!busy(&world));
+        assert!(world.resource::<Assets<Image>>().is_empty());
+        assert_eq!(world.get::<Visibility>(floor), Some(&Visibility::Visible));
+        let failure = receiver.try_recv().unwrap().unwrap_err();
+        assert!(failure.contains("path tracer"), "{failure}");
+    }
+
+    #[test]
+    fn a_missing_render_device_leaves_the_profile_alone() {
+        let mut world = World::new();
+        world.init_resource::<SceneLook>();
+        let before = world.resource::<SceneLook>().render;
+        let result = PictureRender::start(
+            &mut world,
+            PictureRequest {
+                path: "camera.png".into(),
+                width: 65,
+                height: 30,
+                transparent: true,
+                replace: false,
+            },
+        );
+        assert!(result.err().unwrap().contains("graphics device"));
+        assert_eq!(world.resource::<SceneLook>().render, before);
+        assert!(!busy(&world));
+    }
 
     #[test]
     fn edges_against_nothing_keep_the_color_of_the_object() {
@@ -652,6 +907,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn impossible_pictures_are_refused_before_anything_is_drawn() {
         let folder = std::env::temp_dir();
         let request = |name: &str, width| PictureRequest {
@@ -665,7 +921,8 @@ mod tests {
         assert_eq!(kind("pentimento-new.png"), Kind::Png);
         assert_eq!(kind("pentimento-new.EXR"), Kind::Exr);
         assert!(check(&request("pentimento-new.jpg", 100)).is_err());
-        assert!(check(&request("pentimento-new.png", 9000)).is_err());
+        assert!(check(&request("pentimento-new.png", 9000)).is_ok());
+        assert!(check(&request("pentimento-new.exr", 1)).is_ok());
         assert!(check(&request("pentimento-new.png", 0)).is_err());
         assert!(check(&request("no-such-folder/new.png", 100)).is_err());
         let mut relative = request("a.png", 100);

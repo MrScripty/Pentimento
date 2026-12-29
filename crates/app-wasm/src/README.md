@@ -1,16 +1,17 @@
 # crates/app-wasm/src
 
 ## Purpose
-This directory contains the WASM entrypoint used when Pentimento runs inside Electron.
+This directory contains the WASM entrypoint used when Pentimento runs in Electron or a standalone browser.
 
 ## Contents
 | File/Folder | Description |
 |-------------|-------------|
+| `files.rs` | Browser file promises and project operations at frame boundaries. |
 | `lib.rs` | WASM app bootstrap and Bevy plugin setup. |
 | `bridge.rs` | Custom-event transport between browser JavaScript and Bevy WASM. |
 
 ## Problem
-Electron needs Bevy compiled to WASM while keeping the message contract consistent with the native frontends.
+The web hosts need Bevy compiled to WASM while keeping the message contract consistent with the native frontends.
 
 ## Constraints
 - Must target `wasm32-unknown-unknown`.
@@ -28,7 +29,7 @@ Expose a minimal WASM app plus a browser-event bridge and keep host-specific Ele
 - Contract field names remain aligned with the native IPC schema.
 
 ## Revisit Triggers
-- Another WASM host replaces Electron.
+- A host needs streaming or asynchronous file operations.
 - The browser bridge requires persistent buffering or replay semantics.
 
 ## Dependencies
@@ -38,20 +39,6 @@ Expose a minimal WASM app plus a browser-event bridge and keep host-specific Ele
 ## Related ADRs
 - `ADR-001` active frontends and contract ownership.
 
-## Usage Examples
-```rust
-#[wasm_bindgen(start)]
-pub fn start() {
-    pentimento_wasm::run();
-}
-```
+## Usage
 
-## API Consumer Contract
-- The browser host loads the generated WASM bundle and dispatches custom events for UI-to-Bevy messages.
-- Consumers must initialize the module before sending bridge events.
-- Invalid message payloads should be rejected by the JavaScript side before they reach WASM.
-
-## Structured Producer Contract
-- The crate emits browser custom events and consumes JSON payloads that mirror `UiToBevy`/`BevyToUi`.
-- Contract changes require updates in the Electron shell and browser bridge code.
-- No persisted artifacts are produced beyond the build output bundle.
+Follow the [web build and test instructions](../../../docs/releases.md#web-distribution).

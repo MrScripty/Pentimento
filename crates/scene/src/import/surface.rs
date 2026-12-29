@@ -14,9 +14,12 @@ const PART: usize = 4096;
 /// entry per position.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Surface {
+    pub animation: Option<crate::animation::Animation>,
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub uv1: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
     pub triangles: Vec<[u32; 3]>,
 }
 
@@ -33,8 +36,11 @@ impl Surface {
     /// triangles, and give it normals. The result can have no triangles left.
     pub fn finish(mut self) -> Result<Self, String> {
         let count = self.positions.len();
+        super::check_indices(count, self.triangles.len())?;
         if !self.normals.is_empty() && self.normals.len() != count
             || !self.uvs.is_empty() && self.uvs.len() != count
+            || !self.uv1.is_empty() && self.uv1.len() != count
+            || !self.colors.is_empty() && self.colors.len() != count
         {
             return Err("The model's vertex data has different lengths.".into());
         }
@@ -52,17 +58,44 @@ impl Surface {
         {
             return Err("The model has vertices at impossible places.".into());
         }
-        let uvs = self.uvs.par_iter_mut();
+        if self
+            .colors
+            .iter()
+            .flatten()
+            .any(|v| !(0.0..=1.0).contains(v))
+        {
+            return Err("Vertex colors must be finite unit components".into());
+        }
+        let uvs = self.uvs.par_iter_mut().chain(self.uv1.par_iter_mut());
         uvs.filter(|uv| !uv.iter().all(|v| v.is_finite()))
             .for_each(|uv| *uv = [0.0; 2]);
-        self.drop_flat_triangles();
+        // A face collapsed in the initial pose may open up as its joints move.
+        if self.animation.is_none() {
+            self.drop_flat_triangles();
+        }
         self.drop_unused_vertices();
         let usable = self.normals.par_iter_mut().all(|n| {
             let unit = Vec3::from(*n).normalize_or_zero();
             *n = unit.to_array();
             unit != Vec3::ZERO
         });
-        if self.normals.is_empty() || !usable {
+        if (self.normals.is_empty() || !usable)
+            && self.animation.as_ref().is_some_and(|a| a.normals.is_some())
+        {
+            // The file already defines smoothing boundaries through its indexed
+            // normals. A shape without normal deltas can still use those seams.
+            let mut normals = vec![Vec3::ZERO; self.positions.len()];
+            for triangle in &self.triangles {
+                let face = area_normal(corners(&self.positions, triangle));
+                for vertex in triangle {
+                    normals[*vertex as usize] += face;
+                }
+            }
+            self.normals = normals
+                .into_iter()
+                .map(|n| n.normalize_or(Vec3::Y).to_array())
+                .collect();
+        } else if self.normals.is_empty() || !usable {
             self = self.with_smooth_normals();
         }
         Ok(self)
@@ -104,14 +137,15 @@ impl Surface {
 
     /// Replace the vertices by copies of these.
     fn take_vertices(&mut self, from: &[u32]) {
-        fn take<T: Copy + Send + Sync>(values: &mut Vec<T>, from: &[u32]) {
-            if !values.is_empty() {
-                *values = from.par_iter().map(|v| values[*v as usize]).collect();
-            }
+        use crate::animation::take_vertices as take;
+        if let Some(animation) = &mut self.animation {
+            animation.remap_vertices(from);
         }
         take(&mut self.positions, from);
         take(&mut self.normals, from);
         take(&mut self.uvs, from);
+        take(&mut self.uv1, from);
+        take(&mut self.colors, from);
     }
 
     /// Normals averaged over the faces around each vertex that bend only a little.
@@ -164,7 +198,12 @@ impl Surface {
                 };
                 let source = vertex(corner);
                 let same = |(other, n): &(u32, Vec3)| {
-                    n.dot(normal) > 0.9999
+                    (self.animation.is_none() || *other == source)
+                        && n.dot(normal) > 0.9999
+                        && (self.colors.is_empty()
+                            || self.colors[*other as usize] == self.colors[source as usize])
+                        && (self.uv1.is_empty()
+                            || self.uv1[*other as usize] == self.uv1[source as usize])
                         && (self.uvs.is_empty()
                             || self.uvs[*other as usize] == self.uvs[source as usize])
                 };
@@ -227,24 +266,6 @@ impl Surface {
             self.triangles.par_iter_mut().for_each(|t| t.swap(1, 2));
         }
         self.drop_flat_triangles();
-    }
-
-    /// Add the triangles of another surface.
-    pub fn append(&mut self, other: Surface) {
-        let first = self.positions.len() as u32;
-        if self.uvs.is_empty() != other.uvs.is_empty() {
-            self.uvs.resize(self.positions.len(), [0.0; 2]);
-        }
-        let end = self.positions.len() + other.positions.len();
-        self.positions.extend(other.positions);
-        self.normals.extend(other.normals);
-        self.uvs.extend(other.uvs);
-        if !self.uvs.is_empty() {
-            self.uvs.resize(end, [0.0; 2]);
-        }
-        let triangles = other.triangles.into_iter();
-        self.triangles
-            .extend(triangles.map(|t| t.map(|v| v + first)));
     }
 
     /// Bring texture coordinates that lie in one other tile back to the first one.

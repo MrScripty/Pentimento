@@ -5,7 +5,7 @@
 //! mapping, which nothing else in Pentimento uses. The programs of all others stay as
 //! they were, to the letter.
 
-use crate::look::area_shadows::engine::{self, Change};
+use crate::look::shaders::{self as engine, Change};
 use bevy::prelude::*;
 use bevy::shader::Shader;
 
@@ -14,7 +14,7 @@ pub(super) const LIGHT: &str = "SCATTER_LIGHT";
 /// The same for the side that is turned away.
 pub(super) const BACK: &str = "SCATTER_BACK";
 
-const CHANGES: [Change; 4] = [
+const CHANGES: [Change; 5] = [
     Change {
         file: "bevy_pbr/render/pbr_types.wesl",
         texts: &[(
@@ -83,6 +83,11 @@ const CHANGES: [Change; 4] = [
     in.flags |= MESH_FLAGS_TRANSMITTED_SHADOW_RECEIVER_BIT;
 }
 @if(SCATTER_LIGHT) {
+    @if(SCATTER_BACK)
+    if (in.scatter < LEAST_SCATTER && in.material.specular_transmission > 0.0) {
+        // The opposite face of a transparent solid supplies the exit depth.
+        return packed_light(vec3<f32>(0.0), in);
+    }
     if (in.scatter < LEAST_SCATTER) {
         discard;
     }
@@ -104,6 +109,10 @@ const CHANGES: [Change; 4] = [
     in.V = in.N;
 }
 @if(RELIEF_MAPPING && VIEW_TRANSMISSION_TEXTURE && !SCATTER_LIGHT) {
+    @if(STANDARD_MATERIAL_SPECULAR_TRANSMISSION)
+    if (in.material.specular_transmission > 0.0) {
+        in.material.thickness = glass_distance(in);
+    }
     let spreading = saturate((in.scatter - LEAST_SCATTER) / (1.0 - LEAST_SCATTER));
     if (spreading > 0.0) {
         let found = light_from_below(in);
@@ -170,6 +179,47 @@ const CHANGES: [Change; 4] = [
             ),
         ],
         more: light,
+    },
+    Change {
+        file: "bevy_pbr/transmission.wesl",
+        texts:&[
+            // A rough glass sample must stay inside screen color, even
+            // when the texture contains adjacent subsurface light planes.
+            ("let offset_position = (subview_position * viewport_size + viewport_origin) / full_size;",
+             "let edge = clamp(subview_position * viewport_size, vec2<f32>(0.5), viewport_size - 0.5);
+    let offset_position = (edge + viewport_origin) / full_size;"),
+            ("let modified_offset_position = offset_position + rotated_spiral_offset * blur_intensity * (1.0 - f32(pixel_checkboard) * 0.1);",
+             "let full_size = vec2<f32>(textureDimensions(view_bindings::view_transmission_texture));
+        let viewport = view_bindings::view.viewport;
+        let offset_pixels = rotated_spiral_offset * viewport.zw * blur_intensity * (1.0 - f32(pixel_checkboard) * 0.1);
+        let modified_offset_position = clamp(offset_position * full_size + offset_pixels,
+            viewport.xy + 0.5, viewport.xy + viewport.zw - 0.5) / full_size;"),
+            ("offset_position * view_bindings::view.viewport.zw, 0.0, 0.0), 0u) > frag_coord.z {
+        background_color",
+             "offset_position * vec2<f32>(textureDimensions(view_bindings::view_transmission_texture)), 0.0, 0.0), 0u) > frag_coord.z {
+        background_color"),
+            ("modified_offset_position * view_bindings::view.viewport.zw, 0.0, 0.0), 0u)",
+             "modified_offset_position * full_size, 0.0, 0.0), 0u)"),
+            // Bevy looks down -Z. With a negative radius the limiter
+            // divides black by zero. NaNs then erase reflections on WebGL.
+            ("(transmission_roughness * transmission_roughness) / view_z;",
+             "(transmission_roughness * transmission_roughness) / max(abs(view_z), 0.000001);"),
+            ("let normalized_rgb = normalize(sample.rgb);
+        result += vec4(min(sample.rgb, normalized_rgb / saturate(blur_intensity / 2.0)), sample.a);",
+             "let limit = max(1.0, length(sample.rgb) * saturate(blur_intensity / 2.0));
+        result += vec4(sample.rgb / limit, sample.a);"),
+            // In a low dynamic range target, the inverse tone curve
+            // estimates its multiplier from the ratio of two lengths.
+            ("background_color = approximate_inverse_tone_mapping(background_color, view_bindings::view.color_grading);",
+             "if (any(background_color.rgb > vec3<f32>(0.0))) {
+        background_color = approximate_inverse_tone_mapping(background_color, view_bindings::view.color_grading);
+    }"),
+            ("result = approximate_inverse_tone_mapping(result, view_bindings::view.color_grading);",
+             "if (any(result.rgb > vec3<f32>(0.0))) {
+        result = approximate_inverse_tone_mapping(result, view_bindings::view.color_grading);
+    }"),
+        ],
+        more:String::new,
     },
     Change {
         file: "bevy_pbr/render/pbr_lighting.wesl",

@@ -23,7 +23,7 @@ use painting::{FaceSides, HeightMap, ShownHit, ShownSurface, SurfaceMesh, Surfac
 use pentimento_ipc::{PaintedHeightSettings, PaintedHeightView};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use web_time::Instant;
 
 /// Triangles up to which a surface is displaced at once, without another thread.
 const QUICK: usize = 60_000;
@@ -144,6 +144,44 @@ impl Displaced {
             revision: 0,
         }
     }
+    /// Build the same surface synchronously for a detached render. No display
+    /// meshes or child entities are needed to join it for export.
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    pub(crate) fn for_output(
+        relief: Arc<Relief>,
+        mesh: &Mesh,
+        material: Handle<StandardMaterial>,
+        settings: PaintedHeightSettings,
+        map: Arc<HeightMap>,
+    ) -> Result<Self, String> {
+        let below = relief.atlas().mesh();
+        let splits = splits(&relief, &settings);
+        let faces = super::Faces::triangles(below.face_count(), true).after(splits);
+        sculpting::operations::room_for(faces).map_err(|e| e.to_string())?;
+        let attrs = vertices(mesh, below)
+            .ok_or("Cannot displace a mesh without normals and texture coordinates")?;
+        let surface = ShownSurface::new(below, attrs, splits, &map, settings.amount);
+        let shown = Shown {
+            surface: Arc::new(surface),
+            entities: Vec::new(),
+            material,
+            whole: OnceLock::new(),
+        };
+        Ok(Self {
+            relief,
+            splits,
+            amount: settings.amount,
+            map,
+            shown: Some(shown),
+            making: None,
+            late: Late::default(),
+            repainted: false,
+            layers: None,
+            outline: None,
+            revision: 0,
+        })
+    }
+
     /// The heights that it shows, unless they are still to be read.
     #[cfg(feature = "sculpting")]
     pub fn map(&self) -> Option<&Arc<HeightMap>> {
@@ -290,6 +328,10 @@ pub(crate) fn vertices(mesh: &Mesh, surface: &SurfaceMesh) -> Option<Vertices> {
         return None;
     };
     let vertices = Vertices::new(surface, positions, normals, tangents, uvs)?;
+    let vertices = match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+        Some(VertexAttributeValues::Float32x2(uvs)) => vertices.with_uv1(uvs),
+        _ => vertices,
+    };
     Some(match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
         Some(VertexAttributeValues::Float32x4(colors)) => vertices.with_colors(colors),
         _ => vertices,
@@ -307,6 +349,12 @@ fn piece_mesh(piece: &Piece) -> Mesh {
     mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, piece.tangents.clone());
     let uvs: Vec<_> = piece.uvs.iter().map(|uv| uv.to_array()).collect();
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    if !piece.uv1.is_empty() {
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_UV_1,
+            piece.uv1.iter().map(|uv| uv.to_array()).collect::<Vec<_>>(),
+        );
+    }
     if !piece.colors.is_empty() {
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, piece.colors.clone());
     }
@@ -494,8 +542,7 @@ pub(crate) fn show_displaced(
                     // Without a receiver nobody wants it any more.
                     let _ = sender.send(made);
                 };
-                let thread = std::thread::Builder::new().name("displacement".into());
-                let running = thread.spawn(work).is_ok();
+                let running = crate::background::start("displacement", work).is_ok();
                 displaced.making = running.then(|| Mutex::new(receiver));
             }
         } else if all || !changed.is_empty() {

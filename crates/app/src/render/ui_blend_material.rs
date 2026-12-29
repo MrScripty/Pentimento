@@ -1,7 +1,6 @@
 //! Custom UI material for alpha-blended Dioxus/Vello overlay
 //!
-//! This material properly samples the Vello-rendered texture (linear color space)
-//! and blends it over the 3D scene with correct alpha compositing.
+//! Decode sRGB from the Vello overlay before compositing over the scene.
 
 use bevy::asset::embedded_asset;
 use bevy::prelude::*;
@@ -20,9 +19,6 @@ impl Plugin for UiBlendMaterialPlugin {
 }
 
 /// Custom UI material that samples a texture with proper alpha blending
-///
-/// This is used for the Dioxus/Vello UI overlay, which renders to a linear
-/// color space texture that needs to be composited over the 3D scene.
 #[derive(Asset, AsBindGroup, TypePath, Clone)]
 pub struct UiBlendMaterial {
     #[texture(0)]

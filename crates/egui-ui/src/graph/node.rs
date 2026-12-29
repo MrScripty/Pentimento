@@ -7,84 +7,18 @@ use crate::{
 };
 use pentimento_frontend_core::{
     colors::to_srgb,
-    graph_layout::{HEAD, NodeShape, PICTURE, Point, ROW},
-    material_graph::{Control, GraphLink, MaterialGraph, ParamValue, SocketType},
+    graph_layout::{HEAD, NodeShape, PICTURE, ROW},
+    material_graph::{Control, MaterialGraph, ParamValue, SocketType},
     pictures::Picture,
 };
 
-/// Half the side of the area that takes a press on a socket.
-pub(super) const REACH: f32 = 10.0;
-
+pub(super) use pentimento_frontend_core::graph_editor::{REACH, Socket, place};
 pub(super) fn socket_color(socket: SocketType) -> Color32 {
     match socket {
         SocketType::Value => Color32::from_rgb(0xb4, 0xb4, 0xb4),
         SocketType::Color => Color32::from_rgb(0xd9, 0xb4, 0x4a),
         SocketType::Vector => Color32::from_rgb(0x7f, 0x9f, 0xd6),
         SocketType::Surface => Color32::from_rgb(0x6c, 0xc0, 0x8b),
-    }
-}
-
-/// One end of a link.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Socket {
-    pub(super) node: u32,
-    /// At the right side of its node.
-    pub(super) output: bool,
-    pub(super) key: String,
-    pub(super) socket: SocketType,
-}
-impl Socket {
-    /// The sockets of a node from above, outputs first.
-    pub(super) fn all(shape: &NodeShape) -> Vec<Self> {
-        let node = shape.node.id;
-        let outputs = shape.info.outputs.iter().map(|o| (true, &o.key, o.socket));
-        let inputs = shape.inputs.iter().map(|s| {
-            let socket = s.socket.unwrap_or(SocketType::Value);
-            (false, &s.key, socket)
-        });
-        outputs
-            .chain(inputs)
-            .map(|(output, key, socket)| Self {
-                node,
-                output,
-                key: key.clone(),
-                socket,
-            })
-            .collect()
-    }
-    /// The link between two sockets, or why there cannot be one.
-    pub(super) fn joined(&self, other: &Self) -> Result<GraphLink, &'static str> {
-        let (from, to) = match (self.output, other.output) {
-            (true, false) => (self, other),
-            (false, true) => (other, self),
-            (true, true) => return Err("Two outputs cannot be linked."),
-            (false, false) => return Err("Two inputs cannot be linked."),
-        };
-        Ok(GraphLink {
-            from: from.node,
-            output: from.key.clone(),
-            to: to.node,
-            input: to.key.clone(),
-        })
-    }
-    pub(super) fn linked(&self, graph: &MaterialGraph) -> bool {
-        graph.links.iter().any(|l| {
-            if self.output {
-                l.from == self.node && l.output == self.key
-            } else {
-                l.to == self.node && l.input == self.key
-            }
-        })
-    }
-}
-
-/// Where the socket in a row lies, in units of the canvas.
-pub(super) fn place(shape: &NodeShape, row: usize) -> Point {
-    let outputs = shape.info.outputs.len();
-    if row < outputs {
-        shape.output(row)
-    } else {
-        shape.input(row - outputs)
     }
 }
 

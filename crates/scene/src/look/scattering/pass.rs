@@ -4,7 +4,7 @@
 //! camera, with other output. So whatever the engine or `area_shadows` knows about light
 //! holds here too.
 
-use super::{Scattering, engine};
+use super::{PicturePlanes, Scattering, engine};
 use bevy::camera::{MainPassResolutionOverride, Viewport};
 use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, main_opaque_pass_3d};
 use bevy::core_pipeline::{Core3d, Core3dSystems};
@@ -13,7 +13,8 @@ use bevy::image::ToExtents;
 use bevy::math::UVec2;
 use bevy::pbr::{
     DrawMaterial, MeshPipeline, RenderMaterialInstances, RenderMeshInstances,
-    SpecializedMaterialPipelineCache, ViewTransmissionTexture,
+    ScreenSpaceTransmission, SpecializedMaterialPipelineCache, Transmissive3d,
+    ViewTransmissionTexture,
 };
 use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
@@ -85,7 +86,9 @@ impl Plugin for PassPlugin {
                     queue.in_set(RenderSystems::QueueMeshes),
                     sort_phase_system::<Front>.in_set(RenderSystems::PhaseSort),
                     sort_phase_system::<Behind>.in_set(RenderSystems::PhaseSort),
-                    prepare.in_set(RenderSystems::PrepareResources),
+                    // Bevy installs a color-only texture for glass in
+                    // PrepareResources. Extend that binding before it is read.
+                    prepare.in_set(RenderSystems::PrepareResourcesFlush),
                 ),
             )
             .add_systems(
@@ -279,7 +282,7 @@ fn queue(
         };
         for (_, &entity) in visible.iter_visible() {
             let material = materials.instances.get(&entity);
-            let Some(&glows) = material.and_then(|m| scattering.0.get(&m.asset_id)) else {
+            let Some(&sides) = material.and_then(|m| scattering.0.get(&m.asset_id)) else {
                 continue;
             };
             let mesh = instances.render_mesh_queue_data(entity);
@@ -288,15 +291,17 @@ fn queue(
             let (Some(mesh), Some([near, far])) = (mesh, own) else {
                 continue;
             };
-            front.add_transient(Side {
-                entity,
-                pipeline: near,
-                draw_function: near_function,
-                batch_range: 0..1,
-                extra_index: PhaseItemExtraIndex::None,
-                indexed: mesh.indexed(),
-            });
-            if glows {
+            if sides.front {
+                front.add_transient(Side {
+                    entity,
+                    pipeline: near,
+                    draw_function: near_function,
+                    batch_range: 0..1,
+                    extra_index: PhaseItemExtraIndex::None,
+                    indexed: mesh.indexed(),
+                });
+            }
+            if sides.back {
                 behind.add_transient(Side {
                     entity,
                     pipeline: far,
@@ -314,7 +319,8 @@ fn queue(
 /// be drawn to while they are bound.
 #[derive(Component)]
 struct Targets {
-    front: CachedTexture,
+    layout: Layout,
+    front: Option<CachedTexture>,
     behind: Option<CachedTexture>,
     depth: CachedTexture,
     size: UVec2,
@@ -347,27 +353,61 @@ fn prepare(
     front: Res<ViewSortedRenderPhases<Front>>,
     behind: Res<ViewSortedRenderPhases<Behind>>,
     mut sampler: Local<Option<Sampler>>,
-    views: Query<(Entity, &ExtractedView, &ExtractedCamera, Has<Targets>)>,
+    glass: Res<ViewSortedRenderPhases<Transmissive3d>>,
+    views: Query<(
+        Entity,
+        &ExtractedView,
+        &ExtractedCamera,
+        Has<Targets>,
+        Has<ViewTransmissionTexture>,
+        &ScreenSpaceTransmission,
+        Option<&PicturePlanes>,
+    )>,
 ) {
-    for (entity, view, camera, has_targets) in &views {
+    for (entity, view, camera, has_targets, has_texture, steps, report) in &views {
         let id = view.retained_view_entity;
-        let some = front.get(&id).is_some_and(|phase| !phase.items.is_empty());
-        let Some(size) = camera.physical_target_size.filter(|_| some) else {
+        let near = front.get(&id).is_some_and(|phase| !phase.items.is_empty());
+        let far = behind.get(&id).is_some_and(|phase| !phase.items.is_empty());
+        let refracts =
+            steps.steps > 0 && glass.get(&id).is_some_and(|phase| !phase.items.is_empty());
+        let layout = camera
+            .physical_target_size
+            .filter(|_| near || far)
+            .filter(|_| !refracts || view.target_format == FORMAT)
+            .and_then(|size| {
+                Layout::new(
+                    size,
+                    near,
+                    far,
+                    refracts,
+                    device.limits().max_texture_dimension_2d,
+                )
+                .map(|layout| (layout, size))
+            });
+        if let Some(report) = report {
+            let missing =
+                (near || far) && camera.physical_target_size.is_some() && layout.is_none();
+            report
+                .0
+                .store(missing, std::sync::atomic::Ordering::Relaxed);
+        }
+        let Some((layout, size)) = layout else {
             if has_targets {
-                commands
-                    .entity(entity)
-                    .remove::<(Targets, ViewTransmissionTexture)>();
+                commands.entity(entity).remove::<Targets>();
+            }
+            // Keep Bevy's fresh color-only binding if glass remains.
+            if has_texture && !refracts {
+                commands.entity(entity).remove::<ViewTransmissionTexture>();
             }
             continue;
         };
-        let glows = behind.get(&id).is_some_and(|phase| !phase.items.is_empty());
-        let glows = glows && size.y * 2 <= device.limits().max_texture_dimension_2d;
         let target = TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC;
         let depth = TextureUsages::RENDER_ATTACHMENT;
         let mut get = |descriptor| textures.get(&device, descriptor);
         let targets = Targets {
-            front: get(texture("scattered_light", size, FORMAT, target)),
-            behind: glows.then(|| get(texture("scattered_light_behind", size, FORMAT, target))),
+            layout,
+            front: near.then(|| get(texture("scattered_light", size, FORMAT, target))),
+            behind: far.then(|| get(texture("scattered_light_behind", size, FORMAT, target))),
             depth: get(texture(
                 "scattered_light_depth",
                 size,
@@ -377,15 +417,12 @@ fn prepare(
             size,
         };
         let read = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
-        let shared = get(texture(
-            "entered_light",
-            shared_size(size, glows),
-            FORMAT,
-            read,
-        ));
+        let shared = get(texture("entered_light", layout.extent, FORMAT, read));
         let sampler = sampler.get_or_insert_with(|| {
             device.create_sampler(&SamplerDescriptor {
                 label: Some("entered_light_sampler"),
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
                 ..default()
             })
         });
@@ -400,11 +437,48 @@ fn prepare(
     }
 }
 
-/// Size of the texture that materials read. An odd width tells them that the far side is
-/// in the lower half.
-fn shared_size(size: UVec2, glows: bool) -> UVec2 {
-    let width = size.x.next_multiple_of(2) + u32::from(glows);
-    UVec2::new(width, size.y * (1 + u32::from(glows)))
+/// A single binding keeps screen color and the two illumination passes
+/// separate. Each plane occupies a complete frame. Bevy copies color to
+/// the origin after opaque rendering and before each glass layer. The low
+/// four bits of the width describe the other planes to `light.wesl`.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    extent: UVec2,
+    stride: UVec2,
+    first: u32,
+    near: u32,
+}
+
+impl Layout {
+    fn new(size: UVec2, near: bool, far: bool, glass: bool, limit: u32) -> Option<Self> {
+        let flags = u32::from(near) | u32::from(far) << 1 | u32::from(glass) << 2;
+        let count = flags.count_ones();
+        let width = size.x.next_multiple_of(16);
+        let common = Self {
+            first: u32::from(glass),
+            near: u32::from(near),
+            extent: UVec2::ZERO,
+            stride: UVec2::ZERO,
+        };
+        if width + flags <= limit && size.y <= limit / count {
+            return Some(Self {
+                extent: UVec2::new(width + flags, size.y * count),
+                stride: UVec2::Y * size.y,
+                ..common
+            });
+        }
+        if width * count + flags + 8 <= limit && size.y <= limit {
+            return Some(Self {
+                extent: UVec2::new(width * count + flags + 8, size.y),
+                stride: UVec2::X * width,
+                ..common
+            });
+        }
+        None
+    }
+    fn offset(self, back: bool) -> UVec2 {
+        self.stride * (self.first + if back { self.near } else { 0 })
+    }
 }
 
 fn draw(
@@ -424,7 +498,7 @@ fn draw(
     let (camera, extracted, targets, shared, smaller) = view.into_inner();
     let id = extracted.retained_view_entity;
     let viewport = Viewport::from_viewport_and_override(camera.viewport.as_ref(), smaller);
-    let sides = [Some(&targets.front), targets.behind.as_ref()];
+    let sides = [targets.front.as_ref(), targets.behind.as_ref()];
     for (half, target) in (0..).zip(sides) {
         let Some(target) = target else { continue };
         let diagnostics = ctx.diagnostic_recorder();
@@ -471,7 +545,9 @@ fn draw(
         span.end(&mut pass);
         drop(pass);
         let mut place = shared.texture.as_image_copy();
-        place.origin.y = half * targets.size.y;
+        let at = targets.layout.offset(half == 1);
+        place.origin.x = at.x;
+        place.origin.y = at.y;
         ctx.command_encoder().copy_texture_to_texture(
             target.texture.as_image_copy(),
             place,
@@ -485,14 +561,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_odd_width_tells_of_the_far_side() {
-        for width in [800, 801] {
-            let size = UVec2::new(width, 600);
-            let near = shared_size(size, false);
-            let both = shared_size(size, true);
-            assert!(near.x >= width && near.x.is_multiple_of(2) && near.y == 600);
-            assert!(both.x >= width && !both.x.is_multiple_of(2) && both.y == 1200);
+    fn glass_and_light_planes_never_overlap() {
+        for flags in 1..8u32 {
+            let (near, far, glass) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            if !(near || far) {
+                continue;
+            }
+            for size in [UVec2::new(801, 510), UVec2::new(255, 1737)] {
+                let layout = Layout::new(size, near, far, glass, 2048).unwrap();
+                assert!(layout.extent.max_element() <= 2048);
+                assert_eq!(layout.extent.x & 7, flags);
+                let mut occupied = Vec::new();
+                if glass {
+                    occupied.push(UVec2::ZERO);
+                }
+                if near {
+                    occupied.push(layout.offset(false));
+                }
+                if far {
+                    occupied.push(layout.offset(true));
+                }
+                for (i, at) in occupied.iter().enumerate() {
+                    assert!((*at + size).cmple(layout.extent).all());
+                    assert!(!occupied[..i].contains(at));
+                }
+            }
         }
+        assert!(Layout::new(UVec2::splat(2048), true, true, true, 2048).is_none());
     }
 
     #[test]

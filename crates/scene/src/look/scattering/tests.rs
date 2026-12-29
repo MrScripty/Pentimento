@@ -46,17 +46,12 @@ impl Studio {
     /// A camera that looks down from above on what is around the origin.
     fn new(msaa: Msaa, perspective: bool) -> Self {
         let mut app = App::new();
-        app.add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: None,
-                    exit_condition: bevy::window::ExitCondition::DontExit,
-                    ..default()
-                })
-                .set(RenderPlugin {
-                    synchronous_pipeline_compilation: true,
-                    ..default()
-                }),
+        crate::offscreen::graphics(
+            &mut app,
+            RenderPlugin {
+                synchronous_pipeline_compilation: true,
+                ..default()
+            },
         )
         .init_resource::<super::super::area_shadows::engine::Shaders>()
         .init_resource::<Abilities>()

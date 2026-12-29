@@ -9,6 +9,7 @@ pub enum FileOperation {
     Save,
     Open,
     Import,
+    ImportAtSource,
     Export,
     Surroundings,
     Render,
@@ -22,6 +23,38 @@ pub struct FileWords {
     pub example: &'static str,
 }
 
+/// A timeline render uses the project's camera and a private copy of the
+/// sampling options. The chooser path is only a prefix for numbered files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceOptions {
+    pub object: String,
+    pub clip: String,
+    pub end: f32,
+    pub additional: crate::timeline::ClipChoices,
+    pub range: pentimento_ipc::FrameRange,
+    /// Preserve a manually chosen frame count even if a clip happens to fit.
+    pub follow_last_key: bool,
+    pub samples: u32,
+    pub bounces: u32,
+    pub seed: u32,
+}
+
+impl SequenceOptions {
+    pub fn last_key(&self) -> f32 {
+        crate::timeline::last_key(self.end, &self.additional)
+    }
+
+    pub fn through_end(&self) -> u32 {
+        let end = self.last_key();
+        let span = (f64::from(end) - self.range.start_seconds).max(0.);
+        let last = (span * self.range.fps) as u32;
+        // Use the same f32 comparison as the curve evaluator. A key at e.g.
+        // 0.2s stored in f32 should land exactly on frame 7 at 30 fps.
+        let extra = u32::from(self.range.time_at(last) < end);
+        last.saturating_add(extra).saturating_add(1)
+    }
+}
+
 /// What the user chose in a dialog besides the path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileOptions {
@@ -32,6 +65,7 @@ pub struct FileOptions {
     pub replace: bool,
     pub size: [u32; 2],
     pub transparent: bool,
+    pub sequence: Option<SequenceOptions>,
     /// The light that a picture is chosen for.
     pub light: u32,
 }
@@ -43,13 +77,15 @@ impl Default for FileOptions {
             replace: false,
             size: [1920, 1080],
             transparent: false,
+            sequence: None,
             light: 0,
         }
     }
 }
 
-/// Sides of a saved picture that the renderer takes, and usual ones.
-pub const PICTURE_SIDE: [u32; 2] = [16, 8192];
+/// Positive pixel dimensions. The renderer checks the actual device or
+/// available memory when it knows the output format and both dimensions.
+pub const PICTURE_SIDE: [u32; 2] = [1, u32::MAX];
 pub const PICTURE_SIZES: [[u32; 2]; 6] = [
     [1280, 720],
     [1920, 1080],
@@ -91,11 +127,12 @@ impl DisplacedObjects {
 }
 
 impl FileOperation {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::New,
         Self::Save,
         Self::Open,
         Self::Import,
+        Self::ImportAtSource,
         Self::Export,
         Self::Surroundings,
         Self::Render,
@@ -109,6 +146,7 @@ impl FileOperation {
             Self::Save => "Save",
             Self::Open => "Open",
             Self::Import => "Import",
+            Self::ImportAtSource => "ImportAtSource",
             Self::Export => "Export",
             Self::Surroundings => "Surroundings",
             Self::Render => "Render",
@@ -151,6 +189,12 @@ impl FileOperation {
                 "/home/me/chair.glb",
                 "Add the objects of a glTF, OBJ, STL or PLY file to the scene, with their materials and textures.",
             ),
+            Self::ImportAtSource => words(
+                "Import at file coordinates",
+                "Import",
+                "/home/me/part.glb",
+                "Keep the file’s scale, origins and placement so parts of an assembly line up. Objects can overlap.",
+            ),
             Self::Export => words(
                 "Export model",
                 "Export",
@@ -185,6 +229,7 @@ impl FileOperation {
             Self::Save => Some(FileUse::SaveProject),
             Self::Open => Some(FileUse::OpenProject),
             Self::Import => Some(FileUse::ImportModel),
+            Self::ImportAtSource => Some(FileUse::ImportModelAtSource),
             Self::Export => Some(FileUse::ExportModel),
             Self::Surroundings => Some(FileUse::OpenPanorama),
             Self::Render => Some(FileUse::SavePicture),
@@ -213,6 +258,7 @@ impl FileOperation {
             Self::Save => UiToBevy::ProjectCommand(ProjectCommand::Save { path }),
             Self::Open => UiToBevy::ProjectCommand(ProjectCommand::Open { path }),
             Self::Import => UiToBevy::ModelCommand(ModelCommand::Import { path }),
+            Self::ImportAtSource => UiToBevy::ModelCommand(ModelCommand::ImportAtSource { path }),
             Self::Export => UiToBevy::ModelCommand(ModelCommand::Export {
                 path,
                 selected_only: options.selected_only,
@@ -224,13 +270,32 @@ impl FileOperation {
                 id: options.light,
                 path,
             }),
-            Self::Render => UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
-                path,
-                width: options.size[0],
-                height: options.size[1],
-                transparent: options.transparent,
-                replace,
-            })),
+            Self::Render => match &options.sequence {
+                Some(sequence) => UiToBevy::RenderSequence(pentimento_ipc::SequenceRequest {
+                    expected_generation: generation.into(),
+                    object: sequence.object.clone(),
+                    clip: sequence.clip.clone(),
+                    additional: crate::timeline::targets(&sequence.additional),
+                    range: sequence.range,
+                    path,
+                    profile: pentimento_ipc::RenderProfile {
+                        renderer: pentimento_ipc::Renderer::PathTracer,
+                        width: options.size[0],
+                        height: options.size[1],
+                        transparent: options.transparent,
+                        samples: sequence.samples,
+                        bounces: sequence.bounces,
+                        seed: sequence.seed,
+                    },
+                }),
+                None => UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
+                    path,
+                    width: options.size[0],
+                    height: options.size[1],
+                    transparent: options.transparent,
+                    replace,
+                })),
+            },
         }
     }
 }

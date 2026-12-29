@@ -483,7 +483,7 @@ pub enum PaintOperation {
     MaskSurface {
         mask: SurfaceMaskSettings,
     },
-    /// Change the texture size of the object, resampling its paint. Not undoable.
+    /// Resample every layer and its base image. Size is the longest side in pixels.
     Resize {
         size: u32,
     },
@@ -493,5 +493,27 @@ pub enum PaintOperation {
     },
 }
 
-/// Texture sizes offered for painted objects.
+impl PaintOperation {
+    /// Scale the longest side to the requested number of texels. The shorter
+    /// side rounds down, retaining at least one pixel.
+    pub fn texture_size([width, height]: [u32; 2], size: u32) -> [u32; 2] {
+        let longest = width.max(height);
+        if size == 0 || longest == 0 {
+            return [0, 0];
+        }
+        [width, height].map(|v| (u64::from(v) * u64::from(size) / u64::from(longest)).max(1) as u32)
+    }
+
+    /// A custom edge length must be a positive decimal integer.
+    pub fn custom_size(text: &str, current: [u32; 2]) -> Option<u32> {
+        let text = text.trim();
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let size = text.parse().ok()?;
+        (size > 0 && size != current[0].max(current[1])).then_some(size)
+    }
+}
+
+/// Quick choices for the longest side of painted objects.
 pub const PAINT_TEXTURE_SIZES: [u32; 4] = [512, 1024, 2048, 4096];

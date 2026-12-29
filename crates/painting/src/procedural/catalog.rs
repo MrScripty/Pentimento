@@ -11,6 +11,7 @@ use super::document::RampStop;
 /// What travels along a link. A value, a colour and a vector can be joined to each
 /// other: a value makes a grey, and a colour gives its brightness. A surface joins only
 /// a surface.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum SocketType {
     Value,
@@ -28,6 +29,7 @@ impl SocketType {
 }
 
 /// The control of a setting, with its limits and what it starts as.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub enum Control {
     Number {
@@ -71,6 +73,7 @@ pub enum Control {
     },
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ChoiceOption {
     pub value: &'static str,
@@ -78,6 +81,7 @@ pub struct ChoiceOption {
 }
 
 /// One setting, which may also be an input socket.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Setting {
     pub key: &'static str,
@@ -90,12 +94,14 @@ pub struct Setting {
     pub when: Option<Condition>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Condition {
     pub key: &'static str,
     pub is: &'static [&'static str],
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Output {
     pub key: &'static str,
@@ -103,6 +109,7 @@ pub struct Output {
     pub socket: SocketType,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum NodeGroup {
     Surface,
@@ -131,6 +138,7 @@ impl NodeGroup {
 }
 
 /// Everything a material graph can be made of.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum NodeKind {
     Material,
@@ -176,9 +184,14 @@ pub enum NodeKind {
     StandardSurface,
     SkinSurface,
     LeafSurface,
+    GlassSurface,
+    ClearCoatSurface,
+    GlowSurface,
+    VelvetSurface,
     MixSurfaces,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct NodeInfo {
     pub kind: NodeKind,
@@ -190,6 +203,7 @@ pub struct NodeInfo {
 }
 
 /// What a mask of the stack looks at.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MaskKind {
     Edges,
@@ -206,6 +220,7 @@ pub enum MaskKind {
     Graph,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct MaskInfo {
     pub kind: MaskKind,
@@ -222,8 +237,9 @@ pub struct Catalog {
     pub masks: &'static [MaskInfo],
     /// Settings every mask has: how it is shaped, then how it joins those below.
     pub mask_shape: &'static [Setting],
-    pub max_nodes: usize,
-    pub max_masks: usize,
+    /// Older renderers can advertise a finite limit. This engine follows available storage.
+    pub max_nodes: Option<usize>,
+    pub max_masks: Option<usize>,
 }
 
 pub fn catalog() -> Catalog {
@@ -232,8 +248,8 @@ pub fn catalog() -> Catalog {
         nodes: NODES,
         masks: MASKS,
         mask_shape: MASK_SHAPE,
-        max_nodes: super::document::MAX_NODES,
-        max_masks: super::document::MAX_MASKS,
+        max_nodes: None,
+        max_masks: None,
     }
 }
 
@@ -1243,6 +1259,10 @@ pub static NODES: &[NodeInfo] = &[
             share("roughness", "Roughness", 0.5),
             share("metallic", "Metal", 0.0),
             REFLECTIONS,
+            share("transmission", "Transmission", 0.0),
+            share("coat", "Coat strength", 0.0),
+            share("emission", "Emission", 0.0),
+            share("sheen", "Sheen", 0.0),
         ],
         outputs: &[SURFACE],
     },
@@ -1277,6 +1297,58 @@ pub static NODES: &[NodeInfo] = &[
             color("far_side", "Color of that light", [0.28, 0.5, 0.06]),
             depth("thickness", "Thickness", 0.0)
                 .hint("For leaves modeled with two sides, how far apart those are."),
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::GlassSurface,
+        label: "Glass",
+        hint: "Refracts light through a tinted surface.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [0.86, 0.95, 1.0]),
+            share("roughness", "Roughness", 0.06),
+            REFLECTIONS,
+            share("amount", "Transmission", 1.0),
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::ClearCoatSurface,
+        label: "Clear coat",
+        hint: "Adds a smooth reflective finish over the base color.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [0.42, 0.05, 0.025]),
+            share("roughness", "Roughness", 0.42),
+            REFLECTIONS,
+            share("amount", "Coat strength", 1.0),
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::GlowSurface,
+        label: "Glow",
+        hint: "Emits light in the surface color.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [1.0, 0.3, 0.05]),
+            share("roughness", "Roughness", 0.5),
+            REFLECTIONS,
+            share("amount", "Emission", 1.0),
+        ],
+        outputs: &[SURFACE],
+    },
+    NodeInfo {
+        kind: NodeKind::VelvetSurface,
+        label: "Velvet",
+        hint: "Soft fibers catch light at grazing angles.",
+        group: NodeGroup::Shading,
+        inputs: &[
+            color("color", "Color", [0.25, 0.02, 0.06]),
+            share("roughness", "Roughness", 0.9),
+            REFLECTIONS,
+            share("amount", "Sheen", 1.0),
         ],
         outputs: &[SURFACE],
     },

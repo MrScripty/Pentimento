@@ -75,7 +75,9 @@ pub struct GuideCurve {
     pub strength: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct FlowSettings {
     /// Wanted number of four-sided faces.
     pub faces: usize,

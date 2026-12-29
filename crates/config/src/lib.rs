@@ -2,7 +2,7 @@
 //!
 //! This crate provides the single source of truth for window dimensions,
 //! display settings, and other configuration shared across all build modes
-//! (native Bevy, Tauri/WASM).
+//! (native Bevy, Electron and the browser).
 
 use serde::{Deserialize, Serialize};
 

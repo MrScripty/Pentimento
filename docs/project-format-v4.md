@@ -20,7 +20,7 @@ each array, and the document as JSON.
 | --- | --- | --- |
 | 0 | 8 | `89 50 4E 54 4D 0D 0A 1A` |
 | 8 | 4 | Version, 4 or 5 |
-| 12 | 4 | Number of arrays, at most 65,536 |
+| 12 | 4 | Number of arrays (`u32`) |
 | 16 | 8 | Offset of the table |
 | 24 | 8 | Length of the JSON, which follows the table |
 | 32 | 8 | Length of the file |
@@ -51,6 +51,15 @@ which `project_file_as_json` uses for tests.
 
 These things differ from v3:
 
+- A triangle mesh may have an `animation` alongside its `mesh`. It carries
+  bind positions, optional rest normals, the `rig` and an optional `cursor`
+  (clip and seconds). The displayed mesh must agree with the evaluated pose.
+  A rig stores a bone hierarchy, optional inverse bind matrices, vertex joint
+  and weight sets of four, shape deltas and clips. Tracks store increasing
+  times and packed values. Cubic spline keys store the incoming derivative,
+  value and outgoing derivative in order. Playback and the wall clock stay
+  in the session. The [agent example](agent-api.md#rigging-and-animation)
+  shows how to create and edit these records.
 - An object with a sculpted surface has `surface` instead of `mesh` and `sculpt`. The render
   mesh is derived from it on opening, so it is not stored twice.
 - `surface` stores what cannot be derived, one chunk after the other: positions, normals,
@@ -78,36 +87,63 @@ Imported models use more of a material than its base color texture:
   `surface_texture`, `normal_texture`, `occlusion_texture`, `emissive_texture`), its
   `emissive` color and its `clearcoat` with the roughness of the coat.
 
-Both are left out where they are not needed, so files without them are unchanged. At most
-2,048 textures are read; they count toward the image bytes below. The project never refers to
-the files that a model came from.
+Both fields are optional. A texture index is a zero-based `u32`. The project contains
+the images it uses and can reopen without the source model or image files.
 
 `look` holds the lights and the look of the scene, and is left out while both are those of a
 new scene:
 
-- `lights`, at most 64, each with an `id`, a name, its place and its settings.
+- `lights`, each with an `id`, name, transform and settings. The optional
+  `pictures` list holds the images that lights project. Lights share pictures
+  by index. The optional `medium` describes water or haze.
 - `surroundings`, if they are not the plain sky, and `panorama`, the file they came from. It
   is stored as an image of up to 4,096 by 2,048 pixels with a shared exponent, so the project
-  opens on another computer. It counts toward the image bytes.
-- `view`: exposure, tone mapping, lens, bloom and depth of field.
+  opens on another computer.
+- `view` stores exposure, tone mapping, lens, bloom and depth of field.
+- `render` holds the output dimensions, alpha setting, preferred renderer,
+  paths per pixel, bounce depth and deterministic seed. An omitted profile
+  uses the [default settings](agent-api.md#cpu-render-settings). Partial
+  render buffers, output paths and progress are session state.
 
 The sun, the air and the shading of corners stay in `lighting` and `ambient_occlusion`, as in
 older versions. An editor without this field refuses a project that has it.
 
-## Limits
+## Capacity and compatibility
 
-| | v1 to v3 | v4 |
-| --- | --- | --- |
-| File, or JSON part | 64 MiB | 64 MiB of JSON |
-| Vertices and triangles | 1,000,000 sculpt records, 250,000 render vertices | what fits into free memory |
-| Pixels | 16,777,216 | 1,073,741,824 |
-| Image bytes | 32 MiB | 2 GiB |
-| Unpacked arrays | | the free memory; 4,194,304 arrays |
+There is no object count limit. Objects have stable project IDs. The
+`object_counter` field tracks the last number used for selectable IDs such as
+`object_257`. It is still a JSON integer and can now exceed the 32-bit range.
+Both counters use unsigned 64-bit integers and reserve the maximum value.
+Older editors may reject larger projects even though the v4 layout is unchanged.
 
-Every offset, length and count is checked against the file and these limits before memory is
-allocated. A damaged file is refused with a message and changes nothing.
+The binary container has no separate quotas for texture count, combined image
+bytes, painted pixels or metadata size. The array count and texture indices
+must fit their fields. Each receiver can have one projection layer per canvas.
+An unpainted receiver records its resolution without allocating an empty atlas
+on open or duplication. Individual tools still have requirements for image
+dimensions, mesh indices and device buffers.
+
+The reader checks that the table and metadata fit the actual file, verifies
+their hash and checks array ranges before decoding them. It budgets the index
+and unpacked arrays against available memory when the system reports it.
+Reading the same array twice counts twice. Rebuilding sculpt topology checks
+the additional arrays for adjacency, texture corners and seams. The reader
+then estimates the memory needed for editable polygons, the visible sculpt
+mesh, paint planes and any mesh, animation or image buffers shared with
+another revision. Temporary arrays used by successive objects can reuse
+memory. The original scene stays open until the replacement is ready.
+Estimates cannot guarantee allocations if another process consumes memory
+or a graphics device has less room.
+
+Standalone JSON input is limited to 64 MiB, including v4 and v5 JSON used by tools.
+Versions 1–3 retain their older budgets of 1,000,000 geometry records,
+16,777,216 editable pixels and 32 MiB of embedded images. The reader applies
+no object count limit to these versions either.
 
 ## Saving and opening
+
+Undo and redo history, active gestures, runtime entity handles and caches are
+session-only. Live projection reopens paused.
 
 The document is captured on the main thread. If it is large, a thread of its own compresses
 and writes it, or reads and checks it, while the editor keeps running and
@@ -119,3 +155,28 @@ The new contents go to a temporary file beside the project, which replaces the o
 when it is complete and synced. The editor remembers the length and hash of the file it last
 read or wrote, not its bytes. If the file on disk has another hash, or changes during the
 save, the save is refused and the file is left alone.
+
+An unfinished save starts with an interruption marker. The encoder replaces
+it with the real header only after writing the arrays, table and document.
+With the project lock held, a retry can reclaim that partial file. A completed
+file left at the temporary path stays there for inspection. The error names
+its location. Copy it to a new `.pentimento` path to inspect it and use
+**Save As** to keep the current artwork separately.
+
+## Try a headless round trip
+
+The [Rust example](../crates/scene/examples/headless_project.rs) uses the public
+scene and IPC crates. Run it twice from the workspace root with fresh absolute
+paths. For example, on Linux or macOS use a temporary directory.
+
+```sh
+projects=$(mktemp -d)
+cargo run --locked -p pentimento-scene --features selection --example headless_project -- "$projects/first.pentimento"
+cargo run --locked -p pentimento-scene --features selection --example headless_project -- "$projects/first.pentimento" "$projects/revised.pentimento"
+```
+
+The first process creates 257 cubes and moves the last one to height 2.
+The second finds it by selectable ID, moves it to height 4 and writes a new
+project. Both wait for the project's completion message. The example covers
+the files it creates. Other projects may require additional scene resources
+and features, such as lighting or sculpting.

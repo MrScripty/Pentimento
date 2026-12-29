@@ -5,10 +5,15 @@ use dioxus::prelude::*;
 use pentimento_ipc::{BevyToUi, EditMode};
 
 use crate::bridge::DioxusBridge;
+use crate::components::files::{FilePrompt, Prompts};
 use crate::components::{
     AddObjectMenu, ModelingSidePanel, PaintSidePanel, SculptSidePanel, SidePanel, Toolbar,
 };
-use crate::state::RenderStats;
+use pentimento_frontend_core::{
+    editor::{Action, Menu},
+    files::FileOperation,
+};
+use pentimento_ipc::{ProjectCommand, UiToBevy};
 
 const APP_CSS: &str = r#"
 * {
@@ -55,6 +60,7 @@ main > *, .app-root > * {
 /* Main content area below toolbar - fills remaining space */
 .main-content {
     flex: 1;
+    min-height: 0;
     display: flex;
     flex-direction: row;
     pointer-events: none;
@@ -80,9 +86,8 @@ main > *, .app-root > * {
 }
 
 .panel {
-    background: rgba(30, 30, 30, 0.95);
-    backdrop-filter: blur(10px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: #303030;
+    color: #e2e2e2;
 }
 "#;
 
@@ -94,13 +99,24 @@ pub struct PentimentoAppProps {
 /// Main Pentimento UI application
 #[component]
 pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
-    // DEBUG: Direct stderr to bypass tracing - confirm component actually runs
-    eprintln!(">>> PentimentoApp component rendering <<<");
-    tracing::info!("PentimentoApp component rendering");
+    let prompts = use_context_provider(Prompts::new);
+    use_context_provider(|| Signal::new(pentimento_frontend_core::colors::RecentColors::default()));
+    use_context_provider(|| Signal::new(pentimento_frontend_core::sculpt::Sculpt::default()));
+    let drag = use_context_provider(crate::components::pointer::Capture::new);
+    let bridge = props.bridge.clone();
+    use_hook(move || {
+        bridge.request_brush_state();
+        bridge.send(UiToBevy::ProjectCommand(ProjectCommand::GetState));
+        bridge.send(pentimento_ipc::UiToBevy::LookCommand(
+            pentimento_ipc::LookCommand::GetState,
+        ));
+        bridge.send(pentimento_ipc::UiToBevy::PaintedHeight(
+            pentimento_ipc::PaintedHeightCommand::GetState,
+        ));
+    });
 
     // Reactive state
-    let render_stats = use_signal(|| RenderStats::default());
-    let selected_objects = use_signal(|| Vec::<String>::new());
+    props.bridge.flush_graphs();
 
     // Add object menu state - uses Dioxus signals for reactivity
     // Signals trigger re-renders when changed (unlike SharedUiState which doesn't)
@@ -114,12 +130,13 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
     let mut edit_mode = use_signal(|| EditMode::None);
 
     // Toolbar menu state - lifted from Toolbar for cross-component control
-    let mut open_menu = use_signal(|| None::<String>);
+    let mut open_menu = use_signal(|| None::<Menu>);
 
     // Sync edit mode from shared state (updated immediately by bridge handle)
     // This is more reliable than depending solely on channel messages
     {
-        let shared = props.bridge.get_shared_state();
+        let shared = props.bridge.read();
+        prompts.update(&shared, &props.bridge);
         if shared.edit_mode != edit_mode() {
             edit_mode.set(shared.edit_mode);
             props.bridge.request_brush_state();
@@ -128,24 +145,12 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
 
     // Process messages from channel - update SIGNALS which trigger reactivity
     while let Some(msg) = props.bridge.try_recv_from_bevy() {
-        tracing::info!("Component received message from Bevy: {:?}", msg);
         match msg {
-            BevyToUi::EditModeChanged { mode } => {
-                eprintln!(">>> UI: EditModeChanged to {:?} <<<", mode);
-                edit_mode.set(mode);
-            }
+            BevyToUi::EditModeChanged { mode } => edit_mode.set(mode),
             BevyToUi::ShowAddObjectMenu { show, position } => {
-                eprintln!(">>> IPC: ShowAddObjectMenu show={} <<<", show);
-                tracing::info!(
-                    "IPC: Setting show_add_menu signal from {} to {}",
-                    show_add_menu(),
-                    show
-                );
                 show_add_menu.set(show);
-                tracing::info!("IPC: After set, show_add_menu() = {}", show_add_menu());
                 if let Some([x, y]) = position {
                     add_menu_position.set((x, y));
-                    tracing::info!("IPC: Set position to ({}, {})", x, y);
                 }
             }
             BevyToUi::CloseMenus => {
@@ -158,13 +163,7 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
         }
     }
 
-    // Debug: log the signal values that will be passed to AddObjectMenu
-    tracing::info!(
-        "Rendering with show_add_menu={}, position=({:.0}, {:.0})",
-        show_add_menu(),
-        add_menu_position().0,
-        add_menu_position().1
-    );
+    let model_menu = props.bridge.read().modeling.menu;
 
     // Handle keyboard events for Shift+A, ESC, and Ctrl+Z
     let bridge_for_keydown = props.bridge.clone();
@@ -172,50 +171,58 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
         let key = evt.data().key();
         let mods = evt.data().modifiers();
 
-        // Debug: log keyboard events
-        tracing::info!(
-            "Dioxus keydown: key={:?} shift={} ctrl={}",
-            key,
-            mods.shift(),
-            mods.ctrl()
-        );
-
-        // ESC closes add object menu
-        if matches!(&key, Key::Escape) && show_add_menu() {
+        if matches!(&key, Key::Escape) {
+            prompts.cancel();
+            open_menu.set(None);
             show_add_menu.set(false);
             return;
         }
-
-        // Shift+A opens Add Object popup menu at cursor position
-        let is_a = matches!(&key, Key::Character(c) if c == "a" || c == "A");
-        if mods.shift() && !mods.ctrl() && is_a {
-            tracing::info!(
-                "Dioxus: Shift+A detected, opening Add Object menu at {:?}",
-                cursor_pos()
-            );
-            add_menu_position.set(cursor_pos());
-            show_add_menu.set(true);
+        if prompts.open() || evt.is_auto_repeating() {
+            return;
         }
-
-        // Ctrl+Z for undo (check both cases)
-        let is_z = matches!(&key, Key::Character(c) if c == "z" || c == "Z");
-        if mods.ctrl() && !mods.shift() && is_z {
-            tracing::info!("Dioxus: Ctrl+Z detected, performing undo");
-            bridge_for_keydown.undo(edit_mode(), false);
-        }
-        if mods.ctrl() && mods.shift() && is_z {
-            bridge_for_keydown.undo(edit_mode(), true);
+        let command = mods.ctrl() || (cfg!(target_os = "macos") && mods.meta());
+        if let Key::Character(c) = &key {
+            if command && !mods.alt() {
+                let action = match c.to_ascii_lowercase().as_str() {
+                    "o" if !mods.shift() => Some(Action::Ask(FileOperation::Open)),
+                    "s" if mods.shift() => Some(Action::Ask(FileOperation::Save)),
+                    "s" => Some(Action::Save),
+                    // Object and mesh shortcuts are owned by the scene.
+                    "z" if matches!(edit_mode(), EditMode::Paint | EditMode::Sculpt) => {
+                        Some(if mods.shift() {
+                            Action::Redo
+                        } else {
+                            Action::Undo
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    evt.prevent_default();
+                    open_menu.set(None);
+                    prompts.run(&bridge_for_keydown, action);
+                }
+            } else if mods.is_empty() && c == "." {
+                bridge_for_keydown.camera_frame();
+            } else if !command && mods.shift() && c.eq_ignore_ascii_case("a") {
+                add_menu_position.set(cursor_pos());
+                show_add_menu.set(true);
+            }
         }
     };
 
     // Handle mouse move to track cursor position
     let handle_mousemove = move |evt: Event<MouseData>| {
         let coords = evt.client_coordinates();
-        cursor_pos.set((coords.x as f32, coords.y as f32));
+        let point = [coords.x as f32, coords.y as f32];
+        cursor_pos.set((point[0], point[1]));
+        drag.pointer(point, false);
     };
 
     rsx! {
         style { {APP_CSS} }
+        style { {crate::components::dock::CSS} }
+        style { {crate::components::color_picker::CSS} }
 
         // Root wrapper for UI elements that need click-through behavior
         // pointer-events: none lets clicks pass through to 3D scene
@@ -227,12 +234,16 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
             tabindex: 0,
             onkeydown: handle_keydown,
             onmousemove: handle_mousemove,
+            onmouseup: move |evt| {
+                let at = evt.client_coordinates();
+                drag.pointer([at.x as f32, at.y as f32], true);
+            },
             Toolbar {
-                render_stats: render_stats(),
                 bridge: props.bridge.clone(),
                 open_menu: open_menu,
-                shared_state: props.bridge.get_shared_state(),
             }
+            crate::components::files::Notices { bridge:props.bridge.clone() }
+            FilePrompt { bridge: props.bridge.clone() }
             AddObjectMenu {
                 show: show_add_menu(),
                 position: add_menu_position(),
@@ -240,6 +251,9 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
                 on_close: move |_| {
                     show_add_menu.set(false);
                 }
+            }
+            if edit_mode()!=EditMode::None {
+                crate::components::workspace::Options { bridge:props.bridge.clone() }
             }
             // Main content area - flexbox row with spacer and side panel
             // Uses normal flow layout so Blitz hit testing works
@@ -254,6 +268,9 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
                     tabindex: 0,
                     onclick: move |_| open_menu.set(None),
                 }
+                if edit_mode()!=EditMode::None {
+                    crate::components::workspace::ToolStrip { bridge:props.bridge.clone() }
+                }
                 // Spacer fills remaining space, pushes side panel to right
                 div { class: "content-spacer" }
                 // Side panel in normal flow (no position:absolute)
@@ -267,10 +284,13 @@ pub fn PentimentoApp(props: PentimentoAppProps) -> Element {
                     ModelingSidePanel { bridge: props.bridge.clone() }
                 } else {
                     SidePanel {
-                        selected_objects: selected_objects(),
                         bridge: props.bridge.clone(),
                     }
                 }
+            }
+            crate::components::graph::GraphPane { bridge:props.bridge.clone() }
+            if edit_mode()==EditMode::MeshEdit && let Some(menu)=model_menu {
+                crate::components::modeling_side_panel::CommandMenu {key:"{menu:?}",bridge:props.bridge.clone(),menu,position:*cursor_pos.peek()}
             }
         }
     }

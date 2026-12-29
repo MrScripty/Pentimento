@@ -1,5 +1,7 @@
 <script lang="ts">
     // Work on the whole layer: adjustments, fills that follow the shape, texture size, export.
+    import { browserHost } from '$lib/browser-files';
+    import { files } from '$lib/files.svelte';
     import { paintWith, studio } from '$lib/studio.svelte';
     import type { PaintFilter, PaintHeightEdit, PaintOperation, SurfaceMaskKind, SurfaceMaskSettings } from '$lib/types';
     import Card from './Card.svelte';
@@ -49,12 +51,29 @@
     const locked = $derived(studio.painting);
     const operate = (operation: PaintOperation) => paintWith({ Operation: { operation } });
     const object = $derived(studio.target.uv_layers);
+    let edge = $state('');
+    const dimensions = $derived(object?.size ?? [0, 0]);
+    const longest = $derived(Math.max(...dimensions));
+    const custom = $derived(object?.enabled && /^\d+$/.test(edge.trim()) && Number(edge) > 0 &&
+        Number(edge) <= 0xffffffff && Number(edge) !== longest ? Number(edge) : null);
+    function resolution(size: number) {
+        return dimensions.map(n => Math.max(1, Math.floor(n * size / (longest || 1)))).join(' × ') + ' pixels';
+    }
+    function texture(key: string | null) {
+        if (key === 'export') exportImages();
+        else if (key === 'custom') { edge = String(longest); open = 'custom'; }
+        else if (key) operate({ Resize: { size: Number(key) } });
+    }
     const hints: Record<SurfaceMaskKind, string> = {
         Edges: 'Worn paint along edges and ridges.', Cavities: 'Dirt gathered in creases and corners.',
         Top: 'Dust or snow on sides that face up.', Height: 'From the bottom of the object to its top.',
         Noise: 'Scattered patches, for rust or stains.',
     };
-    $effect(() => { if (studio.exporting) { open = 'export'; studio.exporting = false; } });
+    function exportImages() {
+        if (browserHost()) files.browser('ExportImages');
+        else open = 'export';
+    }
+    $effect(() => { if (studio.exporting) { exportImages(); studio.exporting = false; } });
     function adjust(key: string) {
         if (key === 'invert') { operate({ Filter: { filter: 'Invert' } }); return; }
         if (key === 'flatten' || key === 'sculpt') { operate({ Height: { edit: key === 'sculpt' ? 'FromSculpt' : 'Clear' } }); return; }
@@ -74,6 +93,7 @@
         if (height) operate({ Height: { edit: height.make(set) } });
         else if (filter) operate({ Filter: { filter: filters.find(f => f.key === open)!.make(set) } });
         else if (open === 'shape') operate(use === 'fill' ? { FillSurface: { mask: shape } } : { MaskSurface: { mask: shape } });
+        else if (open === 'custom' && custom) { operate({ Resize: { size: custom } }); open = null; }
         else if (open === 'export' && folder.trim()) { paintWith({ ExportImages: { folder: folder.trim() } }); open = null; }
     }
 </script>
@@ -83,12 +103,15 @@
 ]} />
 <Menu actions label="Adjust" value={null} disabled={locked} onchange={key => adjust(key!)} options={[...filters.map(f => ({ value: f.key as string | null, label: `${f.label}...` })), { value: 'invert', label: 'Invert', line: true },
     ...(studio.onObject ? [...heights.map((h, i) => ({ value: h.key as string | null, label: `${h.label}...`, line: i === 0 })), ...(object?.finer_levels ? [{ value: 'sculpt', label: 'Height from sculpted detail' }] : []), { value: 'flatten', label: 'Flatten height' }] : [])]} />
-<Menu actions label="Texture" value={null} disabled={locked} onchange={key => { if (key === 'export') open = 'export'; else operate({ Resize: { size: Number(key) } }); }} options={[
+<Menu actions label="Texture" value={null} disabled={locked} onchange={texture} options={[
     { value: 'export' as string | null, label: 'Export images...' },
-    ...(studio.onObject ? studio.catalog.texture_sizes.map((size, i) => ({ value: String(size) as string | null, label: `${object?.size?.[0] === size ? '✓ ' : ''}${size} × ${size} pixels`, line: i === 0, disabled: !object?.enabled || object.size[0] === size })) : []),
+    ...(studio.onObject ? [...studio.catalog.texture_sizes.map((size, i) => ({ value: String(size),
+        label: `${longest === size ? '✓ ' : ''}${resolution(size)}`, line: i === 0,
+        disabled: !object?.enabled || longest === size })),
+        { value: 'custom', label: 'Custom size...', disabled: !object?.enabled }] : []),
 ]} />
 {#if open}
-    <Card title={filter?.label ?? (open === 'shape' ? 'Follow the shape' : 'Export images')} onclose={() => open = null}>
+    <Card title={filter?.label ?? (open === 'shape' ? 'Follow the shape' : open === 'custom' ? 'Resize texture' : 'Export images')} onclose={() => open = null}>
         <form onsubmit={apply}>
             {#if filter}
                 {#each filter.controls as c (filter.key + c.key)}<Slider label={c.label} value={values[c.key]} min={c.min} max={c.max} step={c.step ?? 1} unit={c.unit} power={c.power} onchange={v => values[c.key] = v} />{/each}
@@ -101,12 +124,17 @@
                 <Slider label="Breakup" value={Math.round(shape.breakup * 100)} min={0} max={100} unit="%" hint="Makes the border irregular." onchange={v => shape.breakup = v / 100} />
                 <Check label="Everywhere else instead" checked={shape.invert} onchange={on => shape.invert = on} />
                 <Choice label="Use it to" value={use} options={[{ value: 'fill', label: 'Paint the color' }, { value: 'mask', label: 'Mask the layer' }]} onchange={v => use = v} />
+            {:else if open === 'custom'}
+                <p class="hint">Longest side in pixels. Keeps the aspect ratio.</p>
+                <!-- svelte-ignore a11y_autofocus -->
+                <input class="text" type="text" inputmode="numeric" aria-label="Longest side" autofocus bind:value={edge} />
+                {#if custom}<p class="hint">{resolution(custom)}</p>{/if}
             {:else}
                 <p class="hint">{studio.onObject ? 'Saves the finished textures of the object as PNG files.' : 'Saves the finished picture as a PNG file.'} Nothing is overwritten.</p>
                 <!-- svelte-ignore a11y_autofocus -->
                 <input class="text" type="text" aria-label="Folder" placeholder="Folder, for example /home/me/Pictures" autofocus bind:value={folder} />
             {/if}
-            <button type="submit" class="action strong" disabled={locked || (open === 'export' && !folder.trim())}>{open === 'export' ? 'Export' : 'Apply'}</button>
+            <button type="submit" class="action strong" disabled={locked || (open === 'export' && !folder.trim()) || (open === 'custom' && !custom)}>{open === 'export' ? 'Export' : open === 'custom' ? 'Resize' : 'Apply'}</button>
         </form>
     </Card>
 {/if}

@@ -1,4 +1,4 @@
-//! What someone else needs to follow rays through an object like [`super::bake`] does.
+//! Data for tracing rays through an object with the same rules used by material baking.
 //!
 //! Following millions of rays is what takes longest before a material shows for the
 //! first time. A graphics card does it in a fraction of the time. Its results differ a
@@ -82,7 +82,7 @@ pub struct Spread {
     /// Size of the cells of space.
     pub cell: f32,
     /// The cell x, y and z with its first probe and the one after its last. Each lies
-    /// at the place that [`slot`] gives or in the next free one after it. The length
+    /// at the place that `slot` gives or in the next free one after it. The length
     /// is a power of two.
     pub cells: Vec<[i32; 5]>,
 }

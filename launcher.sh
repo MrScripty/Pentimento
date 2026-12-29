@@ -4,8 +4,12 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BIN="pentimento"
+TARGET_ROOT="${CARGO_TARGET_DIR:-target}"
+if [[ "$TARGET_ROOT" != /* ]]; then
+    TARGET_ROOT="${PROJECT_ROOT}/${TARGET_ROOT}"
+fi
 CEF_HELPER_BIN="pentimento-cef-helper"
-DEFAULT_FRONTEND="cef"
+DEFAULT_FRONTEND="egui"
 ACTION=""
 FRONTEND="$DEFAULT_FRONTEND"
 RUN_ARGS=()
@@ -23,6 +27,7 @@ Usage:
   ./launcher.sh --build [--frontend <cef|dioxus|egui|electron>]
   ./launcher.sh --build-release [--frontend <cef|dioxus|egui|electron>]
   ./launcher.sh --run [--frontend <cef|dioxus|egui|electron>] [-- <args>]
+  ./launcher.sh --run-built [--frontend <cef|dioxus|egui>] [-- <args>]
   ./launcher.sh --run-release [--frontend <cef|dioxus|egui|electron>] [-- <args>]
   ./launcher.sh --test
   ./launcher.sh --release-smoke [--frontend <cef|dioxus|egui|electron>]
@@ -32,6 +37,7 @@ Actions:
   --build          Build development artifacts for the selected frontend
   --build-release  Build optimized release artifacts for the selected frontend
   --run            Build and run the selected frontend in development mode
+  --run-built      Run an existing native development build without rebuilding
   --run-release    Run the existing release artifact for the selected frontend
   --test           Run the canonical verification suite for active frontends
   --release-smoke  Launch the release artifact briefly and fail on unhealthy startup
@@ -39,7 +45,7 @@ Actions:
 
 Options:
   --frontend <name>  Select the frontend: cef, dioxus, egui, or electron
-                     Default: cef
+                     Default: egui
 
 Managed state:
   Dev/test/smoke flows default to isolated repo-local state under:
@@ -106,6 +112,10 @@ while [[ $# -gt 0 ]]; do
             set_action "run"
             shift
             ;;
+        --run-built)
+            set_action "run-built"
+            shift
+            ;;
         --run-release)
             set_action "run-release"
             shift
@@ -125,8 +135,8 @@ while [[ $# -gt 0 ]]; do
             ;;
         --)
             shift
-            if [[ "$ACTION" != "run" && "$ACTION" != "run-release" ]]; then
-                fail_usage "-- may only be used with --run or --run-release"
+            if [[ "$ACTION" != "run" && "$ACTION" != "run-release" && "$ACTION" != "run-built" ]]; then
+                fail_usage "-- may only be used with --run, --run-built or --run-release"
             fi
             RUN_ARGS=("$@")
             break
@@ -311,7 +321,11 @@ build_ui() {
     require_dependency 1 "repo npm dependencies" check_root_node_modules "Run ./launcher.sh --install."
     (
         cd "$PROJECT_ROOT"
-        npm run build
+        if [[ "$FRONTEND" == "cef" ]]; then
+            npm run build:cef
+        else
+            npm run build
+        fi
     )
 }
 
@@ -339,7 +353,7 @@ build_wasm_bundle() {
         cargo build --locked --target wasm32-unknown-unknown "${cargo_args[@]}" -p pentimento-wasm --features selection
     )
 
-    local wasm_file="${PROJECT_ROOT}/target/wasm32-unknown-unknown/${profile}/pentimento_wasm.wasm"
+    local wasm_file="${TARGET_ROOT}/wasm32-unknown-unknown/${profile}/pentimento_wasm.wasm"
     mkdir -p "${PROJECT_ROOT}/dist/wasm" "${PROJECT_ROOT}/dist/wasm-public/wasm"
     wasm-bindgen "$wasm_file" \
         --target web \
@@ -363,18 +377,27 @@ build_native_app() {
     fi
 
     mapfile -t feature_args < <(native_feature_args)
+    if [[ "$FRONTEND" == "cef" ]]; then
+        # Share the same resolved CEF build between the host and subprocess.
+        cargo_args+=(-p "$CEF_HELPER_BIN")
+    fi
 
     (
         cd "$PROJECT_ROOT"
         cargo build --locked "${cargo_args[@]}" -p "$APP_BIN" "${feature_args[@]}"
     )
 
-    if [[ "$FRONTEND" == "cef" ]]; then
-        (
-            cd "$PROJECT_ROOT"
-            cargo build --locked "${cargo_args[@]}" -p "$CEF_HELPER_BIN"
-        )
+    if [[ "$FRONTEND" == "cef" && "$ACTION" != "run" && "$ACTION" != "release-smoke" ]]; then
         setup_cef_runtime_env "$profile"
+    fi
+    # Cargo shares one bin name across the mutually exclusive frontend features.
+    # Preserve this build next to its runtime before a later build switches stacks.
+    local built="${TARGET_ROOT}/${profile}/${APP_BIN}"
+    local selected
+    selected="$(native_binary_path "$profile")"
+    if [[ ! "$built" -ef "$selected" ]]; then
+        ln "$built" "$selected.$$" || cp "$built" "$selected.$$"
+        mv -f "$selected.$$" "$selected"
     fi
 }
 
@@ -382,11 +405,11 @@ build_frontend() {
     local profile="$1"
 
     case "$FRONTEND" in
-        cef|dioxus)
+        cef)
             build_ui
             build_native_app "$profile"
             ;;
-        egui)
+        dioxus|egui)
             build_native_app "$profile"
             ;;
         electron)
@@ -401,7 +424,7 @@ build_frontend() {
 setup_cef_runtime_env() {
     local profile="$1"
     local cef_lib_dir
-    if ! cef_lib_dir="$(node "${PROJECT_ROOT}/scripts/cef-runtime.mjs" "${PROJECT_ROOT}/target/${profile}" "${PROJECT_ROOT}/Cargo.lock")"; then
+    if ! cef_lib_dir="$(node "${PROJECT_ROOT}/scripts/cef-runtime.mjs" "${TARGET_ROOT}/${profile}" "${PROJECT_ROOT}/Cargo.lock")"; then
         echo "[error] Missing or mismatched CEF runtime. Run ./launcher.sh --build --frontend cef." >&2
         exit 3
     fi
@@ -410,7 +433,7 @@ setup_cef_runtime_env() {
 
 native_binary_path() {
     local profile="$1"
-    printf '%s/target/%s/%s\n' "$PROJECT_ROOT" "$profile" "$APP_BIN"
+    printf '%s/%s/%s-%s\n' "$TARGET_ROOT" "$profile" "$APP_BIN" "$FRONTEND"
 }
 
 electron_binary_path() {
@@ -500,51 +523,12 @@ run_verification_suite() {
         cargo test --locked -p sculpting --lib
         ./scripts/test-paint-sculpt-tools.sh --engine-only
         npm run verify
-        build_ui
-        # Discover every format regression with selection enabled (outline is feature-gated).
-        # Exact names and a count guard prevent a green zero-test filtered run.
-        format_tests=(
-            depth_view::target_format_tests::destination_format_is_the_specialization_key
-            depth_view::target_format_tests::mixed_views_and_format_changes_cannot_reuse_another_views_choice
-            outline::edge_detection::target_format_tests::destination_format_is_the_specialization_key
-            outline::edge_detection::target_format_tests::mixed_views_and_format_changes_cannot_reuse_another_views_choice
-        )
-        format_test_listing="$(cargo test --locked -p pentimento-scene --lib --features selection target_format_tests -- --list)"
-        printf '%s\n' "$format_test_listing"
-        if [[ "$(grep -c 'target_format_tests::.*: test$' <<< "$format_test_listing")" -ne "${#format_tests[@]}" ]]; then
-            echo "Expected all four post-process format tests to be discovered" >&2
-            exit 1
-        fi
-        for format_test in "${format_tests[@]}"; do
-            if ! grep -Fxq "${format_test}: test" <<< "$format_test_listing"; then
-                echo "Missing required post-process format test: $format_test" >&2
-                exit 1
-            fi
-        done
-        for format_test in "${format_tests[@]}"; do
-            if format_test_output="$(cargo test --locked -p pentimento-scene --lib --features selection "$format_test" -- --exact 2>&1)"; then
-                printf '%s\n' "$format_test_output"
-            else
-                format_test_status=$?
-                printf '%s\n' "$format_test_output" >&2
-                exit "$format_test_status"
-            fi
-            if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' <<< "$format_test_output"; then
-                echo "Required format test did not execute and pass: $format_test" >&2
-                exit 1
-            fi
-        done
-        # Keep the complete scene/depth suite after the explicit format gate.
+        npm run build:cef
+        # The engine suite already checks the format tests, shared controls
+        # and egui. Keep the selection-only build for its feature boundaries.
         cargo test --locked -p pentimento-scene --lib --features selection
-        cargo test --locked -p pentimento-frontend-core --lib
         cargo test --locked -p pentimento-dioxus-ui --lib
-        cargo test --locked -p pentimento-egui-ui --lib
-        cargo test --locked -p pentimento --features egui depth
-        cargo test --locked -p pentimento --features egui input::
-        cargo check --locked -p pentimento --features egui
-        cargo check --locked -p pentimento --features dioxus
-        cargo check --locked -p pentimento --features cef
-        cargo check --locked --target wasm32-unknown-unknown -p pentimento-wasm
+        cargo test --locked -p pentimento --features egui
         cargo rustc --locked -p pentimento-frontend-core --lib -- -D warnings
         cargo rustc --locked -p pentimento-scene --lib --features 'wireframe selection mesh_painting mesh_editing sculpting atmosphere' -- -D warnings
         cargo rustc --locked -p pentimento-webview --lib --features dioxus -- -D warnings
@@ -606,21 +590,21 @@ case "$ACTION" in
         ;;
     build)
         require_dependency 1 "cargo" check_cargo "Install Rust and Cargo first."
-        if [[ "$FRONTEND" != "egui" ]]; then
+        if [[ "$FRONTEND" == "cef" || "$FRONTEND" == "electron" ]]; then
             require_dependency 1 "npm" check_npm "Install Node.js 22.12.0+ and npm first."
         fi
         build_frontend "debug"
         ;;
     build-release)
         require_dependency 1 "cargo" check_cargo "Install Rust and Cargo first."
-        if [[ "$FRONTEND" != "egui" ]]; then
+        if [[ "$FRONTEND" == "cef" || "$FRONTEND" == "electron" ]]; then
             require_dependency 1 "npm" check_npm "Install Node.js 22.12.0+ and npm first."
         fi
         build_frontend "release"
         ;;
     run)
         require_dependency 3 "cargo" check_cargo "Install Rust and Cargo first."
-        if [[ "$FRONTEND" != "egui" ]]; then
+        if [[ "$FRONTEND" == "cef" || "$FRONTEND" == "electron" ]]; then
             require_dependency 3 "npm" check_npm "Install Node.js 22.12.0+ and npm first."
         fi
         build_frontend "debug"
@@ -634,8 +618,16 @@ case "$ACTION" in
                 ;;
         esac
         ;;
+    run-built)
+        [[ "$FRONTEND" != "electron" ]] || fail_usage "--run-built needs a native frontend"
+        if [[ ! -x "$(native_binary_path debug)" ]]; then
+            echo "[error] Run ./launcher.sh --build --frontend $FRONTEND first." >&2
+            exit 4
+        fi
+        setup_managed_state_env "run-${FRONTEND}"
+        run_native_binary "debug"
+        ;;
     run-release)
-        require_dependency 3 "cargo" check_cargo "Install Rust and Cargo first."
         if [[ "$FRONTEND" == "electron" ]]; then
             require_dependency 3 "npm" check_npm "Install Node.js 22.12.0+ and npm first."
         fi

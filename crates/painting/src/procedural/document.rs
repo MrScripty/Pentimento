@@ -10,14 +10,11 @@ use std::hash::{Hash, Hasher};
 
 use super::catalog::{Control, MASK_SHAPE, MaskKind, NodeKind, Output, Setting};
 
-pub const MAX_NODES: usize = 256;
-const MAX_LINKS: usize = 2048;
-pub const MAX_MASKS: usize = 32;
-const MAX_STOPS: usize = 16;
 /// Farthest a node may lie from the middle of the editor.
 const MAX_PLACE: f32 = 100_000.0;
 
 /// A colour at a place from 0 to 1.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RampStop {
@@ -28,6 +25,7 @@ pub struct RampStop {
 
 /// What a setting is set to. Colours and vectors are written alike; the catalog
 /// tells them apart.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ParamValue {
@@ -71,7 +69,7 @@ impl ParamValue {
                 options.iter().any(|o| o.value == v)
             }
             (Self::Ramp(stops), Control::Ramp { .. }) => {
-                (1..=MAX_STOPS).contains(&stops.len())
+                !stops.is_empty()
                     && stops.is_sorted_by(|a, b| a.at <= b.at)
                     && stops.iter().all(|s| {
                         within(s.at, 0.0, 1.0) && s.color.iter().all(|v| within(*v, 0.0, 1.0))
@@ -85,6 +83,7 @@ impl ParamValue {
 /// Settings that differ from how they start, by their key.
 pub type Values = BTreeMap<String, ParamValue>;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphNode {
@@ -98,6 +97,7 @@ pub struct GraphNode {
 }
 
 /// Joins an output of one node to an input of another.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphLink {
@@ -107,6 +107,7 @@ pub struct GraphLink {
     pub input: String,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaterialGraph {
@@ -116,6 +117,7 @@ pub struct MaterialGraph {
 }
 
 /// One mask of a stack.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MaskLayer {
@@ -137,6 +139,7 @@ fn is_yes(on: &bool) -> bool {
 }
 
 /// Masks joined from the first to the last.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MaskStack {
@@ -146,9 +149,9 @@ pub struct MaskStack {
 /// Why a document cannot be used. Nodes are named so that an editor can show them.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DocumentError {
-    #[error("A material can have at most {MAX_NODES} nodes and {MAX_LINKS} links.")]
+    #[error("Not enough memory or address space for the material graph.")]
     TooLarge,
-    #[error("A layer can have at most {MAX_MASKS} masks.")]
+    #[error("Not enough memory or address space for the layer masks.")]
     TooManyMasks,
     #[error("Two nodes or masks have the number {0}.")]
     DoubleId(u32),
@@ -223,10 +226,10 @@ impl MaterialGraph {
 
     /// Accept only a graph that can be compiled.
     pub fn check(&self) -> Result<(), DocumentError> {
-        if self.nodes.len() > MAX_NODES || self.links.len() > MAX_LINKS {
-            return Err(DocumentError::TooLarge);
-        }
         let mut nodes = HashMap::new();
+        nodes
+            .try_reserve(self.nodes.len())
+            .map_err(|_| DocumentError::TooLarge)?;
         for n in &self.nodes {
             if nodes.insert(n.id, n).is_some() {
                 return Err(DocumentError::DoubleId(n.id));
@@ -246,6 +249,9 @@ impl MaterialGraph {
             return Err(DocumentError::NoMaterial);
         }
         let mut taken = HashSet::new();
+        taken
+            .try_reserve(self.links.len())
+            .map_err(|_| DocumentError::TooLarge)?;
         for l in &self.links {
             let ends = nodes.get(&l.from).zip(nodes.get(&l.to));
             let sockets = ends.and_then(|(from, to)| {
@@ -373,10 +379,9 @@ impl MaskStack {
     }
 
     pub fn check(&self) -> Result<(), DocumentError> {
-        if self.masks.len() > MAX_MASKS {
-            return Err(DocumentError::TooManyMasks);
-        }
         let mut ids = HashSet::new();
+        ids.try_reserve(self.masks.len())
+            .map_err(|_| DocumentError::TooManyMasks)?;
         for m in &self.masks {
             if !ids.insert(m.id) {
                 return Err(DocumentError::DoubleId(m.id));
@@ -562,7 +567,8 @@ mod tests {
             g.check()
         };
         ramp(&[0.0, 0.5, 0.5, 1.0]).unwrap();
-        for stops in [&[][..], &[0.5, 0.2], &[f32::NAN], &[2.0], &[0.1; 17]] {
+        ramp(&[0.1; 1024]).unwrap();
+        for stops in [&[][..], &[0.5, 0.2], &[f32::NAN], &[2.0]] {
             assert!(ramp(stops).is_err(), "{stops:?}");
         }
 
@@ -586,7 +592,7 @@ mod tests {
                 .collect(),
             links: Vec::new(),
         };
-        assert_eq!(many.check(), Err(E::TooLarge));
+        assert_eq!(many.check(), Err(E::NoMaterial));
 
         for text in [
             r#"{"nodes":[{"id":1,"kind":"Teapot"}]}"#,
@@ -648,7 +654,7 @@ mod tests {
             id,
             ..mask(MaskKind::Noise)
         });
-        assert_eq!(stack(many.collect()), Err(DocumentError::TooManyMasks));
+        assert_eq!(stack(many.collect()), Ok(()));
     }
 
     #[test]

@@ -171,12 +171,15 @@ fn candidate(world: &mut World) -> Result<Option<Entity>, String> {
         Err("There is no object to paint on. Add an object to the scene first.".into())
     }
 }
-pub(crate) fn set_target(world: &mut World, target: PaintTarget) {
-    if crate::brush_presets::active(world)
-        || world
-            .get_resource::<crate::FrontendScenePointerInput>()
-            .is_some_and(|s| s.has_scene_press())
-    {
+/// Opening Paint with no canvas happens before either input processor.
+/// A first press in this frame belongs to the newly selected receiver.
+#[cfg(feature = "mesh_painting")]
+pub(crate) fn start_on_objects(world: &mut World) {
+    change_target(world, PaintTarget::DirectUv);
+}
+
+fn change_target(world: &mut World, target: PaintTarget) {
+    if crate::brush_presets::active(world) {
         error(
             world,
             "Finish or cancel the current stroke before changing painting mode.",
@@ -374,7 +377,18 @@ pub(crate) fn command(world: &mut World, command: &PaintCommand) -> bool {
     }
     match command {
         PaintCommand::SetTarget { target } => {
-            set_target(world, *target);
+            // An explicit switch must never redirect an admitted gesture.
+            if world
+                .get_resource::<crate::FrontendScenePointerInput>()
+                .is_some_and(|s| s.has_scene_press())
+            {
+                error(
+                    world,
+                    "Finish or cancel the current stroke before changing painting mode.",
+                );
+            } else {
+                change_target(world, *target);
+            }
             return true;
         }
         PaintCommand::CancelStroke => {

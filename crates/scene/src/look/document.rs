@@ -7,9 +7,6 @@ use pentimento_ipc::{LightSettings, Medium, Surroundings, SurroundingsKind, View
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// Lights that a scene can have.
-pub(super) const MOST_LIGHTS: usize = 64;
-
 /// Everything that differs from a new scene. Older projects have none of it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -25,6 +22,10 @@ pub(crate) struct LookDocument {
     panorama: Option<Arc<Panorama>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<ViewSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render: Option<pentimento_ipc::RenderProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bounce: Option<pentimento_ipc::BounceSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     medium: Option<Medium>,
 }
@@ -83,7 +84,16 @@ impl LightDocument {
     }
 }
 
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+#[path = "agent.rs"]
+mod agent;
+
 impl LookDocument {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn profile(&self) -> pentimento_ipc::RenderProfile {
+        self.render.unwrap_or_default()
+    }
+
     /// Memory that the panorama and the pictures of lights take.
     pub fn byte_count(&self) -> usize {
         let pictures = self.pictures.iter().map(|slide| slide.bytes());
@@ -93,9 +103,6 @@ impl LookDocument {
 
     pub fn validate(&self) -> Result<(), String> {
         let damaged = || "The project's lights are damaged.".to_string();
-        if self.lights.len() > MOST_LIGHTS || self.pictures.len() > MOST_LIGHTS {
-            return Err(damaged());
-        }
         self.pictures
             .iter()
             .try_for_each(|slide| slide.validate())?;
@@ -105,6 +112,7 @@ impl LookDocument {
                 return Err(damaged());
             }
             lights::validate(&light.light)?;
+            light_pattern::check_slide(&light.light, light.picture.is_some())?;
             let rotation = Quat::from_array(light.rotation);
             let placed = Vec3::from_array(light.translation).is_finite()
                 && rotation.is_finite()
@@ -116,8 +124,6 @@ impl LookDocument {
                 return Err(damaged());
             }
         }
-        let lights = self.lights.iter().map(|light| light.light(&self.pictures));
-        light_pattern::validate_all(&lights.collect::<Vec<_>>())?;
         if let Some(panorama) = &self.panorama {
             panorama.light.validate()?;
         }
@@ -126,6 +132,12 @@ impl LookDocument {
             if surroundings.kind == SurroundingsKind::Image && self.panorama.is_none() {
                 return Err("The project's surroundings are missing.".into());
             }
+        }
+        if let Some(settings) = &self.bounce {
+            settings.validate()?;
+        }
+        if let Some(profile) = &self.render {
+            profile.validate()?;
         }
         self.medium.as_ref().map_or(Ok(()), medium::validate)?;
         self.view.as_ref().map_or(Ok(()), commands::validate_view)
@@ -164,6 +176,8 @@ pub(crate) fn capture(world: &mut World) -> Option<LookDocument> {
         panorama: look.panorama,
         view: Some(look.view).filter(|v| *v != ViewSettings::default()),
         medium: look.medium,
+        bounce: Some(look.bounce).filter(|s| *s != pentimento_ipc::BounceSettings::default()),
+        render: Some(look.render).filter(|s| *s != pentimento_ipc::RenderProfile::default()),
     };
     (document != LookDocument::default()).then_some(document)
 }
@@ -171,7 +185,7 @@ pub(crate) fn capture(world: &mut World) -> Option<LookDocument> {
 /// Replace lights and look with those of a checked document.
 pub(crate) fn install(world: &mut World, document: Option<LookDocument>) {
     history::clear(world);
-    if !world.contains_resource::<SceneLook>() {
+    if !world.contains_resource::<SceneLook>() && document.is_none() {
         return;
     }
     let mut old = world.query_filtered::<Entity, With<SceneLight>>();
@@ -196,6 +210,8 @@ pub(crate) fn install(world: &mut World, document: Option<LookDocument>) {
         panorama: document.panorama,
         view: document.view.unwrap_or_default(),
         medium: document.medium,
+        render: document.render.unwrap_or_default(),
+        bounce: document.bounce.unwrap_or_default(),
         ..default()
     });
 }

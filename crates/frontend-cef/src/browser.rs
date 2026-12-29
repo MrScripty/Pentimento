@@ -8,10 +8,11 @@
 use cef::args::Args;
 use cef::rc::Rc as _;
 use cef::{
-    api_hash, sys, wrap_app, wrap_client, wrap_display_handler, wrap_render_handler, App, Browser,
-    BrowserSettings, CefString, CefStringUtf16, Client, DisplayHandler, ImplApp, ImplClient,
-    ImplDisplayHandler, ImplRenderHandler, LogSeverity, PaintElementType, Rect, RenderHandler,
-    Settings, WindowInfo, WrapApp, WrapClient, WrapDisplayHandler, WrapRenderHandler,
+    App, Browser, BrowserSettings, CefString, CefStringUtf16, Client, DisplayHandler, ImplApp,
+    ImplClient, ImplDisplayHandler, ImplRenderHandler, LogSeverity, PaintElementType, Rect,
+    RenderHandler, Settings, WindowInfo, WrapApp, WrapClient, WrapDisplayHandler,
+    WrapRenderHandler, api_hash, sys, wrap_app, wrap_client, wrap_display_handler,
+    wrap_render_handler,
 };
 use pentimento_frontend_core::FrontendError;
 use pentimento_ipc::UiToBevy;
@@ -196,7 +197,8 @@ wrap_client! {
 
 impl ClientBuilder {
     pub fn build(shared: Arc<SharedState>) -> Client {
-        let render_handler = RenderHandlerBuilder::build(OsrRenderHandler::new(Arc::clone(&shared)));
+        let render_handler =
+            RenderHandlerBuilder::build(OsrRenderHandler::new(Arc::clone(&shared)));
         let display_handler = DisplayHandlerBuilder::build(OsrDisplayHandler::new(shared));
         Self::new(render_handler, display_handler)
     }
@@ -272,7 +274,7 @@ pub fn ensure_cef_initialized() -> Result<(), FrontendError> {
         // Set up CEF settings for offscreen rendering
         let mut settings = Settings::default();
         settings.windowless_rendering_enabled = 1;
-        settings.no_sandbox = 1; // Disable sandbox for simpler setup
+        settings.no_sandbox = 0;
         settings.external_message_pump = 1; // We'll pump messages ourselves
         settings.multi_threaded_message_loop = 0;
 
@@ -380,7 +382,9 @@ pub fn create_browser(
         }
         None => {
             tracing::error!("Failed to create CEF browser");
-            Err(FrontendError::Backend("Failed to create CEF browser".into()))
+            Err(FrontendError::Backend(
+                "Failed to create CEF browser".into(),
+            ))
         }
     }
 }

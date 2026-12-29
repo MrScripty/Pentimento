@@ -7,8 +7,7 @@ use crate::{
     widgets::{Dropdown, Entry, Section, Slider, Swatch, Tip, check, hint, wide_button},
 };
 use pentimento_frontend_core::{
-    colors,
-    material_graph::{Catalog, MaterialGraph, ParamValue, Values},
+    material_graph::{Catalog, MaterialGraph},
     numbers::Range,
 };
 use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial};
@@ -114,14 +113,5 @@ fn begin(ui: &mut Ui, catalog: &Catalog, now: &ObjectMaterial) -> Option<Materia
         return None;
     }
     let kind = Dropdown::actions("Make it of nodes").show(ui, None, &kinds)?;
-    let values = Values::from([
-        (
-            "color".into(),
-            ParamValue::Triple(colors::to_linear(now.color)),
-        ),
-        ("roughness".into(), ParamValue::Number(now.roughness)),
-        ("metallic".into(), ParamValue::Number(now.metallic)),
-        ("reflections".into(), ParamValue::Number(now.reflectance)),
-    ]);
-    catalog.surface_graph(kind, &values)
+    catalog.from_material(kind, now)
 }

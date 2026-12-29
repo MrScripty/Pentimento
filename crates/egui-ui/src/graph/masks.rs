@@ -37,19 +37,22 @@ impl MaskList {
             .iter()
             .map(|m| Entry::new(&*m.kind, &*m.label))
             .collect();
-        ui.add_enabled_ui(stack.len() < catalog.max_masks, |ui| {
-            let kind = Dropdown::actions("Add mask").show(ui, None, &kinds);
-            let added = kind.and_then(|kind| with_mask(stack, catalog, kind));
-            if let Some((stack, id)) = added {
-                self.open = Some(id);
-                let graph = stack.last().is_some_and(|m| m.graph.is_some());
-                asked = Some(if graph {
-                    Asked::AddGraph(stack, id)
-                } else {
-                    Asked::Change(stack, None)
-                });
-            }
-        });
+        ui.add_enabled_ui(
+            catalog.max_masks.is_none_or(|max| stack.len() < max),
+            |ui| {
+                let kind = Dropdown::actions("Add mask").show(ui, None, &kinds);
+                let added = kind.and_then(|kind| with_mask(stack, catalog, kind));
+                if let Some((stack, id)) = added {
+                    self.open = Some(id);
+                    let graph = stack.last().is_some_and(|m| m.graph.is_some());
+                    asked = Some(if graph {
+                        Asked::AddGraph(stack, id)
+                    } else {
+                        Asked::Change(stack, None)
+                    });
+                }
+            },
+        );
         if stack.is_empty() {
             hint(ui, "Without a mask the layer covers the whole object.");
         }

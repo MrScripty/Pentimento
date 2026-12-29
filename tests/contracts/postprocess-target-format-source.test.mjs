@@ -32,11 +32,13 @@ for (const [name, system, camera, file] of passes) {
     assert.doesNotMatch(source, /format: TextureFormat::Rgba16Float/);
   });
 }
-test('depth preparation is per-view and clears unavailable prepass data', () => {
+test('depth preparation clears stale data and requires a sampleable single-sample attachment per view', () => {
   const source = readFileSync('crates/scene/src/depth_view/mod.rs', 'utf8');
   assert.match(source, /#\[derive\(Component\)\]\npub struct DepthViewPrepared/);
   assert.match(source, /remove::<\(DepthViewPrepared, DepthViewPreparedPipeline\)>/);
-  assert.match(source, /for \(entity, target, prepass\) in &views/);
+  assert.match(source, /for \(entity, target, depth\) in &views/);
   assert.doesNotMatch(source, /views.iter\(\).next\(\)|get_resource::<DepthViewPrepared>/);
-  assert.match(source, /multisampled: true/);
+  assert.match(source, /texture\.sample_count\(\) != 1/);
+  assert.match(source, /texture\.usage\(\)\.contains\(TextureUsages::TEXTURE_BINDING\)/);
+  assert.match(source, /multisampled: false/);
 });

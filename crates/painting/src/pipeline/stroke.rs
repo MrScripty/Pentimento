@@ -139,8 +139,8 @@ impl PaintingPipeline {
                 space_kind: SpaceKind::CanvasPlane,
                 space_id: self.current_space_id.unwrap_or(0),
                 stroke_id: self.current_stroke_id.unwrap_or(0),
-                timestamp_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                timestamp_ms: web_time::SystemTime::now()
+                    .duration_since(web_time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0),
                 tool_id: self.brush.preset().id,
@@ -277,7 +277,7 @@ fn canvas_texels(
         }
     };
     let area = (high - low).as_vec2();
-    if area.x * area.y < PARALLEL_TEXELS {
+    if cfg!(target_arch = "wasm32") || area.x * area.y < PARALLEL_TEXELS {
         rows(low.y, high.y, out);
         return;
     }

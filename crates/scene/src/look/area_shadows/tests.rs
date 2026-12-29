@@ -1,5 +1,6 @@
 //! Shadows as the renderer draws them, beside shadows by rays from every pixel.
 
+mod bounce;
 mod changes;
 mod editor;
 mod medium;
@@ -273,18 +274,28 @@ fn without_window() -> App {
 
 /// Only an editor that draws nothing until it is prepared shows the same every time.
 fn without_window_as(prepared: bool) -> App {
+    device_for_test(
+        prepared,
+        std::env::var_os("PENTIMENTO_TEST_SINGLE_TEXTURE").is_none(),
+    )
+}
+
+fn device_for_test(prepared: bool, arrays: bool) -> App {
+    use bevy::render::settings::{RenderCreation, WgpuFeatures, WgpuSettings};
     let mut app = App::new();
-    app.add_plugins(
-        DefaultPlugins
-            .set(WindowPlugin {
-                primary_window: None,
-                exit_condition: bevy::window::ExitCondition::DontExit,
-                ..default()
-            })
-            .set(RenderPlugin {
-                synchronous_pipeline_compilation: prepared,
-                ..default()
-            }),
+    // Exercise the single-texture preview on devices that also offer
+    // binding arrays. Keep all unrelated renderer features as requested.
+    let mut device = WgpuSettings::default();
+    if !arrays {
+        device.disabled_features = Some(WgpuFeatures::TEXTURE_BINDING_ARRAY);
+    }
+    crate::offscreen::graphics(
+        &mut app,
+        RenderPlugin {
+            render_creation: RenderCreation::Automatic(Box::new(device)),
+            synchronous_pipeline_compilation: prepared,
+            ..default()
+        },
     );
     app
 }

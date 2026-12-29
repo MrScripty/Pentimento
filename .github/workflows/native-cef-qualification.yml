@@ -4,18 +4,17 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
-      - 'crates/**'
-      - 'ui/**'
+      - 'crates/webview/**'
+      - 'crates/frontend-cef/**'
+      - 'crates/cef-helper/**'
+      - 'crates/app/src/render/cef*'
+      - 'crates/app/src/embedded_ui.rs'
+      - 'vite.config.ts'
+      - 'ui/src/lib/bridge.ts'
       - 'tests/native/**'
-      - 'package*.json'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'vendor/**'
-      - 'scripts/cef-runtime.mjs'
-      - 'scripts/setup-cef.sh'
+      - 'scripts/*cef*'
       - 'launcher.sh'
       - '.github/workflows/native-cef-qualification.yml'
-
 permissions:
   contents: read
 
@@ -35,6 +34,7 @@ jobs:
       # Official CEF software-OSR mode for this headless qualification process.
       # Bevy still renders through Mesa Vulkan; this is not hardware-GPU validation.
       PENTIMENTO_CEF_RENDERING: 'software'
+      PENTIMENTO_CEF_PREBUILT: '1'
       # Official CEF documentation links this recognized binary distributor.
       # cef-dll-sys selects and verifies the archive matching its binding version.
       CEF_DOWNLOAD_URL: https://cef-builds.spotifycdn.com
@@ -48,11 +48,14 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
       - name: Install official Ubuntu native frontend and X11 test packages
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libgtk-3-dev libudev-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 libwebkit2gtk-4.1-dev pkg-config \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 pkg-config \
             cmake ninja-build xvfb xauth xdotool imagemagick iproute2 \
             mesa-vulkan-drivers libgl1-mesa-dri
       - name: Install pinned frontend packages
@@ -67,7 +70,7 @@ jobs:
             node --version
             npm --version
             uname -a
-            dpkg-query -W libgtk-3-dev libwebkit2gtk-4.1-dev mesa-vulkan-drivers xvfb
+            dpkg-query -W libgtk-3-dev mesa-vulkan-drivers xvfb
           } > "$PENTIMENTO_EVIDENCE_DIR/environment.log"
       - name: Build the actual canonical CEF app and subprocess helper
         shell: bash
@@ -75,7 +78,10 @@ jobs:
           set -o pipefail
           unset CEF_PATH CARGO_TARGET_DIR
           ./launcher.sh --build --frontend cef 2>&1 | tee "$PENTIMENTO_EVIDENCE_DIR/build.log"
-          cp Cargo.lock "$PENTIMENTO_EVIDENCE_DIR/Cargo.lock"
+          cp Cargo.lock scripts/cef-runtime-linux64.json "$PENTIMENTO_EVIDENCE_DIR/"
+          echo "Verified CEF libraries, runtime data, notices and locales against the pinned SHA-256 hashes"
+      - name: Verify the embedded document and its content security policy
+        run: CHROMIUM_PATH="$(command -v google-chrome)" node tests/native/cef-document.mjs
       - name: Test native event ordering and UI capture regressions
         shell: bash
         run: |
@@ -86,12 +92,17 @@ jobs:
           export LD_LIBRARY_PATH="$cef_input_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo test --locked -p pentimento-frontend-core cef_mouse:: -- --nocapture \
             2>&1 | tee "$PENTIMENTO_EVIDENCE_DIR/cef-wheel-tests.log"
+          cargo test --locked -p pentimento-webview --features cef --lib viewport_tests:: -- --nocapture \
+            2>&1 | tee "$PENTIMENTO_EVIDENCE_DIR/cef-viewport-tests.log"
           cargo test --locked -p pentimento --features cef input:: -- --nocapture \
             2>&1 | tee "$PENTIMENTO_EVIDENCE_DIR/input-tests.log"
           cargo test --locked -p pentimento --features cef render::framebuffer_receipt_tests:: -- --nocapture \
             2>&1 | tee "$PENTIMENTO_EVIDENCE_DIR/framebuffer-receipt-tests.log"
-          cargo test --locked -p pentimento --features cef depth_command_tests:: -- --nocapture \
+          cargo test --locked -p pentimento-scene --features agent --lib depth_command_tests:: -- --nocapture \
             2>&1 | tee "$PENTIMENTO_EVIDENCE_DIR/depth-command-tests.log"
+          for suite in cef-wheel cef-viewport input framebuffer-receipt depth-command; do
+            grep -Eq 'test result: ok. [1-9][0-9]* passed' "$PENTIMENTO_EVIDENCE_DIR/$suite-tests.log"
+          done
       - name: Exercise actual native input, panels, painting and sculpting
         shell: bash
         run: |

@@ -3,9 +3,20 @@
 //! The scene is copied first; everything slow happens on another thread. Files appear
 //! under their name only once they are complete.
 
+mod finish;
+use finish::Finish;
 mod glb;
+#[cfg(not(target_arch = "wasm32"))]
+mod publication;
+#[cfg(not(target_arch = "wasm32"))]
+pub use publication::ExportConfirmation;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use publication::{Batch, PublicationError};
 #[cfg(feature = "mesh_painting")]
 mod shape;
+#[cfg(feature = "atmosphere")]
+pub(crate) mod tracer;
+#[cfg(not(target_arch = "wasm32"))]
 mod wavefront;
 
 use crate::surface_cache::copied;
@@ -15,27 +26,35 @@ use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use rayon::prelude::*;
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::BufWriter;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 /// One object with its place in the world.
 #[derive(Default)]
 struct Piece {
+    animation: Option<crate::animation::Animation>,
     name: String,
     place: Transform,
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
     /// Empty where the normal map was made without particular ones.
     tangents: Vec<[f32; 4]>,
     /// Empty if the object has none.
     uvs: Vec<[f32; 2]>,
+    uv1: Vec<[f32; 2]>,
     indices: Vec<u32>,
     material: usize,
 }
 
 /// A material, with its textures as places in the list of the scene.
 struct Look {
+    /// Transmission, clear coat, emission and sheen of the object graph.
+    finish: Finish,
     from: StandardMaterial,
     color: Option<usize>,
     /// Roughness in green and metalness in blue.
@@ -63,35 +82,70 @@ struct Scene {
     shapes: Vec<(usize, shape::Shape)>,
 }
 
-/// What to write, and whether it may take the place of files.
+/// Which geometry to include in a render or export.
 #[derive(Clone, Copy)]
 pub(crate) struct Choice {
     pub selected_only: bool,
     /// Leave out the shape that painted height gives an object on screen.
     pub own_geometry: bool,
-    pub replace: bool,
 }
 
-pub(crate) fn export(world: &mut World, path: &str, choice: Choice) {
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn export(world: &mut World, path: &str, choice: Choice, replace: bool) {
     const OPERATION: &str = "Export";
     let path = PathBuf::from(path.trim());
-    let replace = choice.replace;
-    let scene = check(&path, replace).and_then(|()| copy(world, choice));
+    let confirmation = world.get_resource::<ExportConfirmation>().cloned();
+    let scene = check(&path).and_then(|()| copy(world, choice));
     crate::project::run_file_work(world, OPERATION, "Exporting the model.", move || {
-        #[cfg_attr(not(feature = "mesh_painting"), allow(unused_mut))]
-        let mut scene = scene?;
-        #[cfg(feature = "mesh_painting")]
-        scene.make_shapes()?;
-        let count = scene.pieces.len();
-        match is_binary(&path) {
-            true => glb::write(&scene, &path, replace)?,
-            false => wavefront::write(&scene, &path, replace)?,
-        }
+        let (count, _) = write_scene(scene?, &path, replace, confirmation.as_ref())?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let objects = if count == 1 { "object" } else { "objects" };
         let message = format!("Exported {count} {objects} to {name}.");
         Ok(Box::new(move |_: &mut World| Ok(message)))
     });
+}
+
+#[cfg(feature = "agent")]
+pub(crate) fn write_model(
+    world: &mut World,
+    path: &Path,
+    approved: Vec<PathBuf>,
+    entities: Option<Vec<Entity>>,
+    own_geometry: bool,
+) -> Result<Vec<PathBuf>, PublicationError> {
+    let replace = approved.iter().any(|p| p == path);
+    check(path)?;
+    let choice = Choice {
+        selected_only: entities.is_some(),
+        own_geometry,
+    };
+    let scene = match entities {
+        Some(entities) => copy_entities(world, choice, entities)?,
+        None => copy(world, choice)?,
+    };
+    let confirm = ExportConfirmation::new(move |paths| paths.iter().all(|p| approved.contains(p)));
+    write_scene(scene, path, replace, Some(&confirm)).map(|(_, files)| files)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_scene(
+    scene: Scene,
+    path: &Path,
+    replace: bool,
+    confirmation: Option<&ExportConfirmation>,
+) -> Result<(usize, Vec<PathBuf>), PublicationError> {
+    #[cfg_attr(not(feature = "mesh_painting"), allow(unused_mut))]
+    let mut scene = scene;
+    #[cfg(feature = "mesh_painting")]
+    scene.make_shapes()?;
+    let count = scene.pieces.len();
+    let files = if is_binary(path) {
+        glb::write(&scene, path, replace)?;
+        vec![path.to_owned()]
+    } else {
+        wavefront::write(&scene, path, replace, confirmation)?
+    };
+    Ok((count, files))
 }
 
 /// Tell interfaces how many objects are shown in another shape than their own.
@@ -129,6 +183,8 @@ impl Scene {
             piece.normals = whole.normals;
             piece.tangents = whole.tangents;
             piece.uvs = whole.uvs;
+            piece.uv1 = whole.uv1;
+            piece.colors = whole.colors;
             piece.indices = whole.indices;
             self.looks[piece.material].normal = Some(self.pictures.len());
             self.pictures.push(normals);
@@ -137,14 +193,16 @@ impl Scene {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn is_binary(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
 }
 
-fn check(path: &Path, replace: bool) -> Result<(), String> {
+#[cfg(not(target_arch = "wasm32"))]
+fn check(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
-        return Err("Enter the full path of the new file, starting with /.".into());
+        return Err("Enter the absolute path of the new file.".into());
     }
     let obj = path
         .extension()
@@ -155,12 +213,11 @@ fn check(path: &Path, replace: bool) -> Result<(), String> {
     if !path.parent().is_some_and(Path::is_dir) {
         return Err("The folder for the new file does not exist.".into());
     }
-    if path.exists() && !replace {
-        return Err(taken(path));
-    }
+
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn taken(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     format!("There is a file {name} already. Choose another name.")
@@ -175,6 +232,10 @@ fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
             false => "There are no objects to export.".into(),
         });
     }
+    copy_entities(world, choice, entities)
+}
+
+fn copy_entities(world: &World, choice: Choice, entities: Vec<Entity>) -> Result<Scene, String> {
     #[cfg(feature = "mesh_painting")]
     for entity in &entities {
         // A material that is not there yet would be missing from the file.
@@ -192,6 +253,7 @@ fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
     let mut later = 0;
     for entity in entities {
         let name = world.get::<Name>(entity).map_or("Object", |n| n.as_str());
+        let finish = Finish::capture(world, entity)?;
         let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
         let handle = handle.ok_or("An object has no material.")?;
         let place = world.get::<Transform>(entity).copied().unwrap_or_default();
@@ -200,6 +262,9 @@ fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
             let from = materials.get(&handle.0);
             let from = from.ok_or("A material is still loading.")?;
             if let Some(shape) = shape::Shape::of(world, entity, name, from)? {
+                if world.get::<crate::animation::Animation>(entity).is_some() {
+                    return Err("Use original geometry to export an animated mesh with painted displacement.".into());
+                }
                 later += shape.bytes();
                 painting::memory::room_for(later).map_err(|shortage| {
                     format!(
@@ -212,7 +277,7 @@ fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
                     normal_map_texture: None,
                     ..from.clone()
                 };
-                let look = look(&from, images, &mut placed, &mut scene.pictures);
+                let look = look(&from, finish, images, &mut placed, &mut scene.pictures);
                 scene.looks.push(look);
                 scene.shapes.push((scene.pieces.len(), shape));
                 scene.pieces.push(Piece {
@@ -234,20 +299,26 @@ fn copy(world: &mut World, choice: Choice) -> Result<Scene, String> {
         later += bytes * 2;
         painting::memory::room_for(bytes + later)
             .map_err(|shortage| format!("{name} cannot be exported now. {shortage}"))?;
-        let material = match known.get(&handle.0.id()) {
+        let key = (
+            handle.0.id(),
+            finish.amounts.map(f32::to_bits),
+            finish.map.as_ref().map(|_| entity),
+        );
+        let material = match known.get(&key) {
             Some(at) => *at,
             None => {
                 let from = materials
                     .get(&handle.0)
                     .ok_or("A material is still loading.")?;
-                let look = look(from, images, &mut placed, &mut scene.pictures);
+                let look = look(from, finish, images, &mut placed, &mut scene.pictures);
                 scene.looks.push(look);
-                known.insert(handle.0.id(), scene.looks.len() - 1);
+                known.insert(key, scene.looks.len() - 1);
                 scene.looks.len() - 1
             }
         };
         scene.pieces.push(Piece {
             name: name.to_owned(),
+            animation: world.get(entity).cloned(),
             place,
             material,
             ..piece(mesh.ok_or("An object is still loading.")?)
@@ -310,7 +381,25 @@ fn piece(mesh: &Mesh) -> Option<Piece> {
         return None;
     }
     Some(Piece {
+        colors: match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(VertexAttributeValues::Float32x4(colors)) if colors.len() == count => {
+                copied(colors)
+            }
+            None => Vec::new(),
+            _ => return None,
+        },
+        tangents: match mesh.attribute(Mesh::ATTRIBUTE_TANGENT) {
+            Some(VertexAttributeValues::Float32x4(values)) if values.len() == count => {
+                copied(values)
+            }
+            _ => Vec::new(),
+        },
         normals: floats(Mesh::ATTRIBUTE_NORMAL).filter(|n| n.len() == count)?,
+        uv1: match mesh.attribute(Mesh::ATTRIBUTE_UV_1) {
+            Some(VertexAttributeValues::Float32x2(uv)) if uv.len() == count => copied(uv),
+            None => Vec::new(),
+            _ => return None,
+        },
         uvs: match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
             Some(VertexAttributeValues::Float32x2(uvs)) if uvs.len() == count => copied(uvs),
             _ => Vec::new(),
@@ -323,6 +412,7 @@ fn piece(mesh: &Mesh) -> Option<Piece> {
 
 fn look(
     from: &StandardMaterial,
+    finish: Finish,
     images: &Assets<Image>,
     placed: &mut HashMap<AssetId<Image>, Option<usize>>,
     pictures: &mut Vec<Picture>,
@@ -335,6 +425,7 @@ fn look(
         })
     };
     Look {
+        finish,
         color: place(&from.base_color_texture),
         surface: place(&from.metallic_roughness_texture),
         normal: place(&from.normal_map_texture),
@@ -409,34 +500,36 @@ impl Picture {
 }
 
 /// Write a file beside its final place and move it there once it is complete.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(
     path: &Path,
     replace: bool,
     write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
-) -> Result<(), String> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let failed = |e: std::io::Error| format!("Cannot write {name}: {e}");
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let file = File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(failed)?;
-        let mut writer = BufWriter::with_capacity(1 << 20, file);
-        write(&mut writer).map_err(failed)?;
-        let file = writer.into_inner().map_err(|e| failed(e.into_error()))?;
-        file.sync_all().map_err(failed)?;
-        if path.exists() && !replace {
-            return Err(taken(path));
-        }
-        std::fs::rename(&temporary, path).map_err(failed)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+) -> Result<(), PublicationError> {
+    let batch = publication::Batch::prepare(path, [], replace, None)?;
+    batch.write(0, write)?;
+    batch.publish()?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Collect visible meshes with the same embedded textures as desktop GLB export.
+pub fn glb_bytes(world: &mut World) -> Result<Vec<u8>, String> {
+    #[cfg_attr(not(feature = "mesh_painting"), allow(unused_mut))]
+    let mut scene = copy(
+        world,
+        Choice {
+            selected_only: false,
+            own_geometry: false,
+        },
+    )?;
+    #[cfg(feature = "mesh_painting")]
+    scene.make_shapes()?;
+    let mut bytes = Vec::new();
+    glb::build(&scene)?
+        .write(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}

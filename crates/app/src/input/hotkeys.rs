@@ -152,6 +152,8 @@ pub fn handle_paint_undo_hotkey(
 
 /// Handle Shift+A to open the add object menu
 pub fn handle_add_menu_hotkey(
+    native: Option<Res<pentimento_scene::FrontendSceneKeyboardInput>>,
+    project: Option<Res<pentimento_scene::ProjectOwner>>,
     key_input: Res<ButtonInput<KeyCode>>,
     mouse_state: Res<MouseState>,
     input_blocks: Res<FrontendInputBlockState>,
@@ -161,19 +163,38 @@ pub fn handle_add_menu_hotkey(
         return;
     }
 
-    let shift = key_input.pressed(KeyCode::ShiftLeft) || key_input.pressed(KeyCode::ShiftRight);
-    let ctrl = key_input.pressed(KeyCode::ControlLeft) || key_input.pressed(KeyCode::ControlRight);
-    let a_pressed = key_input.just_pressed(KeyCode::KeyA);
-
-    // Shift+A (without ctrl) opens add menu
-    if shift && !ctrl && a_pressed {
-        if let Some(ref mut outbound) = outbound {
-            info!("Opening add object menu (Shift+A)");
-            outbound.send(pentimento_ipc::BevyToUi::ShowAddObjectMenu {
-                show: true,
-                position: Some([mouse_state.webview_x, mouse_state.webview_y]),
-            });
-        }
+    let at = [mouse_state.webview_x, mouse_state.webview_y];
+    let generation = project.as_ref().map_or(0, |p| p.generation());
+    let position = if let Some(events) = native.as_ref().and_then(|n| n.events(generation)) {
+        events.iter().find_map(|(event, cursor)| {
+            let m = &event.modifiers;
+            (event.pressed
+                && event.code == "KeyA"
+                && m.shift
+                && !m.ctrl
+                && !m.meta
+                && !m.alt
+                && !m.alt_graph)
+                .then(|| cursor.map_or(at, |p| p.to_array()))
+        })
+    } else {
+        let held =
+            |pair: [KeyCode; 2]| key_input.any_pressed(pair) || key_input.any_just_released(pair);
+        (key_input.just_pressed(KeyCode::KeyA)
+            && held([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+            && !held([KeyCode::ControlLeft, KeyCode::ControlRight])
+            && !held([KeyCode::AltLeft, KeyCode::AltRight])
+            && !held([KeyCode::SuperLeft, KeyCode::SuperRight]))
+        .then_some(at)
+    };
+    if position.is_some()
+        && let Some(ref mut outbound) = outbound
+    {
+        info!("Opening add object menu (Shift+A)");
+        outbound.send(pentimento_ipc::BevyToUi::ShowAddObjectMenu {
+            show: true,
+            position,
+        });
     }
 }
 

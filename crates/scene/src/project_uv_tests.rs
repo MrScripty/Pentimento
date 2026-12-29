@@ -455,7 +455,7 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     let mut old = good.clone();
     old.version = 1;
     old.mesh_brush = None;
-    old.objects[0].mesh_uv = None;
+    Arc::make_mut(&mut old.objects[0]).mesh_uv = None;
     assert!(
         parse(&serde_json::to_vec(&old).unwrap()).is_ok(),
         "old unpainted v1 component files retain read compatibility"
@@ -481,28 +481,28 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     let pixels_len = good.objects[0].mesh_uv.as_ref().unwrap().pixels.len();
     let mut huge = good.clone();
     for _ in 0..256 {
-        let mut o = huge.objects[0].clone();
+        let mut o = (*huge.objects[0]).clone();
         o.id = huge.next_object_id;
         huge.next_object_id += 1;
         let id = huge.next_mesh_id;
         huge.next_mesh_id += 1;
         o.paintable.as_mut().unwrap().0 = id;
-        o.mesh_uv.as_mut().unwrap().pixels = vec![[0.1; 4]; pixels_len];
-        huge.objects.push(o);
+        o.mesh_uv.as_mut().unwrap().pixels = vec![[0.1; 4]; pixels_len].into();
+        huge.objects.push(Arc::new(o));
     }
-    assert!(huge.prepare().is_err());
+    assert_eq!(huge.prepare().unwrap().objects.len(), 257);
     let mut pixel_huge = good.clone();
     pixel_huge.objects.clear();
     for id in 0..17 {
-        let mut o = good.objects[0].clone();
+        let mut o = (*good.objects[0]).clone();
         o.id = id + 1;
         o.paintable = Some((id as u32, StorageDocument::Uv(1024, 1024)));
         o.material.texture = None;
         let uv = o.mesh_uv.as_mut().unwrap();
         uv.width = 1024;
         uv.height = 1024;
-        uv.pixels = vec![[0.; 4]; 1024 * 1024];
-        pixel_huge.objects.push(o);
+        uv.pixels = vec![[0.; 4]; 1024 * 1024].into();
+        pixel_huge.objects.push(Arc::new(o));
     }
     pixel_huge.next_object_id = 18;
     pixel_huge.next_mesh_id = 17;
@@ -521,7 +521,7 @@ fn v1_read_and_required_v2_fields_budgets_baselines_and_mixed_ptex_are_explicit(
     app.world_mut().init_resource::<ProjectionTargets>();
     app.world_mut()
         .resource_mut::<ProjectionTargets>()
-        .restore_document_layers(a, (8, 8), vec![(0, vec![[0.5; 4]; 64])]);
+        .restore_document_layers(a, (8, 8), vec![(0, vec![[0.5; 4]; 64].into())]);
     assert!(!save(&mut app, &owned.file("mixed")));
     app.world_mut().entity_mut(a).insert(PaintableMesh {
         mesh_id: 12,

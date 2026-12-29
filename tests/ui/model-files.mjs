@@ -47,6 +47,18 @@ try {
     assert.equal(await dialog('Import model').count(), 0);
     await page.getByRole('status').filter({ hasText: 'Imported chair' }).waitFor();
 
+    await file('Import at file coordinates...');
+    await dialog('Import at file coordinates').waitFor();
+    await button('Browse…').click();
+    assert.deepEqual(await last('ChooseFile'), {purpose: 'ImportModelAtSource', current: ''});
+    const previous = await commands('ModelCommand');
+    await receive('FileChosen', { purpose: 'ImportModel', path: '/tmp/late.glb', replace: false, available: true });
+    assert.equal(await commands('ModelCommand'), previous);
+    await receive('FileChosen', { purpose: 'ImportModelAtSource', path: '/tmp/leg.glb', replace: false, available: true });
+    assert.deepEqual(await last('ModelCommand'), { ImportAtSource: { path: '/tmp/leg.glb' } });
+    await finish('ImportAtSource', true, 'Imported leg.');
+    await dialog('Import at file coordinates').waitFor({state: 'hidden'});
+
     await page.keyboard.press('Shift+A');
     await button('Import model…').click();
     await dialog('Import model').waitFor();
@@ -94,6 +106,9 @@ try {
     await button('Working…').waitFor();
     assert.deepEqual(await last('ProjectCommand'), { SaveOver: { path: '/tmp/a.pentimento' } });
     await finish('Save', false, 'Cannot write.');
+    await button('Save').click();
+    assert.deepEqual(await last('ProjectCommand'), { Save: { path: '/tmp/a.pentimento' } }, 'a retry must not reuse overwrite consent');
+    await finish('Save', false, 'The project changed.');
     await path.fill('/tmp/b.pentimento');
     await button('Save').click();
     assert.deepEqual(await last('ProjectCommand'), { Save: { path: '/tmp/b.pentimento' } }, 'only the chosen file is replaced');

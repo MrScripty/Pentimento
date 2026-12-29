@@ -7,7 +7,9 @@ use crate::blend::{LayerBlend, blend_inside, blend_over};
 use crate::tip::noise;
 use glam::Vec2;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PixelFilter {
     Invert,
     /// Both from -1 to 1.
@@ -43,6 +45,46 @@ pub enum PixelFilter {
     Posterize {
         steps: u32,
     },
+}
+
+impl PixelFilter {
+    /// Check the editor's filter ranges before starting a batch.
+    pub fn validate(self) -> Result<(), String> {
+        let signed = |v: f32| (-1.0..=1.).contains(&v);
+        let radius_ok = |v: f32| (0.0..=256.).contains(&v);
+        let valid = match self {
+            Self::Invert => true,
+            Self::BrightnessContrast {
+                brightness,
+                contrast,
+            } => signed(brightness) && signed(contrast),
+            Self::HueSaturation {
+                hue,
+                saturation,
+                lightness,
+            } => (-360.0..=360.).contains(&hue) && signed(saturation) && signed(lightness),
+            Self::Levels {
+                black,
+                white,
+                gamma,
+            } => {
+                (0.0..=0.99).contains(&black)
+                    && (black + 0.01..=1.).contains(&white)
+                    && (0.1..=10.).contains(&gamma)
+            }
+            Self::Blur { radius } => radius_ok(radius),
+            Self::Sharpen { amount, radius } => radius_ok(radius) && (0.0..=10.).contains(&amount),
+            Self::Noise { amount, size } => {
+                (0.0..=1.).contains(&amount) && (1.0..=512.).contains(&size)
+            }
+            Self::Posterize { steps } => (2..=64).contains(&steps),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err("Filter parameters outside editor ranges".into())
+        }
+    }
 }
 
 /// Linear to display-referred sRGB and back.
@@ -226,6 +268,10 @@ fn blur(pixels: &mut [[f32; 4]], width: u32, height: u32, radius: f32, within: O
         let threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(8);
+        if cfg!(target_arch = "wasm32") || threads == 1 {
+            line(pixels, 0);
+            continue;
+        }
         let rows = h.div_ceil(threads);
         let line = &line;
         std::thread::scope(|scope| {

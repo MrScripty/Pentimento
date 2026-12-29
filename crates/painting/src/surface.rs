@@ -43,6 +43,14 @@ impl CpuSurface {
         fits
     }
 
+    /// An immutable project snapshot. Untouched or restored data can be
+    /// shared, while the active edit buffer must stay writable.
+    pub fn snapshot(&self) -> Plane<[f32; 4]> {
+        self.plane
+            .clone()
+            .unwrap_or_else(|| self.pixels.clone().into())
+    }
+
     /// The pixels as a plane, which this surface shows from now on.
     pub fn as_plane(&mut self) -> Plane<[f32; 4]> {
         let own = || Plane::from(std::mem::take(&mut self.pixels));

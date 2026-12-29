@@ -33,6 +33,7 @@ impl Plugin for StatePlugin {
             .add_systems(
                 Update,
                 lights::pick_focus
+                    .after(crate::picking::clicks::resolve)
                     .run_if(|look: Res<SceneLook>| look.picking_focus)
                     .before(crate::selection::handle_click_selection),
             );
@@ -61,18 +62,19 @@ fn draw_surface(
     editor: Res<SurfaceEditor>,
     pictures: Option<ResMut<LivePictures>>,
     outbound: Option<ResMut<OutboundUiMessages>>,
-    objects: Query<Option<&crate::surface_shading::OwnSurface>, OneMaterial>,
+    objects: Query<(Entity, Option<&crate::surface_shading::OwnSurface>), OneMaterial>,
 ) {
     if editor.shown
         && let (Some(mut pictures), Some(mut outbound)) = (pictures, outbound)
     {
-        let surface = objects.single().ok().flatten();
-        pictures.update_surface(surface.map(|s| &*s.graph), &mut outbound);
+        let (owner, surface) = objects.single().ok().unzip();
+        pictures.update_surface(owner, surface.flatten().map(|s| &*s.graph), &mut outbound);
     }
 }
 
 pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
     if matches!(command, LookCommand::GetState) {
+        crate::animation::timeline::request(world);
         *world.resource_mut::<Published>() = Published {
             wanted: true,
             last: None,
@@ -80,6 +82,10 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
         return;
     }
     let done = match command.clone() {
+        #[cfg(target_arch = "wasm32")]
+        LookCommand::LoadSurroundings { .. }
+        | LookCommand::SavePicture(_)
+        | LookCommand::LoadLightPicture { .. } => Err("Choose a file in the browser.".into()),
         LookCommand::GetState => Ok(()),
         LookCommand::AddLight { kind } => add_light(world, LightSettings::new(kind)),
         LookCommand::SetLight { id, light } => set_light(world, id, light),
@@ -89,6 +95,7 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
             crate::selection::add(world, entity);
         }),
         LookCommand::SetSurroundings(next) => set_surroundings(world, next),
+        #[cfg(not(target_arch = "wasm32"))]
         LookCommand::LoadSurroundings { path } => {
             super::surroundings::load(world, &path);
             Ok(())
@@ -98,15 +105,30 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
             Ok(())
         }
         LookCommand::SetView(next) => set_view(world, next),
+        LookCommand::SetRender(next) => set_render(world, next),
+        LookCommand::SetBounce(next) => set_bounce(world, next),
+        LookCommand::AdjustBounce(change) => {
+            let next = change.apply(world.resource::<SceneLook>().bounce);
+            set_bounce(world, next)
+        }
         LookCommand::PickFocus { active } => {
             world.resource_mut::<SceneLook>().picking_focus = active;
             Ok(())
         }
         LookCommand::SetMaterial(next) => set_material(world, next),
         #[cfg(feature = "mesh_painting")]
-        LookCommand::SetSurface { graph, edit } => {
-            world.resource_mut::<SurfaceEditor>().edit = edit;
-            set_surface(world, graph.as_ref())
+        LookCommand::SetSurface { owner, graph, edit } => {
+            if let Some(expected) = owner
+                && material_owner(world).is_none_or(|e| e.to_bits().to_string() != expected)
+            {
+                Err(
+                    "Selection changed. Select the original object before editing its nodes."
+                        .to_owned(),
+                )
+            } else {
+                world.resource_mut::<SurfaceEditor>().edit = edit;
+                set_surface(world, graph.as_ref())
+            }
         }
         #[cfg(feature = "mesh_painting")]
         LookCommand::ShowSurface { shown } => {
@@ -119,11 +141,13 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
         #[cfg(not(feature = "mesh_painting"))]
         LookCommand::SetSurface { .. } | LookCommand::ShowSurface { .. } => Ok(()),
         LookCommand::SetTurntable(next) => set_turntable(world, next),
+        #[cfg(not(target_arch = "wasm32"))]
         LookCommand::SavePicture(request) => {
             super::picture::begin(world, request);
             Ok(())
         }
         LookCommand::Object(command) => object_command(world, command),
+        #[cfg(not(target_arch = "wasm32"))]
         LookCommand::LoadLightPicture { id, path } => load_picture(world, id, &path),
         LookCommand::SetMedium(next) => set_medium(world, next),
         LookCommand::StartMedium(kind) => set_medium(world, Some(Medium::new(kind))),
@@ -137,9 +161,7 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
 
 fn add_light(world: &mut World, settings: LightSettings) -> Result<(), String> {
     use crate::MainCamera;
-    if lights_in(world) >= super::document::MOST_LIGHTS {
-        return Err("The scene has as many lights as it can hold. Delete one first.".into());
-    }
+    lights::check_ids(world, 1)?;
     let camera = world
         .query_filtered::<(&crate::OrbitCamera, &Transform), With<MainCamera>>()
         .iter(world)
@@ -149,14 +171,10 @@ fn add_light(world: &mut World, settings: LightSettings) -> Result<(), String> {
         .unwrap_or_else(|| Transform::from_xyz(2.0, 3.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y));
     let name = lights::name(settings.kind).to_owned();
     let light = lights::spawn(world, settings, None, name, place);
-    crate::selection::clear(world);
+    let previous = crate::selection::take(world);
     crate::selection::add(world, light);
-    history::added(world, vec![light]);
+    history::added(world, vec![light], Some(previous));
     Ok(())
-}
-
-pub(super) fn lights_in(world: &mut World) -> usize {
-    world.query::<&SceneLight>().iter(world).count()
 }
 
 fn find_light(world: &mut World, id: u32) -> Result<(Entity, SceneLight), String> {
@@ -183,7 +201,7 @@ fn set_light(world: &mut World, id: u32, next: LightSettings) -> Result<(), Stri
     change_light(world, entity, Subject::Light(id), before, next)
 }
 
-/// Exchange a light, if all lights can then be shown together.
+/// Record a complete, independently editable light.
 fn change_light(
     world: &mut World,
     entity: Entity,
@@ -191,15 +209,14 @@ fn change_light(
     before: SceneLight,
     next: SceneLight,
 ) -> Result<(), String> {
-    let mut lights = world.query::<&SceneLight>();
-    let others = lights.iter(world).filter(|light| light.id != next.id);
-    light_pattern::validate_all(others.chain([&next]))?;
+    light_pattern::check_slide(&next.settings, next.slide.is_some())?;
     let name = world.get::<Name>(entity).cloned().unwrap_or_default();
     history::record(world, subject, Change::Light(entity, before, name));
     world.entity_mut(entity).insert(next);
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_picture(world: &mut World, id: u32, path: &str) -> Result<(), String> {
     let (_, light) = find_light(world, id)?;
     if !matches!(
@@ -215,6 +232,12 @@ fn load_picture(world: &mut World, id: u32, path: &str) -> Result<(), String> {
 /// Let a light shine through a picture that has been read.
 pub(super) fn use_slide(world: &mut World, id: u32, slide: Slide) -> Result<(), String> {
     let (entity, before) = find_light(world, id)?;
+    if !matches!(
+        before.settings.kind,
+        LightKind::Spot | LightKind::Directional
+    ) {
+        return Err("Only spot and directional lights shine through a picture.".into());
+    }
     let mut next = before.clone();
     // The same picture in another light is the same texture.
     let mut lights = world.query::<&SceneLight>();
@@ -313,7 +336,7 @@ fn add_ground(world: &mut World) {
         crate::ground(&mut meshes, &mut materials)
     });
     let ground = world.spawn(ground).id();
-    history::added(world, vec![ground]);
+    history::added(world, vec![ground], None);
 }
 
 pub(super) fn validate_view(view: &ViewSettings) -> Result<(), String> {
@@ -325,6 +348,27 @@ pub(super) fn validate_view(view: &ViewSettings) -> Result<(), String> {
     valid
         .then_some(())
         .ok_or("These camera values are not possible.".into())
+}
+
+fn set_bounce(world: &mut World, next: pentimento_ipc::BounceSettings) -> Result<(), String> {
+    next.validate()?;
+    if world.resource::<SceneLook>().bounce != next {
+        record_settings(world, Subject::Bounce);
+        world.resource_mut::<SceneLook>().bounce = next;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_render(
+    world: &mut World,
+    next: pentimento_ipc::RenderProfile,
+) -> Result<(), String> {
+    next.validate()?;
+    if next != world.resource::<SceneLook>().render {
+        record_settings(world, Subject::Render);
+        world.resource_mut::<SceneLook>().render = next;
+    }
+    Ok(())
 }
 
 fn set_view(world: &mut World, next: ViewSettings) -> Result<(), String> {
@@ -461,6 +505,10 @@ pub(super) fn object_command(world: &mut World, command: SceneObjectCommand) -> 
             let selected = selected(world);
             remove_objects(world, selected)?;
         }
+        SceneObjectCommand::EditableCopy => {
+            let selected = selected(world);
+            super::copies::duplicate_as(world, &selected, true)?;
+        }
         SceneObjectCommand::Duplicate => {
             let selected = selected(world);
             super::duplicate_objects(world, &selected)?;
@@ -520,6 +568,7 @@ fn state(world: &mut World) -> LookState {
         let name = world.get::<Name>(owner).map_or("Object", |n| n.as_str());
         let own = object_material::read(world, owner)?;
         Some(SelectedMaterial {
+            owner: Some(owner.to_bits().to_string()),
             name: name.to_owned(),
             material: own.values,
             #[cfg(feature = "mesh_painting")]
@@ -531,8 +580,13 @@ fn state(world: &mut World) -> LookState {
             surface: None,
         })
     });
+    let light_patterns = light_pattern::packed::available(world);
     let busy = super::picture::busy(world);
-    let light_patterns = world.resource::<light_pattern::Patterns>().usable;
+    #[cfg(not(target_arch = "wasm32"))]
+    let light_patterns = light_patterns
+        || world
+            .get_resource::<light_pattern::Patterns>()
+            .is_some_and(|patterns| patterns.usable);
     let settings = LookSettings::of(world);
     let look = world.resource::<SceneLook>();
     let history = world.resource::<SceneHistory>();
@@ -542,6 +596,9 @@ fn state(world: &mut World) -> LookState {
         panorama: settings.panorama.map(|p| p.name.clone()),
         ground,
         view: settings.view,
+        render: settings.render,
+        bounce: settings.bounce,
+        bounce_status: super::bounce::status(world, settings.bounce),
         sky: settings.sky,
         ambient_occlusion: settings.shading,
         material,

@@ -11,12 +11,12 @@ import bevy_ui_render::ui_vertex_output::UiVertexOutput;
 fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
     let color = textureSample(ui_texture, ui_sampler, in.uv);
 
-    // The texture is in linear color space from Vello
-    // Convert to sRGB for display
-    let srgb = pow(color.rgb, vec3(1.0 / 2.2));
-
-    // Output STRAIGHT alpha (not premultiplied)
-    // Bevy's UiMaterial uses BlendState::ALPHA_BLENDING which expects straight alpha
-    // Blend formula: output = src.rgb * src.a + dst.rgb * (1 - src.a)
-    return vec4(srgb, color.a);
+    // Vello stores straight-alpha CSS colors in an unorm texture. Decode
+    // sRGB before the linear blend and Bevy's final display conversion.
+    let linear = select(
+        pow((color.rgb + vec3(0.055)) / 1.055, vec3(2.4)),
+        color.rgb / 12.92,
+        color.rgb <= vec3(0.04045)
+    );
+    return vec4(linear, color.a);
 }

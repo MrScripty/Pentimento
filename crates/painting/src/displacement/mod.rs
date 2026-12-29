@@ -29,6 +29,7 @@ pub struct Vertices {
     normals: Vec<Vec3>,
     tangents: Vec<[f32; 4]>,
     uvs: Vec<Vec2>,
+    uv1: Vec<Vec2>,
     /// Empty for a mesh without colours.
     colors: Vec<[f32; 4]>,
     /// Number of each vertex's place.
@@ -69,10 +70,19 @@ impl Vertices {
             normals: points(normals),
             tangents: tangents.to_vec(),
             uvs: uvs.iter().map(|uv| Vec2::from(*uv)).collect(),
+            uv1: Vec::new(),
             colors: Vec::new(),
             welds,
             places,
         })
+    }
+
+    /// Preserve a second texture layout through subdivision.
+    pub fn with_uv1(mut self, uvs: &[[f32; 2]]) -> Self {
+        if uvs.len() == self.positions.len() {
+            self.uv1 = uvs.iter().copied().map(Vec2::from).collect();
+        }
+        self
     }
 
     /// The same with a colour for every vertex.
@@ -95,6 +105,9 @@ impl Vertices {
         let tangent = tangent.try_normalize().unwrap_or(Vec3::new(ax, ay, az));
         self.tangents.push([tangent.x, tangent.y, tangent.z, side]);
         self.uvs.push((self.uvs[a] + self.uvs[b]) * 0.5);
+        if !self.uv1.is_empty() {
+            self.uv1.push((self.uv1[a] + self.uv1[b]) * 0.5);
+        }
         if !self.colors.is_empty() {
             let (a, b) = (self.colors[a], self.colors[b]);
             let mean = std::array::from_fn(|i| (a[i] + b[i]) * 0.5);

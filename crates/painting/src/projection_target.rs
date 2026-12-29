@@ -5,6 +5,7 @@
 //! - [`UvAtlasTarget`] for meshes with UV coordinates
 //! - An explicitly unsupported PTex compatibility placeholder
 
+use crate::srgb::rgba8;
 use glam::Vec2;
 
 use crate::plane::Plane;
@@ -240,7 +241,7 @@ impl ProjectionTargetStorage for UvAtlasTarget {
             let tile_data = self.surface.get_tile_data(tile_coord);
 
             // Convert f32 RGBA to u8 RGBA
-            let rgba8 = tile_data_to_rgba8(&tile_data);
+            let rgba8 = rgba8(&tile_data);
 
             regions.push(DirtyRegion {
                 offset: (x, y),
@@ -270,32 +271,6 @@ impl ProjectionTargetStorage for UvAtlasTarget {
             }
         }
     }
-}
-
-/// Convert f32 RGBA tile data to u8 RGBA for GPU upload.
-fn tile_data_to_rgba8(tile_data: &[[f32; 4]]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(tile_data.len() * 4);
-
-    for pixel in tile_data {
-        output.push(linear_to_srgb_u8(pixel[0]));
-        output.push(linear_to_srgb_u8(pixel[1]));
-        output.push(linear_to_srgb_u8(pixel[2]));
-        output.push((pixel[3].clamp(0.0, 1.0) * 255.0) as u8);
-    }
-
-    output
-}
-
-/// Convert linear float to sRGB u8.
-#[inline]
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let linear = linear.clamp(0.0, 1.0);
-    let srgb = if linear <= 0.0031308 {
-        linear * 12.92
-    } else {
-        1.055 * linear.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb * 255.0) as u8
 }
 
 /// Placeholder PTex target stub.
@@ -504,7 +479,7 @@ mod tests {
         assert_eq!(regions[0].offset, (128, 128));
         assert_eq!(regions[0].size, (2, 1));
         assert_eq!(regions[0].data.len(), 8);
-        assert_eq!(&regions[0].data[4..], &[254, 0, 0, 127]);
+        assert_eq!(&regions[0].data[4..], &[255, 0, 0, 128]);
         assert!(target.replace_pixels(&pixels));
         assert!(!target.has_dirty_regions());
         pixels[128 * 130 + 129] = [0.0; 4];

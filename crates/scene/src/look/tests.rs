@@ -2,6 +2,8 @@
 
 mod light_patterns;
 mod medium;
+#[cfg(feature = "mesh_editing")]
+mod object_edits;
 
 use super::*;
 use crate::import::tests::{Folder, material, named};
@@ -465,6 +467,43 @@ fn a_deleted_object_leaves_the_project_and_comes_back() {
     assert!(app.world().get_entity(receiver).is_err());
 }
 
+#[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
+#[test]
+fn editable_copy_keeps_the_original_and_bakes_color_under_paint() {
+    let folder = Folder::new();
+    let path = folder.0.join("copy.pentimento");
+    let mut app = studio();
+    app.init_resource::<crate::MeshPaintingResource>()
+        .init_resource::<crate::MeshIdGenerator>();
+    let original = select(&mut app, "Receiver");
+    let world = app.world_mut();
+    crate::add_object::restore_project_counter(world, 1);
+    let mut mesh = Mesh::from(Rectangle::new(2., 2.));
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.5, 1., 0., 0.5]; 4]);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0., 0.]; 4]);
+    let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+    world.entity_mut(original).insert(Mesh3d(handle));
+    paint(&mut app, original);
+    object(&mut app, SceneObjectCommand::EditableCopy);
+    let copy = named(&mut app, "Receiver copy");
+    assert!(crate::editable::protected(app.world(), original));
+    assert!(!crate::editable::protected(app.world(), copy));
+    let image = shown(&app, copy);
+    assert_eq!(image[0], [255, 0, 0, 255]);
+    assert_eq!(image[34], [188, 255, 0, 128]);
+    object(&mut app, SceneObjectCommand::Undo);
+    assert!(app.world().get::<Mesh3d>(copy).is_none());
+    object(&mut app, SceneObjectCommand::Redo);
+    assert_eq!(shown(&app, copy), image);
+    assert!(save(&mut app, &path));
+    let mut other = studio();
+    assert!(open(&mut other, &path));
+    let copy = named(&mut other, "Receiver copy");
+    assert_eq!(shown(&other, copy), image);
+    let original = named(&mut other, "Receiver");
+    assert!(crate::editable::protected(other.world(), original));
+}
+
 #[cfg(feature = "mesh_painting")]
 #[test]
 fn copies_have_paint_of_their_own() {
@@ -572,7 +611,14 @@ fn surface(kind: &str, values: serde_json::Value) -> serde_json::Value {
 }
 #[cfg(feature = "mesh_painting")]
 fn set_surface(app: &mut App, graph: Option<serde_json::Value>, edit: u32) {
-    send(app, LookCommand::SetSurface { graph, edit });
+    send(
+        app,
+        LookCommand::SetSurface {
+            owner: None,
+            graph,
+            edit,
+        },
+    );
     app.update();
 }
 /// Whether light spreads below an object, and then whether it shines through thin parts,
@@ -660,7 +706,14 @@ fn an_object_refuses_nodes_that_differ_from_place_to_place() {
     links.push(serde_json::json!({ "from": 3, "output": "value", "to": 2, "input": "amount" }));
     let edit = 2;
     let graph = Some(graph);
-    let why = refusal(&mut app, LookCommand::SetSurface { graph, edit });
+    let why = refusal(
+        &mut app,
+        LookCommand::SetSurface {
+            owner: None,
+            graph,
+            edit,
+        },
+    );
     assert!(why.contains("switch to Paint"), "{why}");
     // The number comes back with the graph that stays.
     let kept = state(&mut app).material.unwrap().surface.unwrap();
@@ -671,6 +724,7 @@ fn an_object_refuses_nodes_that_differ_from_place_to_place() {
 
     let nonsense = Some(serde_json::json!({ "nodes": [] }));
     let command = LookCommand::SetSurface {
+        owner: None,
         graph: nonsense,
         edit: 3,
     };
@@ -708,4 +762,119 @@ fn paint_lies_on_skin_that_scatters_below_it() {
             .color,
         state(&mut other).material.unwrap().material.color
     );
+}
+
+#[cfg(feature = "mesh_painting")]
+#[test]
+fn delayed_graph_edits_cannot_land_on_another_object_with_the_same_name() {
+    let mut app = shading_studio();
+    select(&mut app, "Receiver");
+    let owner = state(&mut app).material.unwrap().owner.unwrap();
+    let graph = surface("SkinSurface", serde_json::json!({}));
+    object(&mut app, SceneObjectCommand::Duplicate);
+    app.update();
+    let world = app.world_mut();
+    let copy = world
+        .query_filtered::<Entity, With<crate::Selected>>()
+        .single(world)
+        .unwrap();
+    world.entity_mut(copy).insert(Name::new("Receiver"));
+    let next = state(&mut app).material.unwrap();
+    assert_eq!(next.name, "Receiver");
+    assert_ne!(next.owner.as_ref(), Some(&owner));
+    let why = refusal(
+        &mut app,
+        LookCommand::SetSurface {
+            owner: Some(owner),
+            graph: Some(graph.clone()),
+            edit: 1,
+        },
+    );
+    assert!(why.contains("Selection changed"), "{why}");
+    assert_eq!(state(&mut app).material.unwrap(), next);
+    send(
+        &mut app,
+        LookCommand::SetSurface {
+            owner: next.owner,
+            graph: Some(graph),
+            edit: 2,
+        },
+    );
+    assert_eq!(state(&mut app).material.unwrap().surface.unwrap().edit, 2);
+}
+
+#[test]
+fn rapid_grid_edits_keep_independent_controls_in_one_frame() {
+    use pentimento_ipc::{BounceChange::*, BounceSettings};
+    let mut app = studio();
+    let before = state(&mut app).bounce;
+    for change in [Enabled(true), Resolution(24), Rays(96), Strength(3.5)] {
+        dispatch(app.world_mut(), &LookCommand::AdjustBounce(change));
+    }
+    let after = BounceSettings {
+        enabled: true,
+        resolution: 24,
+        rays: 96,
+        strength: 3.5,
+        ..before
+    };
+    assert_eq!(state(&mut app).bounce, after);
+    refusal(&mut app, LookCommand::AdjustBounce(Resolution(1)));
+    assert_eq!(state(&mut app).bounce, after);
+    object(&mut app, SceneObjectCommand::Undo);
+    assert_eq!(state(&mut app).bounce, before);
+    object(&mut app, SceneObjectCommand::Redo);
+    assert_eq!(state(&mut app).bounce, after);
+}
+
+#[test]
+fn object_keys_accept_only_admitted_shortcuts_in_their_original_order() {
+    use crate::frontend_input::native_press;
+    use pentimento_ipc::Modifiers;
+    let mut app = studio();
+    app.init_resource::<ButtonInput<KeyCode>>();
+    let receiver = select(&mut app, "Receiver");
+    let objects = |app: &mut App| {
+        let world = app.world_mut();
+        world.query::<&Mesh3d>().iter(world).len()
+    };
+    let before = objects(&mut app);
+    let mut native = crate::FrontendSceneKeyboardInput::default();
+    native.begin_frame(crate::project_generation(app.world()), true);
+    // Delete went to a text field after a fresh click in the dock.
+    app.world_mut().insert_resource(native);
+    app.world_mut()
+        .resource_mut::<ButtonInput<KeyCode>>()
+        .press(KeyCode::Delete);
+    app.update();
+    assert_eq!(objects(&mut app), before);
+    assert!(app.world().get::<crate::Selected>(receiver).is_some());
+    // Duplicate, delete the copy, undo the deletion, all before redraw.
+    let undo = || {
+        (
+            KeyCode::KeyZ,
+            Modifiers {
+                ctrl: true,
+                ..default()
+            },
+        )
+    };
+    native_press(
+        &mut app,
+        &[
+            (
+                KeyCode::KeyD,
+                Modifiers {
+                    shift: true,
+                    ..default()
+                },
+            ),
+            (KeyCode::Delete, default()),
+            undo(),
+        ],
+    );
+    assert_eq!(objects(&mut app), before + 1);
+    native_press(&mut app, &[undo()]);
+    assert_eq!(objects(&mut app), before);
+    assert!(app.world().get::<crate::Selected>(receiver).is_some());
 }

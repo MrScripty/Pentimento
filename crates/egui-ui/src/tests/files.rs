@@ -215,3 +215,22 @@ fn a_picture_is_saved_in_the_size_that_was_chosen() {
     assert_eq!([picture.width, picture.height], [width, height]);
     assert!(picture.transparent && !picture.replace);
 }
+
+#[test]
+fn path_tracer_size_survives_the_picture_dialog_without_clamping() {
+    let mut h = Harness::new();
+    h.project();
+    let mut look = object::look();
+    look.render.renderer = Renderer::PathTracer;
+    look.render.width = 9001;
+    look.render.height = 1;
+    h.tell(BevyToUi::LookStateChanged(Box::new(look)));
+    h.choose("File", "Save picture...");
+    h.settle();
+    h.click("Absolute local file path");
+    let commands = h.enter("/tmp/strip.png");
+    let [UiToBevy::LookCommand(LookCommand::SavePicture(picture))] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    assert_eq!((picture.width, picture.height), (9001, 1));
+}

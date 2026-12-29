@@ -51,6 +51,8 @@ pub(crate) use display::SculptChunkDisplay;
 pub(crate) use guides::SculptGuides;
 #[cfg(feature = "mesh_painting")]
 pub(crate) use layout::{finer_height, has_finer_levels, lay_out_levels};
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub(crate) use layout::{level_height, rebuild_layout};
 #[cfg(feature = "mesh_painting")]
 pub(crate) use operations::{at_highest_level, bake_painted_height, running};
 pub(crate) use operations::{face_count, mesh_message};

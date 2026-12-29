@@ -56,8 +56,7 @@ fn flag(button: MouseButton) -> u32 {
 /// Convert Pentimento's routed wheel pixels to CEF's native wheel convention.
 /// The input router preserves native horizontal direction but negates vertical
 /// motion for DOM-style deltaY (positive means down). CEF expects positive up.
-/// See the official cefclient Linux OSR `ScrollEvent` implementation:
-/// https://github.com/chromiumembedded/cef/blob/master/tests/cefclient/browser/browser_window_osr_gtk.cc
+/// See the [Linux OSR scroll handler](https://github.com/chromiumembedded/cef/blob/master/tests/cefclient/browser/browser_window_osr_gtk.cc).
 pub fn wheel_deltas(delta_x: f32, delta_y: f32) -> (i32, i32) {
     (delta_x as i32, (-delta_y) as i32)
 }

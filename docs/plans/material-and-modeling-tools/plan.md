@@ -40,14 +40,18 @@ undo and Save/Open, clippy without new errors, the Svelte checks, and a session 
 running CEF application by the integration owner. Performance claims are measured at five
 million faces where the feature works on sculpts, and at 2048 texels a side for paint.
 
-## Left out
+## Coverage after the first implementation
 
-`../lifted-limits/plan.md` resolves what this plan first left out: painted height while
-sculpting and as geometry, shadows of area lights, the limit of mesh editing, the time that
-materials take, and the full workspace in egui. What remains:
+The [follow-up work](../lifted-limits/plan.md) covers painted height in sculpting
+and geometry, shadows of area lights, mesh capacity, material updates and
+the egui workspace.
 
-- Import leaves out vertex colors, skeletons, animation and shape keys.
+- Supported OBJ, PLY and glTF imports carry vertex colours. The [animation
+  workflow](../../agent-api.md#rigging-and-animation) covers skeletons,
+  clips, shape keys and GLB export.
 - Pictures with a transparent background have no depth of field.
 - Bevel refuses some corners and the knife refuses cuts that cross themselves; both say so.
-- The Dioxus workspace adds materials, bakes them and models, but has no graph editor and no
-  controls for lights, surroundings and import.
+- Dioxus has a [graph editor](../../../crates/dioxus-ui/src/components/graph/mod.rs),
+  light and environment controls and the same native import menu as egui.
+  The [desktop workflow](../../../tests/agent/desktop_roundtrip.py) compares
+  the rendered scene, camera edit and saved project between hosts.

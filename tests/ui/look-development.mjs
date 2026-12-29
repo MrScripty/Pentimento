@@ -12,6 +12,7 @@ const material = { color: [1, 0, 0], opacity: 1, metallic: 0, roughness: 0.5, re
 const state = {
     lights: [], surroundings: { kind: 'Sky', rotation: 0, brightness: 1, blur: 0, background: true, background_color: [0.2, 0.2, 0.2] },
     panorama: null, ground: true, view: { exposure: 13, tone: 'Aces', field_of_view: 45, bloom: 0, depth_of_field: false, focus: null, aperture: 1.4 },
+    bounce: { enabled: false, resolution: 16, rays: 64, strength: 1, seed: 1 }, bounce_status: 'Off',
     sky, ambient_occlusion: { enabled: false, quality_level: 2, constant_object_thickness: 0.25 }, material: null,
     selected: 0, can_undo: false, can_redo: false, picking_focus: false, turntable: null, busy: false, light_patterns: true, medium: null,
 };
@@ -149,7 +150,7 @@ try {
     assert.deepEqual(await command(), { SetMedium: null });
     await report({ medium: null });
 
-    const chair = (surface = null) => report({ material: { name: 'Chair', material, surface }, selected: 1 });
+    const chair = (surface = null) => report({ material: { owner: '412', name: 'Chair', material, surface }, selected: 1 });
     await chair();
     await type('Roughness', 0.1);
     assert.deepEqual(await command(), { SetMaterial: { ...material, roughness: 0.1 } });
@@ -161,6 +162,7 @@ try {
     await button('Make it of nodes').click();
     await page.getByRole('menuitem', { name: 'Skin and wax' }).click();
     const first = (await command()).SetSurface;
+    assert.equal(first.owner, '412');
     assert.equal(first.edit, 1);
     assert.deepEqual(first.graph.nodes[1].values, { color: [1, 0, 0], roughness: 0.5 });
     assert.equal(await page.locator('[data-ui-region="graph"]').count(), 0, 'nothing opens before the renderer has it');
@@ -187,7 +189,7 @@ try {
     await button('Edit the nodes').click();
     await pane.waitFor();
     await button('Remove the nodes').click();
-    assert.deepEqual(await command(), { SetSurface: { graph: null, edit: 3 } });
+    assert.deepEqual(await command(), { SetSurface: { owner: '412', graph: null, edit: 3 } });
     await chair();
     assert.equal(await pane.count(), 0);
     await slider('Metallic').waitFor();

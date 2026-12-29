@@ -14,7 +14,7 @@ use painting::displacement::Whole;
 use painting::relief::{Heights, Relief};
 use rayon::prelude::*;
 use std::sync::Arc;
-use std::time::Instant;
+use web_time::Instant;
 
 /// Rows of the normal map worked out by one task.
 const BAND: usize = 64;

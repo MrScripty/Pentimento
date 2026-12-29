@@ -6,30 +6,39 @@ pub mod adjustments;
 pub mod cef_keyboard;
 pub mod cef_mouse;
 pub mod colors;
+pub mod editor;
+pub mod file_dialog;
 pub mod files;
+pub mod graph_editor;
 pub mod graph_layout;
+pub mod icons;
 mod layers;
 pub mod live_layers;
 pub mod look;
 pub mod material_graph;
 pub mod modeling;
 mod native_state;
+mod objects;
+pub use objects::NativeObjects;
 pub mod numbers;
 pub mod object_surface;
 pub mod painted_height;
 pub mod pictures;
+pub mod sculpt;
+pub mod timeline;
+pub mod workspace;
 
 use std::sync::Arc;
 
 use pentimento_ipc::{BevyToUi, KeyboardEvent, MouseEvent, UiToBevy};
 
 pub use layers::{
-    add_layer, add_material, layer_command, layer_rows, LayerEdit, LayerMask, LayerRow,
+    LayerEdit, LayerMask, LayerRow, add_layer, add_material, layer_command, layer_rows,
 };
 pub use native_state::{
-    apply_native_ui_message, NativeBrushPreviews, NativeColorSampling, NativePaintState,
-    NativeProjectReceipt, NativeProjectState, NativeSavedBrushState, NativeSculptHistory,
-    NativeToolCatalog, NativeUiState,
+    NativeBrushPreviews, NativeColorSampling, NativePaintState, NativeProjectReceipt,
+    NativeProjectState, NativeSavedBrushState, NativeSculptHistory, NativeToolCatalog,
+    NativeUiState, apply_native_ui_message,
 };
 
 /// Result of capturing the UI framebuffer
@@ -111,6 +120,12 @@ pub trait CompositeBackend {
 
     /// Resize the backend surface
     fn resize(&mut self, width: u32, height: u32);
+
+    /// Physical framebuffer dimensions and physical pixels per logical pixel.
+    /// Backends without a separate layout scale only need the framebuffer.
+    fn set_viewport(&mut self, width: u32, height: u32, _scale: f64) {
+        self.resize(width, height);
+    }
 
     /// Send a mouse event to the backend
     fn send_mouse_event(&mut self, event: MouseEvent);

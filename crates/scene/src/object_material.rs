@@ -87,39 +87,49 @@ fn projected(world: &World, entity: Entity) -> Option<Handle<StandardMaterial>> 
 
 pub(crate) fn read(world: &World, entity: Entity) -> Option<OwnMaterial> {
     let from = unpainted(world, entity)?;
-    let color = from.base_color.to_srgba();
-    let light = from.emissive;
-    // The colour is as bright as it can be, and the strength does the rest.
-    let strength = light.red.max(light.green).max(light.blue).max(0.0);
-    let glow = match strength > 0.0 {
-        true => Srgba::from(LinearRgba {
-            alpha: 1.0,
-            ..light / strength
-        }),
-        false => Srgba::WHITE,
-    };
-    let unit = |v: f32| v.clamp(0.0, 1.0);
-    Some(OwnMaterial {
-        values: ObjectMaterial {
-            color: [color.red, color.green, color.blue].map(unit),
-            opacity: unit(color.alpha),
-            metallic: unit(from.metallic),
-            roughness: unit(from.perceptual_roughness),
-            reflectance: unit(from.reflectance),
-            emissive: [glow.red, glow.green, glow.blue].map(unit),
-            emissive_strength: strength.min(MOST_STRENGTH),
-            clearcoat: unit(from.clearcoat),
-            clearcoat_roughness: unit(from.clearcoat_perceptual_roughness),
-            double_sided: from.double_sided,
-        },
-        #[cfg(feature = "mesh_painting")]
-        surface: world.get(entity).cloned(),
-        alpha: from.alpha_mode,
-        culled: from.cull_mode,
-    })
+    #[allow(unused_mut)]
+    let mut own = OwnMaterial::from_standard(&from);
+    #[cfg(feature = "mesh_painting")]
+    {
+        own.surface = world.get(entity).cloned();
+    }
+    Some(own)
 }
 
 impl OwnMaterial {
+    pub(crate) fn from_standard(from: &StandardMaterial) -> Self {
+        let color = from.base_color.to_srgba();
+        let light = from.emissive;
+        // The colour is as bright as it can be, and the strength does the rest.
+        let strength = light.red.max(light.green).max(light.blue).max(0.0);
+        let glow = match strength > 0.0 {
+            true => Srgba::from(LinearRgba {
+                alpha: 1.0,
+                ..light / strength
+            }),
+            false => Srgba::WHITE,
+        };
+        let unit = |v: f32| v.clamp(0.0, 1.0);
+        OwnMaterial {
+            values: ObjectMaterial {
+                color: [color.red, color.green, color.blue].map(unit),
+                opacity: unit(color.alpha),
+                metallic: unit(from.metallic),
+                roughness: unit(from.perceptual_roughness),
+                reflectance: unit(from.reflectance),
+                emissive: [glow.red, glow.green, glow.blue].map(unit),
+                emissive_strength: strength.min(MOST_STRENGTH),
+                clearcoat: unit(from.clearcoat),
+                clearcoat_roughness: unit(from.clearcoat_perceptual_roughness),
+                double_sided: from.double_sided,
+            },
+            #[cfg(feature = "mesh_painting")]
+            surface: None,
+            alpha: from.alpha_mode,
+            culled: from.cull_mode,
+        }
+    }
+
     /// These values on the object, drawn as they need it.
     #[cfg_attr(not(feature = "mesh_painting"), expect(unused_mut))]
     pub fn with(&self, mut values: ObjectMaterial) -> Self {
@@ -199,7 +209,7 @@ impl OwnMaterial {
         to.alpha_mode = self.alpha;
     }
 
-    fn apply_all(&self, to: &mut StandardMaterial, reflectance: Option<f32>) {
+    pub(crate) fn apply_all(&self, to: &mut StandardMaterial, reflectance: Option<f32>) {
         self.apply(to, reflectance);
         to.base_color = self.color();
         to.metallic = self.values.metallic;

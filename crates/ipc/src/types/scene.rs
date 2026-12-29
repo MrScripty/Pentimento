@@ -11,7 +11,7 @@ pub struct SceneInfo {
 }
 
 /// A scene object with its properties.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneObject {
     pub id: String,
     pub name: String,
@@ -20,12 +20,23 @@ pub struct SceneObject {
     pub visible: bool,
 }
 
-/// 3D transform with position, rotation, and scale.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Translation in metres, an XYZW quaternion and dimensionless scale.
+/// Defaults to the identity so callers can change one property in isolation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transform3D {
     pub position: [f32; 3],
     pub rotation: [f32; 4], // Quaternion (x, y, z, w)
     pub scale: [f32; 3],
+}
+
+impl Default for Transform3D {
+    fn default() -> Self {
+        Self {
+            position: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            scale: [1.; 3],
+        }
+    }
 }
 
 /// Camera information.
@@ -65,6 +76,7 @@ pub enum LightType {
 }
 
 /// Primitive mesh types for object creation.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrimitiveType {
     Cube,
@@ -87,13 +99,13 @@ pub struct AddObjectRequest {
 }
 
 /// Layout information for UI regions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct LayoutInfo {
     pub regions: Vec<LayoutRegion>,
 }
 
 /// A rectangular UI region.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LayoutRegion {
     pub id: String,
     pub x: f32,

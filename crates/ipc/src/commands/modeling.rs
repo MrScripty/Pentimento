@@ -94,6 +94,7 @@ impl MeshEditTool {
 }
 
 /// Where extruded faces go.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ExtrudeAlong {
     /// Joined faces go together in their average direction.
@@ -107,6 +108,7 @@ pub enum ExtrudeAlong {
 
 /// An operation on the selection with numbers that can be changed afterwards.
 /// Lengths are in units of the scene.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum ModelOperation {
     /// `soft` is the radius within which the surroundings follow, or 0.
@@ -161,6 +163,7 @@ pub enum ModelOperation {
 }
 
 /// An operation without numbers.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelAction {
     MergeAtCenter,

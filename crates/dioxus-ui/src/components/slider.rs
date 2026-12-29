@@ -1,173 +1,121 @@
-//! Custom slider component for Blitz (which doesn't support native range inputs)
-//!
-//! Note: Blitz's `element_coordinates()` is a stub that always returns (0, 0).
-//! We use a combined approach:
-//! - `onmounted` + `get_client_rect()` to get element bounds
-//! - Click-to-position when bounds are available
-//! - Delta-based dragging for smooth movement regardless of bounds accuracy
-//!
-//! To handle dragging outside the slider element, we render a fullscreen invisible
-//! overlay during drag operations that captures all mouse events. This works around
-//! Blitz not supporting pointer capture.
-
+//! Native, keyboard-operable number bars. Measure the pressed control after
+//! layout so the same input works after resizing and scrolling.
+use super::pointer::{Bounds, PressedBox, use_drag};
 use dioxus::prelude::*;
+use pentimento_frontend_core::numbers::Range;
 
 #[derive(Props, Clone, PartialEq)]
 pub struct SliderProps {
-    /// Current value
     pub value: f32,
-    /// Minimum value
     pub min: f32,
-    /// Maximum value
     pub max: f32,
-    /// Step increment (default 0.01)
     #[props(default = 0.01)]
     pub step: f32,
-    /// Callback when value changes
+    #[props(default = 1.0)]
+    pub power: f32,
+    #[props(default)]
+    pub label: String,
+    #[props(default)]
+    pub unit: String,
+    #[props(default)]
+    pub detail: String,
+    #[props(default)]
+    pub hint: String,
+    #[props(default = false)]
+    pub compact: bool,
+    #[props(default)]
+    pub disabled: bool,
     pub on_change: EventHandler<f32>,
 }
 
 #[component]
 pub fn Slider(props: SliderProps) -> Element {
-    let mut is_dragging = use_signal(|| false);
-
-    // For click-to-position: element bounds from onmounted
-    let mut element_bounds = use_signal(|| Option::<(f64, f64)>::None); // (left, width)
-
-    // For delta-based dragging: track where drag started and what value it started at
-    let mut drag_start_x = use_signal(|| 0.0f64);
-    let mut drag_start_value = use_signal(|| 0.0f32);
-
-    // Calculate thumb position as percentage
-    let range = props.max - props.min;
-    let normalized = if range > 0.0 {
-        ((props.value - props.min) / range).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let thumb_percent = normalized * 100.0;
-
-    // Mouse down - start dragging, try to jump to clicked position
-    let on_change = props.on_change.clone();
-    let min = props.min;
-    let max = props.max;
-    let step = props.step;
-    let current_value = props.value;
-    let handle_mousedown = move |evt: Event<MouseData>| {
-        let client_x = evt.data().client_coordinates().x;
-        tracing::info!(
-            "Slider mousedown: bounds={:?}, client_x={}",
-            element_bounds(),
-            client_x
-        );
-
-        // Start dragging
-        is_dragging.set(true);
-        drag_start_x.set(client_x);
-
-        // Try to jump to clicked position if we have valid bounds
-        if let Some((left, width)) = element_bounds() {
-            if width > 0.0 {
-                let relative_x = client_x - left;
-                let normalized = (relative_x / width).clamp(0.0, 1.0) as f32;
-                let raw_value = min + normalized * (max - min);
-                let stepped = (raw_value / step).round() * step;
-                let new_value = stepped.clamp(min, max);
-                on_change.call(new_value);
-                // Update drag start value to the new jumped-to value
-                drag_start_value.set(new_value);
-                return;
-            }
+    let pressed = use_context::<PressedBox>();
+    let range = Range::new(props.min, props.max, props.step).power(props.power);
+    let percent = range.travel(props.value) * 100.0;
+    let value = props.value;
+    let on_change = props.on_change;
+    let change = use_callback(move |value| {
+        if !props.disabled {
+            on_change.call(value);
         }
-
-        // No valid bounds yet - drag will use deltas from current value
-        drag_start_value.set(current_value);
-    };
-
-    // Mouse move handler for overlay - use deltas for smooth dragging
-    let on_change = props.on_change.clone();
-    let min = props.min;
-    let max = props.max;
-    let step = props.step;
-    let handle_overlay_mousemove = move |evt: Event<MouseData>| {
-        let client_x = evt.data().client_coordinates().x;
-        let delta_x = client_x - drag_start_x();
-
-        // Get width from bounds, filtering out zero values, with fallback
-        // Blitz's get_client_rect() often returns width=0, so we need the fallback
-        let width = element_bounds()
-            .map(|(_, w)| w)
-            .filter(|w| *w > 0.0)
-            .unwrap_or(200.0);
-
-        let delta_normalized = (delta_x / width) as f32;
-        let delta_value = delta_normalized * (max - min);
-        let new_value = drag_start_value() + delta_value;
-        let stepped = (new_value / step).round() * step;
-        tracing::debug!(
-            "Slider drag: delta_x={}, width={}, new_value={}",
-            delta_x,
-            width,
-            stepped
-        );
-        on_change.call(stepped.clamp(min, max));
-    };
-
-    // Mouse up on overlay - stop dragging
-    let handle_overlay_mouseup = move |_evt: Event<MouseData>| {
-        is_dragging.set(false);
-    };
-
-    // Click handler - same as mousedown for direct clicks
-    let on_change = props.on_change.clone();
-    let min = props.min;
-    let max = props.max;
-    let step = props.step;
-    let handle_click = move |evt: Event<MouseData>| {
-        // Only process click if not currently dragging (prevents double-handling)
-        if is_dragging() {
-            return;
+    });
+    let mut start = use_signal(|| None::<(Bounds, Range)>);
+    let drag = use_drag(move |motion| {
+        let capture = *start.peek();
+        if let Some((bounds, range)) = capture
+            && !motion.release
+        {
+            change.call(range.at(bounds.at(motion.point)[0]));
         }
-
-        if let Some((left, width)) = element_bounds() {
-            if width > 0.0 {
-                let client_x = evt.data().client_coordinates().x;
-                let relative_x = client_x - left;
-                let normalized = (relative_x / width).clamp(0.0, 1.0) as f32;
-                let raw_value = min + normalized * (max - min);
-                let stepped = (raw_value / step).round() * step;
-                on_change.call(stepped.clamp(min, max));
-            }
+        if motion.release {
+            start.set(None);
+        }
+    });
+    let mut entry = use_signal(|| None::<String>);
+    let mut commit = move || {
+        let text = entry.write().take();
+        if let Some(number) = text.and_then(|s| range.typed(&s)) {
+            change.call(number);
         }
     };
-
+    let label = &props.label;
+    let display = format!("{} {}", range.text(value), props.unit);
+    let height = if props.compact { 16 } else { 26 };
     rsx! {
-        // Fullscreen invisible overlay to capture mouse events during drag
-        // This ensures dragging continues even when the cursor leaves the slider element
-        if is_dragging() {
-            div {
-                style: "position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 9999; cursor: pointer;",
-                onmousemove: handle_overlay_mousemove,
-                onmouseup: handle_overlay_mouseup,
-            }
-        }
-        button {
-            class: "slider-track",
-            style: "position: relative; width: 100%; height: 16px; background: rgba(255, 255, 255, 0.1); border: none; border-radius: 2px; cursor: pointer; padding: 0;",
-            // Get element bounds on mount using Blitz's get_client_rect()
-            onmounted: move |evt| async move {
-                let result = evt.data().get_client_rect().await;
-                tracing::info!("Slider get_client_rect: {:?}", result);
-                if let Ok(rect) = result {
-                    tracing::info!("Slider bounds: left={}, width={}", rect.origin.x, rect.size.width);
-                    element_bounds.set(Some((rect.origin.x, rect.size.width)));
+        if let Some(typed) = entry() {
+            input {
+                class: "focus-on-open", disabled: (props.disabled).then_some(true), r#type: "text", aria_label: label.as_str(), value: typed,
+                oninput: move |e| entry.set(Some(e.value())),
+                onblur: move |_| commit(),
+                onkeydown: move |e| {
+                    e.stop_propagation();
+                    match e.key() {
+                        Key::Enter => commit(),
+                        Key::Escape => entry.set(None),
+                        _ => {}
+                    }
                 }
-            },
-            onclick: handle_click,
-            onmousedown: handle_mousedown,
-            div {
-                class: "slider-thumb",
-                style: "position: absolute; width: 12px; height: 12px; background: white; border-radius: 50%; top: 50%; transform: translate(-50%, -50%); pointer-events: none; box-shadow: 0 0 4px rgba(0, 0, 0, 0.3); left: {thumb_percent}%;"
+            }
+        } else {
+            button {
+                role: "slider", disabled: (props.disabled).then_some(true), class: "slider-track", title: props.hint,
+                aria_valuemin: "{range.min}", aria_valuemax: "{range.max}",
+                aria_valuenow: "{value}", aria_valuetext: display.as_str(), aria_label: label.as_str(),
+                style: "display: flex; align-items: center; justify-content: space-between; position: relative; width: 100%; min-height: {height}px; height: {height}px; background: #232323; color: #e2e2e2; border: none; border-radius: 3px; cursor: ew-resize; padding: 0; font-size: 13px; overflow: hidden;",
+                onmousedown: move |e| {
+                    if let Some(bounds) = pressed.0.get().filter(|b|b.width>0.) {
+                        let x=e.client_coordinates().x;
+                        start.set(Some((bounds,range)));
+                        drag.start();
+                        change.call(range.at(((x-bounds.left)/bounds.width) as f32));
+                    }
+                },
+                ondoubleclick: move |_| entry.set(Some(range.text(value))),
+                onkeydown: move |e| {
+                    let next = match e.key() {
+                        Key::ArrowLeft | Key::ArrowDown => range.nudge(value, -1.0),
+                        Key::ArrowRight | Key::ArrowUp => range.nudge(value, 1.0),
+                        Key::PageUp => range.nudge(value, 10.0),
+                        Key::PageDown => range.nudge(value, -10.0),
+                        Key::Home => range.min,
+                        Key::End => range.max,
+                        Key::Enter => {
+                            e.prevent_default();
+                            entry.set(Some(range.text(value)));
+                            return;
+                        }
+                        _ => return,
+                    };
+                    e.prevent_default();
+                    e.stop_propagation();
+                    change.call(next);
+                },
+                span { style:"position: absolute; background: #565c51; top: 0; bottom: 0; left: 0; width: {percent}%; pointer-events: none;" }
+                if !props.compact {
+                    span { style:"position: relative; padding-left: 7px; pointer-events: none;", "{label} {props.detail}" }
+                    span { style:"position: relative; padding-right: 7px; pointer-events: none;", "{display}" }
+                }
             }
         }
     }

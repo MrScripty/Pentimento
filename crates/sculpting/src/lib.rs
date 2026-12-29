@@ -29,6 +29,7 @@
 //! - **Displaced**: The surface moved out by painted height, as it is shown
 
 pub mod alpha;
+pub mod author;
 mod broad_normals;
 pub mod brush;
 pub mod budget;

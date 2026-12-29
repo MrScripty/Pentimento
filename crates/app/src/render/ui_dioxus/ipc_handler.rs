@@ -21,9 +21,6 @@ pub fn handle_ui_to_bevy_messages(world: &mut World) {
 
     if !outbound_msgs.is_empty() {
         if let Some(bridge) = world.get_non_send::<DioxusBridgeResource>() {
-            for msg in &outbound_msgs {
-                eprintln!(">>> IPC forwarding outbound to UI: {:?}", msg);
-            }
             for msg in outbound_msgs {
                 bridge.bridge_handle.send(msg);
             }

@@ -1,7 +1,7 @@
 //! CanvasPlane entity and management
 //!
 //! A CanvasPlane is a planar surface that can be painted on.
-//! It has a resolution (up to 4096x4096), a unique ID, and can be selected
+//! It has a resolution, a unique ID, and can be selected
 //! for painting. When a plane is active, the camera can be locked to it
 //! using the Tab key.
 
@@ -25,9 +25,9 @@ use crate::selection::{Selectable, Selected};
 pub struct CanvasPlane {
     /// Unique ID for this plane (used in StrokeHeader.space_id)
     pub plane_id: u32,
-    /// Resolution width in pixels (max 4096)
+    /// Resolution width in pixels
     pub width: u32,
-    /// Resolution height in pixels (max 4096)
+    /// Resolution height in pixels
     pub height: u32,
     /// Whether this plane is currently selected for painting
     pub active: bool,
@@ -55,8 +55,8 @@ impl CanvasPlane {
     ) -> Self {
         Self {
             plane_id,
-            width: width.min(Self::MAX_RESOLUTION),
-            height: height.min(Self::MAX_RESOLUTION),
+            width,
+            height,
             active: false,
             world_width,
             world_height,
@@ -160,6 +160,32 @@ impl Plugin for CanvasPlanePlugin {
     }
 }
 
+pub(crate) const DEFAULT_DISTANCE: f32 = 2.;
+
+/// Match the vertical field of view and face the rectangle's +Z toward the eye.
+pub(crate) fn in_front(
+    camera: &GlobalTransform,
+    fov: f32,
+    width: u32,
+    height: u32,
+    distance: f32,
+) -> (Transform, Vec2, StandardMaterial) {
+    let eye = camera.translation();
+    let center = eye + *camera.forward() * distance;
+    let h = 2. * (fov / 2.).tan() * distance;
+    let size = Vec2::new(h * (width as f32 / height as f32), h);
+    let mut transform = Transform::from_translation(center).looking_at(eye, Vec3::Y);
+    transform.rotate_local_y(std::f32::consts::PI);
+    let material = StandardMaterial {
+        base_color: Color::srgba(1., 1., 1., 0.),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        double_sided: true,
+        ..default()
+    };
+    (transform, size, material)
+}
+
 /// Handle canvas plane events (create, select, deselect, toggle camera lock)
 pub(crate) fn handle_canvas_plane_events(
     mut commands: Commands,
@@ -173,6 +199,7 @@ pub(crate) fn handle_canvas_plane_events(
     mut orbit_camera_query: Query<&mut OrbitCamera>,
     mut paint_mode: ResMut<PaintMode>,
     edit_mode: Res<crate::edit_mode::EditModeState>,
+    device: Option<Res<bevy::render::renderer::RenderDevice>>,
     mut outbound: ResMut<OutboundUiMessages>,
 ) {
     for event in events.read() {
@@ -197,6 +224,30 @@ pub(crate) fn handle_canvas_plane_events(
                 message: "Exit sculpt mode with Ctrl+Tab before entering canvas paint mode.".into(),
             });
             continue;
+        }
+        if let CanvasPlaneEvent::Create { width, height, .. }
+        | CanvasPlaneEvent::CreateInFrontOfCamera { width, height } = *event
+        {
+            let edge = device.as_ref().map_or(painting::MAX_CANVAS_SIZE, |d| {
+                d.limits().max_texture_dimension_2d
+            });
+            let check = crate::graphics_limits::texture((width, height), edge).and_then(|()| {
+                if id_generator.document_next_id() >= u32::MAX - 1 {
+                    return Err("No canvas identifiers remain.".to_owned());
+                }
+                // Two tiled RGBA planes, the display image and stroke scratch.
+                let tile = painting::DEFAULT_TILE_SIZE;
+                let padded = |n: u32| u64::from(n.div_ceil(tile)) * u64::from(tile);
+                painting::memory::room_for(padded(width) * padded(height) * 64)
+                    .map_err(|e| format!("Cannot create this canvas. {e}"))
+            });
+            if let Err(message) = check {
+                outbound.send(BevyToUi::Error {
+                    code: "canvas_resources".into(),
+                    message,
+                });
+                continue;
+            }
         }
         match event {
             CanvasPlaneEvent::Create {
@@ -259,43 +310,14 @@ pub(crate) fn handle_canvas_plane_events(
                     continue;
                 };
 
-                let camera_pos = camera_transform.translation();
-                let forward = camera_transform.forward();
-
-                // Position the plane in front of the camera
-                let distance = 2.0;
-                let plane_pos = camera_pos + *forward * distance;
-
                 let plane_id = id_generator.next();
-
-                // Calculate plane size to fill camera's field of view
                 let (fov, _) = crate::camera::field_of_view(projection);
-                let half_height = (fov / 2.0).tan() * distance;
-                // Use canvas aspect ratio for the plane
-                let aspect_ratio = *width as f32 / *height as f32;
-                let half_width = half_height * aspect_ratio;
-                let plane_width = half_width * 2.0;
-                let plane_height = half_height * 2.0;
-
-                // Create a vertical quad mesh (Rectangle is in XY plane)
+                let (transform, size, material) =
+                    in_front(camera_transform, fov, *width, *height, DEFAULT_DISTANCE);
+                let camera_pos = camera_transform.translation();
+                let plane_pos = transform.translation;
+                let (plane_width, plane_height) = (size.x, size.y);
                 let mesh = Rectangle::new(plane_width, plane_height);
-
-                // Fully transparent material - only the painted texture will show
-                let material = StandardMaterial {
-                    base_color: Color::srgba(1.0, 1.0, 1.0, 0.0),
-                    alpha_mode: AlphaMode::Blend,
-                    unlit: true,
-                    double_sided: true,
-                    ..default()
-                };
-
-                // Create transform facing the camera
-                // Rectangle mesh is in XY plane with front face at +Z
-                // looking_at makes -Z point toward target, so we rotate 180° around Y
-                // to make the +Z face (front) point toward the camera
-                let mut transform =
-                    Transform::from_translation(plane_pos).looking_at(camera_pos, Vec3::Y);
-                transform.rotate_local_y(std::f32::consts::PI);
 
                 // Create canvas plane with world dimensions
                 let mut canvas_plane =
@@ -403,7 +425,7 @@ pub(crate) fn handle_canvas_plane_events(
 /// - In Paint mode or when no mesh is in edit mode: toggle camera lock for canvas
 /// - In MeshEdit mode: handled by mesh_edit/mod.rs
 fn handle_camera_lock_input(
-    key_input: Res<ButtonInput<KeyCode>>,
+    keys: crate::frontend_input::ModeKeys,
     active_plane: Res<ActiveCanvasPlane>,
     edit_mode: Res<crate::edit_mode::EditModeState>,
     input_blocks: Res<FrontendInputBlockState>,
@@ -415,12 +437,8 @@ fn handle_camera_lock_input(
 
     // Tab key toggles camera lock when a plane is selected AND we're not in mesh edit mode
     // (mesh_edit/mod.rs handles Tab for entering/exiting mesh edit mode)
-    if key_input.just_pressed(KeyCode::Tab)
+    if keys.plain_tab()
         && active_plane.entity.is_some()
-        && !key_input.pressed(KeyCode::ControlLeft)
-        && !key_input.pressed(KeyCode::ControlRight)
-        && !key_input.pressed(KeyCode::ShiftLeft)
-        && !key_input.pressed(KeyCode::ShiftRight)
         && !matches!(edit_mode.mode, EditMode::MeshEdit | EditMode::Sculpt)
     {
         events.write(CanvasPlaneEvent::ToggleCameraLock);

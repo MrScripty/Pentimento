@@ -3,7 +3,7 @@
 use super::polygon::triangulate;
 use super::surface::Surface;
 use super::text::words;
-use super::{Draft, MOST, Part, room_for, too_large, upright};
+use super::{Draft, Part, check_indices, room_for, upright};
 use bevy::prelude::*;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,13 +68,44 @@ struct Values<'a> {
 }
 
 impl Values<'_> {
+    /// PLY lists and indices are integers. Never truncate floating-point
+    /// text or let a negative count turn into an empty list.
+    fn index(&mut self, kind: Kind) -> Option<usize> {
+        if matches!(kind, Kind::F32 | Kind::F64) {
+            return None;
+        }
+        let value = self.next(kind)?;
+        (value >= 0.).then_some(value as usize)
+    }
+
+    /// Each ASCII token needs at least one byte and adjacent tokens
+    /// need a separator. Binary values have the declared width.
+    fn fits(&self, count: usize, width: usize) -> bool {
+        let available = match self.encoding {
+            Encoding::Text => self.rest.len().div_ceil(2),
+            _ => self.rest.len() / width,
+        };
+        count <= available
+    }
+
     fn next(&mut self, kind: Kind) -> Option<f64> {
         if self.encoding == Encoding::Text {
             self.rest = self.rest.trim_ascii_start();
             let end = self.rest.iter().position(u8::is_ascii_whitespace);
             let (word, rest) = self.rest.split_at(end.unwrap_or(self.rest.len()));
             self.rest = rest;
-            return std::str::from_utf8(word).ok()?.parse().ok();
+            // Parse integer text at its declared width first. Parsing it as
+            // f64 would round a nearly integral token into a valid corner.
+            let word = std::str::from_utf8(word).ok()?;
+            return Some(match kind {
+                Kind::I8 => word.parse::<i8>().ok()? as f64,
+                Kind::U8 => word.parse::<u8>().ok()? as f64,
+                Kind::I16 => word.parse::<i16>().ok()? as f64,
+                Kind::U16 => word.parse::<u16>().ok()? as f64,
+                Kind::I32 => word.parse::<i32>().ok()? as f64,
+                Kind::U32 => word.parse::<u32>().ok()? as f64,
+                Kind::F32 | Kind::F64 => word.parse().ok()?,
+            });
         }
         let (bytes, rest) = self.rest.split_at_checked(kind.size())?;
         self.rest = rest;
@@ -150,12 +181,13 @@ pub(super) fn read(bytes: &[u8], name: &str) -> Result<Draft<'static>, String> {
     let (encoding, elements, rest) = header(bytes).ok_or_else(damaged)?;
     let mut values = Values { rest, encoding };
     let mut surface = Surface::default();
-    let mut colored = false;
+    let mut incomplete_color = false;
     for element in &elements {
         match &element.name[..] {
             b"vertex" => {
-                colored = element.properties.iter().any(|p| p.name == b"red");
                 read_vertices(&mut values, element, &mut surface)?;
+                incomplete_color = element.properties.iter().any(|p| p.name == b"red")
+                    && surface.colors.is_empty();
             }
             b"face" => read_faces(&mut values, element, &mut surface)?,
             b"tristrips" => {
@@ -176,7 +208,7 @@ pub(super) fn read(bytes: &[u8], name: &str) -> Result<Draft<'static>, String> {
         }],
         ..Default::default()
     };
-    if colored {
+    if incomplete_color {
         draft.note(super::VERTEX_COLORS);
     }
     Ok(draft)
@@ -191,7 +223,7 @@ fn skip(values: &mut Values, element: &Element) -> Option<()> {
     for _ in 0..count {
         for p in &element.properties {
             let length = match p.list {
-                Some(kind) => values.next(kind)? as usize,
+                Some(kind) => values.index(kind)?,
                 None => 1,
             };
             for _ in 0..length {
@@ -207,12 +239,11 @@ fn read_vertices(
     element: &Element,
     surface: &mut Surface,
 ) -> Result<(), String> {
-    room_for(element.count, 0)?;
     let places: Vec<Option<usize>> = element
         .properties
         .iter()
         .map(|p| {
-            let names: [&[&[u8]]; 8] = [
+            let names: [&[&[u8]]; 12] = [
                 &[b"x"],
                 &[b"y"],
                 &[b"z"],
@@ -221,6 +252,10 @@ fn read_vertices(
                 &[b"nz"],
                 &[b"u", b"s", b"texture_u"],
                 &[b"v", b"t", b"texture_v"],
+                &[b"red"],
+                &[b"green"],
+                &[b"blue"],
+                &[b"alpha"],
             ];
             names.iter().position(|names| names.contains(&&p.name[..]))
         })
@@ -229,18 +264,69 @@ fn read_vertices(
     if !has(0..3) || element.properties.iter().any(|p| p.list.is_some()) {
         return Err("This PLY file has vertices without positions.".into());
     }
-    let (normals, uvs) = (has(3..6), has(6..8));
+    let width = match values.encoding {
+        Encoding::Text => element.properties.len(),
+        _ => element.properties.iter().map(|p| p.kind.size()).sum(),
+    };
+    let available = match values.encoding {
+        Encoding::Text => values.rest.len().div_ceil(2),
+        _ => values.rest.len(),
+    };
+    if element.count > available / width {
+        return Err("This PLY file ends before all its vertices.".into());
+    }
+    let count = surface.positions.len().saturating_add(element.count);
+    check_indices(count, 0)?;
+    room_for(element.count, 0)?;
+    let (normals, uvs, colors) = (has(3..6), has(6..8), has(8..11));
+    let shortage = |e| format!("Not enough memory for the PLY vertices. {e}");
+    surface
+        .positions
+        .try_reserve_exact(element.count)
+        .map_err(shortage)?;
+    if colors {
+        surface
+            .colors
+            .try_reserve_exact(element.count)
+            .map_err(shortage)?;
+    }
+    if normals {
+        surface
+            .normals
+            .try_reserve_exact(element.count)
+            .map_err(shortage)?;
+    }
+    if uvs {
+        surface
+            .uvs
+            .try_reserve_exact(element.count)
+            .map_err(shortage)?;
+    }
     for _ in 0..element.count {
-        let mut v = [0.0f32; 8];
+        let mut v = [0.0f32; 12];
+        v[11] = 1.;
         for (p, place) in element.properties.iter().zip(&places) {
             let value = values
                 .next(p.kind)
                 .ok_or("This PLY file ends too early or has a damaged vertex.")?;
             if let Some(i) = place {
-                v[*i] = value as f32;
+                let scale = if *i < 8 {
+                    1.
+                } else {
+                    match p.kind {
+                        Kind::U8 => 255.,
+                        Kind::U16 => 65535.,
+                        Kind::U32 => u32::MAX as f64,
+                        _ => 1.,
+                    }
+                };
+                v[*i] = (value / scale) as f32;
             }
         }
         surface.positions.push([v[0], v[1], v[2]]);
+        if colors {
+            surface.colors.push([v[8], v[9], v[10], v[11]]);
+        }
         if normals {
             surface.normals.push([v[3], v[4], v[5]]);
         }
@@ -259,14 +345,24 @@ fn read_faces(values: &mut Values, element: &Element, surface: &mut Surface) -> 
     if !element.properties.iter().any(is_corners) {
         return Err("This PLY file has faces without corners.".into());
     }
-    // Mostly four-sided faces.
-    room_for(0, element.count.saturating_mul(2))?;
+    // Every face needs at least the list length and three indices.
+    if !values.fits(element.count.saturating_mul(4), 1) {
+        return Err(DAMAGED.into());
+    }
+    let shortage = |e| format!("Not enough memory for the PLY faces. {e}");
+    let minimum = surface.triangles.len().saturating_add(element.count);
+    check_indices(0, minimum)?;
+    room_for(surface.positions.len(), minimum)?;
+    surface
+        .triangles
+        .try_reserve_exact(element.count)
+        .map_err(shortage)?;
     let mut face: Vec<u32> = Vec::new();
     let mut at: Vec<Vec3> = Vec::new();
     for _ in 0..element.count {
         for p in &element.properties {
             let length = match p.list {
-                Some(kind) => values.next(kind).ok_or(DAMAGED)? as usize,
+                Some(kind) => values.index(kind).ok_or(DAMAGED)?,
                 None => 1,
             };
             if !is_corners(p) {
@@ -275,21 +371,34 @@ fn read_faces(values: &mut Values, element: &Element, surface: &mut Surface) -> 
                 }
                 continue;
             }
+            if length < 3 || !values.fits(length, p.kind.size()) {
+                return Err(DAMAGED.into());
+            }
+            let extra = length - 2;
+            let count = surface.triangles.len().saturating_add(extra);
+            check_indices(0, count)?;
+            if count > surface.triangles.capacity() {
+                room_for(surface.positions.len(), count)?;
+                surface.triangles.try_reserve(extra).map_err(shortage)?;
+            }
             face.clear();
             at.clear();
+            if length > face.capacity() || length > at.capacity() {
+                let per_corner = size_of::<u32>() + size_of::<Vec3>();
+                super::check_memory(length as u64 * per_corner as u64)?;
+                face.try_reserve_exact(length).map_err(shortage)?;
+                at.try_reserve_exact(length).map_err(shortage)?;
+            }
             for _ in 0..length {
-                let corner = values.next(p.kind).ok_or(DAMAGED)?;
-                let place = (corner >= 0.0)
-                    .then(|| surface.positions.get(corner as usize))
-                    .flatten()
+                let corner = values.index(p.kind).ok_or(DAMAGED)?;
+                let place = surface
+                    .positions
+                    .get(corner)
                     .ok_or("This PLY file has a face with a missing vertex.")?;
                 face.push(corner as u32);
                 at.push(Vec3::from(*place));
             }
-            triangulate(&at, |t| surface.triangles.push(t.map(|i| face[i])));
-            if surface.triangles.len() > MOST {
-                return Err(too_large());
-            }
+            triangulate(&at, |t| surface.triangles.push(t.map(|i| face[i])))?;
         }
     }
     Ok(())
@@ -342,6 +451,31 @@ mod tests {
             assert_eq!(surface.positions, CORNERS);
             assert_eq!(surface.triangles, [[0, 1, 2], [0, 2, 3]]);
             assert_eq!(draft.notes.len(), 1, "colours are mentioned");
+        }
+    }
+
+    #[test]
+    fn malformed_face_counts_and_indices_never_truncate_or_wrap() {
+        let mut text = format!("ply\nformat ascii 1.0\n{HEAD}");
+        for [x, y, z] in CORNERS {
+            text += &format!("{x} {y} {z} 200\n");
+        }
+        for face in [
+            "4.5 0 1 2 3",
+            "-1",
+            "4294967295 0",
+            "4 0 1.25 2 3",
+            "4 0 1.00000000000000000001 2 3",
+            "4.0000000000000000001 0 1 2 3",
+            "4 0 1e0 2 3",
+            "4 0 -1 2 3",
+            "4 0 NaN 2 3",
+            "4 0 inf 2 3",
+        ] {
+            assert!(
+                read(format!("{text}{face}\n").as_bytes(), "").is_err(),
+                "{face}"
+            );
         }
     }
 

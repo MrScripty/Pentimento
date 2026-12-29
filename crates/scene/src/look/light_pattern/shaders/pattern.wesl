@@ -25,6 +25,15 @@ fn light_pattern_wide(decal_index: u32, P: vec3<f32>, wide: f32) -> vec3<f32> {
         return vec3<f32>(1.0);
     }
     let entry = &view_bindings::clustered_decals.decals[decal_index];
+    if ((*entry).tag & 0x80000000u) != 0u {
+        return projected_light(
+            (*entry).base_color_texture_index,
+            (*entry).tag & 0x7FFFFFFFu,
+            P,
+            wide,
+            view_bindings::globals.time,
+        );
+    }
     let rows = transpose((*entry).local_from_world);
     let whole = vec4<f32>(P, 1.0);
     let depth = dot(rows[2], whole);
@@ -47,18 +56,6 @@ fn light_pattern_wide(decal_index: u32, P: vec3<f32>, wide: f32) -> vec3<f32> {
         arriving = light_pattern_slide(image, place, moved.xy, size, repeats, level);
     }
     return mix(vec3<f32>(1.0), arriving, (*entry).world_position.x);
-}
-
-// Width of a pixel on a surface. One that is seen from the side is longer than wide,
-// and this lies between the two.
-@if(LIGHT_TEXTURES)
-fn light_pattern_pixel(P: vec3<f32>, N: vec3<f32>) -> f32 {
-    let toward = view_bindings::view.world_position.xyz - P;
-    let away = max(length(toward), 1.0e-6);
-    let facing = max(abs(dot(N, toward)) / away, 0.05);
-    let parallel = view_bindings::view.clip_from_view[3][3] == 1.0;
-    let high = abs(view_bindings::view.clip_from_view[1][1]) * view_bindings::view.viewport.w;
-    return 2.0 * select(away, 1.0, parallel) / (high * sqrt(facing));
 }
 
 // A picture. Without repetition there is no light beside it, and it stays where it is.
@@ -99,29 +96,18 @@ fn light_pattern_net(
     sway: f32,
     level: f32,
 ) -> vec3<f32> {
-    let turn = 2.0 * PI;
-    let bent = place + 0.016 * vec2<f32>(
-        sin(turn * (dot(place, vec2<f32>(0.9, 1.7)) + sway)),
-        sin(turn * (dot(place, vec2<f32>(1.6, -1.1)) - 2.0 * sway + 0.3)),
-    );
-    // Turned by 37 degrees and a little smaller.
-    let other = 1.17 * vec2<f32>(
-        0.7986 * bent.x - 0.6018 * bent.y,
-        0.6018 * bent.x + 0.7986 * bent.y,
-    );
-    let layer = sin(turn * dot(place, vec2<f32>(0.31, 0.17)))
-        * sin(turn * dot(place, vec2<f32>(-0.13, 0.37)) + 1.0);
+    let net = net_coordinates(place, moved, sway);
     let first = textureSampleLevel(
         view_bindings::clustered_decal_textures[image],
         view_bindings::clustered_decal_sampler,
-        bent + moved.xy,
+        net.first,
         level,
     ).r;
     let second = textureSampleLevel(
         view_bindings::clustered_decal_textures[image],
         view_bindings::clustered_decal_sampler,
-        other + moved.zw,
+        net.second,
         level + 0.23,
     ).r;
-    return vec3<f32>(mix(first, second, smoothstep(-0.12, 0.12, layer)));
+    return vec3<f32>(mix(first, second, net.blend));
 }

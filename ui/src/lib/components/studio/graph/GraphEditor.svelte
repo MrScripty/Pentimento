@@ -247,7 +247,7 @@
         // A node put at the start of a link lies to its left.
         const place: Point = link?.side === 'in' ? [at[0] - NODE_WIDTH, at[1] - 20] : [at[0], at[1] - 20];
         const added = addNode(graph, catalog, kind, place);
-        if (!added) { notice = `A material can have at most ${catalog.max_nodes} nodes.`; return; }
+        if (!added) { notice = catalog.max_nodes === null ? 'There is no free node number, or the node is unavailable.' : `This renderer accepts at most ${catalog.max_nodes} nodes.`; return; }
         commit(link ? joinNew(added.graph, added.id, link) : added.graph, `Add ${nodeInfo(catalog, kind)!.label}`);
         chosenLink = null;
         chosen = new Set([added.id]);
@@ -267,7 +267,7 @@
     function copy() { if (canChange) { copied = copyNodes(graph, catalog, chosen); pasted = 0; } }
     function paste(from: MaterialGraph | null, by: Point, what: string) {
         const added = from && pasteNodes(graph, catalog, from, by);
-        if (!added) { if (from?.nodes.length) notice = `A material can have at most ${catalog.max_nodes} nodes.`; return; }
+        if (!added) { if (from?.nodes.length) notice = catalog.max_nodes === null ? 'There is no free node number, or the node is unavailable.' : `This renderer accepts at most ${catalog.max_nodes} nodes.`; return; }
         commit(added.graph, what);
         chosenLink = null;
         chosen = added.ids;

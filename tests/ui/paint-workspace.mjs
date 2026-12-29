@@ -63,7 +63,14 @@ try {
     const vivid = (await sent()).SetBrushColor.color;
     assert.ok(Math.max(...vivid.slice(0, 3)) > 0.97 && Math.min(...vivid.slice(0, 3)) < 0.03);
     await button('Use #d9a441').click();
-    assert.ok((await sent()).SetBrushColor);
+    const picked = (await sent()).SetBrushColor.color;
+    await reportPaint({ ...paintSettings, color: picked });
+    assert.equal(await hex.inputValue(), '#d9a441', 'the swatch and hex follow a matching receipt');
+    await hex.fill('#4080c0'); await hex.press('Enter');
+    await reportPaint({ ...paintSettings, color: (await sent()).SetBrushColor.color });
+    assert.equal(await hex.inputValue(), '#4080c0');
+    await reportPaint();
+    assert.equal(await hex.inputValue(), '#808080');
     await button('Swap colors').click(); assert.equal(await sent(), 'SwapColors');
 
     // Brushes, their settings and saving.
@@ -140,6 +147,16 @@ try {
     await page.mouse.move(from.x + 40, from.y + 15); await page.mouse.down(); await page.mouse.move(to.x + 40, to.y + 5, { steps: 6 }); await page.mouse.up();
     assert.deepEqual(await uv(), { Reorder: { layer_id: 3, new_index: 0 } });
     await choose('Object', 'Cube'); assert.deepEqual(await uv(), { SelectReceiver: { mesh_id: 13 } });
+    await act('Texture', 'Custom size...');
+    const side = page.getByLabel('Longest side', { exact: true });
+    for (const invalid of ['1024', '1.5', '0', '-3', '4294967296']) {
+        await side.fill(invalid);
+        assert.equal(await button('Resize').isDisabled(), true);
+    }
+    await side.fill('1537');
+    await page.getByText('1537 × 1537 pixels', {exact:true}).waitFor();
+    await side.press('Enter');
+    assert.deepEqual(await operation(), { Resize: { size: 1537 } });
     await act('Texture', '2048 × 2048 pixels'); assert.deepEqual(await operation(), { Resize: { size: 2048 } });
     await act('Fill layer', 'Dirt in creases...'); await button('Mask the layer').click(); await button('Apply').click();
     assert.deepEqual(await operation(), { MaskSurface: { mask: { kind: 'Cavities', size: 3, amount: 0.5, contrast: 0.5, breakup: 0.4, invert: false } } });

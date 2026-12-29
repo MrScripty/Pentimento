@@ -100,3 +100,107 @@ gives its brushes their own pixels before the first stroke.
 - Work on the graphics card is cut into pieces of a few milliseconds. When other programs
   keep the card busy, small pieces take as long as large ones; `live_gpu/pace.rs` no longer
   makes them smaller then.
+
+## Joining a sculpt and reopening the project
+
+On 27 December 2026, six paired runs on Linux used an Intel Core Ultra 9
+275HX, Rust 1.99.1 and 12 Rayon workers. Each run used a fresh process.
+The old and new executables alternated which went first. The fixture builds
+a sphere with 4,995,224 triangles, saves it, opens it in a second scene,
+compares the editable sculpt and tests 1,000 ray hits. The file was 27 MiB
+in both versions.
+
+| Median per process | Original join | With capacity reserved for split vertices and memory checks |
+| --- | ---: | ---: |
+| Join the chunks for display | 135.5 ms | 103.5 ms |
+| Save | 827.5 ms | 824 ms |
+| Open | 468.5 ms | 453.5 ms |
+| Pick 1,000 times | 32 ms | 32 ms |
+| Peak resident memory | 1,422,384 KiB | 1,380,802 KiB |
+
+The join used to allocate space for the unique positions, then grow all the
+attribute buffers when the first UV seam needed an extra vertex. It now
+uses the counts already computed for the chunks. Joining took 24% less time
+and peak resident memory fell by 40.6 MiB. Save times overlapped substantially.
+These runs measured the join and workspace changes before the separate change
+to interrupted write cleanup. They exclude the window and graphics driver.
+
+Build once, then use the test executable printed by Cargo to measure the
+process without the compiler. Repeat for each build.
+
+```sh
+cargo test --locked --profile ci -p painting -p sculpting -p pentimento-scene \
+  -p pentimento-frontend-core -p pentimento-egui-ui -p pentimento-ipc \
+  --lib --tests --all-features --no-run
+BENCH_FACES=5000000 RAYON_NUM_THREADS=12 /usr/bin/time -v \
+  "$SCENE_TEST" project::tests::benchmark_large_sculpt_file \
+  --ignored --nocapture --test-threads=1
+```
+
+Set `SCENE_TEST` to the compiled unit test executable for `pentimento_scene`.
+
+## Resting paint during project I/O
+
+A 4096 × 4096 RGBA layer of 32-bit floats takes 256 MiB when expanded.
+For a resting layer the project writer reuses the encoded blocks. The reader
+checks each block, including its expanded length, before retaining the
+compressed bytes. A subsequent edit can still expand the pixels. Solid layers
+return to a single colour. Both v4 and v5 use the same array encoding.
+
+The fixture starts with a solid transparent layer. The painted variant adds
+a 32-texel-wide diagonal stroke. These measurements isolate one plane and the
+file container, including replacement of the file on disk. Six paired Linux
+runs per variant alternated the old and new implementation, with a fresh
+process per run, Rust 1.99.1, the test profile and 12 Rayon workers.
+Times show the median and the slowest run in parentheses, in milliseconds.
+
+| Layer and operation | Expanded during I/O | Reused blocks |
+| --- | ---: | ---: |
+| Painted, save | 82.24 (88.72) | 12.83 (17.52) |
+| Painted, open | 137.96 (155.39) | 5.77 (6.85) |
+| Painted, resave | 80.45 (85.79) | 11.28 (19.90) |
+| Solid, save | 56.19 (61.88) | 13.80 (19.78) |
+| Solid, open | 122.46 (162.86) | 12.30 (13.02) |
+| Solid, resave | 58.77 (66.86) | 18.60 (25.59) |
+
+Worst process high-water marks across the three operations fell from about
+338,000 KiB to 64,000 KiB for painted and 304,000 KiB to 64,000 KiB for
+solid. Linux reports peak resident memory, rounded down here to thousands
+of KiB. For the solid case the final resident memory following resave grew
+from about 33,000 to 63,000 KiB as the allocator retained worker buffers.
+
+The file sizes stayed at 141,505 and 14,226 bytes respectively. Reusing
+the container layout increased the stored paint in memory from 110,477
+to 140,335 bytes for this stroke. The solid colour still uses 16 bytes.
+The fixture checks the second save has exactly the same file identity.
+
+```sh
+export RAYON_NUM_THREADS=12
+cargo test --locked -p pentimento-scene --all-features --lib --config 'profile.test.package.pentimento-scene.debug=0' benchmark_packed_plane -- --ignored --test-threads=1 --nocapture
+EVEN_ONLY=1 cargo test --locked -p pentimento-scene --all-features --lib --config 'profile.test.package.pentimento-scene.debug=0' benchmark_packed_plane -- --ignored --test-threads=1 --nocapture
+```
+
+## Idle animation timeline
+
+The timeline used to collect and sort all key times and scan every bind
+vertex before checking whether there was anything new to send. It now checks
+the selection, project generation, relevant component versions, edit
+availability and playback state first.
+
+On Linux with a Core Ultra 9 275HX, an isolated timeline update for a stationary
+selection with 1,048,576 bind vertices and 16,384 keys took the following
+times. Three release runs of 100 updates per version alternated which build
+went first. Each used an initial untimed update and checked that subsequent
+updates sent no duplicate messages.
+
+| Timeline update | Median of run medians | Slowest observed |
+| --- | ---: | ---: |
+| Rebuild before checking | 2.073 ms | 3.488 ms |
+| Check inputs before rebuilding | 302 ns | 2.54 µs |
+
+This measures the idle publication step only. Posing, rendering and drawing
+the editor are outside the timed region.
+
+```sh
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test --release --locked -p pentimento-scene --features agent --lib idle_timeline_cost -- --ignored --nocapture
+```

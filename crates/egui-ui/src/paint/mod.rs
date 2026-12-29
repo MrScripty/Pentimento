@@ -1,6 +1,6 @@
 //! The painting workspace: its options, its tools, and the dock with what they work on.
 use crate::{
-    app::{Tool, tool_strip},
+    app::tool_strip,
     asks::Asks,
     brushes,
     egui::{self, Rect, Ui},
@@ -51,27 +51,12 @@ impl Paint {
 
 /// A stroke or other work holds the layers.
 fn held(paint: &NativePaintState) -> bool {
-    let object = paint.target.uv_layers.as_ref();
-    let busy = object.is_some_and(|o| o.active);
-    let blocked = object.is_some_and(|o| o.conflicted || o.projection_preview);
-    paint.target.active || busy || paint.on_object() && blocked
+    paint.layers_held()
 }
 
 pub(crate) fn strip(ui: &mut Ui, state: &EguiUiSnapshot, asks: &mut Asks) {
     let Some(paint) = &state.paint else { return };
-    let tools: Vec<_> = state
-        .catalog
-        .paint_tools
-        .iter()
-        .map(|t| Tool {
-            tool: t.tool,
-            label: &t.label,
-            hint: &t.hint,
-            key: t.shortcut.as_deref(),
-            icon: &t.icon,
-            group: t.group as u8,
-        })
-        .collect();
+    let tools = state.catalog.paint_strip();
     let current = paint.settings.tools.tool;
     if let Some(tool) = tool_strip(ui, current, !paint.target.active, &tools) {
         asks.paint(PaintCommand::SelectTool { tool });

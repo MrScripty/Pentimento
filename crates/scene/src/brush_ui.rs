@@ -16,6 +16,12 @@ pub(crate) const MAX_PAINT_BRUSH_SIZE: f32 = 512.0;
 
 pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool {
     match command {
+        #[cfg(feature = "atmosphere")]
+        UiToBevy::GetSequenceClips { object } => {
+            crate::animation::timeline::list_clips(world, object)
+        }
+        UiToBevy::RenderSequence(request) => crate::project::render_sequence(world, request),
+        UiToBevy::CancelSequence => crate::project::cancel_sequence(world),
         UiToBevy::ProjectCommand(command) => crate::project::dispatch(world, command),
         UiToBevy::ModelCommand(command) => crate::model_files::dispatch(world, command),
         UiToBevy::ChooseFile { purpose, current } => {
@@ -23,6 +29,10 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
         }
         #[cfg(feature = "atmosphere")]
         UiToBevy::LookCommand(command) => crate::look::dispatch(world, command),
+        #[cfg(feature = "atmosphere")]
+        UiToBevy::Timeline { object, action } => {
+            crate::animation::timeline::dispatch(world, object, action)
+        }
         #[cfg(feature = "mesh_painting")]
         UiToBevy::PaintedHeight(command) => crate::painted_height::dispatch(world, command),
         #[cfg(feature = "atmosphere")]
@@ -44,6 +54,8 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
         }
         UiToBevy::SetEditMode { mode } => crate::edit_mode::request(world, *mode),
         UiToBevy::RequestBrushState => {
+            #[cfg(feature = "atmosphere")]
+            crate::animation::timeline::request(world);
             crate::project::send_state(world);
             let previews = crate::brush_presets::previews(world);
             if let Some(mut outbound) = world.get_resource_mut::<OutboundUiMessages>() {

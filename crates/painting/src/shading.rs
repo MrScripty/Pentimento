@@ -40,10 +40,14 @@ pub enum Property {
     ThroughBlue,
     /// Thickness of the sheet, times `Through`.
     Thickness,
+    Transmission,
+    Coat,
+    Emission,
+    Sheen,
 }
 
 impl Property {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 15;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Reflections,
         Self::Scatter,
@@ -56,7 +60,12 @@ impl Property {
         Self::ThroughGreen,
         Self::ThroughBlue,
         Self::Thickness,
+        Self::Transmission,
+        Self::Coat,
+        Self::Emission,
+        Self::Sheen,
     ];
+    pub const FINISH: [Self; 4] = [Self::Transmission, Self::Coat, Self::Emission, Self::Sheen];
     pub const REACH: [Self; 3] = [Self::ReachRed, Self::ReachGreen, Self::ReachBlue];
     pub const THROUGH_COLOR: [Self; 3] = [Self::ThroughRed, Self::ThroughGreen, Self::ThroughBlue];
 
@@ -320,6 +329,9 @@ pub struct Packing {
     pub sheets: bool,
     pub glows: bool,
     pub scatters: bool,
+    /// Optional RGBA tile for glass, coat, emission and sheen.
+    pub finish: bool,
+    pub transmits: bool,
 }
 
 /// One step of a byte.
@@ -337,6 +349,8 @@ pub struct Survey {
     longest: f32,
     thickest: f32,
     glow: f32,
+    finish: bool,
+    transmits: bool,
 }
 
 impl Default for Survey {
@@ -346,6 +360,8 @@ impl Default for Survey {
             longest: 0.0,
             thickest: 0.0,
             glow: 0.0,
+            finish: false,
+            transmits: false,
         }
     }
 }
@@ -377,6 +393,8 @@ impl Survey {
     pub fn of(texels: &[Shades]) -> Self {
         let mut out = Self::default();
         for s in texels {
+            out.finish |= Property::FINISH.iter().any(|p| s[*p as usize] > STEP * 0.5);
+            out.transmits |= s[Property::Transmission as usize] > STEP * 0.5;
             if s[SCATTER] > out.most[0][SCATTER] {
                 out.most[0] = *s;
             }
@@ -404,6 +422,8 @@ impl Survey {
             longest: self.longest.max(other.longest),
             thickest: self.thickest.max(other.thickest),
             glow: self.glow.max(other.glow),
+            finish: self.finish || other.finish,
+            transmits: self.transmits || other.transmits,
         }
     }
     /// A packing without the tiles for proportions. [`Packing::misfit`] tells for each
@@ -422,6 +442,8 @@ impl Survey {
             sheets: through[THROUGH] > STEP * 0.5,
             glows: self.glow > STEP * 0.5,
             scatters: scatter[SCATTER] > STEP * 0.5,
+            finish: self.finish,
+            transmits: self.transmits,
         }
     }
 }
@@ -455,10 +477,12 @@ impl Packing {
     }
     /// Whether the renderer has to do more than for an ordinary material.
     pub fn matters(&self) -> bool {
-        self.scatters || self.sheets
+        self.scatters || self.sheets || self.finish
     }
     pub fn tiles(&self) -> usize {
-        1 + usize::from(self.reach.is_none()) + usize::from(self.through.is_none())
+        1 + usize::from(self.reach.is_none())
+            + usize::from(self.through.is_none())
+            + usize::from(self.finish)
     }
     /// The same with tiles for what did not fit.
     pub fn widened(mut self, misfit: Misfit) -> Self {
@@ -474,6 +498,9 @@ impl Packing {
     pub fn misfit(&self, texels: &[Shades]) -> Misfit {
         let mut out = Misfit::default();
         for s in texels {
+            out.range |=
+                !self.finish && Property::FINISH.iter().any(|p| s[*p as usize] > STEP * 0.5);
+            out.range |= !self.transmits && s[Property::Transmission as usize] > STEP * 0.5;
             if s[SCATTER] > STEP * 0.5 {
                 let (reach, slack) = (reach_of(s), 4.0 * GRAIN / s[SCATTER]);
                 out.range |= !self.scatters || (s[GLOW] > STEP * 0.5 && !self.glows);
@@ -498,7 +525,7 @@ impl Packing {
         out
     }
     /// One texel in each tile there is.
-    pub fn texel(&self, s: &Shades) -> [[u8; 4]; 3] {
+    pub fn texel(&self, s: &Shades) -> [[u8; 4]; 4] {
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         let first = [
             s[SCATTER],
@@ -516,11 +543,17 @@ impl Packing {
             false => 0,
         };
         let (reach, through) = ([r, g, b, 255], [x, y, z, thickness]);
-        // The third moves up if there is no second.
-        match self.reach {
-            None => [first.map(byte), reach, through],
-            Some(_) => [first.map(byte), through, [0; 4]],
+        let mut tiles = [first.map(byte), [0; 4], [0; 4], [0; 4]];
+        if self.reach.is_none() {
+            tiles[1] = reach;
         }
+        if self.through.is_none() {
+            tiles[1 + usize::from(self.reach.is_none())] = through;
+        }
+        if self.finish {
+            tiles[self.tiles() - 1] = Property::FINISH.map(|p| byte(s[p as usize]));
+        }
+        tiles
     }
 }
 
@@ -536,6 +569,35 @@ mod tests {
         }
         s[GLOW] = glow * amount;
         s
+    }
+
+    #[test]
+    fn finish_uses_only_the_last_tile_and_round_trips_named_channels() {
+        let mut shades = ORDINARY;
+        for (p, amount) in Property::FINISH.into_iter().zip([0.25, 0.5, 0.75, 1.0]) {
+            shades[p as usize] = amount;
+        }
+        let plain = Packing::even(&ORDINARY);
+        assert_eq!(plain.tiles(), 1);
+        assert!(plain.misfit(&[shades]).range);
+        let packing = Packing::even(&shades);
+        assert!(packing.transmits);
+        for reach in [false, true] {
+            for through in [false, true] {
+                let p = packing.widened(Misfit {
+                    reach,
+                    through,
+                    range: false,
+                });
+                assert_eq!(p.tiles(), 2 + usize::from(reach) + usize::from(through));
+                assert_eq!(p.texel(&shades)[p.tiles() - 1], [64, 128, 191, 255]);
+            }
+        }
+        let text = serde_json::to_string(&Shading::even(shades)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Shading>(&text).unwrap().sole(),
+            Some(shades)
+        );
     }
 
     #[test]

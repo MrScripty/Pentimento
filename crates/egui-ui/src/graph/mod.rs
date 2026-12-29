@@ -7,13 +7,8 @@ use crate::{
     theme::{ACCENT, MUTED, PANEL},
     widgets::IconButton,
 };
-use pentimento_frontend_core::{
-    layer_rows,
-    material_graph::{Catalog, MaterialGraph},
-    pictures::Picture,
-};
-use std::{collections::HashMap, sync::Arc};
-
+pub(crate) use pentimento_frontend_core::graph_editor::BAR;
+use pentimento_frontend_core::graph_editor::{GRIP, LEAST, Open, SETTINGS, Subject, pane_height};
 mod add_node;
 mod canvas;
 mod editor;
@@ -24,24 +19,6 @@ mod ramp;
 mod settings;
 
 pub(crate) use editor::Editor;
-use editor::Subject;
-
-const LEAST: f32 = 200.0;
-const GRIP: f32 = 6.0;
-pub(crate) const BAR: f32 = 36.0;
-const SETTINGS: f32 = 264.0;
-
-/// The graph that a pane shows, and whose it is.
-struct Open<'a> {
-    subject: Subject,
-    title: String,
-    catalog: &'a Catalog,
-    graph: Arc<MaterialGraph>,
-    pictures: &'a HashMap<u32, Picture>,
-    /// A stroke is under way, and nothing may change.
-    locked: bool,
-}
-
 /// The nodes of the selected object's own material.
 pub(crate) fn object_pane(
     ui: &mut Ui,
@@ -49,19 +26,9 @@ pub(crate) fn object_pane(
     runtime: &mut EguiUiRuntime,
     asks: &mut Asks,
 ) {
-    let (Some(graph), Some(catalog)) = (state.surface.shown(), &state.live.catalog) else {
-        return;
-    };
-    let name = state.surface.object();
-    let open = Open {
-        subject: Subject::Object(name.into()),
-        title: format!("Material of {name}"),
-        catalog,
-        graph,
-        pictures: &state.surface.pictures,
-        locked: false,
-    };
-    show(ui, open, runtime, asks);
+    if let Some(open) = Open::object(state) {
+        show(ui, open, runtime, asks);
+    }
 }
 
 /// The graph of the layer that is being worked on.
@@ -71,40 +38,20 @@ pub(crate) fn pane(
     runtime: &mut EguiUiRuntime,
     asks: &mut Asks,
 ) {
-    let live = &state.live;
-    let (Some(edited), Some(graph), Some(catalog)) = (live.editing(), live.graph(), &live.catalog)
-    else {
-        return;
-    };
-    // A graph belongs to the layer that is being worked on.
-    let layers = state.paint.as_ref().filter(|p| p.on_object());
-    let object = layers.and_then(|p| p.target.uv_layers.as_ref()?.receiver);
-    let row = layer_rows(state).into_iter().find(|row| row.active);
-    let row = row.filter(|row| row.id == edited.layer && object == Some(edited.mesh));
-    let Some(row) = row else {
-        return asks.close_graph();
-    };
-    let what = if edited.mask.is_none() {
-        "Material"
-    } else {
-        "Mask"
-    };
-    let open = Open {
-        subject: Subject::Layer(edited),
-        title: format!("{what} of {}", row.name),
-        catalog,
-        graph,
-        pictures: &live.pictures,
-        locked: layers.is_some_and(|p| p.target.active),
-    };
-    show(ui, open, runtime, asks);
+    if let Some(open) = Open::layer(state) {
+        show(ui, open, runtime, asks);
+    } else if state.live.editing().is_some()
+        && state.live.graph().is_some()
+        && state.live.catalog.is_some()
+    {
+        asks.close_graph();
+    }
 }
 
 fn show(ui: &mut Ui, open: Open, runtime: &mut EguiUiRuntime, asks: &mut Asks) {
     let window = ui.ctx().content_rect().height();
     let most = (window - 200.0).max(LEAST);
-    let wanted = runtime.graph.height.unwrap_or(window * 0.46);
-    let height = wanted.clamp(LEAST, most).round();
+    let height = pane_height(runtime.graph.state.height, window);
     let shown = Panel::bottom("graph")
         .exact_size(height)
         .resizable(false)
@@ -113,18 +60,13 @@ fn show(ui: &mut Ui, open: Open, runtime: &mut EguiUiRuntime, asks: &mut Asks) {
             let whole = ui.max_rect();
             let (grip, rest) = whole.split_top_bottom_at_y(whole.top() + GRIP);
             if let Some(height) = resize(ui, grip, height, most) {
-                runtime.graph.height = Some(height);
+                runtime.graph.state.height = Some(height);
             }
             let (bar, rest) = rest.split_top_bottom_at_y(rest.top() + BAR);
             let side = SETTINGS.min(rest.width() * 0.5);
             let (canvas, aside) = rest.split_left_right_at_x(rest.right() - side);
             let of_object = matches!(open.subject, Subject::Object(_));
-            let shown = editor::Shown {
-                catalog: open.catalog,
-                subject: open.subject,
-                pictures: open.pictures,
-                locked: open.locked,
-            };
+            let shown = open.shown();
             let close = |ui: &mut Ui| {
                 if IconButton::new(Mark::Close, "Close the graph").clicked(ui) {
                     if of_object {
@@ -150,11 +92,7 @@ fn show(ui: &mut Ui, open: Open, runtime: &mut EguiUiRuntime, asks: &mut Asks) {
                 close,
             );
             for edit in edits {
-                if of_object {
-                    edit.send_for_object(asks);
-                } else {
-                    edit.send(asks);
-                }
+                editor::send(edit, of_object, asks);
             }
             let line = egui::Stroke::new(1.0, crate::theme::LINE);
             let painter = ui.painter();

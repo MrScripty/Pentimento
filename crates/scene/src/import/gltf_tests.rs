@@ -1,6 +1,5 @@
 use super::super::tests::Folder;
 use super::super::textures::tests::png;
-use super::super::{MOST, too_large};
 use super::*;
 use serde_json::json;
 
@@ -107,7 +106,7 @@ fn a_hierarchy_becomes_objects_at_their_places_in_the_world() {
     // An object's transform cannot mirror, so its vertices do, and it still faces +Z.
     let folder = Folder::new();
     let path = folder.file("model.glb", glb(&json, &square()));
-    let model = super::super::read(&path, 256).unwrap();
+    let model = super::super::read(&path).unwrap();
     let mirrored = &model.objects[1];
     assert!(mirrored.transform.scale.min_element() > 0.0);
     let surface = crate::surface_cache::build(&mirrored.mesh).unwrap();
@@ -123,7 +122,7 @@ fn text_files_read_their_data_from_beside_them_or_within() {
     json["buffers"][0]["uri"] = "some%20data.bin".into();
     let read = |json: &Value| {
         let path = folder.file("model.gltf", serde_json::to_vec(json).unwrap());
-        super::super::read(&path, 256).map(|m| m.triangles)
+        super::super::read(&path).map(|m| m.triangles)
     };
     assert_eq!(read(&json), Ok(2));
     // Base64 of zeros: all triangles are flat then.
@@ -170,9 +169,12 @@ fn materials_keep_their_factors_and_share_their_textures() {
         "extensions": {
             "KHR_materials_emissive_strength": { "emissiveStrength": 4 },
             "KHR_materials_clearcoat": { "clearcoatFactor": 0.8 },
+            "KHR_materials_transmission": {
+                "transmissionFactor": 0.7, "transmissionTexture": { "index": 0 }
+            },
         },
     }]);
-    json["extensionsUsed"] = json!(["KHR_materials_clearcoat"]);
+    json["extensionsUsed"] = json!(["KHR_materials_clearcoat", "KHR_materials_transmission"]);
     let draft = draft(&glb(&json, &binary)).unwrap();
     let material = &draft.materials[0];
     let from = &material.standard;
@@ -187,10 +189,23 @@ fn materials_keep_their_factors_and_share_their_textures() {
     assert!(from.double_sided && from.cull_mode.is_none());
     // Occlusion, roughness and metalness come from one image.
     assert_eq!(material.surface, material.occlusion);
+    assert_eq!(material.finish.glass, 0.7);
+    assert_eq!(material.finish.maps[0], material.surface);
     assert_ne!(material.color, material.surface);
     assert_eq!(material.emissive, None);
     assert_eq!(draft.textures.len(), 3);
     assert!(draft.notes[0].contains("layout of their own"));
+}
+
+#[test]
+fn invalid_glass_texture_is_rejected_before_decoding() {
+    let mut json = scene();
+    json["materials"][0]["extensions"] = json!({
+        "KHR_materials_transmission": {
+            "transmissionFactor": 1., "transmissionTexture": { "index": 42 }
+        }
+    });
+    assert!(draft(&glb(&json, &square())).is_err());
 }
 
 #[test]
@@ -358,13 +373,59 @@ fn a_node_that_contains_itself_is_read_once() {
 }
 
 #[test]
-fn a_mesh_shown_too_often_is_refused_before_it_is_copied() {
+fn independent_index_ranges_but_memory_for_every_placed_mesh() {
+    // Exercise the estimate alone. No allocation of the declared large arrays.
     let mut json = scene();
-    let node = json!({ "mesh": 0 });
-    let count = MOST / 200_000 + 1;
-    json["nodes"] = vec![node; count].into();
+    let count = u32::MAX as usize / 600_000 + 1;
+    json["nodes"] = vec![json!({ "mesh": 0 }); count].into();
     json["scenes"][0]["nodes"] = (0..count).collect();
     json["accessors"][2]["count"] = 600_000.into();
-    let error = draft(&glb(&json, &square())).err().unwrap();
-    assert_eq!(error, too_large());
+    let estimate = |json: &Value| {
+        let doc = parse(&serde_json::to_vec(json).unwrap()).unwrap();
+        placed_bytes(&doc, &places(&doc))
+    };
+    assert_eq!(
+        estimate(&json),
+        Ok(count as u64 * super::super::geometry_bytes(4, 200_000))
+    );
+    // The same count of corners in a single triangle strip cannot be
+    // expanded to one 32-bit triangle list.
+    json["meshes"][0]["primitives"][0]["mode"] = 5.into();
+    json["accessors"][2]["count"] = (u32::MAX / 3 + 3).into();
+    assert!(estimate(&json).unwrap_err().contains("32-bit"));
+}
+
+#[test]
+fn normalized_vertex_colors_survive_normal_generation_and_export() {
+    let mut json = scene();
+    let mut binary = square();
+    let rgba = [
+        255, 0, 0, 255, 0, 255, 0, 127, 0, 0, 255, 255, 255, 255, 255, 0,
+    ];
+    let view = add(&mut json, &mut binary, &rgba);
+    json["accessors"].as_array_mut().unwrap().push(
+        json!({"bufferView":view,"componentType":5121,"normalized":true,"count":4,"type":"VEC4"}),
+    );
+    json["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(3);
+    let mut world = bevy::prelude::World::new();
+    world.init_resource::<bevy::prelude::Assets<bevy::prelude::Mesh>>();
+    world.init_resource::<bevy::prelude::Assets<bevy::prelude::Image>>();
+    world.init_resource::<bevy::prelude::Assets<bevy::prelude::StandardMaterial>>();
+    crate::import_model_bytes(&mut world, "square.glb", &glb(&json, &binary)).unwrap();
+    let bytes = crate::glb_bytes(&mut world).unwrap();
+    let read = draft(&bytes).unwrap();
+    let surface = &read.parts[0].surface;
+    assert_eq!(surface.colors.len(), 4);
+    for (position, color) in surface.positions.iter().zip(&surface.colors) {
+        let index = match (position[0] > 0., position[1] > 0.) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+            (false, true) => 3,
+        };
+        assert_eq!(
+            color.map(|v| (v * 255.).round() as u8),
+            rgba[index * 4..index * 4 + 4]
+        );
+    }
 }

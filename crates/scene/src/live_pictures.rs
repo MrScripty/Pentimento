@@ -37,6 +37,7 @@ enum Shown {
 pub(crate) struct LivePictures {
     /// The graph that an editor shows.
     shown: Option<Shown>,
+    owner: Option<Entity>,
     /// What each node looked like in the picture that was sent.
     sent: HashMap<u32, u64>,
     drawing: Option<Mutex<Receiver<Drawn>>>,
@@ -78,15 +79,23 @@ impl LivePictures {
     /// Bring the pictures of the selected object's graph up to date.
     pub(crate) fn update_surface(
         &mut self,
+        owner: Option<Entity>,
         graph: Option<&MaterialGraph>,
         outbound: &mut OutboundUiMessages,
     ) {
         if self.shown != Some(Shown::Object) {
             return;
         }
+        if self.owner != owner {
+            self.owner = owner;
+            self.turn_to(Some(Shown::Object));
+        }
         let pictures = self.take();
         if !pictures.is_empty() {
-            outbound.send(BevyToUi::SurfacePictures { pictures });
+            outbound.send(BevyToUi::SurfacePictures {
+                owner: owner.map(|e| e.to_bits().to_string()),
+                pictures,
+            });
         }
         if let Some(graph) = graph.filter(|_| self.drawing.is_none()) {
             self.draw(graph);
@@ -197,8 +206,7 @@ fn receive<T>(receiver: &Mutex<Receiver<T>>) -> Result<T, TryRecvError> {
 }
 
 fn start(work: impl FnOnce() + Send + 'static) -> bool {
-    let thread = std::thread::Builder::new().name("material pictures".into());
-    let started = thread.spawn(work);
+    let started = crate::background::start("material pictures", work);
     if let Err(error) = &started {
         warn!("Cannot draw pictures of materials: {error}");
     }

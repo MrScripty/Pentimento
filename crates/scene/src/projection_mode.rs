@@ -38,9 +38,6 @@ pub struct ProjectionTarget {
 }
 
 impl ProjectionTarget {
-    /// Largest supported atlas edge.
-    pub const MAX_EDGE: u32 = 2048;
-
     /// Create a new UV atlas projection target
     pub fn uv_atlas(resolution: (u32, u32)) -> Self {
         Self {
@@ -99,19 +96,10 @@ fn handle_projection_events(
                     if *enabled { "enabled" } else { "disabled" }
                 );
             }
-            ProjectionEvent::ProjectToScene => {
-                info!("Project to scene requested");
-                // Actual projection is handled by the projection painting system
-                // This event signals it should run a full projection pass
-            }
-            ProjectionEvent::ClearProjection { mesh_entity } => {
-                info!("Clear projection for entity {:?}", mesh_entity);
-                // TODO: Clear the projection target's surface
-            }
-            ProjectionEvent::ClearAllProjections => {
-                info!("Clear all projections");
-                // TODO: Clear all projection targets
-            }
+            // The painting system owns projection pixels, clearing and history.
+            ProjectionEvent::ProjectToScene
+            | ProjectionEvent::ClearProjection { .. }
+            | ProjectionEvent::ClearAllProjections => {}
         }
     }
 }

@@ -106,7 +106,7 @@ impl Fixture {
             MainCamera,
             Camera {
                 computed: ComputedCameraValues {
-                    clip_from_view: Mat4::perspective_infinite_reverse_rh(
+                    clip_from_view: bevy::math::proj::perspective_infinite_reverse(
                         std::f32::consts::FRAC_PI_4,
                         1.,
                         0.1,
@@ -250,7 +250,10 @@ impl Fixture {
         self.app.update();
     }
     fn gesture(&mut self) {
-        self.batch(vec![
+        self.batch(self.stroke_inputs());
+    }
+    fn stroke_inputs(&self) -> Vec<WindowEvent> {
+        vec![
             movement(self.window, 350.),
             button(self.window, true),
             movement(self.window, 400.),
@@ -260,7 +263,7 @@ impl Fixture {
             movement(self.window, 600.),
             movement(self.window, 650.),
             button(self.window, false),
-        ]);
+        ]
     }
     fn raw(&self) -> Vec<[f32; 4]> {
         self.app
@@ -1085,7 +1088,11 @@ fn native_contact_dpi_ui_capture_and_canvas_ptex_mode_isolation_are_explicit() {
     let source = f.source();
     pen_stroke(&mut f, 1, 0.7);
     assert!(same(&before, &f.raw()));
-    assert_eq!(source, f.source());
+    let painted = f.source();
+    assert!(
+        source != painted,
+        "a pen on the canvas paints only the canvas"
+    );
     assert_eq!(counts(&f), (0, 0));
     f.app
         .world_mut()
@@ -1096,6 +1103,10 @@ fn native_contact_dpi_ui_capture_and_canvas_ptex_mode_isolation_are_explicit() {
     f.direct();
     f.command(PaintCommand::SetBrushSize { size: 25. });
     pen_stroke(&mut f, 2, 0.7);
+    assert!(
+        painted == f.source(),
+        "direct painting must leave the canvas intact"
+    );
     // Per-face storage without any paint is replaced by a paintable atlas under
     // a new identity. The earlier atlas is left alone.
     assert!(same(&before, &f.raw()));
@@ -5543,6 +5554,7 @@ fn shared_dispatch_public_start(f: &mut Fixture, direct: bool) {
             });
     } else {
         f.app.world_mut().write_message(PaintEvent::StrokeStart {
+            pressure: 1.,
             plane_entity: f.canvas,
             world_pos: Vec3::ZERO,
             uv_pos: Vec2::new(0.8, 0.7),
@@ -5983,6 +5995,7 @@ fn egui_shared_dispatch_public_canvas_takeover_detaches_native_stroke() {
             .unwrap()
             .stroke_id;
         f.app.world_mut().write_message(PaintEvent::StrokeStart {
+            pressure: 1.,
             plane_entity: f.canvas,
             world_pos: Vec3::ZERO,
             uv_pos: Vec2::new(0.8, 0.7),
@@ -6089,6 +6102,7 @@ fn egui_shared_dispatch_native_canvas_does_not_exempt_other_public_canvas_from_m
         .unwrap()
         .stroke_id;
     f.app.world_mut().write_message(PaintEvent::StrokeStart {
+        pressure: 1.,
         plane_entity: other,
         world_pos: Vec3::ZERO,
         uv_pos: Vec2::new(0.8, 0.7),
@@ -6137,4 +6151,254 @@ fn egui_shared_dispatch_native_canvas_does_not_exempt_other_public_canvas_from_m
             .unwrap()
             .is_stroking()
     );
+}
+
+#[test]
+fn pen_sculpts_in_egui_with_no_left_button_and_cancel_restores_the_surface() {
+    let (mut f, entity) = egui_sculpt_fixture();
+    let w = f.window;
+    let before = sculpt_mesh(&f, entity);
+    for end in [TouchPhase::Canceled, TouchPhase::Ended] {
+        f.batch(vec![touch(w, 511, 500., TouchPhase::Started, 0.7)]);
+        f.batch(vec![touch(w, 511, 505., TouchPhase::Moved, 0.8)]);
+        f.batch(vec![touch(w, 511, 505., end, 0.)]);
+        f.settle();
+        if end == TouchPhase::Canceled {
+            assert!(before == sculpt_mesh(&f, entity));
+            assert_eq!(sculpt_counts(&mut f), (1, 0));
+        }
+    }
+    assert_eq!(sculpt_counts(&mut f), (2, 0));
+    assert!(before != sculpt_mesh(&f, entity));
+    f.batch(sculpt_chord(w, KeyCode::KeyZ, false));
+    assert!(before == sculpt_mesh(&f, entity));
+}
+
+#[test]
+fn pen_draws_on_canvas_across_frames_and_cancel_leaves_no_history() {
+    let (mut f, _) = shared_dispatch_paint_fixture(false);
+    let w = f.window;
+    f.command(PaintCommand::SetBrushColor {
+        color: [0.9, 0.1, 0.6, 1.0],
+    });
+    let before = f.source();
+    let counts = shared_dispatch_paint_counts(&f, false);
+    for end in [TouchPhase::Canceled, TouchPhase::Ended] {
+        f.batch(vec![touch(w, 10, 330., TouchPhase::Started, 0.6)]);
+        f.batch(vec![touch(w, 10, 360., TouchPhase::Moved, 0.7)]);
+        f.batch(vec![]);
+        assert!(
+            f.app
+                .world()
+                .resource::<PaintMode>()
+                .current_stroke
+                .is_some()
+        );
+        assert!(
+            f.app
+                .world()
+                .resource::<PaintingResource>()
+                .get_pipeline(7)
+                .unwrap()
+                .is_stroking()
+        );
+        f.batch(vec![touch(w, 10, 420., TouchPhase::Moved, 0.75)]);
+        f.batch(vec![touch(w, 10, 420., end, 0.)]);
+        f.settle();
+        if end == TouchPhase::Canceled {
+            assert!(before == f.source());
+            assert_eq!(shared_dispatch_paint_counts(&f, false), counts);
+        }
+    }
+    assert_eq!(shared_dispatch_paint_counts(&f, false), (counts.0 + 1, 0));
+    assert!(before != f.source());
+    f.batch(sculpt_chord(w, KeyCode::KeyZ, false));
+    f.settle();
+    assert!(before == f.source());
+}
+
+#[test]
+fn pen_canvas_first_dab_obeys_pressure_on_every_native_route() {
+    let dab = |mode, pressure| {
+        let mut f = Fixture::new();
+        f.app
+            .world_mut()
+            .resource_mut::<crate::config::PentimentoConfig>()
+            .composite_mode = mode;
+        f.command(PaintCommand::SetBrushSize { size: 28. });
+        let w = f.window;
+        f.batch(vec![
+            touch(w, 11, 500., TouchPhase::Started, pressure),
+            touch(w, 11, 500., TouchPhase::Ended, 0.),
+        ]);
+        f.settle();
+        assert_eq!(shared_dispatch_paint_counts(&f, false), (1, 0));
+        f.source()
+    };
+    use crate::config::CompositeMode;
+    let faint = dab(CompositeMode::Egui, 0.15);
+    let firm = dab(CompositeMode::Egui, 0.95);
+    assert!(faint != firm);
+    for mode in [CompositeMode::Dioxus, CompositeMode::Cef] {
+        assert!(dab(mode, 0.15) == faint);
+        assert!(dab(mode, 0.95) == firm);
+    }
+}
+
+#[test]
+fn every_editor_draws_the_same_surface_regardless_of_pointer_batching() {
+    use crate::config::CompositeMode;
+    let draw = |mode: CompositeMode, per_frame| {
+        let (mut f, entity) = egui_sculpt_fixture();
+        let w = f.window;
+        f.app
+            .world_mut()
+            .resource_mut::<crate::config::PentimentoConfig>()
+            .composite_mode = mode;
+        crate::render::dispatch_ui_commands(
+            f.app.world_mut(),
+            [
+                UiToBevy::SculptCommand(pentimento_ipc::SculptCommand::SetTool {
+                    tool: pentimento_ipc::SculptTool::Push,
+                }),
+                UiToBevy::SculptCommand(pentimento_ipc::SculptCommand::SetRadius { radius: 0.2 }),
+            ],
+        );
+        f.settle();
+        let before = sculpt_mesh(&f, entity);
+        let mut events = vec![movement(w, 465.), button(w, true)];
+        events.extend((1..=10).map(|i| movement(w, 465. + i as f32 * 7.)));
+        events.push(button(w, false));
+        for batch in events.chunks(per_frame) {
+            f.batch(batch.to_vec());
+        }
+        f.settle();
+        assert_eq!(sculpt_counts(&mut f), (2, 0));
+        let edited = sculpt_mesh(&f, entity);
+        assert!(before != edited);
+        edited
+    };
+    let expected = draw(CompositeMode::Egui, 1);
+    for mode in [
+        CompositeMode::Egui,
+        CompositeMode::Cef,
+        CompositeMode::Dioxus,
+    ] {
+        for batch in [2, 32] {
+            let actual = draw(mode, batch);
+            assert!(
+                expected == actual,
+                "{mode:?}, events per frame {batch}, expected {} triangles, got {}",
+                expected.len(),
+                actual.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn egui_sculpt_tool_shortcuts_keep_each_press_and_its_own_modifiers() {
+    let (mut f, _) = egui_sculpt_fixture();
+    let w = f.window;
+    let before = f.app.world().resource::<SculptState>().brush_radius;
+    let mut events = sculpt_chord(w, KeyCode::KeyS, true);
+    for _ in 0..2 {
+        events.extend([
+            key(w, KeyCode::BracketRight, true),
+            key(w, KeyCode::BracketRight, false),
+        ]);
+    }
+    f.batch(events);
+    let after = f.app.world().resource::<SculptState>().brush_radius;
+    assert!(
+        (after - before * 1.15 * 1.15).abs() < 1e-5,
+        "{before} to {after}"
+    );
+}
+
+#[test]
+fn egui_paint_switches_tools_on_the_correct_side_of_the_stroke() {
+    use pentimento_ipc::PaintTool;
+    let mut f = Fixture::new();
+    f.app
+        .world_mut()
+        .resource_mut::<crate::config::PentimentoConfig>()
+        .composite_mode = crate::config::CompositeMode::Egui;
+    let entity = egui_sculpt_target(&mut f);
+    f.app
+        .world_mut()
+        .get_mut::<Transform>(entity)
+        .unwrap()
+        .translation
+        .x = 20.;
+    f.settle();
+    f.enable_layers();
+    f.direct();
+    let w = f.window;
+    let tool = |f: &Fixture| f.app.world().resource::<PaintMode>().tools.settings.tool;
+    let baseline = f.raw();
+    f.batch(vec![
+        key(w, KeyCode::KeyF, true),
+        key(w, KeyCode::KeyF, false),
+    ]);
+    assert_eq!(tool(&f), PaintTool::Fill);
+    let mut events = vec![key(w, KeyCode::KeyB, true), key(w, KeyCode::KeyB, false)];
+    events.extend(f.stroke_inputs());
+    events.extend([key(w, KeyCode::KeyE, true), key(w, KeyCode::KeyE, false)]);
+    f.batch(events);
+    assert_eq!(tool(&f), PaintTool::Eraser);
+    let drawn = f.raw();
+    assert!(!same(&drawn, &baseline));
+    f.batch(sculpt_chord(w, KeyCode::KeyS, true));
+    assert_eq!(
+        tool(&f),
+        PaintTool::Eraser,
+        "Save As must not select Smudge"
+    );
+    f.batch(sculpt_chord(w, KeyCode::KeyZ, false));
+    assert!(same(&f.raw(), &baseline));
+    f.batch(vec![
+        key(w, KeyCode::KeyE, true),
+        key(w, KeyCode::KeyE, false),
+    ]);
+    f.gesture();
+    assert!(
+        same(&f.raw(), &drawn),
+        "one batch must give the same brush stroke as separate frames"
+    );
+}
+
+#[test]
+fn egui_add_menu_uses_the_cursor_and_modifiers_at_the_press() {
+    let mut f = Fixture::new();
+    f.app
+        .world_mut()
+        .resource_mut::<crate::config::PentimentoConfig>()
+        .composite_mode = crate::config::CompositeMode::Egui;
+    f.app.world_mut().resource_mut::<PaintMode>().active = false;
+    f.settle();
+    let w = f.window;
+    f.batch(vec![
+        movement(w, 350.),
+        key(w, KeyCode::ShiftLeft, true),
+        key(w, KeyCode::KeyA, true),
+        key(w, KeyCode::KeyA, false),
+        key(w, KeyCode::ShiftLeft, false),
+        movement(w, 600.),
+    ]);
+    let positions: Vec<_> = f
+        .app
+        .world_mut()
+        .resource_mut::<OutboundUiMessages>()
+        .drain()
+        .into_iter()
+        .filter_map(|message| match message {
+            BevyToUi::ShowAddObjectMenu {
+                show: true,
+                position,
+            } => position,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions, [[350., 500.]]);
 }

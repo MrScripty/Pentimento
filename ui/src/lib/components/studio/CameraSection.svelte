@@ -3,7 +3,7 @@
     import { bridge } from '$lib/bridge';
     import { files } from '$lib/files.svelte';
     import { fieldOfView, focalLength, look, lookWith } from '$lib/look.svelte';
-    import type { AmbientOcclusionSettings, ToneMapping, Turntable, ViewSettings } from '$lib/types';
+    import type { AmbientOcclusionSettings, BounceChange, RenderProfile, ToneMapping, Turntable, ViewSettings } from '$lib/types';
     import { tooltip } from '$lib/tooltip';
     import Check from './Check.svelte';
     import Choice from './Choice.svelte';
@@ -22,6 +22,14 @@
     const now = $derived(look.state);
     function set(change: Partial<ViewSettings>) {
         if (now) lookWith({ SetView: { ...now.view, ...change } });
+    }
+    const defaults: RenderProfile = { renderer: 'Viewport', width: 1920, height: 1080, transparent: false, samples: 8, bounces: 3, seed: 1 };
+    const output = $derived(now?.render ?? defaults);
+    function render(change: Partial<RenderProfile>) {
+        lookWith({ SetRender: { ...output, ...change } });
+    }
+    function bounce(change: BounceChange) {
+        if (now) lookWith({ AdjustBounce: change });
     }
     function shade(change: Partial<AmbientOcclusionSettings>) {
         if (now) bridge.ambientOcclusion({ ...now.ambient_occlusion, ...change });
@@ -56,15 +64,35 @@
             <Menu label="Quality" value={now.ambient_occlusion.quality_level} options={qualities} onchange={quality_level => shade({ quality_level })} />
             <Slider label="Thickness" value={now.ambient_occlusion.constant_object_thickness} min={0.0625} max={4} step={0.01} power={2} unit="m" hint="How thick objects are taken to be" onchange={constant_object_thickness => shade({ constant_object_thickness })} />
         {/if}
+        <Check label="Bounced light" checked={now.bounce.enabled} hint="Preview one diffuse bounce between surfaces. Rebuilds after edits stop." onchange={enabled => bounce({ enabled })} />
+        {#if now.bounce.enabled}
+            <Slider label="Grid resolution" value={now.bounce.resolution} min={4} max={40} step={1} onchange={resolution => bounce({ resolution })} />
+            <Slider label="Rays per probe" value={now.bounce.rays} min={8} max={256} step={1} onchange={rays => bounce({ rays })} />
+            <Slider label="Bounce strength" value={now.bounce.strength} min={0} max={4} step={0.01} onchange={strength => bounce({ strength })} />
+            {#if now.bounce_status === 'Baking'}
+                <p class="hint" role="status">Calculating bounced light…</p>
+            {:else if now.bounce_status === 'Failed'}
+                <p class="hint" role="status">Could not update bounced light. Try a smaller grid.</p>
+            {:else if now.bounce_status === 'Unavailable'}
+                <p class="hint" role="status">This device cannot preview bounced light. Use the path tracer for indirect lighting.</p>
+            {/if}
+        {/if}
     </Section>
     <Section title="Present" open={false}>
         <Check label="Turntable" checked={now.turntable !== null} hint="Turns slowly to show all sides. Nothing in the project changes." onchange={on => lookWith({ SetTurntable: on ? table : null })} />
         <Choice label="What turns" value={table.lights ? 'lights' : 'view'} options={[{ value: 'view', label: 'Camera' }, { value: 'lights', label: 'Lights' }]} onchange={what => turn({ lights: what === 'lights' })} />
         <Slider label="One turn takes" value={table.seconds} min={2} max={120} unit="s" power={2} onchange={value => turn({ seconds: value })} />
+        <Choice label="Renderer" value={output.renderer} options={[{value:'Viewport',label:'Viewport'},{value:'PathTracer',label:'Path tracer'}]} onchange={renderer => render({renderer})} />
+        {#if output.renderer === 'PathTracer'}
+            <Slider label="Samples" min={1} max={1024} step={1} power={3} value={output.samples} onchange={samples => render({ samples: Math.round(samples) })} />
+            <Slider label="Bounces" min={0} max={32} step={1} value={output.bounces} onchange={bounces => render({ bounces: Math.round(bounces) })} />
+            <Slider label="Seed" min={0} max={65535} step={1} value={output.seed} onchange={seed => render({ seed: Math.round(seed) })} />
+        {/if}
         <button type="button" class="action" disabled={now.busy || !files.ready} onclick={() => files.ask('Render')}>{now.busy ? 'Making the picture…' : 'Save picture…'}</button>
     </Section>
 {/if}
 <style>
+    .hint { color: var(--secondary-text, #c1c1c1); font-size: 12px; }
     .row { display: flex; gap: 5px; }
     .row button { flex: 1; }
     .row button[aria-pressed='true'] { background: var(--accent); color: var(--on-accent); }

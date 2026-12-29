@@ -228,6 +228,63 @@ const SIDES: [Vec3; 5] = [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::NEG_
 const WHITE: [u8; 4] = [255; 4];
 
 #[test]
+fn first_press_on_entering_paint_belongs_to_the_initial_receiver() {
+    for admitted in [false, true] {
+        let mut s = Studio::new();
+        s.send(UiToBevy::SetEditMode {
+            mode: EditMode::Paint,
+        });
+        let window = s.window;
+        let button = |state| {
+            WindowEvent::MouseButtonInput(MouseButtonInput {
+                button: MouseButton::Left,
+                state,
+                window,
+            })
+        };
+        let events = vec![
+            WindowEvent::CursorMoved(CursorMoved {
+                window,
+                position: Vec2::splat(500.),
+                delta: None,
+            }),
+            button(ButtonState::Pressed),
+            button(ButtonState::Released),
+        ];
+        if admitted {
+            let mut input = FrontendScenePointerInput::default();
+            input.publish(window, events.clone());
+            s.app.insert_resource(input);
+        }
+        s.events(events);
+        let mode = s.app.world().resource::<PaintMode>();
+        assert!(mode.active);
+        assert_eq!(mode.target, PaintTarget::DirectUv);
+        if admitted {
+            // Explicit target changes still cannot divert an admitted gesture.
+            assert!(
+                s.refusal(PaintCommand::SetTarget {
+                    target: PaintTarget::Canvas
+                })
+                .is_some()
+            );
+            s.app
+                .world_mut()
+                .resource_mut::<FrontendScenePointerInput>()
+                .begin_frame();
+        }
+        s.settle();
+        let center = Vec3::new(0., 0., 0.75);
+        assert_eq!(s.color_at(center), [0, 0, 0, 255], "admitted={admitted}");
+        let cube = s.cube;
+        assert!(undo_mesh_paint(s.app.world_mut(), cube));
+        s.settle();
+        assert_eq!(s.color_at(center), WHITE);
+        assert!(!undo_mesh_paint(s.app.world_mut(), cube));
+    }
+}
+
+#[test]
 fn an_ordinary_object_is_painted_directly_and_through_a_canvas_and_saved() {
     let mut s = Studio::new();
     s.send(UiToBevy::SetEditMode {

@@ -17,7 +17,10 @@ pub(super) fn look(app: &mut App, command: LookCommand) {
 impl Studio {
     /// The whole editor with a scene of its own, which only its lights light.
     pub(super) fn editor(scene: &Scene, size: UVec2) -> Self {
-        let mut app = without_window();
+        Self::editor_on(scene, size, without_window())
+    }
+
+    pub(super) fn editor_on(scene: &Scene, size: UVec2, mut app: App) -> Self {
         app.add_plugins((crate::ScenePlugin, RenderDiagnosticsPlugin))
             .insert_resource(GlobalAmbientLight::NONE);
         // There is no window, and the sky must have a view.
@@ -99,7 +102,7 @@ impl Studio {
     }
 
     pub(super) fn wait(&mut self, until: impl Fn(&World) -> bool) {
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         while !until(self.app.world()) {
             assert!(started.elapsed().as_secs() < 60, "this never happens");
             self.app.update();
@@ -478,6 +481,48 @@ fn saved_pictures_have_the_shadows() {
         dark.push(texels.filter(|t| t[0].max(t[1]) < 40).count());
         pictures.push(bytes);
     }
+    // Request a clear background, cancel while a frame is in flight, and
+    // retry with an opaque shot. Cancellation must restore the hidden ground
+    // and no late frame from the first camera can satisfy the second job.
+    let mut request = PictureRequest {
+        path: "cutout.png".into(),
+        width: 385,
+        height: 215,
+        transparent: true,
+        replace: false,
+    };
+    let cancelled = crate::PictureRender::start(app.world_mut(), request.clone()).unwrap();
+    assert!(cancelled.waiting_for_frame());
+    let start = web_time::Instant::now();
+    while cancelled.progress() < 0.8 {
+        app.update();
+        assert!(start.elapsed().as_secs() < 60);
+    }
+    drop(cancelled);
+    app.update();
+    assert!(!picture::busy(app.world()));
+    request.width = 640;
+    request.height = 360;
+    request.transparent = false;
+    let mut retry = crate::PictureRender::start(app.world_mut(), request).unwrap();
+    let bytes = loop {
+        app.update();
+        if let Some(output) = retry.advance(1) {
+            break output.unwrap();
+        }
+        assert!(start.elapsed().as_secs() < 80);
+    };
+    assert_eq!(retry.progress(), 1.);
+    let memory = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    assert_eq!(memory.dimensions(), (640, 360));
+    assert!(memory.pixels().all(|p| p[3] == 255));
+    let diff: f64 = memory
+        .as_raw()
+        .iter()
+        .zip(pictures[2].iter())
+        .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+        .sum();
+    assert!(diff / (memory.len() as f64) < 1.0);
     // The same view as light, which a tone curve has not pressed below white.
     let path = folder.0.join("editor-light.exr");
     save_picture(&mut app, &path);
@@ -501,7 +546,7 @@ fn save_picture(app: &mut App, path: &std::path::Path) {
         replace: false,
     };
     look(app, LookCommand::SavePicture(request));
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let message = loop {
         app.update();
         let mut sent = app.world_mut().resource_mut::<crate::OutboundUiMessages>();

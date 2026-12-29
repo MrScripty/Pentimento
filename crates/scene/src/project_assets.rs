@@ -13,13 +13,20 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+#[path = "material_api.rs"]
+pub(crate) mod material_api;
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+#[path = "triangles.rs"]
+pub(crate) mod triangles;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MeshDocument {
     #[serde(with = "painting::pixel_codec")]
     pub positions: Vec<[f32; 3]>,
     #[serde(default, with = "painting::pixel_codec::optional")]
-    normals: Option<Vec<[f32; 3]>>,
+    pub(crate) normals: Option<Vec<[f32; 3]>>,
     #[serde(default, with = "painting::pixel_codec::optional")]
     uv0: Option<Vec<[f32; 2]>>,
     #[serde(default, with = "painting::pixel_codec::optional")]
@@ -145,6 +152,62 @@ impl<'a> Lists<'a> {
     }
 }
 impl MeshDocument {
+    /// Restore moves the arrays unless another revision still owns them.
+    pub(crate) fn byte_count(&self) -> u64 {
+        fn bytes<T>(values: &Option<Vec<T>>) -> u64 {
+            std::mem::size_of_val(values.as_deref().unwrap_or_default()) as u64
+        }
+        let indices = match &self.indices {
+            IndexDocument::None => 0,
+            IndexDocument::U16(v) => std::mem::size_of_val(v.as_slice()),
+            IndexDocument::U32(v) => std::mem::size_of_val(v.as_slice()),
+        };
+        std::mem::size_of_val(self.positions.as_slice()) as u64
+            + bytes(&self.normals)
+            + bytes(&self.uv0)
+            + bytes(&self.uv1)
+            + bytes(&self.tangents)
+            + bytes(&self.colors)
+            + indices as u64
+    }
+
+    #[cfg(feature = "atmosphere")]
+    pub(crate) fn pose(&mut self, animation: &crate::animation::Animation) -> Result<(), String> {
+        self.pose_at(animation, animation.cursor.as_ref())
+    }
+    #[cfg(feature = "atmosphere")]
+    pub(crate) fn pose_at(
+        &mut self,
+        animation: &crate::animation::Animation,
+        cursor: Option<&crate::animation::Cursor>,
+    ) -> Result<(), String> {
+        let next = animation.rig.deform(&animation.bind, cursor)?;
+        if next.len() != self.positions.len() {
+            return Err("Rig no longer fits this mesh".into());
+        }
+        self.positions = next;
+        self.normals = animation.normals_at(cursor)?;
+        if self.normals.is_none() || self.tangents.is_some() {
+            let mut mesh = self.clone().restore();
+            if self.normals.is_none() {
+                mesh.compute_normals();
+            }
+            if self.tangents.is_some() {
+                mesh.generate_tangents()
+                    .map_err(|_| "Cannot recompute tangents for this pose")?;
+            }
+            *self = Self::capture(&mesh)?;
+        }
+        Ok(())
+    }
+    #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+    pub(crate) fn has_colors(&self) -> bool {
+        self.colors.is_some()
+    }
+    #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+    pub(crate) fn has_uv1(&self) -> bool {
+        self.uv1.is_some()
+    }
     pub(crate) fn has_uv0(&self) -> bool {
         self.uv0.as_ref().is_some_and(|v| !v.is_empty())
     }
@@ -276,12 +339,22 @@ pub(crate) struct ImageDocument {
     width: u32,
     height: u32,
     format: ImageFormat,
-    #[serde(with = "painting::pixel_codec")]
-    data: Vec<u8>,
+    // Editing and history share immutable texture bytes until an atlas changes.
+    #[serde(
+        serialize_with = "painting::pixel_codec::serialize",
+        deserialize_with = "image_bytes"
+    )]
+    data: std::sync::Arc<Vec<u8>>,
     /// Whether the texture goes on beyond its border.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     repeats: bool,
 }
+fn image_bytes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::sync::Arc<Vec<u8>>, D::Error> {
+    painting::pixel_codec::deserialize(d).map(std::sync::Arc::new)
+}
+
 /// The sampler of textures that repeat.
 pub(crate) fn repeating() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -298,6 +371,14 @@ enum ImageFormat {
     Bgra8,
 }
 impl ImageDocument {
+    pub(crate) fn restore_bytes(&self) -> u64 {
+        if std::sync::Arc::strong_count(&self.data) > 1 {
+            self.byte_count() as u64
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn validate_direct_uv(&self, width: u32, height: u32) -> Result<(), String> {
         Self::check_shared((self.width, self.height), self.format, (width, height))?;
         self.validate()
@@ -351,11 +432,15 @@ impl ImageDocument {
             data: image
                 .data
                 .clone()
-                .ok_or("Missing CPU-readable project image asset")?,
+                .ok_or("Missing CPU-readable project image asset")?
+                .into(),
             repeats,
         };
         out.validate()?;
         Ok(out)
+    }
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
     pub fn byte_count(&self) -> usize {
         self.data.len()
@@ -364,10 +449,7 @@ impl ImageDocument {
         Self::check_size((self.width, self.height), self.data.len())
     }
     fn check_size((width, height): (u32, u32), bytes: usize) -> Result<(), String> {
-        if width == 0
-            || height == 0
-            || width > 4096
-            || height > 4096
+        if !painting::valid_extent(width, height)
             || (width as usize)
                 .checked_mul(height as usize)
                 .and_then(|v| v.checked_mul(4))
@@ -385,7 +467,7 @@ impl ImageDocument {
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            self.data,
+            std::sync::Arc::unwrap_or_clone(self.data),
             match self.format {
                 ImageFormat::Rgba8Srgb => TextureFormat::Rgba8UnormSrgb,
                 ImageFormat::Rgba8 => TextureFormat::Rgba8Unorm,
@@ -431,7 +513,8 @@ impl TextureTable {
         }
         let image = images.get(texture);
         let image = image.ok_or("Missing project material image asset")?;
-        let place = self.documents.len() as u32;
+        let place = u32::try_from(self.documents.len())
+            .map_err(|_| "Project texture identifiers exhausted")?;
         self.documents.push(ImageDocument::capture(image)?);
         self.places.insert(texture.id(), place);
         Ok(Some(place))
@@ -462,8 +545,12 @@ impl ColorDocument {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-enum AlphaDocument {
+#[cfg_attr(
+    all(feature = "agent", not(target_arch = "wasm32")),
+    derive(schemars::JsonSchema)
+)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum MaterialAlpha {
     Opaque,
     Mask(f32),
     Blend,
@@ -484,7 +571,7 @@ pub(crate) struct MaterialDocument {
     cull: Option<bool>,
     unlit: bool,
     fog: bool,
-    alpha: AlphaDocument,
+    alpha: MaterialAlpha,
     depth_bias: f32,
     #[serde(default, skip_serializing_if = "MoreDocument::is_empty")]
     more: MoreDocument,
@@ -529,6 +616,30 @@ impl MoreDocument {
     }
 }
 impl MaterialDocument {
+    #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+    pub(crate) fn set_finish(&mut self, srgb: [f32; 3], roughness: f32, metallic: f32) {
+        let alpha = self.linear_color()[3];
+        self.color = ColorDocument::Srgb([srgb[0], srgb[1], srgb[2], alpha]);
+        self.roughness = roughness;
+        self.metallic = metallic;
+    }
+
+    #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+    pub(crate) fn apply_graph(&mut self, look: painting::procedural::EvenLook) {
+        if let Some([r, g, b]) = look.color {
+            self.color = ColorDocument::Linear([r, g, b, self.linear_color()[3]]);
+        }
+        if let Some(v) = look.roughness {
+            self.roughness = v;
+        }
+        if let Some(v) = look.metallic {
+            self.metallic = v;
+        }
+        if let Some(shades) = look.shading {
+            self.reflectance = shades[painting::shading::Property::Reflections as usize];
+        }
+    }
+
     pub fn is_plain(&self) -> bool {
         self.more.is_empty()
     }
@@ -621,13 +732,13 @@ impl MaterialDocument {
             unlit: m.unlit,
             fog: m.fog_enabled,
             alpha: match m.alpha_mode {
-                AlphaMode::Opaque => AlphaDocument::Opaque,
-                AlphaMode::Mask(v) => AlphaDocument::Mask(v),
-                AlphaMode::Blend => AlphaDocument::Blend,
-                AlphaMode::Premultiplied => AlphaDocument::Premultiplied,
-                AlphaMode::AlphaToCoverage => AlphaDocument::AlphaToCoverage,
-                AlphaMode::Add => AlphaDocument::Add,
-                AlphaMode::Multiply => AlphaDocument::Multiply,
+                AlphaMode::Opaque => MaterialAlpha::Opaque,
+                AlphaMode::Mask(v) => MaterialAlpha::Mask(v),
+                AlphaMode::Blend => MaterialAlpha::Blend,
+                AlphaMode::Premultiplied => MaterialAlpha::Premultiplied,
+                AlphaMode::AlphaToCoverage => MaterialAlpha::AlphaToCoverage,
+                AlphaMode::Add => MaterialAlpha::Add,
+                AlphaMode::Multiply => MaterialAlpha::Multiply,
             },
             depth_bias: m.depth_bias,
         };
@@ -644,7 +755,7 @@ impl MaterialDocument {
             ]
             .iter()
             .all(|v| v.is_finite())
-            || matches!(self.alpha,AlphaDocument::Mask(v) if !v.is_finite())
+            || matches!(self.alpha,MaterialAlpha::Mask(v) if !v.is_finite())
         {
             return Err("Invalid project material numbers".into());
         }
@@ -672,11 +783,8 @@ impl MaterialDocument {
         textures: &[Handle<Image>],
     ) -> StandardMaterial {
         let shared = |place: Option<u32>| place.map(|p| textures[p as usize].clone());
-        let usual = StandardMaterial::default();
-        let coat = self.more.clearcoat;
+        let base = self.standard();
         StandardMaterial {
-            base_color: self.color.restore(),
-            base_color_channel: UvChannel::Uv0,
             base_color_texture: self
                 .texture
                 .map(|i| images.add(i.restore()))
@@ -685,6 +793,17 @@ impl MaterialDocument {
             normal_map_texture: shared(self.more.normal_texture),
             occlusion_texture: shared(self.more.occlusion_texture),
             emissive_texture: shared(self.more.emissive_texture),
+            ..base
+        }
+    }
+
+    /// Material parameters without allocating the underlying texture assets.
+    fn standard(&self) -> StandardMaterial {
+        let usual = StandardMaterial::default();
+        let coat = self.more.clearcoat;
+        StandardMaterial {
+            base_color: self.color.restore(),
+            base_color_channel: UvChannel::Uv0,
             emissive: self
                 .more
                 .emissive
@@ -700,16 +819,22 @@ impl MaterialDocument {
             unlit: self.unlit,
             fog_enabled: self.fog,
             alpha_mode: match self.alpha {
-                AlphaDocument::Opaque => AlphaMode::Opaque,
-                AlphaDocument::Mask(v) => AlphaMode::Mask(v),
-                AlphaDocument::Blend => AlphaMode::Blend,
-                AlphaDocument::Premultiplied => AlphaMode::Premultiplied,
-                AlphaDocument::AlphaToCoverage => AlphaMode::AlphaToCoverage,
-                AlphaDocument::Add => AlphaMode::Add,
-                AlphaDocument::Multiply => AlphaMode::Multiply,
+                MaterialAlpha::Opaque => AlphaMode::Opaque,
+                MaterialAlpha::Mask(v) => AlphaMode::Mask(v),
+                MaterialAlpha::Blend => AlphaMode::Blend,
+                MaterialAlpha::Premultiplied => AlphaMode::Premultiplied,
+                MaterialAlpha::AlphaToCoverage => AlphaMode::AlphaToCoverage,
+                MaterialAlpha::Add => AlphaMode::Add,
+                MaterialAlpha::Multiply => AlphaMode::Multiply,
             },
             depth_bias: self.depth_bias,
             ..default()
         }
     }
 }
+
+// The same model may occur more than once. Redrawing one copy must leave
+// every other object's original texture references intact.
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+#[path = "project_repaint.rs"]
+mod repaint;

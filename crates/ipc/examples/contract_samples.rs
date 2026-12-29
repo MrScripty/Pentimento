@@ -1,20 +1,21 @@
 use pentimento_ipc::{
-    AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AppSettings, BevyToUi,
-    BlendMode, BrushPreview, ColorSampleSource, DiffusionRequest, EditMode, ExtrudeAlong,
-    FileChoice, FileUse, GizmoCommand, GizmoMode, KeyboardEvent, LayerInfo, LightKind,
-    LightPattern, LightPatternKind, LightSettings, LightingSettings, LookCommand, LookState,
-    Medium, MediumKind, MeshEditCommand, MeshEditTool, MeshSelectionMode, ModelAction,
-    ModelCommand, ModelOperation, ModelingCommand, ModelingState, Modifiers, ObjectMaterial,
-    PaintBrushPresetInfo, PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter,
-    PaintOperation, PaintTarget, PaintTargetState, PaintTool, PaintedHeightCommand,
-    PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView, PictureRequest, PrimitiveType,
-    ProjectCommand, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand, SculptAlpha,
-    SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFlowCommand,
-    SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
-    SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage, SculptRebuild,
-    SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings, SurfaceState, Surroundings,
-    Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState,
-    UvReceiverInfo, ViewSettings,
+    AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AnimationEdit,
+    AnimationTarget, AppSettings, BevyToUi, BlendMode, BrushPreview, ColorSampleSource,
+    DiffusionRequest, EditMode, ExtrudeAlong, FileChoice, FileUse, GizmoCommand, GizmoMode,
+    Interpolation, KeyboardEvent, LayerInfo, LightKind, LightPattern, LightPatternKind,
+    LightSettings, LightingSettings, LookCommand, LookState, Medium, MediumKind, MeshEditCommand,
+    MeshEditTool, MeshSelectionMode, ModelAction, ModelCommand, ModelOperation, ModelingCommand,
+    ModelingState, Modifiers, ObjectCommand, ObjectMaterial, PaintBrushPresetInfo,
+    PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
+    PaintTargetState, PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings,
+    PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo,
+    SceneObject, SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
+    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
+    SculptLevels, SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo,
+    SculptPreviewStage, SculptRebuild, SculptShading, SculptTool, SelectedMaterial,
+    SurfaceMaskSettings, SurfaceState, Surroundings, TimelineAction, TimelineBone, TimelineClip,
+    TimelineShape, TimelineState, TimelineTrack, Transform3D, Turntable, UiToBevy,
+    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -69,9 +70,13 @@ fn look_state() -> LookState {
         panorama: Some("studio.hdr".into()),
         ground: true,
         view: ViewSettings::default(),
+        render: Default::default(),
+        bounce: Default::default(),
+        bounce_status: Default::default(),
         sky: LightingSettings::default(),
         ambient_occlusion: AmbientOcclusionSettings::default(),
         material: Some(SelectedMaterial {
+            owner: Some("4294967331".into()),
             name: "Chair".into(),
             material: material(),
             surface: Some(SurfaceState {
@@ -94,6 +99,13 @@ fn look_state() -> LookState {
 }
 
 fn main() {
+    let object = SceneObject {
+        id: "object-1".into(),
+        name: "Paint Canvas".into(),
+        transform: Transform3D::default(),
+        material_id: Some("material-1".into()),
+        visible: true,
+    };
     let samples = ContractSamples {
         native_keyboard: vec![
             KeyboardEvent {
@@ -149,16 +161,24 @@ fn main() {
             }),
             BevyToUi::Initialize {
                 scene_info: SceneInfo {
-                    objects: vec![SceneObject {
-                        id: "object-1".into(),
-                        name: "Paint Canvas".into(),
-                        transform: Transform3D::default(),
-                        material_id: Some("material-1".into()),
-                        visible: true,
-                    }],
+                    objects: vec![object.clone()],
                     ..SceneInfo::default()
                 },
                 settings: AppSettings::default(),
+            },
+            BevyToUi::ObjectsChanged {
+                generation: "9007199254740993".into(),
+                reset: true,
+                updated: vec![object],
+                removed: vec![],
+                selected_ids: Some(vec!["object-1".into()]),
+            },
+            BevyToUi::ObjectsChanged {
+                generation: "9007199254740993".into(),
+                reset: false,
+                updated: vec![],
+                removed: vec!["object-2".into()],
+                selected_ids: None,
             },
             BevyToUi::ShowAddObjectMenu {
                 show: true,
@@ -383,6 +403,7 @@ fn main() {
                 }],
             },
             BevyToUi::SurfacePictures {
+                owner: Some("4294967331".into()),
                 pictures: vec![pentimento_ipc::NodePicture {
                     node: 2,
                     image: "data:image/png;base64,AA==".into(),
@@ -422,6 +443,51 @@ fn main() {
                 live_projection: true,
             },
             BevyToUi::LookStateChanged(Box::new(look_state())),
+            BevyToUi::SequenceClips(pentimento_ipc::SequenceClips {
+                generation: "9007199254740993".into(),
+                object: "box".into(),
+                others: vec![pentimento_ipc::AnimatedObject {
+                    id: "lamp".into(),
+                    name: "Lamp".into(),
+                    current: Some("Turn".into()),
+                    clips: vec![pentimento_ipc::ClipSummary {
+                        name: "Turn".into(),
+                        end: 1.5,
+                    }],
+                }],
+            }),
+            BevyToUi::TimelineChanged(None),
+            BevyToUi::TimelineChanged(Some(Box::new(TimelineState {
+                weight_preview: None,
+                object: "box".into(),
+                unavailable: None,
+                center: [0.; 3],
+                extent: [1.; 3],
+                bones: vec![TimelineBone {
+                    name: "Root".into(),
+                    parent: None,
+                    translation: [0., 0.5, 0.],
+                    rotation: [0., 0., 0., 1.],
+                    scale: [1.; 3],
+                }],
+                shapes: vec![TimelineShape {
+                    name: "Stretch".into(),
+                    weight: 0.5,
+                }],
+                clips: vec![TimelineClip {
+                    name: "Lift".into(),
+                    keys: vec![0., 1.],
+                    tracks: vec![TimelineTrack {
+                        target: AnimationTarget::Translation(0),
+                        interpolation: Interpolation::Linear,
+                        keys: vec![0., 1.],
+                        tangents: None,
+                    }],
+                }],
+                clip: Some("Lift".into()),
+                seconds: 0.5,
+                playing: false,
+            }))),
             BevyToUi::CloseMenus,
         ],
         ui_to_bevy: vec![
@@ -612,6 +678,9 @@ fn main() {
             UiToBevy::ModelCommand(ModelCommand::Import {
                 path: "/tmp/chair.glb".into(),
             }),
+            UiToBevy::ModelCommand(ModelCommand::ImportAtSource {
+                path: "/tmp/leg.glb".into(),
+            }),
             UiToBevy::ModelCommand(ModelCommand::Export {
                 path: "/tmp/scene.obj".into(),
                 selected_only: true,
@@ -629,6 +698,55 @@ fn main() {
                 splits: 1,
                 keep_height: false,
             }),
+            UiToBevy::WatchObjects { enabled: true },
+            UiToBevy::EditObjects {
+                expected_generation: "9007199254740993".into(),
+                command: ObjectCommand::Rename {
+                    id: "object-1".into(),
+                    name: "Panel".into(),
+                },
+            },
+            UiToBevy::Timeline {
+                object: "box".into(),
+                action: TimelineAction::Edit {
+                    edit: AnimationEdit::Key {
+                        clip: "Lift".into(),
+                        seconds: 1.,
+                        target: AnimationTarget::Translation(0),
+                        values: vec![0., 1., 0.],
+                        interpolation: None,
+                    },
+                },
+            },
+            UiToBevy::Timeline {
+                object: "box".into(),
+                action: TimelineAction::Play {
+                    clip: "Lift".into(),
+                },
+            },
+            UiToBevy::GetSequenceClips {
+                object: "box".into(),
+            },
+            UiToBevy::RenderSequence(pentimento_ipc::SequenceRequest {
+                additional: vec![pentimento_ipc::ClipPlayback {
+                    id: "lamp".into(),
+                    clip: "Turn".into(),
+                }],
+                object: "box".into(),
+                clip: "Lift".into(),
+                expected_generation: "9007199254740993".into(),
+                path: "/tmp/lift.exr".into(),
+                range: pentimento_ipc::FrameRange {
+                    start_seconds: 0.5,
+                    fps: 23.976,
+                    frames: 48,
+                },
+                profile: pentimento_ipc::RenderProfile {
+                    renderer: pentimento_ipc::Renderer::PathTracer,
+                    ..Default::default()
+                },
+            }),
+            UiToBevy::CancelSequence,
             UiToBevy::LookCommand(LookCommand::GetState),
             UiToBevy::LookCommand(LookCommand::AddLight {
                 kind: LightKind::Area,
@@ -639,12 +757,19 @@ fn main() {
             }),
             UiToBevy::LookCommand(LookCommand::SetSurroundings(Surroundings::default())),
             UiToBevy::LookCommand(LookCommand::SetView(ViewSettings::default())),
+            UiToBevy::LookCommand(LookCommand::SetRender(Default::default())),
+            UiToBevy::LookCommand(LookCommand::SetBounce(Default::default())),
+            UiToBevy::LookCommand(LookCommand::AdjustBounce(
+                pentimento_ipc::BounceChange::Rays(96),
+            )),
             UiToBevy::LookCommand(LookCommand::SetMaterial(material())),
             UiToBevy::LookCommand(LookCommand::SetSurface {
+                owner: Some("4294967331".into()),
                 graph: Some(surface_graph()),
                 edit: 8,
             }),
             UiToBevy::LookCommand(LookCommand::SetSurface {
+                owner: Some("4294967331".into()),
                 graph: None,
                 edit: 9,
             }),

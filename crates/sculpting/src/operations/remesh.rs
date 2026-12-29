@@ -6,7 +6,7 @@
 //! cuts around it, and every grid edge with a cut a quad. The result is closed and
 //! even, whatever the surface was like.
 
-use super::{MOST_FACES, OperationError, room_for};
+use super::{Cancel, MOST_FACES, OperationError, room_for};
 use crate::chunking::{ChunkedMesh, SurfaceMesh};
 use crate::trimesh::{TriMesh, next};
 use glam::{DVec3, Vec3};
@@ -21,7 +21,11 @@ const MARGIN: f64 = 4.0;
 /// Passes that even out the vertices along the surface.
 const RELAX_PASSES: usize = 3;
 
-pub(super) fn remesh(mesh: &ChunkedMesh, faces: usize) -> Result<SurfaceMesh, OperationError> {
+pub(super) fn remesh(
+    mesh: &ChunkedMesh,
+    faces: usize,
+    cancel: &Cancel,
+) -> Result<SurfaceMesh, OperationError> {
     room_for(Some(faces))?;
     let faces = faces.max(MIN_FACES);
     let source = Source::new(mesh.surface())?;
@@ -34,14 +38,14 @@ pub(super) fn remesh(mesh: &ChunkedMesh, faces: usize) -> Result<SurfaceMesh, Op
     let coarse = (faces / 16).max(faces.min(4000));
     for _ in 0..2 {
         let size = (3.0 * area / coarse as f64).sqrt();
-        let found = source.build(size)?.triangles.len();
+        let found = source.build(size, cancel)?.triangles.len();
         if found == 0 {
             // Too thin for this grid; keep the first estimate.
             break;
         }
         area = found as f64 * size * size / 3.0;
     }
-    source.build((3.0 * area / faces as f64).sqrt())
+    source.build((3.0 * area / faces as f64).sqrt(), cancel)
 }
 
 /// The surface with its openings closed.
@@ -339,7 +343,7 @@ impl Source {
     }
 
     /// The surface on a grid of a given size.
-    fn build(&self, size: f64) -> Result<SurfaceMesh, OperationError> {
+    fn build(&self, size: f64, cancel: &Cancel) -> Result<SurfaceMesh, OperationError> {
         let scale = 1.0 / size;
         let limit = f64::from(1u32 << BITS) - 2.0 * MARGIN;
         if !(scale.is_finite() && (self.size * scale).max_element() < limit) {
@@ -348,10 +352,12 @@ impl Source {
         // Odd offsets keep flat sides between the grid points.
         let shift = DVec3::new(0.387_426, 0.418_733, 0.361_594);
         let origin = self.low - (shift + MARGIN) * size;
+        cancel.check()?;
         let mut grid = Grid {
             lines: [0, 1, 2].map(|axis| self.cut(axis, origin, scale)),
             filled: HashSet::new(),
         };
+        cancel.check()?;
         let mut points: Vec<u64> = Vec::new();
         for (axis, lines) in grid.lines.iter().enumerate() {
             points.par_extend(lines.cuts.par_iter().flat_map_iter(|cut| {
@@ -360,6 +366,7 @@ impl Source {
         }
         points.par_sort_unstable();
         points.dedup();
+        cancel.check()?;
         let mut borders = grid.borders(&points);
         let filled = grid.repair(&borders);
         if !filled.is_empty() {
@@ -376,6 +383,7 @@ impl Source {
         }
 
         // Where the surface crosses each edge, and its mask there.
+        cancel.check()?;
         let crossings: Vec<(f32, f32)> = borders
             .par_iter()
             .map(|&(point, axis)| {
@@ -397,6 +405,7 @@ impl Source {
             })
             .collect();
         // Four cells meet at each edge, counterclockwise seen from its end.
+        cancel.check()?;
         let mut corners: Vec<(u64, u32)> = borders
             .par_iter()
             .enumerate()
@@ -415,6 +424,7 @@ impl Source {
             .collect();
         corners.par_sort_unstable();
         let mut quads = vec![[0u32; 4]; borders.len()];
+        cancel.check()?;
         let mut positions: Vec<Vec3> = Vec::with_capacity(borders.len());
         let mut mask: Vec<f32> = Vec::new();
         let masked = !self.mask.is_empty();
@@ -454,6 +464,7 @@ impl Source {
                 at
             })
             .collect();
+        cancel.check()?;
         relax(&mut positions, &quads, &on_surface);
         let triangles = quads
             .par_iter()
@@ -466,6 +477,7 @@ impl Source {
             })
             .collect();
         let normals = vec![Vec3::Y; positions.len()];
+        cancel.check()?;
         let place = |p: Vec3| (origin + p.as_dvec3() * size).as_vec3();
         let mut surface = SurfaceMesh {
             positions: positions.into_par_iter().map(place).collect(),

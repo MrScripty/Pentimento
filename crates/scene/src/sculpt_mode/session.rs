@@ -14,7 +14,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use pentimento_ipc::{BevyToUi, EditMode};
 use sculpting::{BrushInput, ChunkedMesh, SculptingPipeline};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// The sculpted surface behind an object's mesh asset. It keeps what the asset
 /// cannot hold, and saves rebuilding it when sculpting continues.

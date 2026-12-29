@@ -12,6 +12,7 @@
 //! every array goes to the writer as raw little-endian bytes, and the document
 //! keeps `{"blob": n}` in its place. [`with_blob_reader`] resolves it again.
 
+use crate::block_codec::StoredBlock;
 use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cell::{Cell, RefCell};
@@ -32,6 +33,23 @@ const DEFAULT_BUDGET: usize = 4_194_304;
 pub trait BlobWriter {
     /// Store an array of elements of `stride` bytes and return its number.
     fn write(&mut self, bytes: &[u8], stride: usize) -> Result<u32, String>;
+
+    /// Store a resting plane directly. Existing writers can keep consuming
+    /// ordinary slices. The project writer and revision hasher stream blocks.
+    fn write_blocks(&mut self, blocks: &[StoredBlock], stride: usize) -> Result<u32, String> {
+        let mut bytes = Vec::new();
+        for block in blocks {
+            let start = bytes.len();
+            bytes
+                .try_reserve(block.byte_len())
+                .map_err(|e| format!("Cannot expand a paint layer. {e}"))?;
+            bytes.resize(start + block.byte_len(), 0);
+            if block.stride() != stride || !block.unpack(&mut bytes[start..]) {
+                return Err("Invalid paint layer block".into());
+            }
+        }
+        self.write(&bytes, stride)
+    }
 }
 
 /// Supplies the arrays of a document while it is deserialized.
@@ -40,6 +58,16 @@ pub trait BlobReader {
     /// limits, because it is allocated next.
     fn size(&mut self, blob: u32) -> Result<usize, String>;
     fn read(&mut self, blob: u32, bytes: &mut [u8]) -> Result<(), String>;
+
+    /// Return verified stored blocks, or None to use the ordinary size/read
+    /// path. On success the reader charges its budget for the retained data.
+    fn read_blocks(
+        &mut self,
+        _blob: u32,
+        _stride: usize,
+    ) -> Result<Option<Vec<StoredBlock>>, String> {
+        Ok(None)
+    }
 }
 
 type Shared<T> = RefCell<Option<Rc<RefCell<T>>>>;
@@ -90,7 +118,12 @@ fn read_blob<T: bytemuck::Pod>(blob: u32) -> Result<Vec<T>, String> {
     if size % size_of::<T>() != 0 {
         return Err("binary data of the wrong size".into());
     }
-    let mut values = vec![T::zeroed(); size / size_of::<T>()];
+    let count = size / size_of::<T>();
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|e| format!("Cannot allocate {size} bytes for a project array: {e}"))?;
+    values.resize(count, T::zeroed());
     reader.read(blob, bytemuck::cast_slice_mut(&mut values))?;
     Ok(values)
 }
@@ -138,27 +171,62 @@ where
     serializer.serialize_str(&encode(pixels))
 }
 
+pub(crate) fn store_blocks<'a>(
+    stride: usize,
+    blocks: impl FnOnce() -> std::borrow::Cow<'a, [StoredBlock]>,
+) -> Option<Result<u32, String>> {
+    let writer = WRITER.with_borrow(Clone::clone)?;
+    Some(writer.borrow_mut().write_blocks(&blocks(), stride))
+}
+
+pub(crate) enum Array<T> {
+    Values(Vec<T>),
+    Packed(Vec<StoredBlock>),
+}
+
 pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     T: bytemuck::Pod + Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    struct Pixels<T>(PhantomData<T>);
+    match decode_array(deserializer, false)? {
+        Array::Values(values) => Ok(values),
+        Array::Packed(_) => Err(D::Error::custom("expected an expanded array")),
+    }
+}
+
+pub(crate) fn decode_array<'de, T, D>(deserializer: D, packed: bool) -> Result<Array<T>, D::Error>
+where
+    T: bytemuck::Pod + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    struct Pixels<T>(PhantomData<T>, bool);
     impl<'de, T: bytemuck::Pod + Deserialize<'de>> Visitor<'de> for Pixels<T> {
-        type Value = Vec<T>;
+        type Value = Array<T>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a list of pixels, their run-length text or a binary reference")
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             match (map.next_entry::<String, u32>()?, map.next_key::<String>()?) {
                 (Some((key, blob)), None) if key == "blob" => {
-                    read_blob(blob).map_err(A::Error::custom)
+                    if self.1
+                        && let Some(reader) = READER.with_borrow(Clone::clone)
+                    {
+                        let blocks = reader
+                            .borrow_mut()
+                            .read_blocks(blob, size_of::<T>())
+                            .map_err(A::Error::custom)?;
+                        if let Some(blocks) = blocks {
+                            return Ok(Array::Packed(blocks));
+                        }
+                    }
+                    read_blob(blob).map(Array::Values).map_err(A::Error::custom)
                 }
                 _ => Err(A::Error::custom("malformed binary reference")),
             }
         }
         fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
-            decode(text).map_err(E::custom)
+            decode(text).map(Array::Values).map_err(E::custom)
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut pixels = Vec::new();
@@ -166,10 +234,37 @@ where
                 spend(1).map_err(A::Error::custom)?;
                 pixels.push(pixel);
             }
-            Ok(pixels)
+            Ok(Array::Values(pixels))
         }
     }
-    deserializer.deserialize_any(Pixels(PhantomData))
+    deserializer.deserialize_any(Pixels(PhantomData, packed))
+}
+
+/// Numeric arrays shared between a public JSON API and a binary project.
+/// JSON clients always receive ordinary lists and never need the pixel codec.
+pub mod array {
+    use super::*;
+
+    pub fn serialize<T: bytemuck::Pod + Serialize, S: Serializer>(
+        values: &[T],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if WRITER.with_borrow(Option::is_some) {
+            super::serialize(values, serializer)
+        } else {
+            values.serialize(serializer)
+        }
+    }
+
+    pub fn deserialize<'de, T: bytemuck::Pod + Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<T>, D::Error> {
+        if READER.with_borrow(Option::is_some) {
+            super::deserialize(deserializer)
+        } else {
+            Vec::deserialize(deserializer)
+        }
+    }
 }
 
 /// The same encoding for an array that may be absent.

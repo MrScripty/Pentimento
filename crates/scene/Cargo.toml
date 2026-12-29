@@ -7,6 +7,10 @@ description = "Shared 3D scene setup for Pentimento (native and WASM builds)"
 
 [features]
 default = []
+agent = [
+    "atmosphere", "sculpting", "mesh_editing", "mesh_painting",
+    "dep:schemars", "pentimento-ipc/schema", "painting/schema", "sculpting/schema",
+]
 # Wireframe requires POLYGON_MODE_LINE GPU feature (native only, not WASM/WebGL)
 wireframe = []
 # Selection requires mesh picking - works in Chromium but crashes WebKitGTK
@@ -17,12 +21,13 @@ mesh_painting = ["bevy/bevy_picking", "bevy/mesh_picking"]
 mesh_editing = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "selection"]
 # 3D sculpting with dynamic tessellation
 sculpting = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "dep:sculpting", "selection"]
-# The sky, lights and look of the scene - requires HDR (native only, not WASM/WebGL)
+# The sky, lights and look of the scene. WebGL shares the CPU renderer and scene settings.
 # Area lights need tables, which the engine keeps compressed.
 atmosphere = ["selection", "bevy/area_light_luts", "bevy/pbr_light_textures", "bevy/zstd_rust"]
 
 [dependencies]
-serde = { workspace = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 pentimento-ipc = { path = "../ipc" }
 painting = { path = "../painting", features = ["bevy"] }
@@ -48,18 +53,31 @@ bevy = { workspace = true, default-features = false, features = [
     "bevy_post_process",
 ] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-zstd = "0.13"
+web-time = "1"
 # Model files and their textures.
 gltf = { version = "1.4.1", default-features = false, features = [
     "names",
     "extensions",
+    "extras",
     "KHR_materials_unlit",
     "KHR_materials_emissive_strength",
     "KHR_materials_specular",
+    "KHR_materials_transmission",
     "KHR_materials_pbrSpecularGlossiness",
     "KHR_texture_transform",
 ] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tga", "bmp", "hdr", "exr"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+same-file = "1.0"
 # The file chooser of the desktop.
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[[example]]
+name = "headless_project"
+required-features = ["selection"]
+
+[[bin]]
+name = "pentimento-agent"
+path = "src/bin/pentimento-agent.rs"
+required-features = ["agent"]

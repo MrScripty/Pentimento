@@ -2,7 +2,7 @@
 use crate::{
     asks::Asks,
     egui::Ui,
-    file_dialog::FileDialog,
+    file_dialog,
     state::{EguiUiRuntime, EguiUiSnapshot},
     widgets::{Dropdown, Entry, Section, Slider, Swatch, check, wide_action},
 };
@@ -47,7 +47,7 @@ pub(super) fn show(
         };
         let ready = state.project.available && !state.project.active;
         if wide_action(ui, ready, label) {
-            FileDialog::ask(FileOperation::Surroundings, state, runtime);
+            file_dialog::ask(FileOperation::Surroundings, state, runtime);
         }
         if now.kind == SurroundingsKind::Sky {
             sky(ui, look, asks);

@@ -19,7 +19,7 @@ fn idle_canvas_has_no_composite_or_upload_work() {
 fn small_canvas_stroke_uploads_one_tile_and_history_remains_exact() {
     let mut pipeline = PaintingPipeline::new(300, 270);
     pipeline.clear([0.2, 0.3, 0.4, 1.]);
-    pipeline.layers.add_layer("Ink".into());
+    pipeline.layers.add_layer("Ink".into()).unwrap();
     pipeline.take_dirty_tiles();
     let before = pipeline.surface_as_bytes().to_vec();
     pipeline.begin_stroke(7, 1, 0);
@@ -50,7 +50,7 @@ fn small_canvas_stroke_uploads_one_tile_and_history_remains_exact() {
 fn metadata_and_public_pixel_edits_invalidate_full_canvas() {
     let mut pipeline = PaintingPipeline::new(300, 270);
     pipeline.clear([0.2, 0.3, 0.4, 1.]);
-    let top = pipeline.layers.add_layer("Top".into());
+    let top = pipeline.layers.add_layer("Top".into()).unwrap();
     pipeline.clear([0.6, 0.2, 0.1, 0.8]);
     pipeline.take_dirty_tiles();
     pipeline.layers.set_opacity(top, 0.35);

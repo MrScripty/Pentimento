@@ -1,4 +1,5 @@
-import { readFileSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -10,9 +11,26 @@ export function lockedCefBinding(lock) {
     return versions[0][1];
 }
 
+function digest(path, buffer) {
+    if (!lstatSync(path).isFile()) throw new Error(`Expected a regular CEF runtime file at ${path}`);
+    const handle = openSync(path, 'r');
+    const hash = createHash('sha256');
+    try {
+        for (;;) {
+            const bytes = readSync(handle, buffer, 0, buffer.length, null);
+            if (!bytes) return hash.digest('hex');
+            hash.update(buffer.subarray(0, bytes));
+        }
+    } finally {
+        closeSync(handle);
+    }
+}
+
+const pinned = JSON.parse(readFileSync(new URL('./cef-runtime-linux64.json', import.meta.url), 'utf8'));
+
 // cef-dll-sys 154 copies the resolved distribution beside the executable. Use
 // that artifact, never the first (possibly stale) build-cache directory.
-export function cefRuntimeDirectory(directory, bindingVersion) {
+export function cefRuntimeDirectory(directory, bindingVersion, pin = pinned) {
     const version = bindingVersion.split('+')[1];
     if (!/^\d+\.\d+\.\d+$/.test(version ?? '')) {
         throw new Error('The resolved CEF binding must identify its CEF runtime version.');
@@ -23,13 +41,21 @@ export function cefRuntimeDirectory(directory, bindingVersion) {
     if (archiveVersion !== version || archive.type !== 'minimal') {
         throw new Error(`CEF runtime does not match resolved binding ${bindingVersion}. Rebuild with a matching CEF_PATH or unset it.`);
     }
-    for (const file of ['libcef.so', 'icudtl.dat', 'resources.pak', 'chrome_100_percent.pak', 'chrome_200_percent.pak']) {
-        if (!statSync(join(runtime, file)).isFile()) {
-            throw new Error(`CEF runtime resource is not a file: ${file}`);
+    if (archive.name !== pin.name || archive.sha1 !== pin.sha1) {
+        throw new Error('CEF distribution differs from the reviewed archive in cef-runtime-linux64.json.');
+    }
+    const locales = join(runtime, 'locales');
+    if (!lstatSync(locales).isDirectory()) throw new Error('CEF locales must be a directory.');
+    for (const file of readdirSync(locales)) {
+        if (file.endsWith('.pak') && !Object.hasOwn(pin.files, `locales/${file}`)) {
+            throw new Error(`Unexpected CEF locale ${file}`);
         }
     }
-    if (!statSync(join(runtime, 'locales')).isDirectory()) {
-        throw new Error('CEF runtime locales directory is missing.');
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    for (const [file, expected] of Object.entries(pin.files)) {
+        if (digest(join(runtime, file), buffer) !== expected) {
+            throw new Error(`CEF resource failed SHA-256 verification at ${file}`);
+        }
     }
     return runtime;
 }

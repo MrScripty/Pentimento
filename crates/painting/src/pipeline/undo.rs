@@ -47,6 +47,15 @@ pub enum CanvasLayerOp {
 }
 
 impl PaintingPipeline {
+    /// For a host with its own undo history, discard local history and keep
+    /// only the current artwork. Each operation still commits atomically.
+    pub fn without_history(mut self) -> Self {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.max_undo_levels = 0;
+        self
+    }
+
     /// Check if undo is available
     pub fn can_undo(&self) -> bool {
         !self.is_stroking() && self.undo_stack.last().is_some_and(|e| self.applies(e))
@@ -134,6 +143,9 @@ impl PaintingPipeline {
 
     /// Keep a finished step. A step that changed nothing leaves Redo available.
     pub(super) fn record(&mut self, entry: UndoEntry) {
+        if self.max_undo_levels == 0 {
+            return;
+        }
         self.redo_stack.clear();
         self.undo_stack.push(entry);
         let mut bytes: usize = self.undo_stack.iter().map(UndoEntry::bytes).sum();

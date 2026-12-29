@@ -2,8 +2,15 @@ name: Electron runtime qualification
 on:
   workflow_dispatch:
   pull_request:
-  push:
-    branches: [main]
+    paths:
+      - 'src-electron/**'
+      - 'crates/app-wasm/**'
+      - 'tests/electron/**'
+      - 'ui/index.html'
+      - 'ui/src/main.ts'
+      - 'ui/src/lib/browser-files.ts'
+      - 'launcher.sh'
+      - '.github/workflows/electron-runtime.yml'
 permissions:
   contents: read
 concurrency:

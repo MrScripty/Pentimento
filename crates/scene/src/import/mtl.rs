@@ -103,7 +103,11 @@ impl Library {
 }
 
 /// Add a material and its images to a draft.
-pub(super) fn add(draft: &mut Draft<'static>, from: &Description, source: &Source) -> usize {
+pub(super) fn add(
+    draft: &mut Draft<'static>,
+    from: &Description,
+    source: &Source,
+) -> Result<usize, String> {
     let mut file = |name: &Option<String>| -> Option<File<'static>> {
         match source.read_image(name.as_ref()?) {
             Ok(bytes) => Some(Cow::Owned(bytes)),
@@ -119,13 +123,13 @@ pub(super) fn add(draft: &mut Draft<'static>, from: &Description, source: &Sourc
     let normal = file(&from.normal_image);
     let roughness = file(&from.roughness_image);
     let metallic = file(&from.metallic_image);
-    let normal = normal.filter(|image| {
-        let usable = is_normal_map(image);
-        if !usable {
-            draft.note("Height maps were left out; use normal maps instead.");
+    let normal = match normal {
+        Some(image) if !is_normal_map(&image)? => {
+            draft.note("Height maps were left out. Use normal maps instead.");
+            None
         }
-        usable
-    });
+        image => image,
+    };
     let unit = |v: f32| v.clamp(0.0, 1.0);
     let has = |image: &Option<File>| image.is_some();
     let opacity = unit(from.opacity.unwrap_or(1.0));
@@ -169,6 +173,7 @@ pub(super) fn add(draft: &mut Draft<'static>, from: &Description, source: &Sourc
     };
     let material = Material {
         standard,
+        finish: Default::default(),
         color: color.map(|image| texture(Texture::Color { image, alpha })),
         surface: (has(&roughness) || has(&metallic)).then(|| {
             texture(Texture::Surface {
@@ -187,7 +192,7 @@ pub(super) fn add(draft: &mut Draft<'static>, from: &Description, source: &Sourc
         clamped: false,
     };
     draft.materials.push(material);
-    draft.materials.len() - 1
+    Ok(draft.materials.len() - 1)
 }
 
 #[cfg(test)]
@@ -212,13 +217,13 @@ mod tests {
               bump height.png\nmap_Ke /tmp/glow.png\n",
         );
         let mut draft = Draft::default();
-        let wood = add(&mut draft, library.get("wood 1").unwrap(), &source);
+        let wood = add(&mut draft, library.get("wood 1").unwrap(), &source).unwrap();
         let wood = draft.materials[wood].clone();
         assert_eq!(wood.standard.base_color, Color::linear_rgb(1.0, 1.0, 1.0));
         assert_eq!(wood.standard.perceptual_roughness, 0.5);
         assert!(wood.color.is_some() && wood.normal.is_some());
         assert!(draft.notes.is_empty(), "{:?}", draft.notes);
-        let glass = add(&mut draft, library.get("glass").unwrap(), &source);
+        let glass = add(&mut draft, library.get("glass").unwrap(), &source).unwrap();
         let glass = &draft.materials[glass];
         assert_eq!(
             glass.standard.base_color,

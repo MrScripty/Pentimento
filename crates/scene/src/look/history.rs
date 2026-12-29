@@ -8,7 +8,7 @@ use crate::object_material::OwnMaterial;
 use bevy::ecs::entity_disabling::Disabled;
 use bevy::light::RectLight;
 use bevy::prelude::*;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 const MOST_STEPS: usize = 100;
 /// Geometry and paint that steps may hold together. The last one stays in any case.
@@ -20,10 +20,18 @@ const TOGETHER: Duration = Duration::from_millis(800);
 pub(crate) enum Change {
     /// Objects that appeared or went. One that went is kept, but takes no part in
     /// the scene.
-    Presence(Vec<Entity>),
+    Presence {
+        entities: Vec<Entity>,
+        /// The former selection for edits that take over the selection.
+        /// A ground plane or a background import leaves it alone.
+        selection: Option<Vec<Entity>>,
+    },
     Moved(Vec<(Entity, Transform)>),
+    #[cfg(feature = "mesh_editing")]
+    Renamed(Entity, Option<Name>),
     Light(Entity, SceneLight, Name),
     Material(Entity, Box<OwnMaterial>),
+    Timeline(Box<crate::animation::timeline::Change>),
     Shown(Vec<(Entity, Visibility)>),
     #[cfg(feature = "mesh_painting")]
     PaintedHeight(Entity, Option<crate::painted_height::PaintedHeight>),
@@ -33,14 +41,17 @@ pub(crate) enum Change {
 }
 
 /// What a step is about. Quick changes of the same thing are one step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Subject {
     Light(u32),
     Material(Entity),
+    Seek(Vec<Entity>),
     #[cfg(feature = "mesh_painting")]
     PaintedHeight(Entity),
     Surroundings,
     View,
+    Render,
+    Bounce,
     Medium,
     Sky,
     Shading,
@@ -56,7 +67,7 @@ struct Step {
 impl Step {
     fn entities(&self) -> &[Entity] {
         match &self.change {
-            Change::Presence(entities) => entities,
+            Change::Presence { entities, .. } => entities,
             _ => &[],
         }
     }
@@ -64,6 +75,7 @@ impl Step {
         match &self.change {
             #[cfg(all(feature = "mesh_painting", feature = "sculpting"))]
             Change::BakedHeight(baked) => baked.bytes(),
+            Change::Timeline(change) => change.bytes(),
             _ => 0,
         }
     }
@@ -118,8 +130,15 @@ pub(crate) fn record(world: &mut World, subject: Subject, change: Change) {
 }
 
 /// Remember objects that were added to the scene.
-pub(crate) fn added(world: &mut World, entities: Vec<Entity>) {
-    record(world, Subject::Once, Change::Presence(entities));
+pub(crate) fn added(world: &mut World, entities: Vec<Entity>, selection: Option<Vec<Entity>>) {
+    record(
+        world,
+        Subject::Once,
+        Change::Presence {
+            entities,
+            selection,
+        },
+    );
 }
 
 /// Drop objects that no step can bring back any more.
@@ -152,10 +171,21 @@ pub(crate) fn remove(world: &mut World, entities: Vec<Entity>) {
     if entities.is_empty() {
         return;
     }
+    let selected = crate::selection::take(world);
     for entity in &entities {
         show(world, *entity, false);
     }
-    record(world, Subject::Once, Change::Presence(entities));
+    for &entity in &selected {
+        crate::selection::add(world, entity);
+    }
+    record(
+        world,
+        Subject::Once,
+        Change::Presence {
+            entities,
+            selection: Some(selected),
+        },
+    );
 }
 
 /// What an object that is not in the scene was drawn with. Without these components
@@ -168,7 +198,6 @@ fn show(world: &mut World, entity: Entity, present: bool) {
         return;
     }
     if !present {
-        crate::selection::deselect(world, entity);
         let mut entity = world.entity_mut(entity);
         let mesh = entity.take::<Mesh3d>();
         entity
@@ -191,7 +220,6 @@ fn show(world: &mut World, entity: Entity, present: bool) {
         // Its light source is made anew.
         light.set_changed();
     }
-    crate::selection::add(world, entity);
 }
 
 pub(crate) fn undo(world: &mut World) -> bool {
@@ -214,6 +242,7 @@ fn step(world: &mut World, forward: bool) -> bool {
     let Some(mut step) = taken else {
         return false;
     };
+    crate::animation::timeline::pause(world);
     if !exchange(world, &mut step.change) {
         // It was refused for good. The steps before it still work.
         return true;
@@ -249,15 +278,32 @@ pub(crate) fn bake_is_next(world: &World, object: Entity, forward: bool) -> bool
 /// more.
 fn exchange(world: &mut World, change: &mut Change) -> bool {
     match change {
-        Change::Presence(entities) => {
-            let appearing = entities.iter().any(|e| world.get::<Disabled>(*e).is_some());
-            if appearing {
-                crate::selection::clear(world);
+        Change::Presence {
+            entities,
+            selection,
+        } => {
+            let mut selected = crate::selection::take(world);
+            if let Some(previous) = selection {
+                std::mem::swap(previous, &mut selected);
             }
-            for entity in entities.iter() {
-                let present = world.get::<Disabled>(*entity).is_some();
-                show(world, *entity, present);
+            for &entity in entities.iter() {
+                let present = world.get::<Disabled>(entity).is_some();
+                show(world, entity, present);
             }
+            for entity in selected {
+                crate::selection::add(world, entity);
+            }
+        }
+        #[cfg(feature = "mesh_editing")]
+        Change::Renamed(entity, name) => {
+            let Ok(mut object) = world.get_entity_mut(*entity) else {
+                return false;
+            };
+            let current = object.take::<Name>();
+            if let Some(former) = name.take() {
+                object.insert(former);
+            }
+            *name = current;
         }
         Change::Moved(places) => {
             for (entity, place) in places {
@@ -279,6 +325,12 @@ fn exchange(world: &mut World, change: &mut Change) -> bool {
             }
             if let Some(mut now) = world.get_mut::<Name>(*entity) {
                 std::mem::swap(&mut *now, name);
+            }
+        }
+        Change::Timeline(change) => {
+            if let Err(message) = change.exchange(world) {
+                super::tell(world, message);
+                return false;
             }
         }
         Change::Material(entity, material) => {

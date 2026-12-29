@@ -23,9 +23,13 @@ pub(super) fn look() -> LookState {
         panorama: None,
         ground: true,
         view: ViewSettings::default(),
+        render: Default::default(),
+        bounce: Default::default(),
+        bounce_status: Default::default(),
         sky: LightingSettings::default(),
         ambient_occlusion: AmbientOcclusionSettings::default(),
         material: Some(SelectedMaterial {
+            owner: Some("22".into()),
             name: "Chair".into(),
             material: ObjectMaterial {
                 color: [0.7; 3],
@@ -113,12 +117,14 @@ fn a_material_is_made_of_nodes_below_the_object() {
     h.materials();
     let sent = asked(h.choose("Make it of nodes", "Skin and wax"));
     let LookCommand::SetSurface {
+        owner: Some(owner),
         graph: Some(graph),
         edit: 1,
     } = sent
     else {
         panic!("{sent:?}");
     };
+    assert_eq!(owner, "22");
     assert_eq!(graph["nodes"][1]["kind"], "SkinSurface");
     assert!(
         !h.has("Nodes and links"),
@@ -142,6 +148,7 @@ fn a_material_is_made_of_nodes_below_the_object() {
     assert_eq!(
         asked(h.click("Remove the nodes")),
         LookCommand::SetSurface {
+            owner: Some("22".into()),
             graph: None,
             edit: 2
         }
@@ -175,8 +182,8 @@ fn a_color_is_mixed_beside_its_field() {
     }
     h.press(field.center());
     h.frame(vec![]);
-    match asked(h.enter("#ff0000")) {
-        LookCommand::SetMaterial(new) => assert_eq!(new.color, [1.0, 0.0, 0.0]),
+    match asked(h.enter("#4080c0")) {
+        LookCommand::SetMaterial(new) => assert_eq!(new.color, [64., 128., 192.].map(|v| v / 255.)),
         other => panic!("{other:?}"),
     }
 }

@@ -75,8 +75,13 @@ pub struct PaintingPipeline {
 impl PaintingPipeline {
     /// Create a new painting pipeline with the given surface dimensions
     pub fn new(width: u32, height: u32) -> Self {
+        Self::from_layers(LayerStack::new(width, height))
+    }
+
+    /// Start editing existing artwork with a fresh stroke log and undo history.
+    pub fn from_layers(layers: LayerStack) -> Self {
         Self {
-            layers: LayerStack::new(width, height),
+            layers,
             brush: BrushEngine::with_default_preset(),
             recorder: None,
             log: StrokeLog::new(),
@@ -244,12 +249,12 @@ mod tests {
     #[test]
     fn history_retains_owner_and_refuses_removed_layer_without_popping_cursor() {
         let mut p = PaintingPipeline::new(130, 130);
-        let owner = p.layers.add_layer("owner".into());
+        let owner = p.layers.add_layer("owner".into()).unwrap();
         p.layers.set_active(owner);
         p.begin_stroke(7, 1, 0);
         p.stroke_to(129., 129., 1.);
         p.end_stroke();
-        let other = p.layers.add_layer("other".into());
+        let other = p.layers.add_layer("other".into()).unwrap();
         p.layers.set_active(other);
         assert!(p.undo());
         assert!(p.redo());
@@ -359,7 +364,7 @@ mod tests {
             "undo must wait for finish or cancellation"
         );
         assert_eq!(pipeline.undo_count(), 1);
-        let other = pipeline.layers.add_layer("Other".into());
+        let other = pipeline.layers.add_layer("Other".into()).unwrap();
         pipeline.layers.set_active(other);
         pipeline.cancel_stroke();
         pipeline.take_dirty_tiles();

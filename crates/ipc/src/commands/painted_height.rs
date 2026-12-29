@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// What becomes of the height painted on an object.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PaintedHeightView {
     /// Not at all.
@@ -16,7 +17,9 @@ pub enum PaintedHeightView {
 }
 
 /// Belongs to one object, is saved with it, and can be undone in object mode.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct PaintedHeightSettings {
     pub view: PaintedHeightView,
     /// Shown height for each unit of the painted one. 1 is the true height, and below

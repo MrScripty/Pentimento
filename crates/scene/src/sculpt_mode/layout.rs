@@ -162,9 +162,35 @@ pub(super) fn lay_out(
     Ok(Some((mesh, carried)))
 }
 
+/// The same correspondence used by the editor, without its display caches
+/// or interactive history. A surface with no previous coordinates still needs
+/// a usable atlas when an agent paints it after a rebuild.
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub(crate) fn rebuild_layout(
+    before: &ChunkedMesh,
+    after: &ChunkedMesh,
+    size: (u32, u32),
+) -> Result<(ChunkedMesh, Option<Vec<Vec2>>), String> {
+    let layout = before
+        .uv_layout
+        .checked_add(1)
+        .ok_or("No texture layout identifiers remain")?;
+    if let Some((mesh, carried)) = lay_out(before, after, size, layout)? {
+        return Ok((mesh, Some(carried.places)));
+    }
+    let mut surface = after.surface();
+    surface.uvs = coordinates(surface.clone(), size)
+        .ok_or("The rebuilt mesh could not be unwrapped at this texture size")?;
+    let mut mesh = surface
+        .into_chunks(after.config.clone())
+        .map_err(|e| e.to_string())?;
+    mesh.uv_layout = layout;
+    Ok((mesh, None))
+}
+
 /// Give a sculpted object with detail levels or four-sided faces new texture
 /// coordinates without losing those. All levels share them, so that paint stays in
-/// place whichever is shown. `None` if the object has neither.
+/// place whichever is shown. Return `None` for a non-sculpted mesh.
 pub(crate) fn lay_out_levels(
     world: &mut World,
     entity: Entity,
@@ -177,16 +203,15 @@ pub(crate) fn lay_out_levels(
         Some(lowest) => {
             coordinates(lowest, size).and_then(|uvs| mesh.with_uvs_by_lowest_level(uvs))
         }
-        None if mesh.quad_count() > 0 => {
+        None => {
             let mut surface = mesh.surface();
             coordinates(surface.clone(), size).and_then(|uvs| {
                 surface.uvs = uvs;
                 let mut laid_out = surface.into_chunks(mesh.config.clone()).ok()?;
-                laid_out.uv_layout = mesh.uv_layout.wrapping_add(1);
+                laid_out.uv_layout = mesh.uv_layout.checked_add(1)?;
                 Some(laid_out)
             })
         }
-        None => return None,
     };
     let Some(mesh) = laid_out else {
         let message = "This object's geometry is too fragmented to unwrap for painting.";
@@ -216,6 +241,14 @@ pub(crate) fn finer_height(
         .and_then(|mesh| world.resource::<Assets<Mesh>>().get(&mesh.0))
         .and_then(|asset| world.get::<SculptSurface>(entity)?.current(asset))
         .ok_or("The shape of this object changed since it was sculpted.")?;
+    level_height(mesh, atlas)
+}
+
+/// Bake the levels above the active mesh into a signed local height field.
+pub(crate) fn level_height(mesh: &ChunkedMesh, atlas: &SurfaceAtlas) -> Result<Vec<f32>, String> {
+    if mesh.level() + 1 >= mesh.level_count() {
+        return Err("Add levels in Sculpt, work on the fine ones, then show a lower one.".into());
+    }
     let fine = sculpting::levels::relief(mesh, mesh.level_count() - 1, mesh.level())
         .map_err(|e| e.to_string())?;
     let lower = &fine.lower;

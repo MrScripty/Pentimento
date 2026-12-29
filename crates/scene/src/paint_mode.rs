@@ -16,6 +16,7 @@ use bevy::window::{PrimaryWindow, WindowEvent};
 
 use crate::camera::MainCamera;
 use crate::canvas_plane::{ActiveCanvasPlane, CanvasPlane};
+use crate::frontend_input::brush::{BrushPointer, Sample};
 use crate::frontend_input::{FrontendInputBlockState, FrontendScenePointerInput};
 
 /// Resource tracking paint tool state
@@ -85,6 +86,8 @@ pub enum PaintEvent {
         world_pos: Vec3,
         /// UV position on the plane (0-1 range)
         uv_pos: Vec2,
+        /// First dab pressure in 0..=1. A mouse uses 1.
+        pressure: f32,
         /// Unique stroke ID
         stroke_id: u64,
         /// Space ID (plane_id)
@@ -225,7 +228,7 @@ fn collect_paint_input(
     mouse_button: Res<ButtonInput<MouseButton>>,
     windows: Query<(Entity, &Window), With<PrimaryWindow>>,
     mut window_events: MessageReader<WindowEvent>,
-    mut last_cursor: Local<(Option<Vec2>, u64)>,
+    mut memory: Local<(BrushPointer, u64)>,
     project: Option<Res<crate::project::ProjectState>>,
     camera_query: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     plane_query: Query<(&GlobalTransform, &CanvasPlane)>,
@@ -247,9 +250,10 @@ fn collect_paint_input(
 ) {
     let (input_blocks, scene_input, keyboard, native_owner, mut segment, keys) = frontend;
     let generation = project.as_ref().map_or(0, |p| p.generation);
-    if last_cursor.1 != generation {
-        *last_cursor = (None, generation);
+    if memory.1 != generation {
+        *memory = (BrushPointer::default(), generation);
     }
+    let brush = &mut memory.0;
     let Ok((window_entity, window)) = windows.single() else {
         window_events.clear();
         return;
@@ -286,25 +290,16 @@ fn collect_paint_input(
         || mouse_button.pressed(MouseButton::Left),
         |segment| segment.left_down,
     );
-    let mut cursor = segment
-        .as_ref()
-        .map_or(last_cursor.0, |segment| segment.cursor);
-    if segment.is_some() {
-        last_cursor.0 = cursor;
-    }
-    let mut has_movement = false;
-    for event in &batch {
-        if let WindowEvent::CursorMoved(event) = event {
-            if event.window == window_entity {
-                last_cursor.0 = Some(event.position);
-                has_movement = true;
-            }
+    if !brush.contact() {
+        if let Some(segment) = segment.as_ref() {
+            brush.cursor = segment.cursor;
+        } else if brush.cursor.is_none()
+            && !batch.iter().any(
+                |event| matches!(event, WindowEvent::CursorMoved(e) if e.window == window_entity),
+            )
+        {
+            brush.cursor = window.cursor_position();
         }
-    }
-    if cursor.is_none() && !has_movement {
-        cursor = segment
-            .as_ref()
-            .map_or_else(|| window.cursor_position(), |segment| segment.cursor);
     }
     // Window holds the final batch focus. An ordered focus transition lets us
     // finish earlier valid input before processing the loss itself.
@@ -321,8 +316,8 @@ fn collect_paint_input(
         if paint_mode.current_stroke.take().is_some() {
             paint_events.write(PaintEvent::StrokeEnd);
         }
+        *brush = BrushPointer::default();
         if !focused {
-            last_cursor.0 = None;
             paint_mode.sample_color = false;
             paint_mode.sample_press_owned = false;
         }
@@ -330,7 +325,10 @@ fn collect_paint_input(
     }
     if !paint_mode.active || paint_mode.target != pentimento_ipc::PaintTarget::Canvas {
         paint_mode.sample_color = false;
-        if !left_down {
+        for event in &batch {
+            brush.read(event, window_entity);
+        }
+        if !left_down && !brush.contact() {
             paint_mode.sample_press_owned = false;
         }
         return;
@@ -370,116 +368,134 @@ fn collect_paint_input(
                 redo: action.redo,
             });
         }
-        match event {
-            WindowEvent::CursorMoved(event) if event.window == window_entity => {
-                cursor = (!focus_lost).then_some(event.position);
-                last_cursor.0 = cursor;
-                let brush = if paint_mode.current_stroke.is_some() {
-                    paint_mode.tools.steady(event.position)
+        match brush.read(&event, window_entity) {
+            Some(Sample::Move(position, pressure)) => {
+                if focus_lost {
+                    brush.cursor = None;
+                    continue;
+                }
+                let point = if paint_mode.current_stroke.is_some() {
+                    paint_mode.tools.steady(position)
                 } else {
-                    event.position
+                    position
                 };
-                if let Some(state) = paint_mode.current_stroke.as_mut() {
-                    if let Some((world_pos, uv_pos)) = hit(brush) {
-                        emit_move(state, world_pos, uv_pos, current_time, &mut paint_events);
-                        moved = true;
-                    }
+                if let Some(state) = paint_mode.current_stroke.as_mut()
+                    && let Some((world_pos, uv_pos)) = hit(point)
+                {
+                    emit_move(
+                        state,
+                        world_pos,
+                        uv_pos,
+                        pressure,
+                        current_time,
+                        &mut paint_events,
+                    );
+                    moved = true;
                 }
             }
-            WindowEvent::MouseButtonInput(event)
-                if event.window == window_entity && event.button == MouseButton::Left =>
-            {
-                if event.state == bevy::input::ButtonState::Pressed {
-                    if !focus_lost
-                        && paint_mode.current_stroke.is_none()
-                        && !paint_mode.sample_press_owned
-                    {
-                        if paint_mode.sample_color {
-                            paint_mode.sample_press_owned = true;
-                            if let Some((_, uv_pos)) = cursor.and_then(hit) {
-                                if painting.sample_brush_color(
-                                    canvas_plane,
-                                    uv_pos,
-                                    paint_mode.sample_source,
-                                ) {
-                                    paint_mode.sample_color = false;
-                                } else {
-                                    outbound.send(pentimento_ipc::BevyToUi::Error {
+            Some(Sample::Press(cursor, pressure)) => {
+                if !focus_lost
+                    && paint_mode.current_stroke.is_none()
+                    && !paint_mode.sample_press_owned
+                {
+                    if paint_mode.sample_color {
+                        paint_mode.sample_press_owned = true;
+                        if let Some((_, uv_pos)) = cursor.and_then(hit) {
+                            if painting.sample_brush_color(
+                                canvas_plane,
+                                uv_pos,
+                                paint_mode.sample_source,
+                            ) {
+                                paint_mode.sample_color = false;
+                            } else {
+                                outbound.send(pentimento_ipc::BevyToUi::Error {
                                         code: "color_sample_rejected".into(),
                                         message: "No painted color at this source pixel. Choose another pixel or cancel sampling.".into(),
                                     });
-                                }
                             }
-                            continue;
                         }
-                        if let Some((world_pos, uv_pos)) = cursor.and_then(hit) {
-                            if let Some(keys) = &keys {
-                                paint_mode.tools.hold_keys(keys);
-                            }
-                            paint_mode.tools.trail = cursor;
-                            let stroke_id = stroke_id_gen.next();
-                            let space_id = canvas_plane.plane_id;
-                            paint_mode.current_stroke = Some(StrokeState {
-                                stroke_id,
-                                space_id,
-                                start_time: (current_time * 1000.) as u64,
-                                last_world_pos: Some(world_pos),
-                                last_time: current_time,
-                            });
-                            paint_events.write(PaintEvent::StrokeStart {
-                                plane_entity,
-                                world_pos,
-                                uv_pos,
-                                stroke_id,
-                                space_id,
-                            });
-                            began = true;
-                            info!(
-                                "Stroke started: id={}, pos={:?}, uv={:?}",
-                                stroke_id, world_pos, uv_pos
-                            );
-                        }
+                        continue;
                     }
-                } else {
-                    paint_mode.sample_press_owned = false;
-                    if paint_mode.current_stroke.take().is_some() {
-                        paint_events.write(PaintEvent::StrokeEnd);
-                        info!("Stroke ended");
+                    if let Some((world_pos, uv_pos)) = cursor.and_then(hit) {
+                        if let Some(keys) = &keys {
+                            paint_mode.tools.hold_keys(keys);
+                        }
+                        paint_mode.tools.trail = cursor;
+                        let stroke_id = stroke_id_gen.next();
+                        let space_id = canvas_plane.plane_id;
+                        paint_mode.current_stroke = Some(StrokeState {
+                            stroke_id,
+                            space_id,
+                            start_time: (current_time * 1000.) as u64,
+                            last_world_pos: Some(world_pos),
+                            last_time: current_time,
+                        });
+                        paint_events.write(PaintEvent::StrokeStart {
+                            plane_entity,
+                            world_pos,
+                            uv_pos,
+                            pressure,
+                            stroke_id,
+                            space_id,
+                        });
+                        began = true;
+                        info!(
+                            "Stroke started: id={}, pos={:?}, uv={:?}",
+                            stroke_id, world_pos, uv_pos
+                        );
                     }
                 }
             }
-            WindowEvent::WindowFocused(event) if event.window == window_entity => {
-                focus_lost = !event.focused;
-                if focus_lost {
-                    paint_mode.sample_color = false;
-                    paint_mode.sample_press_owned = false;
-                    if paint_mode.current_stroke.take().is_some() {
-                        paint_events.write(PaintEvent::StrokeEnd);
-                    }
-                    cursor = None;
-                    last_cursor.0 = None;
+            Some(Sample::Release) => {
+                paint_mode.sample_press_owned = false;
+                if paint_mode.current_stroke.take().is_some() {
+                    paint_events.write(PaintEvent::StrokeEnd);
+                    info!("Stroke ended");
                 }
             }
-            WindowEvent::KeyboardInput(event)
-                if event.window == window_entity
-                    && event.key_code == KeyCode::Escape
-                    && event.state.is_pressed()
-                    && !focus_lost
-                    && (segment.is_some() || !input_blocks.blocks_keyboard()) =>
-            {
-                paint_mode.sample_color = false;
+            Some(Sample::Cancel) => {
+                paint_mode.sample_press_owned = false;
                 if paint_mode.current_stroke.take().is_some() {
                     paint_events.write(PaintEvent::StrokeCancel);
-                    info!("Stroke cancelled");
                 }
             }
-            _ => {}
+            Some(Sample::FocusLost) => {
+                focus_lost = true;
+                paint_mode.sample_color = false;
+                paint_mode.sample_press_owned = false;
+                if paint_mode.current_stroke.take().is_some() {
+                    paint_events.write(PaintEvent::StrokeEnd);
+                }
+            }
+            None => match event {
+                WindowEvent::WindowFocused(event) if event.window == window_entity => {
+                    focus_lost = !event.focused;
+                }
+                WindowEvent::KeyboardInput(event)
+                    if event.window == window_entity
+                        && event.key_code == KeyCode::Escape
+                        && event.state.is_pressed()
+                        && !focus_lost
+                        && (segment.is_some() || !input_blocks.blocks_keyboard()) =>
+                {
+                    paint_mode.sample_color = false;
+                    if paint_mode.current_stroke.take().is_some() {
+                        paint_events.write(PaintEvent::StrokeCancel);
+                        info!("Stroke cancelled");
+                    }
+                }
+                _ => {}
+            },
         }
     }
     if let Some(segment) = segment.as_mut() {
         segment.sampled |= began || moved;
     }
     if segment.as_ref().is_some_and(|segment| !segment.finish) {
+        return;
+    }
+    // A held pen has no left mouse button and no idle full-pressure dabs.
+    if brush.contact() {
         return;
     }
     if !left_down {
@@ -490,8 +506,15 @@ fn collect_paint_input(
         }
     } else if !began && !moved && !segment.as_ref().is_some_and(|segment| segment.sampled) {
         if let Some(state) = paint_mode.current_stroke.as_mut() {
-            if let Some((world_pos, uv_pos)) = cursor.and_then(hit) {
-                emit_move(state, world_pos, uv_pos, current_time, &mut paint_events);
+            if let Some((world_pos, uv_pos)) = brush.cursor.and_then(hit) {
+                emit_move(
+                    state,
+                    world_pos,
+                    uv_pos,
+                    1.,
+                    current_time,
+                    &mut paint_events,
+                );
             }
         }
     }
@@ -501,6 +524,7 @@ fn emit_move(
     state: &mut StrokeState,
     world_pos: Vec3,
     uv_pos: Vec2,
+    pressure: f32,
     current_time: f64,
     events: &mut MessageWriter<PaintEvent>,
 ) {
@@ -514,7 +538,7 @@ fn emit_move(
     events.write(PaintEvent::StrokeMove {
         world_pos,
         uv_pos,
-        pressure: 1.,
+        pressure,
         speed,
     });
 }

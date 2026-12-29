@@ -122,6 +122,12 @@ fn menus_of_the_bar_send_what_they_say() {
         ))]
     ));
     assert!(matches!(
+        h.choose("Edit", "Make editable copy")[..],
+        [UiToBevy::LookCommand(LookCommand::Object(
+            SceneObjectCommand::EditableCopy
+        ))]
+    ));
+    assert!(matches!(
         h.choose("Edit", "Undo")[..],
         [UiToBevy::LookCommand(LookCommand::Object(
             SceneObjectCommand::Undo
@@ -202,9 +208,17 @@ fn typing_keeps_the_keyboard_and_leaving_gives_it_back() {
     );
     h.frame(vec![]);
     assert!(h.ctx.egui_wants_keyboard_input());
+    assert!(
+        h.key(egui::Key::Period).is_empty(),
+        "decimal belongs to the radius"
+    );
     h.key(egui::Key::Escape);
     h.frame(vec![]);
     assert!(!h.ctx.egui_wants_keyboard_input());
+    assert!(matches!(
+        h.key(egui::Key::Period)[..],
+        [UiToBevy::CameraCommand(CameraCommand::Frame)]
+    ));
 }
 
 #[test]
@@ -425,4 +439,61 @@ fn every_control_has_a_name() {
         mode: EditMode::MeshEdit,
     });
     check(&mut h, "mesh");
+}
+
+#[test]
+fn a_quick_click_hits_the_button_before_returning_to_the_artwork() {
+    let mut h = Harness::new();
+    h.tell(BevyToUi::DepthViewState {
+        available: true,
+        enabled: true,
+        reason: None,
+    });
+    h.settle();
+    let button = h.control("Toggle depth view").rect.center();
+    let scene = h.size.to_pos2() * 0.5;
+    h.frame(vec![egui::Event::PointerMoved(button)]);
+    let down = h.button(button, egui::PointerButton::Primary, true);
+    let up = h.button(button, egui::PointerButton::Primary, false);
+    let clicked = h.frame(vec![down, up, egui::Event::PointerMoved(scene)]);
+    assert!(
+        matches!(clicked[..], [UiToBevy::SetDepthView { enabled: false }]),
+        "{clicked:?}"
+    );
+    assert!(h.frame(vec![]).is_empty());
+    assert_eq!(h.ctx.pointer_hover_pos(), Some(scene));
+}
+
+#[test]
+fn two_fast_clicks_keep_their_targets_and_focus_loss_discards_queued_actions() {
+    for blur in [false, true] {
+        let mut h = Harness::new();
+        h.tell(BevyToUi::DepthViewState {
+            available: true,
+            enabled: false,
+            reason: None,
+        });
+        h.settle();
+        let mut events = Vec::new();
+        for name in ["Toggle depth view", "Reset Camera"] {
+            let target = h.control(name).rect.center();
+            events.push(egui::Event::PointerMoved(target));
+            events.push(h.button(target, egui::PointerButton::Primary, true));
+            events.push(h.button(target, egui::PointerButton::Primary, false));
+        }
+        assert!(matches!(
+            h.frame(events)[..],
+            [UiToBevy::SetDepthView { enabled: true }]
+        ));
+        if blur {
+            assert!(h.frame(vec![egui::Event::WindowFocused(false)]).is_empty());
+            assert!(h.frame(vec![egui::Event::WindowFocused(true)]).is_empty());
+        } else {
+            assert!(matches!(
+                h.frame(vec![])[..],
+                [UiToBevy::CameraCommand(CameraCommand::Reset)]
+            ));
+        }
+        assert!(h.frame(vec![]).is_empty());
+    }
 }

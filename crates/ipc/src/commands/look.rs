@@ -5,6 +5,7 @@ use crate::types::{AmbientOcclusionSettings, LightingSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LightKind {
     Point,
@@ -15,6 +16,7 @@ pub enum LightKind {
 }
 
 /// A light that the user placed. Its place and direction belong to the scene.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LightSettings {
     pub kind: LightKind,
@@ -61,6 +63,7 @@ impl LightSettings {
 }
 
 /// What lights the scene from all around.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SurroundingsKind {
     /// The sun and the air.
@@ -75,6 +78,7 @@ pub enum SurroundingsKind {
     Rim,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Surroundings {
     pub kind: SurroundingsKind,
@@ -103,6 +107,7 @@ impl Default for Surroundings {
 }
 
 /// How bright light is brought to the range of a screen.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ToneMapping {
     #[default]
@@ -116,6 +121,7 @@ pub enum ToneMapping {
     None,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewSettings {
     /// Exposure value at ISO 100. A higher one makes a darker picture.
@@ -147,7 +153,9 @@ impl Default for ViewSettings {
 }
 
 /// An object's own material. Paint covers it without changing it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObjectMaterial {
     /// Multiplies the texture, as sRGB.
     pub color: [f32; 3],
@@ -173,6 +181,125 @@ pub struct Turntable {
     pub seconds: f32,
 }
 
+/// Quality of the live diffuse lighting grid. Resolution is the number
+/// of samples on its longest side. Other sides follow the scene bounds.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BounceSettings {
+    pub enabled: bool,
+    pub resolution: u32,
+    pub rays: u32,
+    pub strength: f32,
+    pub seed: u32,
+}
+
+/// A single control is applied against the current document. A second
+/// control may have changed since the host received its last snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BounceChange {
+    Enabled(bool),
+    Resolution(u32),
+    Rays(u32),
+    Strength(f32),
+    Seed(u32),
+}
+
+impl BounceChange {
+    pub fn apply(self, mut value: BounceSettings) -> BounceSettings {
+        match self {
+            Self::Enabled(on) => value.enabled = on,
+            Self::Resolution(n) => value.resolution = n,
+            Self::Rays(n) => value.rays = n,
+            Self::Strength(s) => value.strength = s,
+            Self::Seed(n) => value.seed = n,
+        }
+        value
+    }
+}
+
+impl Default for BounceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            resolution: 16,
+            rays: 64,
+            strength: 1.,
+            seed: 1,
+        }
+    }
+}
+
+impl BounceSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.resolution < 2 || self.rays < 6 || !self.strength.is_finite() || self.strength < 0.
+        {
+            return Err("Use at least two light probes per side, six rays and a nonnegative bounce strength".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BounceStatus {
+    #[default]
+    Off,
+    Baking,
+    Ready,
+    Unavailable,
+    Failed,
+}
+
+/// The viewport uses the graphics card. The offline renderer integrates
+/// camera paths on the CPU, including reflections and indirect light.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Renderer {
+    #[default]
+    Viewport,
+    PathTracer,
+}
+
+/// Reusable output settings. Position, lens and exposure come from the camera.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenderProfile {
+    pub renderer: Renderer,
+    pub width: u32,
+    pub height: u32,
+    pub transparent: bool,
+    /// Independent paths per pixel.
+    pub samples: u32,
+    /// Maximum additional surface interactions after the camera ray.
+    pub bounces: u32,
+    pub seed: u32,
+}
+
+impl Default for RenderProfile {
+    fn default() -> Self {
+        Self {
+            renderer: Renderer::Viewport,
+            width: 1920,
+            height: 1080,
+            transparent: false,
+            samples: 8,
+            bounces: 3,
+            seed: 1,
+        }
+    }
+}
+
+impl RenderProfile {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.samples == 0 {
+            return Err("Width, height and samples per pixel must be positive".into());
+        }
+        Ok(())
+    }
+}
+
 /// A picture of the present view. A path that ends in .exr gets linear light in half
 /// floats, before the tone curve, and one in .png what is seen. It ends with a `ProjectOperationFinished` for
 /// `Render`.
@@ -193,6 +320,7 @@ pub struct PictureRequest {
 pub enum SceneObjectCommand {
     Delete,
     Duplicate,
+    EditableCopy,
     Undo,
     Redo,
 }
@@ -227,6 +355,9 @@ pub enum LookCommand {
         visible: bool,
     },
     SetView(ViewSettings),
+    SetRender(RenderProfile),
+    SetBounce(BounceSettings),
+    AdjustBounce(BounceChange),
     /// Take the distance of the next click in the scene as focus.
     PickFocus {
         active: bool,
@@ -241,6 +372,9 @@ pub enum LookCommand {
     /// Without a graph it keeps the values that it has. `edit` counts up with every
     /// change of the sender and comes back in [`SurfaceState`].
     SetSurface {
+        /// Opaque handle from SelectedMaterial. Old senders may omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
         graph: Option<Value>,
         edit: u32,
     },
@@ -272,6 +406,10 @@ pub struct SceneLightInfo {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectedMaterial {
+    /// Stable for this object's lifetime in this editor, including renames.
+    /// This is a session handle, distinct from a project's durable object ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub name: String,
     pub material: ObjectMaterial,
     /// The nodes that decide about colour, roughness, metalness and reflections, and
@@ -297,6 +435,12 @@ pub struct LookState {
     pub panorama: Option<String>,
     pub ground: bool,
     pub view: ViewSettings,
+    #[serde(default)]
+    pub render: RenderProfile,
+    #[serde(default)]
+    pub bounce: BounceSettings,
+    #[serde(default)]
+    pub bounce_status: BounceStatus,
     pub sky: LightingSettings,
     pub ambient_occlusion: AmbientOcclusionSettings,
     /// Material of the selected object, if there is exactly one.

@@ -10,7 +10,7 @@ use crate::{
 };
 use pentimento_frontend_core::numbers::{Range, grouped};
 use pentimento_ipc::{
-    SculptAxis, SculptBrushSettings, SculptCommand, SculptDetail, SculptMeshInfo, SculptOperation,
+    SculptBrushSettings, SculptCommand, SculptDetail, SculptMeshInfo, SculptOperation,
     SculptRebuild,
 };
 
@@ -21,14 +21,7 @@ enum Detail {
     Constant,
 }
 
-const SIDES: [((SculptAxis, bool), &str); 6] = [
-    ((SculptAxis::X, true), "Copy X+ side over"),
-    ((SculptAxis::X, false), "Copy X− side over"),
-    ((SculptAxis::Y, true), "Copy Y+ side over"),
-    ((SculptAxis::Y, false), "Copy Y− side over"),
-    ((SculptAxis::Z, true), "Copy Z+ side over"),
-    ((SculptAxis::Z, false), "Copy Z− side over"),
-];
+use pentimento_frontend_core::sculpt::SIDES;
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -179,19 +172,19 @@ fn reduce(ui: &mut Ui, sculpt: &mut Sculpt, mesh: Option<&SculptMeshInfo>, asks:
         sculpt.keep = asked.map_or(sculpt.keep, |v| v / 100.0);
         reduce
     };
-    let ratio = sculpt.keep;
-    let deviation = goal.by_distance.then_some(goal.distance / 100.0);
-    if reduce {
+    let rebuild = sculpt.reduction(has_quads);
+    if reduce
+        && let SculptRebuild::Reduce {
+            ratio,
+            quads,
+            deviation,
+        } = rebuild
+    {
         asks.sculpt_operation(SculptOperation::Decimate {
             ratio,
             quads,
             deviation,
         });
     }
-    let rebuild = SculptRebuild::Reduce {
-        ratio,
-        quads,
-        deviation,
-    };
     preview::show(ui, previewed, rebuild, &mut sculpt.tried[1], asks);
 }

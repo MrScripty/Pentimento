@@ -5,6 +5,8 @@
     import { connectDepthView, initialDepthViewState } from '$lib/depth-view';
     import type { DepthViewController } from '$lib/depth-view';
     import type { EditMode, MaterialProgress, SculptHistoryState } from '$lib/types';
+    import RecoveryDialog from './RecoveryDialog.svelte';
+    import { browserHost, newBrowserProject } from '$lib/browser-files';
     import { files } from '$lib/files.svelte';
     import { look, objectsWith } from '$lib/look.svelte';
     import ProjectDialog from './ProjectDialog.svelte';
@@ -36,6 +38,9 @@
             sculptHistory = message.data;
         } else if(message.type==='ProjectStateChanged'){
             files.project = message.data;
+        } else if (browserHost() && message.type === 'ProjectOperationFinished'
+                && message.data.operation === 'New' && message.data.success) {
+            newBrowserProject();
         } else if (message.type === 'MaterialProgress') {
             materials = message.data;
         }
@@ -95,7 +100,7 @@
             event.preventDefault();
             closeMenu();
         }
-        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat && !projectOperation) {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat && !projectOperation && !files.recovery) {
             const key = event.key.toLowerCase();
             const action = key === 's' ? (event.shiftKey ? 'save-as' : 'save') : key === 'o' && !event.shiftKey ? 'open' : null;
             if (action) {
@@ -113,6 +118,7 @@
             files.ask(action === 'new' ? 'New' : action === 'open' ? 'Open' : 'Save');
         }
         if (action === 'import') files.ask('Import');
+        if (action === 'import-source') files.ask('ImportAtSource');
         if (action === 'export-model') files.ask('Export');
         if ((action === 'undo' && canUndo) || (action === 'redo' && canRedo)) {
             const command = action === 'undo' ? 'Undo' : 'Redo';
@@ -122,6 +128,7 @@
             else objectsWith(command);
         }
         if (action === 'duplicate' && chosen) objectsWith('Duplicate');
+        if (action === 'editableCopy' && chosen) objectsWith('EditableCopy');
         if (action === 'delete' && chosen) objectsWith('Delete');
         if (action === 'picture') files.ask('Render');
         if (action === 'export') studio.exporting = true;
@@ -135,6 +142,13 @@
 <svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 {#if projectOperation}<ProjectDialog operation={projectOperation} {project} onclose={() => (files.operation = null)}/>{/if}
 
+{#if files.recovery}<RecoveryDialog onclose={() => files.recovery = false} />{/if}
+
+{#if files.notice}
+    <div role="alert" style="position:absolute;top:55px;left:12px;z-index:30;background:#24262c;color:white;padding:12px;pointer-events:auto">
+        {files.notice} <button type="button" onclick={() => files.notice = ''}>Dismiss</button>
+    </div>
+{/if}
 <header bind:this={toolbarElement} class="toolbar panel">
     <div class="toolbar-left">
         <h1 class="title">Pentimento</h1>
@@ -152,15 +166,17 @@
                 </button>
                 {#if openMenu === 'file'}
                     <div class="dropdown" role="menu" aria-label="File">
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('new')}>New Project</button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('open')}>Open...<kbd aria-hidden="true">Ctrl O</kbd></button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save')}>Save<kbd aria-hidden="true">Ctrl S</kbd></button>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!project.available||project.active} onclick={() => handleMenuAction('save-as')}>Save As...<kbd aria-hidden="true">Ctrl Shift S</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('new')}>New Project</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('open')}>Open...<kbd aria-hidden="true">Ctrl O</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('save')}>Save<kbd aria-hidden="true">Ctrl S</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('save-as')}>Save As...<kbd aria-hidden="true">Ctrl Shift S</kbd></button>
                         <div class="dropdown-divider"></div>
-                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('import')}>Import model...</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} title={browserHost() ? 'Select one model together with its materials, images and buffers' : undefined} onclick={() => handleMenuAction('import')}>Import model...</button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} title="Keep the file’s scale, origins and placement so parts of an assembly line up. Objects can overlap." onclick={() => handleMenuAction('import-source')}>Import at file coordinates...</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => handleMenuAction('export-model')}>Export model...</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={mode !== 'Paint'} onclick={() => handleMenuAction('export')}>Export images...</button>
                         {#if look.state}<button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready || look.state.busy} onclick={() => handleMenuAction('picture')}>Save picture...</button>{/if}
+                        {#if browserHost()}<button type="button" class="dropdown-item" role="menuitem" disabled={!files.ready} onclick={() => { closeMenu(); files.recovery = true; }}>Recover browser copy...</button>{/if}
                         {#if project.notice}<p class="project-notice" role="status">{project.notice}</p>{/if}
                     </div>
                 {/if}
@@ -182,6 +198,7 @@
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!canRedo} onclick={() => handleMenuAction('redo')}>Redo<kbd aria-hidden="true">Ctrl Shift Z</kbd></button>
                         <div class="dropdown-divider"></div>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('duplicate')}>Duplicate<kbd aria-hidden="true">Shift D</kbd></button>
+                        <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('editableCopy')}>Make editable copy</button>
                         <button type="button" class="dropdown-item" role="menuitem" disabled={!chosen} onclick={() => handleMenuAction('delete')}>Delete<kbd aria-hidden="true">Del</kbd></button>
                     </div>
                 {/if}
@@ -282,6 +299,9 @@
     }
 
     .toolbar {
+        background: #1e1e1e;
+        border: none;
+        backdrop-filter: none;
         position: fixed;
         top: 0;
         left: 0;
@@ -333,6 +353,12 @@
         font-size: 13px;
         cursor: pointer;
         transition: background 0.15s;
+    }
+
+    @media (max-width: 999px) {
+        .toolbar .title { display: none; }
+        .toolbar-left, .toolbar-right { gap: 5px; }
+        .nav-button { padding: 6px; }
     }
 
     .nav-button:hover,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod catalog;
+pub mod ramp;
 pub use catalog::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -76,8 +77,15 @@ fn is_yes(on: &bool) -> bool {
 }
 pub type MaskStack = Vec<MaskLayer>;
 
-fn free_id(used: impl Iterator<Item = u32>) -> u32 {
-    used.max().unwrap_or(0) + 1
+/// Keep ascending ids for ordinary edits. A graph from another editor may
+/// already contain u32::MAX, in which case unoccupied ids remain available.
+fn free_ids(used: impl Iterator<Item = u32> + Clone) -> impl Iterator<Item = u32> {
+    let last = used.clone().max().unwrap_or(0);
+    let gaps = std::iter::once_with(move || {
+        let taken: NodeIds = used.collect();
+        (1..=last).filter(move |id| !taken.contains(id))
+    });
+    (last..u32::MAX).map(|id| id + 1).chain(gaps.flatten())
 }
 
 impl MaterialGraph {
@@ -92,10 +100,10 @@ impl MaterialGraph {
     /// Adds a node and tells its number; none when the graph is full.
     pub fn with_node(&self, catalog: &Catalog, kind: &str, at: [f32; 2]) -> Option<(Self, u32)> {
         let info = catalog.node(kind)?;
-        if info.is_end() || self.nodes.len() >= catalog.max_nodes {
+        if info.is_end() || catalog.max_nodes.is_some_and(|max| self.nodes.len() >= max) {
             return None;
         }
-        let id = free_id(self.nodes.iter().map(|n| n.id));
+        let id = free_ids(self.nodes.iter().map(|n| n.id)).next()?;
         let mut graph = self.clone();
         graph.nodes.push(GraphNode {
             id,
@@ -218,11 +226,15 @@ impl MaterialGraph {
         copied: &Self,
         by: [f32; 2],
     ) -> Option<(Self, NodeIds)> {
-        if copied.nodes.is_empty() || self.nodes.len() + copied.nodes.len() > catalog.max_nodes {
+        let count = self.nodes.len().checked_add(copied.nodes.len())?;
+        if copied.nodes.is_empty() || catalog.max_nodes.is_some_and(|max| count > max) {
             return None;
         }
-        let first = free_id(self.nodes.iter().map(|n| n.id));
-        let new: HashMap<u32, u32> = copied.nodes.iter().map(|n| n.id).zip(first..).collect();
+        let free = free_ids(self.nodes.iter().map(|n| n.id));
+        let new: HashMap<u32, u32> = copied.nodes.iter().map(|n| n.id).zip(free).collect();
+        if new.len() != copied.nodes.len() {
+            return None;
+        }
         let mut graph = self.clone();
         for node in &copied.nodes {
             graph.nodes.push(GraphNode {
@@ -247,10 +259,10 @@ impl MaterialGraph {
 /// Adds a mask on top and tells its number; none when the stack is full.
 pub fn with_mask(stack: &MaskStack, catalog: &Catalog, kind: &str) -> Option<(MaskStack, u32)> {
     let info = catalog.mask(kind)?;
-    if stack.len() >= catalog.max_masks {
+    if catalog.max_masks.is_some_and(|max| stack.len() >= max) {
         return None;
     }
-    let id = free_id(stack.iter().map(|m| m.id));
+    let id = free_ids(stack.iter().map(|m| m.id)).next()?;
     let mut stack = stack.clone();
     stack.push(MaskLayer {
         id,

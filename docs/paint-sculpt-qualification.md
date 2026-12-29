@@ -1,63 +1,99 @@
 # Paint and sculpt integration qualification
 
-The canonical user surface is the native CEF host with Svelte controls. CPU
-engine tests, a rendered browser with a mocked IPC transport, a headless Bevy GPU
-probe, and the complete CEF app establish different things. Passing one does not
-qualify the others. Keep the PR in draft until the required hosted checks and
-native acceptance below have run against its exact final commit.
+[egui is the primary editor](adr/ADR-001-active-frontends-and-contract-ownership.md).
+Use the [engine checks](ci.md) for command behavior. The browser and CEF
+sections below exercise the Svelte controls and the native browser boundary.
+The [editor round trip](../tests/agent/desktop_roundtrip.py) compares artwork,
+camera changes, rendered output and screenshots across all four hosts.
 
 ## Scope and lineage
 
-This integration combines the topology/UV-corner repair, projection engine and
-backend-owned paint/sculpt panels. A separately attributed brush follow-up also
-repairs current-input spacing and fixed packet origins; historical packet replay
-is still unqualified. It includes the separately attributed PR #15
-pixel-coverage winding prerequisite. PR #2's normal-packet decoder correction is
-not a dependency: live sculpt deformation receives the original input normal,
-not the decoded packet. The decoder/replay repair is excluded and must not be
-reported as fixed by this integration.
-
-The original public PR18 baseline did not implement sculpt history or atomic
-cancellation. The separately attributed Dot reconstruction now implements local,
-bounded per-stroke snapshot undo/redo, complete checkpoint cancellation, current-
-policy detached restore validation, and authoritative history controls. See
-[the reconstruction lineage and contract](sculpt-history-dot-reconstruction.md).
-Its CPU tests establish geometry/state behavior; they do not establish a native
-CEF visual pass. The unrecovered cloud candidate `1a4601a` remains a separate
-artifact and its results must not be attributed to this reconstruction. Snapshot
-history does not qualify historical packet replay.
+The editor uses the current input normal for live sculpt strokes and complete
+snapshots for undo, redo and cancellation. Historical packet replay remains
+unqualified. The [history reconstruction](sculpt-history-dot-reconstruction.md)
+records the original branch, contributions and differences. Use results from
+the checkout under test for release decisions.
 
 ## Repeatable engine and frontend gates
 
-Use an isolated checkout at the commit being qualified. Do not share a Cargo
-build directory concurrently between checkouts. If reusing one sequentially,
-clean the workspace path crates first so prior-checkout artifacts cannot satisfy
-tests. Retain third-party dependency artifacts if desired.
-
 ```sh
-export CARGO_BUILD_JOBS=1
-export CARGO_PROFILE_DEV_DEBUG=0
-export CARGO_PROFILE_TEST_DEBUG=0
-export CARGO_INCREMENTAL=0
 ./scripts/test-paint-sculpt-tools.sh --engine-only
 ./scripts/test-paint-sculpt-tools.sh --frontend-only
 ```
 
-The first command runs the complete painting and sculpting libraries, the real
-geometry/pipeline integration tests, the complete sculpt-enabled scene library
-(including projection and panel command tests), and IPC example compilation. Discovery guards
-prevent accidental omission of the major suites. A hosted Ubuntu 24.04 workflow
-runs this engine gate without requiring a display or native CEF dependencies.
-The frontend command runs README coverage, active Rust formatting, Svelte
-accessibility, Svelte/Electron typechecking, the real Rust/JS IPC contract tests,
-pure UI tests, and a production Svelte build. Frontend dependencies must already
-be installed. Neither command installs dependencies or modifies dependency policy.
+The [CI guide](ci.md) lists the engine coverage, build profile and trigger
+rules. The frontend command checks module guides, accessibility, Svelte
+and Electron types, Rust and JavaScript IPC fixtures, interface behavior
+and a production Svelte build. See [setup](getting-started.md) for dependencies
+and [the CEF tests](../tests/native/README.md) for runtime requirements.
 
-The npm install blocker is repaired by checked root and src-electron lockfiles,
-without changing declared or already installed dependency versions. Fresh
-`npm ci` lock consistency was verified in isolated directories. This does not
-itself qualify the aggregate multi-frontend Rust job. The dedicated native CEF
-workflow and its exact coverage are described in tests/native/README.md.
+## Desktop project round trip
+
+Use Linux with Xvfb, Xauth, xdotool, dbus-run-session, Zenity and a Vulkan
+driver. A private Python environment needs Pillow and python-xlib. Build the
+desired hosts first. Keep native executables at separate paths when switching
+Cargo features. The CEF executable, helper and runtime must stay together.
+For Electron, build the shell and its matching UI and WASM. The test starts
+a fresh X server and isolated project directories.
+
+### Focused egui checks
+
+Set `AGENT` and `EGUI` to the two executable paths. Use a new evidence
+directory on each run. These tests use desktop input, screenshots and
+separate processes to inspect and continue the saved projects.
+
+```sh
+python3 -B tests/agent/egui_objects.py "$AGENT" --egui "$EGUI" \
+  --evidence "$NEW_DIRECTORY/objects"
+python3 -B tests/agent/egui_tools.py "$AGENT" --egui "$EGUI" \
+  --evidence "$NEW_DIRECTORY/tools"
+python3 -B tests/agent/egui_animation.py "$AGENT" --egui "$EGUI" \
+  --evidence "$NEW_DIRECTORY/animation"
+```
+
+- Objects starts with a grid of 256 coloured tiles. In egui, add a sphere
+  with Shift+A, find it by ID, rename, move, rotate, scale and hide it.
+  Save and close, reopen and edit the sphere in a fresh process. Check every
+  object and mesh with the agent after each save.
+- Tools selects the sphere in the sample scene and queues complete sculpt
+  and paint gestures between frames. Check undo and redo in both modes,
+  save and open headlessly. Verify the exported paint, render the sculpture
+  and edit a layer. Save and verify the result in another process.
+
+- Animation renders 25 frames with two actors in egui and compares them
+  byte for byte with the agent. Holding one actor still must change the picture.
+  Preview skin weights, transfer them and undo and redo the change. Edit a
+  joint, copy a key and retime a second take. Save, close and check the tracks,
+  weights, posed mesh and GLB round trip in fresh processes.
+
+### Project, camera and render
+
+```sh
+python3 -B tests/agent/desktop_roundtrip.py "$AGENT" \
+  --egui "$EGUI" --dioxus "$DIOXUS" --cef "$CEF" \
+  --electron "$(node src-electron/check-runtime.cjs)" \
+  --scale 1.25 --startup --batch --close --evidence "$NEW_DIRECTORY"
+```
+
+Omit individual hosts for a focused run. Use `--scale` with 1, 1.25, 1.5 or 2
+to keep a 1920 × 1080 logical viewport across device scales. For software
+rendering, set `PENTIMENTO_CEF_RENDERING=software`, `WGPU_BACKEND=vulkan`
+and `LIBGL_ALWAYS_SOFTWARE=1` with Mesa’s Vulkan driver installed.
+
+The agent creates an animated project. Each host switches into depth view,
+restores color, opens the project, moves the camera, saves it and renders a
+picture. The native checks can also open a Unicode path at launch, deliver
+whole shortcut chords between frames, decline a close with unsaved edits
+and close after saving. Electron uses Chromium input and download events.
+The agent checks the complete reported scene and geometry, compares each
+path-traced PNG byte for byte, changes the pose, undoes and redoes that edit,
+saves and exports a GLB.
+
+The output includes screenshots and `comparison.json`. Each region records
+the largest of the three mean absolute channel differences on a 0–255
+scale. The viewport must stay below 3, the toolbar and dock below 8.
+Inspect the captures for small defects that averages can hide. The native
+depth test also checks the button color, label contrast and rendered pixels.
 
 ## Browser-rendered control gate
 
@@ -78,25 +114,18 @@ color, presets, erase/undo, live/apply, all sculpt tools, falloff, backend snaps
 mode remounting, keyboard capture, layout regions and narrow windows. Sculpt
 history cases cover authoritative undo/redo availability, transaction lockout and
 history-limit notices. These browser cases are distinct from real engine history.
-It does not
-prove native input arbitration or any 3D rendering. Do not bypass denied browser
-socket/security restrictions; record the blocked stage and run on an allowed host.
+For engine-backed browser coverage, run the [WASM workflow](../tests/agent/browser_roundtrip.py)
+after building the [web distribution](releases.md#web-distribution).
 
 ## Native CEF gate
 
-Use the supported Linux x86_64 machine with a working display and Vulkan-capable
-renderer. Install the Linux prerequisites listed in README (including GTK, ALSA,
-udev and Wayland development libraries), Node 22+, Rust, and the required CEF
-runtime through the canonical setup. Use the checked npm lockfiles for a fresh installation. Then:
-
-```sh
-./launcher.sh --build --frontend cef
-./launcher.sh --run --frontend cef
-```
-
-Record commit, OS, GPU/driver, CEF version, window scale and command exit status.
-Capture display evidence as JPEG quality 85 outside the repository. Inspect each
-capture; logs alone cannot establish correct visible output.
+Follow the [CEF runtime checks](../tests/native/README.md) before running the
+[automated workflow](../.github/workflows/native-cef-qualification.yml).
+It exercises the real Linux window through X11, checks renderer isolation
+and measures the artwork during strokes, cancellation, undo and redo.
+Keep the source revision, runtime versions, display scale, driver, checks,
+screenshots and failure logs together. For interactive inspection use
+`./launcher.sh --run --frontend cef`. Include these additional cases.
 
 1. Create a source canvas and UV sphere. Paint distinct asymmetric color marks
    in all four quadrants. Apply once and inspect UV orientation. Include front
@@ -142,38 +171,31 @@ and the inspected image or log. Do not merge temporary visualization branches.
 
 ## Native pointer and keyboard ordering
 
-Native forwarding consumes Bevy's ordered `WindowEvent` stream. Typed messages
-remain available to scene and egui readers. Consecutive pointer moves coalesce,
-but each button, wheel, keyboard or focus-loss event flushes its preceding move.
-Buttons and scroll packets therefore use their chronological coordinates;
-keyboard events retain their position relative to focus-changing clicks.
-Idle hover remains throttled to 16 ms; held drags and event barriers flush sooner.
+Native forwarding reads Bevy's ordered `WindowEvent` stream. The editor sends
+a pending pointer move before each button, wheel, keyboard or focus event.
+Consecutive hover updates can share a frame. Brush tools receive all samples
+that belong to the scene, including their pressure and the first dab.
 
-A button pressed in a reported UI rectangle owns capture until that same button
-releases. Other button releases cannot clear it. Capture blocks the entire frame
-containing a UI gesture, including a complete down/up followed by viewport moves.
-Hover alone does not latch a later viewport-origin press. Focus loss releases
-held frontend buttons, clears local ownership/AltGraph state, and blocks browser
-scene pointer input until window focus returns. egui retains
-ownership of its own pointer/keyboard flags.
+A press inside a control belongs to that control until release. A scene
+stroke that reaches a panel ends at its last valid sample. A selection or
+focus click requires a real press and release on the same object. A later
+hover in the same frame cannot redirect it. The editor tests clicks against
+the same surface as hover, including a sculpt or painted displacement.
 
-CEF/Capture/Overlay block scene pointer input during layout bootstrap. The shared
-UI sends initial rectangles immediately and coalesces later RAF/timer refreshes;
-the bridge sends the latest pending rectangles within its 16 ms timer without
-continually restarting that timer. Teardown cancels both refresh paths and guards
-queued focus callbacks. Native diagnostics identify receipt of the first layout.
-Dioxus and egui do not wait for the Svelte reporter.
+Losing focus releases held buttons and clears local modifiers. Another
+focus gain in the same batch allows a fresh shortcut, including Save after
+canceling Close. Each editor handles the period shortcut where it can tell
+whether the user is typing a decimal. A mesh tool accepting numeric input
+also keeps the camera still.
 
-Focused Bevy input regressions cover sliders, buttons, text focus, fast movement,
-panel-boundary drags, independent buttons, release-frame capture, wheel origins,
-DPI scaling, focus loss, typed-reader preservation and duplicate forwarding.
-JavaScript tests cover stalled RAF, fallback races, latest-layout delivery,
-bootstrap replay and cleanup. These regressions supplement the actual native
-CEF suite; its original assertions and input sequence remain the qualification
-criteria. The history extension preserves all 16 original native assertion lines
-and adds undo, redo, cancellation and redo-branch checks. History restoration
-also requires deformation-region motion and return within measured unchanged-
-frame noise; cancellation cannot pass without a visibly deformed active stroke.
-Synthetic oracle regressions prove that no-op and partial restoration fail these
-criteria, but they do not replace executing the actual CEF application. Native CEF
-qualification remains open until that exact final build passes on a permitted host.
+Each native editor reports its own layout. The Svelte bridge sends the first
+rectangles immediately and coalesces later changes on an animation frame or
+a 16 ms timer. CEF waits for a layout before admitting scene presses.
+
+Bevy tests cover layout, focus, wheel origins, scaling and event ordering.
+The egui suite includes a complete click followed by motion between frames
+and a second click queued at a different control. Dioxus exercises the
+mounted button, renderer replies and the next file shortcut. The CEF
+workflow checks actual window pixels against unchanged-frame noise.
+Cancellation needs a visibly deformed active stroke. Undo and redo must
+restore the measured region. Keep hosted results separate from local runs.

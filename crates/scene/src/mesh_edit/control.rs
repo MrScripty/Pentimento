@@ -28,10 +28,21 @@ const HANDLE_PIXELS: f32 = 95.0;
 const PATIENCE: f32 = 1.0;
 const MOST_WAITING: usize = 32;
 
+/// A key press keeps the modifier and cursor state it had when received.
+/// Later keys in a rapid modeling sequence may already have changed both.
+#[derive(Clone, Copy)]
+pub(super) struct Press {
+    pub code: KeyCode,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub pointer: Option<Vec2>,
+}
+
 /// Keys and pointer of one frame.
 #[derive(Clone, Default)]
 pub(super) struct Input {
-    pub keys: Vec<KeyCode>,
+    pub keys: Vec<Press>,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
@@ -41,6 +52,12 @@ pub(super) struct Input {
     pub released: bool,
     pub right: bool,
     pub wheel: i32,
+}
+
+impl Input {
+    pub(super) fn has_key(&self, code: KeyCode) -> bool {
+        self.keys.iter().any(|press| press.code == code)
+    }
 }
 
 /// A tool that waits for the pointer.
@@ -393,13 +410,13 @@ impl Controls {
         if !session.is_working() || is_soon || input.released {
             inputs.push_back(input.clone());
         }
-        let escape = |input: &Input| input.keys.contains(&KeyCode::Escape);
+        let escape = |input: &Input| input.has_key(KeyCode::Escape);
         if session.is_working() && (escape(input) || inputs.iter().any(escape)) {
             self.cancel(session);
             return;
         }
         while let Some(input) = inputs.pop_front() {
-            let points = input.pressed || input.released || input.keys.contains(&KeyCode::KeyL);
+            let points = input.pressed || input.released || input.has_key(KeyCode::KeyL);
             if !session.is_working() && (!points || session.finder(false).is_some()) {
                 self.act_on(session, &input, view);
                 continue;
@@ -414,9 +431,16 @@ impl Controls {
     }
 
     fn act_on(&mut self, session: &mut Session, input: &Input, view: &Sighting) {
-        for &key in &input.keys {
-            self.key(session, key, input, view);
-            self.refresh(session, input, view);
+        for press in &input.keys {
+            let at_key = Input {
+                pointer: press.pointer,
+                shift: press.shift,
+                ctrl: press.ctrl,
+                alt: press.alt,
+                ..default()
+            };
+            self.key(session, press.code, &at_key, view);
+            self.refresh(session, &at_key, view);
         }
         self.wait_for_pointer(session);
         if input.wheel != 0 {

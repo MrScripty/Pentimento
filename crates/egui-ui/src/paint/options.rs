@@ -30,11 +30,10 @@ pub(crate) fn current_tool(ui: &mut Ui, icon: &str, label: &str) {
 }
 /// The width of a slider among the options: smaller where the window has less room.
 pub(crate) fn wide(ui: &Ui) -> f32 {
-    let missing = 1440.0 - ui.ctx().content_rect().width();
-    142.0 - (missing / 5.0).clamp(0.0, 42.0)
+    pentimento_frontend_core::workspace::option_width(ui.ctx().content_rect().width())
 }
 pub(crate) fn narrow(ui: &Ui) -> bool {
-    ui.ctx().content_rect().width() <= 1350.0
+    pentimento_frontend_core::workspace::narrow(ui.ctx().content_rect().width())
 }
 
 pub(crate) fn show(

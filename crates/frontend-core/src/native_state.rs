@@ -44,6 +44,15 @@ pub struct NativePaintState {
     pub target: PaintTargetState,
 }
 impl NativePaintState {
+    /// A stroke, projected preview or update still owns these layers.
+    pub fn layers_held(&self) -> bool {
+        let object = self.target.uv_layers.as_ref();
+        self.target.active
+            || object.is_some_and(|o| {
+                o.active || self.on_object() && (o.conflicted || o.projection_preview)
+            })
+    }
+
     pub fn on_object(&self) -> bool {
         self.target.mode == PaintTarget::DirectUv
     }
@@ -66,9 +75,17 @@ pub struct NativeBrushPreviews {
 impl NativeBrushPreviews {
     /// Drops samples that do not hold exactly one byte for each pixel.
     fn decode(size: [u32; 2], previews: &[BrushPreview]) -> Vec<(u32, Arc<[u8]>)> {
-        let pixels = size[0] as usize * size[1] as usize;
+        let Some(bytes) = (size[0] as usize)
+            .checked_mul(size[1] as usize)
+            .and_then(|n| n.checked_mul(2))
+        else {
+            return vec![];
+        };
         let digit = |byte: u8| (byte as char).to_digit(16);
         let decode = |text: &str| -> Option<Arc<[u8]>> {
+            if text.len() != bytes {
+                return None;
+            }
             let coverage: Option<Vec<u8>> = text
                 .as_bytes()
                 .chunks(2)
@@ -77,7 +94,7 @@ impl NativeBrushPreviews {
                     _ => None,
                 })
                 .collect();
-            coverage.filter(|c| c.len() == pixels).map(Into::into)
+            coverage.map(Into::into)
         };
         previews
             .iter()
@@ -165,6 +182,10 @@ pub struct NativeUiState {
     pub live: LiveLayers,
     /// Lights, surroundings, camera and materials; none until the renderer reports them.
     pub look: Option<LookState>,
+    pub objects: crate::NativeObjects,
+    pub timeline: Option<pentimento_ipc::TimelineState>,
+    /// Receipt number and clip list from the most recent frame dialog.
+    pub sequence_clips: Option<(u64, Arc<pentimento_ipc::SequenceClips>)>,
     /// Materials of an opened project that are there by now, and of how many. Both are 0
     /// once all are there.
     pub materials: [usize; 2],
@@ -188,6 +209,7 @@ pub struct NativeUiState {
     pub error: Option<String>,
     /// When the error is a refusal in mesh edit mode.
     modeling_error: Option<Instant>,
+    notice_until: Option<Instant>,
 }
 
 impl Default for NativeUiState {
@@ -218,6 +240,9 @@ impl Default for NativeUiState {
             materials: [0; 2],
             surface: ObjectSurface::default(),
             look: None,
+            objects: Default::default(),
+            timeline: None,
+            sequence_clips: None,
             painted_height: None,
             saved_brushes: NativeSavedBrushState::default(),
             color_sampling: NativeColorSampling::default(),
@@ -230,11 +255,34 @@ impl Default for NativeUiState {
             render_stats: None,
             error: None,
             modeling_error: None,
+            notice_until: None,
         }
     }
 }
 
 impl NativeUiState {
+    pub const NOTICE_DURATION: Duration = Duration::from_secs(5);
+
+    /// A transient receipt never replaces the state used to complete a file dialog.
+    pub fn project_notice(&self) -> Option<&str> {
+        self.notice_until?;
+        self.project_receipt
+            .as_ref()
+            .map(|receipt| receipt.message.as_str())
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.notice_until = None;
+    }
+
+    pub fn expire_notice(&mut self, now: Instant) -> bool {
+        if self.notice_until.is_some_and(|until| now >= until) {
+            self.dismiss_notice();
+            return true;
+        }
+        false
+    }
+
     /// A stroke or a long operation holds the sculpt controls.
     pub fn sculpt_locked(&self) -> bool {
         self.sculpt_history.active || self.sculpt_mesh.as_ref().is_some_and(|m| m.busy.is_some())
@@ -247,6 +295,21 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
         return;
     }
     match message {
+        BevyToUi::ObjectsChanged {
+            generation,
+            reset,
+            updated,
+            removed,
+            selected_ids,
+        } => {
+            state.objects.update(
+                generation,
+                *reset,
+                updated,
+                removed,
+                selected_ids.as_deref(),
+            );
+        }
         BevyToUi::DepthViewState {
             available,
             enabled,
@@ -380,6 +443,13 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             };
         }
         BevyToUi::PaintedHeightChanged { object } => state.painted_height = object.clone(),
+        BevyToUi::TimelineChanged(state_now) => state.timeline = state_now.as_deref().cloned(),
+        BevyToUi::SequenceClips(catalog) => {
+            if catalog.generation == state.project.generation {
+                let before = state.sequence_clips.as_ref().map_or(0, |(n, _)| *n);
+                state.sequence_clips = Some((before.wrapping_add(1), Arc::new(catalog.clone())));
+            }
+        }
         BevyToUi::LookStateChanged(look) => state.look = Some((**look).clone()),
         BevyToUi::FileChosen(choice) => {
             let before = state.file_choice.as_ref().map_or(0, |(count, _)| *count);
@@ -442,6 +512,9 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             blocked,
             notice,
         } => {
+            if state.project.generation != *generation {
+                state.sequence_clips = None;
+            }
             state.project = NativeProjectState {
                 generation: generation.clone(),
                 path: path.clone(),
@@ -470,6 +543,8 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             if let Some(operation) = FileOperation::named(operation) {
                 state.project_receipts.insert(operation, receipt.clone());
             }
+            state.notice_until = (*success && !message.is_empty())
+                .then(|| Instant::now() + NativeUiState::NOTICE_DURATION);
             state.project_receipt = Some(receipt);
             if *success {
                 state.error = None;

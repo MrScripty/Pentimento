@@ -17,7 +17,8 @@ without a renderer or a window.
 | `select.rs` | Selections, loops, linked parts, growing and soft falloff. |
 | `search.rs` | An order of faces that keeps near ones together, and a tree of boxes over it. |
 | `pick.rs` | Elements under the pointer or in a box. |
-| `shading.rs`, `triangulate.rs` | Normals, tangents and triangles for the renderer, all or only what changed. |
+| `shading.rs` | Normals and tangents for the renderer, for all polygons or only those that changed. |
+| `triangulate.rs` | Triangulates concave faces for editing, restoration and import. Reports scratch space and supports fallible allocation. |
 | `room.rs` | Which texels belong to faces, which faces have none, and where it is free. |
 | `layout.rs` | Places on the texture for new faces, and where their paint comes from. |
 | `document.rs` | The saved form, checked on opening. |

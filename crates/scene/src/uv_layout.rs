@@ -41,9 +41,12 @@ pub(crate) fn separate(
     if let Some(done) = lay_out_source(world, entity, (width, height)) {
         return done;
     }
-    let unwrapped = unwrapped(world, entity, &surface, (width, height))?;
-    let handle = world.resource_mut::<Assets<Mesh>>().add(unwrapped);
+    let (mesh, animation) = unwrapped(world, entity, &surface, (width, height))?;
+    let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
     world.entity_mut(entity).insert(Mesh3d(handle));
+    if let Some(animation) = animation {
+        world.entity_mut(entity).insert(animation);
+    }
     Ok(())
 }
 
@@ -75,6 +78,7 @@ pub(crate) fn separate_textured(
     entity: Entity,
     material: &StandardMaterial,
     size: (u32, u32),
+    redraw_size: Option<(u32, u32)>,
 ) -> Result<((u32, u32), Option<StandardMaterial>), String> {
     let old = surface(world, entity)?;
     if !uv_textures::has_textures(material) || uvs_are_paintable(&old, size.0, size.1) {
@@ -83,7 +87,11 @@ pub(crate) fn separate_textured(
     if material.depth_map.is_some() {
         return Err("This object's depth texture shares overlapping UVs.".into());
     }
-    let size = uv_textures::size(material, world.resource::<Assets<Image>>());
+    let size = redraw_size
+        .unwrap_or_else(|| uv_textures::size(material, world.resource::<Assets<Image>>()));
+    crate::graphics_limits::texture(size, crate::graphics_limits::texture_edge(world))?;
+    painting::memory::room_for(u64::from(size.0) * u64::from(size.1) * 96)
+        .map_err(|e| format!("Cannot separate this object's texture coordinates. {e}"))?;
     let shown = world.get::<Mesh3d>(entity).cloned();
     #[cfg(feature = "sculpting")]
     let sculpt = world
@@ -115,8 +123,12 @@ pub(crate) fn separate_textured(
         }
         return redrawn;
     }
-    let mesh = unwrapped(world, entity, &old, size)?;
-    redraw(world, entity, material, &old, mesh, size)
+    let (mesh, animation) = unwrapped(world, entity, &old, size)?;
+    let changed = redraw(world, entity, material, &old, mesh, size)?;
+    if let Some(animation) = animation {
+        world.entity_mut(entity).insert(animation);
+    }
+    Ok(changed)
 }
 
 /// Give an object a mesh with a new layout and textures drawn again to match.
@@ -150,7 +162,7 @@ fn unwrapped(
     entity: Entity,
     surface: &SurfaceMesh,
     (width, height): (u32, u32),
-) -> Result<Mesh, String> {
+) -> Result<(Mesh, Option<crate::animation::Animation>), String> {
     let mesh_id = world.get::<Mesh3d>(entity).ok_or("Missing mesh")?.0.id();
     let layout = unwrap(surface, width, height)
         .ok_or("This object's geometry is too fragmented to unwrap for painting.")?;
@@ -158,11 +170,18 @@ fn unwrapped(
         .resource::<Assets<Mesh>>()
         .get(mesh_id)
         .ok_or("Missing mesh asset")?;
-    Ok(apply(source, surface, &layout))
+    let mut animation = world.get::<crate::animation::Animation>(entity).cloned();
+    let mesh = apply(source, surface, &layout, animation.as_mut());
+    Ok((mesh, animation))
 }
 
 /// Copy a mesh with new UVs, splitting vertices only along chart borders.
-fn apply(source: &Mesh, surface: &SurfaceMesh, layout: &Unwrap) -> Mesh {
+fn apply(
+    source: &Mesh,
+    surface: &SurfaceMesh,
+    layout: &Unwrap,
+    animation: Option<&mut crate::animation::Animation>,
+) -> Mesh {
     let mut vertices: HashMap<(u32, u32), u32> = HashMap::new();
     let (mut originals, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new());
     for face in 0..surface.face_count() as u32 {
@@ -180,6 +199,9 @@ fn apply(source: &Mesh, surface: &SurfaceMesh, layout: &Unwrap) -> Mesh {
     let mut mesh = source.clone();
     // Expanding by the original index of each new vertex carries every other
     // attribute across, including ones added by importers.
+    if let Some(animation) = animation {
+        animation.remap_vertices(&originals);
+    }
     mesh.insert_indices(Indices::U32(originals));
     mesh.duplicate_vertices();
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, VertexAttributeValues::Float32x2(uvs));

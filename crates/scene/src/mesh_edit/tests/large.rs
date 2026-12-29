@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(feature = "mesh_painting")]
 mod painted;
-use std::time::{Duration, Instant};
+use web_time::{Duration, Instant};
 
 /// A wavy grid of squares between -1 and 1.
 fn grid(side: u32) -> Mesh {
@@ -361,9 +361,8 @@ fn time_of_files_with_large_objects() {
                 let choice = crate::export::Choice {
                     selected_only: false,
                     own_geometry: false,
-                    replace: true,
                 };
-                crate::export::export(world, &path, choice)
+                crate::export::export(world, &path, choice, true)
             });
         }
         let open = ProjectCommand::Open {

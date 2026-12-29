@@ -28,6 +28,11 @@ pub fn relief(mesh: &ChunkedMesh, high: usize, low: usize) -> Result<Relief, Ope
     if low > high || high >= mesh.level_count() {
         return Err(OperationError::NoLevel);
     }
+    let faces = match &mesh.levels {
+        Some(levels) => levels.faces(levels.current.max(high)),
+        None => mesh.total_face_count(),
+    };
+    crate::operations::room_for(Some(faces))?;
     let (mut levels, shape) = match &mesh.levels {
         Some(levels) => ((**levels).clone(), levels.gather_shape(mesh)?),
         None => Levels::starting_with(mesh)?,

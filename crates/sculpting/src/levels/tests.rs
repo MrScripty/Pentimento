@@ -343,6 +343,38 @@ fn masks_follow_between_levels_and_keep_fine_parts_that_did_not_change() {
 }
 
 #[test]
+fn a_coarse_sculpt_reopens_when_its_unseen_detail_cannot_be_displayed_yet() {
+    let high = with_levels_added(&import(Cuboid::new(1.0, 2.0, 3.0)), 3);
+    let low = go(&high, 0);
+    let budget = low.total_face_count() as u64 * FACE_BYTES;
+    FREE.set(Some(budget));
+    let opened = ChunkedMesh::from_data(low.data()).unwrap();
+    assert!(opened.same_authoritative_state(&low));
+    let change = Operation::Level(LevelChange::Go(3));
+    assert!(matches!(
+        change.apply(&opened),
+        Err(OperationError::Memory(_))
+    ));
+    assert!(matches!(
+        relief(&opened, 3, 0),
+        Err(OperationError::Memory(_))
+    ));
+    assert!(
+        ChunkedMesh::from_data(high.data())
+            .err()
+            .unwrap()
+            .contains("memory")
+    );
+    FREE.set(None);
+    assert!(
+        change
+            .apply(&opened)
+            .unwrap()
+            .same_authoritative_state(&go(&low, 3))
+    );
+}
+
+#[test]
 fn a_surface_too_large_gets_no_level_and_unknown_levels_are_refused() {
     let mesh = import(Sphere::new(1.0).mesh().uv(24, 12));
     let refused = |mesh: &ChunkedMesh, change| Operation::Level(change).apply(mesh).err();

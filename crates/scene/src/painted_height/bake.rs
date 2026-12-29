@@ -19,7 +19,7 @@ use sculpting::operations::{bake_height, room_for};
 use sculpting::{ChunkedMesh, Displacement};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use web_time::Instant;
 
 const TITLE: &str = "Baking the painted height";
 /// Triangles up to which the editor waits for the result.
@@ -157,31 +157,43 @@ impl Geometry {
 }
 
 /// What the height is baked into.
-enum Source {
+pub(crate) enum Source {
     Sculpted(ChunkedMesh),
     #[cfg(feature = "mesh_editing")]
     Polygons(painting::poly_mesh::PolyMesh),
     Plain(Mesh),
 }
 
-struct Made {
-    asset: Mesh,
+pub(crate) struct Made {
+    pub(crate) asset: Mesh,
     contents: u64,
-    sculpt: Option<SculptSurface>,
+    pub(crate) sculpt: Option<SculptSurface>,
     #[cfg(feature = "mesh_editing")]
-    polygons: Option<crate::ModelPolygons>,
+    pub(crate) polygons: Option<crate::ModelPolygons>,
 }
 
 impl Source {
     /// The work itself. `tangents` says that the asset had some, which its material
     /// may need.
-    fn bake(
+    pub(crate) fn bake(
         self,
         map: Arc<HeightMap>,
         amount: f32,
         splits: u32,
         tangents: bool,
     ) -> Result<Made, String> {
+        // Validate the requested subdivision count even for a caller that did
+        // not come through the editor's face estimate.
+        let faces = match &self {
+            Self::Sculpted(mesh) => super::Faces::triangles(
+                mesh.total_face_count(),
+                mesh.level() + 1 == mesh.level_count(),
+            ),
+            #[cfg(feature = "mesh_editing")]
+            Self::Polygons(mesh) => super::Faces::polygons(mesh),
+            Self::Plain(asset) => super::Faces::triangles(super::triangles(asset), true),
+        };
+        room_for(faces.after(splits)).map_err(|e| e.to_string())?;
         let displacement = Displacement::new(map.clone(), amount);
         let sculpted = |mesh: &ChunkedMesh| {
             bake_height(mesh, &displacement, splits).map_err(|e| e.to_string())
@@ -208,6 +220,14 @@ impl Source {
                     ..Made::from(asset)
                 }
             }
+            // The sculpt representation has no secondary UV or color
+            // channels. Keep them on the same split vertices as the preview.
+            Self::Plain(asset)
+                if asset.contains_attribute(Mesh::ATTRIBUTE_COLOR)
+                    || asset.contains_attribute(Mesh::ATTRIBUTE_UV_1) =>
+            {
+                return bake_attributes(asset, &map, amount, splits);
+            }
             Self::Plain(asset) => {
                 let mesh = ChunkedMesh::from_bevy_mesh(&asset).map_err(|e| e.to_string())?;
                 drop(asset);
@@ -220,6 +240,36 @@ impl Source {
         }
         Ok(made)
     }
+}
+
+fn bake_attributes(
+    mut asset: Mesh,
+    map: &HeightMap,
+    amount: f32,
+    splits: u32,
+) -> Result<Made, String> {
+    let below = crate::surface_cache::build(&asset).ok_or("Missing painted mesh")?;
+    if !asset.contains_attribute(Mesh::ATTRIBUTE_TANGENT) {
+        let tangents = new_tangents(&asset).ok_or("Missing texture directions")?;
+        asset.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
+    }
+    let vertices =
+        super::vertices(&asset, &below).ok_or("The shape cannot carry this height map")?;
+    let moved = painting::ShownSurface::new(&below, vertices, splits, map, amount);
+    painting::memory::room_for(moved.whole_bytes()).map_err(|e| e.to_string())?;
+    let whole = moved.whole();
+    asset.insert_attribute(Mesh::ATTRIBUTE_POSITION, whole.positions);
+    asset.insert_attribute(Mesh::ATTRIBUTE_NORMAL, whole.normals);
+    asset.insert_attribute(Mesh::ATTRIBUTE_TANGENT, whole.tangents);
+    asset.insert_attribute(Mesh::ATTRIBUTE_UV_0, whole.uvs);
+    if !whole.uv1.is_empty() {
+        asset.insert_attribute(Mesh::ATTRIBUTE_UV_1, whole.uv1);
+    }
+    if !whole.colors.is_empty() {
+        asset.insert_attribute(Mesh::ATTRIBUTE_COLOR, whole.colors);
+    }
+    asset.insert_indices(bevy::mesh::Indices::U32(whole.indices));
+    Ok(Made::from(asset))
 }
 
 impl From<Mesh> for Made {
@@ -283,6 +333,9 @@ pub(super) fn start(
     splits: u32,
     keep: bool,
 ) -> Result<(), String> {
+    if world.get::<crate::animation::Animation>(object).is_some() {
+        return Err(crate::animation::DETACH.into());
+    }
     if world.resource::<Baking>().0.is_some() {
         return Err("Painted height is being baked already. Try again in a moment.".into());
     }
@@ -353,8 +406,7 @@ pub(super) fn start(
     if wanted.is_some_and(|faces| faces <= QUICK) {
         work();
     } else {
-        let thread = std::thread::Builder::new().name("height bake".into());
-        let spawned = thread.spawn(work);
+        let spawned = crate::background::start("height bake", work);
         spawned.map_err(|e| format!("Cannot start baking: {e}"))?;
     }
     world.resource_mut::<Baking>().0 = Some(running);

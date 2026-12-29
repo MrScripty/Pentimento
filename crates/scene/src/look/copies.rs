@@ -9,6 +9,14 @@ use std::sync::Arc;
 
 /// Copy objects and put the copies beside them, selected.
 pub fn duplicate(world: &mut World, entities: &[Entity]) -> Result<(), String> {
+    duplicate_as(world, entities, false)
+}
+
+pub(super) fn duplicate_as(
+    world: &mut World,
+    entities: &[Entity],
+    editable: bool,
+) -> Result<(), String> {
     if entities.is_empty() {
         return Err("Select the objects to duplicate first.".into());
     }
@@ -18,23 +26,31 @@ pub fn duplicate(world: &mut World, entities: &[Entity]) -> Result<(), String> {
     }
     let is_light = |e: &&Entity| world.get::<SceneLight>(**e).is_some();
     let new_lights = entities.iter().filter(is_light).count();
-    if super::commands::lights_in(world) + new_lights > super::document::MOST_LIGHTS
-        || crate::project::object_room(world) < entities.len() - new_lights
-    {
-        return Err("The scene has no room for more objects.".into());
-    }
+    lights::check_ids(world, new_lights)?;
+    let mut numbers = crate::add_object::numbers(world, entities.len() - new_lights)?;
+    let last = *numbers.end();
     let beside = width(world, entities) * 1.1;
     // Everything is read first, so that an object which cannot be copied changes nothing.
     let originals = entities.iter().map(|e| Original::read(world, *e));
-    let originals: Vec<Original> = originals.collect::<Result<_, _>>()?;
-    crate::selection::clear(world);
+    let mut originals: Vec<Original> = originals.collect::<Result<_, _>>()?;
+    if editable {
+        for original in &mut originals {
+            let Kind::Object(object) = &mut original.kind else {
+                return Err("Choose meshes to make editable copies.".into());
+            };
+            object.make_editable(world)?;
+            original.name.push_str(" copy");
+        }
+    }
+    let previous = crate::selection::take(world);
     let mut copies = Vec::new();
     for original in originals {
-        let copy = original.place(world, beside);
+        let copy = original.place(world, beside, &mut numbers);
         crate::selection::add(world, copy);
         copies.push(copy);
     }
-    history::added(world, copies);
+    crate::add_object::restore_project_counter(world, last);
+    history::added(world, copies, Some(previous));
     Ok(())
 }
 
@@ -58,7 +74,7 @@ fn width(world: &World, entities: &[Entity]) -> f32 {
 }
 
 /// The number and pixels of a paint layer.
-type Layer = (u32, Vec<[f32; 4]>);
+type Layer = crate::projection_painting::ProjectionLayer;
 
 #[cfg(feature = "mesh_painting")]
 enum Paint {
@@ -68,6 +84,7 @@ enum Paint {
 }
 
 struct Object {
+    animation: Option<crate::animation::Animation>,
     mesh: Mesh,
     material: StandardMaterial,
     #[cfg(feature = "mesh_painting")]
@@ -114,7 +131,12 @@ impl Original {
         })
     }
 
-    fn place(self, world: &mut World, beside: f32) -> Entity {
+    fn place(
+        self,
+        world: &mut World,
+        beside: f32,
+        numbers: &mut impl Iterator<Item = u64>,
+    ) -> Entity {
         let mut place = self.place;
         place.translation.x += beside;
         let entity = match self.kind {
@@ -127,14 +149,63 @@ impl Original {
         if let Some(bounds) = self.bounds {
             world.entity_mut(entity).insert(bounds);
         }
-        let number = crate::add_object::project_counter(world) + 1;
-        crate::add_object::restore_project_counter(world, number);
+        let number = numbers
+            .next()
+            .expect("one identifier reserved per non-light copy");
         crate::selection::register(world, entity, format!("object_{number}"), false);
         entity
     }
 }
 
 impl Object {
+    fn make_editable(&mut self, world: &mut World) -> Result<(), String> {
+        self.animation = None;
+        #[cfg(feature = "mesh_editing")]
+        {
+            self.polygons = None;
+        }
+        #[cfg(feature = "sculpting")]
+        {
+            self.surface = None;
+            self.guides = None;
+        }
+        #[cfg(feature = "mesh_painting")]
+        {
+            if self
+                .projection
+                .as_ref()
+                .is_some_and(|(_, layers)| !layers.is_empty())
+            {
+                return Err("Commit the projection before converting the mesh.".into());
+            }
+            let painted = match self.storage {
+                Some(painting::MeshStorageMode::UvAtlas { resolution }) => Some(resolution),
+                Some(_) => return Err("Choose an object with UV paint.".into()),
+                None => None,
+            };
+            if self.mesh.contains_attribute(Mesh::ATTRIBUTE_COLOR) {
+                self.mesh = crate::editable::prepare(
+                    world,
+                    self.mesh.clone(),
+                    &mut self.material,
+                    painted,
+                    None,
+                )?;
+            } else {
+                self.mesh.remove_attribute(Mesh::ATTRIBUTE_UV_1);
+            }
+        }
+        #[cfg(not(feature = "mesh_painting"))]
+        {
+            let _ = world;
+            if self.mesh.contains_attribute(Mesh::ATTRIBUTE_COLOR) {
+                return Err("Baking vertex colors needs the painting feature.".into());
+            }
+            self.mesh.remove_attribute(Mesh::ATTRIBUTE_UV_1);
+        }
+        Ok(())
+    }
+
     fn read(world: &World, entity: Entity) -> Result<Self, String> {
         let missing = "This object is still loading. Try again in a moment.";
         let handle = world.get::<Mesh3d>(entity).ok_or(missing)?;
@@ -162,6 +233,7 @@ impl Object {
                 (resolution, layers.unwrap_or_default())
             });
         Ok(Self {
+            animation: world.get(entity).cloned(),
             mesh,
             material,
             #[cfg(feature = "mesh_painting")]
@@ -223,6 +295,9 @@ impl Object {
         let entity = world
             .spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), place))
             .id();
+        if let Some(animation) = self.animation {
+            world.entity_mut(entity).insert(animation);
+        }
         #[cfg(feature = "sculpting")]
         if let Some(surface) = surface {
             world.entity_mut(entity).insert(surface);

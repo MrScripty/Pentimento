@@ -11,7 +11,7 @@ pub(crate) struct ChoiceButtonProps {
     pub on_choose: EventHandler<()>,
 }
 
-const BASE: &str = "border: none; border-radius: 4px; padding: 6px 12px; font-size: 12px; cursor: pointer; margin: 0 2px 2px 0;";
+const BASE: &str = "border: none; border-radius: 4px; padding: 6px 12px; font-size: 13px; cursor: pointer; margin: 0 2px 2px 0;";
 
 #[component]
 pub(crate) fn ChoiceButton(props: ChoiceButtonProps) -> Element {
@@ -21,13 +21,15 @@ pub(crate) fn ChoiceButton(props: ChoiceButtonProps) -> Element {
     rsx! {
         if props.selected {
             button {
-                style: "{BASE} background: rgba(100, 150, 255, 0.35); color: white;",
+                style: "{BASE} background: #a9bf93; color: #161a13;",
+                aria_pressed: props.selected,
                 title: "{props.title}",
                 "{props.label}"
             }
         } else {
             button {
-                style: "{BASE} background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.75);",
+                style: "{BASE} background: transparent; color: #e2e2e2;",
+                aria_pressed: props.selected,
                 title: "{props.title}",
                 onclick: move |_| on_choose.call(()),
                 "{props.label}"

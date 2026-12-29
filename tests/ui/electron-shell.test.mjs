@@ -19,9 +19,16 @@ function compile(file) {
     }).outputText;
 }
 
-async function launch(env = {}) {
+async function launch(env = {}, platform = 'linux', packaged = false) {
     const windows = [];
     const app = new EventEmitter();
+    const dialog = {
+        showMessageBoxSync(editor, options) {
+            editor.question = options;
+            return app.answer ?? options.defaultId;
+        },
+    };
+    app.isPackaged = packaged;
     app.whenReady = () => Promise.resolve();
     app.quit = () => { app.quitCalled = true; };
 
@@ -29,19 +36,22 @@ async function launch(env = {}) {
         constructor(options) {
             super();
             this.options = options;
-            this.webContents = { openDevTools: () => { this.devToolsOpened = true; } };
+            this.webContents = new EventEmitter();
+            this.webContents.openDevTools = () => { this.devToolsOpened = true; };
+            this.webContents.setWindowOpenHandler = handler => { this.openWindow = handler; };
             windows.push(this);
         }
         loadFile(file) { this.loadedFile = file; return Promise.resolve(); }
         loadURL(url) { this.loadedURL = url; return Promise.resolve(); }
+        removeMenu() { this.removedMenu = true; }
     }
 
     runInNewContext(compile('main.ts'), {
         exports: {},
         __dirname: compiledDirectory,
-        process: { env },
+        process: { env, platform },
         require: name => {
-            if (name === 'electron') return { app, BrowserWindow };
+            if (name === 'electron') return { app, BrowserWindow, dialog };
             if (name === 'path' || name === 'node:path') return path;
             throw new Error(`Unexpected shell dependency: ${name}`);
         },
@@ -49,6 +59,13 @@ async function launch(env = {}) {
     await Promise.resolve();
     return { app, windows };
 }
+
+test('Electron leaves editor shortcuts to Pentimento and preserves the macOS app menu', async () => {
+    for (const os of ['linux', 'win32', 'darwin']) {
+        const { windows } = await launch({}, os);
+        assert.equal(Boolean(windows[0].removedMenu), os !== 'darwin');
+    }
+});
 
 test('Electron production shell loads the launcher UI output with a sandboxed preload', async () => {
     const { windows } = await launch();
@@ -68,10 +85,21 @@ test('Electron development shell loads the configured Vite server without weaken
     const window = windows[0];
     assert.equal(window.loadedURL, 'http://127.0.0.1:5173');
     assert.equal(window.loadedFile, undefined);
+    assert.equal(window.options.webPreferences.preload, path.join(compiledDirectory, 'preload.js'));
     assert.equal(window.devToolsOpened, true);
     assert.equal(window.options.webPreferences.sandbox, true);
     assert.equal(window.options.webPreferences.contextIsolation, true);
     assert.equal(window.options.webPreferences.nodeIntegration, false);
+});
+
+test('packaged Electron stays on its local editor and refuses new windows', async () => {
+    const { windows: [editor] } = await launch({ VITE_DEV_SERVER_URL: 'https://example.org' }, 'linux', true);
+    assert.equal(editor.loadedURL, undefined);
+    assert.ok(editor.loadedFile);
+    assert.equal(editor.openWindow().action, 'deny');
+    let blocked = false;
+    editor.webContents.emit('will-navigate', {preventDefault() { blocked = true; }});
+    assert.ok(blocked);
 });
 
 test('Electron activation reuses an open window and recreates one only after it closes', async () => {
@@ -84,6 +112,19 @@ test('Electron activation reuses an open window and recreates one only after it 
     assert.equal(windows[1].loadedFile, windows[0].loadedFile);
     app.emit('window-all-closed');
     assert.equal(app.quitCalled, true);
+});
+
+test('Electron keeps the editor open unless the user explicitly discards unsaved edits', async () => {
+    const { app, windows: [editor] } = await launch();
+    let closed = false;
+    const event = {preventDefault() { closed = true; }};
+    editor.webContents.emit('will-prevent-unload', event);
+    assert.equal(editor.question.buttons[editor.question.defaultId], 'Keep editing');
+    assert.equal(editor.question.cancelId, editor.question.defaultId);
+    assert.equal(closed, false);
+    app.answer = 1;
+    editor.webContents.emit('will-prevent-unload', event);
+    assert.equal(closed, true);
 });
 
 test('Electron preload exposes only the runtime marker through contextBridge', () => {

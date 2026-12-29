@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// How long the end of file work is told, in seconds.
-const NOTICE_TIME: f64 = 5.0;
+const NOTICE_TIME: f64 = pentimento_frontend_core::NativeUiState::NOTICE_DURATION.as_secs_f64();
 
 /// The receipt that is on the screen, and since when.
 #[derive(Debug, Clone, Default)]

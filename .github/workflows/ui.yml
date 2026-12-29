@@ -1,0 +1,40 @@
+name: UI
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'ui/**'
+      - 'tests/ui/**'
+      - 'tests/contracts/**'
+      - 'src-electron/**'
+      - 'package*.json'
+      - 'tsconfig.json'
+      - 'vite.config.ts'
+      - 'crates/ipc/**'
+      - 'launcher.sh'
+      - '.github/workflows/ui.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ui-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            src-electron/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci --include=optional
+      - run: npm --prefix src-electron ci --ignore-scripts
+      - run: npm run lint:a11y && npm run typecheck
+      - run: npm test
+      - run: npm run build
