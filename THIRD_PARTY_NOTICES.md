@@ -32,3 +32,10 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Crispen
+
+The linear RGB gamut conversions in `crates/color/src/lib.rs` adapt the
+primaries and Bradford chromatic adaptation from
+[Crispen's gamut.rs](https://github.com/MrScripty/Crispen/blob/7d8006c1642920f03ce0387cf669a84aecce99d5/crates/crispen-core/src/color/gamut.rs).
+Copyright (c) 2026 Puma. See the [MIT license](crates/color/CRISPEN-LICENSE).

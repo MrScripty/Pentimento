@@ -5,6 +5,8 @@ members = [
     "crates/app-wasm",
     "crates/config",
     "crates/scene",
+    "crates/renderer",
+    "crates/color",
     "crates/webview",
     "crates/ipc",
     "crates/diffusion",
@@ -75,6 +77,8 @@ unsafe_code = "warn"
 opt-level = 3
 [profile.dev.package.sculpting]
 opt-level = 3
+[profile.dev.package.pentimento-renderer]
+opt-level = 2
 [profile.dev.package.pentimento-scene]
 opt-level = 2
 
@@ -95,6 +99,8 @@ opt-level = 0
 # The geometry, paint and lighting suites run millions of vector operations.
 [profile.ci.package.glam]
 opt-level = 2
+[profile.ci.package.pentimento-renderer]
+opt-level = 0
 [profile.ci.package.pentimento-scene]
 opt-level = 2
 [profile.ci.package.painting]

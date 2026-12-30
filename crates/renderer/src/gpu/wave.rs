@@ -1,0 +1,79 @@
+//! One wave per path depth, followed by one bounded shadow batch per light.
+//! Paths retain independent random streams even as shadow rays are compacted.
+use super::super::{Hit, LightPath};
+use super::*;
+use rayon::prelude::*;
+
+impl Intersector {
+    pub(in super::super) fn wave(
+        &mut self,
+        studio: &Studio,
+        paths: &mut [&mut LightPath],
+    ) -> Result<Vec<(Option<Hit>, Vec3)>, String> {
+        let mut rays: Vec<_> = paths
+            .iter()
+            .map(|path| (path.origin, path.dir, f32::INFINITY))
+            .collect();
+        let contacts = self.intersect(&rays)?;
+        let mut hits: Vec<_> = paths
+            .par_iter_mut()
+            .zip(contacts)
+            .map(|(path, contact)| {
+                let hit =
+                    contact.and_then(|(object, point)| studio.gpu_visible(path, object, point));
+                (hit, Vec3::ZERO)
+            })
+            .collect();
+
+        for source in 0..studio.lights.light_count() {
+            rays.clear();
+            let pending: Vec<_> = hits
+                .par_iter_mut()
+                .zip(paths.par_iter_mut())
+                .filter_map(|((hit, total), path)| {
+                    let connection = hit.as_ref()?.connection(path, studio, source)?;
+                    if !connection.sample.shadows {
+                        *total += connection.radiance;
+                        return None;
+                    }
+                    Some((total, connection))
+                })
+                .collect();
+            rays.extend(
+                pending
+                    .iter()
+                    .map(|(_, c)| (c.origin, c.sample.direction, c.sample.distance)),
+            );
+            let blockers = self.intersect(&rays)?;
+            pending
+                .into_par_iter()
+                .zip(blockers)
+                .for_each(|((total, c), blocker)| {
+                    let transmission = studio.shadow_transmission(
+                        c.origin,
+                        c.sample.direction,
+                        c.sample.distance,
+                        blocker,
+                    );
+                    if transmission != Vec3::ZERO {
+                        *total += c.radiance * transmission;
+                    }
+                });
+        }
+        Ok(hits)
+    }
+}
+
+impl Studio {
+    pub(super) fn shadow_transmission(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        distance: f32,
+        contact: Intersection,
+    ) -> Vec3 {
+        let blocker =
+            contact.and_then(|(object, point)| self.shade(&self.objects[object], point, dir));
+        self.transmission_from(origin, dir, distance, blocker)
+    }
+}

@@ -1,0 +1,490 @@
+//! Native jobs reuse the prepared acceleration structures across frames.
+mod denoise;
+use super::*;
+use glam::Mat3;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderDevice {
+    #[default]
+    Cpu,
+    /// Hardware intersections with host shading. Never selects a software adapter.
+    Gpu,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Job {
+    pub settings: RenderSettings,
+    pub view: View,
+    pub device: RenderDevice,
+    /// Relative standard error target. None selects fixed sampling.
+    pub noise_threshold: Option<f32>,
+    pub passes: bool,
+    pub denoise: bool,
+    /// Gamut of scene-linear film values. PNG requires Rec709.
+    pub output_space: ColorSpace,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RenderReport {
+    pub device: String,
+    pub size: [u32; 2],
+    pub paths: u64,
+    pub working_space: ColorSpace,
+    pub output_space: ColorSpace,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Png,
+    Exr,
+}
+
+/// An owned frame. Keeping the pixels alive does not retain the scene or device.
+pub struct Frame {
+    pub report: RenderReport,
+    film: Film,
+    passes: Option<Vec<Passes>>,
+}
+
+impl Frame {
+    /// Top-to-bottom, row-major, scene-linear, premultiplied RGBA.
+    pub fn pixels(&self) -> impl ExactSizeIterator<Item = [f32; 4]> + '_ {
+        let n = self.film.settings.samples as f32;
+        self.film.pixels.iter().map(move |p| (*p / n).to_array())
+    }
+
+    pub fn encode(&self, format: OutputFormat) -> Result<Vec<u8>, String> {
+        match format {
+            OutputFormat::Png if self.passes.is_some() || self.film.space != ColorSpace::Rec709 => {
+                Err("PNG requires Rec.709 output and no extra passes".into())
+            }
+            OutputFormat::Png => self.film.png(),
+            OutputFormat::Exr => match &self.passes {
+                Some(passes) => self.film.multichannel(passes),
+                None => self.film.exr(),
+            },
+        }
+    }
+}
+
+/// A reusable prepared scene. Changing camera, sample count, device, or
+/// output color does not rebuild meshes, spatial indices or material graphs.
+pub struct Renderer {
+    studio: Studio,
+    #[cfg(feature = "gpu")]
+    device: Option<gpu::Intersector>,
+}
+
+impl Renderer {
+    pub fn new(scene: Scene, lights: impl Lighting + 'static) -> Result<Self, String> {
+        Self::with_space(scene, lights, ColorSpace::Rec709)
+    }
+
+    pub fn with_space(
+        scene: Scene,
+        lights: impl Lighting + 'static,
+        working_space: ColorSpace,
+    ) -> Result<Self, String> {
+        let mut studio = Studio::prepare(scene, lights, working_space)?;
+        studio.prepare_lights()?;
+        Ok(Self {
+            studio,
+            #[cfg(feature = "gpu")]
+            device: None,
+        })
+    }
+
+    /// The color space used for light transport in the prepared scene.
+    pub fn working_space(&self) -> ColorSpace {
+        self.studio.working_space
+    }
+
+    /// Replace all overrides as one operation. A failure keeps the previous set.
+    pub fn set_materials(&mut self, mut materials: BTreeMap<u64, MaterialX>) -> Result<(), String> {
+        let mut next = Vec::with_capacity(self.studio.objects.len());
+        for object in &self.studio.objects {
+            let graph = materials.remove(&object.id);
+            if graph.as_ref().is_some_and(MaterialX::requires_uv)
+                && object.surface.face_uvs(0).is_none()
+            {
+                return Err(format!("MaterialX needs UVs on object {}", object.id));
+            }
+            next.push(graph);
+        }
+        if let Some(id) = materials.keys().next() {
+            return Err(format!("No visible renderable object with project ID {id}"));
+        }
+        let swap = |studio: &mut Studio, bindings: &mut Vec<Option<MaterialX>>| {
+            for (object, graph) in studio.objects.iter_mut().zip(bindings) {
+                std::mem::swap(&mut object.materialx, graph);
+            }
+        };
+        swap(&mut self.studio, &mut next);
+        match emitter::Emitters::new(&self.studio) {
+            Ok(lights) => self.studio.emitters = lights,
+            Err(error) => {
+                swap(&mut self.studio, &mut next);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return false from progress to cancel between waves. No files are opened.
+    pub fn render(
+        &mut self,
+        options: &Job,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        if options
+            .noise_threshold
+            .is_some_and(|t| !(t > 0. && t <= 1.))
+        {
+            return Err("Noise threshold must be greater than zero and at most one".into());
+        }
+        let mut job = Film::new(options.settings.clone(), options.view, options.output_space)?;
+        let total = job.height();
+        if !progress(0, total) {
+            return Ok(None);
+        }
+        let device_name = match options.device {
+            RenderDevice::Cpu => "CPU".to_owned(),
+            #[cfg(feature = "gpu")]
+            RenderDevice::Gpu => {
+                if self.device.is_none() {
+                    self.device = Some(gpu::Intersector::new(&self.studio)?);
+                }
+                let gpu = self.device.as_ref().ok_or("GPU initialization failed")?;
+                format!("GPU (hybrid) {}", gpu.name())
+            }
+            #[cfg(not(feature = "gpu"))]
+            RenderDevice::Gpu => return Err("GPU support is disabled in this build".into()),
+        };
+        for obj in &mut self.studio.objects {
+            obj.seconds = job.settings.seconds;
+        }
+        let mut report = RenderReport {
+            device: device_name,
+            working_space: self.studio.working_space,
+            output_space: options.output_space,
+            size: [job.settings.width, job.settings.height],
+            paths: 0,
+        };
+        let need_guides = options.passes || options.denoise;
+        let output = (self.working_space() != options.output_space)
+            .then(|| self.working_space().transform_to(options.output_space));
+        let variance_transform = output.filter(|_| options.passes);
+        let mut passes = Vec::new();
+        if need_guides {
+            let count = job.pixels.len();
+            // Multichannel output needs room for all encoded channels.
+            // The filter checks its own scratch buffers when it runs.
+            let encoding = if options.passes { 128 } else { 0 };
+            let bytes = count
+                .checked_mul(size_of::<Passes>() + encoding)
+                .ok_or("Render workspace overflow")?;
+            painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
+            passes
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Cannot allocate render passes: {e}"))?;
+        }
+        while job.first < job.pixels.len() {
+            let count = MAX_RAYS.min(job.pixels.len() - job.first);
+            let mut tile = vec![Pixel::default(); count];
+            for sample in 0..job.settings.samples {
+                let mut rays: Vec<_> = tile
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !p.converged(options.noise_threshold))
+                    .map(|(index, _)| Work {
+                        index,
+                        path: job.lens.path(&job.settings, job.first + index, sample),
+                        primary: Primary::default(),
+                        finished: false,
+                    })
+                    .collect();
+                if rays.is_empty() {
+                    break;
+                }
+                report.paths += rays.len() as u64;
+                while !rays.is_empty() {
+                    if !progress(job.rows(), total) {
+                        return Ok(None);
+                    }
+                    if let Err(error) = job.step(
+                        &self.studio,
+                        &mut rays,
+                        #[cfg(feature = "gpu")]
+                        if options.device == RenderDevice::Gpu {
+                            self.device.as_mut()
+                        } else {
+                            None
+                        },
+                    ) {
+                        #[cfg(feature = "gpu")]
+                        {
+                            self.device = None;
+                        }
+                        return Err(error);
+                    }
+                    for ray in rays.iter().filter(|r| r.finished) {
+                        tile[ray.index].add(ray, variance_transform)?;
+                    }
+                    rays.retain(|r| !r.finished);
+                }
+            }
+            for pixel in tile {
+                // The existing tone mapper and EXR writer expect sums at fixed spp.
+                job.pixels[job.first] =
+                    pixel.sum * (job.settings.samples as f32 / pixel.samples as f32);
+                if need_guides {
+                    passes.push(pixel.passes(variance_transform.is_some()));
+                }
+                job.first += 1;
+            }
+        }
+        if !progress(total, total) {
+            return Ok(None);
+        }
+
+        if options.denoise && !denoise::filter(&mut job, &passes, &mut progress)? {
+            return Ok(None);
+        }
+
+        // Only transform the completed film. Stopping and denoising always
+        // see the same working-space values, regardless of output primaries.
+        if let Some(matrix) = output {
+            for pixel in &mut job.pixels {
+                *pixel = (matrix * pixel.truncate()).extend(pixel.w);
+                if !pixel.is_finite() {
+                    return Err("Color conversion overflowed the film".into());
+                }
+            }
+            if options.passes {
+                for pass in &mut passes {
+                    pass.albedo = matrix * pass.albedo;
+                    pass.first = matrix * pass.first;
+                    pass.indirect = matrix * pass.indirect;
+                }
+            }
+        }
+        Ok(Some(Frame {
+            report,
+            film: job,
+            passes: options.passes.then_some(passes),
+        }))
+    }
+}
+
+struct Work {
+    index: usize,
+    path: LightPath,
+    primary: Primary,
+    finished: bool,
+}
+
+impl Film {
+    fn step(
+        &self,
+        studio: &Studio,
+        rays: &mut [Work],
+        #[cfg(feature = "gpu")] gpu: Option<&mut gpu::Intersector>,
+    ) -> Result<(), String> {
+        let finish = |ray: &mut Work, hit: Option<Hit>, direct: Option<Vec3>| {
+            let path = &mut ray.path;
+            let primary = path.depth == 0;
+            if primary && let Some(hit) = &hit {
+                ray.primary.albedo = hit.color;
+                ray.primary.normal = hit.normal;
+                ray.primary.distance = hit.position.distance(path.origin);
+                ray.primary.coverage = 1.;
+            }
+            ray.finished = !path.bounce(studio, &self.settings, hit.as_ref(), direct);
+            if primary {
+                ray.primary.first = path.radiance;
+            }
+        };
+        #[cfg(feature = "gpu")]
+        if let Some(device) = gpu {
+            let mut paths: Vec<_> = rays.iter_mut().map(|r| &mut r.path).collect();
+            let hits = device.wave(studio, &mut paths)?;
+            rays.par_iter_mut()
+                .zip(hits)
+                .for_each(|(ray, (hit, direct))| {
+                    finish(ray, hit, Some(direct));
+                });
+            return Ok(());
+        }
+        {
+            rays.par_iter_mut().for_each(|ray| {
+                let path = &mut ray.path;
+                let hit = studio.visible(path.origin, path.dir, &mut path.random);
+                finish(ray, hit, None);
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Primary {
+    albedo: Vec3,
+    normal: Vec3,
+    first: Vec3,
+    distance: f32,
+    coverage: f32,
+}
+
+#[derive(Clone, Default)]
+struct Pixel {
+    sum: Vec4,
+    m2: Vec4,
+    output_m2: Vec3,
+    primary: Primary,
+    samples: u32,
+}
+
+impl Pixel {
+    fn add(&mut self, ray: &Work, output: Option<Mat3>) -> Result<(), String> {
+        let value = ray.path.result();
+        let old_mean = self.sum / self.samples.max(1) as f32;
+        self.samples += 1;
+        self.sum += value;
+        let before = value - old_mean;
+        let after = value - self.sum / self.samples as f32;
+        self.m2 += before * after;
+        // Variance is not an RGB color. Transform each deviation before
+        // multiplying so correlated channels contribute the cross terms.
+        if let Some(matrix) = output {
+            self.output_m2 += (matrix * before.truncate()) * (matrix * after.truncate());
+        }
+        self.primary.albedo += ray.primary.albedo;
+        self.primary.normal += ray.primary.normal;
+        self.primary.first += ray.primary.first;
+        self.primary.distance += ray.primary.distance;
+        self.primary.coverage += ray.primary.coverage;
+        if !self.sum.is_finite()
+            || !self.m2.is_finite()
+            || !self.output_m2.is_finite()
+            || !self.primary.distance.is_finite()
+        {
+            return Err("Non-finite path sample. Check material and lighting ranges.".into());
+        }
+        Ok(())
+    }
+
+    fn converged(&self, threshold: Option<f32>) -> bool {
+        let Some(t) = threshold else { return false };
+        if self.samples < 16 {
+            return false;
+        }
+        let n = self.samples as f32;
+        let tolerance = (self.sum / n).abs().max(Vec4::splat(0.01)) * t;
+        self.m2.cmple(tolerance * tolerance * (n * (n - 1.))).all()
+    }
+
+    fn passes(&self, separate_variance: bool) -> Passes {
+        let n = self.samples as f32;
+        let hits = self.primary.coverage.max(1.);
+        let m2 = if separate_variance {
+            self.output_m2
+        } else {
+            self.m2.truncate()
+        };
+        let divisor = (n - 1.).max(1.);
+        Passes {
+            albedo: self.primary.albedo / hits,
+            normal: self.primary.normal.normalize_or_zero(),
+            first: self.primary.first / n,
+            indirect: (self.sum.truncate() - self.primary.first) / n,
+            distance: self.primary.distance / hits,
+            variance: m2.max(Vec3::ZERO) / divisor,
+            guide_variance: self.m2.truncate().max_element().max(0.) / divisor,
+            samples: self.samples,
+            coverage: self.primary.coverage / n,
+        }
+    }
+}
+
+struct Passes {
+    indirect: Vec3,
+    albedo: Vec3,
+    normal: Vec3,
+    first: Vec3,
+    distance: f32,
+    variance: Vec3,
+    guide_variance: f32,
+    samples: u32,
+    coverage: f32,
+}
+
+impl Film {
+    fn multichannel(&self, passes: &[Passes]) -> Result<Vec<u8>, String> {
+        use exr::prelude::{Encoding, Image, SpecificChannels, Vec2 as Position, WritableImage};
+        let size = (self.settings.width as usize, self.height());
+        let channels = SpecificChannels::build()
+            .with_channel("R")
+            .with_channel("G")
+            .with_channel("B")
+            .with_channel("A")
+            .with_channel("albedo.R")
+            .with_channel("albedo.G")
+            .with_channel("albedo.B")
+            .with_channel("normal.X")
+            .with_channel("normal.Y")
+            .with_channel("normal.Z")
+            .with_channel("Z")
+            .with_channel("coverage")
+            .with_channel("samples")
+            .with_channel("first.R")
+            .with_channel("first.G")
+            .with_channel("first.B")
+            .with_channel("indirect.R")
+            .with_channel("indirect.G")
+            .with_channel("indirect.B")
+            .with_channel("variance.R")
+            .with_channel("variance.G")
+            .with_channel("variance.B")
+            .with_pixel_fn(|pos: Position<usize>| {
+                let i = pos.1 * size.0 + pos.0;
+                let beauty = self.pixels[i] / self.settings.samples as f32;
+                let p = &passes[i];
+                let indirect = p.indirect;
+                (
+                    beauty.x,
+                    beauty.y,
+                    beauty.z,
+                    beauty.w,
+                    p.albedo.x,
+                    p.albedo.y,
+                    p.albedo.z,
+                    p.normal.x,
+                    p.normal.y,
+                    p.normal.z,
+                    p.distance,
+                    p.coverage,
+                    p.samples,
+                    p.first.x,
+                    p.first.y,
+                    p.first.z,
+                    indirect.x,
+                    indirect.y,
+                    indirect.z,
+                    p.variance.x,
+                    p.variance.y,
+                    p.variance.z,
+                )
+            });
+        let mut light = Image::from_encoded_channels(size, Encoding::SMALL_LOSSLESS, channels);
+        light.attributes.chromaticities = Some(self.space.chromaticities());
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        light
+            .write()
+            .to_buffered(&mut bytes)
+            .map_err(|e| format!("Cannot write EXR passes: {e}"))?;
+        Ok(bytes.into_inner())
+    }
+}

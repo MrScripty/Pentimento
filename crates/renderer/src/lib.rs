@@ -1,0 +1,427 @@
+//! Standalone path tracing. Prepare meshes and lights once with [Renderer],
+//! then render independent [Job]s on the CPU or a hardware compute adapter.
+//! The renderer does not open project files, textures, windows or output paths.
+#![forbid(unsafe_code)]
+use glam::{Vec2, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::{PI, TAU};
+
+pub use color::ColorSpace;
+use pentimento_color as color;
+mod input;
+pub use input::*;
+pub mod encoding;
+mod probes;
+pub use probes::{ProbeRandom, ProbeSample, ProbeScene};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent;
+pub const GPU_ENABLED: bool = cfg!(all(feature = "gpu", not(target_arch = "wasm32")));
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RAYS: usize = 65536;
+mod bsdf;
+mod emitter;
+mod environment;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+mod gpu;
+#[cfg(not(target_arch = "wasm32"))]
+mod materialx;
+#[cfg(not(target_arch = "wasm32"))]
+pub use materialx::{MaterialImage, MaterialX};
+mod shot;
+mod surface;
+mod tone;
+#[cfg(not(target_arch = "wasm32"))]
+pub use shot::native::{Frame, Job, OutputFormat, RenderDevice, RenderReport, Renderer};
+pub use shot::{OfflineRender, View};
+pub use tone::ToneMapping;
+
+/// Pinhole camera and deterministic sampling controls. Vertical FOV in degrees.
+/// A bounce count of zero includes direct illumination at the first hit.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenderSettings {
+    pub width: u32,
+    pub height: u32,
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub vertical_fov: f32,
+    pub samples: u32,
+    pub bounces: u32,
+    pub seed: u32,
+    pub exposure: f32,
+    /// Exclude the background from primary rays. Reflections still see it.
+    pub transparent: bool,
+    /// Sample moving light patterns at this time, in seconds.
+    pub seconds: f32,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            width: 512,
+            height: 512,
+            eye: [1.4, 1.0, 2.0],
+            target: [0.; 3],
+            vertical_fov: 38.,
+            samples: 8,
+            bounces: 3,
+            seed: 1,
+            exposure: 1.,
+            transparent: false,
+            seconds: 0.,
+        }
+    }
+}
+
+struct Geometry {
+    #[cfg(not(target_arch = "wasm32"))]
+    id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    materialx: Option<MaterialX>,
+    #[cfg(not(target_arch = "wasm32"))]
+    world_from_local: glam::Affine3A,
+    #[cfg(not(target_arch = "wasm32"))]
+    seconds: f32,
+    surface: painting::RayMesh,
+    normals: Vec<Vec3>,
+    colors: Vec<[f32; 4]>,
+    material: usize,
+}
+
+struct Hit {
+    /// Geometric normal towards the incident ray, scaled to clear the triangle.
+    offset_normal: Vec3,
+    light_cosine: f32,
+    unlit: bool,
+    position: Vec3,
+    normal: Vec3,
+    entering: bool,
+    opacity: f32,
+    two_sided: bool,
+    occlusion: f32,
+    ior: f32,
+    dielectric_f0: Vec3,
+    transmission_color: Vec3,
+    coat_roughness: f32,
+    glass: f32,
+    coat: f32,
+    sheen: f32,
+    color: Vec3,
+    emission: Vec3,
+    metallic: f32,
+    roughness: f32,
+}
+
+struct Studio {
+    emitters: emitter::Emitters,
+    environment: environment::EnvironmentSampler,
+    objects: Vec<Geometry>,
+    index: painting::RayIndex,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+    lights: Box<dyn Lighting>,
+    working_space: ColorSpace,
+}
+
+impl Studio {
+    #[cfg(test)]
+    fn new(scene: Scene, lights: impl Lighting + 'static) -> Result<Self, String> {
+        Self::prepare(scene, lights, ColorSpace::Rec709)
+    }
+
+    fn prepare(
+        scene: Scene,
+        lights: impl Lighting + 'static,
+        working_space: ColorSpace,
+    ) -> Result<Self, String> {
+        if working_space == ColorSpace::Aces2065_1 {
+            return Err(
+                "Choose rec709 or acescg for transport. AP0 is available for EXR output.".into(),
+            );
+        }
+        scene.validate()?;
+        lights.validate()?;
+        let mut objects = Vec::with_capacity(scene.meshes.len());
+        for piece in scene.meshes {
+            let transform = piece.transform;
+            let normal_matrix = transform.matrix3.inverse().transpose();
+            let positions: Vec<_> = piece
+                .positions
+                .iter()
+                .map(|p| transform.transform_point3(Vec3::from(*p)))
+                .collect();
+            let faces = piece.indices.as_chunks::<3>().0.to_vec();
+            let normals = if piece.normals.is_empty() {
+                let mut sums = vec![Vec3::ZERO; positions.len()];
+                for &face in &faces {
+                    // Generate in local space so mirrored transforms preserve
+                    // the same inside/outside convention as supplied normals.
+                    let [a, b, c] = face.map(|v| Vec3::from(piece.positions[v as usize]));
+                    let n = (b - a).cross(c - a);
+                    for i in face {
+                        sums[i as usize] += n;
+                    }
+                }
+                sums.into_iter()
+                    .map(|n| (normal_matrix * n).normalize_or_zero())
+                    .collect()
+            } else {
+                piece
+                    .normals
+                    .iter()
+                    .map(|n| (normal_matrix * Vec3::from(*n)).normalize_or_zero())
+                    .collect()
+            };
+            let surface = painting::RayMesh::new(positions, faces, piece.uvs)
+                .map_err(|e| format!("Cannot trace {}: {e:?}", piece.name))?;
+            objects.push(Geometry {
+                #[cfg(not(target_arch = "wasm32"))]
+                id: piece.id,
+                #[cfg(not(target_arch = "wasm32"))]
+                materialx: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                world_from_local: transform,
+                #[cfg(not(target_arch = "wasm32"))]
+                seconds: 0.,
+                surface,
+                normals,
+                colors: piece.colors,
+                material: piece.material,
+            });
+        }
+        let bounds = objects
+            .iter()
+            .map(|object| object.surface.bounds())
+            .collect::<Vec<_>>();
+        let index =
+            painting::RayIndex::new(&bounds).map_err(|e| format!("Invalid render bounds: {e}"))?;
+        Ok(Self {
+            emitters: Default::default(),
+            environment: Default::default(),
+            index,
+            objects,
+            lights: Box::new(lights),
+            working_space,
+            textures: scene.textures,
+            materials: scene.materials,
+        })
+    }
+
+    fn prepare_lights(&mut self) -> Result<(), String> {
+        self.emitters = emitter::Emitters::new(self)?;
+        self.environment = environment::EnvironmentSampler::new(self.lights.as_ref());
+        Ok(())
+    }
+
+    fn sky(&self, dir: Vec3, primary: bool, jitter: Vec2) -> Vec3 {
+        self.working_space.from_rec709() * self.lights.environment(dir, primary, jitter)
+    }
+
+    fn direct(&self, hit: &Hit, path: &mut LightPath) -> Vec3 {
+        let mut total = Vec3::ZERO;
+        for light in 0..self.lights.light_count() {
+            let Some(connection) = hit.connection(path, self, light) else {
+                continue;
+            };
+            let transmission = if connection.sample.shadows {
+                self.transmission(
+                    connection.origin,
+                    connection.sample.direction,
+                    connection.sample.distance,
+                )
+            } else {
+                Vec3::ONE
+            };
+            if transmission != Vec3::ZERO {
+                total += connection.radiance * transmission;
+            }
+        }
+        total
+    }
+}
+
+struct Connection {
+    origin: Vec3,
+    sample: LightSample,
+    radiance: Vec3,
+}
+
+impl Hit {
+    fn set_geometry(&mut self, [a, b, c]: [Vec3; 3], w: Vec3, dir: Vec3) {
+        let face = (b - a).cross(c - a).try_normalize().unwrap_or(self.normal);
+        let facing = face.dot(dir);
+        let normal = if facing > 0. { -face } else { face };
+        self.light_cosine = facing.abs();
+        // Project the rounding error of the barycentric reconstruction onto
+        // the face normal. A large translation parallel to a sheet must not
+        // make rays jump across a nearby sheet. Keep a small floor at zero.
+        let scale = a.abs() * w.x + b.abs() * w.y + c.abs() * w.z;
+        let distance = (4. * f32::EPSILON * normal.abs().dot(scale)).max(1e-7);
+        self.offset_normal = normal * distance;
+    }
+
+    fn reflects(&self, dir: Vec3) -> bool {
+        dir.dot(self.normal) > 0. && dir.dot(self.offset_normal) > 0.
+    }
+
+    fn continuation_origin(&self, dir: Vec3) -> Option<Vec3> {
+        // Reject a reflection that travels under the physical surface, or
+        // a refraction that never crossed it, even if a normal map allows it.
+        let side = dir.dot(self.normal).signum();
+        (dir.dot(self.offset_normal) * side > 0.)
+            .then_some(self.position + side * self.offset_normal)
+    }
+
+    // Both devices draw one sample per analytic light in source order.
+    fn connection(
+        &self,
+        path: &mut LightPath,
+        studio: &Studio,
+        source: usize,
+    ) -> Option<Connection> {
+        if self.unlit {
+            return None;
+        }
+        let origin = self.position + self.offset_normal;
+        let mut sample = studio.lights.sample(source, origin, path.random.pair())?;
+        sample.irradiance = studio.working_space.from_rec709() * sample.irradiance;
+        let cosine = sample.direction.dot(self.normal);
+        if !self.reflects(sample.direction) {
+            return None;
+        }
+        let radiance = self.brdf(-path.dir, sample.direction) * sample.irradiance * cosine;
+        Some(Connection {
+            origin,
+            sample,
+            radiance,
+        })
+    }
+}
+
+/// A random stream travels with its path, even when GPU batches compact
+/// surviving rays after a bounce. Only intersection varies by device.
+struct LightPath {
+    reflection_pdf: f32,
+    origin: Vec3,
+    dir: Vec3,
+    random: Random,
+    throughput: Vec3,
+    radiance: Vec3,
+    depth: u32,
+    alpha: f32,
+}
+
+impl LightPath {
+    fn result(&self) -> Vec4 {
+        self.radiance.extend(self.alpha)
+    }
+
+    fn bounce(
+        &mut self,
+        studio: &Studio,
+        settings: &RenderSettings,
+        nearest: Option<&Hit>,
+        batched_direct: Option<Vec3>,
+    ) -> bool {
+        let primary = self.depth == 0;
+        if primary {
+            if settings.transparent && nearest.is_none() {
+                self.alpha = 0.;
+                return false;
+            }
+            let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
+            let (keep, haze) = studio.lights.through_medium(self.dir, distance);
+            self.radiance += studio.working_space.from_rec709() * haze;
+            self.throughput *= studio.working_space.from_rec709() * keep;
+        }
+        let Some(hit) = nearest else {
+            self.radiance += self.throughput
+                * studio.environment.weight(self.dir, self.reflection_pdf)
+                * studio.sky(self.dir, primary, self.random.pair());
+            return false;
+        };
+        self.radiance +=
+            self.throughput * studio.mesh_emission(hit, self.origin, self.reflection_pdf);
+        if hit.unlit {
+            return false;
+        }
+        let offset = hit.offset_normal;
+        let view = -self.dir;
+        let direct = batched_direct.unwrap_or_else(|| studio.direct(hit, self));
+        let mesh = studio.mesh_light(
+            hit,
+            hit.position + offset,
+            view,
+            &mut self.random,
+            self.depth < settings.bounces,
+        );
+        let environment = studio.sample_environment(
+            hit,
+            hit.position + offset,
+            view,
+            &mut self.random,
+            self.depth < settings.bounces,
+        );
+        self.radiance += self.throughput * (direct + mesh + environment);
+        if self.depth == settings.bounces {
+            return false;
+        }
+        let Some((dir, weight)) = hit.scatter(view, &mut self.random) else {
+            return false;
+        };
+        let Some(origin) = hit.continuation_origin(dir) else {
+            return false;
+        };
+        self.reflection_pdf = hit.reflection_pdf(view, dir);
+        self.dir = dir;
+        self.origin = origin;
+        self.throughput *= weight * hit.occlusion;
+        if self.throughput.max_element() <= 0. {
+            return false;
+        }
+        if self.depth >= 3 {
+            let keep = self.throughput.max_element().clamp(0.05, 0.95);
+            if self.random.next() >= keep {
+                return false;
+            }
+            self.throughput /= keep;
+        }
+        self.depth += 1;
+        true
+    }
+}
+
+struct Random(u64);
+impl Random {
+    // Scramble path identities before advancing the stream. Otherwise the
+    // first paths of adjacent pixels can share shifted subsequences.
+    fn for_path(pixel: usize, seed: u32, sample: u32) -> Self {
+        let stream = Self::mix((pixel as u64).wrapping_add(0x9e3779b97f4a7c15));
+        Self(Self::mix(
+            stream ^ (u64::from(seed) << 32) ^ u64::from(sample),
+        ))
+    }
+
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    }
+
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        (Self::mix(self.0) >> 40) as f32 / 16777216.
+    }
+
+    fn pair(&mut self) -> Vec2 {
+        Vec2::new(self.next(), self.next())
+    }
+
+    fn cosine_hemisphere(&mut self, n: Vec3) -> Vec3 {
+        let (a, b) = n.any_orthonormal_pair();
+        let (s, c) = (TAU * self.next()).sin_cos();
+        let r = self.next();
+        n * (1. - r).sqrt() + (a * c + b * s) * r.sqrt()
+    }
+}

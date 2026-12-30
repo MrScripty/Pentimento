@@ -30,6 +30,21 @@ impl Bounds<'_> {
 }
 
 impl RayIndex {
+    /// Visit bounds and original primitive IDs in depth-first order for
+    /// acceleration structure uploads. An empty slice marks a branch, which
+    /// is followed by its two subtrees. An empty index yields no nodes.
+    pub fn preorder(&self) -> impl ExactSizeIterator<Item = (Vec3, Vec3, &[u32])> {
+        self.nodes.iter().map(|node| {
+            let start = node.start as usize;
+            let items = if node.count == 0 {
+                &[]
+            } else {
+                &self.order[start..start + node.count as usize]
+            };
+            (node.min, node.max, items)
+        })
+    }
+
     /// Build a hierarchy over independent objects. Empty scenes are valid.
     pub fn new(boxes: &[(Vec3, Vec3)]) -> Result<Self, SurfaceMeshError> {
         if boxes.len() >= NO_FACE as usize {
@@ -170,6 +185,16 @@ pub struct RayMesh {
 }
 
 impl RayMesh {
+    /// The same hierarchy used by [Self::raycast], indexed by face ID.
+    pub fn index(&self) -> &RayIndex {
+        &self.index
+    }
+
+    /// Number of faces addressable by [Self::face_positions].
+    pub fn face_count(&self) -> usize {
+        self.triangles.len()
+    }
+
     pub fn new(
         positions: Vec<Vec3>,
         triangles: Vec<[u32; 3]>,

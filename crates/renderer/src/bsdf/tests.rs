@@ -1,0 +1,206 @@
+use super::*;
+
+fn surface() -> Hit {
+    Hit {
+        offset_normal: Vec3::ZERO,
+        position: Vec3::ZERO,
+        normal: Vec3::Z,
+        light_cosine: 0.,
+        unlit: false,
+        entering: true,
+        opacity: 1.,
+        two_sided: false,
+        occlusion: 1.,
+        ior: 1.5,
+        dielectric_f0: Vec3::splat(0.04),
+        transmission_color: Vec3::ONE,
+        coat_roughness: 0.55,
+        glass: 0.,
+        coat: 0.,
+        sheen: 0.,
+        color: Vec3::ONE,
+        emission: Vec3::ZERO,
+        metallic: 0.,
+        roughness: 0.6,
+    }
+}
+
+fn sampled_reflection(hit: &Hit, view: Vec3) -> (Vec3, f32) {
+    let mut random = Random(932);
+    let mut sum = Vec3::ZERO;
+    let mut reflected = 0;
+    let paths = 100_000;
+    for _ in 0..paths {
+        if let Some((dir, weight)) = hit.scatter(view, &mut random) {
+            assert!((dir.length_squared() - 1.).abs() < 2e-5);
+            assert!(weight.is_finite() && weight.min_element() >= 0.);
+            if dir.dot(hit.normal) > 0. {
+                sum += weight;
+                reflected += 1;
+            }
+        }
+    }
+    (sum / paths as f32, reflected as f32 / paths as f32)
+}
+
+#[test]
+fn white_rough_metal_has_known_single_scattering_loss() {
+    let metal = Hit {
+        metallic: 1.,
+        roughness: 1.,
+        ..surface()
+    };
+    // At normal incidence with alpha = F0 = 1, f = 1 / (2π (1 + cos_l)).
+    // Integrating f cos_l over the hemisphere yields 1 - ln(2).
+    let l = Vec3::new(0.8, 0., 0.6);
+    let expected = Vec3::splat(1. / (TAU * (1. + l.z)));
+    assert!(metal.brdf(Vec3::Z, l).abs_diff_eq(expected, 1e-6));
+    let integral = Vec3::splat(1. - 2f32.ln());
+    let (sampled, probability) = sampled_reflection(&metal, Vec3::Z);
+    assert!(sampled.abs_diff_eq(integral, 0.005));
+    // Uniform outgoing directions on the sphere, including rejected samples.
+    assert!((probability - 0.5).abs() < 0.005);
+    assert!((metal.reflection_pdf(Vec3::Z, l) - 1. / (4. * PI)).abs() < 1e-6);
+}
+
+#[test]
+fn reciprocal_layered_reflection_matches_independent_hemisphere_quadrature() {
+    let layered = Hit {
+        metallic: 0.3,
+        coat: 0.7,
+        glass: 0.25,
+        sheen: 0.9,
+        color: Vec3::new(0.95, 0.27, 0.04),
+        dielectric_f0: Vec3::new(0.05, 0.13, 0.08),
+        ..surface()
+    };
+    let view = Vec3::new(0., 0.8, 0.6);
+    let mut integral = Vec3::ZERO;
+    let mut probability = 0.;
+    let steps = 128;
+    for i in 0..steps {
+        let z = (i as f32 + 0.5) / steps as f32;
+        let radius = (1. - z * z).sqrt();
+        for j in 0..steps {
+            let (s, c) = (TAU * j as f32 / steps as f32).sin_cos();
+            let dir = Vec3::new(c * radius, s * radius, z);
+            let forward = layered.brdf(view, dir);
+            assert!(forward.abs_diff_eq(layered.brdf(dir, view), 2e-5));
+            integral += forward * z;
+            probability += layered.reflection_pdf(view, dir);
+        }
+    }
+    integral *= TAU / (steps * steps) as f32;
+    probability *= TAU / (steps * steps) as f32;
+    assert!(integral.min_element() > 0. && integral.max_element() <= 1.);
+    let (sampled, frequency) = sampled_reflection(&layered, view);
+    assert!(
+        (probability - frequency).abs() < 0.005,
+        "{probability} vs {frequency}"
+    );
+    assert!(
+        sampled.abs_diff_eq(integral, 0.01),
+        "{sampled} vs {integral}"
+    );
+    assert_eq!(layered.brdf(view, Vec3::NEG_Z), Vec3::ZERO);
+}
+
+#[test]
+fn clear_glass_scales_radiance_and_tints_only_on_entry() {
+    let mut glass = Hit {
+        transmission_color: Vec3::new(0.8, 0.3, 0.1),
+        glass: 1.,
+        roughness: 0.,
+        ..surface()
+    };
+    let mut random = Random(123);
+    let view = Vec3::new(0.6, 0., 0.8);
+    let (dir, entering) = glass.scatter(view, &mut random).unwrap();
+    assert!(dir.z < 0. && (dir.x + 0.4).abs() < 0.005);
+    assert!(entering.abs_diff_eq(glass.transmission_color / 2.25, 1e-4));
+    glass.entering = false;
+    let (dir, leaving) = glass.scatter(-dir, &mut random).unwrap();
+    assert!(dir.z < 0. && (dir.x + 0.6).abs() < 0.01);
+    assert!((entering * leaving).abs_diff_eq(glass.transmission_color, 1e-4));
+    // Above the critical angle, the polished exit face reflects instead.
+    let (dir, weight) = glass.scatter(Vec3::new(0.8, 0., 0.6), &mut random).unwrap();
+    assert!(dir.z > 0. && weight.abs_diff_eq(Vec3::ONE, 1e-4));
+}
+
+#[test]
+fn index_matched_glass_at_grazing_is_invisible_even_when_rough() {
+    let matched = Hit {
+        glass: 1.,
+        roughness: 1.,
+        ior: 1.,
+        dielectric_f0: Vec3::ZERO,
+        ..surface()
+    };
+    let view = Vec3::new(1., 0., 0.0001).normalize();
+    let mut random = Random(516);
+    let mirror = (-view).reflect(matched.normal);
+    assert_eq!(matched.brdf(view, mirror), Vec3::ZERO);
+    assert_eq!(matched.scatter(view, &mut random), Some((-view, Vec3::ONE)));
+}
+
+#[test]
+fn extreme_authored_ior_does_not_poison_a_highlight() {
+    let glass = Hit {
+        glass: 1.,
+        ior: f32::MAX,
+        ..surface()
+    };
+    assert!(glass.brdf(Vec3::Z, Vec3::Z).is_finite());
+}
+
+#[test]
+fn translated_thin_sheets_keep_the_next_interface_and_avoid_grazing_self_hits() {
+    let center = Vec3::new(100_000., 0., 0.);
+    let sheet = [
+        center - Vec3::X - Vec3::Y,
+        center + Vec3::X - Vec3::Y,
+        center + Vec3::Y,
+    ];
+    let mut vertices = sheet.to_vec();
+    vertices.extend(sheet.map(|p| p - Vec3::Z * 0.1));
+    let mesh = painting::RayMesh::new(vertices, vec![[0, 1, 2], [3, 4, 5]], vec![]).unwrap();
+    let ray = |origin, dir| mesh.raycast(origin, dir, 1., painting::FaceSides::Both);
+    let first = ray(center + Vec3::Z * 0.5, Vec3::NEG_Z).unwrap().point;
+    let mut hit = Hit {
+        position: first.position,
+        ..surface()
+    };
+    hit.set_geometry(sheet, first.barycentric, Vec3::NEG_Z);
+
+    let grazing = Vec3::new(0., 1., 0.00001).normalize();
+    let reflected = hit.continuation_origin(grazing).unwrap();
+    assert!(reflected.z > 0. && ray(reflected, grazing).is_none());
+    let transmitted = hit.continuation_origin(Vec3::NEG_Z).unwrap();
+    assert!(transmitted.z < 0.);
+    assert_eq!(ray(transmitted, Vec3::NEG_Z).unwrap().point.face, 1);
+
+    // Reverse side and winding both leave the offset facing the incident ray.
+    hit.set_geometry(sheet, first.barycentric, Vec3::Z);
+    assert!(hit.offset_normal.z < 0.);
+    hit.set_geometry(
+        [sheet[1], sheet[0], sheet[2]],
+        first.barycentric,
+        Vec3::NEG_Z,
+    );
+    assert!(hit.offset_normal.z > 0.);
+}
+
+#[test]
+fn a_steep_normal_map_cannot_reflect_light_below_the_face() {
+    let mut hit = Hit {
+        normal: Vec3::new(0.8, 0., 0.6),
+        ..surface()
+    };
+    hit.set_geometry([Vec3::ZERO, Vec3::X, Vec3::Y], Vec3::X, Vec3::NEG_Z);
+    let wrong_side = Vec3::new(0.8, 0., -0.6);
+    assert!(wrong_side.dot(hit.normal) > 0.);
+    assert!(!hit.reflects(wrong_side));
+    assert!(hit.continuation_origin(wrong_side).is_none());
+    assert!(hit.continuation_origin(-wrong_side).is_none());
+    assert!(hit.reflects(Vec3::Z));
+}

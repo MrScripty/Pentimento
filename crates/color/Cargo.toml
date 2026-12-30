@@ -1,0 +1,22 @@
+[package]
+name = "pentimento-color"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scene-linear ACEScg processing and input color transforms for Pentimento"
+
+[features]
+schema = ["dep:schemars"]
+
+[dependencies]
+serde.workspace = true
+glam.workspace = true
+schemars = { workspace = true, optional = true }
+exr = { version = "1.74", default-features = false }
+png = "0.18"
+image = { version = "0.25", default-features = false }
+moxcms = { version = "=0.8.2", default-features = false, features = ["extended_range", "lut"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["png","jpeg","webp","exr","hdr"] }

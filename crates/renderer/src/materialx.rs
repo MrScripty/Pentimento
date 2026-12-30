@@ -1,0 +1,494 @@
+//! Render a connected MaterialX surface in the intersection shader. A compiled
+//! document owns only reachable instructions and their explicitly bound images.
+//! Graph evaluation does not parse XML, allocate on the heap or open files.
+//!
+//! Supported inputs cover Standard Surface base, metalness, specular color,
+//! weight, roughness and IOR, transmission weight and color, coat weight
+//! and roughness, sheen weight, normal, emission and opacity. Unlit takes
+//! emission, emission color and opacity. Other lobes can appear only as
+//! explicit neutral literals from the standard definitions.
+//!
+//! See [graph] for graph and type resolution and `materialx/nodes.rs` for the
+//! supported operations, including arithmetic, channel selection, numeric
+//! blends, comparisons, color adjustments, UV transforms, procedural
+//! patterns, image sampling, geometric inputs and tangent-space normals.
+//! A scalar is broadcast to all lanes. Nonfinite intermediate components
+//! become zero so singular operations stay local to a sample.
+use super::{Geometry, Hit, Vec2, Vec3, Vec4};
+use crate::{
+    ColorSpace,
+    color::{SourceSpace, srgb_to_linear},
+};
+use image::DynamicImage;
+use painting::SurfacePoint;
+use std::{collections::HashMap, sync::Arc};
+
+mod graph;
+#[path = "materialx/image.rs"]
+mod managed_image;
+pub use managed_image::MaterialImage;
+mod patterns;
+#[cfg(test)]
+mod tests;
+mod texture;
+
+/// A compiled MaterialX 1.38/1.39 surface for offline rendering.
+///
+/// Supports Standard Surface and unlit surfaces with a subset of the standard
+/// node library. Unsupported reachable operations fail at compile time. The
+/// selected surface replaces the object's previous material on every ray.
+///
+/// A local, single-output nodedef with a nodegraph implementation may bind
+/// typed interface inputs or use literal defaults. Up to 16 nested definitions,
+/// 32 aliases per port, 1024 expanded nodes and 512 numeric registers are
+/// supported. No external includes, source-code implementations, volumes,
+/// displacement or custom BSDF closures. Noise nodes use Pentimento's basis.
+#[derive(Clone)]
+pub struct MaterialX(Arc<Program>);
+
+type Images = HashMap<String, MaterialImage>;
+
+impl MaterialX {
+    /// Maximum UTF-8 XML document length. The parser also limits XML nodes
+    /// and the amount of work each intersection may perform.
+    pub const MAX_XML_BYTES: usize = 4 * 1024 * 1024;
+
+    /// Compile an image-free document. Omit the name for a single material.
+    pub fn parse(xml: &str, material: Option<&str>) -> Result<Self, String> {
+        Self::with_images(xml, material, &HashMap::new())
+    }
+
+    /// Resolve image nodes by literal filename (including any MaterialX
+    /// fileprefix) in the supplied map. A single `<UDIM>` token selects concrete
+    /// keys numbered 1001 through 9999 in ten columns. At least one tile must
+    /// exist. Missing tiles and constant-mode borders use the image default.
+    /// The caller owns file access and decoding. Color inputs default to
+    /// linear Rec.709. Labels on a literal, filename or ancestor can select
+    /// sRGB, Display P3, Rec.2020, Adobe RGB, their linear variants,
+    /// ACEScg (AP1), ACES2065-1 (AP0), or raw channels. RGB is
+    /// converted to the render working space before graph operations.
+    /// Alpha, scalar and vector inputs always remain data.
+    pub fn with_images(
+        xml: &str,
+        material: Option<&str>,
+        images: &HashMap<String, Arc<DynamicImage>>,
+    ) -> Result<Self, String> {
+        let images = images
+            .iter()
+            .map(|(key, image)| {
+                (
+                    key.clone(),
+                    MaterialImage::inline(image.clone(), false, false),
+                )
+            })
+            .collect();
+        Self::with_managed_images(xml, material, &images)
+    }
+
+    /// Compile against supplied images with per-file source profiles.
+    pub fn with_managed_images(
+        xml: &str,
+        material: Option<&str>,
+        images: &HashMap<String, MaterialImage>,
+    ) -> Result<Self, String> {
+        graph::compile(xml, material, images)
+            .map(|program| Self(Arc::new(program)))
+            .map_err(|error| format!("MaterialX: {error}"))
+    }
+
+    pub(super) fn can_emit(&self) -> bool {
+        let program = &self.0;
+        let weight = &program.code[program.surface.emission].op;
+        let color = &program.code[program.surface.emission_color].op;
+        !matches!(weight, Op::Literal(v) if v.x <= 0.)
+            && !matches!(color, Op::Literal(v) | Op::Color(v, _) if v.truncate() == Vec3::ZERO)
+    }
+
+    pub(super) fn requires_uv(&self) -> bool {
+        self.0
+            .code
+            .iter()
+            .any(|op| matches!(op.op, Op::Uv | Op::NormalMap(..)))
+    }
+
+    pub(super) fn hit(
+        &self,
+        object: &Geometry,
+        point: &SurfacePoint,
+        normal: Vec3,
+        entering: bool,
+        seconds: f32,
+        working_space: ColorSpace,
+    ) -> Hit {
+        let sample = Sample {
+            object,
+            point,
+            normal,
+            seconds,
+            working_space,
+        };
+        if self.0.code.len() <= 64 {
+            self.0.shade(&sample, entering, &mut [Vec4::ZERO; 64])
+        } else {
+            self.0
+                .shade(&sample, entering, &mut [Vec4::ZERO; MAX_REGISTERS])
+        }
+    }
+}
+
+// Includes literals and synthesized inputs. A per-ray stack budget of 8 KiB.
+const MAX_REGISTERS: usize = 512;
+const LUMINANCE: Vec3 = Vec3::new(0.2722287, 0.6740818, 0.0536895);
+type Slot = usize;
+
+struct Program {
+    code: Vec<Instruction>,
+    surface: Surface,
+}
+
+struct Surface {
+    unlit: bool,
+    base: Slot,
+    color: Slot,
+    metalness: Slot,
+    specular: Slot,
+    specular_color: Slot,
+    roughness: Slot,
+    ior: Slot,
+    transmission: Slot,
+    transmission_color: Slot,
+    coat: Slot,
+    coat_roughness: Slot,
+    sheen: Slot,
+    emission: Slot,
+    emission_color: Slot,
+    opacity: Slot,
+    normal: Option<Slot>,
+}
+
+struct Sample<'a> {
+    object: &'a Geometry,
+    point: &'a SurfacePoint,
+    normal: Vec3,
+    seconds: f32,
+    working_space: ColorSpace,
+}
+
+struct Instruction {
+    op: Op,
+    width: usize,
+}
+
+enum TransformKind {
+    Point,
+    Vector,
+    Normal,
+}
+
+#[derive(Clone, Copy)]
+enum Encoding {
+    Raw,
+    Srgb,
+    Linear(ColorSpace),
+    Assigned(SourceSpace),
+    Associated(SourceSpace),
+}
+
+impl Encoding {
+    // Explicit file labels retain their own primaries even when the EXR
+    // header disagrees. Raw color, vectors and masks remain byte-for-byte data.
+    fn associated(self) -> Self {
+        match self {
+            Self::Raw => Self::Raw,
+            Self::Srgb => Self::Associated(SourceSpace::Srgb),
+            Self::Linear(ColorSpace::Rec709) => Self::Associated(SourceSpace::LinearRec709),
+            Self::Linear(ColorSpace::AcesCg) => Self::Associated(SourceSpace::AcesCg),
+            Self::Linear(ColorSpace::Aces2065_1) => Self::Associated(SourceSpace::Aces2065_1),
+            Self::Assigned(space) | Self::Associated(space) => Self::Associated(space),
+        }
+    }
+
+    // Decode transfer functions once at compile time for literals and
+    // before interpolation for texture samples. Alpha is always linear.
+    fn linearize(self, value: Vec4) -> (Vec4, Option<ColorSpace>) {
+        match self {
+            Self::Raw => (value, None),
+            Self::Linear(space) => (value, Some(space)),
+            Self::Associated(space) => {
+                let rgb = pentimento_color::unassociate_rgb(value.truncate(), value.w);
+                (
+                    space.to_acescg(rgb).extend(value.w),
+                    Some(ColorSpace::AcesCg),
+                )
+            }
+            Self::Assigned(space) => (
+                space.to_acescg(value.truncate()).extend(value.w),
+                Some(ColorSpace::AcesCg),
+            ),
+            Self::Srgb => (
+                value.truncate().map(srgb_to_linear).extend(value.w),
+                Some(ColorSpace::Rec709),
+            ),
+        }
+    }
+}
+
+fn convert_color(value: Vec4, src: ColorSpace, dst: ColorSpace) -> Vec4 {
+    if src == dst {
+        value
+    } else {
+        (src.transform_to(dst) * value.truncate()).extend(value.w)
+    }
+}
+
+enum Op {
+    Literal(Vec4),
+    Color(Vec4, ColorSpace),
+    Uv,
+    Position {
+        world: bool,
+    },
+    Normal {
+        world: bool,
+    },
+    Transform(Slot, TransformKind, bool),
+    NormalMap(Slot, Slot),
+    VertexColor,
+    Time,
+    Image(texture::Texture, Slot, Slot),
+    Unary(Slot, fn(Vec4) -> Vec4),
+    Binary(Slot, Slot, fn(Vec4, Vec4) -> Vec4),
+    Ternary(Slot, Slot, Slot, fn(Vec4, Vec4, Vec4) -> Vec4),
+    Select(Slot, Slot, Slot, Slot, fn(f32, f32) -> bool),
+    Combine([Slot; 4]),
+    Swizzle(Slot, [usize; 4]),
+    Checker(Slot, Slot, Slot, Slot, Slot),
+    Place(Slot, Slot, Slot, Slot, Slot, bool),
+    Pattern {
+        shape: patterns::Pattern,
+        coords: Slot,
+        size: Slot,
+        tiled: bool,
+        staggered: bool,
+    },
+    Worley {
+        coords: Slot,
+        jitter: Slot,
+        volume: bool,
+        solid: bool,
+    },
+    Noise {
+        coords: Slot,
+        amplitude: Slot,
+        pivot: Slot,
+        octaves: usize,
+        lacunarity: Slot,
+        diminish: Slot,
+    },
+}
+
+fn xy(v: Vec4) -> Vec2 {
+    v.truncate().truncate()
+}
+
+fn pair(v: Vec2) -> Vec4 {
+    v.extend(0.).extend(0.)
+}
+
+impl Op {
+    fn eval(&self, sample: &Sample, r: &[Vec4]) -> Vec4 {
+        let Sample {
+            object,
+            point,
+            normal,
+            seconds,
+            working_space,
+        } = *sample;
+        match *self {
+            Self::Literal(v) => v,
+            Self::Color(v, src) => convert_color(v, src, working_space),
+            Self::Uv => pair(object.surface.uv(point).unwrap_or_default()),
+            Self::Position { world } => {
+                let p = if world {
+                    point.position
+                } else {
+                    object
+                        .world_from_local
+                        .inverse()
+                        .transform_point3(point.position)
+                };
+                p.extend(0.)
+            }
+            Self::Normal { world } => {
+                let n = if world {
+                    normal
+                } else {
+                    (object.world_from_local.matrix3.transpose() * normal).normalize_or_zero()
+                };
+                n.extend(0.)
+            }
+            Self::Transform(v, ref kind, to_world) => {
+                let affine = if to_world {
+                    object.world_from_local
+                } else {
+                    object.world_from_local.inverse()
+                };
+                let input = r[v].truncate();
+                let result = match kind {
+                    TransformKind::Point => affine.transform_point3(input),
+                    TransformKind::Vector => affine.transform_vector3(input),
+                    TransformKind::Normal => {
+                        (affine.matrix3.inverse().transpose() * input).normalize_or_zero()
+                    }
+                };
+                result.extend(0.)
+            }
+            Self::NormalMap(v, scale) => {
+                let mut n = r[v].truncate() * 2. - 1.;
+                n.x *= r[scale].x;
+                n.y *= r[scale].y;
+                object
+                    .mapped_normal(point.face, normal, n, false)
+                    .unwrap_or(normal)
+                    .extend(0.)
+            }
+            Self::VertexColor => {
+                if object.colors.is_empty() {
+                    return Vec4::ONE;
+                }
+                let [a, b, c] = object
+                    .surface
+                    .render_corners(point.face)
+                    .map(|i| Vec4::from_array(object.colors[i as usize]));
+                let w = point.barycentric;
+                convert_color(
+                    a * w.x + b * w.y + c * w.z,
+                    ColorSpace::Rec709,
+                    working_space,
+                )
+            }
+            Self::Time => Vec4::splat(seconds),
+            Self::Image(ref image, uv, default) => {
+                image.sample(xy(r[uv]), r[default], working_space)
+            }
+            Self::Unary(a, f) => f(r[a]),
+            Self::Binary(a, b, f) => f(r[a], r[b]),
+            Self::Ternary(a, b, c, f) => f(r[a], r[b], r[c]),
+            Self::Select(a, b, t, f, test) => {
+                if test(r[a].x, r[b].x) {
+                    r[t]
+                } else {
+                    r[f]
+                }
+            }
+            Self::Combine(slots) => Vec4::from_array(slots.map(|i| r[i].x)),
+            Self::Swizzle(i, channels) => {
+                let v = r[i];
+                let table = [v.x, v.y, v.z, v.w, 0., 1.];
+                Vec4::from_array(channels.map(|c| table[c]))
+            }
+            Self::Checker(uv, tiling, offset, a, b) => {
+                let p = xy(r[uv] * r[tiling] - r[offset]).floor();
+                if (p.x + p.y).rem_euclid(2.) == 1. {
+                    r[a]
+                } else {
+                    r[b]
+                }
+            }
+            Self::Place(uv, pivot, scale, rotate, offset, trs) => {
+                let p = xy(r[uv] - r[pivot]);
+                let angle = -r[rotate].x.to_radians();
+                let p = if trs {
+                    (p - xy(r[offset])).rotate_angle(angle) / xy(r[scale])
+                } else {
+                    (p / xy(r[scale])).rotate_angle(angle) - xy(r[offset])
+                };
+                pair(p + xy(r[pivot]))
+            }
+            Self::Pattern {
+                ref shape,
+                coords,
+                size,
+                tiled,
+                staggered,
+            } => shape.sample(xy(r[coords]), r[size].x, tiled, staggered),
+            Self::Worley {
+                coords,
+                jitter,
+                volume,
+                solid,
+            } => patterns::worley(r[coords].truncate(), r[jitter].x, volume, solid),
+            Self::Noise {
+                coords,
+                amplitude,
+                pivot,
+                octaves,
+                lacunarity,
+                diminish,
+            } => {
+                // Use the renderer's coherent noise basis. The standard node
+                // controls are shared, but the basis is implementation specific.
+                let mut p = r[coords].truncate();
+                let mut weight = r[amplitude];
+                let mut sum = r[pivot];
+                for _ in 0..octaves {
+                    let band = |d| 2. * painting::tip::noise3(p + Vec3::splat(d)) - 1.;
+                    sum += weight * Vec4::new(band(0.), band(19.), band(43.), band(83.));
+                    p *= r[lacunarity].x;
+                    weight *= r[diminish].x;
+                }
+                sum
+            }
+        }
+    }
+}
+
+impl Program {
+    fn shade(&self, sample: &Sample, entering: bool, registers: &mut [Vec4]) -> Hit {
+        for (i, op) in self.code.iter().enumerate() {
+            let value = op.op.eval(sample, &registers[..i]);
+            // Scalars broadcast in mixed-type operations. Unused vector lanes
+            // must be zero for geometry operations such as normalize and dot.
+            let value = match op.width {
+                1 => Vec4::splat(value.x),
+                2 => pair(xy(value)),
+                3 => value.with_w(0.),
+                _ => value,
+            };
+            // Singular math (e.g. divide by zero) must not poison an entire pixel.
+            registers[i] = value.map(|x| if x.is_finite() { x } else { 0. });
+        }
+        let s = &self.surface;
+        let factor = |i: Slot| registers[i].x.clamp(0., 1.);
+        let color = |i: Slot| registers[i].truncate().clamp(Vec3::ZERO, Vec3::ONE);
+        let ior = registers[s.ior].x.max(1.);
+        let f0 = ((ior - 1.) / (ior + 1.)).powi(2);
+        let normal = s
+            .normal
+            .and_then(|i| registers[i].truncate().try_normalize())
+            .filter(|n| n.dot(sample.normal) > 0.)
+            .unwrap_or(sample.normal);
+        Hit {
+            offset_normal: Vec3::ZERO,
+            light_cosine: 0.,
+            unlit: s.unlit,
+            position: sample.point.position,
+            normal: if entering { normal } else { -normal },
+            entering,
+            opacity: color(s.opacity).dot(LUMINANCE).clamp(0., 1.),
+            two_sided: true,
+            occlusion: 1.,
+            ior,
+            dielectric_f0: color(s.specular_color) * (factor(s.specular) * f0),
+            glass: factor(s.transmission),
+            transmission_color: color(s.transmission_color),
+            coat: factor(s.coat),
+            coat_roughness: factor(s.coat_roughness),
+            sheen: factor(s.sheen),
+            color: color(s.color) * factor(s.base),
+            emission: registers[s.emission_color].truncate() * registers[s.emission].x.max(0.),
+            metallic: factor(s.metalness),
+            roughness: factor(s.roughness),
+        }
+    }
+}
