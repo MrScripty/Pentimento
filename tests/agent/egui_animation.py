@@ -71,14 +71,14 @@ def exercise(display, editor, window, project, folder):
     # Record a full second at 24 fps. The last frame includes the last key.
     # The saved cursor must stay at 0.5 for the editing operation that follows.
     click(1749, 474)
-    stage("frames", lambda f: f.getpixel((1023, 397))[0] < 40
-          and 54 < f.getpixel((1080, 504))[0] < 64)
-    click(771, 462)
-    stage("actors", lambda f: f.getpixel((1060, 359))[0] < 40
-          and f.getpixel((1080, 504))[0] < 40 and 42 < f.getpixel((1190, 457))[0] < 49)
-    click(819, 456)
-    stage("playing", lambda f: 54 < f.getpixel((1190, 457))[0] < 64)
-    click(1023, 359)
+    stage("frames", lambda f: f.getpixel((1023, 377))[0] < 40
+          and 54 < f.getpixel((1080, 484))[0] < 64)
+    click(771, 443)
+    stage("actors", lambda f: f.getpixel((1060, 339))[0] < 40
+          and f.getpixel((1080, 484))[0] < 40 and 42 < f.getpixel((1190, 437))[0] < 49)
+    click(819, 436)
+    stage("playing", lambda f: 54 < f.getpixel((1190, 437))[0] < 64)
+    click(1023, 339)
     input_event("type", "--delay", "12", str(folder / "native.png"))
     input_event("key", "Return")
     stage("rendered", lambda f: (folder / "native-000025.png").is_file()
