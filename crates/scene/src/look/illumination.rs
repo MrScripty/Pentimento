@@ -89,6 +89,8 @@ enum SurroundingLight {
 
 pub(crate) struct Illumination {
     pub sources: Vec<Source>,
+    /// Radiance of scene white for unlit and MaterialX colors.
+    pub(crate) unit: f32,
     around: SurroundingLight,
     tint: f32,
     rotation: Quat,
@@ -162,6 +164,7 @@ impl Setup {
         };
         Illumination {
             sources,
+            unit,
             around,
             tint: of.brightness * unit,
             rotation: surroundings::rotation(of, 0.).inverse(),

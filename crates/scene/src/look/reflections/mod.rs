@@ -9,7 +9,7 @@
 mod cube;
 mod lobe;
 
-use super::environment::{Environment, Level, cube_image, pack};
+use super::environment::{Environment, HalfPixel, Level, PreviewPixel, cube_image};
 use bevy::image::Image;
 use bevy::math::Vec3;
 use cube::{Cube, Sum};
@@ -49,8 +49,16 @@ pub(super) struct Lighting {
 
 /// Work out the light of a panorama. This takes some processor seconds.
 pub(super) fn lighting(environment: &Environment) -> Lighting {
+    if environment.managed() {
+        lighting_as::<HalfPixel>(environment)
+    } else {
+        lighting_as::<u32>(environment)
+    }
+}
+
+fn lighting_as<P: PreviewPixel>(environment: &Environment) -> Lighting {
     let panorama = environment.level();
-    let (sharp, reduced) = sharpest(&panorama);
+    let (sharp, reduced) = sharpest::<P>(&panorama);
     drop(panorama);
     let levels = reduced_levels(reduced);
     let small = levels.iter().find(|level| level.edge() == SUM_EDGE);
@@ -61,17 +69,17 @@ pub(super) fn lighting(environment: &Environment) -> Lighting {
         let lobe = Lobe::new(level as f32 / (LEVELS - 1) as f32);
         blurred(&levels, &sum, &lobe, edge).packed()
     });
-    let specular: Vec<Vec<u32>> = std::iter::once(sharp).chain(blurred).collect();
+    let specular: Vec<Vec<P>> = std::iter::once(sharp).chain(blurred).collect();
     Lighting {
-        diffuse: cube_image(SOFT_EDGE as u32, &[soft.packed()]),
+        diffuse: cube_image(SOFT_EDGE as u32, &[soft.packed::<P>()]),
         specular: cube_image(EDGE as u32, &specular),
     }
 }
 
 /// The mirrored panorama, and the same at half its size.
-fn sharpest(panorama: &Level) -> (Vec<u32>, Cube) {
+fn sharpest<P: PreviewPixel>(panorama: &Level) -> (Vec<P>, Cube) {
     let half = EDGE / 2;
-    let groups: Vec<([u32; 4], Vec3)> = (0..half * half * 6)
+    let groups: Vec<([P; 4], Vec3)> = (0..half * half * 6)
         .into_par_iter()
         .map(|i| {
             let (face, x, y) = (i / (half * half), i % half * 2, i / half % half * 2);
@@ -79,7 +87,7 @@ fn sharpest(panorama: &Level) -> (Vec<u32>, Cube) {
                 let direction = cube::direction(face, EDGE, x + right, y + down);
                 panorama.at(cube::in_the_world(direction))
             });
-            (light.map(pack), light.iter().sum::<Vec3>() / 4.0)
+            (light.map(P::encode), light.iter().sum::<Vec3>() / 4.0)
         })
         .collect();
     let texel = |i: usize| {

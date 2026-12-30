@@ -97,6 +97,9 @@ pub enum Command {
         id: String,
         slot: TextureSlot,
         uv0: [f32; 2],
+        /// Linear color coordinates. Omit for data maps.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_space: Option<pentimento_color::ColorSpace>,
     },
     /// Read the texture, independent of its appearance under scene lighting.
     SamplePaint {
@@ -199,11 +202,14 @@ pub enum Command {
         #[serde(default)]
         settings: RenderSettings,
     },
-    /// Export this canvas or painted object's maps as PNGs. All outputs
+    /// Export this canvas or painted object’s maps. All outputs
     /// belong to the same transaction. Approve existing paths explicitly.
     ExportImages {
         id: String,
         folder: PathBuf,
+        /// Write color as a linear float EXR in these primaries. Omit for sRGB PNG.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_space: Option<pentimento_color::ColorSpace>,
         #[serde(default)]
         replace: Vec<PathBuf>,
     },
@@ -908,13 +914,25 @@ impl Session {
                     .sample_animation(id, cursor, include_tracks)
                     .map_err(|message| Failure::new(Code::InvalidRequest, message));
             }
-            Command::SampleTexture { id, slot, uv0 } => {
+            Command::SampleTexture {
+                id,
+                slot,
+                uv0,
+                output_space,
+            } => {
                 let invalid = |message| Failure::new(Code::InvalidRequest, message);
                 let object = &self.current.objects[self.current.index_of(&id).map_err(invalid)?];
-                let rgba = object
+                let mut rgba = object
                     .material
                     .sample(&self.current.textures, slot, uv0)
                     .map_err(invalid)?;
+                if let Some(space) = output_space {
+                    if !slot.is_color() {
+                        return Err(invalid("Data maps have no output color space".into()));
+                    }
+                    let rgb = space.from_rec709() * bevy::math::Vec3::from_slice(&rgba);
+                    rgba[..3].copy_from_slice(&rgb.to_array());
+                }
                 return Ok(Outcome::TextureSample { rgba });
             }
             Command::SamplePaint { id, uv } => {
@@ -1117,6 +1135,7 @@ impl Session {
             Command::ExportImages {
                 id,
                 folder,
+                output_space,
                 replace,
             } => {
                 if !folder.is_absolute() {
@@ -1136,8 +1155,9 @@ impl Session {
                     .iter(&world)
                     .find_map(|(e, object)| (object.0 == key).then_some(e))
                     .ok_or_else(|| Failure::file("Paint object unavailable".into()))?;
-                let files = crate::paint_export::export_for(&world, entity, &folder, replace)
-                    .map_err(Failure::publication)?;
+                let files =
+                    crate::paint_export::export_for(&world, entity, &folder, replace, output_space)
+                        .map_err(Failure::publication)?;
                 return Ok(Outcome::Written {
                     path: folder,
                     files,
@@ -1295,7 +1315,17 @@ mod tests {
         };
         reject(|o| o.mesh_uv.as_mut().unwrap().pixels[0][0] = f32::NAN);
         reject(|o| o.mesh_uv.as_mut().unwrap().display_bound = false);
-        reject(|o| o.mesh_uv.as_mut().unwrap().original_linear_color[0] = -1.);
+        reject(|o| o.mesh_uv.as_mut().unwrap().original_linear_color[0] = f32::NAN);
+        reject(|o| o.mesh_uv.as_mut().unwrap().original_linear_color[3] = -1.);
+        // Signed linear RGB can represent colors outside the display gamut.
+        let mut wide = (*session.current).clone();
+        Arc::make_mut(&mut wide.objects[0])
+            .mesh_uv
+            .as_mut()
+            .unwrap()
+            .original_linear_color = [-0.25, 2., 0.5, 1.];
+        wide.validate_after(Some(&prior)).unwrap();
+        wide.validate().unwrap();
         reject(|o| Arc::make_mut(o.mesh.as_mut().unwrap()).positions[0][1] = f32::INFINITY);
         reject(|o| o.scale = [0.; 3]);
         prior.validate().unwrap();

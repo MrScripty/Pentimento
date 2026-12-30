@@ -21,6 +21,9 @@ pub struct TextureInfo {
     pub slot: TextureSlot,
     pub size: [u32; 2],
     pub srgb: bool,
+    /// Bits per channel of the stored texture. 16 denotes signed linear
+    /// Rec.709 half floats. Color and data use different 8-bit formats.
+    pub bits_per_channel: u8,
     pub repeat: bool,
 }
 
@@ -33,9 +36,17 @@ impl TextureSlot {
         Self::Emissive,
     ];
 
-    pub(crate) fn load(self, path: &Path, repeat: bool) -> Result<ImageDocument, String> {
-        let srgb = matches!(self, Self::BaseColor | Self::Emissive);
-        let image = crate::import::read_map(path, srgb)?;
+    pub(crate) fn is_color(self) -> bool {
+        matches!(self, Self::BaseColor | Self::Emissive)
+    }
+
+    pub(crate) fn load(
+        self,
+        path: &Path,
+        repeat: bool,
+        source_space: Option<pentimento_color::SourceSpace>,
+    ) -> Result<ImageDocument, String> {
+        let image = crate::import::read_map(path, self.is_color(), source_space)?;
         // Consume the decoder's buffer. No second copy of a large texture
         // should be necessary to turn it into an immutable project asset.
         let (format, _) = ImageDocument::format_of(&image)?;
@@ -172,6 +183,11 @@ impl MaterialDocument {
                     slot,
                     size: [image.width, image.height],
                     srgb: image.srgb(),
+                    bits_per_channel: if matches!(image.format, ImageFormat::Rgba16Linear) {
+                        16
+                    } else {
+                        8
+                    },
                     repeat: image.repeats,
                 })
             })
@@ -222,6 +238,7 @@ impl MaterialDocument {
             width: image.width,
             height: image.height,
             rgba: &image.data,
+            half: matches!(image.format, ImageFormat::Rgba16Linear),
             srgb: image.srgb(),
             repeats: image.repeats,
         }

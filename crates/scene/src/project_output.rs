@@ -1,6 +1,28 @@
 //! Reconstruct a complete project for offline output without a running editor.
 use super::*;
 
+pub(crate) fn from_file(
+    path: &Path,
+    clips: &std::collections::BTreeMap<u64, String>,
+    seconds: f32,
+) -> Result<World, String> {
+    let (mut document, _) = read_document(path)?;
+    if !clips.is_empty() {
+        // Validate the original mesh and rig before sampling the detached pose.
+        document.validate()?;
+        let mut pending = clips.clone();
+        for object in &mut document.objects {
+            if let Some(clip) = pending.remove(&object.id) {
+                Arc::make_mut(object).pose(Some(crate::animation::Cursor { clip, seconds }))?;
+            }
+        }
+        if let Some(id) = pending.keys().next() {
+            return Err(format!("Unknown animation target {id}"));
+        }
+    }
+    document.output_world()
+}
+
 pub(super) fn blank_world() -> World {
     let mut world = World::new();
     world.init_resource::<ProjectState>();

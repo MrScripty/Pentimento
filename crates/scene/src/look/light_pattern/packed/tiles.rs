@@ -13,7 +13,7 @@ pub(super) struct Tile {
 impl Tile {
     // Row-major half floats. Each mip starts immediately after the last.
     // Small versions are averaged in linear light, as in the native sampler.
-    fn new(size: UVec2, colors: impl Iterator<Item = Vec3>) -> Result<Self, String> {
+    fn buffer(size: UVec2) -> Result<Vec<u8>, String> {
         let texels = |s: UVec2| (s.x * s.y) as usize;
         let half = |s: UVec2| (s / 2).max(UVec2::ONE);
         let mut total = 1;
@@ -26,6 +26,13 @@ impl Tile {
         pixels
             .try_reserve_exact(total * 8)
             .map_err(|e| format!("Cannot allocate a light pattern. {e}"))?;
+        Ok(pixels)
+    }
+
+    fn new(size: UVec2, colors: impl Iterator<Item = Vec3>) -> Result<Self, String> {
+        let half = |s: UVec2| (s / 2).max(UVec2::ONE);
+        let texels = |s: UVec2| (s.x * s.y) as usize;
+        let mut pixels = Self::buffer(size)?;
         for color in colors {
             pixels.extend_from_slice(&encode(color));
         }
@@ -47,7 +54,6 @@ impl Tile {
             first += texels(level);
             level = next;
         }
-        debug_assert_eq!(total * 8, pixels.len());
         Ok(Self { size, pixels })
     }
 }
@@ -55,7 +61,7 @@ impl Tile {
 fn encode(color: Vec3) -> [u8; 8] {
     let mut bytes = [0; 8];
     for (pair, value) in bytes.chunks_exact_mut(2).zip(color.to_array()) {
-        pair.copy_from_slice(&f16::from_f32(value).to_le_bytes());
+        pair.copy_from_slice(&f16::from_f32(value.clamp(-65504., 65504.)).to_le_bytes());
     }
     bytes
 }
@@ -107,16 +113,14 @@ impl Tiles {
                     self.ready.push((Source::Net(step), tile));
                     return Ok(false);
                 }
+                Source::Slide(slide) if slide.managed() => {
+                    let size = UVec2::new(slide.width, slide.height);
+                    let mut pixels = Tile::buffer(size)?;
+                    slide.write_managed_levels(&mut pixels);
+                    Tile { size, pixels }
+                }
                 Source::Slide(slide) => {
-                    let lookup: [f32; 256] =
-                        std::array::from_fn(|i| Srgba::gamma_function(i as f32 / 255.));
-                    Tile::new(
-                        UVec2::new(slide.width, slide.height),
-                        slide.pixels.iter().map(|pixel| {
-                            let [r, g, b, _] = pixel.to_le_bytes();
-                            Vec3::from_array([r, g, b].map(|c| lookup[c as usize]))
-                        }),
-                    )?
+                    Tile::new(UVec2::new(slide.width, slide.height), slide.linear_pixels())?
                 }
             };
             self.ready.push((source.clone(), tile));

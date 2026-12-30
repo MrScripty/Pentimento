@@ -33,7 +33,7 @@ pub mod agent;
 
 #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 #[path = "project_output.rs"]
-mod output;
+pub(crate) mod output;
 #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 #[path = "project_sequence.rs"]
 mod sequence;

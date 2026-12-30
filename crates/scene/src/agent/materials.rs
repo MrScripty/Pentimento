@@ -9,6 +9,7 @@ impl ProjectDocument {
         slot: TextureSlot,
         path: Option<&Path>,
         repeat: bool,
+        source_space: Option<pentimento_color::SourceSpace>,
     ) -> Result<(), String> {
         let i = self.index_of(id)?;
         let object = Arc::make_mut(&mut self.objects[i]);
@@ -23,7 +24,14 @@ impl ProjectDocument {
         if path.is_some() && !object.has_coordinates() {
             return Err("Use prepare_paint to create UV0 before attaching a texture".into());
         }
-        let map = path.map(|path| slot.load(path, repeat)).transpose()?;
+        if source_space.is_some() && (path.is_none() || !slot.is_color()) {
+            return Err(
+                "Assign a source space only when loading a base color or emissive texture".into(),
+            );
+        }
+        let map = path
+            .map(|path| slot.load(path, repeat, source_space))
+            .transpose()?;
         if let Some(image) = &map {
             if slot == TextureSlot::BaseColor
                 && let Some((_, StorageDocument::Uv(w, h))) = object.paintable

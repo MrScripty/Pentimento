@@ -98,10 +98,17 @@ fn bake(
     let atlas = painting::SurfaceAtlas::new(surface, width, height)
         .ok_or("Cannot rasterize colors on this mesh")?;
     let resized;
+    let mut format = TextureFormat::Rgba8UnormSrgb;
     let original = if let Some(handle) = &material.base_color_texture {
         let image = images.get(handle).ok_or("Missing original color image")?;
-        if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
-            return Err("Baking vertex colors needs an RGBA8 sRGB base image.".into());
+        format = image.texture_descriptor.format;
+        if !matches!(
+            format,
+            TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba16Float
+        ) {
+            return Err(
+                "Baking vertex colors needs an RGBA8 sRGB or linear RGBA16F base image.".into(),
+            );
         }
         let matching = if (image.width(), image.height()) == (width, height) {
             image
@@ -114,24 +121,69 @@ fn bake(
             .data
             .as_deref()
             .ok_or("Missing base image pixels")?;
-        if data.len() != width as usize * height as usize * 4 {
+        let stride = if format == TextureFormat::Rgba16Float {
+            8
+        } else {
+            4
+        };
+        if data.len() != width as usize * height as usize * stride {
             return Err("Incomplete base image".into());
         }
-        Some(data.as_chunks::<4>().0)
+        Some(data)
     } else {
         None
     };
-    let mut pixels = vec![[255; 4]; width as usize * height as usize];
-    atlas.vertex_colors(colors, |i, tint| {
-        let index = i as usize;
-        let raw = original.map_or([255; 4], |v| v[index]);
-        let mut baked = [0; 4];
-        for c in 0..3 {
-            baked[c] = linear_to_srgb(srgb_to_linear(raw[c]) * tint[c]);
+    let count = width as usize * height as usize;
+    let half = format == TextureFormat::Rgba16Float;
+    let pixels = if half || colors.iter().copied().any(crate::paint_pixels::extended) {
+        format = TextureFormat::Rgba16Float;
+        // The byte atlas helper bounds vertex RGB to the display gamut. Keep
+        // extended vertex colors through interpolation and only constrain alpha.
+        let mut pixels = vec![crate::paint_pixels::encode([1.; 4]); count];
+        for face in 0..atlas.mesh().face_count() as u32 {
+            let corners = atlas.mesh().render_corners(face);
+            if corners.iter().any(|&v| v as usize >= colors.len()) {
+                return Err("Missing color for a vertex on the surface".into());
+            }
+            let [a, b, c] = corners.map(|v| Vec4::from_array(colors[v as usize]));
+            atlas.visit_face(face, |i, w| {
+                let index = i as usize;
+                let mut tint = a * w.x + b * w.y + c * w.z;
+                tint.w = tint.w.clamp(0., 1.);
+                let source = match original {
+                    Some(bytes) if half => {
+                        crate::paint_pixels::decode(bytes.as_chunks::<8>().0[index])
+                    }
+                    Some(bytes) => {
+                        let [r, g, b, a] = bytes.as_chunks::<4>().0[index];
+                        [
+                            srgb_to_linear(r),
+                            srgb_to_linear(g),
+                            srgb_to_linear(b),
+                            a as f32 / 255.,
+                        ]
+                    }
+                    None => [1.; 4],
+                };
+                pixels[index] =
+                    crate::paint_pixels::encode(crate::paint_pixels::tint(source, tint.to_array()));
+            });
         }
-        baked[3] = (raw[3] as f32 * tint[3]).round() as u8;
-        pixels[index] = baked;
-    })?;
+        pixels.into_flattened()
+    } else {
+        let mut pixels = vec![[255; 4]; count];
+        atlas.vertex_colors(colors, |i, tint| {
+            let index = i as usize;
+            let raw = original.map_or([255; 4], |v| v.as_chunks::<4>().0[index]);
+            let mut baked = [0; 4];
+            for c in 0..3 {
+                baked[c] = linear_to_srgb(srgb_to_linear(raw[c]) * tint[c]);
+            }
+            baked[3] = (raw[3] as f32 * tint[3]).round() as u8;
+            pixels[index] = baked;
+        })?;
+        pixels.into_flattened()
+    };
     Ok(Image::new(
         Extent3d {
             width,
@@ -139,8 +191,30 @@ fn bake(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        pixels.into_flattened(),
-        TextureFormat::Rgba8UnormSrgb,
+        pixels,
+        format,
         RenderAssetUsages::default(),
     ))
+}
+
+#[cfg(all(test, feature = "atmosphere", feature = "mesh_painting"))]
+#[test]
+fn editable_copy_preserves_signed_linear_vertex_colors() {
+    use bevy::render::render_resource::TextureFormat;
+    let mut mesh = Mesh::from(Rectangle::new(2., 2.));
+    let color = [2.5f32, -0.25, 0.5, 0.75];
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![color; mesh.count_vertices()]);
+    let image = bake(
+        &mesh,
+        &StandardMaterial::default(),
+        &Assets::<Image>::default(),
+        (32, 32),
+    )
+    .unwrap();
+    assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba16Float);
+    let bytes = image.data.unwrap();
+    assert_eq!(
+        crate::paint_pixels::decode(bytes.as_chunks::<8>().0[16 * 32 + 16]),
+        color
+    );
 }

@@ -101,12 +101,7 @@ impl Projection {
                         slide.width as usize,
                         slide.height as usize,
                         self.repeat,
-                        |i| {
-                            let [r, g, b, _] = slide.pixels[i].to_le_bytes();
-                            Vec3::from_array(
-                                [r, g, b].map(|v| Srgba::gamma_function(v as f32 / 255.)),
-                            )
-                        },
+                        |i| slide.pixel(i),
                     )
                 }
             }

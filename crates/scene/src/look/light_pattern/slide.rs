@@ -1,5 +1,7 @@
 //! Pictures that lights shine through, like slides in a projector.
 
+use crate::look::environment::{HalfPixel, PreviewPixel};
+use crate::look::environment::{extended_rgb, reduce_light, valid_pixels};
 #[cfg(not(target_arch = "wasm32"))]
 use bevy::asset::RenderAssetUsages;
 use bevy::color::Srgba;
@@ -9,8 +11,10 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+use std::mem::size_of_val;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// Longest edge of a picture in a project. Larger ones are made smaller.
 const MOST_EDGE: u32 = 1024;
@@ -26,8 +30,20 @@ pub(crate) struct Slide {
     pub width: u32,
     pub height: u32,
     /// Red, green, blue and one unused byte of each pixel, as sRGB.
-    #[serde(with = "painting::pixel_codec")]
-    pub(super) pixels: Vec<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "painting::pixel_codec"
+    )]
+    pixels: Vec<u32>,
+    /// Managed pictures transmit signed scene-linear ACEScg, with alpha
+    /// composited over white in linear light.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "painting::pixel_codec"
+    )]
+    acescg: Vec<[f32; 3]>,
 }
 
 impl Slide {
@@ -60,38 +76,90 @@ impl Slide {
         if bytes.len() as u64 > MOST_BYTES {
             return Err("This picture is larger than 256 MB. Use a smaller version of it.".into());
         }
-        let picture = crate::import::read_picture(bytes, MOST_EDGE)
-            .ok_or("This is not a picture that can be read. Use a PNG, JPEG or WebP file.")?;
-        let (width, height) = picture.dimensions();
-        let pixels = picture.pixels().map(|pixel| clear(pixel.0)).collect();
+        let picture = crate::import::read_picture(bytes)?;
+        let source = (picture.width(), picture.height());
+        let longest = source.0.max(source.1).max(MOST_EDGE);
+        let edge =
+            |v: u32| (u64::from(v) * u64::from(MOST_EDGE) / u64::from(longest)).max(1) as u32;
+        let (width, height) = (edge(source.0), edge(source.1));
+        let (pixels, acescg) = if let Some(managed) =
+            pentimento_color::into_acescg(bytes, &picture)?
+        {
+            drop(picture);
+            // OpenEXR uses associated alpha. Integer picture formats supply
+            // unassociated colors. The import transform leaves alpha alone.
+            let associated = image::guess_format(bytes).ok() == Some(image::ImageFormat::OpenExr);
+            let values = reduce_light(source, (width, height), |x, y| {
+                let [r, g, b, a] = managed.get_pixel(x, y).0;
+                let rgb = Vec3::new(r, g, b);
+                let coverage = a.clamp(0., 1.);
+                if associated {
+                    rgb + Vec3::splat(1. - coverage)
+                } else {
+                    Vec3::ONE.lerp(rgb, coverage)
+                }
+            });
+            (Vec::new(), values)
+        } else {
+            // Keep the existing 8-bit sRGB slide format and compositing.
+            let image = picture.into_rgba8();
+            let image = if source == (width, height) {
+                image
+            } else {
+                image::imageops::resize(
+                    &image,
+                    width,
+                    height,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+            (
+                image.pixels().map(|pixel| clear(pixel.0)).collect(),
+                Vec::new(),
+            )
+        };
         let slide = Self {
             name,
             width,
             height,
             pixels,
+            acescg,
         };
         slide.validate()?;
         Ok(slide)
     }
 
-    /// Slides are stored in display space. Average transmitted power in linear light.
+    /// The projection sampler and both viewport implementations use the
+    /// same signed linear Rec.709 interface.
+    pub(super) fn pixel(&self, index: usize) -> Vec3 {
+        if !self.acescg.is_empty() {
+            return extended_rgb() * Vec3::from(self.acescg[index]);
+        }
+        static LINEAR: LazyLock<[f32; 256]> =
+            LazyLock::new(|| std::array::from_fn(|i| Srgba::gamma_function(i as f32 / 255.)));
+        let [r, g, b, _] = self.pixels[index].to_le_bytes();
+        Vec3::from_array([r, g, b].map(|v| LINEAR[v as usize]))
+    }
+
+    pub(super) fn linear_pixels(&self) -> impl Iterator<Item = Vec3> + '_ {
+        (0..self.width as usize * self.height as usize).map(|index| self.pixel(index))
+    }
+
+    /// Average transmitted power in linear light.
     pub(in crate::look) fn mean(&self) -> Vec3 {
-        let sum: Vec3 = self
-            .pixels
-            .iter()
-            .map(|p| {
-                let [r, g, b, _] = p.to_le_bytes();
-                Vec3::from_array([r, g, b].map(|c| Srgba::gamma_function(c as f32 / 255.)))
-            })
-            .sum();
-        sum / self.pixels.len() as f32
+        let sum: bevy::math::DVec3 = self.linear_pixels().map(|p| p.as_dvec3()).sum();
+        (sum / (f64::from(self.width) * f64::from(self.height))).as_vec3()
     }
 
     pub fn validate(&self) -> Result<(), String> {
         let fits = |edge: u32| (1..=MOST_EDGE).contains(&edge);
         let valid = fits(self.width)
             && fits(self.height)
-            && self.pixels.len() == self.width as usize * self.height as usize
+            && valid_pixels(
+                self.width as usize * self.height as usize,
+                &self.pixels,
+                &self.acescg,
+            )
             && self.name.len() <= LONGEST_NAME;
         valid
             .then_some(())
@@ -100,21 +168,44 @@ impl Slide {
 
     /// Memory that it takes.
     pub fn bytes(&self) -> usize {
-        self.pixels.len() * 4
+        size_of_val(self.pixels.as_slice()) + size_of_val(self.acescg.as_slice())
     }
 
-    /// The picture as a texture, with smaller versions for where it is far away.
+    pub(super) fn managed(&self) -> bool {
+        !self.acescg.is_empty()
+    }
+
+    /// Filter in float before quantizing each level. Building the atlas
+    /// from already rounded halves would lose highlights above 65504 even
+    /// when a smaller level could represent their average.
+    pub(super) fn write_managed_levels(&self, data: &mut Vec<u8>) -> u32 {
+        use std::borrow::Cow;
+        let mut pixels = Cow::Borrowed(self.acescg.as_slice());
+        let mut size = (self.width, self.height);
+        let mut levels = 0;
+        let transform = extended_rgb();
+        loop {
+            for rgb in pixels.iter() {
+                let half = HalfPixel::encode(transform * Vec3::from(*rgb));
+                data.extend_from_slice(bytemuck::bytes_of(&half));
+            }
+            levels += 1;
+            if size == (1, 1) {
+                return levels;
+            }
+            let next = ((size.0 / 2).max(1), (size.1 / 2).max(1));
+            pixels = Cow::Owned(reduce_light(size, next, |x, y| {
+                pixels[(y * size.0 + x) as usize].into()
+            }));
+            size = next;
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn image(&self) -> Image {
+    fn srgb_levels(&self) -> (Vec<u8>, u32) {
         let (mut width, mut height) = (self.width as usize, self.height as usize);
+        let mut level: Vec<Vec3> = self.linear_pixels().collect();
         let mut data: Vec<u8> = bytemuck::cast_slice(&self.pixels).to_vec();
-        let linear: Vec<f32> = (0..=255)
-            .map(|v| Srgba::gamma_function(v as f32 / 255.0))
-            .collect();
-        let pixels = bytemuck::cast_slice::<u32, [u8; 4]>(&self.pixels).iter();
-        let mut level: Vec<Vec3> = pixels
-            .map(|p| Vec3::from_array([0, 1, 2].map(|c| linear[p[c] as usize])))
-            .collect();
         let mut levels = 1;
         while width.max(height) > 1 {
             let (half_width, half_height) = ((width / 2).max(1), (height / 2).max(1));
@@ -133,6 +224,20 @@ impl Slide {
             (width, height) = (half_width, half_height);
             levels += 1;
         }
+        (data, levels)
+    }
+
+    /// The picture as a texture, with smaller versions for where it is far away.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn image(&self) -> Image {
+        let (data, levels, format) = if self.managed() {
+            let mut data = Vec::with_capacity(self.acescg.len() * 8);
+            let levels = self.write_managed_levels(&mut data);
+            (data, levels, TextureFormat::Rgba16Float)
+        } else {
+            let (data, levels) = self.srgb_levels();
+            (data, levels, TextureFormat::Rgba8UnormSrgb)
+        };
         let mut image = Image::new_uninit(
             Extent3d {
                 width: self.width,
@@ -140,7 +245,7 @@ impl Slide {
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            TextureFormat::Rgba8UnormSrgb,
+            format,
             RenderAssetUsages::RENDER_WORLD,
         );
         image.sampler = super::sampler();
@@ -175,6 +280,57 @@ mod tests {
     }
 
     #[test]
+    fn managed_slide_preserves_hdr_signed_values_and_associated_exr_alpha() {
+        use crate::look::environment::tests::aces_exr;
+        use pentimento_color::ColorSpace;
+        let value = Vec4::new(-1.125, 2.1234567, 0.03, 0.5);
+        let mut slide = Slide::decode("filter.exr".into(), &aces_exr(value)).unwrap();
+        let over = value.truncate() + Vec3::splat(0.5);
+        assert_eq!(slide.acescg[0], over.to_array());
+        assert_eq!(slide.bytes(), 8 * 4 * 12);
+        assert!((ColorSpace::AcesCg.from_rec709() * slide.mean()).abs_diff_eq(over, 1e-6));
+        let image = slide.image();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba16Float);
+        let bytes = image.data.unwrap();
+        assert_eq!(bytes.len(), 8 * (32 + 8 + 2 + 1));
+        let last = &bytes[bytes.len() - 8..];
+        let red = exr::prelude::f16::from_le_bytes([last[0], last[1]]).to_f32();
+        assert!(red < 0. && (red - slide.pixel(0).x).abs() < 0.002);
+        slide.pixels.push(0);
+        assert!(slide.validate().is_err());
+        slide.pixels.clear();
+        slide.acescg[0][1] = f32::NAN;
+        assert!(slide.validate().is_err());
+    }
+
+    #[test]
+    fn exr_without_alpha_has_full_coverage() {
+        use exr::prelude::{Encoding, Image as Exr, SpecificChannels, Vec2 as Xy, WritableImage};
+        let channels = SpecificChannels::rgb(|_: Xy<usize>| (-0.25_f32, 4.375_f32, 0.25_f32));
+        let mut exr = Exr::from_encoded_channels((2, 1), Encoding::SMALL_LOSSLESS, channels);
+        exr.attributes.chromaticities = Some(pentimento_color::ColorSpace::AcesCg.chromaticities());
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        exr.write().to_buffered(&mut bytes).unwrap();
+        let slide = Slide::decode("no-alpha.exr".into(), bytes.get_ref()).unwrap();
+        assert_eq!(slide.acescg, [[-0.25, 4.375, 0.25]; 2]);
+    }
+
+    #[test]
+    fn signed_mip_levels_average_all_pixels_before_half_conversion() {
+        let slide = Slide {
+            name: "odd.exr".into(),
+            width: 3,
+            height: 1,
+            pixels: Vec::new(),
+            acescg: vec![[0.; 3], [0.; 3], [90000.; 3]],
+        };
+        let mut data = Vec::new();
+        assert_eq!(slide.write_managed_levels(&mut data), 2);
+        let last = exr::prelude::f16::from_le_bytes([data[24], data[25]]).to_f32();
+        assert_eq!(last, 30000.);
+    }
+
+    #[test]
     fn smaller_versions_keep_the_average_light() {
         let (black, white) = (clear([0, 0, 0, 255]), clear([255; 4]));
         let slide = Slide {
@@ -182,6 +338,7 @@ mod tests {
             width: 4,
             height: 2,
             pixels: [black, white].repeat(4),
+            acescg: Vec::new(),
         };
         slide.validate().unwrap();
         let image = slide.image();

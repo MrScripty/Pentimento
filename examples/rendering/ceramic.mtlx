@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<materialx version="1.39">
+  <nodegraph name="NG_ceramic">
+    <input name="scale" type="vector2" value="16, 8"/>
+    <texcoord name="uv" type="vector2"/>
+    <checkerboard name="tiles" type="color3">
+      <input name="texcoord" type="vector2" nodename="uv"/>
+      <input name="uvtiling" type="vector2" interfacename="scale"/>
+      <input name="color1" type="color3" value="0.012, 0.08, 0.28"/>
+      <input name="color2" type="color3" value="0.82, 0.67, 0.38"/>
+    </checkerboard>
+    <output name="paint" type="color3" nodename="tiles"/>
+  </nodegraph>
+  <standard_surface name="glaze" type="surfaceshader">
+    <input name="base_color" type="color3" nodegraph="NG_ceramic" output="paint"/>
+    <input name="specular_roughness" type="float" value="0.32"/>
+    <input name="coat" type="float" value="0.45"/>
+    <input name="coat_roughness" type="float" value="0.14"/>
+  </standard_surface>
+  <surfacematerial name="ceramic" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="glaze"/>
+  </surfacematerial>
+</materialx>

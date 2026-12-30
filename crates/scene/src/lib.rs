@@ -29,6 +29,7 @@ mod brush_ui;
 mod object_edit;
 #[cfg(any(test, all(feature = "agent", not(target_arch = "wasm32"))))]
 mod offscreen;
+mod paint_pixels;
 #[cfg(feature = "mesh_editing")]
 mod ui_commands;
 #[cfg(feature = "mesh_editing")]
@@ -50,6 +51,8 @@ mod export;
 pub use export::glb_bytes;
 #[cfg(feature = "atmosphere")]
 pub use export::tracer::OfflineRender;
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+pub use export::tracer::{MaterialX, RenderDevice, RenderOptions, RenderReport};
 #[cfg(feature = "atmosphere")]
 pub use look::{PictureRender, use_panorama_bytes, use_slide_bytes};
 mod file_chooser;

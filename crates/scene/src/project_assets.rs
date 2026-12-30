@@ -369,6 +369,8 @@ enum ImageFormat {
     Rgba8,
     Bgra8Srgb,
     Bgra8,
+    /// Little-endian half floats in extended scene-linear Rec.709.
+    Rgba16Linear,
 }
 impl ImageDocument {
     pub(crate) fn restore_bytes(&self) -> u64 {
@@ -388,8 +390,8 @@ impl ImageDocument {
         format: ImageFormat,
         wanted: (u32, u32),
     ) -> Result<(), String> {
-        if size != wanted || !matches!(format, ImageFormat::Rgba8Srgb) {
-            return Err("DirectUV requires a same-size RGBA8 sRGB original image".into());
+        if size != wanted || !matches!(format, ImageFormat::Rgba8Srgb | ImageFormat::Rgba16Linear) {
+            return Err("DirectUV requires a same-size sRGB or linear float original image".into());
         }
         Ok(())
     }
@@ -400,7 +402,7 @@ impl ImageDocument {
         let data = image.data.as_ref();
         let data = data.ok_or("Missing CPU-readable project image asset")?;
         let size = (image.width(), image.height());
-        Self::check_size(size, data.len())?;
+        Self::check_size(size, format, data.len())?;
         Self::check_shared(size, format, (width, height))
     }
     /// How an image is stored, and whether it repeats.
@@ -416,6 +418,7 @@ impl ImageDocument {
         }
         let format = match image.texture_descriptor.format {
             TextureFormat::Rgba8UnormSrgb => ImageFormat::Rgba8Srgb,
+            TextureFormat::Rgba16Float => ImageFormat::Rgba16Linear,
             TextureFormat::Rgba8Unorm => ImageFormat::Rgba8,
             TextureFormat::Bgra8UnormSrgb => ImageFormat::Bgra8Srgb,
             TextureFormat::Bgra8Unorm => ImageFormat::Bgra8,
@@ -446,13 +449,34 @@ impl ImageDocument {
         self.data.len()
     }
     pub fn validate(&self) -> Result<(), String> {
-        Self::check_size((self.width, self.height), self.data.len())
+        Self::check_size((self.width, self.height), self.format, self.data.len())?;
+        if matches!(self.format, ImageFormat::Rgba16Linear)
+            && self
+                .data
+                .as_chunks::<8>()
+                .0
+                .par_iter()
+                .with_min_len(16384)
+                .any(|&p| {
+                    let rgba = crate::paint_pixels::decode(p);
+                    !rgba.into_iter().all(f32::is_finite) || !(0. ..=1.).contains(&rgba[3])
+                })
+        {
+            return Err("Invalid linear texture color or alpha".into());
+        }
+        Ok(())
     }
-    fn check_size((width, height): (u32, u32), bytes: usize) -> Result<(), String> {
+    fn check_size(
+        (width, height): (u32, u32),
+        format: ImageFormat,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let wide = matches!(format, ImageFormat::Rgba16Linear);
+        let stride = if wide { 8 } else { 4 };
         if !painting::valid_extent(width, height)
             || (width as usize)
                 .checked_mul(height as usize)
-                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| v.checked_mul(stride))
                 != Some(bytes)
         {
             return Err("Invalid or over-limit project image".into());
@@ -471,6 +495,7 @@ impl ImageDocument {
             match self.format {
                 ImageFormat::Rgba8Srgb => TextureFormat::Rgba8UnormSrgb,
                 ImageFormat::Rgba8 => TextureFormat::Rgba8Unorm,
+                ImageFormat::Rgba16Linear => TextureFormat::Rgba16Float,
                 ImageFormat::Bgra8Srgb => TextureFormat::Bgra8UnormSrgb,
                 ImageFormat::Bgra8 => TextureFormat::Bgra8Unorm,
             },

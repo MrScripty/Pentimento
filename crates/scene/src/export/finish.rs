@@ -58,6 +58,7 @@ impl Finish {
                     });
                 }
                 let map = Picture {
+                    half: false,
                     width,
                     height,
                     rgba,
@@ -83,14 +84,6 @@ impl Finish {
             })
         }
     }
-
-    #[cfg(feature = "atmosphere")]
-    pub(super) fn at(&self, uv: Option<Vec2>) -> [f32; 4] {
-        self.map
-            .as_ref()
-            .zip(uv)
-            .map_or(self.amounts, |(map, p)| map.sample(p).to_array())
-    }
 }
 
 impl Picture {
@@ -99,6 +92,7 @@ impl Picture {
             width: self.width,
             height: self.height,
             rgba: &self.rgba,
+            half: self.half,
             srgb: self.srgb,
             repeats: self.repeats,
         }

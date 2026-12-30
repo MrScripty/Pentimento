@@ -139,11 +139,13 @@ fn provision(world: &mut World, entity: Entity) -> Result<(), String> {
                 .get(texture)
                 .ok_or("This object's texture is still loading.")?;
             let size = image.texture_descriptor.size;
-            if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb
-                || image.data.is_none()
+            if !matches!(
+                image.texture_descriptor.format,
+                TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba16Float
+            ) || image.data.is_none()
             {
                 return Err(format!(
-                    "This object's {}x{} texture cannot be painted. Use an RGBA8 sRGB texture.",
+                    "This object's {}x{} texture cannot be painted. Use an RGBA8 sRGB or linear RGBA16F texture.",
                     size.width, size.height
                 ));
             }
