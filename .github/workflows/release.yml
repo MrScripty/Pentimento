@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a prerelease from the matching version tag
+        description: Draft a prerelease with the installers from the matching version tag
         type: boolean
         default: false
 permissions:
@@ -242,10 +242,15 @@ jobs:
           sha256sum --check SHA256SUMS
           version="$(tar -xOf pentimento-source.tar.gz pentimento/Cargo.toml | python3 -c 'import sys,tomllib;print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')"
           test "$GITHUB_REF_NAME" = "v$version"
+      - name: Pick the installers and the source that belongs to them
+        run: |
+          mkdir release
+          cp artifacts/*.deb artifacts/*.exe artifacts/*.pkg artifacts/pentimento-source.tar.gz release/
+          cd release && sha256sum * > SHA256SUMS
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: artifacts/*
-      - name: Publish the tested bytes
+          subject-path: release/*
+      - name: Draft a release with the tested bytes
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --title "Pentimento ${GITHUB_REF_NAME#v}" --generate-notes

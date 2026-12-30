@@ -153,6 +153,12 @@ independent hosts. The API archive contains generated Rust documentation.
 Publication requires a separate deliberate dispatch from the matching
 `v<workspace version>` tag with publication enabled. Configure the GitHub
 `release` environment and its reviewers before using it. The job checks
-the version and digests, attests the downloads and creates a prerelease.
+the version and digests, attests the downloads and drafts a prerelease with
+the three installers, their source archive and `SHA256SUMS`. Only people who
+can write to the repository see a draft. Attach other files such as demo
+scenes with `gh release upload`, together with their own digests, review the
+notes and downloads, then publish the draft. The web, SDK and API archives
+stay with the workflow run.
+
 See [CI coverage and runner costs](ci.md) for routine checks. Scheduled verification covers the frontend
 matrix. Pull request checks use path filters and cancel superseded runs.
