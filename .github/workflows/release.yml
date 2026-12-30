@@ -187,7 +187,8 @@ jobs:
           dpkg-deb --extract artifacts/*.deb "$RUNNER_TEMP/package"
           python3 -B scripts/release_notices.py --verify dist/web/DEPENDENCY_NOTICES.json --platform browser
           python3 -B scripts/release_notices.py --verify "$RUNNER_TEMP/package/usr/lib/pentimento/DEPENDENCY_NOTICES.json" --platform linux
-          CHROMIUM_PATH="$(command -v google-chrome)" HEADED=1 xvfb-run -a python3 tests/agent/browser_roundtrip.py "$RUNNER_TEMP/package/usr/bin/pentimento-agent"
+          CHROMIUM_PATH="$(command -v google-chrome)" HEADED=1 xvfb-run -a \
+            "$RUNNER_TEMP/desktop/bin/python" -B tests/agent/browser_roundtrip.py "$RUNNER_TEMP/package/usr/bin/pentimento-agent"
       - name: Open, edit, save and render through the packaged egui editor
         env:
           WGPU_BACKEND: vulkan

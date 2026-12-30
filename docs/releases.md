@@ -134,7 +134,7 @@ Use **File → Recover browser copy** on the same origin. Cancel skips a copy.
 Recovery uses the browser's storage quota. Clearing site data removes these
 copies. Keep downloaded backups, particularly before closing a tab.
 
-To compare both builds with a local Chromium executable on Linux, run
+To compare both builds with a local Chromium executable on Linux, install Pillow and run
 
 ```sh
 CHROMIUM_PATH="$(command -v chromium)" HEADED=1 xvfb-run -a python3 tests/agent/browser_roundtrip.py target/release/pentimento-agent
