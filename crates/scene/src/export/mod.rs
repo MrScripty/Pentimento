@@ -88,6 +88,8 @@ pub(crate) struct Choice {
     pub selected_only: bool,
     /// Leave out the shape that painted height gives an object on screen.
     pub own_geometry: bool,
+    /// Also copy what only pictures show, such as light below a surface.
+    pub appearance: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,6 +120,7 @@ pub(crate) fn write_model(
     let choice = Choice {
         selected_only: entities.is_some(),
         own_geometry,
+        appearance: false,
     };
     let scene = match entities {
         Some(entities) => copy_entities(world, choice, entities)?,
@@ -253,7 +256,7 @@ fn copy_entities(world: &World, choice: Choice, entities: Vec<Entity>) -> Result
     let mut later = 0;
     for entity in entities {
         let name = world.get::<Name>(entity).map_or("Object", |n| n.as_str());
-        let finish = Finish::capture(world, entity)?;
+        let finish = Finish::capture(world, entity, choice.appearance)?;
         let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity);
         let handle = handle.ok_or("An object has no material.")?;
         let place = world.get::<Transform>(entity).copied().unwrap_or_default();
@@ -303,6 +306,11 @@ fn copy_entities(world: &World, choice: Choice, entities: Vec<Entity>) -> Result
             handle.0.id(),
             finish.amounts.map(f32::to_bits),
             finish.map.as_ref().map(|_| entity),
+            #[cfg(feature = "atmosphere")]
+            (
+                choice.appearance.then(|| finish.body.key()),
+                finish.body.is_painted().then_some(entity),
+            ),
         );
         let material = match known.get(&key) {
             Some(at) => *at,
@@ -523,6 +531,7 @@ pub fn glb_bytes(world: &mut World) -> Result<Vec<u8>, String> {
         Choice {
             selected_only: false,
             own_geometry: false,
+            appearance: false,
         },
     )?;
     #[cfg(feature = "mesh_painting")]

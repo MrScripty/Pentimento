@@ -48,7 +48,8 @@ keeps its sheet thickness. Objects outside the picture and deeper layers
 can be missing. Use the path tracer for light paths through multiple
 closed surfaces. Give a ray at least two bounces to enter and exit.
 
-Coat narrows and strengthens the highlight. Velvet adds light along the
+Coat narrows and strengthens the highlight in the viewport. The path tracer
+puts a reflecting layer on top. Velvet adds light along the
 rim of a surface. Glow emits up to four times the base colour. These are
 approximations. A mixed surface can combine all four properties. A uniform
 graph uses material fields. A painted graph adds one four-channel tile

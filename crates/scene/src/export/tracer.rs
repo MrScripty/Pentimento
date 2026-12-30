@@ -1,15 +1,22 @@
 //! Offline CPU sampling of the geometry and texture pixels used for export.
 //! Paths use metres in world space, and linear light until the PNG conversion.
 use super::*;
-use crate::look::illumination::Illumination;
+use crate::look::illumination::{Illumination, Sample, Source};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 pub(crate) mod indirect;
 #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
 pub(crate) use indirect::probe;
+mod below;
+mod canvases;
+mod grain;
+mod lobes;
 mod shot;
 mod surface;
+#[cfg(test)]
+mod tests;
 mod tone;
+use lobes::{Kind, Lobes};
 pub use shot::OfflineRender;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use shot::Snapshot;
@@ -31,6 +38,8 @@ pub struct RenderSettings {
     pub exposure: f32,
     /// Exclude the background from primary rays. Reflections still see it.
     pub transparent: bool,
+    /// Take out what is left of the noise once all paths are traced.
+    pub denoise: bool,
     /// Sample moving light patterns at this time, in seconds.
     pub seconds: f32,
 }
@@ -48,6 +57,7 @@ impl Default for RenderSettings {
             seed: 1,
             exposure: 1.,
             transparent: false,
+            denoise: true,
             seconds: 0.,
         }
     }
@@ -63,6 +73,7 @@ struct Geometry {
 struct Hit {
     position: Vec3,
     normal: Vec3,
+    object: u32,
     entering: bool,
     opacity: f32,
     two_sided: bool,
@@ -70,7 +81,13 @@ struct Hit {
     ior: f32,
     glass: f32,
     coat: f32,
+    coat_roughness: f32,
     sheen: f32,
+    /// Reflections of what is no metal, straight on.
+    reflectance: f32,
+    /// How much of the light a thin sheet lets through, and in which colour.
+    sheet: (f32, Vec3),
+    below: Option<below::Below>,
     color: Vec3,
     emission: Vec3,
     metallic: f32,
@@ -83,6 +100,9 @@ struct Studio {
     looks: Vec<Look>,
     pictures: Vec<Picture>,
     lights: Illumination,
+    canvases: Vec<canvases::Canvas>,
+    /// Light that the camera sees as white.
+    unit: f32,
 }
 
 impl Studio {
@@ -132,6 +152,8 @@ impl Studio {
             lights,
             pictures: scene.pictures,
             looks: scene.looks,
+            canvases: Vec::new(),
+            unit: 1.,
         })
     }
 
@@ -142,90 +164,102 @@ impl Studio {
         bounces: u32,
         transparent: bool,
         random: &mut Random,
+        mut guide: Option<&mut grain::Guide>,
     ) -> Vec4 {
         let mut radiance = Vec3::ZERO;
+        // What the camera ray found by itself.
+        let mut plain = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
+        // Whether a camera would recognize what a path finds, and whether it is in glass.
+        let (mut sharp, mut inside) = (true, false);
+        let mut before = 0.;
+        let (camera, mut met) = ((origin, dir), f32::INFINITY);
         for depth in 0..=bounces {
             let nearest = self.visible(origin, dir, random);
-            if depth == 0 && transparent && nearest.is_none() {
-                return Vec4::ZERO;
-            }
             if depth == 0 {
+                if let Some(hit) = &nearest {
+                    met = hit.position.distance(origin);
+                } else if transparent {
+                    let seen = canvases::over(&self.canvases, camera, met, self.unit, Vec4::ZERO);
+                    if let Some(guide) = guide {
+                        guide.add(seen.truncate(), seen.truncate());
+                    }
+                    return seen;
+                }
+            }
+            // Lamps and surroundings light a scene as if there were no water or haze, as in
+            // the viewport. It lies before what is seen, also in mirrors and through glass.
+            if sharp && !inside {
                 let distance = nearest
                     .as_ref()
                     .map_or(f32::INFINITY, |hit| hit.position.distance(origin));
-                let (keep, haze) = self.lights.through_medium(dir, distance);
-                radiance += haze;
+                let (keep, haze) = self.lights.through_medium(dir, before, distance);
+                before += distance;
+                radiance += throughput * haze;
                 throughput *= keep;
             }
             let Some(hit) = nearest else {
                 radiance += throughput * self.lights.environment(dir, depth == 0, random.pair());
+                if depth == 0 {
+                    plain = radiance;
+                }
                 break;
             };
             radiance += throughput * hit.emission;
-            let offset = hit.normal * (1e-5 * hit.position.abs().max_element().max(1.));
-            origin = hit.position + offset;
-            let facing = (-dir.dot(hit.normal)).clamp(0.0, 1.0);
-            let f0 = ((hit.ior - 1.) / (hit.ior + 1.)).powi(2);
-            let fresnel = f0 + (1. - f0) * (1.0 - facing).powi(5);
-            for light in &self.lights.sources {
-                let Some(light) = light.sample(origin, random.pair()) else {
-                    continue;
-                };
-                let incoming = light.direction;
-                let cosine = incoming.dot(hit.normal);
-                if cosine <= 0. {
-                    continue;
+            let view = -dir;
+            let facing = view.dot(hit.normal).clamp(1e-3, 1.0);
+            let lobes = hit.lobes(facing, !sharp);
+            if depth == 0 {
+                plain = radiance;
+                if let Some(guide) = &mut guide {
+                    guide.color += throughput * lobes.all(facing).lerp(Vec3::ONE, hit.glass);
+                    guide.normal += hit.normal;
+                    guide.place += hit.position;
+                    guide.hits += 1.;
                 }
-                let transmission = if light.shadows {
-                    self.transmission(origin, incoming, light.distance)
-                } else {
-                    Vec3::ONE
-                };
-                if transmission == Vec3::ZERO {
-                    continue;
-                }
-                let halfway = (incoming - dir).normalize_or_zero();
-                let exponent = (2. / hit.roughness.max(0.03).powi(2) - 2.).max(1.);
-                let specular =
-                    hit.normal.dot(halfway).max(0.).powf(exponent) * (exponent + 2.) / (8. * PI);
-                let reflectance = Vec3::splat(0.04).lerp(hit.color, hit.metallic);
-                let fibers = hit.color.sqrt() * hit.sheen * (1. - facing).powi(2);
-                let body = (hit.color * (1. - hit.metallic) + fibers) * (1. - hit.glass) / PI;
-                let varnish = hit.normal.dot(halfway).max(0.).powi(136) * (138. / (8. * PI));
-                let brdf = (body + reflectance * specular) * (1. - hit.coat * fresnel)
-                    + Vec3::splat(hit.coat * fresnel * varnish);
-                radiance += throughput * brdf * light.irradiance * cosine * transmission;
             }
+            // Light that spreads below the surface enters somewhere near by.
+            let entry = hit.below.as_ref().map(|b| (b, self.entry(&hit, b, random)));
+            radiance += throughput * self.direct(&hit, &lobes, view, entry.as_ref(), random);
             if depth == bounces {
                 break;
             }
             throughput *= hit.occlusion;
-            if hit.glass > 0.0 && random.next() < hit.glass {
-                let eta = if hit.entering { 1.0 / hit.ior } else { hit.ior };
-                let transmitted = dir.refract(hit.normal, eta);
-                if transmitted == Vec3::ZERO || random.next() < fresnel {
-                    dir = dir.reflect(hit.normal);
-                } else {
-                    dir = transmitted.normalize();
-                    origin = hit.position - offset;
+            let turn = if hit.glass > 0. && random.next() < hit.glass {
+                let turn = lobes.bend(&hit, view, random);
+                if let Some(turn) = &turn
+                    && turn.kind == Kind::Bent
+                {
                     if hit.entering {
                         throughput *= hit.color;
                     }
+                    inside = hit.entering;
                 }
-            } else if hit.coat > 0.0 && random.next() < hit.coat * fresnel {
-                dir = dir.reflect(hit.normal);
+                turn
             } else {
-                let diffuse = random.cosine_hemisphere(hit.normal);
-                dir = if random.next() < hit.metallic {
-                    dir.reflect(hit.normal)
-                        .lerp(diffuse, hit.roughness.powi(2))
-                        .normalize_or_zero()
-                } else {
-                    diffuse
+                lobes.turn(hit.normal, view, random)
+            };
+            let Some(turn) = turn else {
+                break;
+            };
+            throughput *= turn.keep;
+            dir = turn.direction;
+            origin = match turn.kind {
+                Kind::Bent | Kind::Through => beside(hit.position, -hit.normal),
+                _ => beside(hit.position, hit.normal),
+            };
+            if turn.kind == Kind::Body
+                && let Some((below, entry)) = &entry
+                && random.next() < below.share
+            {
+                let Some(entry) = entry else {
+                    break;
                 };
-                throughput *= hit.color;
+                throughput *= entry.keep;
+                dir = random.cosine_hemisphere(entry.normal);
+                origin = beside(entry.position, entry.normal);
             }
+            sharp &= matches!(turn.kind, Kind::Sharp | Kind::Bent);
             if depth >= 3 {
                 let keep = throughput.max_element().clamp(0.05, 0.95);
                 if random.next() >= keep {
@@ -234,8 +268,98 @@ impl Studio {
                 throughput /= keep;
             }
         }
-        radiance.extend(1.)
+        let over =
+            |light: Vec3| canvases::over(&self.canvases, camera, met, self.unit, light.extend(1.));
+        let seen = over(radiance);
+        if let Some(guide) = guide {
+            guide.add(over(plain).truncate(), seen.truncate());
+        }
+        seen
     }
+
+    /// Light of all lamps that a surface sends toward the viewer.
+    fn direct(
+        &self,
+        hit: &Hit,
+        lobes: &Lobes,
+        view: Vec3,
+        entry: Option<&(&below::Below, Option<below::Entry>)>,
+        random: &mut Random,
+    ) -> Vec3 {
+        let mut out = Vec3::ZERO;
+        let points = lobes.for_points();
+        let front = beside(hit.position, hit.normal);
+        let matte = lobes.under_coat(view.dot(hit.normal)) * (1. - hit.glass) / PI;
+        let share = entry.map_or(0., |(below, _)| below.share);
+        for lamp in &self.lights.sources {
+            if let Some((sample, light)) = self.arriving(lamp, front, hit.normal, random) {
+                let toward = sample.direction;
+                let shine = if lamp.is_extended() {
+                    // Large lamps are found by chance, and in fine facets by looking.
+                    let chance = lamp.density(front, &sample);
+                    let other = lobes.glance_density(hit.normal, view, toward);
+                    lobes.shine(hit.normal, view, toward) * (chance / (chance + other))
+                } else {
+                    points.shine(hit.normal, view, toward)
+                };
+                out += (lobes.body * (matte * (1. - share)) + shine) * light;
+            }
+            if lamp.is_extended()
+                && let Some(toward) = lobes.glance(hit.normal, view, random)
+                && let Some(sample) = lamp.along(front, toward)
+            {
+                let chance = lamp.density(front, &sample);
+                let other = lobes.glance_density(hit.normal, view, sample.direction);
+                let shine = lobes.shine(hit.normal, view, sample.direction);
+                let light = self.reaching(&sample, front, hit.normal);
+                out += shine * light * (chance / (chance + other));
+            }
+            if lobes.through != Vec3::ZERO {
+                let behind = beside(hit.position, -hit.normal);
+                if let Some((_, light)) = self.arriving(lamp, behind, -hit.normal, random) {
+                    out += lobes.through * matte * light;
+                }
+            }
+            if let Some((_, Some(entry))) = entry {
+                let place = beside(entry.position, entry.normal);
+                if let Some((_, light)) = self.arriving(lamp, place, entry.normal, random) {
+                    out += lobes.body * entry.keep * (matte * share) * light;
+                }
+            }
+        }
+        out
+    }
+
+    /// A place on a lamp and the light that it sends onto a surface.
+    fn arriving(
+        &self,
+        lamp: &Source,
+        at: Vec3,
+        normal: Vec3,
+        random: &mut Random,
+    ) -> Option<(Sample, Vec3)> {
+        let sample = lamp.sample(at, random.pair())?;
+        let light = self.reaching(&sample, at, normal);
+        (light != Vec3::ZERO).then_some((sample, light))
+    }
+
+    /// What is left of the light of a lamp on a surface behind other things.
+    fn reaching(&self, sample: &Sample, at: Vec3, normal: Vec3) -> Vec3 {
+        let cosine = sample.direction.dot(normal);
+        if cosine <= 0. {
+            return Vec3::ZERO;
+        }
+        let mut light = sample.irradiance * cosine;
+        if sample.shadows {
+            light *= self.transmission(at, sample.direction, sample.distance);
+        }
+        light
+    }
+}
+
+/// A place far enough from a surface for rays to leave it.
+fn beside(position: Vec3, side: Vec3) -> Vec3 {
+    position + side * (1e-5 * position.abs().max_element().max(1.))
 }
 
 struct Random(u64);

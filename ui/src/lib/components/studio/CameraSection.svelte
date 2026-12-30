@@ -23,7 +23,7 @@
     function set(change: Partial<ViewSettings>) {
         if (now) lookWith({ SetView: { ...now.view, ...change } });
     }
-    const defaults: RenderProfile = { renderer: 'Viewport', width: 1920, height: 1080, transparent: false, samples: 8, bounces: 3, seed: 1 };
+    const defaults: RenderProfile = { renderer: 'Viewport', width: 1920, height: 1080, transparent: false, samples: 8, bounces: 3, seed: 1, denoise: true };
     const output = $derived(now?.render ?? defaults);
     function render(change: Partial<RenderProfile>) {
         lookWith({ SetRender: { ...output, ...change } });
@@ -87,6 +87,7 @@
             <Slider label="Samples" min={1} max={1024} step={1} power={3} value={output.samples} onchange={samples => render({ samples: Math.round(samples) })} />
             <Slider label="Bounces" min={0} max={32} step={1} value={output.bounces} onchange={bounces => render({ bounces: Math.round(bounces) })} />
             <Slider label="Seed" min={0} max={65535} step={1} value={output.seed} onchange={seed => render({ seed: Math.round(seed) })} />
+            <Check label="Noise reduction" checked={output.denoise} hint="Averages light on the same surface once all paths are traced." onchange={denoise => render({ denoise })} />
         {/if}
         <button type="button" class="action" disabled={now.busy || !files.ready} onclick={() => files.ask('Render')}>{now.busy ? 'Making the picture…' : 'Save picture…'}</button>
     </Section>

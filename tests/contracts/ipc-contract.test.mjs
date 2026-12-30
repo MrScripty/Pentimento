@@ -121,7 +121,7 @@ function assertBevyToUiMessage(message) {
       assert.deepEqual(message.data.bounce, {enabled:false, resolution:16, rays:64, strength:1, seed:1});
       assert.equal(message.data.bounce_status,'Off');
       assert.deepEqual(message.data.render, {
-        renderer: 'Viewport', width: 1920, height: 1080, transparent: false, samples: 8, bounces: 3, seed: 1,
+        renderer: 'Viewport', width: 1920, height: 1080, transparent: false, samples: 8, bounces: 3, seed: 1, denoise: true,
       });
       for (const flag of ['ground', 'can_undo', 'can_redo', 'picking_focus', 'busy', 'light_patterns']) assert.equal(typeof message.data[flag], 'boolean');
       return;

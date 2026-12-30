@@ -193,6 +193,10 @@ pub(super) fn present(
                     *value = next.round() as u32;
                 }
             }
+            let about = "Averages light on the same surface once all paths are traced.";
+            if let Some(on) = check(ui, "Noise reduction", output.denoise, about) {
+                output.denoise = on;
+            }
         }
         if output != look.render {
             asks.look(LookCommand::SetRender(output));

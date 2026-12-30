@@ -64,6 +64,7 @@ impl Lens {
 
 pub(crate) struct Snapshot {
     scene: Scene,
+    canvases: Vec<canvases::Canvas>,
     lights: Setup,
     settings: RenderSettings,
     view: Option<ViewSettings>,
@@ -105,6 +106,7 @@ impl Snapshot {
             width: profile.width,
             height: profile.height,
             transparent: profile.transparent,
+            denoise: profile.denoise,
             samples: profile.samples,
             bounces: profile.bounces,
             seed: profile.seed,
@@ -139,12 +141,14 @@ impl Snapshot {
         let count = (s.width as usize)
             .checked_mul(s.height as usize)
             .ok_or("Image size overflow")?;
-        let bytes = count.checked_mul(36).ok_or("Image size overflow")?;
+        let each = 36 + if s.denoise { grain::Cleaner::BYTES } else { 0 };
+        let bytes = count.checked_mul(each).ok_or("Image size overflow")?;
         painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
         let lens = Lens::new(s, view.as_ref())?;
         let choice = Choice {
             selected_only: false,
             own_geometry: false,
+            appearance: true,
         };
         let mut objects = exported(world, false);
         if settings.transparent {
@@ -155,9 +159,11 @@ impl Snapshot {
         } else {
             copy_entities(world, choice, objects)?
         };
+        let canvases = canvases::capture(world)?;
         let lights = Setup::capture(world);
         Ok(Self {
             scene,
+            canvases,
             lights,
             settings,
             view,
@@ -170,12 +176,23 @@ impl Snapshot {
         let lights = self
             .lights
             .prepare(self.settings.seconds, self.view.is_some());
-        let studio = Studio::new(self.scene, lights)?;
+        let studio = Studio {
+            canvases: self.canvases,
+            unit: 1. / self.settings.exposure,
+            ..Studio::new(self.scene, lights)?
+        };
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(self.count)
             .map_err(|e| format!("Insufficient memory for the render: {e}"))?;
         pixels.resize(self.count, Vec4::ZERO);
+        let cleaner = if self.settings.denoise {
+            let width = self.settings.width as usize;
+            let cleaner = grain::Cleaner::new(self.count, width, self.lens.scale, self.lens.eye)?;
+            Some(Box::new(cleaner))
+        } else {
+            None
+        };
         Ok(OfflineRender {
             studio,
             settings: self.settings,
@@ -183,6 +200,7 @@ impl Snapshot {
             tone: self.view.as_ref().map(|v| v.tone),
             bloom: self.view.map_or(0., |v| v.bloom),
             pixels,
+            cleaner,
             first: 0,
             partial: 0,
         })
@@ -237,9 +255,11 @@ impl Snapshot {
         let work = (job.settings.width as usize)
             .saturating_mul(16)
             .saturating_mul(job.settings.samples as usize)
-            .min(65536);
+            .clamp(4096, 65536);
         loop {
-            let complete = job.advance(work);
+            // Noise is taken out of the whole picture at a time.
+            let traced = job.first == job.pixels.len();
+            let complete = job.advance(if traced { work.max(job.first) } else { work });
             if !progress(job.rows(), total) {
                 return Ok(None);
             }
@@ -259,6 +279,8 @@ pub struct OfflineRender {
     tone: Option<ToneMapping>,
     bloom: f32,
     pixels: Vec<Vec4>,
+    /// Takes out the grain once all paths are traced, and is gone after that.
+    cleaner: Option<Box<grain::Cleaner>>,
     first: usize,
     partial: u32,
 }
@@ -292,18 +314,28 @@ impl OfflineRender {
         Ok(job)
     }
 
+    /// Finished lines. The last one is not while noise is still taken out.
     pub fn rows(&self) -> usize {
-        self.first / self.settings.width as usize
+        let traced = self.first / self.settings.width as usize;
+        if self.is_ready() {
+            traced
+        } else {
+            traced.min(self.height() - 1)
+        }
     }
     pub fn height(&self) -> usize {
         self.settings.height as usize
     }
 
-    /// Trace at most this many paths. The result is true once all pixels are ready.
+    /// Do as much work as this many paths are. The result is true once all pixels are
+    /// ready.
     /// Each path has its own random stream, independent of chunking and thread count.
     pub fn advance(&mut self, paths: usize) -> bool {
-        if self.first == self.pixels.len() || paths == 0 {
-            return self.first == self.pixels.len();
+        if paths == 0 {
+            return self.is_ready();
+        }
+        if self.first == self.pixels.len() {
+            return self.clean(paths);
         }
         let s = &self.settings;
         let width = s.width as usize;
@@ -312,37 +344,60 @@ impl OfflineRender {
         let complete = (budget / samples).min((self.pixels.len() - self.first) as u64) as usize;
         let remainder = (budget % samples) as u32;
         let end = (self.first + complete + usize::from(remainder != 0)).min(self.pixels.len());
-        self.pixels[self.first..end]
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(offset, output)| {
-                let i = self.first + offset;
-                let pixel = Vec2::new(
-                    (i % width) as f32 - s.width as f32 * 0.5,
-                    (i / width) as f32 - s.height as f32 * 0.5,
-                );
-                let start = if offset == 0 { self.partial } else { 0 };
-                let stop = if offset == complete {
-                    remainder
-                } else {
-                    s.samples
-                };
-                let stream = (i as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ ((s.seed as u64) << 32);
-                for n in start..stop {
-                    let mut random = Random(stream ^ (n as u64).wrapping_mul(0xd1b54a32d192ed03));
-                    let (eye, dir) = self.lens.ray(pixel, &mut random);
-                    *output += self
-                        .studio
-                        .trace(eye, dir, s.bounces, s.transparent, &mut random);
-                }
-            });
+        let trace = |offset: usize, output: &mut Vec4, mut guide: Option<&mut grain::Guide>| {
+            let i = self.first + offset;
+            let pixel = Vec2::new(
+                (i % width) as f32 - s.width as f32 * 0.5,
+                (i / width) as f32 - s.height as f32 * 0.5,
+            );
+            let start = if offset == 0 { self.partial } else { 0 };
+            let stop = if offset == complete {
+                remainder
+            } else {
+                s.samples
+            };
+            let stream = (i as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ ((s.seed as u64) << 32);
+            for n in start..stop {
+                let mut random = Random(stream ^ (n as u64).wrapping_mul(0xd1b54a32d192ed03));
+                let (eye, dir) = self.lens.ray(pixel, &mut random);
+                let guide = guide.as_deref_mut();
+                *output +=
+                    self.studio
+                        .trace(eye, dir, s.bounces, s.transparent, &mut random, guide);
+            }
+        };
+        let part = self.first..end;
+        let pixels = self.pixels[part.clone()].par_iter_mut().enumerate();
+        match &mut self.cleaner {
+            Some(cleaner) => pixels
+                .zip(&mut cleaner.guides()[part])
+                .for_each(|((i, pixel), guide)| trace(i, pixel, Some(guide))),
+            None => pixels.for_each(|(i, pixel)| trace(i, pixel, None)),
+        }
         self.first += complete;
         self.partial = remainder;
-        self.first == self.pixels.len()
+        if self.first < self.pixels.len() {
+            return false;
+        }
+        self.clean((budget - complete as u64 * samples) as usize)
+    }
+
+    /// Take out noise, which costs about one path for each pixel that it goes through.
+    fn clean(&mut self, budget: usize) -> bool {
+        if let Some(cleaner) = &mut self.cleaner
+            && cleaner.advance(&mut self.pixels, budget)
+        {
+            self.cleaner = None;
+        }
+        self.is_ready()
+    }
+
+    fn is_ready(&self) -> bool {
+        self.first == self.pixels.len() && self.cleaner.is_none()
     }
 
     fn check(&self) -> Result<(), String> {
-        if self.first == self.pixels.len() {
+        if self.is_ready() {
             Ok(())
         } else {
             Err("The picture is still being made".into())
@@ -486,5 +541,95 @@ mod tests {
         assert!(clear.pixels.iter().all(|p| *p == Vec4::ZERO));
         assert_ne!(sliced.png().unwrap(), clear.png().unwrap());
         assert!(one.exr().unwrap().starts_with(&[0x76, 0x2f, 0x31, 0x01]));
+    }
+
+    /// Smoothing follows the last path in steps, whatever the steps before it were.
+    #[test]
+    fn a_smoothed_picture_does_not_depend_on_its_steps() {
+        let mut world = sky();
+        assert!(
+            world.resource::<SceneLook>().render.denoise,
+            "on by default"
+        );
+        let mut one = OfflineRender::project(&mut world).unwrap();
+        let mut sliced = OfflineRender::project(&mut world).unwrap();
+        assert!(one.advance(usize::MAX));
+        while sliced.first < sliced.pixels.len() {
+            sliced.advance(53);
+        }
+        assert_eq!(sliced.rows(), sliced.height() - 1, "noise is still there");
+        assert!(sliced.png().is_err());
+        while !sliced.advance(53) {}
+        assert_eq!(one.png().unwrap(), sliced.png().unwrap());
+        // Nothing but sky, which has no grain.
+        world.resource_mut::<SceneLook>().render.denoise = false;
+        let mut plain = OfflineRender::project(&mut world).unwrap();
+        assert!(plain.advance(usize::MAX));
+        assert_eq!(one.png().unwrap(), plain.png().unwrap());
+    }
+
+    /// A canvas shows its paint before the scene, and is hidden by what stands before it.
+    #[test]
+    fn canvases_show_their_paint_as_it_is() {
+        use crate::CanvasPlane;
+        let mut world = sky();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        let mut look = world.resource_mut::<SceneLook>();
+        (look.render.transparent, look.render.samples) = (true, 1);
+        // Red paint, half as much of it on the right side.
+        let paint = Image::new(
+            bevy::render::render_resource::Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            vec![255, 0, 0, 255, 188, 0, 0, 128],
+            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+            default(),
+        );
+        let paint = world.resource_mut::<Assets<Image>>().add(paint);
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Rectangle::new(1., 1.));
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color_texture: Some(paint),
+                alpha_mode: AlphaMode::Premultiplied,
+                unlit: true,
+                ..default()
+            });
+        let canvas = world
+            .spawn((
+                CanvasPlane::new(1, 2, 1, 1., 1.),
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::default(),
+            ))
+            .id();
+        let canvases = canvases::capture(&mut world).unwrap();
+        let at = |x: f32, distance| {
+            let ray = (Vec3::new(x, 0., 2.), Vec3::NEG_Z);
+            canvases::over(&canvases, ray, distance, 10., Vec4::new(0., 4., 0., 1.))
+        };
+        assert!(at(-0.4, 5.).abs_diff_eq(Vec4::new(10., 0., 0., 1.), 1e-3));
+        assert!(at(0.4, 5.).abs_diff_eq(Vec4::new(5.03, 1.99, 0., 1.), 0.05));
+        assert_eq!(at(0.4, 1.), Vec4::new(0., 4., 0., 1.), "behind an object");
+        assert_eq!(at(0.6, 5.), Vec4::new(0., 4., 0., 1.), "beside it");
+        // The whole way, with alpha from the canvas alone.
+        let mut picture = OfflineRender::project(&mut world).unwrap();
+        assert!(picture.advance(usize::MAX));
+        assert!(picture.pixels.iter().any(|p| p.w == 0.));
+        assert!(
+            picture
+                .pixels
+                .iter()
+                .any(|p| p.w > 0.4 && p.x > 0. && p.y == 0.)
+        );
+        world.entity_mut(canvas).insert(Visibility::Hidden);
+        assert!(canvases::capture(&mut world).unwrap().is_empty());
     }
 }

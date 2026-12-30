@@ -17,6 +17,7 @@ pub(crate) fn dispatch(world: &mut World, command: &ModelCommand) {
             let choice = crate::export::Choice {
                 selected_only: *selected_only,
                 own_geometry: *own_geometry,
+                appearance: false,
             };
             crate::export::export(world, path, choice, *replace);
         }

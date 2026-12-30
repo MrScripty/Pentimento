@@ -33,6 +33,63 @@ impl Source {
         }
     }
 
+    /// Whether a ray could meet the lamp. Others are points or infinitely far.
+    pub(crate) fn is_extended(&self) -> bool {
+        match self.light.kind {
+            LightKind::Area => true,
+            LightKind::Directional => false,
+            _ => self.light.radius > 0.,
+        }
+    }
+
+    /// What a ray finds that meets an extended lamp. Its light is what `sample` returns
+    /// for this place.
+    pub(crate) fn along(&self, at: Vec3, direction: Vec3) -> Option<Sample> {
+        let center = self.place.translation - at;
+        let jitter = if self.light.kind == LightKind::Area {
+            let away = *self.place.back();
+            let slope = direction.dot(away);
+            let distance = center.dot(away) / slope;
+            if slope <= 0. || !(distance > 0. && distance.is_finite()) {
+                return None;
+            }
+            let local = self.place.rotation.inverse() * (direction * distance - center);
+            let share = local.truncate() / Vec2::from_array(self.light.size) + 0.5;
+            (share.cmpge(Vec2::ZERO) & share.cmple(Vec2::ONE))
+                .all()
+                .then_some(share)?
+        } else {
+            // A disc that faces the point.
+            let axis = center.try_normalize()?;
+            let slope = direction.dot(axis);
+            if slope <= 0. {
+                return None;
+            }
+            let offset = direction * (center.length() / slope) - center;
+            let share = offset.length() / self.light.radius;
+            if share > 1. {
+                return None;
+            }
+            let (u, v) = axis.any_orthonormal_pair();
+            Vec2::new(offset.dot(u).atan2(offset.dot(v)) / TAU, share * share)
+        };
+        self.sample(at, jitter)
+    }
+
+    /// How likely `sample` is to choose a direction, per solid angle, for a lamp that is
+    /// extended.
+    pub(crate) fn density(&self, at: Vec3, sample: &Sample) -> f32 {
+        let (facing, area) = if self.light.kind == LightKind::Area {
+            let facing = sample.direction.dot(*self.place.back());
+            (facing, self.light.size[0] * self.light.size[1])
+        } else {
+            let axis = (self.place.translation - at).normalize_or_zero();
+            let area = PI * self.light.radius.powi(2);
+            (sample.direction.dot(axis), area)
+        };
+        sample.distance.powi(2) / (facing * area).max(1e-12)
+    }
+
     /// One sample uniformly distributed over the lamp, with inverse probability
     /// folded into its irradiance. A directional source has no finite endpoint.
     pub(crate) fn sample(&self, at: Vec3, jitter: Vec2) -> Option<Sample> {
@@ -200,12 +257,13 @@ impl Illumination {
         illumination * self.tint
     }
 
-    /// Beer-Lambert extinction with single scattering on the camera segment.
-    pub(crate) fn through_medium(&self, dir: Vec3, length: f32) -> (Vec3, Vec3) {
+    /// Beer-Lambert extinction with single scattering on a segment that the camera sees.
+    /// `before` is how far the path came already.
+    pub(crate) fn through_medium(&self, dir: Vec3, before: f32, length: f32) -> (Vec3, Vec3) {
         let Some(m) = &self.medium else {
             return (Vec3::ONE, Vec3::ZERO);
         };
-        let distance = (length - m.start).max(0.);
+        let distance = (before + length - m.start).max(0.) - (before - m.start).max(0.);
         let keep = (-m.extinction * distance).exp();
         let mut haze = if m.own > 0. {
             m.color * m.own * self.tint

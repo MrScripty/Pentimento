@@ -237,6 +237,7 @@ export interface RenderProfile {
     samples: number;
     bounces: number;
     seed: number;
+    denoise: boolean;
 }
 
 export interface ViewSettings {
