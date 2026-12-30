@@ -1,0 +1,102 @@
+# Headless render agent v1
+
+A local worker holds one prepared scene between shots. Reuse the geometry, acceleration structures, compiled materials and GPU device by sending small render requests over the same pipes. Each image starts a fresh sample sequence. The worker runs on native hosts without an editor, network connection or output directory.
+
+These commands were tested with Rust 1.99.1. Use `cargo +1.99.1` if your default toolchain is older. From the repository root, build and run the [Python example](../examples/rendering/agent.py). It loads a triangle once, measures the mean ACEScg color and decodes two PNGs in memory.
+
+```sh
+cargo build --locked --release -p pentimento-renderer --bin pentimento-render-agent
+python3 examples/rendering/agent.py
+```
+
+For a CPU-only build add `--no-default-features`. To use a saved camera, lights and painted assets, launch the [project renderer](renderer.md) with `--serve`. It opens the caller-selected project and assets at startup. The same Python example detects the prepared project and skips the inline load.
+
+```sh
+cargo build --locked --release -p pentimento-scene --features agent --bin pentimento-render
+python3 examples/rendering/agent.py target/release/pentimento-render examples/rendering/studio.pentimento --serve
+```
+
+## Exchange
+
+Start the executable once. Send a UTF-8 JSON object followed by LF on stdin, flush, then read one JSON line on stdout. The worker processes requests in order and flushes each reply. Read replies promptly to avoid blocking the pipe on a large image. Close stdin to stop the worker. Commands cannot open paths, write files or fetch resources.
+
+```jsonl
+{"version":1,"request_id":"hello","command":{"op":"describe"}}
+{"version":1,"request_id":"scene","command":{"op":"load","scene":{"materials":[{"base_color":[0.8,0.2,0.04,1]}],"meshes":[{"id":7,"positions":[[-1,-1,0],[1,-1,0],[0,1,0]],"indices":[0,1,2]}]}}}
+{"version":1,"request_id":"check","command":{"op":"render","format":"stats","size":[64,48],"samples":1}}
+{"version":1,"request_id":"draft","command":{"op":"render","size":[128,96],"samples":2}}
+{"version":1,"request_id":"film","command":{"op":"render","format":"exr","job":{"settings":{"width":512,"height":384,"samples":32},"output_space":"acescg","passes":true}}}
+{"version":1,"request_id":"release","command":{"op":"clear"}}
+```
+
+Each reply echoes the protocol version and request ID and contains exactly one of `result` or `error`. For example, the second and sixth replies are
+
+```jsonl
+{"version":1,"request_id":"scene","result":{"loaded":true}}
+{"version":1,"request_id":"release","result":{"loaded":false}}
+```
+
+A render before loading a scene returns
+
+```json
+{"version":1,"request_id":"draft","error":{"code":"no_scene","message":"Load a scene before rendering"}}
+```
+
+Use the error code for branching. Codes include `invalid_request`, `unsupported_version`, `unsupported_operation`, `limit_exceeded`, `no_scene`, `invalid_scene`, `invalid_material`, `render_failed` and `encode_failed`. Malformed envelopes, invalid UTF-8 and oversized frames return a null ID. The next line starts a new request. Fields are case-sensitive. Unknown fields are errors. Failed commands preserve the prepared scene and default job.
+
+## Commands
+
+* **describe** returns `loaded`, `operations`, `formats`, `gpu_compiled`, `default_job`, `limits`, supported `working_spaces` and `output_spaces`, and the current `working_space` (null before loading). The GPU flag reports build support. A GPU job also needs a suitable physical adapter.
+* **load** requires `scene`. Optional fields are `lights`, `working_space`, `materials` and `images`. Successful loads replace the whole session, including any prepared project. Inline scenes use the renderer's default job.
+* **set_materials** requires the complete `materials` array of MaterialX overrides. The result gives the new `bindings` count. Geometry, textures, lights and job defaults stay loaded.
+* **render** accepts `format` (`png` by default, `exr` or `stats`), `job`, `size` as [width, height], `samples` and `seed`. Omit `job` to use the session defaults, including project and startup options. Supplying `job` replaces those defaults for one shot and fills missing fields from the renderer's built-in defaults. The three compact overrides apply last. Copy and edit `describe.result.default_job` to preserve project settings while changing other fields.
+* **clear** releases the scene and restores the built-in defaults. Restart a project worker to reload a discarded project.
+
+PNG and EXR results have `format`, `data_base64` (standard padded base64 file bytes) and `report`. The report includes `device`, `size`, actual primary `paths`, `working_space` and `output_space`. Pixels start at the top left. PNG uses straight alpha and display sRGB. EXR stores scene-linear premultiplied RGBA, optionally with extra passes.
+
+For a small numerical reply, choose `"format":"stats"`. The worker traces the requested frame and skips image encoding. The result contains `format`, `report`, the four channel averages in `mean_rgba` and three channel maxima in `peak_rgb`. Values are scene-linear, premultiplied and in the requested output space, before display exposure or tone mapping. Transparent pixels count towards the mean. Disable extra passes for stats.
+
+## Inline scenes
+
+Use metres, world Y up and linear Rec.709 colors for material constants, vertex colors and lights. Choose `rec709` (inline default) or `acescg` (saved project default) for transport. See the [scene records](../crates/renderer/src/input.rs) for all fields.
+
+* `scene.meshes` contains indexed triangles. Assign a unique unsigned 64-bit `id`, XYZ `positions`, flat zero-based `indices` in triples and a `material` index into `scene.materials` (default 0). Optional per-vertex arrays are `normals`, `uvs` and RGBA `colors`. The optional `transform` is a column-major 3×3 matrix followed by translation.
+* `scene.materials` contains surface records. An empty object is white. Examples of fields are RGBA `base_color`, RGB `emission`, `roughness`, `metallic`, `transmission`, `ior` and a `base_texture` index into `scene.textures`.
+* `scene.textures` contains `width`, `height` and row-major `rgba` byte arrays. Optional `srgb` and `repeats` default to false. Only base color and emission texture slots decode sRGB. Normal and other data maps stay linear. For wide-gamut color, replace `rgba` with one signed, straight linear AP1 quadruple per pixel, for example `{"width":1,"height":1,"acescg":[[3,-0.125,0.25,1]]}`. Leave `srgb` false. Alpha must be in [0, 1]. See [color management](color-management.md).
+* `lights` defaults to a white RGB `environment` and empty `sources`. Each source has `kind`, RGB `color`, `intensity` and optional `shadows` (default true). A `point` uses XYZ `position` and total isotropic power. A `directional` light uses XYZ `direction` towards the source and normal irradiance.
+* The command-level `materials` array assigns [MaterialX surfaces](renderer.md#materialx) by mesh ID. Each record has `object`, inline `xml` and optional material `name`. Use `images` such as `[{"key":"paint.png","texture":0}]` to resolve literal filename keys to texture indices. Both keys and indices must be unique. MaterialX uses the graph's color labels and addressing settings. Unlabeled inline image nodes use the texture encoding. Unmarked color literals default to linear Rec.709. Bind concrete UDIM tiles separately. External includes and arbitrary shader code are unsupported.
+
+## Changing materials between shots
+
+For the triangle above, send these requests after loading it and before clearing it. The first request assigns an unlit green surface to mesh 7. The second measures the image and the third restores the original surface.
+
+```jsonl
+{"version":1,"request_id":"green","command":{"op":"set_materials","materials":[{"object":7,"xml":"<materialx version='1.39'><surface_unlit name='green' type='surfaceshader'><input name='emission_color' type='color3' value='0,1,0'/></surface_unlit></materialx>"}]}}
+{"version":1,"request_id":"measure","command":{"op":"render","format":"stats","size":[64,48],"samples":1}}
+{"version":1,"request_id":"restore","command":{"op":"set_materials","materials":[]}}
+```
+
+The first reply contains `"result":{"bindings":1}`. Include every override to keep. Omitted objects return to their authored surfaces, including objects with overrides supplied at project startup. Each mesh ID may appear once. A failed compilation, missing image, invalid target or other error leaves all previous overrides active.
+
+Use the same binding records as in `load.materials`. The worker reuses image keys supplied by the last successful inline load or by `--image KEY FILE` when starting a project worker. Sending an empty override array retains these images. A new successful load or `clear` discards them.
+
+## Job fields
+
+The built-in job uses a 512×512 CPU film, eight samples per pixel, three bounces and seed 1. The [job records](../crates/renderer/src/shot/native.rs) and [camera settings](../crates/renderer/src/lib.rs) define the full defaults.
+
+| Field | Meaning |
+| --- | --- |
+| `settings` | `width`, `height`, `samples`, `bounces`, `seed`, XYZ `eye` and `target`, `vertical_fov` in degrees, linear PNG `exposure` multiplier, `transparent` and `seconds` |
+| `view` | Optional `aperture` as f-number, `focus` distance, `bloom` and PNG `tone` (`none`, `reinhard`, `neutral`, `aces`, `agx`, `filmic` or null for the preview curve) |
+| `device` | `cpu` or `gpu`. The hybrid GPU path traces batches on hardware and shades on CPU. |
+| `noise_threshold` | Optional relative standard error in (0, 1] for adaptive sampling |
+| `passes`, `denoise` | Independent booleans. Extra passes require EXR. |
+| `output_space` | `rec709` by default. EXR and stats also accept `acescg` and `aces2065-1`. |
+
+## Limits and embedding
+
+Each request allows 16 MiB before the line ending. Use a nonblank string ID up to 128 UTF-8 bytes without control characters. Inline loads allow 4,096 meshes, 4,096 surface records, 1,024 textures, 128 light sources, 1 million vertices, and 500,000 triangles. Both `load` and `set_materials` allow 256 MaterialX bindings of up to 4 MiB XML each. The total request cap still applies.
+
+A shot allows 8,192 pixels per side, 8,388,608 pixels overall (1,048,576 with extra passes), 4,096 samples per pixel, 64 bounces and 268,435,456 requested primary paths. The encoded image must fit 96 MiB before base64. Hardware and available memory can impose lower limits. Jobs run synchronously. Apply a client-side process timeout if needed.
+
+Rust clients can use `pentimento_renderer::agent::Session::default()` and `request_json(&mut self, line: &str) -> String` without spawning a process. Use `Session::from_renderer(renderer, defaults)` for a prepared scene. Chain `.with_images(images)` with a `HashMap<String, Arc<image::DynamicImage>>` to make decoded project images available to future materials. For raw pixels without JSON and base64, call `Renderer::render` directly and iterate `Frame::pixels()`.
