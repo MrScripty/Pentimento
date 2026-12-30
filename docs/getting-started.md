@@ -123,8 +123,12 @@ size and background setting in the project.
   glass. As in the viewport, they take nothing from the light of a lamp.
 - Canvases show their paint as it is. They have no shadows and no reflections.
 
-More **Samples** reduce grain. Allow one bounce for reflections and at least
-two for glass.
+More **Samples** reduce noise. **Noise reduction** is on from the start and takes
+out most of what is left by averaging light over parts of the same surface that
+look alike. Textures and edges stay. With few samples, faint shadows, light
+patterns and rough reflections lose detail. More samples bring it back, as the
+less the paths of a pixel differ, the less it changes. Allow one bounce for
+reflections and at least two for glass.
 
 The editor checks an existing destination before rendering. If you approved
 replacement and another program changed the contents while it was drawing,

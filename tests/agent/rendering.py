@@ -9,7 +9,7 @@ from layers import graph, stroke
 from workflow import Client
 
 PROFILE = dict(renderer="PathTracer", width=160, height=112, transparent=True,
-               samples=4, bounces=3, seed=142)
+               samples=4, bounces=3, seed=142, denoise=True)
 
 
 def compose(binary, root):
@@ -69,6 +69,7 @@ def verify(binary, root):
         assert (root / "linear.exr").read_bytes().startswith(b"\x76\x2f\x31\x01")
         for label, edit in [
             ("seed", dict(op="render_profile", settings=dict(PROFILE, seed=99))),
+            ("noise", dict(op="render_profile", settings=dict(PROFILE, denoise=False))),
             ("transparent", dict(op="render_profile", settings=dict(PROFILE, transparent=False))),
             ("camera", dict(op="camera", camera=dict(scene["camera"], distance=4))),
             ("time", dict(op="sky", settings=dict(scene["sky"], time_of_day=22))),

@@ -78,6 +78,7 @@ impl FileDialog {
             samples: profile.samples,
             bounces: profile.bounces,
             seed: profile.seed,
+            denoise: profile.denoise,
         };
         sequence.range.frames = sequence.through_end();
         dialog.previous_clips = state.sequence_clips.as_ref().map(|(n, _)| *n);

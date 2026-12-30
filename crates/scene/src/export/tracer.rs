@@ -9,6 +9,7 @@ pub(crate) mod indirect;
 pub(crate) use indirect::probe;
 mod below;
 mod canvases;
+mod grain;
 mod lobes;
 mod shot;
 mod surface;
@@ -37,6 +38,8 @@ pub struct RenderSettings {
     pub exposure: f32,
     /// Exclude the background from primary rays. Reflections still see it.
     pub transparent: bool,
+    /// Take out what is left of the noise once all paths are traced.
+    pub denoise: bool,
     /// Sample moving light patterns at this time, in seconds.
     pub seconds: f32,
 }
@@ -54,6 +57,7 @@ impl Default for RenderSettings {
             seed: 1,
             exposure: 1.,
             transparent: false,
+            denoise: true,
             seconds: 0.,
         }
     }
@@ -160,8 +164,11 @@ impl Studio {
         bounces: u32,
         transparent: bool,
         random: &mut Random,
+        mut guide: Option<&mut grain::Guide>,
     ) -> Vec4 {
         let mut radiance = Vec3::ZERO;
+        // What the camera ray found by itself.
+        let mut plain = Vec3::ZERO;
         let mut throughput = Vec3::ONE;
         // Whether a camera would recognize what a path finds, and whether it is in glass.
         let (mut sharp, mut inside) = (true, false);
@@ -173,7 +180,11 @@ impl Studio {
                 if let Some(hit) = &nearest {
                     met = hit.position.distance(origin);
                 } else if transparent {
-                    return canvases::over(&self.canvases, camera, met, self.unit, Vec4::ZERO);
+                    let seen = canvases::over(&self.canvases, camera, met, self.unit, Vec4::ZERO);
+                    if let Some(guide) = guide {
+                        guide.add(seen.truncate(), seen.truncate());
+                    }
+                    return seen;
                 }
             }
             // Lamps and surroundings light a scene as if there were no water or haze, as in
@@ -189,12 +200,24 @@ impl Studio {
             }
             let Some(hit) = nearest else {
                 radiance += throughput * self.lights.environment(dir, depth == 0, random.pair());
+                if depth == 0 {
+                    plain = radiance;
+                }
                 break;
             };
             radiance += throughput * hit.emission;
             let view = -dir;
             let facing = view.dot(hit.normal).clamp(1e-3, 1.0);
             let lobes = hit.lobes(facing, !sharp);
+            if depth == 0 {
+                plain = radiance;
+                if let Some(guide) = &mut guide {
+                    guide.color += throughput * lobes.all(facing).lerp(Vec3::ONE, hit.glass);
+                    guide.normal += hit.normal;
+                    guide.place += hit.position;
+                    guide.hits += 1.;
+                }
+            }
             // Light that spreads below the surface enters somewhere near by.
             let entry = hit.below.as_ref().map(|b| (b, self.entry(&hit, b, random)));
             radiance += throughput * self.direct(&hit, &lobes, view, entry.as_ref(), random);
@@ -245,7 +268,13 @@ impl Studio {
                 throughput /= keep;
             }
         }
-        canvases::over(&self.canvases, camera, met, self.unit, radiance.extend(1.))
+        let over =
+            |light: Vec3| canvases::over(&self.canvases, camera, met, self.unit, light.extend(1.));
+        let seen = over(radiance);
+        if let Some(guide) = guide {
+            guide.add(over(plain).truncate(), seen.truncate());
+        }
+        seen
     }
 
     /// Light of all lamps that a surface sends toward the viewer.

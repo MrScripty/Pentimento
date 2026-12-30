@@ -296,5 +296,6 @@ fn frames(
         );
         field(ui, "Bounces", egui::DragValue::new(&mut sequence.bounces));
         field(ui, "Seed", egui::DragValue::new(&mut sequence.seed));
+        ui.checkbox(&mut sequence.denoise, "Noise reduction");
     });
 }

@@ -603,7 +603,7 @@ that is absolute on the host machine.
 ```
 
 The profile defaults to `Viewport`, 1920 × 1080, eight samples, three bounces,
-seed 1 and an opaque background. All editors offer both renderers under
+seed 1, `denoise` on and an opaque background. All editors offer both renderers under
 **Present**. The agent commands `render`, `render_project` and
 `render_animation` always use the CPU path tracer. The [camera example](../tests/agent/rendering.py)
 exercises fresh-process rendering, depth of field, exposure, alpha and EXR.
@@ -612,13 +612,15 @@ For a quick preview from another angle, `render` takes these independent
 `settings`. Each field defaults separately.
 
 ```json
-{"width":512,"height":512,"eye":[1.4,1,2],"target":[0,0,0],"vertical_fov":38,"samples":8,"bounces":3,"seed":1,"exposure":1,"transparent":false,"seconds":0}
+{"width":512,"height":512,"eye":[1.4,1,2],"target":[0,0,0],"vertical_fov":38,"samples":8,"bounces":3,"seed":1,"exposure":1,"transparent":false,"denoise":true,"seconds":0}
 ```
 
 Eye and target use world metres. Vertical field of view is in degrees.
 For this preview, exposure is a linear multiplier, the lens is a pinhole,
 environment brightness is relative and `seconds` sets the phase of moving
-light patterns. `render_project` uses the camera's EV100 exposure, lens,
+light patterns. `denoise` takes out the noise of few paths by averaging light over
+parts of the same surface, in PNG and EXR alike. Set it to false for the plain
+result of the paths. `render_project` uses the camera's EV100 exposure, lens,
 tone curve, focus and bloom. PNG stores straight-alpha sRGB. EXR stores
 premultiplied scene-linear half floats before the exposure and tone curve.
 
@@ -627,5 +629,5 @@ light, reflections and transmission. Materials include base color, vertex
 colors, metallic and roughness maps, normal maps, occlusion, alpha and emission.
 Lights can use temperature, soft shadows, slides and caustics. An invisible
 background still illuminates and reflects in objects. Water and fog use
-single scattering along the camera ray. Particle detail and shafts differ
+single scattering along the camera ray, also behind mirrors and glass. Particle detail and shafts differ
 from real-time rendering. AgX and Filmic use analytic approximations on CPU.

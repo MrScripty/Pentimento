@@ -208,6 +208,12 @@ impl Lobes {
         }
     }
 
+    /// The share of light from everywhere that comes back.
+    pub(super) fn all(&self, facing: f32) -> Vec3 {
+        let coat = self.coat_at(facing);
+        (self.body + self.through + self.mirrored) * (1. - coat) + coat
+    }
+
     /// Reflections of a lamp, per light that arrives and solid angle.
     pub(super) fn shine(&self, normal: Vec3, view: Vec3, incoming: Vec3) -> Vec3 {
         let half = (view + incoming).normalize_or_zero();

@@ -82,7 +82,7 @@ impl Studio {
             let mut random = Random(i.wrapping_mul(0x9e3779b97f4a7c15));
             let dir = dir.normalize();
             sum += self
-                .trace(from, dir, bounces, false, &mut random)
+                .trace(from, dir, bounces, false, &mut random, None)
                 .truncate();
         }
         sum / count as f32

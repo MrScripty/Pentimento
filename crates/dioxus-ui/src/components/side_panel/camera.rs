@@ -132,6 +132,8 @@ pub(super) fn Present(
                     on_change:move |v:f32| send.call(LookCommand::SetRender(RenderProfile{bounces:v.round() as u32,..output}))}
                 Slider {label:"Seed",min:0.,max:65535.,step:1.,value:output.seed as f32,
                     on_change:move |v:f32| send.call(LookCommand::SetRender(RenderProfile{seed:v.round() as u32,..output}))}
+                Check {label:"Noise reduction",value:output.denoise,
+                    change:move |denoise: bool| send.call(LookCommand::SetRender(RenderProfile{denoise,..output}))}
             }
             button { class:"wide", disabled: (!ready || busy).then_some(true),
                 onclick:move |_| prompts.run(&bridge, Action::Ask(FileOperation::Render)),
