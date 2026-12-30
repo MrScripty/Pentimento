@@ -176,7 +176,9 @@ jobs:
       - name: Install software rendering and desktop test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth xdotool zenity dbus-x11 mesa-vulkan-drivers libvulkan1 libxkbcommon0
+          sudo apt-get install -y xvfb xauth xdotool dbus-x11 mesa-vulkan-drivers
+          # Everything else that the editor needs has to come with the package.
+          sudo apt-get install -y --no-install-recommends ./artifacts/*.deb
           python3 -m venv "$RUNNER_TEMP/desktop"
           "$RUNNER_TEMP/desktop/bin/pip" install pillow python-xlib==0.33
       - name: Round trip artwork through both packages in Chromium
