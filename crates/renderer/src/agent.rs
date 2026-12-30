@@ -2,6 +2,8 @@
 //! scene. Commands execute serially. A successful load or clear replaces the
 //! scene. set_materials replaces its MaterialX overrides atomically. Render jobs
 //! are independent and never inherit settings from the previous shot.
+//! A successful lightmap capture retains one raw frame for relight commands.
+//! Successful scene or material changes discard that frame.
 //!
 //! Send a UTF-8 JSON object per line, starting with
 //! `{"version":1,"request_id":"hello","command":{"op":"describe"}}`.
@@ -18,6 +20,7 @@ use std::{
     sync::Arc,
 };
 
+mod lightmap;
 mod limits;
 mod transport;
 
@@ -107,7 +110,7 @@ enum Format {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Render {
+struct Render<F = Format> {
     #[serde(rename = "op")]
     _op: String,
     job: Option<Job>,
@@ -115,7 +118,7 @@ struct Render {
     samples: Option<u32>,
     seed: Option<u32>,
     #[serde(default)]
-    format: Format,
+    format: F,
 }
 
 #[derive(Serialize)]
@@ -126,6 +129,7 @@ enum Code {
     UnsupportedOperation,
     LimitExceeded,
     NoScene,
+    NoLightmap,
     InvalidScene,
     InvalidMaterial,
     RenderFailed,
@@ -168,6 +172,7 @@ impl From<serde_json::Error> for Failure {
 #[derive(Default)]
 pub struct Session {
     renderer: Option<Renderer>,
+    lightmap: Option<crate::FrameLightmap>,
     defaults: Job,
     images: HashMap<String, MaterialImage>,
 }
@@ -178,6 +183,7 @@ impl Session {
     pub fn from_renderer(renderer: Renderer, defaults: Job) -> Self {
         Self {
             renderer: Some(renderer),
+            lightmap: None,
             defaults,
             images: HashMap::new(),
         }
@@ -259,7 +265,8 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","load","set_materials","render","clear"],
+                    "operations":["describe","load","set_materials","render","bake","lightmap","relight","clear"],
+                    "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats"],
                     "gpu_compiled":crate::GPU_ENABLED,
                     "working_space":self.renderer.as_ref().map(Renderer::working_space),
@@ -270,6 +277,7 @@ impl Session {
                         "request_bytes":MAX_REQUEST_BYTES, "id_bytes":MAX_ID_BYTES,
                         "image_bytes":MAX_IMAGE_BYTES, "edge":MAX_EDGE,
                         "pixels":MAX_PIXELS, "pass_pixels":MAX_PASS_PIXELS,
+                        "lightmap_pixels":lightmap::MAX_PIXELS,
                         "samples":MAX_SAMPLES, "bounces":MAX_BOUNCES, "paths":MAX_PATHS,
                         "xml_bytes":MaterialX::MAX_XML_BYTES,
                         "meshes":limits::MESHES,"materials":limits::MATERIALS,
@@ -294,12 +302,16 @@ impl Session {
                 renderer
                     .set_materials(graphs)
                     .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
+                self.lightmap = None;
                 Ok(json!({"bindings":count}))
             }
             "render" => {
                 limits::render(raw)?;
                 self.render(serde_json::from_str(raw)?)
             }
+            "bake" => self.bake(raw),
+            "lightmap" => self.capture(raw),
+            "relight" => self.relight(raw),
             "clear" => {
                 let _: Empty = serde_json::from_str(raw)?;
                 *self = Self::default();
@@ -353,39 +365,11 @@ impl Session {
     }
 
     fn render(&mut self, command: Render) -> Result<Value, Failure> {
-        let format = command.format;
-        let mut job = command.job.unwrap_or_else(|| self.defaults.clone());
-        if let Some(size) = command.size {
-            [job.settings.width, job.settings.height] = size;
-        }
-        if let Some(samples) = command.samples {
-            job.settings.samples = samples;
-        }
-        if let Some(seed) = command.seed {
-            job.settings.seed = seed;
-        }
-        let s = &job.settings;
-        let pixels = u64::from(s.width)
-            .checked_mul(u64::from(s.height))
-            .ok_or_else(Failure::limit)?;
-        let paths = pixels
-            .checked_mul(u64::from(s.samples))
-            .ok_or_else(Failure::limit)?;
-        if s.width > MAX_EDGE
-            || s.height > MAX_EDGE
-            || pixels > MAX_PIXELS
-            || (job.passes && pixels > MAX_PASS_PIXELS)
-            || s.bounces > MAX_BOUNCES
-            || s.samples > MAX_SAMPLES
-            || paths > MAX_PATHS
+        let (format, job) = command.resolve(&self.defaults, MAX_PIXELS)?;
+        if job.passes
+            && u64::from(job.settings.width) * u64::from(job.settings.height) > MAX_PASS_PIXELS
         {
             return Err(Failure::limit());
-        }
-        if paths == 0 {
-            return Err(Failure::new(
-                Code::InvalidRequest,
-                "Width, height and sample count must be positive",
-            ));
         }
         if !matches!(format, Format::Exr) && job.passes {
             return Err(Failure::new(Code::InvalidRequest, "Passes require EXR"));
@@ -407,18 +391,42 @@ impl Session {
         let output = match format {
             Format::Png => OutputFormat::Png,
             Format::Exr => OutputFormat::Exr,
-            Format::Stats => return statistics(&frame),
+            Format::Stats => return statistics(&frame.report, frame.pixels()),
         };
-        let bytes = frame
-            .encode(output)
-            .map_err(|e| Failure::new(Code::EncodeFailed, e))?;
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return Err(Failure::limit());
-        }
-        let mut result = json!({"format":format, "report":frame.report});
-        result["data_base64"] = Value::String(BASE64_STANDARD.encode(bytes));
-        Ok(result)
+        encoded(format, &frame.report, frame.encode(output))
     }
+}
+
+impl<F> Render<F> {
+    fn resolve(self, defaults: &Job, max_pixels: u64) -> Result<(F, Job), Failure> {
+        let mut job = self.job.unwrap_or_else(|| defaults.clone());
+        let s = &mut job.settings;
+        if let Some(size) = self.size {
+            [s.width, s.height] = size;
+        }
+        if let Some(samples) = self.samples {
+            s.samples = samples;
+        }
+        if let Some(seed) = self.seed {
+            s.seed = seed;
+        }
+        limits::work(s.width, s.height, s.samples, s.bounces, max_pixels)?;
+        Ok((self.format, job))
+    }
+}
+
+fn encoded(
+    format: Format,
+    report: impl Serialize,
+    bytes: Result<Vec<u8>, String>,
+) -> Result<Value, Failure> {
+    let bytes = bytes.map_err(|e| Failure::new(Code::EncodeFailed, e))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(Failure::limit());
+    }
+    let mut result = json!({"format":format, "report":report});
+    result["data_base64"] = Value::String(BASE64_STANDARD.encode(bytes));
+    Ok(result)
 }
 
 fn compile_bindings(
@@ -443,10 +451,12 @@ fn compile_bindings(
     Ok(materials)
 }
 
-fn statistics(frame: &crate::Frame) -> Result<Value, Failure> {
+fn statistics(
+    report: impl Serialize,
+    pixels: impl ExactSizeIterator<Item = [f32; 4]>,
+) -> Result<Value, Failure> {
     let mut sum = [0.0_f64; 4];
     let mut peak = [f32::NEG_INFINITY; 3];
-    let pixels = frame.pixels();
     let count = pixels.len() as f64;
     for rgba in pixels {
         if !rgba.into_iter().all(f32::is_finite) {
@@ -461,7 +471,7 @@ fn statistics(frame: &crate::Frame) -> Result<Value, Failure> {
     }
     Ok(json!({
         "format":Format::Stats,
-        "report":frame.report,
+        "report":report,
         "mean_rgba":sum.map(|s|s/count),
         "peak_rgb":peak
     }))

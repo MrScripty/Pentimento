@@ -10,7 +10,7 @@ The tested proposal started at `69b6b21`. The comparison target `fe84dad` includ
 
 ## A · Worker limits for large jobs
 
-The [worker](../../../crates/renderer/src/agent.rs) caps requests at 16 MiB and EXRs with passes at 1,048,576 pixels. A 1920 × 1080 frame with passes exceeds this limit. The worker handles requests synchronously. Use the in-process Rust API for larger jobs or cancellation. Qualify a bounded large-image transport and interruptible jobs before using the worker for full-resolution batch production.
+The [worker](../../../crates/renderer/src/agent.rs) caps requests at 16 MiB and EXRs with passes at 1,048,576 pixels. A 1920 × 1080 ordinary render with passes exceeds this limit. The separate lightmap command permits 2,097,152 pixels and passed the two-panel 1080p check. The worker handles requests synchronously. Use the in-process Rust API for larger jobs or cancellation. Qualify a bounded large-image transport and interruptible jobs before using the worker for full-resolution batch production.
 
 ## X · MaterialX conformance · high
 

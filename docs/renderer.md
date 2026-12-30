@@ -49,7 +49,7 @@ For repeated shots, replace the output filename with `--serve`. Each request can
 | `--denoise` | Apply three scales of edge-aware à trous filtering to linear beauty. Guides include albedo, normal, depth, coverage and estimated noise. Alpha and the raw lighting passes are preserved. |
 | `--passes` | Write 22 channels to EXR. This needs additional memory proportional to pixel count. |
 
-For quality comparisons, leave adaptive sampling and filtering off. Early stopping can miss rare bright paths and bias the image. Denoising can soften small details. Fixed sampling is the default.
+Saved cameras default to incremental denoising. The native `--denoise` filter takes precedence when requested. For raw quality comparisons, disable denoising in the saved profile, omit `--denoise` and leave adaptive sampling off. Early stopping can miss rare bright paths and bias the image. Denoising can soften small details. Fixed sampling is the default.
 
 ## Color management
 
@@ -106,6 +106,32 @@ PNG stores straight-alpha sRGB after exposure and the display transform. EXR sto
 | `Z` | Mean distance in metres from the sampled lens to a camera hit, zero for misses |
 | `coverage`, `samples` | Fraction of camera samples that hit geometry, and actual paths traced for the pixel |
 | `variance.R/G/B` | Unbiased sample variance of unfiltered radiance for fixed sampling, zero with one sample |
+
+## Frame light maps
+
+Capture one camera-resolution, scene-linear OpenEXR through the [Rust crate](../crates/renderer/README.md#relight-or-bake) or the [worker](render-agent.md#relighting-a-camera-frame). A 1920 × 1080 job produces a 1920 × 1080 image. The worker can also open a saved project with `pentimento-render project.pentimento --serve`. To test the full-resolution workflow with an inline scene, run the [two-panel example](../examples/rendering/relight.py).
+
+```sh
+python3 -B examples/rendering/relight.py target/release/pentimento-render-agent
+```
+
+The capture disables both filters and stores each source's contribution on the same paths as the unfiltered beauty. The mixer can mute lights, change their color or intensity, scale direct and indirect contributions and adjust exposure. It works in the original rendering primaries before transforming to the requested output space. Neutral settings return the original beauty. Each pixel uses its actual sample count with adaptive rendering.
+
+| EXR channels | Contents |
+|---|---|
+| `R G B A`, `raw.R/G/B` | Mixed beauty, unchanged alpha and original beauty RGB |
+| `lamp_N.direct.R/G/B`, `lamp_N.indirect.R/G/B` | One pair per analytic light in sampling order, starting with zero |
+| `environment`, `emission` | The same pair for sky and mesh emission, including directly visible sources |
+| `fixed.R/G/B` | Foreground canvas and haze contributions |
+| `albedo.R/G/B`, `normal.X/Y/Z`, `position.X/Y/Z`, `Z` | Mean surface color, world-space shading normal and hit position, and distance from the lens |
+| `coverage`, `samples` | Hit fraction and paths traced |
+| `CryptoObject`, `CryptoMaterial`, `CryptoAsset` | Three full-float RGBA layers per category, up to six ranked ID and coverage pairs |
+
+Source planes retain the original gains. Adding all direct and indirect planes to `fixed` reconstructs `raw` within floating-point rounding. Direct means recorded at camera path depth zero. Continuation hits go into indirect, including a continuation that reaches an emitter. This split follows path depth and sampling technique. Use both planes when adjusting a light.
+
+The [Cryptomatte](https://raw.githubusercontent.com/Psyop/Cryptomatte/master/specification/cryptomatte_specification.pdf) manifests distinguish meshes by name and ID. Each input mesh currently represents one asset. Materials use their scene slot or the overridden mesh ID. The coverage accounts for antialiasing and sampled cutout opacity. The in-memory frame separately retains source contributions for each first-hit mesh, even where several meshes share a pixel. Object adjustments apply to that receiver only. The EXR preserves the resulting beauty and the original aggregate source layers. A saved EXR alone cannot reproduce every mixed-pixel receiver edit.
+
+Moving a source, changing its shape or altering visibility, materials or geometry requires a new capture. Groups can share gains by listing their sources together. Individual emissive meshes, separate diffuse and specular gains, deep output and an editor mixer remain open. For a texture that stays on the model when the camera moves, use [UV baking](baking.md).
 
 ## Implementation and limits
 

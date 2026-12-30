@@ -318,3 +318,246 @@ fn signed_acescg_texture_reaches_linear_worker_output() {
         assert!((actual - expected).abs() < 1e-5, "{reply}");
     }
 }
+
+fn assert_exr(reply: &Value) {
+    assert_eq!(reply["result"]["format"], "exr", "{reply}");
+    let bytes = BASE64_STANDARD
+        .decode(reply["result"]["data_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(&bytes[..4], &[0x76, 0x2f, 0x31, 0x01]);
+}
+
+#[test]
+fn uv_bake_uses_explicit_corner_uvs_without_replacing_a_camera_lightmap() {
+    let mut session = Session::default();
+    let scene = json!({
+        "materials":[{}],
+        "meshes":[{"id":9,"positions":[[0,0,0],[1,0,0],[0,1,0]],"indices":[0,1,2]}]
+    });
+    assert_eq!(
+        call(&mut session, json!({"op":"load","scene":scene}))["result"]["loaded"],
+        true
+    );
+    let camera = call(
+        &mut session,
+        json!({"op":"lightmap","size":[2,3],"samples":1}),
+    );
+    assert_eq!(
+        camera["result"]["report"]["size"],
+        json!([2, 3]),
+        "{camera}"
+    );
+    let mut bake = json!({"op":"bake","settings":{"object":9,"width":8,"height":8,
+        "samples":2,"padding":0,"seconds":0.25,"uvs":[[0,0],[1,0],[0,1]],"output_space":"acescg"}});
+    let file = call(&mut session, bake.clone());
+    assert_exr(&file);
+    let result = &file["result"];
+    assert_eq!(result["object"], 9);
+    assert_eq!(result["report"]["size"], json!([8, 8]));
+    assert_eq!(result["report"]["output_space"], "acescg");
+    assert!(result["report"]["paths"].as_u64().unwrap() > 0);
+    bake["format"] = json!("stats");
+    let summary = call(&mut session, bake.clone());
+    assert_eq!(summary["result"]["report"], result["report"]);
+    let coverage = summary["result"]["mean_rgba"][3].as_f64().unwrap();
+    assert!((0.35..0.65).contains(&coverage), "{summary}");
+    bake["settings"]["object"] = json!(99);
+    assert!(call(&mut session, bake).get("error").is_some());
+    assert_eq!(call(&mut session, json!({"op":"relight"})), camera);
+}
+
+#[test]
+fn camera_lightmap_reuse_and_invalidation_are_transactional() {
+    let mut session = Session::default();
+    let load = json!({"op":"load","scene":{},"lights":{"environment":[2,1,0.5]}});
+    let empty = json!({"op":"relight"});
+    let describe = json!({"op":"describe"});
+    let capture =
+        json!({"op":"lightmap","size":[3,2],"samples":1,"job":{"passes":true,"denoise":true}});
+    for reset in [
+        json!({"op":"set_materials","materials":[]}),
+        load.clone(),
+        json!({"op":"clear"}),
+    ] {
+        assert_eq!(call(&mut session, load.clone())["result"]["loaded"], true);
+        assert_eq!(
+            call(&mut session, empty.clone())["error"]["code"],
+            "no_lightmap"
+        );
+        let frame = call(&mut session, capture.clone());
+        assert_eq!(frame["result"]["report"]["paths"], 6, "{frame}");
+        assert_eq!(frame["result"]["mean_rgba"], json!([2.0, 1.0, 0.5, 1.0]));
+        assert_eq!(frame["result"]["format"], "stats");
+        let info = call(&mut session, describe.clone());
+        assert!(info["result"]["lightmap_sources"].is_array());
+        assert_eq!(
+            info["result"]["lightmap_sources"],
+            frame["result"]["sources"]
+        );
+        for rejected in [
+            json!({"op":"set_materials","materials":[{"object":1,"xml":"bad"}]}),
+            json!({"op":"load","scene":{"meshes":[{}]}}),
+            json!({"op":"lightmap","size":[3,3],"job":{"settings":{"vertical_fov":180}}}),
+            json!({"op":"relight","mix":{"unknown_field":true}}),
+            json!({"op":"clear","wrong":1}),
+        ] {
+            let reply = call(&mut session, rejected);
+            assert!(reply.get("error").is_some(), "{reply}");
+            assert_eq!(call(&mut session, empty.clone()), frame);
+        }
+        let other = call(
+            &mut session,
+            json!({"op":"render","size":[1,1],"samples":1,"format":"stats"}),
+        );
+        assert_eq!(other["result"]["report"]["paths"], 1);
+        assert_eq!(call(&mut session, empty.clone()), frame);
+        let reply = call(&mut session, reset);
+        assert!(reply.get("result").is_some(), "{reply}");
+        assert_eq!(
+            call(&mut session, empty.clone())["error"]["code"],
+            "no_lightmap"
+        );
+        assert!(call(&mut session, describe.clone())["result"]["lightmap_sources"].is_null());
+    }
+}
+
+#[test]
+fn lightmap_commands_require_typed_records_and_bounded_work() {
+    let mut session = Session::default();
+    let info = call(&mut session, json!({"op":"describe"}));
+    let operations = info["result"]["operations"].as_array().unwrap();
+    for op in ["bake", "lightmap", "relight"] {
+        assert!(operations.iter().any(|name| name == op));
+    }
+    let pixels = info["result"]["limits"]["lightmap_pixels"]
+        .as_u64()
+        .unwrap();
+    assert!(pixels >= 1920 * 1080);
+    let hd = json!({"op":"lightmap","size":[1920,1080],"samples":1,"job":{"passes":true}});
+    assert_eq!(call(&mut session, hd)["error"]["code"], "no_scene");
+    for bad in [
+        json!({"op":"bake"}),
+        json!({"op":"bake","settings":[]}),
+        json!({"op":"bake","settings":{"widht":12}}),
+        json!({"op":"bake","settings":{"width":0}}),
+        json!({"op":"bake","settings":{},"format":"png"}),
+        json!({"op":"lightmap","job":{"settings":[]}}),
+        json!({"op":"lightmap","format":"png"}),
+        json!({"op":"relight","mix":[]}),
+        json!({"op":"relight","format":"png"}),
+        json!({"op":"relight","samples":1}),
+    ] {
+        assert_eq!(
+            call(&mut session, bad.clone())["error"]["code"],
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    for bad in [
+        json!({"op":"bake","settings":{"width":u32::MAX,"height":u32::MAX,"samples":u32::MAX}}),
+        json!({"op":"bake","settings":{"width":2048,"height":2048,"samples":65}}),
+        json!({"op":"lightmap","size":[1920,1080],"samples":4096}),
+        json!({"op":"lightmap","size":[2048,2048],"samples":1}),
+    ] {
+        assert_eq!(
+            call(&mut session, bad.clone())["error"]["code"],
+            "limit_exceeded",
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn changing_light_values_adjusts_the_capture_without_new_rays() {
+    use glam::{Vec2, Vec3};
+    use pentimento_renderer::{LightSample, Lighting};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Sky(Arc<AtomicUsize>);
+    impl Lighting for Sky {
+        fn light_count(&self) -> usize {
+            0
+        }
+        fn sample(&self, _: usize, _: Vec3, _: Vec2) -> Option<LightSample> {
+            None
+        }
+        fn environment(&self, _: Vec3, _: bool, _: Vec2) -> Vec3 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Vec3::new(2., 1., 0.5)
+        }
+        fn through_medium(&self, _: Vec3, _: f32) -> (Vec3, Vec3) {
+            (Vec3::ONE, Vec3::ZERO)
+        }
+        fn unit(&self) -> f32 {
+            1.
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let renderer = Renderer::new(Scene::default(), Sky(calls.clone())).unwrap();
+    let mut session = Session::from_renderer(renderer, Job::default());
+    let before = calls.load(Ordering::Relaxed);
+    let frame = call(
+        &mut session,
+        json!({"op":"lightmap","size":[4,3],"samples":1,"format":"exr"}),
+    );
+    assert_exr(&frame);
+    let after = calls.load(Ordering::Relaxed);
+    assert!(after > before);
+    let mix = json!({"sources":{"environment":[2,1,0.5]}});
+    let adjusted = call(&mut session, json!({"op":"relight","mix":mix}));
+    assert_eq!(
+        adjusted["result"]["mean_rgba"],
+        json!([4.0, 1.0, 0.25, 1.0]),
+        "{adjusted}"
+    );
+    let file = call(
+        &mut session,
+        json!({"op":"relight","mix":mix,"format":"exr"}),
+    );
+    assert_exr(&file);
+    let neutral = call(&mut session, json!({"op":"relight"}));
+    assert_eq!(neutral["result"]["mean_rgba"], json!([2.0, 1.0, 0.5, 1.0]));
+    assert_eq!(calls.load(Ordering::Relaxed), after);
+}
+
+#[test]
+fn receiver_gains_are_relative_to_the_capture_and_unknown_ids_fail() {
+    let mut session = Session::default();
+    let scene = json!({
+        "materials":[{"dielectric_f0":[0,0,0]}],
+        "meshes":[{"id":7,"positions":[[-10,-10,0],[10,-10,0],[0,10,0]],"indices":[0,1,2]}]
+    });
+    let lights = json!({"environment":[0,0,0],"sources":[
+        {"kind":"directional","direction":[0,0,1],"color":[1,0.5,0.25],"intensity":2}
+    ]});
+    let loaded = call(
+        &mut session,
+        json!({"op":"load","scene":scene,"lights":lights}),
+    );
+    assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
+    let capture = call(
+        &mut session,
+        json!({"op":"lightmap","size":[4,4],"samples":2,
+        "job":{"settings":{"eye":[0,0,2],"bounces":0}}}),
+    );
+    let mix = json!({"sources":{"lamp_0":[1,1,1]},"objects":{"7":{"lamp_0":[2,2,2]}}});
+    let adjusted = call(&mut session, json!({"op":"relight","mix":mix}));
+    let mean = |reply: &Value| {
+        serde_json::from_value::<[f32; 4]>(reply["result"]["mean_rgba"].clone())
+            .unwrap_or_else(|_| panic!("Expected a successful measurement, got {reply}"))
+    };
+    let [r, g, b, a] = mean(&capture);
+    assert!(r > 0. && g > 0. && b > 0.);
+    for (actual, expected) in mean(&adjusted).into_iter().zip([2. * r, 2. * g, 2. * b, a]) {
+        assert!((actual - expected).abs() < 1e-5, "{adjusted}");
+    }
+    let missing = call(
+        &mut session,
+        json!({"op":"relight","mix":{"objects":{"8":{"lamp_0":[2,2,2]}}}}),
+    );
+    assert_eq!(missing["error"]["code"], "invalid_request", "{missing}");
+    assert_eq!(call(&mut session, json!({"op":"relight"})), capture);
+}

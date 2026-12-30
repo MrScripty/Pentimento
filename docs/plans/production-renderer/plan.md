@@ -4,7 +4,7 @@
 
 [Full production goal and light mapping requirements](goal.md)
 
-**Next slice** Capture and remix individual lights, export Cryptomatte and bake object irradiance. See [integration risks and acceptance checks](issues.md) and the [rendering guide](../../renderer.md).
+**Next slice** Qualify larger worker exports and integrate the light mixer and baking workflows into the editors. See [integration risks and acceptance checks](issues.md) and the [rendering guide](../../renderer.md).
 
 ## Objective and decisions
 
@@ -37,8 +37,8 @@ All claims use automated evidence except Q, which combines measurements and visu
 |G|Actual hardware computes closest hits and renders a multi-bounce scene consistent with CPU|integration / required real GPU|passed|
 |P|Saved project through native command to decoded PNG and EXR, material changes observable, no overwrite on failure|user workflow / representative|passed|
 |I|Keep the editor, browser, project and agent behavior delivered on main, including denoising and material transport|integration / native and browser|partial|
-|F|Camera-resolution multilayer light map, Cryptomatte and relighting matching fresh renders|integration / native, editor and agent|pending|
-|U|Per-object and shared UV lighting bakes matching irradiance references and game engines|integration / external consumers|pending|
+|F|Camera-resolution multilayer light map, Cryptomatte and relighting matching fresh renders|integration / native, editor and agent|partial|
+|U|Per-object and shared UV lighting bakes matching irradiance references and game engines|integration / external consumers|partial|
 |X|Full graph semantics against independent MaterialX corpus across devices|contract / required real|pending|
 |Q|Production quality, workflow coverage and performance compared on representative scenes against reference renderers|user workflow / required real|pending|
 
@@ -121,3 +121,10 @@ The integration owner controls the plan, shared interfaces, manifests and lockfi
 * The standalone CPU-only suite passed 55 tests. The default build passed 56, with three additional hardware tests on each of NVIDIA RTX 5090 Laptop and Intel Graphics (ARL). All nine ordinary project rendering tests passed. The project CPU and hybrid comparison passed in both working spaces on both adapters. The editor separately passed hardware tests for HDR surroundings, EXR projector radiance and slide atlas transitions.
 * The browser and native atmosphere checks passed. The latter has unused-code warnings. Both color and renderer crates passed Clippy with warnings denied. The optimized worker ran the Python example. A separate Cargo project rebuilt the CPU-only path dependency and rendered both views with 49,152 paths each. Schema validation, agent workflows, surface painting, embedded lighting and the MaterialX 1.39.4 validation and render comparisons passed.
 * The full scene run passed 578 tests, skipped 70 and found one outdated assertion that required negative RGB rejection. Only the test changed after this run. It now checks full and incremental validation for signed finite RGB, negative alpha and nonfinite RGB. The corrected test and 15 related tests passed together, covering all 579 enabled scene tests across the runs.
+
+## Integrated lighting and baking
+
+After integrating `fe84dad`, the native project tests passed on CPU and the hardware comparison passed in both working spaces on NVIDIA RTX 5090 Laptop and Intel Graphics ARL. The browser target compiled. Material, rendering, workflow, layer, canvas, lighting, surface painting, schema and MaterialX agent checks passed. The full scene suite encountered an existing PID-based temporary directory collision. The affected case passed independently. Run with a fresh `TMPDIR` when sandbox processes reuse PIDs.
+
+* F — [Frame tests](../../../crates/renderer/tests/lightmap.rs) compare a two-bounce scene with an independent render at twice the lamp power. They verify source reconstruction, camera data, sampled transparency, separate adjustments across overlapping receivers and decoded Cryptomatte planes. The GPU comparison passed on both adapters. The [full HD example](../../../examples/rendering/relight.py) traced 2,073,600 ACEScg paths on CPU and extinguished one of two equal panels. The mean red ratio was 0.50000 and the decoded header contained both mesh IDs in a 1920 × 1080 EXR. This simple fixture does not measure production throughput.
+* U — The [bake tests](../../../crates/renderer/src/bake.rs) exercise diffuse irradiance, UV layout, dilation, invalid input, time, cancellation and camera isolation. See [runtime usage](../../baking.md). External game engine verification, automatic unwrapping, atlases, separate light layers and GPU baking remain open.

@@ -47,7 +47,7 @@ impl<'de> Deserialize<'de> for Count {
 
 // Serde normally also accepts a positional array for named structs. The
 // public protocol requires keyed records so adding a field cannot shift data.
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+pub(super) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
     let raw = <&RawValue>::deserialize(de)?.get();
     if !raw.starts_with('{') {
         return Err(D::Error::custom("Expected an object"));
@@ -146,4 +146,34 @@ pub(super) fn geometry(scene: &crate::Scene) -> Result<(), Failure> {
     scene
         .validate()
         .map_err(|e| Failure::new(Code::InvalidScene, e))
+}
+
+/// Shared camera and UV bake work budget. Validate before any scene-dependent allocation.
+pub(super) fn work(
+    width: u32,
+    height: u32,
+    samples: u32,
+    bounces: u32,
+    max_pixels: u64,
+) -> Result<(), Failure> {
+    let pixels = u64::from(width) * u64::from(height);
+    let paths = pixels
+        .checked_mul(u64::from(samples))
+        .ok_or_else(Failure::limit)?;
+    if width > super::MAX_EDGE
+        || height > super::MAX_EDGE
+        || pixels > max_pixels
+        || samples > super::MAX_SAMPLES
+        || bounces > super::MAX_BOUNCES
+        || paths > super::MAX_PATHS
+    {
+        return Err(Failure::limit());
+    }
+    if pixels == 0 || samples == 0 {
+        return Err(Failure::new(
+            Code::InvalidRequest,
+            "Width, height and sample count must be positive",
+        ));
+    }
+    Ok(())
 }
