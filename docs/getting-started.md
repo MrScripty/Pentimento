@@ -93,7 +93,12 @@ then click **Render frames**. The CPU path tracer writes `lift-000001.png`,
 before publication and adjust settings without changing the project.
 
 The [animation API](agent-api.md#rigging-and-animation) uses the same edits.
-Use GLB to exchange animated meshes with other tools.
+Use GLB to exchange animated meshes with other tools. The file holds the rest
+pose and every clip, wherever the timeline stands.
+
+Procedural materials are worked out on the rest pose, so their patterns move
+with the surface. After **Freeze pose** they fit the frozen shape instead. Bake
+a layer first to keep its pattern as it is.
 
 ## Save a still image in egui
 
