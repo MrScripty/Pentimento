@@ -26,7 +26,12 @@ impl Studio {
                 } else {
                     Vec3::ONE
                 };
-                total += c.radiance * pass;
+                let value = c.radiance * pass;
+                total += value;
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(rec) = &mut path.recording {
+                    rec.lamp(light, value);
+                }
             }
         }
         total

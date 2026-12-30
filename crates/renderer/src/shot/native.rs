@@ -1,5 +1,6 @@
 //! Native jobs reuse the prepared acceleration structures across frames.
 mod denoise;
+pub(crate) mod lightmap;
 use super::*;
 use glam::Mat3;
 use std::collections::BTreeMap;
@@ -113,7 +114,7 @@ impl Frame {
 /// A reusable prepared scene. Changing camera, sample count, device, or
 /// output color does not rebuild meshes, spatial indices or material graphs.
 pub struct Renderer {
-    studio: Studio,
+    pub(crate) studio: Studio,
     #[cfg(feature = "gpu")]
     device: Option<gpu::Intersector>,
 }
@@ -177,7 +178,16 @@ impl Renderer {
     pub fn render(
         &mut self,
         options: &Job,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        self.render_recorded(options, progress, None)
+    }
+
+    fn render_recorded(
+        &mut self,
+        options: &Job,
         mut progress: impl FnMut(usize, usize) -> bool,
+        mut capture: Option<&mut lightmap::Capture>,
     ) -> Result<Option<Frame>, String> {
         if options
             .noise_threshold
@@ -243,7 +253,11 @@ impl Renderer {
                     .filter(|(_, p)| !p.converged(options.noise_threshold))
                     .map(|(index, _)| Work {
                         index,
-                        path: job.lens.path(&job.settings, job.first + index, sample),
+                        path: {
+                            let mut path = job.lens.path(&job.settings, job.first + index, sample);
+                            path.recording = capture.as_ref().map(|c| c.start());
+                            path
+                        },
                         primary: Primary::default(),
                         surface: None,
                         finished: false,
@@ -275,6 +289,9 @@ impl Renderer {
                     }
                     for ray in rays.iter().filter(|r| r.finished) {
                         tile[ray.index].add(ray, variance_transform)?;
+                        if let (Some(frame), Some(rec)) = (&mut capture, &ray.path.recording) {
+                            frame.add(job.first + ray.index, rec)?;
+                        }
                         if let Some(cleaner) = &mut job.cleaner {
                             cleaner.guides()[job.first + ray.index].path(ray.surface, &ray.path);
                         }

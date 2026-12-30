@@ -1,0 +1,297 @@
+//! Exercise the public relighting API with an independently re-rendered scene.
+#![cfg(not(target_arch = "wasm32"))]
+use exr::prelude::{
+    AnyChannels, AttributeValue, FlatSamples, Layer, ReadChannels, ReadLayers, read,
+};
+use pentimento_renderer::*;
+use std::io::Cursor;
+
+fn renderer(power: f32) -> Renderer {
+    // The camera sees the wall. The ceiling is out of frame but catches
+    // bounced rays, so changing the point light affects both path classes.
+    let triangle = |id, name: &str, positions| Mesh {
+        id,
+        name: name.into(),
+        positions,
+        indices: vec![0, 1, 2],
+        ..Mesh::default()
+    };
+    let scene = Scene {
+        meshes: vec![
+            triangle(1, "wall", vec![[-6., -6., 0.], [6., -6., 0.], [0., 6., 0.]]),
+            triangle(
+                2,
+                "ceiling",
+                vec![[-6., 1., -1.], [6., 1., -1.], [0., 1., 7.]],
+            ),
+        ],
+        materials: vec![Material {
+            base_color: [0.8, 0.55, 0.25, 1.],
+            emission: [0.04, 0.07, 0.03],
+            dielectric_f0: [0.; 3],
+            ..Material::default()
+        }],
+        ..Scene::default()
+    };
+    let lights = Lights {
+        environment: [0.25, 0.3, 0.5],
+        sources: vec![Light::Point {
+            position: [0., 0., 1.],
+            color: [1., 0.8, 0.6],
+            intensity: power,
+            shadows: true,
+        }],
+    };
+    Renderer::new(scene, lights).unwrap()
+}
+
+fn job() -> Job {
+    Job {
+        settings: RenderSettings {
+            width: 6,
+            height: 4,
+            eye: [0., 0., 2.],
+            vertical_fov: 28.,
+            bounces: 2,
+            samples: 16,
+            ..Job::default().settings
+        },
+        ..Job::default()
+    }
+}
+
+fn close(actual: f32, expected: f32, tolerance: f32) {
+    assert!(
+        (actual - expected).abs() <= tolerance * expected.abs().max(1.),
+        "{actual} vs {expected}"
+    );
+}
+
+fn compare(pixels: &[[f32; 4]], expected: &[[f32; 4]], tolerance: f32) {
+    assert_eq!(pixels.len(), expected.len());
+    for (a, b) in pixels.iter().zip(expected) {
+        for c in 0..3 {
+            close(a[c], b[c], tolerance);
+        }
+        assert_eq!(a[3], b[3]);
+    }
+}
+
+fn graded() -> LightMix {
+    serde_json::from_str(
+        r#"{
+        "sources":{"lamp_0":[2,2,2],"environment":[1,0.9,0.5]},
+        "direct":1, "indirect":0.5, "exposure_stops":1
+    }"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn neutral_and_doubled_lamp_match_independent_path_tracing() {
+    let mut base = renderer(20.);
+    let shot = job();
+    assert!(base.lightmap(&shot, |_, _| false).unwrap().is_none());
+    let frame = base.lightmap(&shot, |_, _| true).unwrap().unwrap();
+    assert_eq!(frame.report.paths, 6 * 4 * 16);
+    for source in ["lamp_0", "environment", "emission"] {
+        assert!(frame.sources().iter().any(|name| name == source));
+    }
+    let raw = base.render(&shot, |_, _| true).unwrap().unwrap();
+    let neutral = frame.pixels(&LightMix::default()).unwrap();
+    compare(&neutral, &raw.pixels().collect::<Vec<_>>(), 3e-6);
+
+    let twice: LightMix = serde_json::from_str(r#"{"sources":{"lamp_0":[2,2,2]}}"#).unwrap();
+    let relit = frame.pixels(&twice).unwrap();
+    let reference = renderer(40.).render(&shot, |_, _| true).unwrap().unwrap();
+    assert!(relit.iter().zip(&neutral).all(|(a, b)| a[0] > b[0]));
+    compare(&relit, &reference.pixels().collect::<Vec<_>>(), 3e-6);
+
+    let unknown = serde_json::from_str(r#"{"sources":{"missing":[1,1,1]}}"#).unwrap();
+    assert!(frame.pixels(&unknown).is_err());
+    assert_eq!(frame.pixels(&LightMix::default()).unwrap(), neutral);
+}
+
+type ExrLayer = Layer<AnyChannels<FlatSamples>>;
+
+fn decode(bytes: Vec<u8>) -> ExrLayer {
+    read()
+        .no_deep_data()
+        .largest_resolution_level()
+        .all_channels()
+        .first_valid_layer()
+        .all_attributes()
+        .from_buffered(Cursor::new(bytes))
+        .unwrap()
+        .layer_data
+}
+
+fn channel<'a>(layer: &'a ExrLayer, name: &str) -> &'a [f32] {
+    let channel = layer
+        .channel_data
+        .list
+        .iter()
+        .find(|c| c.name.as_slice() == name.as_bytes())
+        .unwrap_or_else(|| panic!("Missing {name}"));
+    let FlatSamples::F32(samples) = &channel.sample_data else {
+        panic!("{name} must be F32")
+    };
+    assert_eq!(samples.len(), 24);
+    samples
+}
+
+#[test]
+fn translucent_mattes_include_misses_in_the_camera_sample_count() {
+    let scene = Scene {
+        meshes: vec![Mesh {
+            id: 5,
+            name: "veil".into(),
+            positions: vec![[-6., -6., 0.], [6., -6., 0.], [0., 6., 0.]],
+            indices: vec![0, 1, 2],
+            ..Mesh::default()
+        }],
+        materials: vec![Material {
+            alpha_mode: AlphaMode::Blend,
+            base_color: [1., 0., 0., 0.5],
+            unlit: true,
+            ..Material::default()
+        }],
+        ..Scene::default()
+    };
+    let mut camera = job();
+    camera.settings.transparent = true;
+    let mut renderer = Renderer::new(scene, Lights::default()).unwrap();
+    let raw = renderer.render(&camera, |_, _| true).unwrap().unwrap();
+    let expected: Vec<_> = raw.pixels().map(|p| p[3]).collect();
+    assert!(expected.iter().any(|&a| a > 0. && a < 1.));
+    let frame = renderer.lightmap(&camera, |_, _| true).unwrap().unwrap();
+    let layer = decode(frame.exr(&LightMix::default()).unwrap());
+    for name in [
+        "A",
+        "coverage",
+        "CryptoObject00.G",
+        "CryptoMaterial00.G",
+        "CryptoAsset00.G",
+    ] {
+        assert_eq!(channel(&layer, name), expected);
+    }
+}
+
+#[test]
+fn exr_layers_reconstruct_the_mix_and_preserve_camera_mattes() {
+    let frame = renderer(20.)
+        .lightmap(&job(), |_, _| true)
+        .unwrap()
+        .unwrap();
+    let neutral = LightMix::default();
+    let pixels = frame.pixels(&neutral).unwrap();
+    let graded = frame.pixels(&graded()).unwrap();
+    let bytes = frame.exr(&neutral).unwrap();
+    let layer = decode(bytes);
+    let samples = |name: &str| channel(&layer, name);
+    assert!(samples("lamp_0.direct.R").iter().all(|&v| v > 0.));
+    assert!(samples("lamp_0.indirect.R").iter().any(|&v| v > 0.));
+    assert!(samples("emission.direct.R").iter().all(|&v| v > 0.));
+    for i in 0..24 {
+        assert_eq!(samples("A")[i], pixels[i][3]);
+        assert_eq!(samples("coverage")[i], 1.);
+        assert_eq!(samples("samples")[i], 16.);
+        close(samples("position.Z")[i], 0., 1e-5);
+        assert!(samples("position.X")[i].abs() < 0.8);
+        assert!((1.99..2.25).contains(&samples("Z")[i]));
+        close(samples("normal.X")[i], 0., 1e-5);
+        close(samples("normal.Z")[i], 1., 1e-5);
+        close(samples("albedo.R")[i], 0.8, 1e-5);
+        for (c, component) in ["R", "G", "B"].iter().enumerate() {
+            close(samples(component)[i], pixels[i][c], 2e-6);
+            let mut sum = samples(&format!("fixed.{component}"))[i];
+            for (source, gain) in [
+                ("lamp_0", 2.),
+                ("environment", [1., 0.9, 0.5][c]),
+                ("emission", 1.),
+            ] {
+                let direct = samples(&format!("{source}.direct.{component}"))[i];
+                let indirect = samples(&format!("{source}.indirect.{component}"))[i];
+                sum += gain * (direct + 0.5 * indirect);
+            }
+            close(graded[i][c], 2. * sum, 3e-6);
+        }
+    }
+    for (kind, key) in [
+        ("CryptoObject", "3ae39a5"),
+        ("CryptoMaterial", "be359d6"),
+        ("CryptoAsset", "f42029d"),
+    ] {
+        let name = format!("cryptomatte/{key}/manifest");
+        let AttributeValue::Text(json) = &layer.attributes.other[name.as_bytes()] else {
+            panic!("Missing {kind} manifest")
+        };
+        let manifest: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(json.as_slice()).unwrap();
+        let id = samples(&format!("{kind}00.R"))[0].to_bits();
+        assert!(manifest.values().any(|v| *v == format!("{id:08x}")));
+        assert_eq!(samples(&format!("{kind}00.G")), samples("coverage"));
+        assert!(samples(&format!("{kind}00.A")).iter().all(|&v| v == 0.));
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a hardware adapter"]
+fn gpu_relighting_matches_cpu_for_direct_and_bounced_light() {
+    let mut studio = renderer(20.);
+    let mut shot = job();
+    let cpu = studio.lightmap(&shot, |_, _| true).unwrap().unwrap();
+    shot.device = RenderDevice::Gpu;
+    let gpu = studio.lightmap(&shot, |_, _| true).unwrap().unwrap();
+    assert!(gpu.report.device.contains("GPU"));
+    assert_eq!(cpu.report.paths, gpu.report.paths);
+    for mix in [LightMix::default(), graded()] {
+        compare(&gpu.pixels(&mix).unwrap(), &cpu.pixels(&mix).unwrap(), 1e-4);
+    }
+}
+
+#[test]
+fn mixing_one_receiver_preserves_the_other_at_a_transparent_edge() {
+    let panel = |id, z, material| Mesh {
+        id,
+        material,
+        name: "same name".into(),
+        positions: vec![[-6., -6., z], [6., -6., z], [0., 6., z]],
+        indices: vec![0, 1, 2],
+        ..Mesh::default()
+    };
+    let unlit = |base_color| Material {
+        alpha_mode: AlphaMode::Blend,
+        base_color,
+        unlit: true,
+        ..Material::default()
+    };
+    let scene = Scene {
+        meshes: vec![panel(7, 0.5, 0), panel(8, 0., 1)],
+        materials: vec![unlit([1., 0., 0., 0.5]), unlit([0., 1., 0., 1.])],
+        ..Scene::default()
+    };
+    let mut studio = Renderer::new(scene, Lights::default()).unwrap();
+    let mut shot = job();
+    shot.settings.denoise = true;
+    shot.denoise = true;
+    let map = studio.lightmap(&shot, |_, _| true).unwrap().unwrap();
+    let original = map.pixels(&LightMix::default()).unwrap();
+    let mix: LightMix = serde_json::from_str(r#"{"objects":{"7":{"emission":[0,0,0]}}}"#).unwrap();
+    let layer = decode(map.exr(&mix).unwrap());
+    assert!(channel(&layer, "CryptoObject00.A").iter().any(|&v| v > 0.));
+    for (i, p) in original.iter().enumerate() {
+        assert_eq!(channel(&layer, "R")[i], 0.);
+        assert_eq!(channel(&layer, "G")[i], p[1]);
+        assert_eq!(channel(&layer, "raw.R")[i], p[0]);
+        assert_eq!(channel(&layer, "A")[i], 1.);
+    }
+    for bad in [
+        r#"{"indirect":-1}"#,
+        r#"{"sources":{"environment":[-1,1,1]}}"#,
+        r#"{"exposure_stops":500}"#,
+    ] {
+        assert!(map.pixels(&serde_json::from_str(bad).unwrap()).is_err());
+    }
+}

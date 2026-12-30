@@ -25,6 +25,22 @@ cargo run --locked -p pentimento-renderer --no-default-features --example headle
 
 Enable default features to include the hybrid GPU path. Set `job.device = RenderDevice::Gpu` to use hardware traversal and CPU shading. A GPU request returns an error if the adapter is unavailable. Repeated jobs on one renderer reuse the device.
 
+## Relight or bake
+
+Call `renderer.lightmap(&job, progress)` to record [one camera frame](../../docs/renderer.md#frame-light-maps) on either device. Iterate over `frame.sources()` to discover the available light names. Each mix starts from the same raw capture.
+
+```rust
+use pentimento_renderer::{FrameLightmap, LightMix};
+
+fn dim_sky(frame: &FrameLightmap) -> Result<Vec<u8>, String> {
+    let mut mix = LightMix::default();
+    mix.sources.insert("environment".into(), [0.5; 3]);
+    frame.exr(&mix)
+}
+```
+
+Use `frame.pixels(&mix)` for an in-memory preview. For a game texture, use [`renderer.bake(&settings, progress)`](../../docs/baking.md) with the receiving mesh ID and its texture coordinates.
+
 ## Other clients
 
 The [render agent](../../docs/render-agent.md) accepts JSON Lines on standard input and returns images or compact statistics on standard output. To start from a saved Pentimento project, use [the project adapter](../../docs/renderer.md) or `pentimento_scene::RenderOptions::prepare_file` with the scene crate's `agent` feature. This keeps project reconstruction outside the tracing library.

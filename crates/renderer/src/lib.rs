@@ -18,6 +18,14 @@ pub mod agent;
 pub const GPU_ENABLED: bool = cfg!(all(feature = "gpu", not(target_arch = "wasm32")));
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RAYS: usize = 65536;
+#[cfg(not(target_arch = "wasm32"))]
+mod bake;
+#[cfg(not(target_arch = "wasm32"))]
+pub use bake::{BakeSettings, BakedLightmap};
+#[cfg(not(target_arch = "wasm32"))]
+mod cryptomatte;
+#[cfg(not(target_arch = "wasm32"))]
+pub use shot::native::lightmap::{FrameLightmap, LightMix};
 mod below;
 mod bsdf;
 mod direct;
@@ -83,6 +91,8 @@ struct Geometry {
     index: u32,
     #[cfg(not(target_arch = "wasm32"))]
     id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    name: String,
     #[cfg(not(target_arch = "wasm32"))]
     materialx: Option<MaterialX>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -189,6 +199,8 @@ impl Studio {
                 #[cfg(not(target_arch = "wasm32"))]
                 id: piece.id,
                 #[cfg(not(target_arch = "wasm32"))]
+                name: piece.name,
+                #[cfg(not(target_arch = "wasm32"))]
                 materialx: None,
                 #[cfg(not(target_arch = "wasm32"))]
                 world_from_local: transform,
@@ -265,6 +277,8 @@ impl Hit {
 /// A random stream travels with its path, even when GPU batches compact
 /// surviving rays after a bounce. Only intersection varies by device.
 struct LightPath {
+    #[cfg(not(target_arch = "wasm32"))]
+    recording: Option<Box<shot::native::lightmap::Recording>>,
     plain: Vec3,
     sharp: bool,
     inside: bool,
@@ -286,6 +300,8 @@ impl LightPath {
             origin,
             dir,
             random,
+            #[cfg(not(target_arch = "wasm32"))]
+            recording: None,
             reflection_pdf: 0.,
             depth: 0,
             throughput: Vec3::ONE,
@@ -298,6 +314,14 @@ impl LightPath {
             entry: None,
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn indirect(origin: Vec3, dir: Vec3, random: Random) -> Self {
+        Self {
+            sharp: false,
+            ..Self::new(origin, dir, random)
+        }
+    }
+
     fn prepare_entry(&mut self, studio: &Studio, hit: &Hit) {
         self.entry = hit
             .below
@@ -316,13 +340,20 @@ impl LightPath {
         nearest: Option<&Hit>,
         batched_direct: Option<Vec3>,
     ) -> bool {
-        let primary = self.depth == 0;
+        let primary = self.depth == 0 && self.sharp;
         let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
         let to_working = studio.working_space.from_rec709();
         if primary {
             // Composite the premultiplied camera-only foreground exactly once.
             let canvas = studio.lights.canvas(self.origin, self.dir, distance);
             self.radiance = to_working * canvas.truncate();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rec) = &mut self.recording {
+                rec.fixed(self.radiance);
+                if let Some(hit) = nearest {
+                    rec.surface(hit);
+                }
+            }
             self.throughput *= 1. - canvas.w;
             if settings.transparent && nearest.is_none() {
                 self.alpha = canvas.w;
@@ -335,20 +366,35 @@ impl LightPath {
                 .lights
                 .medium_segment(self.dir, self.before, distance);
             self.before += distance;
-            self.radiance += self.throughput * (to_working * haze);
+            let fog = self.throughput * (to_working * haze);
+            self.radiance += fog;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rec) = &mut self.recording {
+                rec.fixed(fog);
+            }
             self.throughput *= to_working * keep;
         }
         let Some(hit) = nearest else {
-            self.radiance += self.throughput
+            let sky = self.throughput
                 * studio.environment.weight(self.dir, self.reflection_pdf)
                 * studio.sky(self.dir, primary, self.random.pair());
+            self.radiance += sky;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(rec) = &mut self.recording {
+                rec.environment(self.depth, sky);
+            }
             if primary {
                 self.plain = self.radiance;
             }
             return false;
         };
-        self.radiance +=
+        let emission =
             self.throughput * studio.mesh_emission(hit, self.origin, self.reflection_pdf);
+        self.radiance += emission;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rec) = &mut self.recording {
+            rec.emission(self.depth, emission);
+        }
         if primary {
             self.plain = self.radiance;
         }
@@ -375,6 +421,12 @@ impl LightPath {
             &mut self.random,
             self.depth < settings.bounces,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rec) = &mut self.recording {
+            rec.connect(self.depth, self.throughput);
+            rec.emission(self.depth, self.throughput * mesh);
+            rec.environment(self.depth, self.throughput * environment);
+        }
         self.radiance += self.throughput * (direct + mesh + environment);
         if self.depth == settings.bounces {
             return false;

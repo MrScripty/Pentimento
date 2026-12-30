@@ -48,21 +48,22 @@ impl Intersector {
                         let connection = hit.as_ref()?.connection(path, studio, source, method)?;
                         if !connection.sample.shadows {
                             *total += connection.radiance;
+                            if let Some(rec) = &mut path.recording {
+                                rec.lamp(source, connection.radiance);
+                            }
                             return None;
                         }
-                        Some((total, connection))
+                        Some((total, connection, &mut path.recording))
                     })
                     .collect();
                 rays.extend(
                     pending
                         .iter()
-                        .map(|(_, c)| (c.origin, c.sample.direction, c.sample.distance)),
+                        .map(|(_, c, _)| (c.origin, c.sample.direction, c.sample.distance)),
                 );
                 let blockers = self.intersect(&rays)?;
-                pending
-                    .into_par_iter()
-                    .zip(blockers)
-                    .for_each(|((total, c), blocker)| {
+                pending.into_par_iter().zip(blockers).for_each(
+                    |((total, c, recording), blocker)| {
                         let transmission = studio.shadow_transmission(
                             c.origin,
                             c.sample.direction,
@@ -70,9 +71,14 @@ impl Intersector {
                             blocker,
                         );
                         if transmission != Vec3::ZERO {
-                            *total += c.radiance * transmission;
+                            let value = c.radiance * transmission;
+                            *total += value;
+                            if let Some(rec) = recording {
+                                rec.lamp(source, value);
+                            }
                         }
-                    });
+                    },
+                );
             }
         }
         Ok(hits)
