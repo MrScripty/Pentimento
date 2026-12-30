@@ -557,7 +557,7 @@ The CPU renderer uses the material index of refraction for glass. Glow emits up
 to four times the base color, whatever the exposure is. Set
 at least two bounces to see paths through a closed glass object, and one for
 surfaces to reflect their surroundings. [What the path tracer
-follows](getting-started.md#what-the-path-tracer-follows) covers reflections,
+follows](https://github.com/MrScripty/Pentimento/blob/main/docs/getting-started.md#what-the-path-tracer-follows) covers reflections,
 skin, leaves, haze and canvases. These four
 finishes and their painted masks export as glTF material extensions. The
 viewport estimates glass thickness from the opposing face and samples the
