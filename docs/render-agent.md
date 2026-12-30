@@ -42,17 +42,19 @@ A render before loading a scene returns
 {"version":1,"request_id":"draft","error":{"code":"no_scene","message":"Load a scene before rendering"}}
 ```
 
-Use the error code for branching. Codes include `invalid_request`, `unsupported_version`, `unsupported_operation`, `limit_exceeded`, `no_scene`, `no_lightmap`, `invalid_scene`, `invalid_material`, `render_failed` and `encode_failed`. Malformed envelopes, invalid UTF-8 and oversized frames return a null ID. The next line starts a new request. Fields are case-sensitive. Unknown fields are errors. Failed commands preserve the prepared scene and default job.
+Use the error code for branching. Codes include `invalid_request`, `unsupported_version`, `unsupported_operation`, `limit_exceeded`, `no_scene`, `no_lightmap`, `invalid_handle`, `invalid_scene`, `invalid_material`, `render_failed` and `encode_failed`. Malformed envelopes, invalid UTF-8 and oversized frames return a null ID. The next line starts a new request. Fields are case-sensitive. Unknown fields are errors. Failed commands preserve the prepared scene and default job.
 
 ## Commands
 
-* **describe** returns `loaded`, `operations`, `formats`, `gpu_compiled`, `default_job`, `limits`, supported `working_spaces` and `output_spaces`, and the current `working_space` (null before loading). The `lightmap_sources` field lists sources in the retained camera frame or is null before capture. The GPU flag reports build support. A GPU job also needs a suitable physical adapter.
+* **describe** returns `loaded`, `operations`, `formats` for rendering, `map_formats` for light maps, `gpu_compiled`, `default_job`, `limits`, supported `working_spaces` and `output_spaces`, and the current `working_space` (null before loading). The `lightmap_sources` field lists sources in the retained camera frame or is null before capture. The GPU flag reports build support. A GPU job also needs a suitable physical adapter.
 * **load** requires `scene`. Optional fields are `lights`, `working_space`, `materials` and `images`. Successful loads replace the whole session, including any prepared project. Inline scenes use the renderer's default job.
 * **set_materials** requires the complete `materials` array of MaterialX overrides. The result gives the new `bindings` count. Geometry, textures, lights and job defaults stay loaded.
 * **render** accepts `format` (`png` by default, `exr` or `stats`), `job`, `size` as [width, height], `samples` and `seed`. Omit `job` to use the session defaults, including project and startup options. Supplying `job` replaces those defaults for one shot and fills missing fields from the renderer's built-in defaults. The three compact overrides apply last. Copy and edit `describe.result.default_job` to preserve project settings while changing other fields.
-* **lightmap** accepts the same camera job and overrides as `render`, and retains the raw scene-linear frame for [relighting](#relighting-a-camera-frame). Choose `stats` (default) or `exr`.
-* **relight** accepts an optional `mix` and returns `stats` (default) or `exr` from that frame without tracing new paths.
-* **bake** requires a `settings` object. It samples lighting in a mesh's UV space and returns `exr` (default) or `stats`.
+* **lightmap** accepts the same camera job and overrides as `render`, and retains the raw scene-linear frame for [relighting](#relighting-a-camera-frame). Choose `stats` (default), `exr` or [`exr_chunks`](#reading-large-exr-files).
+* **relight** accepts an optional `mix` and returns `stats` (default), `exr` or `exr_chunks` from that frame without tracing new paths.
+* **bake** requires a `settings` object. It samples lighting in a mesh's UV space and returns `exr` (default), `exr_chunks` or `stats`.
+* **read_chunk** accepts an export `handle`, byte `offset` and requested `length`. It returns up to 1 MiB of EXR bytes in `data_base64`.
+* **release** accepts an export `handle`, frees its encoded file and returns `{"released":true}`. The raw camera frame remains available for relighting.
 * **clear** releases the scene and restores the built-in defaults. Restart a project worker to reload a discarded project.
 
 For `render`, PNG and EXR results have `format`, `data_base64` (standard padded base64 file bytes) and `report`. The report includes `device`, `size`, actual primary `paths`, `working_space` and `output_space`. Pixels start at the top left. PNG uses straight alpha and display sRGB. EXR stores scene-linear premultiplied RGBA, optionally with extra passes.
@@ -84,7 +86,39 @@ The triangle above has no UVs. Supply one UV pair per triangle corner in index o
 {"version":1,"request_id":"baked","command":{"op":"bake","settings":{"object":7,"width":256,"height":256,"samples":16,"padding":4,"uvs":[[0,0],[1,0],[0.5,1]],"output_space":"acescg"}}}
 ```
 
-The worker returns `object`, `report` and either an EXR in `data_base64` or a numerical summary. Baked RGB is diffuse irradiance divided by π before applying the receiver's albedo. Padded texels retain RGB at zero coverage. The EXR has a separate `coverage` channel. For `stats`, `mean_rgba` averages the straight RGB values across all texels including padding, with mean coverage in A. See [baking](baking.md) for settings and UV requirements.
+The worker returns `object`, `report` and an inline EXR, a chunked export handle or a numerical summary. Baked RGB is diffuse irradiance divided by π before applying the receiver's albedo. Padded texels retain RGB at zero coverage. The EXR has a separate `coverage` channel. For `stats`, `mean_rgba` averages the straight RGB values across all texels including padding, with mean coverage in A. See [baking](baking.md) for settings and UV requirements.
+
+## Reading large EXR files
+
+For a detailed 1080p light map, request `"format":"exr_chunks"` on `lightmap`, `relight` or `bake`. The worker encodes the complete file in memory and returns a numeric session-local `handle` and `byte_length` alongside the usual report. This keeps individual replies small. The encoded file may be up to 1 GiB. A failed export leaves the previous handle usable.
+
+Each `read_chunk` uses a zero-based byte offset inside the file and a length from 1 through 1,048,576. The response echoes `handle` and `offset` and gives the actual `length`, which can be shorter at the end of the file. Decode each base64 block separately before concatenating the bytes. You can retry a read at any valid offset.
+
+This example uses `send` from the [Python client](../examples/rendering/agent.py) with a loaded worker. The client writes to a new file.
+
+```python
+import base64
+
+limit = send(worker, "info", op="describe")["limits"]["chunk_bytes"]
+export = send(worker, "frame", op="lightmap", size=[1920, 1080],
+              samples=8, format="exr_chunks")
+handle = export["handle"]
+try:
+    with open("frame.exr", "xb") as output:
+        offset = 0
+        while offset < export["byte_length"]:
+            block = send(worker, f"part-{offset}", op="read_chunk",
+                         handle=handle, offset=offset, length=limit)
+            data = base64.b64decode(block["data_base64"], validate=True)
+            if block["offset"] != offset or not data or len(data) != block["length"]:
+                raise ValueError("Incomplete EXR block")
+            output.write(data)
+            offset += len(data)
+finally:
+    send(worker, "done", op="release", handle=handle)
+```
+
+A session holds one encoded file. A successful new chunked export replaces it. Successful `release`, `load`, `clear` and `set_materials` operations discard it. Subsequent reads or releases of an expired handle return `invalid_handle`. Inline exports and numerical summaries leave the encoded file available.
 
 ## Inline scenes
 
@@ -127,6 +161,6 @@ The built-in job uses a 512×512 CPU film, eight samples per pixel, three bounce
 
 Each request allows 16 MiB before the line ending. Use a nonblank string ID up to 128 UTF-8 bytes without control characters. Inline loads allow 4,096 meshes, 4,096 surface records, 1,024 textures, 128 light sources, 1 million vertices, and 500,000 triangles. Both `load` and `set_materials` allow 256 MaterialX bindings of up to 4 MiB XML each. The total request cap still applies.
 
-Shots and UV bakes allow 8,192 pixels per side, 8,388,608 pixels overall, 4,096 samples per pixel, 64 bounces and 268,435,456 requested primary paths. A `render` with extra passes allows 1,048,576 pixels. A `lightmap` capture allows 2,097,152 pixels, including 1920 × 1080. Capture memory also depends on source count and overlapping objects. For UV bakes, supply at most 1,500,000 corner UVs and up to 64 padding texels. The encoded image must fit 96 MiB before base64. Hardware and available memory can impose lower limits. Jobs run synchronously. Apply a client-side process timeout if needed.
+Shots and UV bakes allow 8,192 pixels per side, 8,388,608 pixels overall, 4,096 samples per pixel, 64 bounces and 268,435,456 requested primary paths. A `render` with extra passes allows 1,048,576 pixels. A `lightmap` capture allows 2,097,152 pixels, including 1920 × 1080. Capture memory also depends on source count and overlapping objects. For UV bakes, supply at most 1,500,000 corner UVs and up to 64 padding texels. Inline image replies allow 96 MiB before base64. The separate [chunked export limits](#reading-large-exr-files) appear in `describe.result.limits` as `chunk_bytes` and `export_bytes`. Hardware and available memory can impose lower limits. Jobs run synchronously. Apply a client-side process timeout if needed.
 
 Rust clients can use `pentimento_renderer::agent::Session::default()` and `request_json(&mut self, line: &str) -> String` without spawning a process. Use `Session::from_renderer(renderer, defaults)` for a prepared scene. Chain `.with_images(images)` with a `HashMap<String, Arc<image::DynamicImage>>` to make decoded project images available to future materials. For raw pixels without JSON and base64, call `Renderer::render` directly and iterate `Frame::pixels()`.

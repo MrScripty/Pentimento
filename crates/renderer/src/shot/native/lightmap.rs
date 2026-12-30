@@ -309,7 +309,8 @@ impl FrameLightmap {
         let gains = self.gains(mix)?;
         let neutral = gains.local.is_empty() && gains.global.iter().all(|&g| g == Vec3::ONE);
         self.beauty
-            .iter()
+            .par_iter()
+            .with_min_len(4096)
             .enumerate()
             .map(|(i, original)| {
                 if neutral {
@@ -356,6 +357,7 @@ impl FrameLightmap {
         for (c, name) in ["R", "G", "B", "A"].iter().enumerate() {
             add(name, pixels.iter().map(|p| p[c]).collect())?;
         }
+        drop(pixels);
         for (c, name) in ["R", "G", "B"].iter().enumerate() {
             add(
                 &format!("raw.{name}"),
@@ -412,23 +414,21 @@ impl FrameLightmap {
                 add(&format!("{prefix}.{c}"), plane)?;
             }
         }
-        let mattes: Vec<_> = self
-            .passes
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
+        // Read each pixel directly from the capture. A second full-frame
+        // collection would require one allocation per covered pixel.
+        let mut attributes = LayerAttributes::default();
+        capture.names.append(
+            count,
+            |i| {
+                let samples = self.passes[i].samples as f32;
                 capture
                     .receivers(i)
                     .filter(|(r, _)| r.object != SKY)
-                    .map(|(r, _)| (r.object, r.count as f32 / p.samples as f32))
-                    .collect()
-            })
-            .collect();
-        let mut attributes = LayerAttributes::default();
-        capture
-            .names
-            .append(&mattes, &mut channels, &mut attributes)?;
-        drop(mattes);
+                    .map(move |(r, _)| (r.object, r.count as f32 / samples))
+            },
+            &mut channels,
+            &mut attributes,
+        )?;
         let [w, h] = self.report.size;
         if (w as usize).checked_mul(h as usize) != Some(count) {
             return Err("Frame dimensions changed".into());

@@ -9,6 +9,8 @@ use serde::{
 use serde_json::value::RawValue;
 use std::fmt;
 
+pub(super) const CHUNK_BYTES: usize = 1024 * 1024;
+pub(super) const EXPORT_BYTES: usize = 1024 * 1024 * 1024;
 pub(super) const MESHES: usize = 4096;
 pub(super) const MATERIALS: usize = 4096;
 pub(super) const TEXTURES: usize = 1024;

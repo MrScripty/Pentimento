@@ -32,20 +32,20 @@ impl MatteNames {
 
     /// Coverages have already been divided by the total camera sample count,
     /// including misses. Keep uncovered regions and discarded ranks transparent.
-    pub(crate) fn append(
+    pub(crate) fn append<I: Iterator<Item = (u32, f32)>>(
         &self,
-        pixels: &[Vec<(u32, f32)>],
+        count: usize,
+        pixel: impl Fn(usize) -> I,
         channels: &mut Vec<AnyChannel<FlatSamples>>,
         attributes: &mut LayerAttributes,
     ) -> Result<(), String> {
-        let bytes = pixels
-            .len()
+        let bytes = count
             .checked_mul(size_of::<f32>() * PLANES * self.layers.len())
             .ok_or("Cryptomatte image size overflow")?;
         painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
         let mut added = Vec::with_capacity(PLANES * self.layers.len());
         for layer in &self.layers {
-            layer.channels(pixels, &mut added)?;
+            layer.channels(count, &pixel, &mut added)?;
         }
         for layer in &self.layers {
             layer.metadata(attributes);
@@ -107,27 +107,27 @@ impl Matte {
         }
     }
 
-    fn channels(
+    fn channels<I: Iterator<Item = (u32, f32)>>(
         &self,
-        pixels: &[Vec<(u32, f32)>],
+        count: usize,
+        pixel: impl Fn(usize) -> I,
         channels: &mut Vec<AnyChannel<FlatSamples>>,
     ) -> Result<(), String> {
         let mut planes: [Vec<f32>; PLANES] = std::array::from_fn(|_| Vec::new());
         for plane in &mut planes {
             plane
-                .try_reserve_exact(pixels.len())
+                .try_reserve_exact(count)
                 .map_err(|e| format!("Cannot allocate Cryptomatte plane: {e}"))?;
-            plane.resize(pixels.len(), 0.);
+            plane.resize(count, 0.);
         }
 
         // Reuse one list for the entire image. Aggregate all contributions
         // before truncation so a material on many small objects can rank first.
         let mut ranks = Vec::new();
-        for (i, pixel) in pixels.iter().enumerate() {
+        for (i, contributions) in (0..count).map(pixel).enumerate() {
             ranks.clear();
-            ranks.try_reserve(pixel.len()).map_err(|e| e.to_string())?;
             let mut total = 0.;
-            for &(object, weight) in pixel {
+            for (object, weight) in contributions {
                 let id = self
                     .ids
                     .get(object as usize)
@@ -237,7 +237,14 @@ mod tests {
         ];
         let mut attrs = LayerAttributes::default();
         let mut channels = vec![AnyChannel::new("R", FlatSamples::F32(vec![0.75; 3]))];
-        names.append(&pixels, &mut channels, &mut attrs).unwrap();
+        names
+            .append(
+                pixels.len(),
+                |i| pixels[i].iter().copied(),
+                &mut channels,
+                &mut attrs,
+            )
+            .unwrap();
         let layer = Layer::new(
             (3, 1),
             attrs,
@@ -326,7 +333,7 @@ mod tests {
             let mut attrs = LayerAttributes::default();
             let mut channels = Vec::new();
             let error = names
-                .append(&[pixel], &mut channels, &mut attrs)
+                .append(1, |_| pixel.iter().copied(), &mut channels, &mut attrs)
                 .unwrap_err();
             assert_eq!(error, expected);
             assert!(channels.is_empty() && attrs.other.is_empty());

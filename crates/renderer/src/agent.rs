@@ -11,6 +11,7 @@
 //! An invalid envelope, encoding or frame has a null request_id. No paths
 //! are accepted. PNG or EXR bytes are returned as standard padded base64.
 //! The stats format returns per-channel statistics without encoding a file.
+//! Map exports can retain one encoded EXR for bounded reads until release.
 use crate::{ColorSpace, Job, Lights, MaterialImage, MaterialX, OutputFormat, Renderer, Scene};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,7 @@ enum Code {
     LimitExceeded,
     NoScene,
     NoLightmap,
+    InvalidHandle,
     InvalidScene,
     InvalidMaterial,
     RenderFailed,
@@ -173,6 +175,7 @@ impl From<serde_json::Error> for Failure {
 pub struct Session {
     renderer: Option<Renderer>,
     lightmap: Option<crate::FrameLightmap>,
+    exports: lightmap::Exports,
     defaults: Job,
     images: HashMap<String, MaterialImage>,
 }
@@ -184,6 +187,7 @@ impl Session {
         Self {
             renderer: Some(renderer),
             lightmap: None,
+            exports: lightmap::Exports::default(),
             defaults,
             images: HashMap::new(),
         }
@@ -265,9 +269,10 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","load","set_materials","render","bake","lightmap","relight","clear"],
+                    "operations":["describe","load","set_materials","render","bake","lightmap","relight","read_chunk","release","clear"],
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats"],
+                    "map_formats":["exr","stats","exr_chunks"],
                     "gpu_compiled":crate::GPU_ENABLED,
                     "working_space":self.renderer.as_ref().map(Renderer::working_space),
                     "working_spaces":[ColorSpace::Rec709,ColorSpace::AcesCg],
@@ -278,6 +283,7 @@ impl Session {
                         "image_bytes":MAX_IMAGE_BYTES, "edge":MAX_EDGE,
                         "pixels":MAX_PIXELS, "pass_pixels":MAX_PASS_PIXELS,
                         "lightmap_pixels":lightmap::MAX_PIXELS,
+                        "chunk_bytes":limits::CHUNK_BYTES, "export_bytes":limits::EXPORT_BYTES,
                         "samples":MAX_SAMPLES, "bounces":MAX_BOUNCES, "paths":MAX_PATHS,
                         "xml_bytes":MaterialX::MAX_XML_BYTES,
                         "meshes":limits::MESHES,"materials":limits::MATERIALS,
@@ -303,6 +309,7 @@ impl Session {
                     .set_materials(graphs)
                     .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
                 self.lightmap = None;
+                self.exports.clear();
                 Ok(json!({"bindings":count}))
             }
             "render" => {
@@ -312,9 +319,11 @@ impl Session {
             "bake" => self.bake(raw),
             "lightmap" => self.capture(raw),
             "relight" => self.relight(raw),
+            "read_chunk" => self.exports.read(raw),
+            "release" => self.exports.release(raw),
             "clear" => {
                 let _: Empty = serde_json::from_str(raw)?;
-                *self = Self::default();
+                self.replace_scene(None, HashMap::new());
                 Ok(json!({"loaded":false}))
             }
             _ => Err(Failure::new(
@@ -322,6 +331,19 @@ impl Session {
                 "Unknown command op",
             )),
         }
+    }
+
+    fn replace_scene(
+        &mut self,
+        renderer: Option<Renderer>,
+        images: HashMap<String, MaterialImage>,
+    ) {
+        self.renderer = renderer;
+        self.defaults = Job::default();
+        self.images = images;
+        self.lightmap = None;
+        // Keep the handle counter across loads and clears to reject stale reads.
+        self.exports.clear();
     }
 
     fn load(&mut self, command: Load) -> Result<Value, Failure> {
@@ -360,7 +382,7 @@ impl Session {
                 .set_materials(materials)
                 .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
         }
-        *self = Self::from_renderer(renderer, Job::default()).with_managed_images(images);
+        self.replace_scene(Some(renderer), images);
         Ok(json!({"loaded":true}))
     }
 

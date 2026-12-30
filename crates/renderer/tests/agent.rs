@@ -561,3 +561,167 @@ fn receiver_gains_are_relative_to_the_capture_and_unknown_ids_fail() {
     assert_eq!(missing["error"]["code"], "invalid_request", "{missing}");
     assert_eq!(call(&mut session, json!({"op":"relight"})), capture);
 }
+
+fn chunk(session: &mut Session, handle: u64, offset: u64, length: u64) -> Value {
+    call(
+        session,
+        json!({"op":"read_chunk","handle":handle,"offset":offset,"length":length}),
+    )
+}
+
+#[test]
+fn chunked_maps_reassemble_to_valid_exr_and_release_without_losing_the_raw_frame() {
+    use exr::prelude::{ReadChannels, ReadLayers, read};
+
+    let mut session = Session::default();
+    let scene = json!({"materials":[{}],"meshes":[{
+        "id":7,"positions":[[-1,-1,0],[1,-1,0],[0,1,0]],"indices":[0,1,2],
+        "uvs":[[0,0],[1,0],[0.5,1]]
+    }]});
+    assert_eq!(
+        call(&mut session, json!({"op":"load","scene":scene}))["result"]["loaded"],
+        true
+    );
+    let mut previous = None;
+    for command in [
+        json!({"op":"lightmap","size":[4,3],"samples":1,"format":"exr_chunks"}),
+        json!({"op":"relight","mix":{"exposure_stops":1},"format":"exr_chunks"}),
+        json!({"op":"bake","settings":{"object":7,"width":4,"height":3,"samples":1},"format":"exr_chunks"}),
+    ] {
+        let reply = call(&mut session, command);
+        let result = &reply["result"];
+        assert_eq!(result["format"], "exr_chunks", "{reply}");
+        assert!(result.get("data_base64").is_none());
+        let handle = result["handle"].as_u64().unwrap();
+        let total = result["byte_length"].as_u64().unwrap();
+        if let Some(old) = previous.replace(handle) {
+            assert_eq!(
+                chunk(&mut session, old, 0, 1)["error"]["code"],
+                "invalid_handle"
+            );
+            let stale = call(&mut session, json!({"op":"release","handle":old}));
+            assert_eq!(stale["error"]["code"], "invalid_handle");
+        }
+        // A read may start anywhere and the last read stops at EOF.
+        let last = chunk(&mut session, handle, total - 1, 1 << 20);
+        assert_eq!(last["result"]["length"], 1);
+        let mut bytes = Vec::new();
+        while (bytes.len() as u64) < total {
+            let offset = bytes.len() as u64;
+            let reply = chunk(&mut session, handle, offset, 127);
+            let result = &reply["result"];
+            assert_eq!(result["handle"], handle);
+            assert_eq!(result["offset"], offset);
+            let data = BASE64_STANDARD
+                .decode(result["data_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(data.len() as u64, 127.min(total - offset));
+            assert_eq!(result["length"], data.len());
+            bytes.extend(data);
+        }
+        assert_eq!(total, bytes.len() as u64);
+        assert_eq!(
+            last["result"]["data_base64"],
+            BASE64_STANDARD.encode(&bytes[bytes.len() - 1..])
+        );
+        let layer = read()
+            .no_deep_data()
+            .largest_resolution_level()
+            .all_channels()
+            .first_valid_layer()
+            .all_attributes()
+            .from_buffered(Cursor::new(bytes))
+            .unwrap()
+            .layer_data;
+        assert_eq!((layer.size.width(), layer.size.height()), (4, 3));
+    }
+    let handle = previous.unwrap();
+    let release = json!({"op":"release","handle":handle});
+    assert_eq!(
+        call(&mut session, release.clone())["result"]["released"],
+        true
+    );
+    assert_eq!(
+        call(&mut session, release)["error"]["code"],
+        "invalid_handle"
+    );
+    assert_eq!(
+        chunk(&mut session, handle, 0, 4)["error"]["code"],
+        "invalid_handle"
+    );
+    assert_eq!(
+        call(&mut session, json!({"op":"relight"}))["result"]["report"]["size"],
+        json!([4, 3])
+    );
+}
+
+#[test]
+fn chunk_limits_and_scene_changes_preserve_or_invalidate_exactly_one_handle() {
+    let mut session = Session::default();
+    let info = call(&mut session, json!({"op":"describe"}));
+    assert_eq!(
+        info["result"]["map_formats"],
+        json!(["exr", "stats", "exr_chunks"])
+    );
+    assert_eq!(info["result"]["formats"], json!(["png", "exr", "stats"]));
+    let limits = &info["result"]["limits"];
+    assert_eq!(limits["image_bytes"], 96 * 1024 * 1024);
+    assert_eq!(limits["export_bytes"], 1024 * 1024 * 1024);
+    assert_eq!(limits["chunk_bytes"], 1024 * 1024);
+    let load = json!({"op":"load","scene":{}});
+    let capture = json!({"op":"lightmap","size":[2,2],"samples":1,"format":"exr_chunks"});
+    let mut old = None;
+    for reset in [
+        json!({"op":"clear"}),
+        load.clone(),
+        json!({"op":"set_materials","materials":[]}),
+    ] {
+        assert_eq!(call(&mut session, load.clone())["result"]["loaded"], true);
+        let reply = call(&mut session, capture.clone());
+        let handle = reply["result"]["handle"].as_u64().unwrap();
+        let length = reply["result"]["byte_length"].as_u64().unwrap();
+        if let Some(previous) = old.replace(handle) {
+            assert_eq!(
+                chunk(&mut session, previous, 0, 4)["error"]["code"],
+                "invalid_handle"
+            );
+        }
+        assert_eq!(
+            chunk(&mut session, handle, 0, 0)["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            chunk(&mut session, handle, length, 1)["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            chunk(&mut session, handle, u64::MAX, 1)["error"]["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            chunk(&mut session, handle, 0, 1048577)["error"]["code"],
+            "limit_exceeded"
+        );
+        for rejected in [
+            json!({"op":"release","handle":handle,"path":"bad"}),
+            json!({"op":"read_chunk","handle":handle,"offset":0}),
+            json!({"op":"render","format":"exr_chunks"}),
+            json!({"op":"relight","format":"exr_chunks","mix":{"sources":{"unknown":[1,1,1]}}}),
+            json!({"op":"lightmap","format":"exr_chunks","samples":0}),
+            json!({"op":"load","scene":{"meshes":[{}]}}),
+            json!({"op":"set_materials","materials":[{"object":1,"xml":"bad"}]}),
+        ] {
+            assert!(call(&mut session, rejected).get("error").is_some());
+        }
+        assert_exr(&call(&mut session, json!({"op":"relight","format":"exr"})));
+        assert_eq!(
+            chunk(&mut session, handle, 0, 4)["result"]["data_base64"],
+            BASE64_STANDARD.encode([0x76, 0x2f, 0x31, 0x01])
+        );
+        assert!(call(&mut session, reset).get("result").is_some());
+        assert_eq!(
+            chunk(&mut session, handle, 0, 4)["error"]["code"],
+            "invalid_handle"
+        );
+    }
+}

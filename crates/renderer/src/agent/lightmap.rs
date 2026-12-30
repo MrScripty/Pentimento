@@ -2,7 +2,8 @@
 //! and neither reads nor replaces the retained camera frame.
 use super::{Code, Failure, Format, Render, Session, encoded, limits, statistics};
 use crate::{BakeSettings, FrameLightmap, LightMix, RenderReport};
-use serde::Deserialize;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Allow 1920 × 1080 with passes while limiting persistent frame storage.
@@ -14,6 +15,7 @@ enum MapFormat {
     #[default]
     Stats,
     Exr,
+    ExrChunks,
 }
 
 fn exr() -> MapFormat {
@@ -77,6 +79,7 @@ impl Session {
         };
         let mut result = match format {
             MapFormat::Exr => encoded(Format::Exr, report, map.exr()),
+            MapFormat::ExrChunks => self.exports.store(report, map.exr()),
             MapFormat::Stats => {
                 // UV padding deliberately keeps RGB in uncovered texels.
                 let rgba = map
@@ -103,30 +106,121 @@ impl Session {
             .map_err(|e| Failure::new(Code::RenderFailed, e))?
             .ok_or_else(|| Failure::new(Code::RenderFailed, "Lightmap cancelled"))?;
         // Encoding, including its size check, is part of the transaction.
-        let result = output(&map, &LightMix::default(), format)?;
+        let result = self.exports.output(&map, &LightMix::default(), format)?;
         self.lightmap = Some(map);
         Ok(result)
     }
 
-    pub(super) fn relight(&self, raw: &str) -> Result<Value, Failure> {
+    pub(super) fn relight(&mut self, raw: &str) -> Result<Value, Failure> {
         let command: Relight = serde_json::from_str(raw)?;
         let map = self.lightmap.as_ref().ok_or_else(|| {
             Failure::new(Code::NoLightmap, "Capture a lightmap before relighting")
         })?;
-        output(map, &command.mix, command.format)
+        self.exports.output(map, &command.mix, command.format)
     }
 }
 
-fn output(map: &FrameLightmap, mix: &LightMix, format: MapFormat) -> Result<Value, Failure> {
-    let mut result = match format {
-        MapFormat::Exr => encoded(Format::Exr, &map.report, map.exr(mix)),
-        MapFormat::Stats => {
-            let pixels = map
-                .pixels(mix)
-                .map_err(|e| Failure::new(Code::InvalidRequest, e))?;
-            statistics(&map.report, pixels.into_iter())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadChunk {
+    #[serde(rename = "op")]
+    _op: String,
+    handle: u64,
+    offset: usize,
+    length: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    #[serde(rename = "op")]
+    _op: String,
+    handle: u64,
+}
+
+/// One immutable encoded file per session, separate from the retained raw frame.
+#[derive(Default)]
+pub(super) struct Exports {
+    handle: u64,
+    bytes: Option<Box<[u8]>>,
+}
+
+impl Exports {
+    pub(super) fn clear(&mut self) {
+        self.bytes = None;
+    }
+
+    fn get(&self, handle: u64) -> Result<&[u8], Failure> {
+        self.bytes
+            .as_deref()
+            .filter(|_| self.handle == handle)
+            .ok_or_else(|| Failure::new(Code::InvalidHandle, "Unknown or expired EXR handle"))
+    }
+
+    pub(super) fn release(&mut self, raw: &str) -> Result<Value, Failure> {
+        let command: Release = serde_json::from_str(raw)?;
+        self.get(command.handle)?;
+        self.clear();
+        Ok(json!({"released":true}))
+    }
+
+    pub(super) fn read(&self, raw: &str) -> Result<Value, Failure> {
+        let ReadChunk {
+            handle,
+            offset,
+            length,
+            ..
+        } = serde_json::from_str(raw)?;
+        if length > limits::CHUNK_BYTES {
+            return Err(Failure::limit());
         }
-    }?;
-    result["sources"] = json!(map.sources());
-    Ok(result)
+        let bytes = self.get(handle)?;
+        if length == 0 || offset >= bytes.len() {
+            return Err(Failure::new(
+                Code::InvalidRequest,
+                "Expected a positive length and an offset inside the EXR",
+            ));
+        }
+        let tail = &bytes[offset..];
+        let length = length.min(tail.len());
+        let mut result = json!({"handle":handle, "offset":offset, "length":length});
+        result["data_base64"] = Value::String(BASE64_STANDARD.encode(&tail[..length]));
+        Ok(result)
+    }
+
+    fn store(
+        &mut self,
+        report: impl Serialize,
+        bytes: Result<Vec<u8>, String>,
+    ) -> Result<Value, Failure> {
+        let bytes = bytes.map_err(|e| Failure::new(Code::EncodeFailed, e))?;
+        if bytes.len() > limits::EXPORT_BYTES {
+            return Err(Failure::limit());
+        }
+        let handle = self.handle.checked_add(1).ok_or_else(Failure::limit)?;
+        let result = json!({"format":"exr_chunks","report":report,"handle":handle,"byte_length":bytes.len()});
+        self.bytes = Some(bytes.into_boxed_slice());
+        self.handle = handle;
+        Ok(result)
+    }
+
+    fn output(
+        &mut self,
+        map: &FrameLightmap,
+        mix: &LightMix,
+        format: MapFormat,
+    ) -> Result<Value, Failure> {
+        let mut result = match format {
+            MapFormat::Exr => encoded(Format::Exr, &map.report, map.exr(mix)),
+            MapFormat::ExrChunks => self.store(&map.report, map.exr(mix)),
+            MapFormat::Stats => {
+                let pixels = map
+                    .pixels(mix)
+                    .map_err(|e| Failure::new(Code::InvalidRequest, e))?;
+                statistics(&map.report, pixels.into_iter())
+            }
+        }?;
+        result["sources"] = json!(map.sources());
+        Ok(result)
+    }
 }
