@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 
+from layers import graph, stroke
 from workflow import Client
 
 PROFILE = dict(renderer="PathTracer", width=160, height=112, transparent=True,
@@ -81,7 +82,45 @@ def verify(binary, root):
             assert client.send("undo") == scene and not client.unsaved
 
 
+def surfaces(binary, root):
+    """What light does below, behind and on a surface shows, from a graph or from a layer."""
+    def picture(client, name):
+        path = root / (name + ".exr")
+        client.send("render_project", path=str(path))
+        return path.read_bytes()
+
+    with Client(binary) as client:
+        scene = client.send("inspect")
+        look = scene["lighting"]
+        client.send("edit", edits=[
+            dict(op="add", kind="Sphere", name="Subject", position=[0, 0, 0]),
+            dict(op="camera", camera=dict(target=[0, 0, 0], distance=2.6, yaw=0.48, pitch=0.28)),
+            dict(op="surroundings", settings=dict(look["surroundings"], kind="Rim", brightness=1)),
+            dict(op="render_profile", settings=dict(PROFILE, width=48, height=40, samples=2)),
+        ])
+        for kind in ["SkinSurface", "LeafSurface", "GlowSurface", "ClearCoatSurface"]:
+            surface = graph(kind, [0.5, 0.3, 0.2])
+            values = surface["nodes"][1]["values"]
+            client.send("edit", edits=[dict(op="surface", id="1", graph=surface)])
+            whole = picture(client, kind)
+            values["amount"] = 0
+            client.send("edit", edits=[dict(op="surface", id="1", graph=surface)])
+            plain = picture(client, kind + "-plain")
+            assert whole != plain, kind
+            values["amount"] = 1
+            client.send("edit", edits=[dict(
+                op="layers", id="1", size=[64, 64],
+                edits=[dict(op="create", name=kind, live=dict(graph=surface)),
+                       dict(op="add_mask", layer=1),
+                       dict(op="target", layer=1, target="Mask"),
+                       stroke([[0, 0.5], [1, 0.5]], [0, 0, 0, 1])])])
+            painted = picture(client, kind + "-painted")
+            assert painted not in (whole, plain), kind
+            client.send("undo")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         verify(sys.argv[1], Path(temp).resolve())
-    print("Saved camera, rendering, alpha, focus and linear output passed")
+        surfaces(sys.argv[1], Path(temp).resolve())
+    print("Saved camera, rendering, surfaces, alpha, focus and linear output passed")

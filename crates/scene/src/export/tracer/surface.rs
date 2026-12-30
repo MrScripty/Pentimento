@@ -3,6 +3,17 @@
 use super::*;
 
 impl Geometry {
+    /// The smooth normal, or that of the face where there is none.
+    pub(super) fn normal(&self, point: &painting::SurfacePoint) -> Option<Vec3> {
+        let corners = self.surface.render_corners(point.face);
+        let [a, b, c] = corners.map(|v| self.normals[v as usize]);
+        let w = point.barycentric;
+        (w.x * a + w.y * b + w.z * c).try_normalize().or_else(|| {
+            let [p, q, r] = self.surface.face_positions(point.face);
+            (q - p).cross(r - p).try_normalize()
+        })
+    }
+
     fn mapped_normal(
         &self,
         face: u32,
@@ -31,20 +42,17 @@ impl Geometry {
 
 impl Studio {
     fn hit(&self, origin: Vec3, dir: Vec3, distance: f32) -> Option<Hit> {
-        let (object, point) = self.index.nearest(origin, dir, distance, |i, limit| {
+        let (index, point) = self.index.nearest(origin, dir, distance, |i, limit| {
             let obj = &self.objects[i as usize];
             let hit = obj
                 .surface
                 .raycast(origin, dir, limit, painting::FaceSides::Both)?;
-            Some((hit.t, (obj, hit.point)))
+            Some((hit.t, (i, hit.point)))
         })?;
+        let object = &self.objects[index as usize];
         let corners = object.surface.render_corners(point.face);
-        let [a, b, c] = corners.map(|v| object.normals[v as usize]);
         let w = point.barycentric;
-        let mut normal = (w.x * a + w.y * b + w.z * c).try_normalize().or_else(|| {
-            let [p, q, r] = object.surface.face_positions(point.face);
-            (q - p).cross(r - p).try_normalize()
-        })?;
+        let mut normal = object.normal(&point)?;
         let entering = normal.dot(dir) <= 0.;
         let look = &self.looks[object.material];
         let from = &look.from;
@@ -53,6 +61,7 @@ impl Studio {
             .uv(&point)
             .map(|p| from.uv_transform.transform_point2(p));
         let [glass, coat, emission, sheen] = look.finish.at(uv);
+        let body = look.finish.body.at(uv);
         let sample = |image: Option<usize>| image.zip(uv).map(|(i, p)| self.pictures[i].sample(p));
         let mut base = Vec4::from_array(from.base_color.to_linear().to_f32_array());
         if !object.colors.is_empty() {
@@ -92,6 +101,7 @@ impl Studio {
         Some(Hit {
             position: point.position,
             normal,
+            object: index,
             entering,
             color,
             opacity,
@@ -100,9 +110,23 @@ impl Studio {
             ior: from.ior.max(1.),
             glass: glass.clamp(0., 1.),
             coat: coat.max(from.clearcoat),
+            // The viewport gives the polished layer of a graph this highlight.
+            coat_roughness: if coat >= from.clearcoat {
+                0.12
+            } else {
+                from.clearcoat_perceptual_roughness
+            },
             sheen,
-            emission: Vec3::from_array(from.emissive.to_f32_array_no_alpha()) * emissive
-                + color * (4. * emission),
+            reflectance: 0.16 * body.reflections.powi(2),
+            sheet: (body.through, body.far_color),
+            below: below::Below::new(body.scatter * (1. - glass), body.reach, body.glow)
+                .filter(|_| opacity >= 1.),
+            // As in the viewport, a glow looks alike whatever the exposure is, apart from the
+            // part of the material's own that its weight gives to the camera.
+            emission: Vec3::from_array(from.emissive.to_f32_array_no_alpha())
+                * emissive
+                * (self.unit + (1. - self.unit) * from.emissive_exposure_weight)
+                + color * (4. * emission * self.unit),
             metallic: (from.metallic * surface.z).clamp(0., 1.),
             roughness: (from.perceptual_roughness * surface.y).clamp(0., 1.),
         })

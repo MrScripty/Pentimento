@@ -553,9 +553,12 @@ as the editor. Use `material_nodes` to discover the available controls.
 {"version":1,"request_id":"glass","command":{"op":"edit","edits":[{"op":"surface","id":"1","graph":{"nodes":[{"id":1,"kind":"Material"},{"id":2,"kind":"GlassSurface","values":{"color":[0.8,0.95,1.0],"amount":0.95}}],"links":[{"from":2,"output":"surface","to":1,"input":"surface"}]}}]}}
 ```
 
-The CPU renderer uses the material index of refraction for glass and approximates
-coat and velvet highlights. Glow emits up to four times the base color. Set
-at least two bounces to see paths through a closed glass object. These four
+The CPU renderer uses the material index of refraction for glass. Glow emits up
+to four times the base color, whatever the exposure is. Set
+at least two bounces to see paths through a closed glass object, and one for
+surfaces to reflect their surroundings. [What the path tracer
+follows](getting-started.md#what-the-path-tracer-follows) covers reflections,
+skin, leaves, haze and canvases. These four
 finishes and their painted masks export as glTF material extensions. The
 viewport estimates glass thickness from the opposing face and samples the
 visible image. Keep objects in frame or use the path tracer for offscreen

@@ -61,6 +61,7 @@ impl Bake {
         let choice = Choice {
             selected_only: false,
             own_geometry: false,
+            appearance: false,
         };
         let scene = if objects.is_empty() {
             Scene::default()

@@ -109,6 +109,23 @@ checks the graphics device's texture and copy buffer limits. If a large
 image exceeds them, use the CPU path tracer. Either renderer keeps the
 size and background setting in the project.
 
+### What the path tracer follows
+
+- Every surface reflects its surroundings, as strongly as its **Reflections**
+  and its roughness say. Rough metal keeps its brightness. Lamps with a size
+  show in polished surfaces.
+- Light spreads below the surface of skin and wax with the same reach as in
+  the viewport. It enters where a ray through the object meets the surface, so
+  it glows through thin parts and stops at gaps. Transparent surfaces have none.
+- Leaves show the light on their other side in their own colour. A closed shape
+  with such a surface is lit from its inside, which is darker than an open sheet.
+- Water and haze lie before what the camera sees, also in mirrors and through
+  glass. As in the viewport, they take nothing from the light of a lamp.
+- Canvases show their paint as it is. They have no shadows and no reflections.
+
+More **Samples** reduce grain. Allow one bounce for reflections and at least
+two for glass.
+
 The editor checks an existing destination before rendering. If you approved
 replacement and another program changed the contents while it was drawing,
 the save stops. Review the file before retrying or choose another name.
