@@ -1,6 +1,6 @@
 //! Move snapshot arrays into the headless renderer without copying their contents.
 use crate::export::{Choice, Picture, Scene, copy_entities};
-use crate::look::illumination::Illumination;
+use crate::look::illumination::{Illumination, Sample};
 use bevy::prelude::*;
 use pentimento_renderer as render;
 use std::collections::HashSet;
@@ -13,60 +13,7 @@ pub(super) fn capture(
     if objects.is_empty() {
         return Ok(Scene::default());
     }
-    #[cfg(not(feature = "mesh_painting"))]
-    {
-        copy_entities(world, choice, objects)
-    }
-    #[cfg(feature = "mesh_painting")]
-    {
-        let mut scene = copy_entities(world, choice, objects.clone())?;
-        for (entity, piece) in objects.into_iter().zip(&scene.pieces) {
-            let look = &mut scene.looks[piece.material];
-            if look.reflectance.is_none()
-                && let Some(image) = painted_reflectance(world, entity)?
-            {
-                look.reflectance = Some(scene.pictures.len());
-                scene.pictures.push(image);
-            }
-        }
-        Ok(scene)
-    }
-}
-
-// A textured ShownShading sets the material multiplier to one. The actual
-// reflectance is the alpha channel of the first vertically stacked tile.
-#[cfg(feature = "mesh_painting")]
-fn painted_reflectance(world: &World, entity: Entity) -> Result<Option<Picture>, String> {
-    let Some(shown) = world.get::<crate::surface_shading::ShownShading>(entity) else {
-        return Ok(None);
-    };
-    let (Some(packing), Some(handle)) = (shown.below().1, shown.image()) else {
-        return Ok(None);
-    };
-    let image = world
-        .resource::<Assets<Image>>()
-        .get(handle)
-        .ok_or("Painted reflectance is still loading.")?;
-    let height = image.height() / packing.tiles() as u32;
-    let width = image.width();
-    let size = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or("Painted reflectance texture is too large.")?;
-    let bytes = image
-        .data
-        .as_deref()
-        .and_then(|data| data.get(..size))
-        .ok_or("Painted reflectance data is unavailable.")?;
-    painting::memory::room_for(size as u64).map_err(|e| e.to_string())?;
-    Ok(Some(Picture {
-        half: false,
-        width,
-        height,
-        rgba: crate::surface_cache::copied(bytes),
-        srgb: false,
-        repeats: false,
-    }))
+    copy_entities(world, choice, objects)
 }
 
 fn texture(mut p: Picture) -> render::Texture {
@@ -133,20 +80,23 @@ pub(super) fn convert(
         .map(|look| {
             let from = look.from;
             let [transmission, finish_coat, glow, sheen] = look.finish.amounts;
-            let finish_texture = look.finish.map.map(|p| {
+            let mut append = |p| {
                 let index = textures.len();
                 textures.push(texture(p));
                 index
-            });
+            };
+            let finish_texture = look.finish.map.map(&mut append);
+            let body = look.finish.body.into_render(append);
             // Legacy documents accept finite values outside the unit interval.
             // Preserve their clipped appearance at the strict renderer boundary.
             let [r, g, b, a] = from.base_color.to_linear().to_f32_array();
             render::Material {
-                base_color: [r.max(0.), g.max(0.), b.max(0.), a.clamp(0., 1.)],
+                base_color: [r, g, b, a.clamp(0., 1.)],
                 emission: from.emissive.to_f32_array_no_alpha(),
-                dielectric_f0: ((from.specular_tint.to_linear().to_vec3() * from.reflectance)
-                    .powf(2.)
-                    * 0.16)
+                emissive_exposure_weight: from.emissive_exposure_weight.clamp(0., 1.),
+                body,
+                // Body supplies the uniform or painted reflectance multiplier.
+                dielectric_f0: (from.specular_tint.to_linear().to_vec3().powf(2.) * 0.16)
                     .min(Vec3::ONE)
                     .to_array(),
                 metallic: from.metallic.clamp(0., 1.),
@@ -173,7 +123,7 @@ pub(super) fn convert(
                 occlusion_texture: look.occlusion,
                 emission_texture: look.emissive,
                 finish_texture,
-                reflectance_texture: look.reflectance,
+                reflectance_texture: None,
             }
         })
         .collect();
@@ -184,24 +134,62 @@ pub(super) fn convert(
     })
 }
 
+fn light_sample(s: Sample) -> render::LightSample {
+    render::LightSample {
+        direction: s.direction,
+        distance: s.distance,
+        irradiance: s.irradiance,
+        shadows: s.shadows,
+    }
+}
+
 impl render::Lighting for Illumination {
     fn light_count(&self) -> usize {
         self.sources.len()
     }
     fn sample(&self, index: usize, at: Vec3, jitter: Vec2) -> Option<render::LightSample> {
-        let s = self.sources.get(index)?.sample(at, jitter)?;
-        Some(render::LightSample {
-            direction: s.direction,
-            distance: s.distance,
-            irradiance: s.irradiance,
-            shadows: s.shadows,
-        })
+        self.sources
+            .get(index)?
+            .sample(at, jitter)
+            .map(light_sample)
+    }
+    fn is_extended(&self, index: usize) -> bool {
+        self.sources.get(index).is_some_and(|s| s.is_extended())
+    }
+    fn along(&self, index: usize, at: Vec3, dir: Vec3) -> Option<render::LightSample> {
+        self.sources.get(index)?.along(at, dir).map(light_sample)
+    }
+    fn density(&self, index: usize, at: Vec3, sample: &render::LightSample) -> f32 {
+        let sample = Sample {
+            direction: sample.direction,
+            distance: sample.distance,
+            irradiance: sample.irradiance,
+            shadows: sample.shadows,
+        };
+        self.sources
+            .get(index)
+            .map_or(0., |source| source.density(at, &sample))
+    }
+    fn canvas(&self, origin: Vec3, dir: Vec3, distance: f32) -> Vec4 {
+        super::canvases::over(
+            &self.canvases,
+            (origin, dir),
+            distance,
+            self.exposure_unit,
+            Vec4::ZERO,
+        )
     }
     fn environment(&self, dir: Vec3, primary: bool, jitter: Vec2) -> Vec3 {
         Illumination::environment(self, dir, primary, jitter)
     }
     fn through_medium(&self, dir: Vec3, distance: f32) -> (Vec3, Vec3) {
-        Illumination::through_medium(self, dir, distance)
+        Illumination::through_medium(self, dir, 0., distance)
+    }
+    fn medium_segment(&self, dir: Vec3, before: f32, distance: f32) -> (Vec3, Vec3) {
+        Illumination::through_medium(self, dir, before, distance)
+    }
+    fn exposure_unit(&self) -> f32 {
+        self.exposure_unit
     }
     fn unit(&self) -> f32 {
         self.unit
@@ -237,8 +225,12 @@ mod tests {
             finish: crate::export::Finish {
                 amounts: [0.; 4],
                 map: None,
+                body: crate::export::finish::body::Body::of(
+                    [0.25, 0.5, 0.125, 0.25],
+                    Vec3::splat(0.01),
+                    Vec3::Y * 0.125,
+                ),
             },
-            reflectance: Some(0),
             from: StandardMaterial {
                 base_color: Color::linear_rgba(-0.1, 0.25, 1., 1.2),
                 perceptual_roughness: 1.1,
@@ -254,22 +246,17 @@ mod tests {
         };
         let scene = Scene {
             looks: vec![look],
-            pictures: vec![Picture {
-                half: false,
-                width: 1,
-                height: 1,
-                rgba: vec![0, 0, 0, 128],
-                srgb: false,
-                repeats: false,
-            }],
             ..Default::default()
         };
         let converted = convert(scene, Vec::new()).unwrap();
         converted.validate().unwrap();
         let material = &converted.materials[0];
-        assert_eq!(material.base_color, [0., 0.25, 1., 1.]);
+        assert_eq!(material.base_color, [-0.1, 0.25, 1., 1.]);
         assert_eq!(material.roughness, 1.);
         assert_eq!(material.metallic, 0.);
-        assert_eq!(material.reflectance_texture, Some(0));
+        assert_eq!(material.body.reflections, 0.25);
+        assert_eq!(material.body.reach, [0.02; 3]);
+        assert_eq!(material.body.glow, 0.25);
+        assert_eq!(material.body.far_color, [0., 0.5, 0.]);
     }
 }

@@ -34,7 +34,7 @@ impl Scene {
         edits.extend([
             json!({"op":"camera","camera":{"target":[0,0,0],"distance":2.5,"yaw":0.4,"pitch":0.2}}),
             json!({"op":"render_profile","settings":{"renderer":"PathTracer","width":48,"height":32,
-                    "samples":4,"bounces":3,"seed":7,"transparent":true}}),
+                    "samples":4,"bounces":3,"seed":7,"denoise":false,"transparent":true}}),
         ]);
         for command in [
             json!({"op":"edit","edits":edits}),

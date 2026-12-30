@@ -71,7 +71,7 @@ fn can_emit(studio: &Studio, object: &Geometry) -> bool {
     }
     let look = &studio.materials[object.material];
     look.unlit
-        || Vec3::from_array(look.emission).max_element() > 0.
+        || Vec3::from_array(look.emission) != Vec3::ZERO
         || look.glow > 0.
         || look.finish_texture.is_some_and(|i| {
             studio.textures[i]
@@ -278,15 +278,21 @@ mod tests {
         let studio = studio(None);
         let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
         // An independent midpoint rule over a 2x2 square one metre away.
-        // At this roughness and view f = 1 / (2π (1 + z)), where z is
-        // the direction cosine. The area-to-angle factor is z³.
+        // For GGX with alpha = 1 the unreturned fraction at cosine z is
+        // z ln(1 + 1/z). Integrating against 2z gives the mean below.
+        // The white conductor returns this loss via multiple scattering.
+        let normal_loss = std::f32::consts::LN_2;
+        let mean_loss = 2. * (2. * normal_loss - 0.5) / 3.;
         let mut expected = 0.;
         for x in 0..100 {
             for y in 0..100 {
                 let x = (x as f32 + 0.5) / 50. - 1.;
                 let y = (y as f32 + 0.5) / 50. - 1.;
                 let z = 1. / (1. + x * x + y * y).sqrt();
-                expected += z.powi(4) / (std::f32::consts::TAU * (1. + z));
+                let single = 1. / (std::f32::consts::TAU * (1. + z));
+                let multiple =
+                    normal_loss * z * (1. + z.recip()).ln() / (mean_loss * std::f32::consts::PI);
+                expected += z.powi(4) * (single + multiple);
             }
         }
         expected *= 4. / 10_000.;

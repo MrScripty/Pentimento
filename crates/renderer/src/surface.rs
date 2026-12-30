@@ -3,6 +3,17 @@
 use super::*;
 
 impl Geometry {
+    /// Interpolate smooth normals, falling back to the geometric face normal.
+    pub(super) fn normal(&self, point: &painting::SurfacePoint) -> Option<Vec3> {
+        let corners = self.surface.render_corners(point.face);
+        let [a, b, c] = corners.map(|v| self.normals[v as usize]);
+        let w = point.barycentric;
+        (w.x * a + w.y * b + w.z * c).try_normalize().or_else(|| {
+            let [p, q, r] = self.surface.face_positions(point.face);
+            (q - p).cross(r - p).try_normalize()
+        })
+    }
+
     pub(super) fn mapped_normal(
         &self,
         face: u32,
@@ -58,12 +69,8 @@ impl Studio {
 
     fn material(&self, object: &Geometry, point: painting::SurfacePoint, dir: Vec3) -> Option<Hit> {
         let corners = object.surface.render_corners(point.face);
-        let [a, b, c] = corners.map(|v| object.normals[v as usize]);
         let w = point.barycentric;
-        let mut normal = (w.x * a + w.y * b + w.z * c).try_normalize().or_else(|| {
-            let [p, q, r] = object.surface.face_positions(point.face);
-            (q - p).cross(r - p).try_normalize()
-        })?;
+        let mut normal = object.normal(&point)?;
         let entering = normal.dot(dir) <= 0.;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(graph) = &object.materialx {
@@ -114,11 +121,11 @@ impl Studio {
             base *= convert(a * w.x + b * w.y + c * w.z, to_working);
         }
         base *= sample_color(from.base_texture);
-        // Keep signed radiance for unlit textures. Reflectance must be nonnegative.
+        // Only reflectance is bounded. Radiance can include signed HDR values.
         let color = if from.unlit {
             base.truncate()
         } else {
-            base.truncate().max(Vec3::ZERO)
+            base.truncate().clamp(Vec3::ZERO, Vec3::ONE)
         };
         let opacity = match from.alpha_mode {
             AlphaMode::Opaque => 1.,
@@ -134,7 +141,8 @@ impl Studio {
         let surface = data(from.surface_texture).unwrap_or(Vec4::ONE);
         let emissive = sample_color(from.emission_texture).truncate();
         let occlusion = data(from.occlusion_texture).map_or(1., |v| v.x);
-        let reflectance = data(from.reflectance_texture).map_or(1., |v| v.w);
+        let body = from.body.sample(data);
+        let reflectance = body.reflections * data(from.reflectance_texture).map_or(1., |v| v.w);
         if let Some(texel) = data(from.normal_texture)
             && let Some(mapped) = object.mapped_normal(
                 point.face,
@@ -150,6 +158,13 @@ impl Studio {
             normal = -normal;
         }
         Some(Hit {
+            object: object.index,
+            sheet: (
+                body.through,
+                (to_working * Vec3::from(body.far_color)).clamp(Vec3::ZERO, Vec3::ONE),
+            ),
+            below: below::Below::new(body.scatter * (1. - glass), body.reach.into(), body.glow)
+                .filter(|_| opacity >= 1.),
             offset_normal: Vec3::ZERO,
             light_cosine: 0.,
             unlit: from.unlit,
@@ -166,7 +181,7 @@ impl Studio {
                 * reflectance.powi(2))
             .clamp(Vec3::ZERO, Vec3::ONE),
             transmission_color: color,
-            coat_roughness: if coat > from.coat {
+            coat_roughness: if coat >= from.coat {
                 0.12
             } else {
                 from.coat_roughness
@@ -177,7 +192,12 @@ impl Studio {
             emission: if from.unlit {
                 color * self.lights.unit()
             } else {
-                (to_working * Vec3::from_array(from.emission)) * emissive + color * (4. * emission)
+                let unit = self.lights.exposure_unit();
+                let weight = from.emissive_exposure_weight;
+                (to_working * Vec3::from_array(from.emission))
+                    * emissive
+                    * (unit * (1. - weight) + weight)
+                    + base.truncate() * (4. * emission * unit)
             },
             metallic: (from.metallic * surface.z).clamp(0., 1.),
             roughness: (from.roughness * surface.y).clamp(0., 1.),
@@ -288,6 +308,74 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lit_reflectance_is_bounded_without_clipping_radiance() {
+        struct Exposed;
+        impl Lighting for Exposed {
+            fn light_count(&self) -> usize {
+                0
+            }
+            fn sample(&self, _: usize, _: Vec3, _: Vec2) -> Option<LightSample> {
+                None
+            }
+            fn environment(&self, _: Vec3, _: bool, _: Vec2) -> Vec3 {
+                Vec3::ZERO
+            }
+            fn through_medium(&self, _: Vec3, _: f32) -> (Vec3, Vec3) {
+                (Vec3::ONE, Vec3::ZERO)
+            }
+            fn unit(&self) -> f32 {
+                2.
+            }
+            fn exposure_unit(&self) -> f32 {
+                0.25
+            }
+        }
+        let base = Vec3::new(-0.25, 0.5, 4.);
+        let emission = Vec3::new(4., -2., 1.);
+        let scene = Scene {
+            meshes: vec![Mesh {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                indices: vec![0, 1, 2],
+                ..Default::default()
+            }],
+            materials: vec![Material {
+                base_color: base.extend(1.).to_array(),
+                emission: emission.to_array(),
+                emissive_exposure_weight: 0.5,
+                glow: 0.5,
+                body: Body {
+                    reflections: 0.25,
+                    scatter: 0.5,
+                    reach: [0.02; 3],
+                    glow: 0.25,
+                    through: 0.5,
+                    far_color: [0., 0.75, 0.],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut studio = Studio::new(scene, Exposed).unwrap();
+        let sample = |studio: &Studio| studio.hit(Vec3::new(0.25, 0.25, 1.), -Vec3::Z, 2.).unwrap();
+        let hit = sample(&studio);
+        assert_eq!(hit.color, Vec3::new(0., 0.5, 1.));
+        assert_eq!(hit.transmission_color, hit.color);
+        assert_eq!(hit.emission, emission * 0.625 + base * 0.5);
+        assert_eq!(hit.dielectric_f0, Vec3::splat(0.04 * 0.25 * 0.25));
+        assert_eq!(hit.sheet, (0.5, Vec3::Y * 0.75));
+        assert_eq!(hit.below, below::Below::new(0.5, Vec3::splat(0.02), 0.25));
+        studio.materials[0].transmission = 1.;
+        assert!(sample(&studio).below.is_none());
+        studio.materials[0].transmission = 0.;
+        studio.materials[0].alpha_mode = AlphaMode::Blend;
+        studio.materials[0].base_color[3] = 0.5;
+        assert!(sample(&studio).below.is_none());
+        studio.materials[0].unlit = true;
+        assert_eq!(sample(&studio).emission, base * 2.);
+    }
 
     #[test]
     fn repeat_wraps_filter_footprint_and_decodes_before_interpolation() {

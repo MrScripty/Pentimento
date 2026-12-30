@@ -4,9 +4,11 @@
 //! and composites orange outlines onto the scene where entity IDs differ.
 //! Uses the standard Bevy post-processing pattern with ViewTarget::post_process_write().
 
+use bevy::anti_alias::fxaa::fxaa;
 use bevy::asset::embedded_asset;
 use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::{Core3dSystems, schedule::Core3d};
+use bevy::ecs::{schedule::ScheduleConfigs, system::ScheduleSystem};
 use bevy::prelude::*;
 use bevy::render::{
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
@@ -53,14 +55,7 @@ impl Plugin for EdgeDetectionPlugin {
         // Prepared textures and buffers belong to the previous device on recovery.
         render_app.add_systems(RenderStartup, clear_prepare_edge_detection_resources);
 
-        // Post-process the current view after tonemapping; outlines follow depth.
-        render_app.add_systems(
-            Core3d,
-            render_edge_detection
-                .in_set(Core3dSystems::PostProcess)
-                .in_set(EdgeDetectionLabel)
-                .after(crate::DepthViewLabel),
-        );
+        render_app.add_systems(Core3d, pass());
 
         render_app.add_systems(
             Render,
@@ -78,6 +73,20 @@ impl Plugin for EdgeDetectionPlugin {
         render_app.init_gpu_resource::<SpecializedRenderPipelines<EdgeDetectionPipeline>>();
         bevy::log::info!("EdgeDetectionPlugin: Pipeline initialized");
     }
+}
+
+/// Outlines follow depth, both after tone mapping, and are smoothed with the rest.
+///
+/// Every step that exchanges the two pictures of a view needs its place between all the
+/// others. Steps without an order among them run at the same time, but the graphics card
+/// gets their work in a fixed order. If the two differ, a step reads a picture that was
+/// not drawn yet, and the view shows one from before tone mapping.
+fn pass() -> ScheduleConfigs<ScheduleSystem> {
+    render_edge_detection
+        .in_set(Core3dSystems::PostProcess)
+        .in_set(EdgeDetectionLabel)
+        .after(crate::DepthViewLabel)
+        .before(fxaa)
 }
 
 /// Render schedule set for edge detection
@@ -418,5 +427,52 @@ mod target_format_tests {
                 .unwrap()
                 .matches_format(hdr)
         );
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+    use bevy::core_pipeline::tonemapping::tonemapping;
+    use std::any::TypeId;
+
+    /// The steps in the order that the graphics card gets them.
+    fn order(add: impl FnOnce(&mut Schedule)) -> Vec<TypeId> {
+        let mut schedule = Core3d::base_schedule();
+        add(&mut schedule);
+        schedule.initialize(&mut World::new()).unwrap();
+        let steps = schedule.systems().unwrap();
+        steps.map(|(_, step)| step.system_type()).collect()
+    }
+
+    fn step<M>(system: impl IntoSystem<(), (), M>) -> TypeId {
+        IntoSystem::into_system(system).system_type()
+    }
+
+    #[test]
+    fn steps_that_exchange_pictures_have_one_order() {
+        // Systems without an order of their own take that in which they were added.
+        let smooth = || fxaa.after(tonemapping).in_set(Core3dSystems::PostProcess);
+        let tones = || tonemapping.in_set(Core3dSystems::PostProcess);
+        let ours_first = order(|steps| {
+            steps.add_systems(pass());
+            steps.add_systems(crate::depth_view::pass());
+            steps.add_systems(smooth());
+            steps.add_systems(tones());
+        });
+        let ours_last = order(|steps| {
+            steps.add_systems(tones());
+            steps.add_systems(smooth());
+            steps.add_systems(crate::depth_view::pass());
+            steps.add_systems(pass());
+        });
+        let wanted = [
+            step(tonemapping),
+            step(crate::depth_view::render_depth_view),
+            step(render_edge_detection),
+            step(fxaa),
+        ];
+        assert_eq!(ours_first, wanted);
+        assert_eq!(ours_last, wanted);
     }
 }

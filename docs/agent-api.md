@@ -247,6 +247,8 @@ Use the following edit fields with the corresponding `op`.
   `describe.sculpt_brushes` and send local position, normal, pressure and
   time samples. The [sculpt client](../tests/agent/sculpting.py) demonstrates
   masking, subdivision, levels, remeshing, reduction and quad reconstruction.
+  Reducing keeps the texture layout. The other rebuilds make a new one and move
+  paint into it.
 - `paint` takes `id`, bottom-left `uv`, `radius` in texels, linear `rgba` and
   square DirectUV atlas `size`. Match the size on subsequent dabs.
 - `import` takes an absolute `path` to GLB, glTF, OBJ, STL or PLY and
@@ -477,7 +479,10 @@ name with its sampled weight.
 Use `pose` with a null `cursor` for the rest pose. The `rig` edit takes the
 entire `rig` returned by `geometry`, or null to freeze the current pose.
 Sculpting and operations that replace the topology require a detached mesh.
-Use GLB for animation interchange. OBJ exports the displayed geometry.
+Use GLB for animation interchange. Its nodes and weights hold the rest pose,
+wherever the cursor stands. OBJ exports the displayed geometry.
+Live recipes are evaluated on the rest pose, so a pose never moves a pattern
+over the surface. Bake a layer before freezing a pose to keep its pattern.
 
 ### Editing skin weights
 
@@ -553,9 +558,12 @@ as the editor. Use `material_nodes` to discover the available controls.
 {"version":1,"request_id":"glass","command":{"op":"edit","edits":[{"op":"surface","id":"1","graph":{"nodes":[{"id":1,"kind":"Material"},{"id":2,"kind":"GlassSurface","values":{"color":[0.8,0.95,1.0],"amount":0.95}}],"links":[{"from":2,"output":"surface","to":1,"input":"surface"}]}}]}}
 ```
 
-The CPU renderer uses the material index of refraction for glass and approximates
-coat and velvet highlights. Glow emits up to four times the base color. Set
-at least two bounces to see paths through a closed glass object. These four
+The CPU renderer uses the material index of refraction for glass. Glow emits up
+to four times the base color, whatever the exposure is. Set
+at least two bounces to see paths through a closed glass object, and one for
+surfaces to reflect their surroundings. [What the path tracer
+follows](https://github.com/MrScripty/Pentimento/blob/main/docs/getting-started.md#what-the-path-tracer-follows) covers reflections,
+skin, leaves, haze and canvases. These four
 finishes and their painted masks export as glTF material extensions. The
 viewport estimates glass thickness from the opposing face and samples the
 visible image. Keep objects in frame or use the path tracer for offscreen
@@ -600,7 +608,7 @@ that is absolute on the host machine.
 ```
 
 The profile defaults to `Viewport`, 1920 × 1080, eight samples, three bounces,
-seed 1 and an opaque background. All editors offer both renderers under
+seed 1, `denoise` on and an opaque background. All editors offer both renderers under
 **Present**. The agent commands `render`, `render_project` and
 `render_animation` always use the CPU path tracer. The [camera example](../tests/agent/rendering.py)
 exercises fresh-process rendering, depth of field, exposure, alpha and EXR.
@@ -615,13 +623,15 @@ For a quick preview from another angle, `render` takes these independent
 `settings`. Each field defaults separately.
 
 ```json
-{"width":512,"height":512,"eye":[1.4,1,2],"target":[0,0,0],"vertical_fov":38,"samples":8,"bounces":3,"seed":1,"exposure":1,"transparent":false,"seconds":0}
+{"width":512,"height":512,"eye":[1.4,1,2],"target":[0,0,0],"vertical_fov":38,"samples":8,"bounces":3,"seed":1,"exposure":1,"transparent":false,"denoise":true,"seconds":0}
 ```
 
 Eye and target use world metres. Vertical field of view is in degrees.
 For this preview, exposure is a linear multiplier, the lens is a pinhole,
 environment brightness is relative and `seconds` sets the phase of moving
-light patterns. `render_project` uses the camera's EV100 exposure, lens,
+light patterns. `denoise` takes out the noise of few paths by averaging light over
+parts of the same surface, in PNG and EXR alike. Set it to false for the plain
+result of the paths. `render_project` uses the camera's EV100 exposure, lens,
 tone curve, focus and bloom. PNG stores straight-alpha sRGB. EXR stores
 premultiplied scene-linear half floats before the exposure and tone curve.
 
@@ -630,5 +640,5 @@ light, reflections and transmission. Materials include base color, vertex
 colors, metallic and roughness maps, normal maps, occlusion, alpha and emission.
 Lights can use temperature, soft shadows, slides and caustics. An invisible
 background still illuminates and reflects in objects. Water and fog use
-single scattering along the camera ray. Particle detail and shafts differ
+single scattering along the camera ray, also behind mirrors and glass. Particle detail and shafts differ
 from real-time rendering. AgX and Filmic use analytic approximations on CPU.

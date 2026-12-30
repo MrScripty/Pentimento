@@ -124,16 +124,7 @@ fn analytic_shadows_stop_at_lamp_and_transmit_through_glass() {
             }],
         });
         scene.materials[0].transmission = glass;
-        let mut path = LightPath {
-            reflection_pdf: 0.,
-            origin: Vec3::new(0.25, 0.25, 0.5),
-            dir: Vec3::Z,
-            random: Random(1),
-            throughput: Vec3::ONE,
-            radiance: Vec3::ZERO,
-            depth: 0,
-            alpha: 1.,
-        };
+        let mut path = LightPath::new(Vec3::new(0.25, 0.25, 0.5), Vec3::Z, Random(1));
         let hit = scene
             .visible(path.origin, path.dir, &mut path.random)
             .unwrap();

@@ -8,7 +8,7 @@
 
 use crate::asset_changes::{self, Changes};
 use bevy::ecs::change_detection::Tick;
-use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::mesh::{Indices, MeshVertexAttribute, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::{Face, PrimitiveTopology};
 use painting::{FaceSides, MeshHit, SurfaceAtlas, SurfaceHit, SurfaceMesh, SurfacePoint};
@@ -288,9 +288,8 @@ pub(crate) fn is_large(mesh: &Mesh) -> bool {
     mesh.indices().map_or(mesh.count_vertices(), Indices::len) > LARGE
 }
 
-/// Let a thread make the surface of a mesh and its layout. `None` if there is no thread.
-pub(crate) fn make(mesh: &Mesh, (width, height): (u32, u32)) -> Option<Making> {
-    // Only what the surface is made from, because this copy costs a part of a frame.
+/// A copy with only what a surface is made from.
+pub(crate) fn bare(mesh: &Mesh) -> Mesh {
     let mut copy = Mesh::new(mesh.primitive_topology(), mesh.asset_usage);
     for attribute in [Mesh::ATTRIBUTE_POSITION, Mesh::ATTRIBUTE_UV_0] {
         match mesh.attribute(attribute) {
@@ -308,6 +307,13 @@ pub(crate) fn make(mesh: &Mesh, (width, height): (u32, u32)) -> Option<Making> {
         Some(indices) => copy.insert_indices(indices.clone()),
         None => {}
     }
+    copy
+}
+
+/// Let a thread make the surface of a mesh and its layout. `None` if there is no thread.
+pub(crate) fn make(mesh: &Mesh, (width, height): (u32, u32)) -> Option<Making> {
+    // This copy costs a part of a frame.
+    let copy = bare(mesh);
     let (sender, result) = channel();
     let work = move || {
         let surface = build(&copy);
@@ -400,9 +406,39 @@ const HASH_BLOCK: usize = 1 << 20;
 
 /// Hash of a mesh's geometry, normals and UVs. It is only compared within a session.
 pub(crate) fn fingerprint(mesh: &Mesh) -> u64 {
-    fn mix(hash: u64, word: u64) -> u64 {
-        (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mut hash = mesh.primitive_topology() as u64;
+    for attribute in [
+        Mesh::ATTRIBUTE_POSITION,
+        Mesh::ATTRIBUTE_NORMAL,
+        Mesh::ATTRIBUTE_UV_0,
+    ] {
+        hash = with_attribute(hash, mesh, attribute);
     }
+    with_indices(hash, mesh)
+}
+
+pub(crate) fn with_attribute(hash: u64, mesh: &Mesh, attribute: MeshVertexAttribute) -> u64 {
+    let hash = mix(hash, 1);
+    match mesh.attribute(attribute) {
+        Some(values) => with_bytes(hash, values.get_bytes()),
+        None => hash,
+    }
+}
+
+pub(crate) fn with_indices(hash: u64, mesh: &Mesh) -> u64 {
+    match mesh.indices() {
+        Some(Indices::U16(i)) => with_bytes(mix(hash, 2), bytemuck::cast_slice(i)),
+        Some(Indices::U32(i)) => with_bytes(mix(hash, 4), bytemuck::cast_slice(i)),
+        None => hash,
+    }
+}
+
+pub(crate) fn mix(hash: u64, word: u64) -> u64 {
+    (hash.rotate_left(23) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Several threads read long lists.
+pub(crate) fn with_bytes(hash: u64, data: &[u8]) -> u64 {
     fn block(data: &[u8]) -> u64 {
         let mut hash = 0;
         let mut chunks = data.chunks_exact(8);
@@ -414,30 +450,12 @@ pub(crate) fn fingerprint(mesh: &Mesh) -> u64 {
         }
         hash
     }
-    fn bytes(hash: u64, data: &[u8]) -> u64 {
-        let hash = mix(hash, data.len() as u64);
-        if data.len() <= HASH_BLOCK {
-            return mix(hash, block(data));
-        }
-        let blocks: Vec<u64> = data.par_chunks(HASH_BLOCK).map(block).collect();
-        blocks.into_iter().fold(hash, mix)
+    let hash = mix(hash, data.len() as u64);
+    if data.len() <= HASH_BLOCK {
+        return mix(hash, block(data));
     }
-    let mut hash = mesh.primitive_topology() as u64;
-    for attribute in [
-        Mesh::ATTRIBUTE_POSITION,
-        Mesh::ATTRIBUTE_NORMAL,
-        Mesh::ATTRIBUTE_UV_0,
-    ] {
-        hash = mix(hash, 1);
-        if let Some(values) = mesh.attribute(attribute) {
-            hash = bytes(hash, values.get_bytes());
-        }
-    }
-    match mesh.indices() {
-        Some(Indices::U16(i)) => bytes(mix(hash, 2), bytemuck::cast_slice(i)),
-        Some(Indices::U32(i)) => bytes(mix(hash, 4), bytemuck::cast_slice(i)),
-        None => hash,
-    }
+    let blocks: Vec<u64> = data.par_chunks(HASH_BLOCK).map(block).collect();
+    blocks.into_iter().fold(hash, mix)
 }
 
 /// Visible sides under a material's culling, corrected for mirrored transforms.

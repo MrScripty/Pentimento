@@ -201,6 +201,30 @@ impl Controls {
             || matches!(&self.running, Some(Running::Knife { knife, .. }) if knife.point_count() > 0)
     }
 
+    /// The tool is there, but has done nothing yet.
+    pub fn is_waiting(&self) -> bool {
+        match &self.running {
+            Some(Running::Loop { .. }) => true,
+            Some(Running::Knife { knife, .. }) => knife.point_count() == 0,
+            _ => false,
+        }
+    }
+
+    /// Let a waiting tool forget what it saw of an earlier mesh.
+    pub fn look_again(&mut self, session: &Session) {
+        self.seen = None;
+        match &mut self.running {
+            Some(Running::Loop { edge, lines, .. }) => {
+                *edge = None;
+                lines.clear();
+            }
+            Some(Running::Knife { knife, .. }) if knife.point_count() == 0 => {
+                self.running = Some(knife_tool(session));
+            }
+            _ => {}
+        }
+    }
+
     /// One line about the running tool.
     pub fn describe(&self) -> Option<String> {
         Some(match self.running.as_ref()? {

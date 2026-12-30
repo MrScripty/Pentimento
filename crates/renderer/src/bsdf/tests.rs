@@ -2,6 +2,9 @@ use super::*;
 
 fn surface() -> Hit {
     Hit {
+        object: 0,
+        sheet: (0., Vec3::ZERO),
+        below: None,
         offset_normal: Vec3::ZERO,
         position: Vec3::ZERO,
         normal: Vec3::Z,
@@ -44,7 +47,7 @@ fn sampled_reflection(hit: &Hit, view: Vec3) -> (Vec3, f32) {
 }
 
 #[test]
-fn white_rough_metal_has_known_single_scattering_loss() {
+fn white_rough_metal_returns_the_known_single_scattering_loss() {
     let metal = Hit {
         metallic: 1.,
         roughness: 1.,
@@ -54,13 +57,19 @@ fn white_rough_metal_has_known_single_scattering_loss() {
     // Integrating f cos_l over the hemisphere yields 1 - ln(2).
     let l = Vec3::new(0.8, 0., 0.6);
     let expected = Vec3::splat(1. / (TAU * (1. + l.z)));
-    assert!(metal.brdf(Vec3::Z, l).abs_diff_eq(expected, 1e-6));
-    let integral = Vec3::splat(1. - 2f32.ln());
+    let half = (Vec3::Z + l).normalize();
+    let bare = Ggx::new(1.).reflection(Vec3::Z, half, 1., l.z);
+    assert!(Vec3::splat(bare).abs_diff_eq(expected, 1e-6));
+    assert!(metal.brdf(Vec3::Z, l).min_element() > bare);
+    let integral = Vec3::ONE;
     let (sampled, probability) = sampled_reflection(&metal, Vec3::Z);
     assert!(sampled.abs_diff_eq(integral, 0.005));
-    // Uniform outgoing directions on the sphere, including rejected samples.
-    assert!((probability - 0.5).abs() < 0.005);
-    assert!((metal.reflection_pdf(Vec3::Z, l) - 1. / (4. * PI)).abs() < 1e-6);
+    // Single scattering is uniform over the sphere. The missing energy
+    // (ln 2) returns on the hemisphere with cosine density.
+    let multiple = 2f32.ln();
+    assert!((probability - 0.5 * (1. + multiple)).abs() < 0.005);
+    let density = (1. - multiple) / (4. * PI) + multiple * l.z / PI;
+    assert!((metal.reflection_pdf(Vec3::Z, l) - density).abs() < 1e-4);
 }
 
 #[test]
@@ -203,4 +212,162 @@ fn a_steep_normal_map_cannot_reflect_light_below_the_face() {
     assert!(hit.continuation_origin(wrong_side).is_none());
     assert!(hit.continuation_origin(-wrong_side).is_none());
     assert!(hit.reflects(Vec3::Z));
+}
+
+fn view(facing: f32) -> Vec3 {
+    Vec3::new((1. - facing * facing).sqrt(), 0., facing)
+}
+
+/// Compare energy across a glass interface in the same optical medium.
+fn furnace(hit: &Hit, facing: f32) -> Vec3 {
+    let mut random = Random(7);
+    let count = 60_000;
+    let mut sum = Vec3::ZERO;
+    for _ in 0..count {
+        if let Some((dir, mut weight)) = hit.scatter(view(facing), &mut random) {
+            if hit.glass == 1. && hit.normal.dot(dir) < 0. {
+                weight /= hit.eta().powi(2);
+            }
+            sum += weight;
+        }
+    }
+    sum / count as f32
+}
+#[test]
+fn white_surfaces_neither_lose_nor_make_light() {
+    for facing in [0.2, 0.6, 1.] {
+        for roughness in [0.05, 0.4, 0.7, 1.] {
+            for (metallic, coat, glass, sheet) in [
+                (0., 0., 0., 0.),
+                (1., 0., 0., 0.),
+                (0.5, 0., 0., 0.),
+                (0., 1., 0., 0.),
+                (1., 1., 0., 0.),
+                (0., 0., 1., 0.),
+                (0., 0., 0., 0.6),
+            ] {
+                let mut hit = Hit {
+                    metallic,
+                    roughness,
+                    coat_roughness: 0.1,
+                    ..surface()
+                };
+                (hit.coat, hit.glass, hit.sheet) = (coat, glass, (sheet, Vec3::ONE));
+                let got = furnace(&hit, facing).x;
+                let lost = if glass > 0. && roughness > 0.3 {
+                    0.2
+                } else {
+                    0.025
+                };
+                assert!(
+                    got < 1.025 && got > 1. - lost,
+                    "facing {facing}, roughness {roughness}, metal {metallic}, coat {coat}, \
+                         glass {glass}, sheet {sheet}: {got}"
+                );
+            }
+        }
+    }
+}
+
+/// Lamps are looked up and paths are chosen by different formulas. Both have to
+/// describe the same surface.
+#[test]
+fn lamps_and_paths_agree_on_reflections() {
+    for (roughness, coat) in [(0.5, 0.), (0.8, 0.), (0.6, 1.)] {
+        let mut hit = Hit {
+            color: Vec3::new(0.9, 0.5, 0.2),
+            metallic: 1.,
+            roughness,
+            ..surface()
+        };
+        (hit.coat, hit.coat_roughness) = (coat, 0.5);
+        let view = view(0.7);
+        let mut random = Random(3);
+        let count = 400_000;
+        let (mut looked, mut chosen) = (Vec3::ZERO, Vec3::ZERO);
+        // Light from one half of the sky only, so that directions matter.
+        let sky = |d: Vec3| if d.x < -0.3 { 1. } else { 0. };
+        for _ in 0..count {
+            let d = random.cosine_hemisphere(Vec3::Z);
+            looked += hit.shine(view, d) * PI * sky(d);
+            if let Some((dir, weight)) = hit.scatter(view, &mut random) {
+                chosen += weight * sky(dir);
+            }
+        }
+        let (looked, chosen) = (looked / count as f32, chosen / count as f32);
+        assert!(
+            (looked - chosen).abs().max_element() < 0.02 && looked.x > 0.1,
+            "{roughness} {coat}: {looked} {chosen}"
+        );
+    }
+}
+
+#[test]
+fn clear_glass_reflects_as_fresnel_says() {
+    let mut hit = surface();
+    assert!((hit.glass_reflection(1.).x - 0.04).abs() < 1e-4);
+    assert!(hit.glass_reflection(0.01).x > 0.9);
+    hit.entering = false;
+    assert!((hit.glass_reflection(1.).x - 0.04).abs() < 1e-4);
+    assert_eq!(
+        hit.glass_reflection(0.5),
+        Vec3::ONE,
+        "all of it beyond the critical angle"
+    );
+}
+
+#[test]
+fn leaf_backlighting_agrees_with_transmission_events() {
+    let leaf = Hit {
+        sheet: (0.6, Vec3::new(0.1, 0.8, 0.4)),
+        roughness: 0.7,
+        ..surface()
+    };
+    let view = view(0.5);
+    let mut random = Random(123);
+    let mut direct = Vec3::ZERO;
+    let mut indirect = Vec3::ZERO;
+    let count = 50_000;
+    for _ in 0..count {
+        let dir = random.cosine_hemisphere(-leaf.normal);
+        direct += leaf.sheet_brdf(view, dir) * PI;
+        if let Some((dir, weight, sharp, body)) = leaf.scatter_event(view, &mut random)
+            && dir.z < 0.
+        {
+            assert!(!sharp && !body);
+            assert_eq!(leaf.reflection_pdf(view, dir), 0.);
+            indirect += weight;
+        }
+    }
+    assert!(direct.y > 0.4 * count as f32);
+    assert!(indirect.abs_diff_eq(direct, 0.01 * count as f32));
+}
+
+#[test]
+fn extended_lamp_density_matches_both_reflection_widths() {
+    let hit = Hit {
+        coat: 0.8,
+        coat_roughness: 0.5,
+        roughness: 0.9,
+        ..surface()
+    };
+    let view = view(0.7);
+    let mut random = Random(923);
+    let mut integrated = 0.;
+    let mut hits = 0;
+    let count = 100_000;
+    for _ in 0..count {
+        let z = random.next();
+        let (a, b) = (TAU * random.next()).sin_cos();
+        let r = (1. - z * z).sqrt();
+        let dir = Vec3::new(r * a, r * b, z);
+        if dir.x < -0.3 {
+            integrated += hit.glance_density(view, dir) * TAU;
+        }
+        if hit.glance(view, &mut random).is_some_and(|d| d.x < -0.3) {
+            hits += 1;
+        }
+    }
+    assert!(hits > count / 5);
+    assert!((integrated - hits as f32).abs() < 0.01 * count as f32);
 }

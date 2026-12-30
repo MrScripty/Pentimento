@@ -691,13 +691,10 @@ pub(crate) fn replace(
             std::fs::rename(&stage.path, path)
                 .map_err(|e| format!("Project replacement failed: {e}"))?;
         } else {
-            std::fs::hard_link(&stage.path, path).map_err(|e| match e.kind() {
+            publish_new(&stage.path, path).map_err(|e| match e.kind() {
                 std::io::ErrorKind::AlreadyExists => changed(),
                 _ => format!("Cannot create the project without replacing an existing file: {e}"),
             })?;
-            stage
-                .remove()
-                .map_err(|e| format!("Project published but temporary cleanup failed. {e}"))?;
         }
         sync_directory(parent)?;
         Ok(identity)
@@ -706,6 +703,20 @@ pub(crate) fn replace(
         let _ = stage.remove();
     }
     result
+}
+
+/// Give a finished file its final name in one step, unless something has that name.
+/// This works on memory cards and USB sticks too: FAT and exFAT have no hard links.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_new(staged: &Path, path: &Path) -> std::io::Result<()> {
+    let mut staged = tempfile::TempPath::try_from_path(staged)?;
+    // Its owner decides what happens to the file if this fails.
+    staged.disable_cleanup(true);
+    staged.persist_noclobber(path).map_err(|e| e.error)
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn publish_new(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Make a completed rename durable on filesystems with directory fsync.

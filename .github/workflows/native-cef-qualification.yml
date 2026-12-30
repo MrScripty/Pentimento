@@ -7,7 +7,7 @@ on:
       - 'crates/webview/**'
       - 'crates/frontend-cef/**'
       - 'crates/cef-helper/**'
-      - 'crates/app/src/render/cef*'
+      - 'crates/app/src/render/ui_cef.rs'
       - 'crates/app/src/embedded_ui.rs'
       - 'vite.config.ts'
       - 'ui/src/lib/bridge.ts'
@@ -25,9 +25,9 @@ concurrency:
 jobs:
   native-cef:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -103,6 +103,17 @@ jobs:
           for suite in cef-wheel cef-viewport input framebuffer-receipt depth-command; do
             grep -Eq 'test result: ok. [1-9][0-9]* passed' "$PENTIMENTO_EVIDENCE_DIR/$suite-tests.log"
           done
+      - name: Enable the verified Chromium sandbox helper
+        shell: bash
+        run: |
+          # Ubuntu 24.04 keeps ordinary programs from creating the namespaces of the
+          # sandbox. Chromium then needs its helper to belong to root. Check the
+          # contents once only root can change them. The sandbox itself stays on.
+          runtime="$(node scripts/cef-runtime.mjs target/debug Cargo.lock)"
+          sudo -n chown root:root -- "$runtime/chrome-sandbox"
+          node scripts/cef-runtime.mjs target/debug Cargo.lock
+          sudo -n chmod 4755 -- "$runtime/chrome-sandbox"
+          stat -c '%n uid=%u gid=%g mode=%a' -- "$runtime/chrome-sandbox" | tee "$PENTIMENTO_EVIDENCE_DIR/sandbox-helper.log"
       - name: Exercise actual native input, panels, painting and sculpting
         shell: bash
         run: |

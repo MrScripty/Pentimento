@@ -52,12 +52,89 @@ pub enum AlphaMode {
     Blend,
 }
 
+/// Subsurface diffusion and thin-sheet transmission. Uniform values are straight.
+/// Texture colors and distances are weighted by their corresponding amount so that
+/// linear filtering preserves them at the edge of a painted region.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Body {
+    /// Multiplies dielectric reflectance before squaring for F0.
+    pub reflections: f32,
+    pub scatter: f32,
+    /// Per-channel scattering distances in metres.
+    pub reach: [f32; 3],
+    /// Fraction of scattering directed through the surface.
+    pub glow: f32,
+    pub through: f32,
+    pub far_color: [f32; 3],
+    /// Overrides reflections, scatter, scatter * glow and through.
+    pub amounts_texture: Option<usize>,
+    /// RGB stores scatter * reach divided by the supplied distance in metres.
+    pub reach_texture: Option<(usize, f32)>,
+    /// RGB stores through * far_color.
+    pub far_color_texture: Option<usize>,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self {
+            reflections: 1.,
+            scatter: 0.,
+            reach: [0.; 3],
+            glow: 0.,
+            through: 0.,
+            far_color: [0.; 3],
+            amounts_texture: None,
+            reach_texture: None,
+            far_color_texture: None,
+        }
+    }
+}
+
+impl Body {
+    /// Recover straight values from a paint compositor or filtered texels.
+    pub fn from_premultiplied(
+        [reflections, scatter, glow, through]: [f32; 4],
+        reach: Vec3,
+        far_color: Vec3,
+    ) -> Self {
+        Self {
+            reflections,
+            scatter,
+            reach: (reach / scatter.max(1e-3)).to_array(),
+            glow: (glow / scatter.max(1e-3)).min(1.),
+            through,
+            far_color: (far_color / through.max(1e-3)).min(Vec3::ONE).to_array(),
+            ..Default::default()
+        }
+    }
+
+    /// Resolve painted maps with a raw data sampler. Without UVs use uniform values.
+    pub fn sample(self, data: impl Fn(Option<usize>) -> Option<Vec4>) -> Self {
+        let Some(amounts) = data(self.amounts_texture) else {
+            return self;
+        };
+        let reach = self
+            .reach_texture
+            .and_then(|(id, scale)| data(Some(id)).map(|pixel| pixel.truncate() * scale));
+        let far_color = data(self.far_color_texture).map(Vec4::truncate);
+        Self::from_premultiplied(
+            amounts.to_array(),
+            reach.unwrap_or(Vec3::ZERO),
+            far_color.unwrap_or(Vec3::ZERO),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Material {
     pub base_color: [f32; 4],
     pub emission: [f32; 3],
+    /// Zero compensates for camera exposure. One uses physical scene radiance.
+    pub emissive_exposure_weight: f32,
     pub dielectric_f0: [f32; 3],
+    pub body: Body,
     pub metallic: f32,
     pub roughness: f32,
     pub transmission: f32,
@@ -89,7 +166,9 @@ impl Default for Material {
         Self {
             base_color: [1.; 4],
             emission: [0.; 3],
+            emissive_exposure_weight: 1.,
             dielectric_f0: [0.04; 3],
+            body: Body::default(),
             metallic: 0.,
             roughness: 0.5,
             transmission: 0.,
@@ -154,6 +233,11 @@ impl Scene {
             let weights = [
                 mask,
                 m.base_color[3],
+                m.emissive_exposure_weight,
+                m.body.reflections,
+                m.body.scatter,
+                m.body.glow,
+                m.body.through,
                 m.metallic,
                 m.roughness,
                 m.transmission,
@@ -166,41 +250,49 @@ impl Scene {
             if !m.uv_transform.is_finite()
                 || !m.ior.is_finite()
                 || m.ior < 1.
-                || !m.base_color.into_iter().chain(m.emission).all(nonnegative)
+                || !m
+                    .base_color
+                    .into_iter()
+                    .chain(m.emission)
+                    .all(f32::is_finite)
+                || !m.body.reach.into_iter().all(nonnegative)
+                || m.body
+                    .reach_texture
+                    .is_some_and(|(_, scale)| !nonnegative(scale))
+                || (m.body.amounts_texture.is_none()
+                    && (m.body.reach_texture.is_some() || m.body.far_color_texture.is_some()))
                 || !weights
                     .into_iter()
                     .chain(m.dielectric_f0)
+                    .chain(m.body.far_color)
                     .all(|w| (0.0..=1.).contains(&w))
             {
                 return Err(format!(
                     "Invalid color, weight, UV transform or IOR in material {i}"
                 ));
             }
-            if [
-                m.base_texture,
+            let maps = [
                 m.normal_texture,
                 m.surface_texture,
                 m.occlusion_texture,
-                m.emission_texture,
                 m.reflectance_texture,
                 m.finish_texture,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|id| id >= self.textures.len())
+                m.body.amounts_texture,
+                m.body.reach_texture.map(|(index, _)| index),
+                m.body.far_color_texture,
+            ];
+            if maps
+                .into_iter()
+                .chain([m.base_texture, m.emission_texture])
+                .flatten()
+                .any(|id| id >= self.textures.len())
             {
                 return Err(format!("Missing texture in material {i}"));
             }
-            if [
-                m.normal_texture,
-                m.surface_texture,
-                m.occlusion_texture,
-                m.finish_texture,
-                m.reflectance_texture,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|id| !self.textures[id].acescg.is_empty())
+            if maps
+                .into_iter()
+                .flatten()
+                .any(|id| !self.textures[id].acescg.is_empty())
             {
                 return Err(format!(
                     "Material {i} uses an ACEScg color texture as a data map"
@@ -284,11 +376,33 @@ pub trait Lighting: Send + Sync {
     }
     fn light_count(&self) -> usize;
     fn sample(&self, index: usize, at: Vec3, jitter: Vec2) -> Option<LightSample>;
+    /// True for lamps that can be hit along a sampled direction.
+    fn is_extended(&self, _index: usize) -> bool {
+        false
+    }
+    fn along(&self, _index: usize, _at: Vec3, _dir: Vec3) -> Option<LightSample> {
+        None
+    }
+    /// Probability density per unit solid angle for an extended light sample.
+    fn density(&self, _index: usize, _at: Vec3, _sample: &LightSample) -> f32 {
+        0.
+    }
     fn environment(&self, dir: Vec3, primary: bool, jitter: Vec2) -> Vec3;
     /// Return RGB transmittance and additive in-scattered radiance, in that order.
     fn through_medium(&self, dir: Vec3, distance: f32) -> (Vec3, Vec3);
+    fn medium_segment(&self, dir: Vec3, _before: f32, distance: f32) -> (Vec3, Vec3) {
+        self.through_medium(dir, distance)
+    }
+    /// Premultiplied scene radiance and alpha on the camera segment.
+    fn canvas(&self, _origin: Vec3, _dir: Vec3, _distance: f32) -> Vec4 {
+        Vec4::ZERO
+    }
     /// Scene-white radiance scale for unlit surfaces and MaterialX emission.
     fn unit(&self) -> f32;
+    /// Scene radiance giving unit output after exposure.
+    fn exposure_unit(&self) -> f32 {
+        self.unit()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -504,6 +618,28 @@ mod tests {
         scene.textures[0].height = 1;
         scene.validate().unwrap();
         scene.materials[0].roughness = f32::NAN;
+        assert!(scene.validate().is_err());
+    }
+
+    #[test]
+    fn body_data_rejects_missing_or_color_maps_and_invalid_distances() {
+        let mut scene = triangle();
+        scene.materials[0].body.amounts_texture = Some(0);
+        assert!(scene.validate().is_err());
+        scene.textures.push(Texture {
+            width: 1,
+            height: 1,
+            acescg: vec![[1.; 4]],
+            ..Default::default()
+        });
+        assert!(scene.validate().is_err());
+        scene.textures[0].acescg.clear();
+        scene.textures[0].rgba = vec![128, 255, 0, 0];
+        scene.materials[0].body.reach_texture = Some((0, f32::NAN));
+        assert!(scene.validate().is_err());
+        scene.materials[0].body.reach_texture = Some((0, 0.25));
+        scene.validate().unwrap();
+        scene.materials[0].body.amounts_texture = None;
         assert!(scene.validate().is_err());
     }
 

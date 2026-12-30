@@ -8,6 +8,7 @@ fn sample(graph: &MaterialX, u: f32) -> Hit {
 
 fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) -> Hit {
     let object = Geometry {
+        index: 0,
         id: 0,
         materialx: None,
         material: 0,

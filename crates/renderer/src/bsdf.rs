@@ -1,9 +1,12 @@
 //! Surface scattering shared by analytic lights and path continuation.
 //! All directions point away from the intersection. A continuation samples
 //! one term of the BSDF, so its weight uses that term's own density.
-use super::{Hit, PI, Random, TAU, Vec3};
+use super::{Hit, PI, Random, TAU, Vec2, Vec3};
+mod lobes;
 
 const COAT_F0: Vec3 = Vec3::splat(0.04);
+const SHARP_LIMIT: f32 = 0.2;
+const POINT_WIDTH: f32 = 0.089;
 
 fn fresnel(f0: Vec3, cosine: f32) -> Vec3 {
     f0.lerp(Vec3::ONE, (1. - cosine.clamp(0., 1.)).powi(5))
@@ -46,10 +49,9 @@ impl Ggx {
     // Dupuy & Benyoub (2023), Sampling Visible GGX Normals with Spherical Caps.
     // Stretch the view towards the normal, sample the visible spherical cap
     // in that frame, then transform its half vector back to world space.
-    fn visible_normal(&self, normal: Vec3, view: Vec3, nv: f32, random: &mut Random) -> Vec3 {
+    fn visible_normal(&self, normal: Vec3, view: Vec3, nv: f32, u: Vec2) -> Vec3 {
         let tangent = (view - normal * nv) * self.alpha;
         let length = (tangent.length_squared() + nv * nv).sqrt();
-        let u = random.pair();
         let z = 1. - u.x * (1. + nv / length);
         let radius = (1. - z * z).max(0.).sqrt();
         let (x, y) = normal.any_orthonormal_pair();
@@ -108,27 +110,51 @@ impl Hit {
         self.dielectric_f0.lerp(Vec3::ONE, edge)
     }
 
-    fn coat_pass(&self, cosine: f32) -> f32 {
-        1. - self.coat * fresnel(COAT_F0, cosine).x
+    /// Approximate the light between facets as diffuse, using the missing
+    /// energy at both ends. A transmitted leaf shares the same energy budget.
+    pub(super) fn body_brdf(&self, view: Vec3, incoming: Vec3) -> Vec3 {
+        self.matte(view, incoming, false) * (1. - self.sheet.0)
     }
 
-    fn specular_probability(&self, nv: f32) -> f32 {
-        // Retain support for grazing reflections even on a dark material.
-        fresnel(self.dielectric_f0, nv)
-            .max_element()
-            .clamp(0.05, 0.95)
+    pub(super) fn sheet_brdf(&self, view: Vec3, incoming: Vec3) -> Vec3 {
+        self.matte(view, incoming, true) * self.sheet.0
     }
 
-    fn diffuse(&self, nv: f32, nl: f32, vh: f32) -> Vec3 {
-        // Tint the grazing retroreflection without adding another energy source.
-        let fibers = self.sheen * (1. - vh).powi(5);
+    fn matte(&self, view: Vec3, incoming: Vec3, sheet: bool) -> Vec3 {
+        let nv = self.normal.dot(view);
+        let nl = self.normal.dot(incoming);
+        let opaque = (1. - self.glass) * (1. - self.metallic);
+        if nv <= 0. || (!sheet && nl <= 0.) || opaque == 0. {
+            return Vec3::ZERO;
+        }
+        self.matte_energy(self.budget(nv), self.budget(nl.abs()))
+            * self.matte_color(nv, nl.abs(), sheet)
+            * (opaque / PI)
+    }
+
+    fn matte_color(&self, nv: f32, nl: f32, sheet: bool) -> Vec3 {
+        if sheet {
+            return self.sheet.1;
+        }
+        let fibers = self.sheen * (1. - nv).powi(2) * (1. - nl).powi(2);
         self.color.lerp(self.color.sqrt(), fibers)
-            * (Vec3::ONE - fresnel(self.dielectric_f0, nv))
-            * (Vec3::ONE - fresnel(self.dielectric_f0, nl))
     }
 
     /// Reflection per steradian. The lamp integrator applies the cosine.
     pub(super) fn brdf(&self, view: Vec3, incoming: Vec3) -> Vec3 {
+        self.body_brdf(view, incoming) + self.shine(view, incoming)
+    }
+
+    /// Match the viewport's minimum highlight width for zero-area lamps.
+    pub(super) fn point_brdf(&self, view: Vec3, incoming: Vec3) -> Vec3 {
+        self.body_brdf(view, incoming) + self.glossy(view, incoming, POINT_WIDTH)
+    }
+
+    pub(super) fn shine(&self, view: Vec3, incoming: Vec3) -> Vec3 {
+        self.glossy(view, incoming, 0.)
+    }
+
+    fn glossy(&self, view: Vec3, incoming: Vec3, minimum: f32) -> Vec3 {
         let nv = self.normal.dot(view);
         let nl = self.normal.dot(incoming);
         if nv <= 0. || nl <= 0. {
@@ -143,18 +169,51 @@ impl Hit {
             dielectric = dielectric.lerp(self.glass_reflection(vh), self.glass);
         }
         let specular = dielectric.lerp(fresnel(self.color, vh), self.metallic);
-        let glossy = Ggx::new(self.roughness).reflection(self.normal, half, nv, nl);
-        let matte = (1. - self.metallic) * (1. - self.glass) / PI;
-        let base = specular * glossy + self.diffuse(nv, nl, vh) * matte;
-        if self.coat == 0. {
-            return base;
+        let highlight =
+            |width: f32| Ggx::new(width.max(minimum)).reflection(self.normal, half, nv, nl);
+        let (v, l) = (self.budget(nv), self.budget(nl));
+        let mut out = specular * (highlight(self.roughness) * v.pass * l.pass);
+        if self.metallic > 0. {
+            out += self.metal_energy(v, l) * (self.metallic / PI);
         }
-        let varnish = Ggx::new(self.coat_roughness).reflection(self.normal, half, nv, nl);
-        base * self.coat_pass(nv) * self.coat_pass(nl) + self.coat * fresnel(COAT_F0, vh) * varnish
+        if self.coat > 0. {
+            out += self.coat * fresnel(COAT_F0, vh) * highlight(self.coat_roughness);
+        }
+        out
     }
 
-    /// Marginal probability density per steradian of sampling this reflection
-    /// by any lobe. Mesh lights do not directly sample refractive paths.
+    /// Sample just the two visible-normal distributions for an extended lamp.
+    /// The ordinary lamp sample covers the diffuse multiple-scattering tail.
+    pub(super) fn glance(&self, view: Vec3, random: &mut Random) -> Option<Vec3> {
+        let nv = self.normal.dot(view);
+        if nv <= 0. {
+            return None;
+        }
+        let width = if random.next() < self.budget(nv).coat_share(self) {
+            self.coat_roughness
+        } else {
+            self.roughness
+        };
+        let half = Ggx::new(width).visible_normal(self.normal, view, nv, random.pair());
+        let dir = (-view).reflect(half);
+        (dir.dot(self.normal) > 0.).then_some(dir)
+    }
+
+    pub(super) fn glance_density(&self, view: Vec3, incoming: Vec3) -> f32 {
+        let nv = self.normal.dot(view);
+        if nv <= 0. || self.normal.dot(incoming) <= 0. {
+            return 0.;
+        }
+        let Some(half) = (view + incoming).try_normalize() else {
+            return 0.;
+        };
+        let coat = self.budget(nv).coat_share(self);
+        (1. - coat) * Ggx::new(self.roughness).density(self.normal, half, nv)
+            + coat * Ggx::new(self.coat_roughness).density(self.normal, half, nv)
+    }
+
+    /// Marginal probability density of the reflection events in scatter_event.
+    /// Refracted rays and transmission through leaves are on the other side.
     pub(super) fn reflection_pdf(&self, view: Vec3, incoming: Vec3) -> f32 {
         let nv = self.normal.dot(view);
         let nl = self.normal.dot(incoming);
@@ -164,80 +223,96 @@ impl Hit {
         let Some(half) = (view + incoming).try_normalize() else {
             return 0.;
         };
-        let specular = self.specular_probability(nv);
+        let v = self.budget(nv);
         let opaque = (1. - self.metallic) * (1. - self.glass);
-        let mut glossy = self.metallic + opaque * specular;
+        let diffuse = opaque * (1. - v.specular(false)) * (1. - self.sheet.0)
+            + self.metallic * (1. - v.specular(true));
+        let mut glossy = self.metallic * v.specular(true) + opaque * v.specular(false);
         if self.glass > 0. {
             let vh = view.dot(half).clamp(0., 1.);
             let reflect = self.glass_reflection(vh).element_sum() / 3.;
             glossy += (1. - self.metallic) * self.glass * reflect;
         }
-        let base = opaque * (1. - specular) * nl / PI
-            + glossy * Ggx::new(self.roughness).density(self.normal, half, nv);
-        let pass = self.coat_pass(nv);
-        pass * base + (1. - pass) * Ggx::new(self.coat_roughness).density(self.normal, half, nv)
+        let base =
+            diffuse * nl / PI + glossy * Ggx::new(self.roughness).density(self.normal, half, nv);
+        v.pass * base + (1. - v.pass) * Ggx::new(self.coat_roughness).density(self.normal, half, nv)
     }
 
-    /// Sample the next direction and its BSDF times cosine divided by density.
-    /// A facet directing light into the wrong hemisphere contributes zero.
     pub(super) fn scatter(&self, view: Vec3, random: &mut Random) -> Option<(Vec3, Vec3)> {
+        self.scatter_event(view, random).map(|(d, w, _, _)| (d, w))
+    }
+
+    /// Direction, BSDF times cosine divided by density, sharp interaction,
+    /// and whether a diffuse bounce can move to a subsurface entry point.
+    pub(super) fn scatter_event(
+        &self,
+        view: Vec3,
+        random: &mut Random,
+    ) -> Option<(Vec3, Vec3, bool, bool)> {
         let nv = self.normal.dot(view);
         if nv <= 0. {
             return None;
         }
-        // Sample the outer interface with its Fresnel probability. Going
-        // through it cancels the view-side attenuation of all base lobes.
-        let coat = 1. - self.coat_pass(nv);
+        let v = self.budget(nv);
+        let coat = 1. - v.pass;
         if random.next() < coat {
             let lobe = Ggx::new(self.coat_roughness);
-            let half = lobe.visible_normal(self.normal, view, nv, random);
+            let half = lobe.visible_normal(self.normal, view, nv, random.pair());
             let dir = (-view).reflect(half);
             let nl = self.normal.dot(dir);
             if nl <= 0. {
                 return None;
             }
             let weight = self.coat * fresnel(COAT_F0, view.dot(half)) / coat;
-            return Some((dir, weight * lobe.visibility(nv, nl)));
+            return Some((
+                dir,
+                weight * lobe.visibility(nv, nl),
+                lobe.alpha < SHARP_LIMIT,
+                false,
+            ));
         }
 
-        // Metal and glass are material mixing weights. Choosing them in
-        // proportion to those weights cancels their factors in the estimator.
         let metal = random.next() < self.metallic;
         let glass = !metal && random.next() < self.glass;
-        // An index-matched interface has no visible facets. Applying a
-        // masking term to its straight-through path would darken it.
         if glass && self.ior == 1. && self.dielectric_f0 == Vec3::ZERO {
-            return Some((-view, self.tint() * self.coat_pass(nv)));
+            return Some((-view, self.tint(), true, false));
         }
-        let mut specular = 1.;
-        if !metal && !glass {
-            specular = self.specular_probability(nv);
-            if random.next() >= specular {
-                let dir = random.cosine_hemisphere(self.normal);
-                let nl = self.normal.dot(dir);
-                let vh = view.dot((view + dir).normalize_or_zero()).clamp(0., 1.);
-                let weight = self.diffuse(nv, nl, vh) / (1. - specular);
-                return Some((dir, weight * self.coat_pass(nl)));
-            }
+        let specular = if glass { 1. } else { v.specular(metal) };
+        if !glass && random.next() >= specular {
+            let sheet = !metal && self.sheet.0 > 0. && random.next() < self.sheet.0;
+            let dir = random.cosine_hemisphere(if sheet { -self.normal } else { self.normal });
+            let nl = self.normal.dot(dir).abs();
+            let l = self.budget(nl);
+            let weight = if metal {
+                self.metal_energy(v, l)
+            } else {
+                self.matte_energy(v, l) * self.matte_color(nv, nl, sheet)
+            };
+            return Some((
+                dir,
+                weight / (v.pass * (1. - specular)),
+                false,
+                !metal && !sheet,
+            ));
         }
 
         let lobe = Ggx::new(self.roughness);
-        let half = lobe.visible_normal(self.normal, view, nv, random);
+        let half = lobe.visible_normal(self.normal, view, nv, random.pair());
         let vh = view.dot(half).clamp(0., 1.);
         let weight = if glass {
             let reflection = self.glass_reflection(vh);
             let probability = reflection.element_sum() / 3.;
             if random.next() >= probability {
-                // Radiance changes by eta² on crossing an interface.
                 let eta = self.eta();
                 let dir = (-view).refract(half, eta).try_normalize()?;
-                let nl = -self.normal.dot(dir);
-                if nl <= 0. {
+                if self.normal.dot(dir) >= 0. {
                     return None;
                 }
+                // As in the project tracer, unresolved refraction between
+                // facets continues through the glass. Radiance changes by η².
                 let weight =
                     self.tint() * eta.powi(2) * (Vec3::ONE - reflection) / (1. - probability);
-                return Some((dir, weight * self.coat_pass(nl) * lobe.visibility(nv, nl)));
+                return Some((dir, weight, true, false));
             }
             reflection / probability
         } else {
@@ -253,7 +328,12 @@ impl Hit {
         if nl <= 0. {
             return None;
         }
-        Some((dir, weight * self.coat_pass(nl) * lobe.visibility(nv, nl)))
+        Some((
+            dir,
+            weight * self.budget(nl).pass * lobe.visibility(nv, nl),
+            lobe.alpha < SHARP_LIMIT,
+            false,
+        ))
     }
 }
 

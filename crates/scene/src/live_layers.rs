@@ -34,12 +34,14 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use web_time::{Duration, Instant};
 
+use crate::animation::Animation;
 use crate::lighting::SunLight;
 use crate::live_gpu::Card;
 use crate::live_pictures::LivePictures;
 use crate::live_show::{Backdrop, Changes, Drawing, Layers, Prepared, Shown};
 use crate::mesh_paint_mode::PaintableMesh;
 use crate::mesh_painting_system::MeshPaintingResource;
+use crate::rest_shape::{self, RestShape};
 use crate::surface_cache::SurfaceCache;
 
 /// Objects whose measurements are kept. Each can take some hundred megabytes.
@@ -67,7 +69,7 @@ struct Key {
     /// The set of layers, which is replaced when a texture is resized.
     loaded: u64,
     size: (u32, u32),
-    /// Contents of the mesh.
+    /// Contents of the mesh as it is at rest.
     shape: u64,
     /// Lengths of the object's axes.
     scale: [f32; 3],
@@ -175,6 +177,42 @@ struct Followed {
     late: VecDeque<Region>,
 }
 
+/// Contents of an object's mesh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shape {
+    /// As it is seen, which relief follows.
+    shown: u64,
+    /// As it is at rest. Layers are worked out on that, so no pose changes them.
+    rest: u64,
+    /// The last change of the animation, if there is one.
+    animated: Option<Tick>,
+}
+
+/// Finds the contents of a mesh, given those that were known before.
+type ShapeOf<'a> = dyn FnMut(&Stance, Option<Shape>) -> Option<Shape> + 'a;
+
+impl Shape {
+    fn of(stance: &Stance, shown: u64, meshes: &Assets<Mesh>, known: Option<Self>) -> Self {
+        let Some(animation) = &stance.animation else {
+            return Self {
+                shown,
+                rest: shown,
+                animated: None,
+            };
+        };
+        let animated = Some(animation.last_changed());
+        if let Some(known) = known.filter(|k| (k.shown, k.animated) == (shown, animated)) {
+            return known;
+        }
+        let mesh = meshes.get(stance.mesh);
+        Self {
+            shown,
+            rest: mesh.map_or(shown, |mesh| rest_shape::contents(animation, mesh)),
+            animated,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Object {
     /// The surface and everything learned about it, while it is kept.
@@ -182,7 +220,7 @@ struct Object {
     used: u64,
     /// The set of layers that was looked at last, and the contents of the mesh.
     loaded: u64,
-    shape: Option<u64>,
+    shape: Option<Shape>,
     /// Layers wait for the end of a sculpting session.
     sculpted: bool,
     layers: HashMap<u32, Layer>,
@@ -196,6 +234,8 @@ enum Source {
     Atlas(Arc<SurfaceAtlas>),
     /// Building the surface of a large mesh takes too long for the main thread.
     Mesh(Box<Mesh>),
+    /// The object is posed, and nothing else needs the surface that it has at rest.
+    Rest(Box<RestShape>),
 }
 
 struct Made {
@@ -212,6 +252,8 @@ struct Job {
     object: u32,
     layer: u32,
     mesh: AssetId<Mesh>,
+    /// Contents of that mesh as the object was seen then.
+    shown: u64,
     key: Key,
     prints: Prints,
     /// Only confirms what shows already, so anything else goes first.
@@ -276,15 +318,33 @@ impl Progress {
 
 type Told = (u32, u32, LiveLayer, u32, bool);
 
+/// What a stance is taken from.
+type Standing = (
+    Entity,
+    &'static PaintableMesh,
+    &'static Mesh3d,
+    &'static GlobalTransform,
+    Option<&'static ViewVisibility>,
+    Option<Ref<'static, Animation>>,
+);
+
 /// How an object stands in the scene, as far as patterns care.
-struct Stance {
+struct Stance<'a> {
     mesh: AssetId<Mesh>,
+    animation: Option<Ref<'a, Animation>>,
     placement: Placement,
     /// The mesh asset is still the one from before sculpting, whose texture layout
     /// may have been replaced. Layers wait for the end of the session.
     sculpted: bool,
     /// Some view shows it.
     seen: bool,
+}
+
+impl Stance<'_> {
+    /// What the shape at rest is made from, if the mesh shows a pose.
+    fn rest_shape(&self, meshes: &Assets<Mesh>) -> Option<RestShape> {
+        RestShape::of(self.animation.as_deref(), meshes.get(self.mesh)?)
+    }
 }
 
 impl LiveLayers {
@@ -321,7 +381,7 @@ impl LiveLayers {
         painting: &MeshPaintingResource,
         stances: &HashMap<u32, Stance>,
         sun: Vec3,
-        shape_of: Option<&mut dyn FnMut(AssetId<Mesh>) -> Option<u64>>,
+        shape_of: Option<&mut ShapeOf>,
     ) {
         self.objects.retain(|id, _| {
             let layers = painting.uv_layers(*id);
@@ -334,7 +394,7 @@ impl LiveLayers {
             };
             let object = self.objects.entry(*id).or_default();
             if let Some(shape_of) = shape_of.as_mut() {
-                object.shape = shape_of(stance.mesh);
+                object.shape = shape_of(stance, object.shape);
             }
             object.look(layers, stance, sun);
         }
@@ -346,7 +406,9 @@ impl LiveLayers {
         painting: &mut MeshPaintingResource,
         cache: &mut SurfaceCache,
         textures: &mut Shown,
+        tick: Tick,
     ) {
+        let compared = self.knows_shapes(tick);
         let mut waiting = self.objects.values().flat_map(|o| o.layers.values());
         if self.job.as_ref().is_some_and(|job| job.confirms) && waiting.any(Layer::is_late) {
             self.job = None;
@@ -395,7 +457,7 @@ impl LiveLayers {
         let mut job = self.job.take().expect("checked above");
         let made = job.made.take().expect("checked above");
         if let Some((surface, atlas)) = made.built {
-            cache.adopt(job.mesh, job.key.shape, surface, atlas);
+            cache.adopt(job.mesh, job.shown, surface, atlas);
         }
         let Some(object) = self.objects.get_mut(&job.object) else {
             return;
@@ -413,14 +475,18 @@ impl LiveLayers {
             // An old mask must not come back under the brush for a moment.
             k.loaded == job.key.loaded && k.size == job.key.size && k.mask == job.key.mask
         });
+        // A pose gives relief other normals than those that the textures were drawn for.
+        let same_pose = object.shape.is_some_and(|shape| {
+            shape.shown == job.shown && (compared || shape.animated.is_none())
+        });
         let laid = match (made.planes, made.prepared) {
             (Some(planes), prepared) if fits => {
                 let kept = planes.kept;
                 let place = (job.object, job.layer);
                 let shown = match prepared {
                     // Sculpting only learns of new heights from the marks of tiles.
-                    Some(prepared) if !object.sculpted => {
-                        let shape = job.key.shape;
+                    Some(prepared) if !object.sculpted && same_pose => {
+                        let shape = job.shown;
                         textures.exchange(painting, place, planes, prepared, shape, &self.spare)
                     }
                     _ => Err(planes),
@@ -520,11 +586,13 @@ impl LiveLayers {
         };
         let layer = &object.layers[&layer_id];
         let key = layer.now.clone().expect("looked at before");
+        let shown = object.shape.expect("looked at before").shown;
         let known = object.surface.as_ref().filter(|(shape, inputs)| {
             *shape == key.shape && inputs.texels().dimensions() == key.size
         });
         let source = match known {
             Some((_, inputs)) => Source::Known(inputs.clone()),
+            None if let Some(rest) = stance.rest_shape(meshes) => Source::Rest(Box::new(rest)),
             None => match cache.known_atlas(meshes, stance.mesh, key.size) {
                 Some(atlas) => Source::Atlas(atlas),
                 None => match meshes.get(stance.mesh) {
@@ -570,7 +638,7 @@ impl LiveLayers {
         let (placement, size) = (stance.placement, key.size);
         let known = object.backdrop.as_ref();
         let mesh = meshes.get(stance.mesh);
-        object.backdrop = textures.backdrop(id, key.shape, size, known, mesh);
+        object.backdrop = textures.backdrop(id, shown, size, known, mesh);
         let lent = Arc::new(Layers::lend(layers, layer_id));
         let drawing = object.backdrop.clone().map(|backdrop| Drawing {
             layer: layer_id,
@@ -611,6 +679,11 @@ impl LiveLayers {
                     let inputs = SurfaceInputs::of_atlas(&atlas, placement);
                     made.built = Some((surface, atlas));
                     Some(inputs)
+                }),
+                Source::Rest(shape) => shape.mesh().ok().and_then(|mesh| {
+                    let surface = crate::surface_cache::build(&mesh)?;
+                    let atlas = SurfaceAtlas::new(surface, size.0, size.1)?;
+                    Some(SurfaceInputs::of_atlas(&atlas, placement))
                 }),
             };
             if let Some(inputs) = &inputs {
@@ -655,6 +728,7 @@ impl LiveLayers {
                     object: id,
                     layer: layer_id,
                     mesh: stance.mesh,
+                    shown,
                     key,
                     prints,
                     confirms,
@@ -879,7 +953,7 @@ impl Object {
                 },
                 loaded: layers.loaded(),
                 size: (document.width, document.height),
-                shape,
+                shape: shape.rest,
                 scale: [linear.x_axis, linear.y_axis, linear.z_axis].map(Vec3::length),
                 place: program.uses_place().then_some(place),
                 sun: program.uses_sun().then_some(sun),
@@ -968,13 +1042,7 @@ pub(crate) fn update_live_layers(
     meshes: Res<Assets<Mesh>>,
     time: Res<Time>,
     mode: Option<Res<crate::PaintMode>>,
-    objects: Query<(
-        Entity,
-        &PaintableMesh,
-        &Mesh3d,
-        &GlobalTransform,
-        Option<&ViewVisibility>,
-    )>,
+    objects: Query<Standing>,
     suns: Query<&GlobalTransform, With<SunLight>>,
     #[cfg(feature = "sculpting")] sculpt: Option<Res<crate::sculpt_mode::SculptState>>,
     mut textures: Shown,
@@ -988,7 +1056,7 @@ pub(crate) fn update_live_layers(
     let painting = painting.bypass_change_detection();
     let mut stances = HashMap::new();
     let mut selected = None;
-    for (entity, paintable, mesh, transform, seen) in &objects {
+    for (entity, paintable, mesh, transform, seen, animation) in &objects {
         let id = paintable.mesh_id;
         if mode.as_ref().and_then(|m| m.direct_target) == Some(entity) {
             selected = Some(id);
@@ -1008,6 +1076,7 @@ pub(crate) fn update_live_layers(
             id,
             Stance {
                 mesh: mesh.0.id(),
+                animation,
                 placement,
                 sculpted: sculpted == Some(entity),
                 seen: seen.is_some_and(|seen| seen.get()),
@@ -1032,11 +1101,13 @@ pub(crate) fn update_live_layers(
         live.compared = Some((tick, now));
     }
     let sun = stances.values().next().map_or(Vec3::Y, |s| s.placement.sun);
-    let mut shape_of = |mesh| cache.contents(&meshes, mesh);
-    let shape_of: &mut dyn FnMut(AssetId<Mesh>) -> Option<u64> = &mut shape_of;
-    live.look(painting, &stances, sun, compare.then_some(shape_of));
+    let mut shape_of = |stance: &Stance, known| {
+        let shown = cache.contents(&meshes, stance.mesh)?;
+        Some(Shape::of(stance, shown, &meshes, known))
+    };
+    live.look(painting, &stances, sun, compare.then_some(&mut shape_of));
     live.follow(painting);
-    live.receive(painting, &mut cache, &mut textures);
+    live.receive(painting, &mut cache, &mut textures, tick);
     if mode.is_some_and(|mode| mode.direct_target.is_some()) {
         // The first use on a computer compiles shaders for seconds; begin before a
         // layer waits for them.
@@ -1286,6 +1357,7 @@ mod tests {
             painting.uv_layers.insert(id, layers);
             let stance = Stance {
                 mesh: AssetId::default(),
+                animation: None,
                 placement: Placement::default(),
                 sculpted: false,
                 seen,
@@ -1293,7 +1365,13 @@ mod tests {
             stances.insert(id, stance);
         }
         let mut live = LiveLayers::default();
-        let mut shape = |_| Some(1);
+        let mut shape = |_: &Stance, _| {
+            Some(Shape {
+                shown: 1,
+                rest: 1,
+                animated: None,
+            })
+        };
         live.look(&painting, &stances, Vec3::Y, Some(&mut shape));
         let mut order = Vec::new();
         while let Some(((id, layer), false)) = live.next(&painting, &stances, Some(3)) {

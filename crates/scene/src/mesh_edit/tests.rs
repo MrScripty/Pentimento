@@ -509,6 +509,28 @@ fn loop_cut_follows_the_pointer_and_the_knife_waits_for_enter() {
 }
 
 #[test]
+fn reading_the_project_leaves_a_waiting_tool_alone() {
+    let mut editor = Editor::cube();
+    editor.front_face();
+    editor.command(ModelingCommand::Run(EXTRUDE));
+    let read = |editor: &mut Editor| crate::project_revision(editor.app.world_mut()).unwrap();
+    editor.press(&[KeyCode::ControlLeft, KeyCode::KeyR]);
+    let before = read(&mut editor);
+    let running = &editor.state().controls.running;
+    assert!(matches!(running, Some(control::Running::Loop { .. })));
+    assert_eq!(read(&mut editor), before);
+    let [_, _, faces] = editor.counts();
+    editor.point(Vec3::new(0.5, 0.05, 0.5));
+    editor.button(true);
+    editor.button(false);
+    assert!(editor.counts()[2] > faces, "{:?}", editor.errors());
+    editor.press(&[KeyCode::KeyK]);
+    assert_ne!(read(&mut editor), before);
+    let running = &editor.state().controls.running;
+    assert!(matches!(running, Some(control::Running::Knife { .. })));
+}
+
+#[test]
 fn menus_wait_for_a_letter() {
     let mut editor = Editor::cube();
     editor.press(&[KeyCode::KeyX]);

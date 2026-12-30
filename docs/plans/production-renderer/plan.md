@@ -2,7 +2,9 @@
 
 **Status** In progress · **Phase** Headless and native project rendering · **Acceptance** partial
 
-**Next slice** Reconcile the renderer with the path tracer on `main` and prove compatibility before expanding MaterialX. See [integration risks and acceptance checks](issues.md) and the [rendering guide](../../renderer.md).
+[Full production goal and light mapping requirements](goal.md)
+
+**Next slice** Capture and remix individual lights, export Cryptomatte and bake object irradiance. See [integration risks and acceptance checks](issues.md) and the [rendering guide](../../renderer.md).
 
 ## Objective and decisions
 
@@ -34,7 +36,9 @@ All claims use automated evidence except Q, which combines measurements and visu
 |M|Graph links, values, and failures observed at the surface|contract / independent of platform|passed|
 |G|Actual hardware computes closest hits and renders a multi-bounce scene consistent with CPU|integration / required real GPU|passed|
 |P|Saved project through native command to decoded PNG and EXR, material changes observable, no overwrite on failure|user workflow / representative|passed|
-|I|Keep the editor, browser, project and agent behavior delivered on main, including denoising and material transport|integration / native and browser|pending|
+|I|Keep the editor, browser, project and agent behavior delivered on main, including denoising and material transport|integration / native and browser|partial|
+|F|Camera-resolution multilayer light map, Cryptomatte and relighting matching fresh renders|integration / native, editor and agent|pending|
+|U|Per-object and shared UV lighting bakes matching irradiance references and game engines|integration / external consumers|pending|
 |X|Full graph semantics against independent MaterialX corpus across devices|contract / required real|pending|
 |Q|Production quality, workflow coverage and performance compared on representative scenes against reference renderers|user workflow / required real|pending|
 

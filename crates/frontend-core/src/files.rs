@@ -37,6 +37,7 @@ pub struct SequenceOptions {
     pub samples: u32,
     pub bounces: u32,
     pub seed: u32,
+    pub denoise: bool,
 }
 
 impl SequenceOptions {
@@ -286,6 +287,7 @@ impl FileOperation {
                         samples: sequence.samples,
                         bounces: sequence.bounces,
                         seed: sequence.seed,
+                        denoise: sequence.denoise,
                     },
                 }),
                 None => UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {

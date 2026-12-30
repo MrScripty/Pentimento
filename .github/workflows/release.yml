@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a prerelease from the matching version tag
+        description: Draft a prerelease with the installers from the matching version tag
         type: boolean
         default: false
 permissions:
@@ -176,7 +176,9 @@ jobs:
       - name: Install software rendering and desktop test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth xdotool zenity dbus-x11 mesa-vulkan-drivers libvulkan1 libxkbcommon0
+          sudo apt-get install -y xvfb xauth xdotool dbus-x11 mesa-vulkan-drivers
+          # Everything else that the editor needs has to come with the package.
+          sudo apt-get install -y --no-install-recommends ./artifacts/*.deb
           python3 -m venv "$RUNNER_TEMP/desktop"
           "$RUNNER_TEMP/desktop/bin/pip" install pillow python-xlib==0.33
       - name: Round trip artwork through both packages in Chromium
@@ -187,7 +189,8 @@ jobs:
           dpkg-deb --extract artifacts/*.deb "$RUNNER_TEMP/package"
           python3 -B scripts/release_notices.py --verify dist/web/DEPENDENCY_NOTICES.json --platform browser
           python3 -B scripts/release_notices.py --verify "$RUNNER_TEMP/package/usr/lib/pentimento/DEPENDENCY_NOTICES.json" --platform linux
-          CHROMIUM_PATH="$(command -v google-chrome)" HEADED=1 xvfb-run -a python3 tests/agent/browser_roundtrip.py "$RUNNER_TEMP/package/usr/bin/pentimento-agent"
+          CHROMIUM_PATH="$(command -v google-chrome)" HEADED=1 xvfb-run -a \
+            "$RUNNER_TEMP/desktop/bin/python" -B tests/agent/browser_roundtrip.py "$RUNNER_TEMP/package/usr/bin/pentimento-agent"
       - name: Open, edit, save and render through the packaged egui editor
         env:
           WGPU_BACKEND: vulkan
@@ -242,10 +245,15 @@ jobs:
           sha256sum --check SHA256SUMS
           version="$(tar -xOf pentimento-source.tar.gz pentimento/Cargo.toml | python3 -c 'import sys,tomllib;print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])')"
           test "$GITHUB_REF_NAME" = "v$version"
+      - name: Pick the installers and the source that belongs to them
+        run: |
+          mkdir release
+          cp artifacts/*.deb artifacts/*.exe artifacts/*.pkg artifacts/pentimento-source.tar.gz release/
+          cd release && sha256sum * > SHA256SUMS
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-path: artifacts/*
-      - name: Publish the tested bytes
+          subject-path: release/*
+      - name: Draft a release with the tested bytes
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" artifacts/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --title "Pentimento ${GITHUB_REF_NAME#v}" --generate-notes

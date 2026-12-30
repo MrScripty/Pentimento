@@ -10,13 +10,15 @@ test('per-view depth schedule and outline ordering survive unavailable depth vie
   const build = source.slice(source.indexOf('fn build('), source.indexOf('fn finish('));
   // Bevy 20 replaces render graph nodes with systems in each view's Core3d schedule.
   // Registration must remain unconditional; unsupported depth still orders outlines.
-  assert.match(build, /render_app\.add_systems\(\s*Core3d,\s*render_depth_view\s*\.in_set\(Core3dSystems::PostProcess\)\s*\.in_set\(DepthViewLabel\)\s*\.after\(tonemapping\)/);
+  // Both steps exchange the pictures of the view, so smoothing must not run beside them.
+  assert.match(build, /render_app\.add_systems\(Core3d, pass\(\)\)/);
+  assert.match(source, /fn pass\(\)[^{]*\{\s*render_depth_view\s*\.in_set\(Core3dSystems::PostProcess\)\s*\.in_set\(DepthViewLabel\)\s*\.after\(tonemapping\)\s*\.before\(fxaa\)\s*\.run_if\(show_depth\)\s*\}/);
   assert.doesNotMatch(build, /if !supported/);
   const edge = readFileSync('crates/scene/src/outline/edge_detection.rs', 'utf8');
-  assert.match(edge, /render_app\.add_systems\(\s*Core3d,\s*render_edge_detection\s*\.in_set\(Core3dSystems::PostProcess\)\s*\.in_set\(EdgeDetectionLabel\)\s*\.after\(crate::DepthViewLabel\)/);
+  assert.match(edge, /render_app\.add_systems\(Core3d, pass\(\)\)/);
+  assert.match(edge, /fn pass\(\)[^{]*\{\s*render_edge_detection\s*\.in_set\(Core3dSystems::PostProcess\)\s*\.in_set\(EdgeDetectionLabel\)\s*\.after\(crate::DepthViewLabel\)\s*\.before\(fxaa\)\s*\}/);
   const render = source.slice(source.indexOf('fn render_depth_view('), source.indexOf('pub struct DepthViewPipeline'));
   assert.match(render, /pipeline: Option<Res<DepthViewPipeline>>/);
-  assert.match(build, /\.after\(tonemapping\)\s*\.run_if\(show_depth\)/);
   assert.match(render, /let Some\(pipeline\) = pipeline else \{\s*return;/);
 });
 

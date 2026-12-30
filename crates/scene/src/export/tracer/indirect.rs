@@ -63,6 +63,7 @@ impl Bake {
         let choice = Choice {
             selected_only: false,
             own_geometry: false,
+            appearance: false,
         };
         let scene = input::capture(world, choice, objects)?;
         Ok(Self {

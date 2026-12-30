@@ -13,18 +13,58 @@ pub enum RenderDevice {
     Gpu,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Job {
+    /// A saved camera can request the same incremental filter as the editor.
+    /// Standalone jobs preserve their original unfiltered default.
+    #[serde(deserialize_with = "job_settings")]
     pub settings: RenderSettings,
     pub view: View,
     pub device: RenderDevice,
     /// Relative standard error target. None selects fixed sampling.
     pub noise_threshold: Option<f32>,
     pub passes: bool,
+    /// Use the native variance-guided beauty filter. This takes precedence
+    /// over settings.denoise so the two filters never run on top of each other.
     pub denoise: bool,
     /// Gamut of scene-linear film values. PNG requires Rec709.
     pub output_space: ColorSpace,
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Self {
+            settings: RenderSettings {
+                denoise: false,
+                ..Default::default()
+            },
+            view: View::default(),
+            device: RenderDevice::Cpu,
+            noise_threshold: None,
+            passes: false,
+            denoise: false,
+            output_space: ColorSpace::Rec709,
+        }
+    }
+}
+
+// Decode the original JSON directly into RenderSettings so unknown or
+// duplicate keys are rejected before applying the standalone default.
+fn job_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<RenderSettings, D::Error> {
+    use serde::de::Error;
+    #[derive(Deserialize)]
+    struct Requested {
+        #[serde(default)]
+        denoise: bool,
+    }
+    let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+    let mut settings: RenderSettings = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+    let requested: Requested = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+    settings.denoise = requested.denoise;
+    Ok(settings)
 }
 
 #[derive(Debug, Serialize)]
@@ -145,7 +185,9 @@ impl Renderer {
         {
             return Err("Noise threshold must be greater than zero and at most one".into());
         }
-        let mut job = Film::new(options.settings.clone(), options.view, options.output_space)?;
+        let mut settings = options.settings.clone();
+        settings.denoise &= !options.denoise;
+        let mut job = Film::new(settings, options.view, options.output_space)?;
         let total = job.height();
         if !progress(0, total) {
             return Ok(None);
@@ -203,6 +245,7 @@ impl Renderer {
                         index,
                         path: job.lens.path(&job.settings, job.first + index, sample),
                         primary: Primary::default(),
+                        surface: None,
                         finished: false,
                     })
                     .collect();
@@ -232,19 +275,36 @@ impl Renderer {
                     }
                     for ray in rays.iter().filter(|r| r.finished) {
                         tile[ray.index].add(ray, variance_transform)?;
+                        if let Some(cleaner) = &mut job.cleaner {
+                            cleaner.guides()[job.first + ray.index].path(ray.surface, &ray.path);
+                        }
                     }
                     rays.retain(|r| !r.finished);
                 }
             }
             for pixel in tile {
                 // The existing tone mapper and EXR writer expect sums at fixed spp.
-                job.pixels[job.first] =
-                    pixel.sum * (job.settings.samples as f32 / pixel.samples as f32);
+                let scale = job.settings.samples as f32 / pixel.samples as f32;
+                job.pixels[job.first] = pixel.sum * scale;
+                if scale != 1.
+                    && let Some(cleaner) = &mut job.cleaner
+                {
+                    cleaner.guides()[job.first].scale(scale);
+                }
                 if need_guides {
                     passes.push(pixel.passes(variance_transform.is_some()));
                 }
                 job.first += 1;
             }
+        }
+        while job.cleaner.is_some() {
+            if !progress(job.rows(), total) {
+                return Ok(None);
+            }
+            job.clean(MAX_RAYS);
+        }
+        if job.settings.denoise && job.pixels.iter().any(|p| !p.is_finite()) {
+            return Err("Denoising produced non-finite radiance".into());
         }
         if !progress(total, total) {
             return Ok(None);
@@ -283,6 +343,7 @@ struct Work {
     index: usize,
     path: LightPath,
     primary: Primary,
+    surface: Option<grain::Surface>,
     finished: bool,
 }
 
@@ -297,6 +358,9 @@ impl Film {
             let path = &mut ray.path;
             let primary = path.depth == 0;
             if primary && let Some(hit) = &hit {
+                if self.settings.denoise {
+                    ray.surface = grain::Surface::of(hit, -path.dir);
+                }
                 ray.primary.albedo = hit.color;
                 ray.primary.normal = hit.normal;
                 ray.primary.distance = hit.position.distance(path.origin);
@@ -409,6 +473,7 @@ impl Pixel {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Passes {
     indirect: Vec3,
     albedo: Vec3,
@@ -486,5 +551,103 @@ impl Film {
             .to_buffered(&mut bytes)
             .map_err(|e| format!("Cannot write EXR passes: {e}"))?;
         Ok(bytes.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_settings_are_strict_and_keep_the_original_unfiltered_default() {
+        assert!(
+            serde_json::from_str::<RenderSettings>("{}")
+                .unwrap()
+                .denoise
+        );
+        assert!(!Job::default().settings.denoise);
+        let parse = serde_json::from_str::<Job>;
+        assert!(!parse("{}").unwrap().settings.denoise);
+        assert!(
+            !parse(r#"{"settings":{"samples":3}}"#)
+                .unwrap()
+                .settings
+                .denoise
+        );
+        assert!(
+            parse(r#"{"settings":{"denoise":true}}"#)
+                .unwrap()
+                .settings
+                .denoise
+        );
+        assert!(parse(r#"{"settings":{"denoise":false,"denoise":true}}"#).is_err());
+        assert!(parse(r#"{"settings":{"unknown":false}}"#).is_err());
+    }
+
+    #[test]
+    fn saved_filter_matches_incremental_rendering_and_preserves_raw_passes() {
+        let scene = Scene {
+            meshes: vec![Mesh {
+                id: 1,
+                positions: vec![[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]],
+                indices: vec![0, 1, 2],
+                ..Mesh::default()
+            }],
+            materials: vec![Material::default()],
+            ..Scene::default()
+        };
+        let settings = RenderSettings {
+            width: 9,
+            height: 8,
+            samples: 4,
+            eye: [0., 0., 2.],
+            transparent: true,
+            ..RenderSettings::default()
+        };
+        for space in [ColorSpace::Rec709, ColorSpace::AcesCg] {
+            let mut incremental = OfflineRender::with_space(
+                scene.clone(),
+                Lights::default(),
+                settings.clone(),
+                View::default(),
+                space,
+            )
+            .unwrap();
+            assert!(!incremental.advance(17));
+            assert!(!incremental.advance(9 * 8 * 4 - 17));
+            assert_eq!(incremental.rows(), 7);
+            assert!(incremental.png().is_err());
+            while !incremental.advance(53) {}
+            assert_eq!(incremental.rows(), 8);
+            let mut renderer =
+                Renderer::with_space(scene.clone(), Lights::default(), space).unwrap();
+            let mut render = |denoise, saved| {
+                let job = Job {
+                    settings: RenderSettings {
+                        denoise: saved,
+                        ..settings.clone()
+                    },
+                    passes: true,
+                    denoise,
+                    ..Job::default()
+                };
+                renderer.render(&job, |_, _| true).unwrap().unwrap()
+            };
+            let filtered = render(false, true);
+            let raw = render(false, false);
+            assert_eq!(filtered.film.pixels, incremental.sums());
+            assert_ne!(filtered.film.pixels, raw.film.pixels);
+            assert_eq!(filtered.passes, raw.passes);
+            assert!(
+                filtered
+                    .pixels()
+                    .zip(raw.pixels())
+                    .all(|(a, b)| a[3] == b[3])
+            );
+            assert_eq!(
+                render(true, true).film.pixels,
+                render(true, false).film.pixels
+            );
+        }
     }
 }

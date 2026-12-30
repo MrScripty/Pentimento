@@ -361,6 +361,7 @@ fn time_of_files_with_large_objects() {
                 let choice = crate::export::Choice {
                     selected_only: false,
                     own_geometry: false,
+                    appearance: false,
                 };
                 crate::export::export(world, &path, choice, true)
             });

@@ -275,6 +275,8 @@ pub struct RenderProfile {
     /// Maximum additional surface interactions after the camera ray.
     pub bounces: u32,
     pub seed: u32,
+    /// Take out the noise that few paths leave.
+    pub denoise: bool,
 }
 
 impl Default for RenderProfile {
@@ -287,6 +289,7 @@ impl Default for RenderProfile {
             samples: 8,
             bounces: 3,
             seed: 1,
+            denoise: true,
         }
     }
 }

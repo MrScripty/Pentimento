@@ -48,7 +48,7 @@ pub struct BrowserIpcPlugin;
 impl Plugin for BrowserIpcPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Update, (handle_ui_messages, flush_ui_messages).chain());
-        app.add_systems(Last, files::finish);
+        app.add_systems(Last, (files::begin, files::finish).chain());
     }
 }
 

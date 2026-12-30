@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -79,9 +80,21 @@ def reinstall(agent, work, install):
     run(sys.executable, '-B', restore, agent, '--resume', documents)
 
 
+def requirements(folder):
+    """Debian packages with the libraries that the programs link to or open while they run."""
+    versions = [tuple(map(int, match)) for name in ['pentimento', 'pentimento-agent']
+                for match in re.findall(rb'GLIBC_(\d+)\.(\d+)', (folder / name).read_bytes())]
+    # An older system would install the package and then fail to start it.
+    libc = 'libc6 (>= {}.{})'.format(*max(versions))
+    return [libc, 'libgcc-s1', 'libasound2 | libasound2t64', 'libudev1', 'libwayland-client0',
+            'libx11-6', 'libx11-xcb1', 'libxcb1', 'libxcursor1', 'libxi6',
+            'libxkbcommon0', 'libxkbcommon-x11-0', 'libvulkan1', 'zenity']
+
+
 def linux(build, work, output):
     payload = work / 'root'
-    stage(build, payload / 'usr/lib/pentimento')
+    library = payload / 'usr/lib/pentimento'
+    stage(build, library)
     bin_dir = payload / 'usr/bin'
     bin_dir.mkdir()
     for command in ['pentimento', 'pentimento-agent']:
@@ -111,7 +124,7 @@ MimeType=application/x-pentimento;
 Version: {VERSION}
 Architecture: amd64
 Maintainer: Pentimento contributors
-Depends: libc6, libgcc-s1, libasound2 | libasound2t64, libudev1, libwayland-client0, libx11-6, libxkbcommon0, libvulkan1, zenity
+Depends: {', '.join(requirements(library))}
 Description: 3D authoring editor and headless agent
 ''')
     run('dpkg-deb', '--root-owner-group', '-Zxz', '-z3', '--build', payload, output)

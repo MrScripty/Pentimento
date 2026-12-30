@@ -1,5 +1,7 @@
 //! glTF skins reference the original positions. The ordinary scene copy keeps
 //! the posed positions for rendering and formats that only carry a still.
+//! Nodes and weights hold the rest pose, whatever the timeline shows. Other programs take
+//! them for the rest pose, and channels that a clip leaves out keep these values.
 use super::{Data, FLOAT, Piece};
 use crate::animation::{Animation, Interpolation, Target};
 use bevy::prelude::{Mat4, Vec3};
@@ -44,9 +46,9 @@ impl Motion {
             return Ok(());
         };
         let rig = &animation.rig;
-        let frame = rig.sample(piece.positions.len(), animation.cursor.as_ref())?;
+        let rest = rig.sample(piece.positions.len(), None)?;
         if !rig.shapes.is_empty() {
-            mesh["weights"] = json!(frame.shapes);
+            mesh["weights"] = json!(rest.shapes);
             mesh["extras"] =
                 json!({"targetNames":rig.shapes.iter().map(|s|&s.name).collect::<Vec<_>>()});
             let targets = rig
@@ -86,7 +88,7 @@ impl Motion {
             self.nodes.push(placement);
             let start = self.nodes.len();
             let mut children = vec![Vec::new(); rig.bones.len() + 1];
-            for (i, (bone, pose)) in rig.bones.iter().zip(&frame.bones).enumerate() {
+            for (i, (bone, pose)) in rig.bones.iter().zip(&rest.bones).enumerate() {
                 self.nodes.push(json!({
                     "name":bone.name,"translation":pose.translation,
                     "rotation":pose.rotation,"scale":pose.scale,

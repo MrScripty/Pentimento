@@ -1,11 +1,11 @@
 # Renderer issues
 
-## I · Integration with main · blocking
+## I · Integration with main · qualification
 
-The tested proposal started at `69b6b21`. The comparison target `fe84dad` includes changes to the same tracer after that point. Preserve the standalone crate boundary and reconcile both implementations before merging. Test the resulting tree against both sets of expectations.
+The tested proposal started at `69b6b21`. The comparison target `fe84dad` includes changes to the same tracer after that point. The standalone integrator now includes the upstream surface, camera, lighting and incremental denoising changes. The focused scene tests and agent workflows pass. Continue qualifying browser, device and editor behavior against both sets of expectations.
 
-* Port the behavior from `756834e` for skin, leaf transmission, camera-visible canvases, extended lights, haze and glow. Keep the rest-pose export and posed pattern corrections. Compare both CPU and hybrid outputs for each new sampling path.
-* Reconcile the energy model. The [single-scattering test](../../../crates/renderer/src/bsdf/tests.rs) expects about 31% return from a fully rough white metal at normal incidence. The complete surface test on main requires at least 97.5%. Verify the complete model under uniform illumination, including mixed lobes. In [lit surface sampling](../../../crates/renderer/src/surface.rs), check that HDR texture values above one cannot amplify reflected light. Preserve signed HDR emission.
+* Verify the port from `756834e` for skin, leaf transmission, camera-visible canvases, extended lights, haze and glow. Keep the rest-pose export and posed pattern corrections. Compare both CPU and hybrid outputs for each new sampling path.
+* The compensated lobe restores energy lost by single scattering. The [single-scattering test](../../../crates/renderer/src/bsdf/tests.rs) expects about 31% return from a fully rough white metal at normal incidence. The complete surface test on main requires at least 97.5%. Verify the complete model under uniform illumination, including mixed lobes. In [lit surface sampling](../../../crates/renderer/src/surface.rs), check that HDR texture values above one cannot amplify reflected light. Preserve signed HDR emission.
 * Preserve the default-on `denoise` setting, saved project and agent compatibility, and incremental editor and browser filtering from `e3d7350`. The proposal's [native output filter](../../../crates/renderer/src/shot/native/denoise.rs) is optional. Test saved files with and without the setting, noise reduction and stability of deterministic lighting, signed colors, transparency, untouched raw passes and cancellation.
 
 ## A · Worker limits for large jobs

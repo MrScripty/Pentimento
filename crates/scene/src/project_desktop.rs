@@ -8,6 +8,9 @@ use std::thread::JoinHandle;
 
 #[path = "project_recovery.rs"]
 mod recovery;
+#[cfg(test)]
+pub(crate) use recovery::autosave_into;
+pub(super) use recovery::{AUTOSAVE, Checked, checked};
 
 /// Native hosts using this plugin must disable WindowPlugin.close_when_requested.
 /// The host still controls its exit policy when the last window disappears.
@@ -206,10 +209,7 @@ fn advance(world: &mut World) {
     }
     if !world.resource::<Desktop>().started {
         let requested = world.contains_resource::<DesktopOpen>();
-        let revision = project_revision(world).ok();
-        if project_generation(world) == 0 && world.resource::<ProjectState>().owned.is_none() {
-            world.resource_mut::<ProjectState>().saved_revision = revision;
-        }
+        let revision = begin_project(world);
         world.resource_mut::<Desktop>().started = true;
         match recovery::Session::start() {
             Ok((session, previous)) => {

@@ -11,7 +11,7 @@ pull request jobs can be cancelled. Release jobs finish independently.
 | Native browser boundary or Electron runtime | [CEF](../.github/workflows/native-cef-qualification.yml) and [Electron](../.github/workflows/electron-runtime.yml) have separate runtime checks. |
 | Dependency manifests, lock files or maintained patches | [Dependency repairs](../.github/workflows/dependency-repair-qualification.yml) and [Dioxus versions](../.github/workflows/dioxus-cohort-probe.yml) cover the affected package groups. |
 | Brush spacing proof | [Lean](../.github/workflows/lean-brush-spacing.yml) runs for changes to the proof. |
-| Weekly or manual | [Full frontend checks](../.github/workflows/verify.yml) run the launcher and rendered controls. |
+| Every pull request, weekly or manual | [Full frontend checks](../.github/workflows/verify.yml) build every frontend and run the launcher and rendered controls. |
 | Release candidate | [Release](releases.md) checks the actual downloads and exchanges projects among the installed agents. A separate tagged dispatch can publish a prerelease. |
 
 ## Repeat the engine job

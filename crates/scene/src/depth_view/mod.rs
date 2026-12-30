@@ -8,10 +8,12 @@
 #[cfg(all(target_arch = "wasm32", feature = "atmosphere"))]
 mod web;
 
+use bevy::anti_alias::fxaa::fxaa;
 use bevy::asset::embedded_asset;
 use bevy::camera::primitives::Aabb;
 use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::{Core3dSystems, schedule::Core3d, tonemapping::tonemapping};
+use bevy::ecs::{schedule::ScheduleConfigs, system::ScheduleSystem};
 use bevy::prelude::*;
 use bevy::render::{
     GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems,
@@ -209,15 +211,7 @@ impl Plugin for DepthViewPlugin {
         // Prepared textures and buffers belong to the previous device on recovery.
         render_app.add_systems(RenderStartup, clear_prepare_depth_view_resources);
 
-        // Post-process the current view after tonemapping; outlines follow depth.
-        render_app.add_systems(
-            Core3d,
-            render_depth_view
-                .in_set(Core3dSystems::PostProcess)
-                .in_set(DepthViewLabel)
-                .after(tonemapping)
-                .run_if(show_depth),
-        );
+        render_app.add_systems(Core3d, pass());
         // Blur and scattering belong in scene-linear light. A depth image
         // bypasses them, and is displayed after tone mapping instead.
         #[cfg(all(target_arch = "wasm32", feature = "atmosphere"))]
@@ -279,6 +273,17 @@ impl Plugin for DepthViewPlugin {
 struct DepthAccess {
     original: TextureUsages,
     msaa: Msaa,
+}
+
+/// The depth image covers the finished picture. Outlines come after it, and smoothing
+/// last. See `outline/edge_detection.rs` for why each of them needs its place.
+pub(crate) fn pass() -> ScheduleConfigs<ScheduleSystem> {
+    render_depth_view
+        .in_set(Core3dSystems::PostProcess)
+        .in_set(DepthViewLabel)
+        .after(tonemapping)
+        .before(fxaa)
+        .run_if(show_depth)
 }
 
 fn show_depth(settings: Option<Res<DepthViewSettings>>) -> bool {
@@ -447,7 +452,7 @@ pub struct DepthViewUniform {
     effects: DepthEffects,
 }
 
-fn render_depth_view(
+pub(crate) fn render_depth_view(
     view: ViewQuery<
         (
             &ViewTarget,

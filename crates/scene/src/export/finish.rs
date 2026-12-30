@@ -2,87 +2,155 @@
 //! Keep a uniform value for surfaces without a pattern. A painted mask can
 //! vary the finish independently of the color and roughness textures.
 use super::*;
+#[cfg(feature = "atmosphere")]
+pub(super) mod body;
 
 pub(super) struct Finish {
     pub amounts: [f32; 4],
     pub map: Option<Picture>,
+    /// Only for pictures, not for files.
+    #[cfg(feature = "atmosphere")]
+    pub body: body::Body,
 }
 
 impl Finish {
-    pub(super) fn capture(world: &World, entity: Entity) -> Result<Self, String> {
+    /// `appearance` asks for what only pictures need.
+    pub(super) fn capture(world: &World, entity: Entity, appearance: bool) -> Result<Self, String> {
+        #[cfg(not(feature = "atmosphere"))]
+        let _ = appearance;
         #[cfg(feature = "mesh_painting")]
         {
             use crate::surface_shading::{OwnSurface, ground};
             use painting::shading::{Property, Shades};
             let channels = |s: &Shades| Property::FINISH.map(|p| s[p as usize]);
-            let base = ground(world.get::<OwnSurface>(entity), 0.5);
+            let reflections = reflections(world, entity);
+            let base = ground(world.get::<OwnSurface>(entity), reflections);
+            let even = |shades: &Shades| Self {
+                amounts: channels(shades),
+                map: None,
+                #[cfg(feature = "atmosphere")]
+                body: body::Body::even(shades),
+            };
             let layers = world.get::<crate::PaintableMesh>(entity).and_then(|p| {
                 world
                     .get_resource::<crate::MeshPaintingResource>()?
                     .uv_layers(p.mesh_id)
             });
-            if let Some(layers) = layers {
-                let doc = layers.document();
-                let stack = doc.stack();
-                if let Some(sole) = stack.sole_shading(base) {
-                    return Ok(Self {
-                        amounts: channels(&sole),
-                        map: None,
-                    });
-                }
-                let (width, height) = (doc.width, doc.height);
-                let count = width as usize * height as usize;
-                painting::memory::room_for(count as u64 * 4).map_err(|e| e.to_string())?;
-                let mut rgba = Vec::new();
-                rgba.try_reserve_exact(count * 4)
-                    .map_err(|e| format!("Cannot allocate a finish texture: {e}"))?;
-                rgba.resize(count * 4, 0);
-                // Bound scratch space independently of the atlas size.
-                let rows = (16384 / width).max(1);
-                rgba.par_chunks_mut((width * rows * 4) as usize)
-                    .enumerate()
-                    .for_each(|(i, out)| {
-                        let mut shades = vec![base; out.len() / 4];
-                        let region = (0, i as u32 * rows, width, shades.len() as u32 / width);
-                        stack.lay_shading(None, None, region, &mut shades);
-                        for (pixel, shade) in out.chunks_exact_mut(4).zip(shades) {
-                            let amounts =
-                                channels(&shade).map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                            pixel.copy_from_slice(&amounts);
-                        }
-                    });
-                if rgba.chunks_exact(4).all(|p| p == &rgba[..4]) {
-                    return Ok(Self {
-                        amounts: std::array::from_fn(|i| rgba[i] as f32 / 255.),
-                        map: None,
-                    });
-                }
-                let map = Picture {
-                    half: false,
-                    width,
-                    height,
-                    rgba,
-                    srgb: false,
-                    repeats: false,
-                };
-                return Ok(Self {
-                    amounts: channels(&base),
-                    map: Some(map),
-                });
+            let Some(layers) = layers else {
+                return Ok(even(&base));
+            };
+            let doc = layers.document();
+            let stack = doc.stack();
+            if let Some(sole) = stack.sole_shading(base) {
+                return Ok(even(&sole));
             }
+            let texels = Texels {
+                size: (doc.width, doc.height),
+                base,
+                lay: &|region, shades| stack.lay_shading(None, None, region, shades),
+            };
+            let map = texels.picture(channels)?;
+            let first: [u8; 4] = std::array::from_fn(|i| map.rgba[i]);
+            let same = map.rgba.par_chunks_exact(4).all(|p| p == first);
             Ok(Self {
-                amounts: channels(&base),
-                map: None,
+                amounts: if same {
+                    first.map(|v| v as f32 / 255.)
+                } else {
+                    channels(&base)
+                },
+                map: (!same).then_some(map),
+                #[cfg(feature = "atmosphere")]
+                body: if appearance {
+                    body::Body::painted(&texels)?
+                } else {
+                    body::Body::even(&base)
+                },
             })
         }
         #[cfg(not(feature = "mesh_painting"))]
         {
-            let _ = (world, entity);
+            let _ = (world, entity, appearance);
             Ok(Self {
                 amounts: [0.; 4],
                 map: None,
+                #[cfg(feature = "atmosphere")]
+                body: body::Body::plain(reflections(world, entity)),
             })
         }
+    }
+}
+
+/// Strength of reflections of the object's own material, below any paint.
+#[cfg(any(feature = "mesh_painting", feature = "atmosphere"))]
+fn reflections(world: &World, entity: Entity) -> f32 {
+    #[cfg(feature = "mesh_painting")]
+    if let Some(shown) = world.get::<crate::surface_shading::ShownShading>(entity) {
+        return shown.below().0;
+    }
+    world
+        .get::<MeshMaterial3d<StandardMaterial>>(entity)
+        .zip(world.get_resource::<Assets<StandardMaterial>>())
+        .and_then(|(handle, materials)| materials.get(&handle.0))
+        .map_or(0.5, |material| material.reflectance)
+}
+
+/// Lays the shading of all layers of a region over what lies below them.
+#[cfg(feature = "mesh_painting")]
+type Lay<'a> = dyn Fn((u32, u32, u32, u32), &mut [painting::shading::Shades]) + Sync + 'a;
+
+/// The shading of all layers of an object, worked out in parts.
+#[cfg(feature = "mesh_painting")]
+struct Texels<'a> {
+    size: (u32, u32),
+    base: painting::shading::Shades,
+    lay: &'a Lay<'a>,
+}
+
+#[cfg(feature = "mesh_painting")]
+impl Texels<'_> {
+    /// Bound scratch space independently of the atlas size.
+    fn rows(&self) -> u32 {
+        (16384 / self.size.0).max(1)
+    }
+
+    /// The shades of a band of rows.
+    fn band(&self, index: usize, count: usize) -> Vec<painting::shading::Shades> {
+        let mut shades = vec![self.base; count];
+        let width = self.size.0;
+        let region = (0, index as u32 * self.rows(), width, count as u32 / width);
+        (self.lay)(region, &mut shades);
+        shades
+    }
+
+    /// Four numbers from 0 to 1 of each texel as a texture.
+    fn picture(
+        &self,
+        of: impl Fn(&painting::shading::Shades) -> [f32; 4] + Sync,
+    ) -> Result<Picture, String> {
+        let (width, height) = self.size;
+        let count = width as usize * height as usize;
+        painting::memory::room_for(count as u64 * 4).map_err(|e| e.to_string())?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(count * 4)
+            .map_err(|e| format!("Cannot allocate a finish texture: {e}"))?;
+        rgba.resize(count * 4, 0u8);
+        rgba.par_chunks_mut((width * self.rows() * 4) as usize)
+            .enumerate()
+            .for_each(|(i, out)| {
+                let shades = self.band(i, out.len() / 4);
+                for (pixel, shade) in out.chunks_exact_mut(4).zip(&shades) {
+                    let four = of(shade).map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                    pixel.copy_from_slice(&four);
+                }
+            });
+        Ok(Picture {
+            half: false,
+            width,
+            height,
+            rgba,
+            srgb: false,
+            repeats: false,
+        })
     }
 }
 

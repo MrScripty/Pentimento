@@ -8,6 +8,8 @@ import tempfile
 
 from zipfile import ZipFile
 
+from PIL import Image, ImageChops
+
 from canvas import artwork, panel
 from layers import layers, stroke
 from workflow import Client, create_artwork
@@ -62,6 +64,16 @@ def selected_files_round_trip(binary, root):
     assert color_size(root / "native.glb", "Enamel") == SIZE
 
 
+def assert_same_picture(first, second):
+    """Allow for rounding: exp, sin and the like differ in their last bit between platforms."""
+    with Image.open(first) as a, Image.open(second) as b:
+        assert (a.size, a.mode) == (b.size, b.mode)
+        steps = ImageChops.difference(a, b).tobytes()
+    changed = len(steps) - steps.count(0)
+    print("Values that differ from the native picture:", changed, "of", len(steps), flush=True)
+    assert max(steps) <= 1 and changed * 1000 <= len(steps), (max(steps), changed)
+
+
 def render_round_trip(binary, root):
     root.mkdir()
     source, scene = compose(binary, root)
@@ -74,7 +86,7 @@ def render_round_trip(binary, root):
     )
     with Client(binary) as client:
         assert client.send("open", path=returned) == scene
-    assert image.read_bytes() == (root / "camera.png").read_bytes()
+    assert_same_picture(image, root / "camera.png")
 
 
 def animated_round_trip(binary, root):

@@ -3,6 +3,7 @@ use super::*;
 use exr::prelude::f16;
 use rayon::prelude::*;
 
+mod grain;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod native;
 
@@ -37,16 +38,7 @@ impl Lens {
         );
         let mut random = Random::for_path(i, settings.seed, n);
         let (origin, dir) = self.ray(pixel, &mut random);
-        LightPath {
-            reflection_pdf: 0.,
-            origin,
-            dir,
-            random,
-            depth: 0,
-            throughput: Vec3::ONE,
-            radiance: Vec3::ZERO,
-            alpha: 1.,
-        }
+        LightPath::new(origin, dir, random)
     }
 
     fn new(s: &RenderSettings, view: Option<&View>) -> Result<Self, String> {
@@ -117,7 +109,8 @@ impl RenderSettings {
         let count = (s.width as usize)
             .checked_mul(s.height as usize)
             .ok_or("Image size overflow")?;
-        let bytes = count.checked_mul(36).ok_or("Image size overflow")?;
+        let per_pixel = 36 + if s.denoise { grain::Cleaner::BYTES } else { 0 };
+        let bytes = count.checked_mul(per_pixel).ok_or("Image size overflow")?;
         painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
 
         if !view.bloom.is_finite()
@@ -164,7 +157,12 @@ impl OfflineRender {
         view: View,
         working_space: ColorSpace,
     ) -> Result<Self, String> {
-        let film = Film::new(settings, view, ColorSpace::Rec709)?;
+        let mut film = Film::new(settings, view, ColorSpace::Rec709)?;
+        if working_space != film.space
+            && let Some(cleaner) = &mut film.cleaner
+        {
+            cleaner.output = Some(working_space.transform_to(film.space));
+        }
         let mut studio = Studio::prepare(scene, lights, working_space)?;
         studio.prepare_lights()?;
         Ok(Self { studio, film })
@@ -175,6 +173,8 @@ impl OfflineRender {
     pub fn height(&self) -> usize {
         self.film.height()
     }
+    /// Trace at most this many paths, then spend each remaining unit on a
+    /// pixel of one filtering pass. Return true once encoding can begin.
     pub fn advance(&mut self, paths: usize) -> bool {
         self.film.advance(&self.studio, paths)
     }
@@ -196,6 +196,7 @@ struct Film {
     bloom: f32,
     space: ColorSpace,
     pixels: Vec<Vec4>,
+    cleaner: Option<Box<grain::Cleaner>>,
     first: usize,
     partial: u32,
 }
@@ -208,7 +209,18 @@ impl Film {
             .try_reserve_exact(count)
             .map_err(|e| format!("Insufficient memory for the render: {e}"))?;
         pixels.resize(count, Vec4::ZERO);
+        let cleaner = if settings.denoise {
+            Some(Box::new(grain::Cleaner::new(
+                count,
+                settings.width as usize,
+                lens.scale,
+                lens.eye,
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
+            cleaner,
             settings,
             lens,
             pixels,
@@ -220,7 +232,12 @@ impl Film {
         })
     }
     pub fn rows(&self) -> usize {
-        self.first / self.settings.width as usize
+        let rows = self.first / self.settings.width as usize;
+        if self.cleaner.is_some() {
+            rows.min(self.height() - 1)
+        } else {
+            rows
+        }
     }
     pub fn height(&self) -> usize {
         self.settings.height as usize
@@ -229,8 +246,11 @@ impl Film {
     /// Trace at most this many paths. The result is true once all pixels are ready.
     /// Each path has its own random stream, independent of chunking and thread count.
     fn advance(&mut self, studio: &Studio, paths: usize) -> bool {
-        if self.first == self.pixels.len() || paths == 0 {
-            return self.first == self.pixels.len();
+        if paths == 0 {
+            return self.ready();
+        }
+        if self.first == self.pixels.len() {
+            return self.clean(paths);
         }
         let s = &self.settings;
         let budget = (paths as u64).saturating_add(self.partial as u64);
@@ -239,38 +259,67 @@ impl Film {
         let remainder = (budget % samples) as u32;
         let matrix = studio.working_space.transform_to(self.space);
         let end = (self.first + complete + usize::from(remainder != 0)).min(self.pixels.len());
-        self.pixels[self.first..end]
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(offset, output)| {
-                let i = self.first + offset;
-                let start = if offset == 0 { self.partial } else { 0 };
-                let stop = if offset == complete {
-                    remainder
-                } else {
-                    s.samples
-                };
-                for n in start..stop {
-                    let mut path = self.lens.path(s, i, n);
-                    loop {
-                        let hit = studio.visible(path.origin, path.dir, &mut path.random);
-                        if !path.bounce(studio, s, hit.as_ref(), None) {
-                            break;
-                        }
+        let trace = |offset: usize, output: &mut Vec4, mut guide: Option<&mut grain::Guide>| {
+            let i = self.first + offset;
+            let start = if offset == 0 { self.partial } else { 0 };
+            let stop = if offset == complete {
+                remainder
+            } else {
+                s.samples
+            };
+            for n in start..stop {
+                let mut path = self.lens.path(s, i, n);
+                let mut surface = None;
+                loop {
+                    let hit = studio.visible(path.origin, path.dir, &mut path.random);
+                    if path.depth == 0 && guide.is_some() {
+                        surface = hit.as_ref().and_then(|h| grain::Surface::of(h, -path.dir));
                     }
-                    *output += path.result();
+                    if !path.bounce(studio, s, hit.as_ref(), None) {
+                        break;
+                    }
                 }
-                if stop == s.samples && studio.working_space != self.space {
-                    *output = (matrix * output.truncate()).extend(output.w);
+                if let Some(g) = guide.as_deref_mut() {
+                    g.path(surface, &path);
                 }
-            });
+                *output += path.result();
+            }
+            // When enabled, the cleaner converts the film after filtering.
+            if guide.is_none() && stop == s.samples && studio.working_space != self.space {
+                *output = (matrix * output.truncate()).extend(output.w);
+            }
+        };
+        let part = self.first..end;
+        let pixels = self.pixels[part.clone()].par_iter_mut().enumerate();
+        match &mut self.cleaner {
+            Some(cleaner) => pixels
+                .zip(&mut cleaner.guides()[part])
+                .for_each(|((i, pixel), guide)| trace(i, pixel, Some(guide))),
+            None => pixels.for_each(|(i, pixel)| trace(i, pixel, None)),
+        }
         self.first += complete;
         self.partial = remainder;
-        self.first == self.pixels.len()
+        if self.first < self.pixels.len() {
+            return false;
+        }
+        self.clean((budget - complete as u64 * samples) as usize)
+    }
+
+    fn clean(&mut self, budget: usize) -> bool {
+        if let Some(cleaner) = &mut self.cleaner
+            && cleaner.advance(&mut self.pixels, budget)
+        {
+            self.cleaner = None;
+        }
+        self.ready()
+    }
+
+    fn ready(&self) -> bool {
+        self.first == self.pixels.len() && self.cleaner.is_none()
     }
 
     fn check(&self) -> Result<(), String> {
-        if self.first == self.pixels.len() {
+        if self.ready() {
             Ok(())
         } else {
             Err("The picture is still being made".into())

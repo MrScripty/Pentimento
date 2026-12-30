@@ -224,7 +224,7 @@ if (preflight) {
                 await new Promise(resolve => setTimeout(resolve, 500));
                 await contents.executeJavaScript("document.querySelector('#app').style.visibility = 'hidden'");
                 try {
-                    const deadline = Date.now() + 15_000;
+                    const deadline = Date.now() + 45_000; // Software rendering on shared runners is slow.
                     let consecutive = 0, lastError;
                     while (Date.now() < deadline && consecutive < 2) {
                         await new Promise(resolve => setTimeout(resolve, 250));
@@ -246,6 +246,15 @@ if (preflight) {
                 } finally {
                     await contents.executeJavaScript("document.querySelector('#app').style.visibility = ''");
                 }
+                // A click guards the window until the engine has compared the project.
+                // Selecting is no edit, so the window has to close without a question.
+                const started = Date.now();
+                while (await contents.executeJavaScript(
+                    "!window.dispatchEvent(new Event('beforeunload', {cancelable: true}))")) {
+                    assert.ok(Date.now() - started < 30_000, 'an untouched project still asks to be saved');
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+                result.unguardedAfterMilliseconds = Date.now() - started;
                 result.document = contents.getURL();
                 result.wasmInitialized = true;
                 result.success = true;

@@ -21,6 +21,9 @@ cargo test -p pentimento-scene --lib --features mesh_painting,mesh_editing,sculp
 chooses a graphics card. Memory is what the system counts for the program (`VmRSS`, and
 `VmHWM` for the most), so memory of the graphics card is not in it.
 
+At the end it autosaves twice, without a change and after one, and tells how long the
+window waited for each.
+
 The scene is a reef: 31 objects, 6.4 million triangles and 29 material layers, 26 of them
 with 2048 x 2048 texels.
 
@@ -53,6 +56,14 @@ so times are rough. Each column is one or two runs.
 - The longest frame while opening is about 9 s for a new project and 25 to 32 s for one from
   before. The picture stands still meanwhile. About 6 of the 9 s are the making of shaders,
   which this measurement does at once and the application on the side.
+
+Autosave, measured the same way on 29 December 2026 with the project from before. It runs
+every two minutes:
+
+| | The window waits | The rest, in the background |
+| --- | ---: | ---: |
+| Nothing changed | 0.3 s | 0.9 s |
+| After an edit | 0.4 s | 4.1 s |
 
 In the application itself, with the Svelte interface, one or two runs:
 

@@ -31,6 +31,7 @@ fn lens(view: Option<&ViewSettings>) -> render::View {
 pub(crate) struct Snapshot {
     object_ids: Vec<Option<u64>>,
     scene: Scene,
+    canvases: Vec<canvases::Canvas>,
     lights: Setup,
     settings: RenderSettings,
     view: Option<ViewSettings>,
@@ -70,6 +71,7 @@ impl Snapshot {
             width: profile.width,
             height: profile.height,
             transparent: profile.transparent,
+            denoise: profile.denoise,
             samples: profile.samples,
             bounces: profile.bounces,
             seed: profile.seed,
@@ -94,6 +96,7 @@ impl Snapshot {
         let choice = Choice {
             selected_only: false,
             own_geometry: false,
+            appearance: true,
         };
         let mut objects = exported(world, false);
         if settings.transparent {
@@ -114,6 +117,7 @@ impl Snapshot {
         let lights = Setup::capture(world);
         Ok(Self {
             object_ids,
+            canvases: canvases::capture(world)?,
             scene,
             lights,
             settings,
@@ -122,9 +126,11 @@ impl Snapshot {
     }
 
     pub(crate) fn start(self) -> Result<OfflineRender, String> {
-        let lights = self
+        let mut lights = self
             .lights
             .prepare(self.settings.seconds, self.view.is_some());
+        lights.canvases = self.canvases;
+        lights.exposure_unit = self.settings.exposure.recip();
         let scene = input::convert(self.scene, self.object_ids)?;
         render::OfflineRender::with_space(
             scene,
@@ -375,7 +381,9 @@ impl RenderOptions {
         let mut settings = snapshot.settings;
         settings.exposure *= self.exposure_stops.exp2();
         settings.validate(&view)?;
-        let lights = snapshot.lights.prepare(settings.seconds, true);
+        let mut lights = snapshot.lights.prepare(settings.seconds, true);
+        lights.canvases = snapshot.canvases;
+        lights.exposure_unit = settings.exposure.recip();
         let ids = snapshot.object_ids;
         if let Some(id) = self.materials.keys().find(|id| !ids.contains(&Some(**id))) {
             return Err(format!("No visible renderable object with project ID {id}"));
@@ -440,5 +448,93 @@ mod tests {
         assert!(clear.0.sums().iter().all(|p| *p == Vec4::ZERO));
         assert_ne!(sliced.png().unwrap(), clear.png().unwrap());
         assert!(one.exr().unwrap().starts_with(&[0x76, 0x2f, 0x31, 0x01]));
+    }
+    /// Smoothing follows the last path in steps, whatever the steps before it were.
+    #[test]
+    fn a_smoothed_picture_does_not_depend_on_its_steps() {
+        let mut world = sky();
+        assert!(
+            world.resource::<SceneLook>().render.denoise,
+            "on by default"
+        );
+        let mut one = OfflineRender::project(&mut world).unwrap();
+        let mut sliced = OfflineRender::project(&mut world).unwrap();
+        assert!(one.advance(usize::MAX));
+        assert!(!sliced.advance(21 * 19 * 3));
+        assert_eq!(sliced.rows(), sliced.height() - 1, "noise is still there");
+        assert!(sliced.png().is_err());
+        while !sliced.advance(53) {}
+        assert_eq!(one.png().unwrap(), sliced.png().unwrap());
+        // Nothing but sky, which has no grain.
+        world.resource_mut::<SceneLook>().render.denoise = false;
+        let mut plain = OfflineRender::project(&mut world).unwrap();
+        assert!(plain.advance(usize::MAX));
+        assert_eq!(one.png().unwrap(), plain.png().unwrap());
+    }
+
+    /// A canvas shows its paint before the scene, and is hidden by what stands before it.
+    #[test]
+    fn canvases_show_their_paint_as_it_is() {
+        use crate::CanvasPlane;
+        let mut world = sky();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        let mut look = world.resource_mut::<SceneLook>();
+        (look.render.transparent, look.render.samples) = (true, 1);
+        // Red paint, half as much of it on the right side.
+        let paint = Image::new(
+            bevy::render::render_resource::Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            vec![255, 0, 0, 255, 188, 0, 0, 128],
+            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+            default(),
+        );
+        let paint = world.resource_mut::<Assets<Image>>().add(paint);
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Rectangle::new(1., 1.));
+        let material = world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial {
+                base_color_texture: Some(paint),
+                alpha_mode: AlphaMode::Premultiplied,
+                unlit: true,
+                ..default()
+            });
+        let canvas = world
+            .spawn((
+                CanvasPlane::new(1, 2, 1, 1., 1.),
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::default(),
+            ))
+            .id();
+        let canvases = canvases::capture(&mut world).unwrap();
+        let at = |x: f32, distance| {
+            let ray = (Vec3::new(x, 0., 2.), Vec3::NEG_Z);
+            canvases::over(&canvases, ray, distance, 10., Vec4::new(0., 4., 0., 1.))
+        };
+        assert!(at(-0.4, 5.).abs_diff_eq(Vec4::new(10., 0., 0., 1.), 1e-3));
+        assert!(at(0.4, 5.).abs_diff_eq(Vec4::new(5.03, 1.99, 0., 1.), 0.05));
+        assert_eq!(at(0.4, 1.), Vec4::new(0., 4., 0., 1.), "behind an object");
+        assert_eq!(at(0.6, 5.), Vec4::new(0., 4., 0., 1.), "beside it");
+        // The whole way, with alpha from the canvas alone.
+        let mut picture = OfflineRender::project(&mut world).unwrap();
+        assert!(picture.advance(usize::MAX));
+        assert!(picture.0.sums().iter().any(|p| p.w == 0.));
+        assert!(
+            picture
+                .0
+                .sums()
+                .iter()
+                .any(|p| p.w > 0.4 && p.x > 0. && p.y.abs() < p.x * 1e-5)
+        );
+        world.entity_mut(canvas).insert(Visibility::Hidden);
+        assert!(canvases::capture(&mut world).unwrap().is_empty());
     }
 }

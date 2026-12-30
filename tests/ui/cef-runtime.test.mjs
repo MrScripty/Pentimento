@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cefRuntimeDirectory, lockedCefBinding } from '../../scripts/cef-runtime.mjs';
@@ -32,6 +32,24 @@ function fixture(t, version = '154.0.34') {
 test('CEF runtime resolves only matching packaged resources beside the executable', t => {
     const directory = fixture(t);
     assert.equal(cefRuntimeDirectory(directory, binding, pin), directory);
+});
+
+test('CEF runtime is put beside the executable if Cargo left it in the build folder', t => {
+    const directory = mkdtempSync(join(tmpdir(), 'pentimento-cef-layout-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const nested = join(directory, 'build');
+    cpSync(fixture(t), nested, { recursive: true });
+    assert.equal(cefRuntimeDirectory(directory, binding, pin), directory);
+    assert.equal(readFileSync(join(directory, 'locales/en-US.pak'), 'utf8'), 'fixture');
+    // The files of an earlier version give way to the ones that belong to the binding.
+    rmSync(join(directory, 'libcef.so'));
+    writeFileSync(join(directory, 'libcef.so'), 'earlier');
+    assert.equal(cefRuntimeDirectory(directory, binding, pin), directory);
+    assert.equal(readFileSync(join(directory, 'libcef.so'), 'utf8'), 'fixture');
+    rmSync(directory, { recursive: true, force: true });
+    cpSync(fixture(t, '154.0.35'), nested, { recursive: true });
+    assert.throws(() => cefRuntimeDirectory(directory, binding, pin), /does not match/);
+    assert.throws(() => readFileSync(join(directory, 'libcef.so')), /ENOENT/);
 });
 
 test('CEF runtime rejects older and newer archives rather than selecting a stale cache', t => {

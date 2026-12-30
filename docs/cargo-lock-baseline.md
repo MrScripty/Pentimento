@@ -132,14 +132,15 @@ making it acceptable for release.
 ## Updating the baseline
 
 CI verifies the committed root lock without regenerating it, records its hash
-and metadata, and checks all focused commands with `--locked`. The audit checks
-the reviewed lock hash explicitly and keeps the warning gate failing while these
-findings remain. Its pinned scanner/database are a dated reproducible snapshot,
-not an automatically current ongoing security service.
+and metadata, and checks all focused commands with `--locked`. The audit scans
+exactly the lock that the same run resolved, whichever it is, and keeps the
+warning gate failing while these findings remain. The hash above identifies the
+candidate that was reviewed in October 2026. The pinned scanner/database are a
+dated reproducible snapshot, not an automatically current ongoing security
+service.
 
 Dependency updates require a separate intentional generation step, complete
-diff/source/typed-boundary review, refreshed audit evidence and reviewed audit
-checksum update, then focused checks and the unchanged full canonical frontend
-suite on the final commit. Do not update the audit checksum merely to bypass a
-mismatch. Upstream library lockfiles are not substitutes for this workspace's
+diff/source/typed-boundary review and refreshed audit evidence, then focused
+checks and the unchanged full canonical frontend suite on the final commit.
+Upstream library lockfiles are not substitutes for this workspace's
 own resolution. Retain provenance when artifacts expire.

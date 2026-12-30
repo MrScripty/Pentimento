@@ -1,7 +1,10 @@
 //! Adapter between Pentimento world snapshots and the headless renderer.
 use super::*;
+pub(crate) mod canvases;
 pub(crate) mod indirect;
 mod input;
+#[cfg(test)]
+mod tests;
 #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
 pub(crate) use indirect::probe;
 mod shot;

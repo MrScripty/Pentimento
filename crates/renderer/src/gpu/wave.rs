@@ -1,6 +1,6 @@
-//! One wave per path depth, followed by one bounded shadow batch per light.
+//! One wave per path depth, followed by bounded shadow batches per light and sampling technique.
 //! Paths retain independent random streams even as shadow rays are compacted.
-use super::super::{Hit, LightPath};
+use super::super::{Hit, LightPath, direct::Technique};
 use super::*;
 use rayon::prelude::*;
 
@@ -21,44 +21,59 @@ impl Intersector {
             .map(|(path, contact)| {
                 let hit =
                     contact.and_then(|(object, point)| studio.gpu_visible(path, object, point));
+                if let Some(hit) = &hit {
+                    path.prepare_entry(studio, hit);
+                }
                 (hit, Vec3::ZERO)
             })
             .collect();
 
+        let sheet = hits
+            .iter()
+            .any(|(h, _)| h.as_ref().is_some_and(|h| h.sheet.0 > 0.));
+        let skin = paths.iter().any(|p| p.entry.is_some());
         for source in 0..studio.lights.light_count() {
-            rays.clear();
-            let pending: Vec<_> = hits
-                .par_iter_mut()
-                .zip(paths.par_iter_mut())
-                .filter_map(|((hit, total), path)| {
-                    let connection = hit.as_ref()?.connection(path, studio, source)?;
-                    if !connection.sample.shadows {
-                        *total += connection.radiance;
-                        return None;
-                    }
-                    Some((total, connection))
-                })
-                .collect();
-            rays.extend(
+            for method in Technique::ALL {
+                match method {
+                    Technique::Gloss if !studio.lights.is_extended(source) => continue,
+                    Technique::Sheet if !sheet => continue,
+                    Technique::Skin if !skin => continue,
+                    _ => (),
+                }
+                rays.clear();
+                let pending: Vec<_> = hits
+                    .par_iter_mut()
+                    .zip(paths.par_iter_mut())
+                    .filter_map(|((hit, total), path)| {
+                        let connection = hit.as_ref()?.connection(path, studio, source, method)?;
+                        if !connection.sample.shadows {
+                            *total += connection.radiance;
+                            return None;
+                        }
+                        Some((total, connection))
+                    })
+                    .collect();
+                rays.extend(
+                    pending
+                        .iter()
+                        .map(|(_, c)| (c.origin, c.sample.direction, c.sample.distance)),
+                );
+                let blockers = self.intersect(&rays)?;
                 pending
-                    .iter()
-                    .map(|(_, c)| (c.origin, c.sample.direction, c.sample.distance)),
-            );
-            let blockers = self.intersect(&rays)?;
-            pending
-                .into_par_iter()
-                .zip(blockers)
-                .for_each(|((total, c), blocker)| {
-                    let transmission = studio.shadow_transmission(
-                        c.origin,
-                        c.sample.direction,
-                        c.sample.distance,
-                        blocker,
-                    );
-                    if transmission != Vec3::ZERO {
-                        *total += c.radiance * transmission;
-                    }
-                });
+                    .into_par_iter()
+                    .zip(blockers)
+                    .for_each(|((total, c), blocker)| {
+                        let transmission = studio.shadow_transmission(
+                            c.origin,
+                            c.sample.direction,
+                            c.sample.distance,
+                            blocker,
+                        );
+                        if transmission != Vec3::ZERO {
+                            *total += c.radiance * transmission;
+                        }
+                    });
+            }
         }
         Ok(hits)
     }

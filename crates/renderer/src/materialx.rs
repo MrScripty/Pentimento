@@ -469,6 +469,9 @@ impl Program {
             .filter(|n| n.dot(sample.normal) > 0.)
             .unwrap_or(sample.normal);
         Hit {
+            object: sample.object.index,
+            sheet: (0., Vec3::ZERO),
+            below: None,
             offset_normal: Vec3::ZERO,
             light_cosine: 0.,
             unlit: s.unlit,

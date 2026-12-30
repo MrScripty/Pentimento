@@ -127,6 +127,8 @@ mod projection_mode;
 mod projection_painting;
 mod render_camera;
 #[cfg(feature = "mesh_painting")]
+mod rest_shape;
+#[cfg(feature = "mesh_painting")]
 mod resting;
 #[cfg(feature = "sculpting")]
 mod sculpt_mode;
@@ -195,9 +197,9 @@ pub use project::agent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use project::{DesktopOpen, DesktopProjectPlugin};
 pub use project::{
-    ProjectRevision, ProjectState as ProjectOwner, finish_project_operation, open_project_bytes,
-    project_bytes, project_file_as_json, project_generation, project_has_unsaved_changes,
-    project_revision, project_snapshot,
+    ProjectRevision, ProjectState as ProjectOwner, begin_project, finish_project_operation,
+    open_project_bytes, project_bytes, project_file_as_json, project_generation,
+    project_has_unsaved_changes, project_revision, project_snapshot,
 };
 pub use projection_mode::{
     ProjectionEvent, ProjectionMode, ProjectionModePlugin, ProjectionTarget,

@@ -18,7 +18,9 @@ pub mod agent;
 pub const GPU_ENABLED: bool = cfg!(all(feature = "gpu", not(target_arch = "wasm32")));
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RAYS: usize = 65536;
+mod below;
 mod bsdf;
+mod direct;
 mod emitter;
 mod environment;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -52,6 +54,8 @@ pub struct RenderSettings {
     pub exposure: f32,
     /// Exclude the background from primary rays. Reflections still see it.
     pub transparent: bool,
+    /// Denoise after tracing, with the same row budget as incremental rendering.
+    pub denoise: bool,
     /// Sample moving light patterns at this time, in seconds.
     pub seconds: f32,
 }
@@ -69,12 +73,14 @@ impl Default for RenderSettings {
             seed: 1,
             exposure: 1.,
             transparent: false,
+            denoise: true,
             seconds: 0.,
         }
     }
 }
 
 struct Geometry {
+    index: u32,
     #[cfg(not(target_arch = "wasm32"))]
     id: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -90,6 +96,9 @@ struct Geometry {
 }
 
 struct Hit {
+    object: u32,
+    sheet: (f32, Vec3),
+    below: Option<below::Below>,
     /// Geometric normal towards the incident ray, scaled to clear the triangle.
     offset_normal: Vec3,
     light_cosine: f32,
@@ -176,6 +185,7 @@ impl Studio {
             let surface = painting::RayMesh::new(positions, faces, piece.uvs)
                 .map_err(|e| format!("Cannot trace {}: {e:?}", piece.name))?;
             objects.push(Geometry {
+                index: objects.len() as u32,
                 #[cfg(not(target_arch = "wasm32"))]
                 id: piece.id,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -217,28 +227,6 @@ impl Studio {
     fn sky(&self, dir: Vec3, primary: bool, jitter: Vec2) -> Vec3 {
         self.working_space.from_rec709() * self.lights.environment(dir, primary, jitter)
     }
-
-    fn direct(&self, hit: &Hit, path: &mut LightPath) -> Vec3 {
-        let mut total = Vec3::ZERO;
-        for light in 0..self.lights.light_count() {
-            let Some(connection) = hit.connection(path, self, light) else {
-                continue;
-            };
-            let transmission = if connection.sample.shadows {
-                self.transmission(
-                    connection.origin,
-                    connection.sample.direction,
-                    connection.sample.distance,
-                )
-            } else {
-                Vec3::ONE
-            };
-            if transmission != Vec3::ZERO {
-                total += connection.radiance * transmission;
-            }
-        }
-        total
-    }
 }
 
 struct Connection {
@@ -272,36 +260,16 @@ impl Hit {
         (dir.dot(self.offset_normal) * side > 0.)
             .then_some(self.position + side * self.offset_normal)
     }
-
-    // Both devices draw one sample per analytic light in source order.
-    fn connection(
-        &self,
-        path: &mut LightPath,
-        studio: &Studio,
-        source: usize,
-    ) -> Option<Connection> {
-        if self.unlit {
-            return None;
-        }
-        let origin = self.position + self.offset_normal;
-        let mut sample = studio.lights.sample(source, origin, path.random.pair())?;
-        sample.irradiance = studio.working_space.from_rec709() * sample.irradiance;
-        let cosine = sample.direction.dot(self.normal);
-        if !self.reflects(sample.direction) {
-            return None;
-        }
-        let radiance = self.brdf(-path.dir, sample.direction) * sample.irradiance * cosine;
-        Some(Connection {
-            origin,
-            sample,
-            radiance,
-        })
-    }
 }
 
 /// A random stream travels with its path, even when GPU batches compact
 /// surviving rays after a bounce. Only intersection varies by device.
 struct LightPath {
+    plain: Vec3,
+    sharp: bool,
+    inside: bool,
+    before: f32,
+    entry: Option<below::Entry>,
     reflection_pdf: f32,
     origin: Vec3,
     dir: Vec3,
@@ -313,6 +281,30 @@ struct LightPath {
 }
 
 impl LightPath {
+    fn new(origin: Vec3, dir: Vec3, random: Random) -> Self {
+        Self {
+            origin,
+            dir,
+            random,
+            reflection_pdf: 0.,
+            depth: 0,
+            throughput: Vec3::ONE,
+            radiance: Vec3::ZERO,
+            alpha: 1.,
+            sharp: true,
+            inside: false,
+            before: 0.,
+            plain: Vec3::ZERO,
+            entry: None,
+        }
+    }
+    fn prepare_entry(&mut self, studio: &Studio, hit: &Hit) {
+        self.entry = hit
+            .below
+            .as_ref()
+            .and_then(|below| studio.entry(hit, below, &mut self.random));
+    }
+
     fn result(&self) -> Vec4 {
         self.radiance.extend(self.alpha)
     }
@@ -325,30 +317,50 @@ impl LightPath {
         batched_direct: Option<Vec3>,
     ) -> bool {
         let primary = self.depth == 0;
+        let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
+        let to_working = studio.working_space.from_rec709();
         if primary {
+            // Composite the premultiplied camera-only foreground exactly once.
+            let canvas = studio.lights.canvas(self.origin, self.dir, distance);
+            self.radiance = to_working * canvas.truncate();
+            self.throughput *= 1. - canvas.w;
             if settings.transparent && nearest.is_none() {
-                self.alpha = 0.;
+                self.alpha = canvas.w;
+                self.plain = self.radiance;
                 return false;
             }
-            let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
-            let (keep, haze) = studio.lights.through_medium(self.dir, distance);
-            self.radiance += studio.working_space.from_rec709() * haze;
-            self.throughput *= studio.working_space.from_rec709() * keep;
+        }
+        if self.sharp && !self.inside {
+            let (keep, haze) = studio
+                .lights
+                .medium_segment(self.dir, self.before, distance);
+            self.before += distance;
+            self.radiance += self.throughput * (to_working * haze);
+            self.throughput *= to_working * keep;
         }
         let Some(hit) = nearest else {
             self.radiance += self.throughput
                 * studio.environment.weight(self.dir, self.reflection_pdf)
                 * studio.sky(self.dir, primary, self.random.pair());
+            if primary {
+                self.plain = self.radiance;
+            }
             return false;
         };
         self.radiance +=
             self.throughput * studio.mesh_emission(hit, self.origin, self.reflection_pdf);
+        if primary {
+            self.plain = self.radiance;
+        }
         if hit.unlit {
             return false;
         }
         let offset = hit.offset_normal;
         let view = -self.dir;
-        let direct = batched_direct.unwrap_or_else(|| studio.direct(hit, self));
+        let direct = batched_direct.unwrap_or_else(|| {
+            self.prepare_entry(studio, hit);
+            studio.direct(hit, self)
+        });
         let mesh = studio.mesh_light(
             hit,
             hit.position + offset,
@@ -367,13 +379,31 @@ impl LightPath {
         if self.depth == settings.bounces {
             return false;
         }
-        let Some((dir, weight)) = hit.scatter(view, &mut self.random) else {
+        let Some((mut dir, mut weight, sharp, body)) = hit.scatter_event(view, &mut self.random)
+        else {
             return false;
         };
-        let Some(origin) = hit.continuation_origin(dir) else {
+        let Some(mut origin) = hit.continuation_origin(dir) else {
             return false;
         };
         self.reflection_pdf = hit.reflection_pdf(view, dir);
+        self.sharp &= sharp;
+        if sharp && dir.dot(hit.normal) < 0. {
+            self.inside = hit.entering;
+        }
+        if body
+            && let Some(below) = &hit.below
+            && self.random.next() < below.share
+        {
+            let Some(entry) = self.entry.take() else {
+                return false;
+            };
+            weight *= entry.keep;
+            dir = self.random.cosine_hemisphere(entry.normal);
+            origin = entry.position + entry.normal * hit.offset_normal.length();
+            // No matching direct sample originates at the displaced point.
+            self.reflection_pdf = 0.;
+        }
         self.dir = dir;
         self.origin = origin;
         self.throughput *= weight * hit.occlusion;

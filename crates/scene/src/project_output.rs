@@ -105,9 +105,11 @@ pub(super) mod surfaces {
                 .0;
             let placement = doc.placement(id, sun);
             let mut stack = UvLayers::restore((**layers).clone())?;
-            evaluate(&mut stack, &object.mesh, placement, &AtomicBool::new(false)).map_err(
-                |reason| format!("Cannot evaluate paint on object {}. {reason}", doc.id),
-            )?;
+            crate::rest_shape::at_rest(doc.animation.as_deref(), &object.mesh)
+                .and_then(|mesh| evaluate(&mut stack, &mesh, placement, &AtomicBool::new(false)))
+                .map_err(|reason| {
+                    format!("Cannot evaluate paint on object {}. {reason}", doc.id)
+                })?;
             doc.uv_layers = Some(Arc::new(stack.document().clone()));
         }
 

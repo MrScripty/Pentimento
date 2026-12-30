@@ -28,7 +28,7 @@ fn job() -> Job {
             width: 4,
             height: 4,
             samples: 2,
-            ..RenderSettings::default()
+            ..Job::default().settings
         },
         ..Job::default()
     }
