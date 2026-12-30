@@ -116,8 +116,31 @@ def rebuilt(binary, root):
         assert c.send("undo") == scene
 
 
+def reduced(binary):
+    """Fewer faces use the same texels, so paint and patterns stay where they are."""
+    def covered(data):
+        return sum(abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2
+                   for a, b, c in data["uvs"])
+
+    with Client(binary) as c:
+        paint = layers(stroke([[0.2, 0.5], [0.8, 0.5]], [1, 0.1, 0.01, 1]), size=[128, 128])
+        before = c.send("edit", edits=[ADD, paint, sculpt(cover("Clear"))])
+        original = c.send("sculpt_surface", id="1")
+        spots = [[0.3, 0.5], [0.6, 0.5], [0.5, 0.8]]
+        colors = [c.send("sample_paint", id="1", uv=uv) for uv in spots]
+        for quads in (False, True):
+            scene = c.send("edit", edits=[sculpt(dict(op="reduce", keep=0.6, quads=quads))])
+            data = c.send("sculpt_surface", id="1")
+            assert data["info"]["triangles"] < 0.8 * original["info"]["triangles"]
+            assert abs(covered(data) / covered(original) - 1) < 0.02, "another texture layout"
+            assert [c.send("sample_paint", id="1", uv=uv) for uv in spots] == colors
+            assert scene["objects"][0]["layers"] == before["objects"][0]["layers"]
+            c.send("undo")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         protected(sys.argv[1], Path(temp).resolve())
         rebuilt(sys.argv[1], Path(temp).resolve())
+    reduced(sys.argv[1])
     print("Sculpting protection, levels, brush edits and reopening passed")

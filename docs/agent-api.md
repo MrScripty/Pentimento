@@ -246,6 +246,8 @@ Use the following edit fields with the corresponding `op`.
   `describe.sculpt_brushes` and send local position, normal, pressure and
   time samples. The [sculpt client](../tests/agent/sculpting.py) demonstrates
   masking, subdivision, levels, remeshing, reduction and quad reconstruction.
+  Reducing keeps the texture layout. The other rebuilds make a new one and move
+  paint into it.
 - `paint` takes `id`, bottom-left `uv`, `radius` in texels, linear `rgba` and
   square DirectUV atlas `size`. Match the size on subsequent dabs.
 - `import` takes an absolute `path` to GLB, glTF, OBJ, STL or PLY and

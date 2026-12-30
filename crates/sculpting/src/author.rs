@@ -232,16 +232,19 @@ pub enum Action {
 }
 
 impl Action {
-    /// Rebuilds may discard texture coordinates or put unrelated points on
+    /// These may discard texture coordinates or put unrelated points on
     /// the same texel. A caller with painted surfaces should transfer them.
+    /// Reducing keeps the coordinates, so paint stays where it is.
     pub fn changes_layout(&self) -> bool {
         matches!(
             self,
-            Self::Remesh { .. }
-                | Self::Symmetrize { .. }
-                | Self::Quadrangulate { .. }
-                | Self::Reduce { .. }
+            Self::Remesh { .. } | Self::Symmetrize { .. } | Self::Quadrangulate { .. }
         )
+    }
+
+    /// Make a new surface, which has no detail levels.
+    fn rebuilds(&self) -> bool {
+        self.changes_layout() || matches!(self, Self::Reduce { .. } | Self::Subdivide)
     }
 
     pub fn apply(
@@ -250,7 +253,7 @@ impl Action {
         cancel: &Cancel,
     ) -> Result<ChunkedMesh, OperationError> {
         cancel.check()?;
-        if source.level_count() > 1 && (self.changes_layout() || matches!(self, Self::Subdivide)) {
+        if source.level_count() > 1 && self.rebuilds() {
             return Err(invalid(
                 "Delete other detail levels explicitly or use a triangle copy before rebuilding",
             ));

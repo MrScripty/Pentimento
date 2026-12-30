@@ -130,6 +130,11 @@ impl ProjectDocument {
             };
         }
         o.surface = Some(SurfaceDocument(mesh));
+        // Materials follow the shape, so their maps have to be made again.
+        if let Some(layers) = &mut o.uv_layers {
+            let recipes = layers.recipes(|_| false);
+            *layers = Arc::new(recipes);
+        }
         Ok(())
     }
 
