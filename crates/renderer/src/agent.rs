@@ -189,6 +189,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// Resume light mixing from a host-provided archive with no scene loaded.
+    pub fn from_lightmap(map: crate::FrameLightmap) -> Self {
+        Self {
+            lightmap: Some(map),
+            ..Default::default()
+        }
+    }
+
     /// Begin with a prepared project. A successful inline load or clear
     /// discards both the original project and its default job.
     pub fn from_renderer(renderer: Renderer, defaults: Job) -> Self {
@@ -279,7 +287,7 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","set_display","view","load","set_materials","render","render_diffuse_gpu","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","read_chunk","release","clear"],
+                    "operations":["describe","set_display","view","load","set_materials","render","render_diffuse_gpu","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","archive","read_chunk","release","clear"],
                     "atlas_id":self.atlas.current(),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats","preview","rgba32f"],
@@ -342,6 +350,7 @@ impl Session {
             "bake_atlas" => self.bake_atlas(raw),
             "lightmap" => self.capture(raw),
             "relight" => self.relight(raw),
+            "archive" => self.archive(raw),
             "read_chunk" => self.exports.read(raw),
             "release" => self.exports.release(raw),
             "clear" => {

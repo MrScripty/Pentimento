@@ -597,6 +597,7 @@ impl Pixel {
     }
 }
 
+#[derive(Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Passes {
     indirect: Vec3,

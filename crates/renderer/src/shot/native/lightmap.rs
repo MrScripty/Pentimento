@@ -4,6 +4,7 @@ use super::*;
 use crate::cryptomatte::MatteNames;
 use std::collections::HashMap;
 
+mod archive;
 mod mix;
 pub use mix::{LightGroup, LightMix};
 
@@ -157,6 +158,7 @@ pub(super) struct Capture {
     sources: Vec<String>,
     ids: Vec<u64>,
     names: MatteNames,
+    objects: Vec<(String, String, String)>,
     primary: Vec<Receiver>,
     positions: Vec<Vec3>,
     parts: Vec<Vec3>,
@@ -196,6 +198,7 @@ impl Capture {
         Ok(Self {
             ids: studio.objects.iter().map(|o| o.id).collect(),
             names: MatteNames::new(&objects)?,
+            objects,
             primary: (0..pixels).map(|_| Receiver::default()).collect(),
             positions: vec![Vec3::ZERO; pixels],
             parts: vec![Vec3::ZERO; pixels * (PREFIX + sources.len() * SOURCE)],
@@ -349,6 +352,16 @@ impl FrameLightmap {
     /// Mixed RGBA plus the original source layers, guides and Cryptomatte.
     /// Repeated exports always start from the unmodified capture.
     pub fn exr(&self, mix: &LightMix) -> Result<Vec<u8>, String> {
+        self.encode_map(mix, false)
+    }
+
+    /// Add lossless per-receiver working-space samples to the compositing EXR.
+    /// Use [Self::from_archive] to resume editing without loading the scene.
+    pub fn archive_exr(&self, mix: &LightMix) -> Result<Vec<u8>, String> {
+        self.encode_map(mix, true)
+    }
+
+    fn encode_map(&self, mix: &LightMix, editable: bool) -> Result<Vec<u8>, String> {
         use exr::prelude::{
             AnyChannel, AnyChannels, Encoding, FlatSamples, Image, Layer, LayerAttributes,
             WritableImage,
@@ -459,6 +472,9 @@ impl FrameLightmap {
             &mut channels,
             &mut attributes,
         )?;
+        if editable {
+            self.append_archive(&mut attributes, &mut channels)?;
+        }
         let [w, h] = self.report.size;
         if (w as usize).checked_mul(h as usize) != Some(count) {
             return Err("Frame dimensions changed".into());

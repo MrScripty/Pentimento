@@ -279,7 +279,11 @@ fn mixing_one_receiver_preserves_the_other_at_a_transparent_edge() {
     let map = studio.lightmap(&shot, |_, _| true).unwrap().unwrap();
     let original = map.pixels(&LightMix::default()).unwrap();
     let mix: LightMix = serde_json::from_str(r#"{"objects":{"7":{"emission":[0,0,0]}}}"#).unwrap();
-    let layer = decode(map.exr(&mix).unwrap());
+    let archive = map.archive_exr(&mix).unwrap();
+    let restored = FrameLightmap::from_archive(&archive).unwrap();
+    assert_eq!(restored.pixels(&LightMix::default()).unwrap(), original);
+    assert_eq!(restored.pixels(&mix).unwrap(), map.pixels(&mix).unwrap());
+    let layer = decode(restored.exr(&mix).unwrap());
     assert!(channel(&layer, "CryptoObject00.A").iter().any(|&v| v > 0.));
     for (i, p) in original.iter().enumerate() {
         assert_eq!(channel(&layer, "R")[i], 0.);
@@ -448,5 +452,28 @@ fn lobe_layers_include_each_camera_event_once() {
         r#"{"transmission":-2}"#,
     ] {
         assert!(map.pixels(&serde_json::from_str(invalid).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn archived_frame_retains_original_working_space_and_relit_contributions() {
+    let mut shot = job();
+    shot.output_space = ColorSpace::Aces2065_1;
+    let frame = renderer(3.0).lightmap(&shot, |_, _| true).unwrap().unwrap();
+    let view = graded();
+    let bytes = frame.archive_exr(&view).unwrap();
+    assert!(FrameLightmap::from_archive(&bytes[..bytes.len() / 2]).is_err());
+    assert!(FrameLightmap::from_archive(&frame.exr(&view).unwrap()).is_err());
+    let restored = FrameLightmap::from_archive(&bytes).unwrap();
+    assert_eq!(restored.report.paths, frame.report.paths);
+    assert_eq!(restored.report.working_space, frame.report.working_space);
+    assert_eq!(restored.report.output_space, frame.report.output_space);
+    assert_eq!(restored.sources(), frame.sources());
+    let group = serde_json::from_str(
+        r#"{"diffuse":0.3,"indirect":1.5,"objects":{"1":{"lamp_0":[1,0.25,0.5]}}}"#,
+    )
+    .unwrap();
+    for mix in [LightMix::default(), view, group] {
+        assert_eq!(restored.pixels(&mix).unwrap(), frame.pixels(&mix).unwrap());
     }
 }

@@ -234,3 +234,18 @@ For supported Lambertian scenes send `render_diffuse_gpu` with the same format, 
 `mix.diffuse`, `mix.specular` and `mix.transmission` are nonnegative scalars defaulting to one. They multiply source, group and direct or indirect gains. Classification follows the first scattering event seen from the camera. Diffuse includes the subsurface approximation, specular includes coat and metallic reflection, and transmission includes backlit sheets and refraction. Visible emitters and sky have no scattering event. Adjust those with source and direct controls. Fixed foreground or haze responds to exposure.
 
 The EXR contains a second reconstruction of the original beauty. Add `fixed`, `visible` and the six RGB layers `diffuse.direct`, `diffuse.indirect`, `specular.direct`, `specular.indirect`, `transmission.direct` and `transmission.indirect`. The source layers are an alternative partition of the same light. Adding both partitions double counts radiance.
+
+## Reopening a frame after closing the worker
+
+Use `{"op":"archive"}` after capture to retain a fully editable frame in one EXR. Supply an optional `mix` to set the exported beauty. The result is an `exr_chunks` handle. Read it exactly like any other large export. Keep this file intact. Ordinary EXRs omit the extra data for continuing an edit. The [1080p example](../examples/rendering/archive.py) closes the original worker, starts another process and checks both the original and modified light levels.
+
+```sh
+python3 examples/rendering/archive.py target/release/pentimento-render-agent frame.exr
+target/release/pentimento-render-agent --lightmap frame.exr
+```
+
+The startup argument opens a local file up to 1 GiB. JSON commands cannot open paths. The new worker has `loaded:false` and a populated `lightmap_sources` list. Use `relight`, `view` and `archive` immediately. No original geometry, GPU or materials are required. Each mix starts from the ungraded capture. A new scene or clear drops the frame.
+
+Rust callers can use `FrameLightmap::archive_exr`, `FrameLightmap::from_archive` and `Session::from_lightmap`. The flat file includes viewer-friendly compositing and Cryptomatte layers plus the versioned `pentimento/lightmap/v1` attribute and `replayN.*` channels. Each slot carries a receiver index and sample count as unsigned integers and the nonzero working-space contributions as float32. A slot represents a distinct receiver at that pixel. Its order can differ from Cryptomatte ranking. Rewriting the file through a compositor can strip channels or convert precision. Keep the original archive for future editing.
+
+Storage grows with the number of contributing lights and overlapping objects. This version allows up to 128 receiver slots, 4096 total channels and 4 MiB of encoded object metadata, subject to available memory and the existing worker limits. For delivery alone use ordinary EXR or `exr_chunks`.

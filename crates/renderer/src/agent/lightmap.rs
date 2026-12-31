@@ -92,6 +92,24 @@ impl Session {
         Ok(result)
     }
 
+    pub(super) fn archive(&mut self, raw: &str) -> Result<Value, Failure> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Archive {
+            #[serde(rename = "op")]
+            _op: String,
+            #[serde(default, deserialize_with = "limits::object")]
+            mix: LightMix,
+        }
+        let command: Archive = serde_json::from_str(raw)?;
+        let map = self
+            .lightmap
+            .as_ref()
+            .ok_or_else(|| Failure::new(Code::NoLightmap, "Capture a lightmap before archiving"))?;
+        self.exports
+            .store(&map.report, map.archive_exr(&command.mix))
+    }
+
     pub(super) fn relight(&mut self, raw: &str) -> Result<Value, Failure> {
         let command: Relight = serde_json::from_str(raw)?;
         let map = self.lightmap.as_ref().ok_or_else(|| {

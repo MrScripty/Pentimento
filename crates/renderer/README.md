@@ -44,3 +44,5 @@ Use `frame.pixels(&mix)` for an in-memory preview. For a game texture, use [`ren
 ## Other clients
 
 The [render agent](../../docs/render-agent.md) accepts JSON Lines on standard input and returns images or compact statistics on standard output. To start from a saved Pentimento project, use [the project adapter](../../docs/renderer.md) or `pentimento_scene::RenderOptions::prepare_file` with the scene crate's `agent` feature. This keeps project reconstruction outside the tracing library.
+
+Use `FrameLightmap::archive_exr(&mix)` to save an editable single-file EXR. Reopen its bytes with `FrameLightmap::from_archive` to mix lights, receivers and scattering components without retracing. For a smaller compositing file use `FrameLightmap::exr`. The [worker examples](../../docs/render-agent.md) show the restart workflow and optional Python OpenColorIO integration.

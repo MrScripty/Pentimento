@@ -3,6 +3,7 @@ import argparse
 import io
 from pathlib import Path
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bindings/python"))
 from pentimento_renderer import RenderError, Worker
@@ -53,6 +54,21 @@ def basic(worker):
         raise AssertionError("Leaked chunk handle")
 
 
+def archive(worker, executable):
+    expected = worker.linear("view")[1]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "frame.exr"
+        result = worker.request("archive", mix={"exposure_stops": -2})
+        with worker.chunks(result) as blocks, path.open("xb") as output:
+            for block in blocks:
+                output.write(block)
+        with Worker(executable, "--lightmap", path) as reader:
+            assert not reader.request("describe")["loaded"]
+            assert reader.linear("view")[1] == expected
+            half = reader.linear("view", mix={"exposure_stops": -1})[1]
+            assert half[:4].tolist() == [2, -0.0625, 0.125, 1]
+
+
 def views(worker):
     from PIL import Image
     import PyOpenColorIO as ocio
@@ -94,6 +110,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with Worker(args.worker) as session:
         basic(session)
+        archive(session, args.worker)
         if args.ocio:
             views(session)
     print("Local Python worker passed")
