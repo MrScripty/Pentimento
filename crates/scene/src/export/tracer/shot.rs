@@ -26,14 +26,85 @@ fn lens(view: Option<&ViewSettings>) -> render::View {
         focus: view.focus,
         bloom: view.bloom,
         sampler: render::Sampler::Independent,
+        crop: None,
+    }
+}
+
+/// What the active camera of the project sees with these picture settings.
+fn camera(
+    world: &mut World,
+    profile: pentimento_ipc::RenderProfile,
+    seconds: f32,
+) -> Result<(RenderSettings, ViewSettings), String> {
+    let camera = world
+        .query_filtered::<&crate::OrbitCamera, With<crate::MainCamera>>()
+        .iter(world)
+        .next()
+        .ok_or("There is no camera")?;
+    let look = world
+        .get_resource::<SceneLook>()
+        .ok_or("There are no render settings")?;
+    let view = look.view.clone();
+    let settings = RenderSettings {
+        width: profile.width,
+        height: profile.height,
+        transparent: profile.transparent,
+        denoise: profile.denoise,
+        samples: profile.samples,
+        bounces: profile.bounces,
+        seed: profile.seed,
+        eye: camera.calculate_position().to_array(),
+        target: camera.target.to_array(),
+        vertical_fov: view.field_of_view,
+        exposure: Exposure {
+            ev100: view.exposure,
+        }
+        .exposure(),
+        seconds,
+    };
+    Ok((settings, view))
+}
+
+/// Camera and lens for the traced view of the Render page.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn live_camera(
+    world: &mut World,
+    profile: pentimento_ipc::RenderProfile,
+) -> Result<(RenderSettings, render::View), String> {
+    camera(world, profile, 0.).map(|(settings, view)| (settings, lens(Some(&view))))
+}
+
+/// All light in the scene, with the drawings that only the camera sees.
+pub(crate) struct Lighting {
+    lights: Setup,
+    canvases: Vec<canvases::Canvas>,
+}
+
+impl Lighting {
+    pub(crate) fn capture(world: &mut World) -> Result<Self, String> {
+        Ok(Self {
+            lights: Setup::capture(world),
+            canvases: canvases::capture(world)?,
+        })
+    }
+
+    /// Unlit drawings and weighted glow follow the exposure of the camera.
+    pub(crate) fn prepare(
+        self,
+        settings: &RenderSettings,
+        photometric: bool,
+    ) -> crate::look::illumination::Illumination {
+        let mut lights = self.lights.prepare(settings.seconds, photometric);
+        lights.canvases = self.canvases;
+        lights.exposure_unit = settings.exposure.recip();
+        lights
     }
 }
 
 pub(crate) struct Snapshot {
     object_ids: Vec<Option<u64>>,
     scene: Scene,
-    canvases: Vec<canvases::Canvas>,
-    lights: Setup,
+    light: Lighting,
     settings: RenderSettings,
     view: Option<ViewSettings>,
 }
@@ -59,32 +130,7 @@ impl Snapshot {
         profile: pentimento_ipc::RenderProfile,
         seconds: f32,
     ) -> Result<Self, String> {
-        let camera = world
-            .query_filtered::<&crate::OrbitCamera, With<crate::MainCamera>>()
-            .iter(world)
-            .next()
-            .ok_or("There is no camera")?;
-        let look = world
-            .get_resource::<SceneLook>()
-            .ok_or("There are no render settings")?;
-        let view = look.view.clone();
-        let settings = RenderSettings {
-            width: profile.width,
-            height: profile.height,
-            transparent: profile.transparent,
-            denoise: profile.denoise,
-            samples: profile.samples,
-            bounces: profile.bounces,
-            seed: profile.seed,
-            eye: camera.calculate_position().to_array(),
-            target: camera.target.to_array(),
-            vertical_fov: view.field_of_view,
-            exposure: Exposure {
-                ev100: view.exposure,
-            }
-            .exposure(),
-            seconds,
-        };
+        let (settings, view) = camera(world, profile, seconds)?;
         Self::capture(world, settings, Some(view))
     }
 
@@ -115,23 +161,17 @@ impl Snapshot {
             })
             .collect();
         let scene = input::capture(world, choice, objects)?;
-        let lights = Setup::capture(world);
         Ok(Self {
             object_ids,
-            canvases: canvases::capture(world)?,
             scene,
-            lights,
+            light: Lighting::capture(world)?,
             settings,
             view,
         })
     }
 
     pub(crate) fn start(self) -> Result<OfflineRender, String> {
-        let mut lights = self
-            .lights
-            .prepare(self.settings.seconds, self.view.is_some());
-        lights.canvases = self.canvases;
-        lights.exposure_unit = self.settings.exposure.recip();
+        let lights = self.light.prepare(&self.settings, self.view.is_some());
         let scene = input::convert(self.scene, self.object_ids)?;
         render::OfflineRender::with_space(
             scene,
@@ -141,6 +181,14 @@ impl Snapshot {
             render::ColorSpace::AcesCg,
         )
         .map(OfflineRender)
+    }
+
+    /// Prepare the scene once for many pictures of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn renderer(self) -> Result<render::Renderer, String> {
+        let lights = self.light.prepare(&self.settings, self.view.is_some());
+        let scene = input::convert(self.scene, self.object_ids)?;
+        render::Renderer::with_space(scene, lights, render::ColorSpace::AcesCg)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -389,9 +437,7 @@ impl RenderOptions {
         let mut settings = snapshot.settings;
         settings.exposure *= self.exposure_stops.exp2();
         settings.validate(&view)?;
-        let mut lights = snapshot.lights.prepare(settings.seconds, true);
-        lights.canvases = snapshot.canvases;
-        lights.exposure_unit = settings.exposure.recip();
+        let lights = snapshot.light.prepare(&settings, true);
         let ids = snapshot.object_ids;
         if let Some(id) = self.materials.keys().find(|id| !ids.contains(&Some(**id))) {
             return Err(format!("No visible renderable object with project ID {id}"));

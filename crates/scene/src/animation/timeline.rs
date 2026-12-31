@@ -7,7 +7,7 @@ use crate::surface_cache::{fingerprint, size};
 use crate::{CanvasPlane, OutboundUiMessages, Selectable, Selected};
 use bevy::{camera::primitives::Aabb, ecs::change_detection::Tick, prelude::*};
 use pentimento_ipc::{
-    BevyToUi, EditMode, TimelineAction, TimelineBone, TimelineClip, TimelineShape, TimelineState,
+    BevyToUi, TimelineAction, TimelineBone, TimelineClip, TimelineShape, TimelineState,
     TimelineTrack,
 };
 
@@ -88,7 +88,7 @@ pub(crate) fn pause(world: &mut World) {
 }
 
 fn selected(world: &mut World) -> Option<Entity> {
-    if crate::edit_mode::current(world) != EditMode::None {
+    if !crate::edit_mode::current(world).on_objects() {
         return None;
     }
     let mut query = world.query_filtered::<Entity, (With<Selected>, With<Selectable>)>();

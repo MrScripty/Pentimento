@@ -8,14 +8,15 @@ use pentimento_ipc::{
     ModelingState, Modifiers, ObjectCommand, ObjectMaterial, PaintBrushPresetInfo,
     PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
     PaintTargetState, PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings,
-    PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo,
-    SceneObject, SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
-    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
-    SculptLevels, SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo,
-    SculptPreviewStage, SculptRebuild, SculptShading, SculptTool, SelectedMaterial,
-    SurfaceMaskSettings, SurfaceState, Surroundings, TimelineAction, TimelineBone, TimelineClip,
-    TimelineShape, TimelineState, TimelineTrack, Transform3D, Turntable, UiToBevy,
-    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, RenderPageCommand,
+    RenderPageState, RenderTool, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand,
+    SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
+    SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels,
+    SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage,
+    SculptRebuild, SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings, SurfaceState,
+    Surroundings, TimelineAction, TimelineBone, TimelineClip, TimelineShape, TimelineState,
+    TimelineTrack, TraceDevice, TracedView, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
+    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -38,6 +39,13 @@ fn material() -> ObjectMaterial {
         clearcoat: 0.0,
         clearcoat_roughness: 0.5,
         double_sided: false,
+    }
+}
+
+fn traced_view() -> TracedView {
+    TracedView {
+        region: Some([0.25, 0.25, 0.5, 0.75]),
+        ..Default::default()
     }
 }
 
@@ -190,6 +198,11 @@ fn main() {
             BevyToUi::EditModeChanged {
                 mode: EditMode::Paint,
             },
+            BevyToUi::RenderPageChanged(Box::new(RenderPageState {
+                view: traced_view(),
+                devices: vec![TraceDevice::Cpu, TraceDevice::Gpu],
+                ..Default::default()
+            })),
             BevyToUi::MeshEditModeChanged {
                 active: true,
                 selection_mode: MeshSelectionMode::Face,
@@ -747,6 +760,10 @@ fn main() {
                 },
             }),
             UiToBevy::CancelSequence,
+            UiToBevy::RenderPage(RenderPageCommand::GetState),
+            UiToBevy::RenderPage(RenderPageCommand::SetView(traced_view())),
+            UiToBevy::RenderPage(RenderPageCommand::SetTool(RenderTool::Region)),
+            UiToBevy::RenderPage(RenderPageCommand::Restart),
             UiToBevy::LookCommand(LookCommand::GetState),
             UiToBevy::LookCommand(LookCommand::AddLight {
                 kind: LightKind::Area,

@@ -5,7 +5,7 @@ use pentimento_ipc::{
     UiToBevy,
 };
 
-pub const MODES: [(EditMode, &str, &str); 4] = [
+pub const MODES: [(EditMode, &str, &str); 5] = [
     (EditMode::None, "Object", "Select, move and add objects"),
     (
         EditMode::Paint,
@@ -22,12 +22,17 @@ pub const MODES: [(EditMode, &str, &str); 4] = [
         "Edit mesh",
         "Model the selected object from vertices, edges and faces (Tab)",
     ),
+    (
+        EditMode::Render,
+        "Render",
+        "Light the scene, set its look and render it (F12)",
+    ),
 ];
 
 /// Whether the mode at hand can undo and redo.
 pub fn history(state: &NativeUiState) -> [bool; 2] {
     match state.edit_mode {
-        EditMode::None => state
+        EditMode::None | EditMode::Render => state
             .look
             .as_ref()
             .map_or([false; 2], |l| [l.can_undo, l.can_redo]),
@@ -45,7 +50,7 @@ pub fn history(state: &NativeUiState) -> [bool; 2] {
 
 pub fn history_step(mode: EditMode, redo: bool) -> UiToBevy {
     match mode {
-        EditMode::None => UiToBevy::LookCommand(LookCommand::Object(if redo {
+        EditMode::None | EditMode::Render => UiToBevy::LookCommand(LookCommand::Object(if redo {
             SceneObjectCommand::Redo
         } else {
             SceneObjectCommand::Undo
@@ -162,7 +167,7 @@ impl Menu {
             }
             Self::Edit => {
                 let [undo, redo] = history(state);
-                let selected = state.edit_mode == EditMode::None
+                let selected = state.edit_mode.on_objects()
                     && state.look.as_ref().is_some_and(|look| look.selected > 0);
                 vec![
                     item(Undo, "Undo", "Ctrl Z", undo),

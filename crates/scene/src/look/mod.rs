@@ -32,6 +32,7 @@ mod surroundings;
 mod tests;
 mod turntable;
 mod view;
+pub(crate) mod watch;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use {medium::Numbers as MediumNumbers, surroundings::WHITE, view::exact_colors};

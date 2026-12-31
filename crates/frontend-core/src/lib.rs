@@ -24,6 +24,7 @@ pub mod numbers;
 pub mod object_surface;
 pub mod painted_height;
 pub mod pictures;
+pub mod render;
 pub mod sculpt;
 pub mod timeline;
 pub mod workspace;

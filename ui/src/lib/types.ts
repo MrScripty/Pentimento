@@ -21,7 +21,7 @@ export interface NativeKeyboardEvent {
 }
 
 // Edit mode
-export type EditMode = 'None' | 'Paint' | 'MeshEdit' | 'Sculpt';
+export type EditMode = 'None' | 'Paint' | 'MeshEdit' | 'Sculpt' | 'Render';
 
 export type GizmoMode = 'None' | 'Translate' | 'Rotate' | 'Trackball' | 'Scale';
 export type GizmoAxis = 'None' | 'X' | 'Y' | 'Z' | 'XY' | 'XZ' | 'YZ';
@@ -52,6 +52,7 @@ export type BevyToUi =
     | { type: 'GizmoModeChanged'; data: { mode: GizmoMode } }
     | { type: 'AmbientOcclusionChanged'; data: { settings: AmbientOcclusionSettings } }
     | { type: 'EditModeChanged'; data: { mode: EditMode } }
+    | { type: 'RenderPageChanged'; data: RenderPageState }
     | { type: 'ProjectionModeChanged'; data: { live_projection: boolean } }
     | { type: 'MeshEditModeChanged'; data: { active: boolean; selection_mode: MeshSelectionMode; tool: MeshEditTool } }
     | { type: 'MeshEditSelectionChanged'; data: { vertex_count: number; edge_count: number; face_count: number } }
@@ -122,7 +123,36 @@ export type UiToBevy =
     | { type: 'CancelSequence' }
     | { type: 'Timeline'; data: { object: string; action: TimelineAction } }
     | { type: 'LookCommand'; data: LookCommand }
-    | { type: 'PaintedHeight'; data: PaintedHeightCommand };
+    | { type: 'PaintedHeight'; data: PaintedHeightCommand }
+    | { type: 'RenderPage'; data: RenderPageCommand };
+
+// The traced view of the Render page
+export type TraceDevice = 'Cpu' | 'Gpu';
+export type RenderTool = 'Select' | 'Region' | 'Focus';
+export type Region = [number, number, number, number];
+export interface TracedView {
+    traced: boolean;
+    paused: boolean;
+    device: TraceDevice;
+    samples: number;
+    coarseness: number;
+    region: Region | null;
+}
+export interface RenderPageState {
+    view: TracedView;
+    tool: RenderTool;
+    progress: {
+        phase: 'Idle' | 'Preparing' | 'Tracing' | 'Paused' | 'Done' | 'Failed';
+        samples: number;
+        seconds: number;
+        size: [number, number];
+        device: string;
+        message: string | null;
+    };
+    dragged: Region | null;
+    devices: TraceDevice[];
+}
+export type RenderPageCommand = 'GetState' | 'Restart' | { SetView: TracedView } | { SetTool: RenderTool };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {

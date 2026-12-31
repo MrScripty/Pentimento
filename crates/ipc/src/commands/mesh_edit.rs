@@ -14,6 +14,15 @@ pub enum EditMode {
     MeshEdit,
     /// Sculpt mode - 3D sculpting with dynamic tessellation
     Sculpt,
+    /// Render page - light, look and traced pictures of the scene
+    Render,
+}
+
+impl EditMode {
+    /// Whether whole objects and lights are selected, moved and changed here.
+    pub fn on_objects(self) -> bool {
+        matches!(self, Self::None | Self::Render)
+    }
 }
 
 /// Sub-object selection mode for mesh editing.

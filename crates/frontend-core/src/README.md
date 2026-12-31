@@ -20,6 +20,7 @@ frontend implementations depend on at runtime.
 | `timeline.rs` | Selection of animation channels and local drafts for keys, joints and shape edits. |
 | `painted_height.rs` | Ways to show painted height, and the details that baking offers. |
 | `look.rs` | Names and units of lights, surroundings and the camera. |
+| `render.rs` | Tools, choices and progress of the Render page. |
 | `modeling.rs` | Menus and adjustable numbers of mesh operations. |
 | `adjustments.rs` | Adjustments of paint and height with their numbers. |
 | `numbers.rs` | Ranges, steps, stretched sliders and how numbers are shown and typed. |

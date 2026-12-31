@@ -25,6 +25,12 @@ function assertTuple(value, length, label) {
   assert.equal(value.length, length, `${label} must have ${length} entries`);
 }
 
+function assertTracedView(view) {
+  assert.deepEqual(Object.keys(view).sort(), ['coarseness', 'device', 'paused', 'region', 'samples', 'traced']);
+  assert.match(view.device, /^(Cpu|Gpu)$/);
+  if (view.region !== null) assertTuple(view.region, 4, 'region');
+}
+
 function assertLayerInfo(layer) {
   assert.equal(typeof layer.id, 'number');
   assert.equal(typeof layer.name, 'string');
@@ -152,7 +158,14 @@ function assertBevyToUiMessage(message) {
       assert.equal(typeof message.data.settings.quality_level, 'number');
       return;
     case 'EditModeChanged':
-      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt)$/);
+      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt|Render)$/);
+      return;
+    case 'RenderPageChanged':
+      assertTracedView(message.data.view);
+      assert.match(message.data.tool, /^(Select|Region|Focus)$/);
+      assert.match(message.data.progress.phase, /^(Idle|Preparing|Tracing|Paused|Done|Failed)$/);
+      assertTuple(message.data.progress.size, 2, 'RenderPageChanged.progress.size');
+      assert.deepEqual(message.data.devices, ['Cpu', 'Gpu']);
       return;
     case 'MeshEditModeChanged':
       assert.equal(typeof message.data.active, 'boolean');
@@ -295,6 +308,11 @@ function assertUiToBevyMessage(message) {
       assert.equal(typeof (message.data.Import ?? message.data.ImportAtSource ?? message.data.Export).path, 'string');
       if (message.data.Export) for (const flag of ['selected_only', 'replace', 'own_geometry']) assert.equal(typeof message.data.Export[flag], 'boolean');
       return;
+    case 'RenderPage':
+      if (message.data === 'GetState' || message.data === 'Restart') return;
+      if (message.data.SetView) { assertTracedView(message.data.SetView); return; }
+      assert.deepEqual(message.data, { SetTool: 'Region' });
+      return;
     case 'PaintedHeight':
       if (message.data === 'GetState') return;
       if (message.data.Set) { assertPaintedHeightSettings(message.data.Set); return; }
@@ -364,7 +382,7 @@ function assertUiToBevyMessage(message) {
       assert.equal(typeof message.data.enabled, 'boolean');
       return;
     case 'SetEditMode':
-      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt)$/);
+      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt|Render)$/);
       return;
     case 'AddPaintCanvas':
       assert.ok(message.data.width === null || typeof message.data.width === 'number');

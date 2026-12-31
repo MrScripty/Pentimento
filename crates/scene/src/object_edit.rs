@@ -15,7 +15,7 @@ pub(crate) fn dispatch(world: &mut World, command: ObjectCommand) {
 pub(crate) fn dispatch_current(world: &mut World, generation: &str, command: ObjectCommand) {
     let result = if generation != crate::project_generation(world).to_string() {
         Err("The project changed. Choose the object again.".into())
-    } else if crate::edit_mode::current(world) != pentimento_ipc::EditMode::None {
+    } else if !crate::edit_mode::current(world).on_objects() {
         Err("Return to Object mode to edit the scene list.".into())
     } else if world
         .get_resource::<crate::GizmoState>()

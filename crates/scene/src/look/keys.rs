@@ -1,4 +1,4 @@
-//! Keys for objects and lights, which only object mode has.
+//! Keys for objects and lights, which only pages with whole objects have.
 
 use super::commands::object_command;
 use super::tell;
@@ -35,7 +35,7 @@ pub(crate) fn object_key(world: &mut World, code: KeyCode, ctrl: bool, shift: bo
     let free = world
         .get_resource::<crate::GizmoState>()
         .is_some_and(|gizmo| gizmo.always_visible && !gizmo.is_active);
-    if !free || crate::edit_mode::current(world) != pentimento_ipc::EditMode::None {
+    if !free || !crate::edit_mode::current(world).on_objects() {
         return;
     }
     if let Err(message) = object_command(world, command) {

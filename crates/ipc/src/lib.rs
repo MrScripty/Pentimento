@@ -53,6 +53,10 @@ pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{
     PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
 };
+pub use commands::{
+    RenderPageCommand, RenderPageState, RenderTool, TraceDevice, TracePhase, TraceProgress,
+    TracedView,
+};
 
 // Input types
 pub use input::{KeyboardEvent, Modifiers, MouseButton, MouseEvent};

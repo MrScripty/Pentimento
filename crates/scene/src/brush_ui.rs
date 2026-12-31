@@ -29,6 +29,8 @@ pub fn dispatch_brush_ui_command(world: &mut World, command: &UiToBevy) -> bool 
         }
         #[cfg(feature = "atmosphere")]
         UiToBevy::LookCommand(command) => crate::look::dispatch(world, command),
+        #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+        UiToBevy::RenderPage(command) => crate::render_page::dispatch(world, command),
         #[cfg(feature = "atmosphere")]
         UiToBevy::Timeline { object, action } => {
             crate::animation::timeline::dispatch(world, object, action)
