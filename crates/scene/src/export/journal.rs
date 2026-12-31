@@ -6,6 +6,7 @@ use crate::project_file::{FileIdentity, open_regular, publish_new, sync_director
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use web_time::{Duration, Instant};
 
 const MAGIC: &[u8] = b"PENTIMENTO-EXPORT-1\n";
 const RECORD: usize = 32 + 1 + 32 + 32;
@@ -50,6 +51,20 @@ fn io(e: std::io::Error) -> String {
     format!("Export journal failed: {e}")
 }
 
+/// Take the lease. A program that this one is just starting holds its open files for a
+/// moment, and with them the lease of an export that has ended.
+fn lock(lease: &File) -> bool {
+    const PATIENCE: Duration = Duration::from_millis(250);
+    let begun = Instant::now();
+    while lease.try_lock().is_err() {
+        if cfg!(target_arch = "wasm32") || begun.elapsed() > PATIENCE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
 impl Journal {
     pub fn acquire(model: &Path, count: usize) -> Result<Self, String> {
         let folder = model.with_file_name(format!(".pentimento-export-{}", tag(model).to_hex()));
@@ -87,9 +102,9 @@ impl Journal {
                 .open(&path)
                 .map_err(io)?
         };
-        lease
-            .try_lock()
-            .map_err(|_| format!("Another export to {} is running.", model.display()))?;
+        if !lock(&lease) {
+            return Err(format!("Another export to {} is running.", model.display()));
+        }
         let mut journal = Self {
             folder,
             lease: None,
