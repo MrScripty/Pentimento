@@ -787,9 +787,13 @@ fn atlas_pages_bakes_and_failed_replacement_share_one_geometry_revision() {
         "{stats}"
     );
     assert!(stats["result"]["report"]["paths"].as_u64().unwrap() > 0);
+    assert_eq!(stats["result"]["directional"], false);
     let mut export = bake.clone();
+    export["directional"] = json!(true);
     export["format"] = json!("exr");
-    assert_exr(&call(&mut session, export.clone()));
+    let image = call(&mut session, export.clone());
+    assert_eq!(image["result"]["directional"], true, "{image}");
+    assert_exr(&image);
     export["format"] = json!("exr_chunks");
     let file = call(&mut session, export);
     assert!(file["result"]["byte_length"].as_u64().unwrap() > 0);

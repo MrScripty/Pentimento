@@ -140,7 +140,7 @@ impl Exports {
             working_space,
             output_space: map.output_space(),
         };
-        match format {
+        let mut result = match format {
             MapFormat::Exr => encoded(Format::Exr, report, map.exr()),
             MapFormat::ExrChunks => self.store(report, map.exr()),
             MapFormat::Stats => {
@@ -152,7 +152,9 @@ impl Exports {
                     .map(|(&[r, g, b], &a)| [r, g, b, a]);
                 statistics(report, rgba)
             }
-        }
+        }?;
+        result["directional"] = json!(map.directions().is_some());
+        Ok(result)
     }
 
     pub(super) fn clear(&mut self) {

@@ -52,6 +52,7 @@ The progress callback receives completed work and total work, counting image row
 | `padding` | 4 | Up to 64 rounds of dilation to neighboring texels, including diagonals. |
 | `uvs` | empty | Optional UV pairs in triangle corner order. Empty selects the mesh's original coordinates. |
 | `seconds` | 0 | MaterialX time in seconds. Poses and prepared lights stay fixed. |
+| `directional` | false | Add three signed RGB coefficients per texel for shading with a varying normal. |
 | `output_space` | `rec709` | Linear `rec709`, `acescg` or `aces2065-1` output. The renderer retains its prepared working space. |
 
 ## Pack several objects into one map
@@ -106,11 +107,52 @@ Leave enough space between charts for padding on both sides and the mip levels u
 
 The EXR contains 32-bit `R`, `G`, `B` and `coverage` channels with tagged chromaticities. Import RGB as linear data, converting its primaries to the game's working space. Keep RGB in the gutters when generating mipmaps. Coverage is the fraction of a texel inside a chart and stays zero in the gutters. Multiplying by it would destroy that padding. Apply exposure and the display transform after shading.
 
+### Load a lightmap in Bevy
+
+The [Bevy integration test](../crates/scene/tests/baked_game.rs) bakes two panels and renders them with different matte materials. It uses linear Rec.709 output. The `texture` function decodes the EXR, copies unclipped RGB into an opaque `Rgba16Float` image and selects linear filtering. For your own meshes, find each object's layout by ID, duplicate the indexed vertices, then install its UVs and attach a `Lightmap` component.
+
+```rust
+mesh.duplicate_vertices();
+mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, object.uvs.clone());
+let lightmap = bevy::pbr::Lightmap {
+    image: shared_image.clone(),
+    uv_rect: Rect::new(0., 0., 1., 1.),
+    bicubic_sampling: false,
+};
+```
+
+Set `StandardMaterial.lightmap_exposure` to 1 and leave camera exposure as a separate artistic control. The test disables ambient and real-time lighting and compares the linear HDR frame with the two original lights' calculated contributions. Run the asset test on CPU, then the optional frame test on a machine with a graphics adapter.
+
+```sh
+cargo test -p pentimento-scene --features agent --test baked_game
+cargo test -p pentimento-scene --features agent --test baked_game -- --ignored --nocapture
+```
+
+## Use a normal map with directional lighting
+
+For small normal changes in a custom game shader, set `BakeSettings.directional` to true. This works with both `Renderer::bake` and `Renderer::bake_atlas`. With the agent, include `"directional":true` inside `bake.settings` or directly in the `bake_atlas` command.
+
+```jsonl
+{"version":1,"request_id":"directions","command":{"op":"bake_atlas","atlas_id":1,"directional":true,"samples":128,"bounces":2,"format":"exr_chunks"}}
+```
+
+The regular RGB and coverage channels remain available. The EXR gains three signed RGB groups named `axisX`, `axisY` and `axisZ`. For example, `axisY.G` is the green contribution from the world Y coefficient. The Rust accessor `map.directions()` returns an optional slice with one `[[f32; 3]; 3]` per texel in X, Y, Z order. Import each group as signed linear floating-point data in the same primaries as the material. Use the same filtering and UVs for all three. In a shader, transform the normal into the bake's world coordinates before evaluating the light.
+
+```glsl
+vec3 n = normalize(worldNormal);
+vec3 incidentOverPi = texture(axisX, uv1).rgb * n.x
+                    + texture(axisY, uv1).rgb * n.y
+                    + texture(axisZ, uv1).rgb * n.z;
+vec3 diffuse = albedo * incidentOverPi;
+```
+
+Use this diffuse result once. Bevy's standard `Lightmap` consumes only the regular RGB. For a flat receiver with an unchanged normal, the expression reproduces the baked RGB within floating-point error. It keeps the original set of visible, front-facing sources fixed. A large tilt can turn a visible light behind the normal, produce a negative estimate or expose light the bake never saw. Use the regular map for such cases. Directional baking samples the hemisphere uniformly to estimate grazing light, so a smooth sky may need more samples. The extra coefficients add 36 bytes per texel before compression.
+
 ## Check the result
 
-* Compare two seeds at the same settings. Noise that changes between seeds usually calls for more samples. Small, bright emitters can need many paths because the receiver samples incoming radiance with a cosine-weighted hemisphere.
+* Compare two seeds at the same settings. Noise that changes between seeds usually calls for more samples. Small, bright emitters can need many paths because the receiver samples incoming radiance over the hemisphere.
 * Inspect coverage before diagnosing lighting seams. Check UV orientation, chart spacing and the game's secondary UV assignment. Check that normals face the intended side.
 * Move an opaque blocker between the light and the square. A fully occluded receiver in a black environment should bake black with zero extra bounces.
 * Repeat the bake after changing geometry, light placement, emissive surfaces or receiver normals. Other surfaces' materials affect indirect light. Changing receiver albedo alone does not tint its stored incident light, though it can affect later interreflections.
 
-The bake excludes camera-only canvases, display effects and the primary background. It stores one diffuse lighting value per texel. It does not store view-dependent highlights, directional coefficients or a separate direct-light pass.
+The bake excludes camera-only canvases, display effects and the primary background. It stores diffuse lighting per texel, with optional directional coefficients. View-dependent highlights and a separate direct-light pass are outside the bake.

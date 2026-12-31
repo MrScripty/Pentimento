@@ -5,6 +5,7 @@ use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 
 mod atlas;
+mod directional;
 pub use atlas::{AtlasLayout, AtlasMode, AtlasObject, AtlasSettings};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -27,6 +28,8 @@ pub struct BakeSettings {
     /// index. These do not change UVs seen by material graphs or normal maps.
     pub uvs: Vec<[f32; 2]>,
     pub output_space: ColorSpace,
+    /// Also record signed RGB coefficients for world-space normal changes.
+    pub directional: bool,
 }
 
 impl Default for BakeSettings {
@@ -42,6 +45,7 @@ impl Default for BakeSettings {
             padding: 4,
             uvs: Vec::new(),
             output_space: ColorSpace::Rec709,
+            directional: false,
         }
     }
 }
@@ -78,6 +82,7 @@ pub struct BakedLightmap {
     width: u32,
     height: u32,
     pixels: Vec<[f32; 3]>,
+    directions: Option<Vec<[[f32; 3]; 3]>>,
     coverage: Vec<f32>,
     space: ColorSpace,
     paths: u64,
@@ -105,7 +110,10 @@ impl BakedLightmap {
 
     /// Float RGB plus a separate coverage channel, preserving gutter color.
     pub fn exr(&self) -> Result<Vec<u8>, String> {
-        use exr::prelude::{Encoding, Image, SpecificChannels, Vec2 as Position, WritableImage};
+        use exr::prelude::{Encoding, Image, SpecificChannels, Vec2 as Position};
+        if let Some(axes) = self.directions() {
+            return self.directional_exr(axes);
+        }
         painting::memory::room_for(self.pixels.len() as u64 * 48).map_err(|e| e.to_string())?;
         let size = (self.width as usize, self.height as usize);
         let channels = SpecificChannels::build()
@@ -118,7 +126,18 @@ impl BakedLightmap {
                 let [r, g, b] = self.pixels[i];
                 (r, g, b, self.coverage[i])
             });
-        let mut light = Image::from_encoded_channels(size, Encoding::SMALL_LOSSLESS, channels);
+        self.encode(&mut Image::from_encoded_channels(
+            size,
+            Encoding::SMALL_LOSSLESS,
+            channels,
+        ))
+    }
+
+    fn encode<'a, L: exr::image::write::layers::WritableLayers<'a>>(
+        &self,
+        light: &'a mut exr::image::Image<L>,
+    ) -> Result<Vec<u8>, String> {
+        use exr::prelude::WritableImage;
         light.attributes.chromaticities = Some(self.space.chromaticities());
         let mut bytes = std::io::Cursor::new(Vec::new());
         light
@@ -158,6 +177,9 @@ impl BakedLightmap {
                         let i = row * width + col;
                         if !seen[i] {
                             self.pixels[i] = self.pixels[at];
+                            if let Some(axes) = &mut self.directions {
+                                axes[i] = axes[at];
+                            }
                             seen[i] = true;
                             queue.push(i as u32);
                         }
@@ -415,7 +437,7 @@ impl Atlas<'_> {
             .ok_or_else(|| "Invalid receiver shading".into())
     }
 
-    fn incoming(&self, receiver: &Hit, mut random: Random) -> Vec3 {
+    fn incoming(&self, receiver: &Hit, mut random: Random, axes: &mut [DVec3; 3]) -> Vec3 {
         let studio = self.studio;
         let origin = receiver.position + receiver.offset_normal;
         let mut lighting = Vec3::ZERO;
@@ -431,29 +453,40 @@ impl Atlas<'_> {
             } else {
                 Vec3::ONE
             };
-            lighting += studio.working_space.from_rec709()
-                * sample.irradiance
-                * pass
-                * (receiver.normal.dot(sample.direction) / PI);
+            let flux = studio.working_space.from_rec709() * sample.irradiance * pass;
+            if self.settings.directional {
+                directional::record(axes, sample.direction, flux / PI);
+            }
+            lighting += flux * (receiver.normal.dot(sample.direction) / PI);
         }
-        let dir = random.cosine_hemisphere(receiver.normal);
+        let dir = if self.settings.directional {
+            directional::hemisphere(receiver.normal, random.pair())
+        } else {
+            random.cosine_hemisphere(receiver.normal)
+        };
         if !receiver.reflects(dir) {
             return lighting;
         }
-        // Cosine sampling already includes the receiver's cosine / π.
         let mut path = LightPath::indirect(origin, dir, random);
-        loop {
+        let incoming = loop {
             let hit = studio.visible(path.origin, path.dir, &mut path.random);
             if self.settings.bounces == 0 {
-                return lighting
-                    + hit.map_or_else(
-                        || studio.sky(dir, false, path.random.pair()),
-                        |h| h.emission,
-                    );
+                break hit.map_or_else(
+                    || studio.sky(dir, false, path.random.pair()),
+                    |h| h.emission,
+                );
             }
             if !path.bounce(studio, &self.path, hit.as_ref(), None) {
-                return lighting + path.result().truncate();
+                break path.result().truncate();
             }
+        };
+        if self.settings.directional {
+            // Uniform solid-angle density 1/(2π), with 1/π from diffuse response.
+            directional::record(axes, dir, 2. * incoming);
+            lighting + incoming * (2. * receiver.normal.dot(dir))
+        } else {
+            // Cosine sampling already includes the receiver's cosine / π.
+            lighting + incoming
         }
     }
 }
@@ -493,7 +526,8 @@ impl Renderer {
         }
         let count = width * height;
         // Film, dilation queue, active face records and a row of UV fragments.
-        let bytes = count as u64 * 24 + face_count as u64 * 288 + width as u64 * 1024;
+        let texel_bytes = if settings.directional { 60 } else { 24 };
+        let bytes = count as u64 * texel_bytes + face_count as u64 * 288 + width as u64 * 1024;
         painting::memory::room_for(bytes).map_err(|e| e.to_string())?;
         let mut faces = Vec::with_capacity(face_count);
         let scale = DVec2::new(width as f64, height as f64);
@@ -551,12 +585,13 @@ impl Renderer {
             height: settings.height,
             space: settings.output_space,
             pixels: vec![[0.; 3]; count],
+            directions: settings.directional.then(|| vec![[[0.; 3]; 3]; count]),
             coverage: vec![0.; count],
             paths: 0,
         };
         let convert = studio.working_space.transform_to(settings.output_space);
         let mut active = Vec::new();
-        let mut sums = vec![DVec3::ZERO; width];
+        let mut sums = vec![(DVec3::ZERO, [DVec3::ZERO; 3]); width];
         let wave = (MAX_RAYS / width).max(1) as u32;
         for (y, start) in bins.into_iter().enumerate() {
             active.retain(|&(_, end)| y < end);
@@ -566,14 +601,13 @@ impl Renderer {
                 .iter()
                 .map(|pieces| pieces.iter().map(|p| p.area).sum::<f64>())
                 .collect();
-            sums.fill(DVec3::ZERO);
+            sums.fill((DVec3::ZERO, [DVec3::ZERO; 3]));
             for first in (0..settings.samples).step_by(wave as usize) {
                 if first > 0 && !progress(y, total) {
                     return Ok(None);
                 }
-                sums.par_iter_mut()
-                    .enumerate()
-                    .try_for_each(|(x, sum)| -> Result<(), String> {
+                sums.par_iter_mut().enumerate().try_for_each(
+                    |(x, (sum, axes))| -> Result<(), String> {
                         let parts = &row[x];
                         if parts.is_empty() {
                             return Ok(());
@@ -592,17 +626,25 @@ impl Renderer {
                             let fragment = &parts[index];
                             let p = fragment.polygon.sample(pick - skipped, random.pair());
                             let hit = atlas.receiver(fragment.face, p)?;
-                            *sum += atlas.incoming(&hit, random).as_dvec3();
+                            *sum += atlas.incoming(&hit, random, axes).as_dvec3();
                         }
                         Ok(())
-                    })?;
+                    },
+                )?;
             }
             for x in 0..width {
                 if areas[x] <= 0. {
                     continue;
                 }
                 let i = y * width + x;
-                let light = convert * (sums[x] / settings.samples as f64).as_vec3();
+                let mean = |sum: DVec3| convert * (sum / settings.samples as f64).as_vec3();
+                let light = mean(sums[x].0);
+                if let Some(axes) = &mut map.directions {
+                    axes[i] = sums[x].1.map(|sum| mean(sum).to_array());
+                    if !axes[i].iter().flatten().all(|v| v.is_finite()) {
+                        return Err(format!("Non-finite directional lighting at ({x}, {y})"));
+                    }
+                }
                 if !light.is_finite() {
                     return Err(format!("Non-finite baked lighting at ({x}, {y})"));
                 }
@@ -625,7 +667,7 @@ impl Renderer {
 mod tests {
     use super::*;
 
-    fn plane(id: u64, z: f32) -> Mesh {
+    pub(super) fn plane(id: u64, z: f32) -> Mesh {
         Mesh {
             id,
             positions: vec![[0., 0., z], [1., 0., z], [1., 1., z], [0., 1., z]],
@@ -672,6 +714,7 @@ mod tests {
     fn plane_receives_direct_light_and_environment_without_albedo() {
         let mut renderer = renderer(vec![plane(0, 0.)], 0.5);
         let bake = renderer.bake(&settings(), |_, _| true).unwrap().unwrap();
+        assert!(bake.directions().is_none());
         assert_eq!(bake.paths(), 64);
         assert_eq!(bake.coverage(), &[1.; 16]);
         for &p in bake.pixels() {

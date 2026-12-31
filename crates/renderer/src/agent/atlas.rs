@@ -45,6 +45,8 @@ struct Bake {
     seconds: Option<f32>,
     output_space: Option<ColorSpace>,
     #[serde(default)]
+    directional: bool,
+    #[serde(default)]
     format: MapFormat,
 }
 
@@ -150,6 +152,7 @@ impl Session {
             width: layout.width,
             height: layout.height,
             padding: layout.padding,
+            directional: cmd.directional,
             samples: cmd.samples.unwrap_or(defaults.samples),
             seed: cmd.seed.unwrap_or(defaults.seed),
             bounces: cmd.bounces.unwrap_or(defaults.bounces),
