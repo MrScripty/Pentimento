@@ -3,6 +3,8 @@
 //! medium. Reflection, thin leaves and cutout tests never change this state.
 use super::*;
 
+pub(crate) const NESTING: &str = "Invalid glass nesting. Use consistently oriented, non-intersecting shells with one mesh per material boundary";
+
 #[derive(Default)]
 pub(crate) struct Glass {
     // Empty paths do not allocate. Depth cannot exceed the number of bounces.
@@ -35,7 +37,7 @@ impl Glass {
                 .map_or(!self.left_initial, |&(id, _)| id == hit.object)
         };
         if !valid {
-            return Err("Invalid glass nesting. Use consistently oriented, non-intersecting shells with one mesh per material boundary".into());
+            return Err(NESTING.into());
         }
         Ok(())
     }

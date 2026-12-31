@@ -145,6 +145,18 @@ impl Slide {
         (0..self.width as usize * self.height as usize).map(|index| self.pixel(index))
     }
 
+    /// Four colors, for tests.
+    #[cfg(test)]
+    pub(crate) fn example() -> Self {
+        Self {
+            name: "Four".into(),
+            width: 2,
+            height: 2,
+            pixels: vec![0xff2040c0, 0xff40e060, 0xffc06020, 0xffffffff],
+            acescg: Vec::new(),
+        }
+    }
+
     /// Average transmitted power in linear light.
     pub(in crate::look) fn mean(&self) -> Vec3 {
         let sum: bevy::math::DVec3 = self.linear_pixels().map(|p| p.as_dvec3()).sum();

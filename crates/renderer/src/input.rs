@@ -3,6 +3,7 @@ use glam::{Affine2, Affine3A, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 mod area;
+pub mod table;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -404,6 +405,10 @@ pub trait Lighting: Send + Sync {
     fn exposure_unit(&self) -> f32 {
         self.unit()
     }
+    /// The same light as plain data, for tracing on the GPU.
+    fn table(&self) -> Result<table::LightTable, String> {
+        Err("The GPU does not know this kind of lighting. Choose the CPU.".into())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -641,6 +646,9 @@ impl Lighting for Lights {
     }
     fn unit(&self) -> f32 {
         1.
+    }
+    fn table(&self) -> Result<table::LightTable, String> {
+        self.plain_table()
     }
 }
 impl Texture {

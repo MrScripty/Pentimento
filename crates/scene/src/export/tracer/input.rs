@@ -194,6 +194,9 @@ impl render::Lighting for Illumination {
     fn unit(&self) -> f32 {
         self.unit
     }
+    fn table(&self) -> Result<render::table::LightTable, String> {
+        Illumination::table(self)
+    }
 }
 
 #[cfg(test)]

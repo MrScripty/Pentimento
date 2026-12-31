@@ -112,6 +112,21 @@ pub(crate) fn gpu_ggx_energy() -> [[f32; 4]; SIZE * SIZE] {
     })
 }
 
+/// All of the table in the order of gpu/path/bsdf.wgsl: single surfaces and their averages,
+/// then what a coat holds back on the way out, and its averages.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub(crate) fn energy_tables() -> Vec<[f32; 2]> {
+    let rows = &*REFLECTED;
+    let coats = || rows.iter().flat_map(|r| &r.coats);
+    let splits = rows.iter().flat_map(|r| r.split);
+    splits
+        .chain(rows.iter().map(|r| r.average))
+        .chain(coats().flat_map(|c| c.exit))
+        .chain(coats().flat_map(|c| [c.once, c.twice]))
+        .map(|v| v.to_array())
+        .collect()
+}
+
 fn split(roughness: f32, cosine: Option<f32>) -> Vec2 {
     interpolate(&REFLECTED, roughness, |r| {
         cosine.map_or(r.average, |v| interpolate(&r.split, v, |x| *x))

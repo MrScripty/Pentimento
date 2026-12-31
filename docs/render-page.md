@@ -18,7 +18,7 @@ lights stay on top of it.
 | **Traced**, **Modeling** (V) | Shows traced light, or the fast view of the other pages. |
 | **Pause** | Holds the picture where it is. |
 | **Restart** | Copies the scene again and begins anew. |
-| **Processor**, **Graphics card** | Chooses what traces. The graphics card finds what the paths meet and the processor does the rest. |
+| **Processor**, **Graphics card** | Chooses what traces. The graphics card does all of the work and is several times faster. It needs room for the scene in its memory and says so when something in the scene can only be traced by the processor. |
 | **Samples** | How many paths go through each pixel until the picture rests. |
 | **Resolution** | Traces fewer pixels, which clears up sooner. |
 

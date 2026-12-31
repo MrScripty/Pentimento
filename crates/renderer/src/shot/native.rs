@@ -1,10 +1,14 @@
 //! Native jobs reuse the prepared acceleration structures across frames.
 mod denoise;
+#[cfg(feature = "gpu")]
+mod gpu_progressive;
 pub(crate) mod lightmap;
 mod passes;
 mod progressive;
 use super::*;
 use glam::Mat3;
+#[cfg(feature = "gpu")]
+pub use gpu_progressive::GpuProgressive;
 pub use passes::Pass;
 pub(crate) use progressive::Paused;
 pub use progressive::{Progress, Progressive};
@@ -155,6 +159,8 @@ pub struct Renderer {
     device: Option<gpu::Intersector>,
     #[cfg(feature = "gpu")]
     diffuse_lights: Result<Lights, &'static str>,
+    #[cfg(feature = "gpu")]
+    tracer: Option<gpu::path::Tracer>,
 }
 
 impl Renderer {
@@ -178,6 +184,8 @@ impl Renderer {
             device: None,
             #[cfg(feature = "gpu")]
             diffuse_lights,
+            #[cfg(feature = "gpu")]
+            tracer: None,
         })
     }
 
@@ -299,6 +307,9 @@ impl Renderer {
         #[cfg(feature = "gpu")]
         {
             self.diffuse_lights = diffuse_lights;
+            if let Some(tracer) = &mut self.tracer {
+                tracer.forget_lights();
+            }
         }
         Ok(())
     }
@@ -329,6 +340,10 @@ impl Renderer {
         }
         if let Some(id) = materials.keys().next() {
             return Err(format!("No visible renderable object with project ID {id}"));
+        }
+        #[cfg(feature = "gpu")]
+        {
+            self.tracer = None;
         }
         if self.originals.bind(&mut self.studio, next)? {
             // Re-upload the new hierarchy lazily on the next GPU job.
@@ -455,81 +470,87 @@ impl Renderer {
                 job.store(pixel, passes.as_mut(), variance_transform.is_some());
             }
         }
-        self.finish_frame(options, job, passes, report, progress)
+        let result = finish_frame(
+            options,
+            job,
+            passes,
+            report,
+            progress,
+            #[cfg(feature = "gpu")]
+            match options.device {
+                RenderDevice::Gpu => self.device.as_mut(),
+                RenderDevice::Cpu => None,
+            },
+        );
+        #[cfg(feature = "gpu")]
+        if options.device == RenderDevice::Gpu && result.is_err() {
+            self.device = None;
+        }
+        result
     }
+}
 
-    fn finish_frame(
-        &mut self,
-        options: &Job,
-        mut job: Film,
-        passes: Option<Vec<Passes>>,
-        report: RenderReport,
-        mut progress: impl FnMut(usize, usize) -> bool,
-    ) -> Result<Option<Frame>, String> {
-        let total = job.height();
-        let mut passes = passes.unwrap_or_default();
-        let output = (self.working_space() != options.output_space)
-            .then(|| self.working_space().transform_to(options.output_space));
-        while job.cleaner.is_some() {
-            if !progress(job.rows(), total) {
-                return Ok(None);
-            }
-            job.clean(MAX_RAYS);
-        }
-        if job.settings.denoise && job.pixels.iter().any(|p| !p.is_finite()) {
-            return Err("Denoising produced non-finite radiance".into());
-        }
-        if !progress(total, total) {
+/// Filter and convert a completed film. The graphics card filters only if there is one.
+fn finish_frame(
+    options: &Job,
+    mut job: Film,
+    passes: Option<Vec<Passes>>,
+    report: RenderReport,
+    mut progress: impl FnMut(usize, usize) -> bool,
+    #[cfg(feature = "gpu")] device: Option<&mut gpu::Intersector>,
+) -> Result<Option<Frame>, String> {
+    let total = job.height();
+    let mut passes = passes.unwrap_or_default();
+    let output = (report.working_space != options.output_space)
+        .then(|| report.working_space.transform_to(options.output_space));
+    while job.cleaner.is_some() {
+        if !progress(job.rows(), total) {
             return Ok(None);
         }
-
-        if options.denoise {
-            let result = match options.device {
-                RenderDevice::Cpu => denoise::filter(&mut job, &passes, &mut progress),
-                #[cfg(feature = "gpu")]
-                RenderDevice::Gpu => denoise::filter_gpu(
-                    &mut job,
-                    &passes,
-                    &mut progress,
-                    self.device
-                        .as_mut()
-                        .ok_or("GPU denoising requires an initialized device")?,
-                ),
-                #[cfg(not(feature = "gpu"))]
-                RenderDevice::Gpu => return Err("GPU support is disabled in this build".into()),
-            };
-            #[cfg(feature = "gpu")]
-            if options.device == RenderDevice::Gpu && result.is_err() {
-                self.device = None;
-            }
-            if !result? {
-                return Ok(None);
-            }
-        }
-
-        // Only transform the completed film. Stopping and denoising always
-        // see the same working-space values, regardless of output primaries.
-        if let Some(matrix) = output {
-            for pixel in &mut job.pixels {
-                *pixel = (matrix * pixel.truncate()).extend(pixel.w);
-                if !pixel.is_finite() {
-                    return Err("Color conversion overflowed the film".into());
-                }
-            }
-            if options.passes {
-                for pass in &mut passes {
-                    pass.albedo = matrix * pass.albedo;
-                    pass.first = matrix * pass.first;
-                    pass.indirect = matrix * pass.indirect;
-                }
-            }
-        }
-        Ok(Some(Frame {
-            report,
-            film: job,
-            passes: options.passes.then_some(passes),
-        }))
+        job.clean(MAX_RAYS);
     }
+    if job.settings.denoise && job.pixels.iter().any(|p| !p.is_finite()) {
+        return Err("Denoising produced non-finite radiance".into());
+    }
+    if !progress(total, total) {
+        return Ok(None);
+    }
+
+    if options.denoise {
+        #[cfg(feature = "gpu")]
+        let result = match device {
+            Some(device) => denoise::filter_gpu(&mut job, &passes, &mut progress, device),
+            None => denoise::filter(&mut job, &passes, &mut progress),
+        };
+        #[cfg(not(feature = "gpu"))]
+        let result = denoise::filter(&mut job, &passes, &mut progress);
+        if !result? {
+            return Ok(None);
+        }
+    }
+
+    // Only transform the completed film. Stopping and denoising always
+    // see the same working-space values, regardless of output primaries.
+    if let Some(matrix) = output {
+        for pixel in &mut job.pixels {
+            *pixel = (matrix * pixel.truncate()).extend(pixel.w);
+            if !pixel.is_finite() {
+                return Err("Color conversion overflowed the film".into());
+            }
+        }
+        if options.passes {
+            for pass in &mut passes {
+                pass.albedo = matrix * pass.albedo;
+                pass.first = matrix * pass.first;
+                pass.indirect = matrix * pass.indirect;
+            }
+        }
+    }
+    Ok(Some(Frame {
+        report,
+        film: job,
+        passes: options.passes.then_some(passes),
+    }))
 }
 
 struct Work {

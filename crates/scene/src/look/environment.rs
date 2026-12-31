@@ -10,6 +10,7 @@ use bevy::render::render_resource::{
     Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
 };
 use pentimento_color::ColorSpace;
+use pentimento_renderer as render;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
@@ -175,6 +176,23 @@ impl Environment {
         !self.acescg.is_empty()
     }
 
+    /// All pixels in linear Rec.709, as [Self::at] mixes them.
+    pub(super) fn table(&self) -> render::table::Picture {
+        let matrix = extended_rgb();
+        let pixels = if self.managed() {
+            let pixels = self.acescg.par_iter();
+            pixels.map(|p| matrix * Vec3::from(*p)).collect()
+        } else {
+            self.pixels.par_iter().map(|p| unpack(*p)).collect()
+        };
+        render::table::Picture {
+            width: self.width,
+            height: self.height,
+            pixels: render::table::Pixels::Linear(pixels),
+            repeats: false,
+        }
+    }
+
     /// Interpolate in the stored linear gamut, then transform once per ray.
     pub(super) fn at(&self, direction: Vec3) -> Vec3 {
         let (w, h) = (self.width as usize, self.height as usize);
@@ -200,6 +218,13 @@ fn sample(width: usize, height: usize, direction: Vec3, read: impl Fn(usize) -> 
     let top = texel(x, y).lerp(texel(x + 1, y), part_x);
     let bottom = texel(x, y + 1).lerp(texel(x + 1, y + 1), part_x);
     top.lerp(bottom, part_y)
+}
+
+/// Where a texel of a panorama looks, as `sample` finds it.
+pub(super) fn direction(size: [u32; 2], x: u32, y: u32) -> Vec3 {
+    let turn = ((x as f32 + 0.5) / size[0] as f32 - 0.5) * TAU;
+    let (sine, cosine) = ((y as f32 + 0.5) / size[1] as f32 * PI).sin_cos();
+    Vec3::new(sine * turn.sin(), cosine, -sine * turn.cos())
 }
 
 /// Where a texel of a cube texture is on its cube.

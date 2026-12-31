@@ -1,6 +1,7 @@
 //! Drawings on canvases. They stand in the scene without being part of it: only the camera
 //! sees them, and they neither take nor hold back light.
 use super::*;
+use pentimento_renderer::table;
 
 pub(crate) struct Canvas {
     surface: painting::RayMesh,
@@ -68,6 +69,50 @@ pub(super) fn capture(world: &mut World) -> Result<Vec<Canvas>, String> {
     Ok(out)
 }
 
+/// The canvases as data, for a tracer on the GPU.
+pub(crate) fn table(
+    canvases: &[Canvas],
+) -> Result<(Vec<table::CanvasFace>, Vec<table::Picture>), String> {
+    let (mut faces, mut pictures) = (Vec::new(), Vec::new());
+    for (i, canvas) in canvases.iter().enumerate() {
+        let picture = canvas.picture.as_ref().map(|from| {
+            let pixels = match from.half {
+                true => table::Pixels::Extended(
+                    from.rgba
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|&p| Vec4::from_array(crate::paint_pixels::decode(p)))
+                        .collect(),
+                ),
+                false => table::Pixels::Bytes {
+                    rgba: from.rgba.clone(),
+                    srgb: from.srgb,
+                },
+            };
+            pictures.push(table::Picture {
+                width: from.width,
+                height: from.height,
+                pixels,
+                repeats: from.repeats,
+            });
+            pictures.len() - 1
+        });
+        let surface = &canvas.surface;
+        faces.extend((0..surface.face_count() as u32).map(|face| {
+            let uvs = surface.face_uvs(face);
+            table::CanvasFace {
+                corners: surface.face_positions(face),
+                picture: picture.filter(|_| uvs.is_some()),
+                uvs: uvs.unwrap_or_default(),
+                canvas: i as u32,
+                color: canvas.color,
+            }
+        }));
+    }
+    Ok((faces, pictures))
+}
+
 /// Lay the canvases before `distance` over what a ray of the camera found. They show their
 /// colours whatever the exposure is, so `unit` is the light that is seen as white.
 pub(super) fn over(
@@ -94,4 +139,34 @@ pub(super) fn over(
     met.into_iter().fold(behind, |behind, (_, color)| {
         (color.truncate() * unit).extend(color.w) + behind * (1. - color.w)
     })
+}
+
+/// A square in front of a camera that looks along -Z, with four half transparent texels.
+#[cfg(test)]
+pub(super) fn example(at: Vec3, half: bool) -> Canvas {
+    let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+    let positions = corners.map(|[x, y]| at + 0.4 * Vec3::new(x, y, 0.));
+    let uvs = vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+    let texels = [
+        [0.5, 0.1, 0., 0.6],
+        [0., 0.4, 0., 0.5],
+        [0., 0., 0.7, 0.8],
+        [0.; 4],
+    ];
+    let bytes = |v: [f32; 4]| v.map(|v| (v * 255.) as u8);
+    Canvas {
+        surface: painting::RayMesh::new(positions.into(), vec![[0, 1, 2], [0, 2, 3]], uvs).unwrap(),
+        picture: Some(Picture {
+            width: 2,
+            height: 2,
+            rgba: match half {
+                true => texels.map(crate::paint_pixels::encode).concat(),
+                false => texels.map(bytes).concat(),
+            },
+            srgb: !half,
+            half,
+            repeats: false,
+        }),
+        color: Vec4::splat(0.9),
+    }
 }

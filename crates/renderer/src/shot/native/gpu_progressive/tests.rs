@@ -1,0 +1,456 @@
+//! Both tracers must agree within their noise. Their random numbers differ, so the tests
+//! compare means with the errors that the samples themselves tell.
+use super::*;
+
+const SIZE: u32 = 40;
+
+fn sphere(id: u64, center: [f32; 3], radius: f32, material: usize) -> Mesh {
+    let (rows, columns) = (24, 48);
+    let mut mesh = Mesh {
+        id,
+        material,
+        ..Default::default()
+    };
+    for i in 0..=rows {
+        for j in 0..=columns {
+            let (v, u) = (i as f32 / rows as f32, j as f32 / columns as f32);
+            let ((s, c), (sn, cs)) = ((v * PI).sin_cos(), (u * TAU).sin_cos());
+            let n = Vec3::new(s * cs, c, -s * sn);
+            mesh.positions
+                .push((Vec3::from(center) + n * radius).to_array());
+            mesh.normals.push(n.to_array());
+            mesh.uvs.push([u, v]);
+            if i < rows && j < columns {
+                let a = i * (columns + 1) + j;
+                let b = a + columns + 1;
+                mesh.indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+    }
+    mesh
+}
+
+fn quad(id: u64, corners: [[f32; 3]; 4], material: usize) -> Mesh {
+    Mesh {
+        id,
+        positions: corners.to_vec(),
+        uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material,
+        ..Default::default()
+    }
+}
+
+fn floor(id: u64, material: usize) -> Mesh {
+    let (a, y) = (3., -0.6);
+    quad(
+        id,
+        [[-a, y, a], [a, y, a], [a, y, -a], [-a, y, -a]],
+        material,
+    )
+}
+
+/// Balls in a row on a floor, one for each material after the first.
+fn row(materials: Vec<Material>) -> Scene {
+    let count = materials.len() - 1;
+    let mut meshes = vec![floor(1, 0)];
+    for i in 0..count {
+        let x = (i as f32 - 0.5 * (count as f32 - 1.)) * 0.75;
+        meshes.push(sphere(2 + i as u64, [x, -0.25, 0.], 0.35, 1 + i));
+    }
+    Scene {
+        meshes,
+        materials,
+        ..Default::default()
+    }
+}
+
+fn job(device: RenderDevice, samples: u32) -> Job {
+    Job {
+        settings: RenderSettings {
+            width: SIZE,
+            height: SIZE,
+            eye: [0.4, 0.7, 3.],
+            target: [0., -0.2, 0.],
+            samples,
+            bounces: 5,
+            denoise: false,
+            ..Default::default()
+        },
+        device,
+        passes: true,
+        ..Default::default()
+    }
+}
+
+fn gpu(renderer: &mut Renderer, job: &Job) -> Frame {
+    let mut run = renderer.gpu_progressive(job).unwrap();
+    while !run.step().unwrap().complete {}
+    run.finish(|_, _| true).unwrap().unwrap()
+}
+
+/// Bright rare paths would make the errors themselves unreliable, so compare blocks.
+fn agree(label: &str, a: &Frame, b: &Frame) {
+    let [wide, high] = a.report.size.map(|v| v as usize);
+    let (pixels, others): (Vec<_>, Vec<_>) = (a.pixels().collect(), b.pixels().collect());
+    let (first, second) = (a.passes.as_ref().unwrap(), b.passes.as_ref().unwrap());
+    let edge = 5;
+    let (mut squares, mut count) = (0f64, 0.);
+    let (mut all, mut errors, mut light) = (0f64, 0f64, 0f64);
+    for by in 0..high / edge {
+        for bx in 0..wide / edge {
+            for channel in 0..3 {
+                let (mut difference, mut variance) = (0f64, 0f64);
+                for i in 0..edge * edge {
+                    let at = (by * edge + i / edge) * wide + bx * edge + i % edge;
+                    difference += f64::from(pixels[at][channel] - others[at][channel]);
+                    light += f64::from(others[at][channel]);
+                    for p in [&first[at], &second[at]] {
+                        variance += f64::from(p.variance[channel]) / f64::from(p.samples);
+                    }
+                }
+                all += difference;
+                errors += variance;
+                // Rounding of thousands of equal samples is no difference.
+                let part = difference.powi(2) / (variance + 1e-7);
+                if part > 20. {
+                    let errors = part.sqrt();
+                    eprintln!("  block {bx} {by} {channel}: {difference:.5}, {errors:.1} errors");
+                }
+                squares += part;
+                count += 1.;
+            }
+        }
+    }
+    let (spread, bias) = (squares / count, all / (errors + 1e-7).sqrt());
+    eprintln!(
+        "{label}: spread {spread:.2}, bias {bias:.2} errors or {:.3} %",
+        100. * all / light
+    );
+    // The errors are estimates, too, so a tiny part of the light is allowed at any count.
+    let same = bias.abs() < 4. || (all / light).abs() < 0.002;
+    assert!(light > 0. && spread < 1.7 && same, "{label}");
+}
+
+fn compare(label: &str, scene: Scene, lights: impl Lighting + 'static, change: impl Fn(&mut Job)) {
+    let mut renderer = Renderer::with_space(scene, lights, ColorSpace::AcesCg).unwrap();
+    let mut cpu_job = job(RenderDevice::Cpu, 512);
+    let mut gpu_job = job(RenderDevice::Gpu, 2048);
+    change(&mut cpu_job);
+    change(&mut gpu_job);
+    let slow = renderer.render(&cpu_job, |_, _| true).unwrap().unwrap();
+    let fast = gpu(&mut renderer, &gpu_job);
+    agree(label, &fast, &slow);
+}
+
+fn day() -> Lights {
+    Lights {
+        environment: [0.5, 0.6, 0.8],
+        sources: vec![
+            Light::Directional {
+                direction: [0.5, 1., 0.6],
+                color: [1., 0.9, 0.7],
+                intensity: 1.5,
+                shadows: true,
+            },
+            Light::Point {
+                position: [-1.2, 0.8, 1.],
+                color: [1., 0.4, 0.2],
+                intensity: 12.,
+                shadows: true,
+            },
+        ],
+    }
+}
+
+fn lamps() -> Lights {
+    Lights {
+        environment: [0.02; 3],
+        sources: vec![
+            Light::Rectangle {
+                center: [0., 1.6, 0.4],
+                axis_u: [0.8, 0., 0.],
+                axis_v: [0.1, 0.1, 0.6],
+                color: [1., 0.8, 0.6],
+                intensity: 6.,
+                shadows: true,
+            },
+            Light::Disk {
+                center: [-1.5, 0.3, 0.8],
+                axis_u: [0., 0.5, 0.],
+                axis_v: [0.2, 0., 0.4],
+                color: [0.3, 0.6, 1.],
+                intensity: 8.,
+                shadows: true,
+            },
+            Light::Spot {
+                position: [1.2, 1.2, 1.4],
+                direction: [-0.8, -1.2, -1.2],
+                inner_angle: 0.2,
+                outer_angle: 0.6,
+                color: [0.4, 1., 0.5],
+                intensity: 4.,
+                shadows: true,
+            },
+        ],
+    }
+}
+
+fn plain(color: [f32; 3]) -> Material {
+    let [r, g, b] = color;
+    Material {
+        base_color: [r, g, b, 1.],
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn coats_metal_and_velvet_agree_under_the_sky_and_lamps() {
+    let materials = || {
+        vec![
+            plain([0.6, 0.5, 0.4]),
+            Material {
+                roughness: 0.15,
+                metallic: 1.,
+                ..plain([0.9, 0.6, 0.2])
+            },
+            Material {
+                roughness: 0.6,
+                coat: 0.9,
+                coat_roughness: 0.05,
+                ..plain([0.7, 0.05, 0.04])
+            },
+            Material {
+                roughness: 0.9,
+                sheen: 1.,
+                metallic: 0.3,
+                ..plain([0.1, 0.15, 0.4])
+            },
+        ]
+    };
+    compare("surfaces in daylight", row(materials()), day(), |_| {});
+    compare("surfaces and lamps", row(materials()), lamps(), |_| {});
+    compare("the last bounce", row(materials()), day(), |job| {
+        job.settings.bounces = 0;
+    });
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn glass_agrees_smooth_rough_and_nested() {
+    let glass = |roughness, ior| Material {
+        transmission: 1.,
+        roughness,
+        ior,
+        ..plain([0.8, 0.95, 0.9])
+    };
+    let mut scene = row(vec![
+        plain([0.6, 0.5, 0.4]),
+        glass(0.02, 1.5),
+        glass(0.5, 1.33),
+        Material {
+            transmission: 0.5,
+            ..glass(0.2, 1.7)
+        },
+    ]);
+    // Another ball within the first.
+    scene.meshes.push(sphere(9, [-0.75, -0.25, 0.], 0.2, 2));
+    compare("glass in daylight", scene.clone(), day(), |job| {
+        job.settings.bounces = 8;
+    });
+    compare("glass and lamps", scene, lamps(), |_| {});
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn skin_and_leaves_agree() {
+    let body = Body {
+        scatter: 0.9,
+        reach: [0.2, 0.08, 0.04],
+        glow: 0.6,
+        ..Default::default()
+    };
+    let leaf = Body {
+        through: 0.6,
+        far_color: [0.4, 0.8, 0.1],
+        ..Default::default()
+    };
+    let mut scene = row(vec![
+        plain([0.6, 0.5, 0.4]),
+        Material {
+            body,
+            ..plain([0.8, 0.5, 0.4])
+        },
+        Material {
+            body: leaf,
+            ..plain([0.2, 0.6, 0.1])
+        },
+    ]);
+    let sheet = [
+        [-0.3, 0.2, 0.5],
+        [0.3, 0.2, 0.5],
+        [0.3, 0.8, 0.3],
+        [-0.3, 0.8, 0.3],
+    ];
+    scene.meshes.push(quad(7, sheet, 2));
+    compare("skin in daylight", scene.clone(), day(), |_| {});
+    compare("skin and lamps", scene, lamps(), |_| {});
+}
+
+fn texture(size: u32, repeats: bool, srgb: bool, at: impl Fn(u32, u32) -> [u8; 4]) -> Texture {
+    let texels = (0..size * size).flat_map(|i| at(i % size, i / size));
+    Texture {
+        width: size,
+        height: size,
+        rgba: texels.collect(),
+        srgb,
+        repeats,
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn textures_cutouts_and_glowing_objects_agree() {
+    let mut scene = row(vec![
+        Material {
+            base_texture: Some(0),
+            surface_texture: Some(1),
+            uv_transform: glam::Affine2::from_scale(Vec2::splat(3.)),
+            ..plain([1.; 3])
+        },
+        Material {
+            base_texture: Some(2),
+            normal_texture: Some(3),
+            occlusion_texture: Some(1),
+            finish_texture: Some(4),
+            ..plain([0.9; 3])
+        },
+        Material {
+            base_texture: Some(0),
+            alpha_mode: AlphaMode::Blend,
+            ..plain([0.9, 0.9, 1.])
+        },
+        Material {
+            emission: [3., 1.5, 0.5],
+            emission_texture: Some(0),
+            alpha_mode: AlphaMode::Mask(0.5),
+            base_texture: Some(0),
+            ..plain([0.3; 3])
+        },
+    ]);
+    let check = |x: u32, y: u32| (x / 2 + y / 2) % 2 == 0;
+    scene.textures = vec![
+        texture(8, true, true, |x, y| {
+            if check(x, y) {
+                [220, 180, 90, 255]
+            } else {
+                [40, 90, 160, 100]
+            }
+        }),
+        texture(8, false, false, |x, y| {
+            [200, (x * 30) as u8, (y * 30) as u8, 255]
+        }),
+        Texture {
+            width: 2,
+            height: 2,
+            acescg: vec![
+                [0.6, 0.1, 0.1, 1.],
+                [0.1, 0.6, 0.1, 1.],
+                [0.1, 0.1, 0.6, 1.],
+                [0.5; 4],
+            ],
+            ..Default::default()
+        },
+        texture(16, true, false, |x, y| {
+            [128 + (x * 5) as u8, 128 - (y * 5) as u8, 230, 255]
+        }),
+        texture(4, false, false, |x, y| {
+            [(x * 80) as u8, (y * 60) as u8, 20, 90]
+        }),
+    ];
+    let count = scene.meshes[2].positions.len();
+    scene.meshes[2].colors = (0..count)
+        .map(|i| [1., i as f32 / count as f32, 0.5, 0.9])
+        .collect();
+    compare("textures in daylight", scene.clone(), day(), |_| {});
+    let dark = Lights {
+        environment: [0.; 3],
+        sources: vec![],
+    };
+    compare("only glowing objects", scene.clone(), dark.clone(), |_| {});
+    compare("glow at the last bounce", scene, dark, |job| {
+        job.settings.bounces = 0;
+    });
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn a_picture_grows_in_steps_and_shows_every_pass() {
+    let scene = || row(vec![plain([0.6, 0.5, 0.4]), plain([0.2, 0.4, 0.8])]);
+    let mut renderer = Renderer::with_space(scene(), day(), ColorSpace::AcesCg).unwrap();
+    let mut wide = job(RenderDevice::Gpu, 9);
+    (wide.settings.width, wide.settings.height) = (203, 117);
+    wide.settings.denoise = true;
+    wide.view.aperture = Some(2.8);
+    let mut run = renderer.gpu_progressive(&wide).unwrap();
+    assert!(run.preview().unwrap().pixels().all(|p| p == [0.; 4]));
+    let mut last = run.progress();
+    while !last.complete {
+        let next = run.step().unwrap();
+        assert!(next.paths > last.paths);
+        last = next;
+        let shown = run.cleaned_preview().unwrap();
+        let traced = last.samples as usize * 203 * 117 + last.next_pixel;
+        assert_eq!(last.paths, traced as u64);
+        assert!(shown.pixels().take(traced).all(|p| p[3] > 0.99));
+        for pass in Pass::ALL {
+            assert_eq!(run.pass_rgba8(pass).unwrap().len(), 203 * 117 * 4);
+        }
+    }
+    let whole = run.preview().unwrap();
+    let done = run.finish(|_, _| true).unwrap().unwrap();
+    assert!(
+        done.pixels().zip(whole.pixels()).any(|(a, b)| a != b),
+        "filtered"
+    );
+    // A part of the frame has the same samples as the whole of it.
+    let mut part = wide.clone();
+    (part.settings.width, part.settings.height) = (40, 30);
+    part.settings.denoise = false;
+    part.view.crop = Some(Crop {
+        frame: [203, 117],
+        at: [70, 50],
+    });
+    let part = gpu(&mut renderer, &part);
+    let whole: Vec<_> = whole.pixels().collect();
+    for (i, pixel) in part.pixels().enumerate() {
+        let other = whole[(50 + i / 40) * 203 + 70 + i % 40];
+        assert!(pixel.iter().zip(other).all(|(a, b)| (a - b).abs() < 1e-4));
+    }
+    // Other lights need no new scene.
+    renderer.set_lights(lamps()).unwrap();
+    let mut slow = job(RenderDevice::Cpu, 256);
+    slow.settings.transparent = true;
+    let fast = Job {
+        device: RenderDevice::Gpu,
+        ..slow.clone()
+    };
+    let fast = gpu(&mut renderer, &fast);
+    let slow = renderer.render(&slow, |_, _| true).unwrap().unwrap();
+    agree("after a change of the lights", &fast, &slow);
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn what_the_gpu_cannot_trace_is_told() {
+    let scene = || row(vec![plain([0.6, 0.5, 0.4]), plain([0.2, 0.4, 0.8])]);
+    let mut renderer = Renderer::new(scene(), day()).unwrap();
+    let mut other = job(RenderDevice::Gpu, 4);
+    other.noise_threshold = Some(0.1);
+    assert!(renderer.gpu_progressive(&other).is_err());
+    let empty = Renderer::new(Scene::default(), Lights::default());
+    let frame = gpu(&mut empty.unwrap(), &job(RenderDevice::Gpu, 4));
+    assert!(frame.pixels().all(|p| p == [1.; 4]));
+}

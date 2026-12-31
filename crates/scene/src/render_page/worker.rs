@@ -564,8 +564,8 @@ fn trace(shared: &Shared, renderer: &mut render::Renderer, shot: &Shot) -> Resul
         }
         let coarse = shot.coarser(factor);
         let started = Instant::now();
-        let device = device(shot.device);
-        let Some(frame) = renderer.render(&coarse.job(1, device), |_, _| !interrupted())? else {
+        let job = coarse.job(1, device(shot.device));
+        let Some(frame) = at_once(renderer, &job, &interrupted)? else {
             return Ok(());
         };
         clock.device = frame.report.device.clone();
@@ -582,9 +582,76 @@ fn trace(shared: &Shared, renderer: &mut render::Renderer, shot: &Shot) -> Resul
             break;
         }
     }
-    match shot.device {
-        TraceDevice::Cpu => refine(shared, renderer, shot, &mut clock, last, &interrupted),
-        TraceDevice::Gpu => repeat(shared, renderer, shot, &mut clock, &interrupted),
+    refine(shared, renderer, shot, &mut clock, last, &interrupted)
+}
+
+/// A whole picture, or none if it was given up.
+fn at_once(
+    renderer: &mut render::Renderer,
+    job: &render::Job,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<Option<render::Frame>, String> {
+    if job.device == render::RenderDevice::Cpu {
+        return renderer.render(job, |_, _| !interrupted());
+    }
+    let mut picture = renderer.gpu_progressive(job)?;
+    while !interrupted() {
+        if picture.step()?.complete {
+            return picture.finish(|_, _| !interrupted());
+        }
+    }
+    Ok(None)
+}
+
+/// A picture that grows, wherever it is traced.
+enum Growing<'a> {
+    Cpu(render::Progressive<'a>),
+    Gpu(render::GpuProgressive),
+}
+
+impl<'a> Growing<'a> {
+    fn new(renderer: &'a mut render::Renderer, job: &render::Job) -> Result<Self, String> {
+        Ok(match job.device {
+            render::RenderDevice::Cpu => Self::Cpu(renderer.progressive(job, "traced view")?),
+            render::RenderDevice::Gpu => Self::Gpu(renderer.gpu_progressive(job)?),
+        })
+    }
+
+    fn progress(&self) -> render::Progress {
+        match self {
+            Self::Cpu(picture) => picture.progress(),
+            Self::Gpu(picture) => picture.progress(),
+        }
+    }
+
+    /// Trace until it is complete or `rests` says so, which also learns whether this is
+    /// between two parts of the picture. What is given up within one is traced again.
+    fn go_on(
+        &mut self,
+        mut rests: impl FnMut(render::Progress, bool) -> bool,
+    ) -> Result<(), String> {
+        match self {
+            Self::Cpu(picture) => {
+                let mut tile = None;
+                picture.advance(u32::MAX, |now| {
+                    let between = tile.replace(now.next_pixel) != Some(now.next_pixel);
+                    !rests(now, between)
+                })?;
+            }
+            Self::Gpu(picture) => {
+                while !picture.progress().complete && !rests(picture.step()?, true) {}
+            }
+        }
+        Ok(())
+    }
+
+    fn seen(&self, of: Option<TracePass>) -> Result<Vec<u8>, String> {
+        match (self, of) {
+            (Self::Cpu(picture), Some(of)) => picture.pass_rgba8(pass(of)),
+            (Self::Cpu(picture), None) => picture.cleaned_preview()?.rgba8(),
+            (Self::Gpu(picture), Some(of)) => picture.pass_rgba8(pass(of)),
+            (Self::Gpu(picture), None) => picture.cleaned_preview()?.rgba8(),
+        }
     }
 }
 
@@ -606,22 +673,22 @@ fn refine(
     coarse: Option<Coarse>,
     interrupted: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let job = shot.job(shot.settings.samples, render::RenderDevice::Cpu);
-    let mut picture = renderer.progressive(&job, "traced view")?;
+    let job = shot.job(shot.settings.samples, device(shot.device));
+    let mut picture = Growing::new(renderer, &job)?;
+    if let Growing::Gpu(picture) = &picture {
+        clock.device = picture.device();
+    }
     let mut rest = REST;
     // The coarse pictures may show another pass by now.
     let mut coarse = coarse.map(|coarse| (coarse, shared.pass()));
     loop {
         let shown = Instant::now();
-        let mut tile = None;
         let whole = picture.progress().samples;
         let pass_shown = shared.pass();
-        picture.advance(u32::MAX, |now| {
-            // A tile that is given up is traced again, so stop between two of them.
-            let between = tile.replace(now.next_pixel) != Some(now.next_pixel);
+        picture.go_on(|now, between| {
             let due = shown.elapsed() > rest || now.samples > whole && now.samples <= 4;
             let other = shared.pass() != pass_shown;
-            !(interrupted() || between && (due || other || shared.is_paused()))
+            interrupted() || between && (due || other || shared.is_paused())
         })?;
         if interrupted() {
             return Ok(());
@@ -629,10 +696,7 @@ fn refine(
         let now = picture.progress();
         let started = Instant::now();
         let of = shared.pass();
-        let mut rgba = match of {
-            Some(of) => picture.pass_rgba8(pass(of))?,
-            None => picture.cleaned_preview()?.rgba8()?,
-        };
+        let mut rgba = picture.seen(of)?;
         coarse = coarse.filter(|(_, pass)| *pass == of && now.samples == 0);
         if let Some((coarse, _)) = &coarse {
             fill(&mut rgba, clock.size, now.next_pixel, shot.share(), coarse);
@@ -658,50 +722,6 @@ fn refine(
         if rests && !wait(shared, clock, of, now.complete) {
             return Ok(());
         }
-    }
-}
-
-/// The graphics card renders whole pictures so far. Each has twice the samples of the
-/// one before, so all of them together take twice the time of the last.
-fn repeat(
-    shared: &Shared,
-    renderer: &mut render::Renderer,
-    shot: &Shot,
-    clock: &mut Clock,
-    interrupted: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    let mut samples = 1;
-    loop {
-        let job = shot.job(samples, render::RenderDevice::Gpu);
-        let Some(frame) = renderer.render(&job, |_, _| !interrupted())? else {
-            return Ok(());
-        };
-        clock.device = frame.report.device.clone();
-        let complete = samples == shot.settings.samples;
-        loop {
-            let phase = match (complete, shared.is_paused()) {
-                (true, _) => TracePhase::Done,
-                (_, true) => TracePhase::Paused,
-                _ => TracePhase::Tracing,
-            };
-            let of = shared.pass();
-            shared.show(
-                Picture {
-                    shot: shot.number,
-                    size: clock.size,
-                    rgba: seen(&frame, of)?,
-                    place: shot.share(),
-                },
-                clock.progress(phase, samples),
-            );
-            if phase == TracePhase::Tracing {
-                break;
-            }
-            if !wait(shared, clock, of, complete) {
-                return Ok(());
-            }
-        }
-        samples = samples.saturating_mul(2).min(shot.settings.samples);
     }
 }
 

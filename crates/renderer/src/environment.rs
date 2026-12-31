@@ -63,6 +63,18 @@ impl EnvironmentSampler {
         (self.cumulative[cell + 1] - self.cumulative[cell]) as f32 / CELL_ANGLE
     }
 
+    /// Upper bound and density of each cell for the GPU. Its random numbers are multiples
+    /// of 2^-24, so the bounds are, too, and the densities are those of the rounded cells.
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(super) fn cells(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        const STEPS: f64 = 16_777_216.;
+        let bound = |i: usize| (self.cumulative[i] * STEPS).round() / STEPS;
+        (0..CELLS).map(move |i| {
+            let part = (bound(i + 1) - bound(i)) as f32;
+            [bound(i + 1) as f32, part / CELL_ANGLE]
+        })
+    }
+
     fn sample(&self, random: &mut Random) -> (Vec3, f32) {
         let target = f64::from(random.next());
         let cell = self.cumulative[1..].partition_point(|&bound| bound <= target);

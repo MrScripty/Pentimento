@@ -64,7 +64,7 @@ impl Emitters {
     }
 }
 
-fn can_emit(studio: &Studio, object: &Geometry) -> bool {
+pub(super) fn can_emit(studio: &Studio, object: &Geometry) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(graph) = &object.materialx {
         return graph.can_emit();

@@ -244,6 +244,11 @@ impl RayMesh {
             .map(|i| self.positions[i as usize])
     }
 
+    /// Coordinates of all vertices, or none.
+    pub fn uvs(&self) -> &[[f32; 2]] {
+        &self.uvs
+    }
+
     pub fn face_uvs(&self, face: u32) -> Option<[Vec2; 3]> {
         (!self.uvs.is_empty()).then(|| {
             self.render_corners(face)
