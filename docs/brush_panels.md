@@ -7,7 +7,7 @@ and Electron), the egui one and the Dioxus one show the same tools, because name
 hints, shortcuts, icons and brush previews all come from the renderer.
 
 Switch with the mode buttons in the title bar. Shift+Tab enters painting. The egui
-interface also has a [Render page](render-page.md) for light and look.
+interface also has a [Render page](https://github.com/MrScripty/Pentimento/blob/main/docs/render-page.md) for light and look.
 
 ## Painting
 

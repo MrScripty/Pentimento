@@ -609,7 +609,7 @@ that is absolute on the host machine.
 
 The profile defaults to `Viewport`, 1920 × 1080, eight samples, three bounces,
 seed 1, `denoise` on and an opaque background. All editors offer both renderers: egui
-on its [Render page](render-page.md), the others under **Present**. The agent commands `render`, `render_project` and
+on its [Render page](https://github.com/MrScripty/Pentimento/blob/main/docs/render-page.md), the others under **Present**. The agent commands `render`, `render_project` and
 `render_animation` always use the CPU path tracer. The [camera example](../tests/agent/rendering.py)
 exercises fresh-process rendering, depth of field, exposure, alpha and EXR.
 For hybrid GPU tracing, MaterialX overrides and additional EXR passes, save
