@@ -224,3 +224,42 @@ fn constant_scene_finishes_early_and_bad_checkpoints_are_rejected() {
     job.device = RenderDevice::Gpu;
     assert!(renderer.progressive(&job, REVISION).is_err());
 }
+
+#[test]
+fn halton_resume_preserves_every_sample_and_rejects_adaptive_thresholds() {
+    let mut job = camera();
+    let mut renderer = scene();
+    let independent = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    job.view.sampler = Sampler::Halton;
+    let reference = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    assert!(independent.pixels().ne(reference.pixels()));
+    let mut partial = renderer.progressive(&job, REVISION).unwrap();
+    partial.advance(3, |_| true).unwrap();
+    let saved = partial.checkpoint().unwrap();
+    drop(partial);
+    assert!(renderer.resume(&camera(), REVISION, &saved).is_err());
+    let mut resumed = renderer.resume(&job, REVISION, &saved).unwrap();
+    resumed.advance(u32::MAX, |_| true).unwrap();
+    compare(&resumed.finish(|_, _| true).unwrap().unwrap(), &reference);
+    job.noise_threshold = Some(0.1);
+    assert!(renderer.render(&job, |_, _| true).is_err());
+    assert!(renderer.progressive(&job, REVISION).is_err());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a hardware adapter"]
+fn halton_cpu_hybrid_match_on_a_glossy_surface() {
+    let mut job = camera();
+    job.view.sampler = Sampler::Halton;
+    let mut renderer = scene();
+    let cpu = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    job.device = RenderDevice::Gpu;
+    let gpu = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    for (a, b) in cpu.pixels().zip(gpu.pixels()) {
+        for (x, y) in a.into_iter().zip(b) {
+            assert!((x - y).abs() < 0.0001, "{a:?} {b:?}");
+        }
+    }
+    assert!(renderer.render_ggx_gpu(&job, |_, _| true).is_err());
+}

@@ -36,6 +36,18 @@ pub struct Job {
     pub output_space: ColorSpace,
 }
 
+impl Job {
+    fn validate_sampling(&self) -> Result<(), String> {
+        if self.noise_threshold.is_some_and(|t| !(t > 0. && t <= 1.)) {
+            return Err("Noise threshold must be greater than zero and at most one".into());
+        }
+        if self.noise_threshold.is_some() && self.view.sampler != Sampler::Independent {
+            return Err("Adaptive sampling requires independent samples".into());
+        }
+        Ok(())
+    }
+}
+
 impl Default for Job {
     fn default() -> Self {
         Self {
@@ -306,12 +318,7 @@ impl Renderer {
         mut progress: impl FnMut(usize, usize) -> bool,
         mut capture: Option<&mut lightmap::Capture>,
     ) -> Result<Option<Frame>, String> {
-        if options
-            .noise_threshold
-            .is_some_and(|t| !(t > 0. && t <= 1.))
-        {
-            return Err("Noise threshold must be greater than zero and at most one".into());
-        }
+        options.validate_sampling()?;
         let mut settings = options.settings.clone();
         settings.denoise &= !options.denoise;
         let mut job = Film::new(settings, options.view, options.output_space)?;

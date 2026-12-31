@@ -30,7 +30,7 @@ fn surface() -> Hit {
 }
 
 fn sampled_reflection(hit: &Hit, view: Vec3) -> (Vec3, f32) {
-    let mut random = Random(932);
+    let mut random = Random::seeded(932);
     let mut sum = Vec3::ZERO;
     let mut reflected = 0;
     let paths = 100_000;
@@ -123,7 +123,7 @@ fn clear_glass_scales_radiance_and_tints_only_on_entry() {
         roughness: 0.,
         ..surface()
     };
-    let mut random = Random(123);
+    let mut random = Random::seeded(123);
     let view = Vec3::new(0.6, 0., 0.8);
     let (dir, entering) = glass.scatter(view, &mut random).unwrap();
     assert!(dir.z < 0. && (dir.x + 0.4).abs() < 0.005);
@@ -147,7 +147,7 @@ fn index_matched_glass_at_grazing_is_invisible_even_when_rough() {
         ..surface()
     };
     let view = Vec3::new(1., 0., 0.0001).normalize();
-    let mut random = Random(516);
+    let mut random = Random::seeded(516);
     let mirror = (-view).reflect(matched.normal);
     assert_eq!(matched.brdf(view, mirror), Vec3::ZERO);
     assert_eq!(matched.scatter(view, &mut random), Some((-view, Vec3::ONE)));
@@ -221,7 +221,7 @@ fn view(facing: f32) -> Vec3 {
 
 /// Compare energy across a glass interface in the same optical medium.
 fn furnace(hit: &Hit, facing: f32) -> Vec3 {
-    let mut random = Random(7);
+    let mut random = Random::seeded(7);
     let count = 60_000;
     let mut sum = Vec3::ZERO;
     for _ in 0..count {
@@ -283,7 +283,7 @@ fn lamps_and_paths_agree_on_reflections() {
         };
         (hit.coat, hit.coat_roughness) = (coat, 0.5);
         let view = view(0.7);
-        let mut random = Random(3);
+        let mut random = Random::seeded(3);
         let count = 400_000;
         let (mut looked, mut chosen) = (Vec3::ZERO, Vec3::ZERO);
         // Light from one half of the sky only, so that directions matter.
@@ -325,7 +325,7 @@ fn leaf_backlighting_agrees_with_transmission_events() {
         ..surface()
     };
     let view = view(0.5);
-    let mut random = Random(123);
+    let mut random = Random::seeded(123);
     let mut direct = Vec3::ZERO;
     let mut indirect = Vec3::ZERO;
     let count = 50_000;
@@ -353,7 +353,7 @@ fn extended_lamp_density_matches_both_reflection_widths() {
         ..surface()
     };
     let view = view(0.7);
-    let mut random = Random(923);
+    let mut random = Random::seeded(923);
     let mut integrated = 0.;
     let mut hits = 0;
     let count = 100_000;
@@ -393,7 +393,7 @@ fn denser_surrounding_medium_can_cause_total_internal_reflection_on_entry() {
     assert_eq!(relative.glass_reflection(0.5), Vec3::ONE);
     assert!(relative.glass_reflection(0.6).max_element() < 1.);
     // Reflection stays on the same side and preserves the surrounding IOR.
-    let mut random = Random(7);
+    let mut random = Random::seeded(7);
     let view = Vec3::new(0.96, 0., 0.28);
     let (reflected, _) = Hit {
         roughness: 0.,
@@ -408,7 +408,7 @@ fn denser_surrounding_medium_can_cause_total_internal_reflection_on_entry() {
 #[test]
 fn diffuse_closures_use_the_same_response_for_lights_and_cosine_sampling() {
     let view = Vec3::new(0.8, 0., 0.6);
-    let mut random = Random(21);
+    let mut random = Random::seeded(21);
     for (burley, roughness, expected) in [
         (false, 0., 1.),
         (

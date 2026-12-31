@@ -360,7 +360,7 @@ mod tests {
         let (width, height, samples) = (96usize, 64usize, 8);
         let mut cleaner = Cleaner::new(width * height, width, 0.01, Vec3::ZERO).unwrap();
         let mut pixels = vec![Vec4::ZERO; width * height];
-        let mut random = Random(5);
+        let mut random = Random::seeded(5);
         let of = |x: usize, y: usize| {
             let color = if x % 6 < 3 { 0.9 } else { 0.1 };
             let light = if y < 20 { 4. } else { 1. };

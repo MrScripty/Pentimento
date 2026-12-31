@@ -25,6 +25,7 @@ fn lens(view: Option<&ViewSettings>) -> render::View {
         aperture: view.depth_of_field.then_some(view.aperture),
         focus: view.focus,
         bloom: view.bloom,
+        sampler: render::Sampler::Independent,
     }
 }
 

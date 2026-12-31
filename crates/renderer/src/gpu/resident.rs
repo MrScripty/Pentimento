@@ -55,6 +55,9 @@ pub(crate) fn lights(source: &(impl Lighting + 'static)) -> Result<Lights, &'sta
 }
 
 pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(), String> {
+    if options.view.sampler != crate::Sampler::Independent {
+        return Err("Resident tracing requires the independent sampler".into());
+    }
     if options.settings.bounces > MAX_BOUNCES {
         return Err(format!(
             "Resident {} tracing supports at most 16 bounces",

@@ -302,7 +302,7 @@ mod tests {
         expected *= 4. / 10_000.;
         let origin = Vec3::Z * 1e-5;
         for continues in [false, true] {
-            let mut random = Random(74);
+            let mut random = Random::seeded(74);
             let mut total = Vec3::ZERO;
             let paths = 20_000;
             for _ in 0..paths {
@@ -331,7 +331,13 @@ mod tests {
             let studio = studio(alpha);
             let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
             studio
-                .mesh_light(&hit, Vec3::Z * 1e-5, Vec3::Z, &mut Random(952), false)
+                .mesh_light(
+                    &hit,
+                    Vec3::Z * 1e-5,
+                    Vec3::Z,
+                    &mut Random::seeded(952),
+                    false,
+                )
                 .0
         };
         let clear = sample(None);

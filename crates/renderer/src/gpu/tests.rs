@@ -124,12 +124,12 @@ fn analytic_shadows_stop_at_lamp_and_transmit_through_glass() {
             }],
         });
         scene.materials[0].transmission = glass;
-        let mut path = LightPath::new(Vec3::new(0.25, 0.25, 0.5), Vec3::Z, Random(1));
+        let mut path = LightPath::new(Vec3::new(0.25, 0.25, 0.5), Vec3::Z, Random::seeded(1));
         let hit = scene
             .visible(path.origin, path.dir, &mut path.random)
             .unwrap();
         let reference = scene.direct(&hit, &mut path);
-        path.random = Random(1);
+        path.random = Random::seeded(1);
         let actual = gpu.wave(&scene, &mut [&mut path]).unwrap()[0].1;
         assert!(
             actual.abs_diff_eq(reference, 1e-6),

@@ -169,7 +169,7 @@ impl LightPath {
             .volumes
             .segments(self.origin, self.dir, distance, &mut spans);
         let mut keep = Vec3::ONE;
-        let mut random = Random(Random::mix(
+        let mut random = Random::seeded(Random::mix(
             self.medium_seed ^ self.depth as u64 ^ 0xfa3f_56db_6182_a471,
         ));
         for &span in &spans[..count] {

@@ -218,11 +218,17 @@ The built-in job uses a 512×512 CPU film, eight samples per pixel, three bounce
 | Field | Meaning |
 | --- | --- |
 | `settings` | `width`, `height`, `samples`, `bounces`, `seed`, XYZ `eye` and `target`, `vertical_fov` in degrees, linear PNG `exposure` multiplier, `transparent` and `seconds` |
-| `view` | Optional `aperture` as f-number, `focus` distance, `bloom` and PNG `tone` (`none`, `reinhard`, `neutral`, `aces`, `agx`, `filmic` or null for the preview curve) |
+| `view` | Optional `sampler` (`independent` or `halton`), `aperture` as f-number, `focus` distance, `bloom` and PNG `tone` (`none`, `reinhard`, `neutral`, `aces`, `agx`, `filmic` or null for the preview curve) |
 | `device` | `cpu` or `gpu`. The hybrid GPU path traces batches on hardware and shades on CPU. |
 | `noise_threshold` | Optional relative standard error in (0, 1] for adaptive sampling |
 | `passes`, `denoise` | Independent booleans. Extra passes require EXR. |
 | `output_space` | `rec709` by default. EXR and stats also accept `acescg` and `aces2065-1`. |
+
+### Choosing a sampler
+
+For fixed-sample CPU and hybrid camera jobs try `"view":{"sampler":"halton"}` inside `job`. This includes camera light maps and progressive CPU sweeps. Each pixel gets a seeded rotation of the first 16 Halton dimensions, then independent samples. The sample index is stable across checkpoint restores and changes in the number of threads. Volumes use a separate random stream.
+
+The default `independent` sampler supports adaptive sampling and both resident GPU modes. These modes reject Halton. In the [direct-light comparison](renderer-reference.md) Halton reduced integration error at 256 samples but increased it slightly at four samples. Test on representative scenes before committing to a sample count.
 
 ## Limits and embedding
 

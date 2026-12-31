@@ -13,6 +13,8 @@ pub(crate) mod native;
 #[serde(default, deny_unknown_fields)]
 pub struct View {
     pub tone: Option<ToneMapping>,
+    #[serde(skip_serializing_if = "Sampler::is_independent")]
+    pub sampler: Sampler,
     pub bloom: f32,
     /// Lens f-number.
     pub aperture: Option<f32>,
@@ -20,6 +22,7 @@ pub struct View {
     pub focus: Option<f32>,
 }
 struct Lens {
+    sampler: Sampler,
     eye: Vec3,
     forward: Vec3,
     right: Vec3,
@@ -36,7 +39,7 @@ impl Lens {
             (i % width) as f32 - settings.width as f32 * 0.5,
             (i / width) as f32 - settings.height as f32 * 0.5,
         );
-        let mut random = Random::for_path(i, settings.seed, n);
+        let mut random = Random::camera(i, settings.seed, n, self.sampler);
         let (origin, dir) = self.ray(pixel, &mut random);
         LightPath::new(origin, dir, random)
     }
@@ -59,6 +62,7 @@ impl Lens {
             .map_or(0., |v| 0.006 / (tangent * v));
         let focus = view.and_then(|v| v.focus).unwrap_or_else(|| aim.length());
         Ok(Self {
+            sampler: view.map_or(Sampler::Independent, |v| v.sampler),
             eye,
             forward,
             right,

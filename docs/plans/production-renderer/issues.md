@@ -18,7 +18,7 @@ The [SDK sweep](../../materialx-coverage.md) exercises all 689 standard library 
 
 ## Q · Production qualification · high
 
-The renderer owner needs matched reference scenes, independent reference builds and quality, throughput and memory targets. The small hardware tests measure agreement on selected channels. The included [studio still](../../images/ceramic.png) exercises the workflow. Neither establishes parity with V-Ray, Arnold, Cycles or RenderMan.
+The [Cycles and OIDN comparison](../../renderer-reference.md) covers one smooth shadow. The [glossy studio qualification](../../resident-qualification.md) covers three integrators on a small two-bounce scene. Remaining work includes broader reference scenes, independent reference builds and quality, throughput and memory targets. The small hardware tests measure agreement on selected channels. The included [studio still](../../images/ceramic.png) exercises the workflow. Neither establishes parity with V-Ray, Arnold, Cycles or RenderMan.
 
 * Measure startup, memory and frame time for CPU and hybrid rendering on light-heavy and geometry-heavy shots. Hybrid GPU readback occurs on every wave and shadowed analytic light. Mesh and environment visibility still run on CPU. The separate resident Lambertian, GGX and glass paths only support a subset of scene inputs. A scene has to fit the adapter buffers.
 * Qualify temporal stability, low-probability lighting, mapped normals, thin geometry, glass, volumes and color across devices. Adaptive sampling can miss rare events. Direct shadows through glass approximate attenuation along a straight segment.

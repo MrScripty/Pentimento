@@ -108,9 +108,7 @@ impl<'a> Progressive<'a> {
         if job.device != RenderDevice::Cpu {
             return Err("Progressive rendering requires the CPU".into());
         }
-        if job.noise_threshold.is_some_and(|t| !(t > 0. && t <= 1.)) {
-            return Err("Noise threshold must be greater than zero and at most one".into());
-        }
+        job.validate_sampling()?;
         if scene_key.trim().is_empty() || scene_key.len() > 4096 {
             return Err("Provide a nonempty scene key of up to 4096 bytes".into());
         }

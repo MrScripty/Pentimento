@@ -152,7 +152,7 @@ mod tests {
     fn bright_cap_draws_more_samples_and_preserves_integrated_flux() {
         let cap = |dir: Vec3| if dir.y > 0.75 { 9. } else { 1. };
         let sampler = EnvironmentSampler::build(|dir| Vec3::splat(cap(dir)));
-        let mut random = Random(1023);
+        let mut random = Random::seeded(1023);
         let mut bright = 0;
         let mut flux = 0f64;
         let count = 40_000;

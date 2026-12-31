@@ -12,7 +12,7 @@ pub enum ProbeSample {
 
 impl ProbeRandom {
     pub fn new(seed: u64) -> Self {
-        Self(Random(seed))
+        Self(Random::seeded(seed))
     }
     pub fn uniform(&mut self) -> f32 {
         self.0.next()
@@ -54,7 +54,7 @@ impl ProbeScene {
             bounces,
             ..Default::default()
         };
-        let mut path = LightPath::new(origin, dir, Random(Random::mix(seed)));
+        let mut path = LightPath::new(origin, dir, Random::seeded(Random::mix(seed)));
         loop {
             let hit = self.0.visible(path.origin, path.dir, &mut path.random);
             path.glass.check(hit.as_ref())?;

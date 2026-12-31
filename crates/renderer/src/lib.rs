@@ -52,6 +52,9 @@ pub use shot::native::{
     Frame, Job, OutputFormat, Progress, Progressive, RenderDevice, RenderReport, Renderer,
 };
 pub use shot::{OfflineRender, View};
+mod sampling;
+use sampling::Random;
+pub use sampling::Sampler;
 pub use tone::ToneMapping;
 
 /// Pinhole camera and deterministic sampling controls. Vertical FOV in degrees.
@@ -322,7 +325,7 @@ impl LightPath {
     fn new(origin: Vec3, dir: Vec3, random: Random) -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            medium_seed: random.0,
+            medium_seed: random.seed(),
             origin,
             dir,
             random,
@@ -527,39 +530,5 @@ impl LightPath {
         }
         self.depth += 1;
         true
-    }
-}
-
-struct Random(u64);
-impl Random {
-    // Scramble path identities before advancing the stream. Otherwise the
-    // first paths of adjacent pixels can share shifted subsequences.
-    fn for_path(pixel: usize, seed: u32, sample: u32) -> Self {
-        let stream = Self::mix((pixel as u64).wrapping_add(0x9e3779b97f4a7c15));
-        Self(Self::mix(
-            stream ^ (u64::from(seed) << 32) ^ u64::from(sample),
-        ))
-    }
-
-    fn mix(mut x: u64) -> u64 {
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
-        x ^ (x >> 31)
-    }
-
-    fn next(&mut self) -> f32 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        (Self::mix(self.0) >> 40) as f32 / 16777216.
-    }
-
-    fn pair(&mut self) -> Vec2 {
-        Vec2::new(self.next(), self.next())
-    }
-
-    fn cosine_hemisphere(&mut self, n: Vec3) -> Vec3 {
-        let (a, b) = n.any_orthonormal_pair();
-        let (s, c) = (TAU * self.next()).sin_cos();
-        let r = self.next();
-        n * (1. - r).sqrt() + (a * c + b * s) * r.sqrt()
     }
 }

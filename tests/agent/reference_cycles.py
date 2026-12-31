@@ -61,7 +61,7 @@ def rgb(rgba):
     return pixels[:, :, :3].copy()
 
 
-def pentimento(agent):
+def pentimento(agent, sampler):
     def mesh(key, bounds):
         a, b, c, d, z = bounds
         return dict(id=key, material=key - 1, indices=[0, 1, 2, 0, 2, 3],
@@ -80,7 +80,7 @@ def pentimento(agent):
         <input name="bsdf" type="BSDF" nodename="diffuse"/>
       </surface>
     </materialx>"""
-    job = dict(device="cpu", output_space="rec709",
+    job = dict(device="cpu", output_space="rec709", view=dict(sampler=sampler),
                settings=dict(eye=[0, 0, EYE], target=[0, 0, 0], vertical_fov=FOV,
                              bounces=0, seed=132, denoise=False))
     with Worker(agent) as worker:
@@ -192,16 +192,17 @@ def metrics(actual, reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("agent", type=Path)
+    parser.add_argument("--sampler", choices=("independent", "halton"), default="independent")
     args = parser.parse_args()
     agent_hash = hashlib.sha256(args.agent.read_bytes()).hexdigest()
     reference = analytic()
-    direct, noisy, filtered = pentimento(args.agent.resolve())
+    direct, noisy, filtered = pentimento(args.agent.resolve(), args.sampler)
     with tempfile.TemporaryDirectory() as directory:
         for key in ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
             os.environ[key] = directory
         import bpy
         cycles, oidn = blender(bpy, Path(directory), noisy)
-    results = dict(blender=bpy.app.version_string, numpy=np.__version__,
+    results = dict(sampler=args.sampler, blender=bpy.app.version_string, numpy=np.__version__,
                    agent_sha256=agent_hash,
                    pentimento_vs_cycles=metrics(direct, cycles),
                    pentimento_vs_integral=metrics(direct, reference),

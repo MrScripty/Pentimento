@@ -39,3 +39,7 @@ All metrics include every RGB component. Bias is the signed mean of the first im
 The worker binary in this run had SHA-256 `41a0f1015c4f04f48de3eec393e0f50875d188853bc300b5f6c43d756e62fd69`. Rebuilding can change this identifier.
 
 Cycles had lower error against the integral at the same sample count. Both filters reduced error substantially on the smooth shadow gradient. The native filter used Pentimento's albedo, normal, depth, coverage and variance guides. Blender's compositor Denoise node used HDR color alone. The unequal guides and single smooth surface make this a limited comparison. The test does not assess detail retention, animation stability, speed, GPU rendering, indirect lighting, glass, volumes or general renderer equivalence.
+
+## Rotated Halton test
+
+Append `--sampler halton` to the Python command to repeat the same shot with 16 low-discrepancy dimensions. At 256 samples the relative L1 error against the integral fell from 2.5736% to 0.9907%, with RMSE 0.004139. Relative L1 against Cycles was 1.1931%. At four samples the raw RMSE increased from 0.083688 to 0.084742. These comparisons keep the same pixel filter, seed, camera and lighting. They use one randomized shift per pixel and dimension, so the results depend on the seed.
