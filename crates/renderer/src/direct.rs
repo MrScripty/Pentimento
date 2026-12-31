@@ -30,7 +30,7 @@ impl Studio {
                 total += value;
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(rec) = &mut path.recording {
-                    rec.lamp(light, value);
+                    rec.lamp(light, method, value, c.diffuse * pass);
                 }
             }
         }
@@ -79,7 +79,7 @@ impl Hit {
         if cosine <= 0. {
             return None;
         }
-        let response = match method {
+        let (response, _diffuse) = match method {
             Technique::Lamp | Technique::Gloss => {
                 if !self.reflects(incoming) {
                     return None;
@@ -95,25 +95,31 @@ impl Hit {
                     }
                     let shine = self.shine(view, incoming) * (pdf / (pdf + other));
                     if matches!(method, Technique::Lamp) {
-                        shine + body * (1. - share)
+                        (shine + body * (1. - share), body * (1. - share))
                     } else {
-                        shine
+                        (shine, Vec3::ZERO)
                     }
                 } else {
-                    self.point_brdf(view, incoming) - body * share
+                    (
+                        self.point_brdf(view, incoming) - body * share,
+                        body * (1. - share),
+                    )
                 }
             }
             Technique::Sheet => {
                 if incoming.dot(self.offset_normal) >= 0. {
                     return None;
                 }
-                self.sheet_brdf(view, incoming)
+                (self.sheet_brdf(view, incoming), Vec3::ZERO)
             }
             Technique::Skin => {
                 let entry = path.entry.as_ref()?;
                 // Map the entry angle to the exit normal for the diffuse lobe.
                 let local = glam::Quat::from_rotation_arc(entry.normal, self.normal) * incoming;
-                self.body_brdf(view, local) * entry.keep * share
+                {
+                    let value = self.body_brdf(view, local) * entry.keep * share;
+                    (value, value)
+                }
             }
         };
         let radiance = response * (studio.working_space.from_rec709() * sample.irradiance) * cosine;
@@ -121,6 +127,8 @@ impl Hit {
             origin,
             sample,
             radiance,
+            #[cfg(not(target_arch = "wasm32"))]
+            diffuse: _diffuse * (studio.working_space.from_rec709() * sample.irradiance) * cosine,
         })
     }
 }

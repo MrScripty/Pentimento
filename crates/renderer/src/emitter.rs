@@ -113,9 +113,9 @@ impl Studio {
         view: Vec3,
         random: &mut Random,
         continues: bool,
-    ) -> Vec3 {
+    ) -> (Vec3, Vec3) {
         let Some(light) = self.emitters.sample(random) else {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         };
         let object = &self.objects[light.object as usize];
         let [a, b, c] = object.surface.face_positions(light.face);
@@ -125,11 +125,11 @@ impl Studio {
         let position = a * w.x + b * w.y + c * w.z;
         let delta = position - origin;
         let Some(dir) = delta.try_normalize() else {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         };
         let nl = hit.normal.dot(dir);
         if !hit.reflects(dir) {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         let point = SurfacePoint {
             face: light.face,
@@ -137,26 +137,26 @@ impl Studio {
             barycentric: w,
         };
         let Some(source) = self.shade(object, point, dir) else {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         };
         if source.emission == Vec3::ZERO || source.opacity <= 0. {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         let light_pdf = self
             .emitters
             .pdf(delta.length_squared(), source.light_cosine);
         if light_pdf <= 0. {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         // End the visibility segment on the near side of the emitter.
         let segment = delta + source.offset_normal;
         let Some(shadow) = segment.try_normalize() else {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         };
         let end = segment.length() * (1. - 4. * f32::EPSILON);
         let coverage = source.opacity * self.mesh_visibility(origin, shadow, end);
         if coverage <= 0. {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         // At the path limit there will be no continuation sample.
         let alternative = if continues {
@@ -165,7 +165,10 @@ impl Studio {
             0.
         };
         let scale = nl * hit.occlusion * coverage * mis(light_pdf, alternative) / light_pdf;
-        hit.brdf(view, dir) * source.emission * scale
+        (
+            hit.brdf(view, dir) * source.emission * scale,
+            hit.body_brdf(view, dir) * source.emission * scale,
+        )
     }
 
     // Alpha cutouts do not consume a bounce. A refractive interface does,
@@ -302,7 +305,9 @@ mod tests {
             let mut total = Vec3::ZERO;
             let paths = 20_000;
             for _ in 0..paths {
-                total += studio.mesh_light(&hit, origin, Vec3::Z, &mut random, continues);
+                total += studio
+                    .mesh_light(&hit, origin, Vec3::Z, &mut random, continues)
+                    .0;
                 if continues
                     && let Some((dir, weight)) = hit.scatter(Vec3::Z, &mut random)
                     && let Some(light) = studio.visible(origin, dir, &mut random)
@@ -324,7 +329,9 @@ mod tests {
         let sample = |alpha| {
             let studio = studio(alpha);
             let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
-            studio.mesh_light(&hit, Vec3::Z * 1e-5, Vec3::Z, &mut Random(952), false)
+            studio
+                .mesh_light(&hit, Vec3::Z * 1e-5, Vec3::Z, &mut Random(952), false)
+                .0
         };
         let clear = sample(None);
         assert!(clear.min_element() > 0.);

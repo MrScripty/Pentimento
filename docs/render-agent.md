@@ -228,3 +228,9 @@ Each MaterialX binding in `load` and `set_materials` accepts optional `propertie
 ## GPU-resident rendering
 
 For supported Lambertian scenes send `render_diffuse_gpu` with the same format, size, sample and seed fields as `render`. Omit the job to request GPU with the session defaults. An explicit job requires `"device":"gpu"`. Unsupported features, disabled GPU builds and missing adapters fail the command. See [device requirements and example](renderer.md#resident-diffuse-scenes). The general `render` command keeps its CPU and hybrid modes.
+
+## Scattering controls on retained frames
+
+`mix.diffuse`, `mix.specular` and `mix.transmission` are nonnegative scalars defaulting to one. They multiply source, group and direct or indirect gains. Classification follows the first scattering event seen from the camera. Diffuse includes the subsurface approximation, specular includes coat and metallic reflection, and transmission includes backlit sheets and refraction. Visible emitters and sky have no scattering event. Adjust those with source and direct controls. Fixed foreground or haze responds to exposure.
+
+The EXR contains a second reconstruction of the original beauty. Add `fixed`, `visible` and the six RGB layers `diffuse.direct`, `diffuse.indirect`, `specular.direct`, `specular.indirect`, `transmission.direct` and `transmission.indirect`. The source layers are an alternative partition of the same light. Adding both partitions double counts radiance.

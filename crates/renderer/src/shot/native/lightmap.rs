@@ -9,18 +9,64 @@ pub use mix::{LightGroup, LightMix};
 
 const SKY: u32 = u32::MAX;
 
+// Visible sky and emission have no scattering event. All other contributions
+// retain the camera-side event even when later surfaces use different lobes.
+const PREFIX: usize = 3; // fixed, visible sky, visible emission
+const LOBES: usize = 3;
+const SOURCE: usize = 2 * LOBES;
+const DIFFUSE: usize = 0;
+const SPECULAR: usize = 1;
+const TRANSMISSION: usize = 2;
+
+fn offset(source: usize, indirect: bool) -> usize {
+    PREFIX + source * SOURCE + usize::from(indirect) * LOBES
+}
+
 // GPU shadow batches finish before camera attenuation. Stage their radiance
 // until the shared integrator applies the foreground, haze and path weight.
 pub(crate) struct Recording {
     object: u32,
     position: Vec3,
     parts: Vec<Vec3>,
-    pending: Vec<Vec3>,
+    pending: Vec<[Vec3; LOBES]>,
+    first: usize,
 }
 
 impl Recording {
-    pub(crate) fn lamp(&mut self, source: usize, value: Vec3) {
-        self.pending[source] += value;
+    fn new(lamps: usize) -> Box<Self> {
+        Box::new(Recording {
+            object: SKY,
+            position: Vec3::ZERO,
+            parts: vec![Vec3::ZERO; PREFIX + (lamps + 2) * SOURCE],
+            pending: vec![[Vec3::ZERO; LOBES]; lamps],
+            first: DIFFUSE,
+        })
+    }
+
+    pub(crate) fn lamp(
+        &mut self,
+        source: usize,
+        method: crate::direct::Technique,
+        value: Vec3,
+        diffuse: Vec3,
+    ) {
+        let slots = &mut self.pending[source];
+        if matches!(method, crate::direct::Technique::Sheet) {
+            slots[TRANSMISSION] += value;
+        } else {
+            slots[DIFFUSE] += diffuse;
+            slots[SPECULAR] += value - diffuse;
+        }
+    }
+
+    pub(crate) fn first_bounce(&mut self, body: bool, transmitted: bool) {
+        self.first = if body {
+            DIFFUSE
+        } else if transmitted {
+            TRANSMISSION
+        } else {
+            SPECULAR
+        };
     }
 
     pub(crate) fn surface(&mut self, hit: &Hit) {
@@ -33,17 +79,38 @@ impl Recording {
     }
 
     pub(crate) fn environment(&mut self, depth: u32, value: Vec3) {
-        self.parts[1 + usize::from(depth > 0)] += value;
+        self.visible(0, depth, value);
+    }
+    pub(crate) fn emission(&mut self, depth: u32, value: Vec3) {
+        self.visible(1, depth, value);
     }
 
-    pub(crate) fn emission(&mut self, depth: u32, value: Vec3) {
-        self.parts[3 + usize::from(depth > 0)] += value;
+    fn visible(&mut self, source: usize, depth: u32, value: Vec3) {
+        let index = if depth == 0 {
+            1 + source
+        } else {
+            offset(source, true) + self.first
+        };
+        self.parts[index] += value;
+    }
+
+    pub(crate) fn reflected(&mut self, source: usize, depth: u32, value: Vec3, diffuse: Vec3) {
+        let start = offset(source, depth > 0);
+        if depth == 0 {
+            self.parts[start + DIFFUSE] += diffuse;
+            self.parts[start + SPECULAR] += value - diffuse;
+        } else {
+            self.parts[start + self.first] += value;
+        }
     }
 
     pub(crate) fn connect(&mut self, depth: u32, throughput: Vec3) {
-        for (source, value) in self.pending.iter_mut().enumerate() {
-            self.parts[5 + source * 2 + usize::from(depth > 0)] += throughput * *value;
-            *value = Vec3::ZERO;
+        for (lamp, values) in self.pending.iter_mut().enumerate() {
+            let start = offset(2 + lamp, depth > 0);
+            for (lobe, value) in values.iter_mut().enumerate() {
+                let slot = if depth == 0 { lobe } else { self.first };
+                self.parts[start + slot] += throughput * std::mem::take(value);
+            }
         }
     }
 }
@@ -76,8 +143,8 @@ impl Capture {
         // Include geometry guides, coverage, full float matte layers, wave
         // staging, and space for the encoded file as well as the live film.
         let bytes = lamps
-            .checked_mul(128)
-            .and_then(|n| n.checked_add(1280))
+            .checked_mul(256)
+            .and_then(|n| n.checked_add(1920))
             .and_then(|n| n.checked_mul(pixels))
             .ok_or("Light map size overflow")?;
         if lamps > 1024 {
@@ -104,7 +171,7 @@ impl Capture {
             names: MatteNames::new(&objects)?,
             primary: (0..pixels).map(|_| Receiver::default()).collect(),
             positions: vec![Vec3::ZERO; pixels],
-            parts: vec![Vec3::ZERO; pixels * (1 + sources.len() * 2)],
+            parts: vec![Vec3::ZERO; pixels * (PREFIX + sources.len() * SOURCE)],
             overlaps: HashMap::new(),
             extra_count: 0,
             sources,
@@ -112,16 +179,11 @@ impl Capture {
     }
 
     pub(super) fn start(&self) -> Box<Recording> {
-        Box::new(Recording {
-            object: SKY,
-            position: Vec3::ZERO,
-            parts: vec![Vec3::ZERO; self.stride()],
-            pending: vec![Vec3::ZERO; self.sources.len() - 2],
-        })
+        Recording::new(self.sources.len() - 2)
     }
 
     fn stride(&self) -> usize {
-        1 + 2 * self.sources.len()
+        PREFIX + SOURCE * self.sources.len()
     }
 
     pub(super) fn add(&mut self, i: usize, sample: &Recording) -> Result<(), String> {
@@ -311,14 +373,32 @@ impl FrameLightmap {
             "samples",
             self.passes.iter().map(|p| p.samples as f32).collect(),
         )?;
-        for part in 0..capture.stride() {
-            let prefix = if part == 0 {
-                "fixed".into()
-            } else {
-                let name = &self.sources()[(part - 1) / 2];
-                let path = if part % 2 == 1 { "direct" } else { "indirect" };
-                format!("{name}.{path}")
-            };
+        // Keep existing per-source RGB channels stable. A second partition
+        // separates scattering lobes, independent of the selected mix.
+        let mut layers = vec![
+            ("fixed".to_string(), vec![0]),
+            ("visible".to_string(), vec![1, 2]),
+        ];
+        for (indirect, kind) in [(false, "direct"), (true, "indirect")] {
+            for (index, name) in self.sources().iter().enumerate() {
+                let start = offset(index, indirect);
+                let mut indices: Vec<_> = (start..start + LOBES).collect();
+                if index < 2 && !indirect {
+                    indices.push(index + 1);
+                }
+                layers.push((format!("{name}.{kind}"), indices));
+            }
+            for (lobe, name) in ["diffuse", "specular", "transmission"]
+                .into_iter()
+                .enumerate()
+            {
+                let indices = (0..self.sources().len())
+                    .map(|source| offset(source, indirect) + lobe)
+                    .collect();
+                layers.push((format!("{name}.{kind}"), indices));
+            }
+        }
+        for (prefix, indices) in layers {
             let mut rgb = [const { Vec::new() }; 3];
             for plane in &mut rgb {
                 plane.reserve_exact(count);
@@ -326,7 +406,7 @@ impl FrameLightmap {
             for (i, p) in self.passes.iter().enumerate() {
                 let sum = capture
                     .receivers(i)
-                    .map(|(_, values)| values[part])
+                    .map(|(_, values)| indices.iter().map(|&i| values[i]).sum::<Vec3>())
                     .sum::<Vec3>();
                 let color = self.output * (sum / p.samples as f32);
                 for (plane, value) in rgb.iter_mut().zip(color.to_array()) {

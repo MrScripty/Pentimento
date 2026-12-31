@@ -144,3 +144,10 @@ Continue on the open renderer branch. Preserve CPU-only builds, browser compatib
 | C2 | Integration | Allow caller-selected display transforms on the headless path. Preserve original linear pixels and data channels. Compare against independent OCIO results. |
 
 The SDK is used for conformance tests. No runtime plugin loading or automatic includes are added. Test CPU, feature-disabled and Linux hardware paths independently. Track remaining shader, transport, device, frontend and cross-platform coverage separately from these milestones.
+
+| ID | Owner | Additional acceptance |
+|---|---|---|
+| G3 | Device | Opt-in resident Lambertian transport, hardware dispatch and timing with documented constraints. Reject incompatible jobs. |
+| F3 | Integration | Retain the camera scattering event per source and receiver. Check linear lobe gains, neutral reconstruction, PNG views and EXR layers. |
+| F4 | Integration | Reopen an editable single-file EXR with no geometry or device. Validate neutral and altered frames, overlap, metadata and invalid data. |
+| U3 | Texture baking | Directional lighting, AO, bent normals and per-source or grouped direct and indirect outputs. Verify energy, gutters and independent runtime consumption. |

@@ -66,6 +66,9 @@ pub struct LightMix {
     pub objects: BTreeMap<u64, BTreeMap<String, [f32; 3]>>,
     pub direct: f32,
     pub indirect: f32,
+    pub diffuse: f32,
+    pub specular: f32,
+    pub transmission: f32,
     pub exposure_stops: f32,
 }
 
@@ -77,6 +80,9 @@ impl Default for LightMix {
             objects: BTreeMap::new(),
             direct: 1.,
             indirect: 1.,
+            diffuse: 1.,
+            specular: 1.,
+            transmission: 1.,
             exposure_stops: 0.,
         }
     }
@@ -91,13 +97,18 @@ impl FrameLightmap {
     pub(super) fn gains(&self, mix: &LightMix) -> Result<Gains, String> {
         let exposure = mix.exposure_stops.exp2();
         if !mix.exposure_stops.is_finite()
-            || [mix.direct, mix.indirect, exposure]
-                .iter()
-                .any(|&v| !v.is_finite() || v < 0.)
+            || [
+                mix.direct,
+                mix.indirect,
+                mix.diffuse,
+                mix.specular,
+                mix.transmission,
+                exposure,
+            ]
+            .iter()
+            .any(|&v| !v.is_finite() || v < 0.)
         {
-            return Err(
-                "Expected finite exposure and nonnegative direct and indirect gains".into(),
-            );
+            return Err("Expected finite exposure and nonnegative lighting gains".into());
         }
         let apply = |gains: &mut [Vec3], map: &BTreeMap<String, [f32; 3]>| {
             for (name, &rgb) in map {
@@ -110,8 +121,13 @@ impl FrameLightmap {
                 if !gain.is_finite() || gain.min_element() < 0. {
                     return Err(format!("Invalid light gain for {name}"));
                 }
-                gains[2 * source + 1] *= gain;
-                gains[2 * source + 2] *= gain;
+                let start = offset(source, false);
+                for entry in &mut gains[start..start + SOURCE] {
+                    *entry *= gain;
+                }
+                if source < 2 {
+                    gains[1 + source] *= gain;
+                }
             }
             if gains.iter().any(|g| !g.is_finite()) {
                 return Err("Light gain overflow".to_string());
@@ -119,9 +135,26 @@ impl FrameLightmap {
             Ok(())
         };
         let mut global = vec![Vec3::splat(exposure); self.capture.stride()];
-        for pair in global[1..].as_chunks_mut::<2>().0 {
-            pair[0] *= mix.direct;
-            pair[1] *= mix.indirect;
+        global[1] *= mix.direct;
+        global[2] *= mix.direct;
+        for (block, gains) in global[PREFIX..]
+            .as_chunks_mut::<LOBES>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let path = if block % 2 == 0 {
+                mix.direct
+            } else {
+                mix.indirect
+            };
+            for (gain, weight) in
+                gains
+                    .iter_mut()
+                    .zip([mix.diffuse, mix.specular, mix.transmission])
+            {
+                *gain *= path * weight;
+            }
         }
         apply(&mut global, &mix.sources)?;
         let mut grouped = std::collections::HashSet::new();
@@ -137,13 +170,18 @@ impl FrameLightmap {
                     .position(|s| s == source)
                     .ok_or_else(|| format!("Unknown light source {source}"))?;
                 for (i, amount) in [group.direct, group.indirect].into_iter().enumerate() {
-                    let gain = &mut global[1 + 2 * index + i];
-                    *gain *= weight * amount;
-                    if !gain.is_finite() {
-                        return Err("Light group gain overflow".into());
+                    let start = offset(index, i == 1);
+                    for gain in &mut global[start..start + LOBES] {
+                        *gain *= weight * amount;
+                    }
+                    if index < 2 && i == 0 {
+                        global[index + 1] *= weight * amount;
                     }
                 }
             }
+        }
+        if global.iter().any(|v| !v.is_finite()) {
+            return Err("Light group gain overflow".into());
         }
         let mut local = HashMap::new();
         for (id, map) in &mix.objects {

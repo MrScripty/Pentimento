@@ -344,3 +344,109 @@ fn named_groups_share_temperature_and_intensity_without_mutating_the_capture() {
         );
     }
 }
+
+#[test]
+fn first_event_layers_reconstruct_and_isolate_diffuse_specular_and_transmission() {
+    for (name, metallic, transmission) in [
+        ("diffuse", 0., 0.),
+        ("specular", 1., 0.),
+        ("transmission", 0., 1.),
+    ] {
+        let scene = Scene {
+            meshes: vec![Mesh {
+                id: 77,
+                positions: vec![[-6., -6., 0.], [6., -6., 0.], [0., 6., 0.]],
+                indices: vec![0, 1, 2],
+                ..Mesh::default()
+            }],
+            materials: vec![Material {
+                metallic,
+                transmission,
+                ior: 1.,
+                roughness: 0.25,
+                dielectric_f0: [0.; 3],
+                base_color: [0.6, 0.3, 0.9, 1.],
+                ..Material::default()
+            }],
+            ..Scene::default()
+        };
+        let mut renderer = Renderer::new(
+            scene,
+            Lights {
+                // A directional source at normal incidence avoids the grazing
+                // Fresnel tail that exists even at zero normal reflectivity.
+                environment: if name == "diffuse" {
+                    [0.; 3]
+                } else {
+                    [0.8, 0.7, 0.6]
+                },
+                sources: if name == "diffuse" {
+                    vec![Light::Directional {
+                        direction: [0., 0., 1.],
+                        color: [1.; 3],
+                        intensity: std::f32::consts::PI,
+                        shadows: true,
+                    }]
+                } else {
+                    vec![]
+                },
+            },
+        )
+        .unwrap();
+        let raw = renderer
+            .render(&job(), |_, _| true)
+            .unwrap()
+            .unwrap()
+            .pixels()
+            .collect::<Vec<_>>();
+        let map = renderer.lightmap(&job(), |_, _| true).unwrap().unwrap();
+        let disabled = serde_json::from_value(serde_json::json!({(name):0})).unwrap();
+        let half = serde_json::from_value(serde_json::json!({(name):0.5})).unwrap();
+        let dark = map.pixels(&disabled).unwrap();
+        let dim = map.pixels(&half).unwrap();
+        let file = decode(map.exr(&disabled).unwrap());
+        let plane = |prefix: &str| channel(&file, prefix);
+        assert!(raw.iter().any(|v| v[0] > 0.1), "{name}");
+        for (i, pixel) in raw.iter().enumerate() {
+            for (c, component) in ["R", "G", "B"].iter().enumerate() {
+                close(dark[i][c], 0., 2e-6);
+                close(dim[i][c], pixel[c] * 0.5, 2e-6);
+                let direct = plane(&format!("{name}.direct.{component}"))[i];
+                let indirect = plane(&format!("{name}.indirect.{component}"))[i];
+                close(direct + indirect, pixel[c], 2e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn lobe_layers_include_each_camera_event_once() {
+    let map = renderer(3.).lightmap(&job(), |_, _| true).unwrap().unwrap();
+    let file = decode(map.exr(&LightMix::default()).unwrap());
+    let names = [
+        "fixed",
+        "visible",
+        "diffuse.direct",
+        "diffuse.indirect",
+        "specular.direct",
+        "specular.indirect",
+        "transmission.direct",
+        "transmission.indirect",
+    ];
+    for c in ["R", "G", "B"] {
+        for (i, expected) in channel(&file, c).iter().enumerate() {
+            let layers: f32 = names
+                .iter()
+                .map(|name| channel(&file, &format!("{name}.{c}"))[i])
+                .sum();
+            close(layers, *expected, 3e-6);
+        }
+    }
+    for invalid in [
+        r#"{"specular":-1}"#,
+        r#"{"diffuse":-0.3}"#,
+        r#"{"transmission":-2}"#,
+    ] {
+        assert!(map.pixels(&serde_json::from_str(invalid).unwrap()).is_err());
+    }
+}

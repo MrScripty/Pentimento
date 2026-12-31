@@ -49,7 +49,7 @@ impl Intersector {
                         if !connection.sample.shadows {
                             *total += connection.radiance;
                             if let Some(rec) = &mut path.recording {
-                                rec.lamp(source, connection.radiance);
+                                rec.lamp(source, method, connection.radiance, connection.diffuse);
                             }
                             return None;
                         }
@@ -74,7 +74,7 @@ impl Intersector {
                             let value = c.radiance * transmission;
                             *total += value;
                             if let Some(rec) = recording {
-                                rec.lamp(source, value);
+                                rec.lamp(source, method, value, c.diffuse * transmission);
                             }
                         }
                     },

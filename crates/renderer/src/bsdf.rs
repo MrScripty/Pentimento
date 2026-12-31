@@ -238,6 +238,7 @@ impl Hit {
         v.pass * base + (1. - v.pass) * Ggx::new(self.coat_roughness).density(self.normal, half, nv)
     }
 
+    #[cfg(test)]
     pub(super) fn scatter(&self, view: Vec3, random: &mut Random) -> Option<(Vec3, Vec3)> {
         self.scatter_event(view, random).map(|(d, w, _, _)| (d, w))
     }

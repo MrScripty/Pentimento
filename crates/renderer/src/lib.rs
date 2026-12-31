@@ -247,6 +247,8 @@ struct Connection {
     origin: Vec3,
     sample: LightSample,
     radiance: Vec3,
+    #[cfg(not(target_arch = "wasm32"))]
+    diffuse: Vec3,
 }
 
 impl Hit {
@@ -409,14 +411,14 @@ impl LightPath {
             self.prepare_entry(studio, hit);
             studio.direct(hit, self)
         });
-        let mesh = studio.mesh_light(
+        let (mesh, _matte_mesh) = studio.mesh_light(
             hit,
             hit.position + offset,
             view,
             &mut self.random,
             self.depth < settings.bounces,
         );
-        let environment = studio.sample_environment(
+        let (environment, _matte_sky) = studio.sample_environment(
             hit,
             hit.position + offset,
             view,
@@ -426,8 +428,18 @@ impl LightPath {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rec) = &mut self.recording {
             rec.connect(self.depth, self.throughput);
-            rec.emission(self.depth, self.throughput * mesh);
-            rec.environment(self.depth, self.throughput * environment);
+            rec.reflected(
+                1,
+                self.depth,
+                self.throughput * mesh,
+                self.throughput * _matte_mesh,
+            );
+            rec.reflected(
+                0,
+                self.depth,
+                self.throughput * environment,
+                self.throughput * _matte_sky,
+            );
         }
         self.radiance += self.throughput * (direct + mesh + environment);
         if self.depth == settings.bounces {
@@ -457,6 +469,10 @@ impl LightPath {
             origin = entry.position + entry.normal * hit.offset_normal.length();
             // No matching direct sample originates at the displaced point.
             self.reflection_pdf = 0.;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if primary && let Some(rec) = &mut self.recording {
+            rec.first_bounce(body, dir.dot(hit.normal) < 0.);
         }
         self.dir = dir;
         self.origin = origin;

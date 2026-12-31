@@ -85,9 +85,9 @@ impl Studio {
         view: Vec3,
         random: &mut Random,
         continues: bool,
-    ) -> Vec3 {
+    ) -> (Vec3, Vec3) {
         if self.environment.cumulative.is_empty() {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, Vec3::ZERO);
         }
         let incoming = |dir| {
             let pass = self.mesh_visibility(origin, dir, f32::INFINITY);
@@ -96,21 +96,28 @@ impl Studio {
         let (dir, density) = self.environment.sample(random);
         let cosine = hit.normal.dot(dir);
         let mut light = Vec3::ZERO;
+        let mut diffuse = Vec3::ZERO;
         if hit.reflects(dir) {
             let weight = mis(density, hit.reflection_pdf(view, dir));
-            light += incoming(dir) * hit.brdf(view, dir) * (cosine * weight / density);
+            let flux = incoming(dir);
+            light += flux * hit.brdf(view, dir) * (cosine * weight / density);
+            diffuse += flux * hit.body_brdf(view, dir) * (cosine * weight / density);
         }
         // Normally the path's continuation supplies the second MIS sample.
         // At the depth limit use a direct visibility ray only. This still
         // resolves sharp reflections without shading another surface.
         if !continues
-            && let Some((dir, throughput)) = hit.scatter(view, random)
+            && let Some((dir, throughput, _, body)) = hit.scatter_event(view, random)
             && hit.reflects(dir)
         {
             let weight = self.environment.weight(dir, hit.reflection_pdf(view, dir));
-            light += incoming(dir) * throughput * weight;
+            let value = incoming(dir) * throughput * weight;
+            light += value;
+            if body {
+                diffuse += value;
+            }
         }
-        light * hit.occlusion
+        (light * hit.occlusion, diffuse * hit.occlusion)
     }
 }
 
