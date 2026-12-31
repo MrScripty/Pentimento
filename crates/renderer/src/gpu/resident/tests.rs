@@ -1,5 +1,6 @@
 mod glass;
 mod gloss;
+mod lights;
 use super::*;
 use crate::{ColorSpace, Frame, Material, Mesh, RenderDevice, RenderSettings, Renderer, Scene};
 

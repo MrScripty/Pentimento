@@ -31,13 +31,6 @@ struct Normals {
     c: vec4f,
 }
 
-struct Lamp {
-    vector: vec3f,
-    point: u32,
-    energy: vec3f,
-    shadows: u32,
-}
-
 struct Camera {
     eye: vec3f,
     scale: f32,
@@ -180,41 +173,6 @@ fn surface(hit: Contact, direction: vec3f) -> Surface {
     return Surface(n, face, clamp(albedo, vec3f(0), vec3f(1)), offset, entering);
 }
 
-fn illumination(origin: vec3f, n: vec3f, face: vec3f, g: Gloss) -> vec4f {
-    var irradiance = vec3f(0);
-    for (var i = 0u; i < camera.light_count; i++) {
-        let lamp = lamps[i];
-        var incoming = lamp.vector;
-        var limit = FAR;
-        var energy = lamp.energy;
-        if lamp.point != 0u {
-            let delta = lamp.vector - origin;
-            let d2 = dot(delta, delta);
-            if d2 <= 0.0 { continue; }
-            limit = sqrt(d2);
-            incoming = delta / limit;
-            energy /= 4.0 * PI * max(d2, 1e-10);
-        }
-        let angle = dot(n, incoming);
-        if angle <= 0.0 || dot(face, incoming) <= 0.0 { continue; }
-        if lamp.shadows != 0u {
-            if GLASS {
-                let tint = shadow_filter(origin, incoming, limit);
-                if tint.x < 0.0 { return vec4f(0,0,0,-2); }
-                energy *= tint;
-            } else if closest_hit(Ray(origin, 0u, incoming, limit)).object != MISS {
-                continue;
-            }
-        }
-        if GGX {
-            irradiance += energy * reflection(g,incoming,true).xyz;
-        } else {
-            irradiance += energy * angle;
-        }
-    }
-    return vec4f(irradiance,0);
-}
-
 fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
     var state = stream;
     var ray = launch(pixel, &state);
@@ -253,7 +211,7 @@ fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
         var next: vec3f;
         var side = 1.0;
         if GGX {
-            let direct = illumination(origin, n, face, g);
+            let direct = illumination(origin, n, face, g, &state);
             if direct.w < 0.0 { return direct; }
             radiance += weight * direct.xyz;
             let event = sample_gloss(g, boundary.entering, &state);
@@ -271,7 +229,7 @@ fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
             // Lambertian BRDF times cosine divided by density is albedo.
             weight *= albedo;
             if all(weight == vec3f(0)) { break; }
-            radiance += (weight / PI) * illumination(origin, n, face, g).xyz;
+            radiance += (weight / PI) * illumination(origin, n, face, g, &state).xyz;
             next = hemisphere(n, pair(&state));
         }
         if dot(next, face) * side <= 0.0 { break; }

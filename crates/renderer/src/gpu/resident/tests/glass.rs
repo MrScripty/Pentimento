@@ -51,26 +51,12 @@ fn shell(id: u64, material: usize, radius: f32, front: f32, back: f32) -> Mesh {
 }
 
 #[test]
-fn glass_requires_ggx_and_lamps_are_checked_before_hardware_selection() {
+fn glass_requires_ggx() {
     let mut scene = wall();
     scene.materials[0] = dielectric(1.5, Vec3::ONE);
-    let studio = Studio::new(scene.clone(), Lights::default()).unwrap();
+    let studio = Studio::new(scene, Lights::default()).unwrap();
     validate(&studio, &job(), Model::Ggx).unwrap();
     assert!(validate(&studio, &job(), Model::Lambertian).is_err());
-    let lights = Lights {
-        environment: [0.; 3],
-        sources: vec![Light::Rectangle {
-            center: [0., 0., 2.],
-            axis_u: [1., 0., 0.],
-            axis_v: [0., 1., 0.],
-            color: [1.; 3],
-            intensity: 1.,
-            shadows: true,
-        }],
-    };
-    let mut renderer = Renderer::new(scene, lights).unwrap();
-    let reason = renderer.render_ggx_gpu(&job(), |_, _| true).err().unwrap();
-    assert!(reason.contains("point and directional"), "{reason}");
 }
 
 #[test]

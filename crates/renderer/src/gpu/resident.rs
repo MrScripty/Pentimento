@@ -5,7 +5,9 @@ use super::*;
 use crate::{AlphaMode, Job, Light, Lighting, Lights};
 use glam::Vec4;
 
+mod lamps;
 mod maps;
+use lamps::Lamp;
 #[cfg(test)]
 mod tests;
 
@@ -42,12 +44,12 @@ pub(crate) fn lights(source: &(impl Lighting + 'static)) -> Result<Lights, &'sta
     if lights.sources.len() > MAX_LIGHTS {
         return Err("Resident GPU tracing supports at most 32 lights");
     }
-    if !lights
+    if lights
         .sources
         .iter()
-        .all(|source| matches!(source, Light::Point { .. } | Light::Directional { .. }))
+        .any(|source| matches!(source, Light::MaterialX { .. }))
     {
-        return Err("Resident GPU tracing supports only point and directional lights");
+        return Err(lamps::UNSUPPORTED);
     }
     Ok(lights.clone())
 }
@@ -172,15 +174,6 @@ struct Pigment {
     padding: u32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Lamp {
-    vector: [f32; 3],
-    point: u32,
-    energy: [f32; 3],
-    shadows: u32,
-}
-
 type Normals = [[f32; 4]; 3];
 
 pub(super) struct Transport {
@@ -292,42 +285,8 @@ impl Transport {
             }
         }
         let mut lamps = pack(lights.sources.len())?;
-        for source in &lights.sources {
-            let (vector, point, color, intensity, shadows) = match *source {
-                Light::Point {
-                    position,
-                    color,
-                    intensity,
-                    shadows,
-                } => (position, 1, color, intensity, shadows),
-                Light::Directional {
-                    direction,
-                    color,
-                    intensity,
-                    shadows,
-                } => (
-                    Vec3::from(direction).normalize().to_array(),
-                    0,
-                    color,
-                    intensity,
-                    shadows,
-                ),
-                _ => {
-                    return Err(
-                        "Resident GPU tracing supports only point and directional lights".into(),
-                    );
-                }
-            };
-            let energy = to_working * (Vec3::from(color) * intensity);
-            if !energy.is_finite() {
-                return Err("Non-finite resident GPU light".into());
-            }
-            lamps.push(Lamp {
-                vector,
-                point,
-                energy: energy.to_array(),
-                shadows: u32::from(shadows),
-            });
+        for &source in &lights.sources {
+            lamps.push(Lamp::new(source, to_working)?);
         }
 
         let pipeline = checked(device, || {
@@ -338,7 +297,8 @@ impl Transport {
                         include_str!("intersect.wgsl"),
                         include_str!("resident.wgsl"),
                         include_str!("resident/ggx.wgsl"),
-                        include_str!("resident/glass.wgsl")
+                        include_str!("resident/glass.wgsl"),
+                        include_str!("resident/lamps.wgsl")
                     )
                     .into(),
                 ),
@@ -381,7 +341,10 @@ impl Transport {
                 mapped_at_creation: false,
             }))
         })?;
-        let shadow_steps = lamps.iter().map(|lamp| lamp.shadows * glass_faces).sum();
+        let shadow_steps = lamps
+            .iter()
+            .map(|lamp| lamp.extra_steps(model, glass_faces))
+            .sum();
         Ok(Self {
             model,
             shadow_steps,

@@ -74,9 +74,13 @@ fn smith_root(alpha: f32, cosine: f32) -> f32 {
     return sqrt(x + alpha * alpha * (1.0 - x));
 }
 
-// RGB is the BRDF times cosine. W is the marginal density of sampling
-// this direction via either the visible-normal or cosine distribution.
-fn reflection(g: Gloss, incoming: vec3f, lamp: bool) -> vec4f {
+const CONTINUATION = 0u;
+const DELTA_LIGHT = 1u;
+const AREA_LIGHT = 2u;
+
+// RGB is the BRDF times cosine. W is the marginal continuation density,
+// or the pure visible-normal density for the area connection strategy.
+fn reflection(g: Gloss, incoming: vec3f, technique: u32) -> vec4f {
     let nl = dot(incoming,g.n);
     if nl <= 0.0 || g.nv <= 0.0 { return vec4f(0); }
     let half_vector = normalize(g.view + incoming);
@@ -93,7 +97,7 @@ fn reflection(g: Gloss, incoming: vec3f, lamp: bool) -> vec4f {
         reflect_probability += transmit * (f.x + f.y + f.z) / 3.0;
     }
     // The shared CPU integrator gives analytic lamps a minimum width.
-    let alpha = select(g.alpha, max(g.alpha,0.089 * 0.089), lamp);
+    let alpha = select(g.alpha, max(g.alpha,0.089 * 0.089), technique == DELTA_LIGHT);
     let lateral = cross(g.n, half_vector);
     let height = alpha * dot(g.n, half_vector);
     let ratio = alpha / (dot(lateral, lateral) + height * height);
@@ -102,6 +106,7 @@ fn reflection(g: Gloss, incoming: vec3f, lamp: bool) -> vec4f {
     let visibility = 2.0 * (nl * root + g.nv * smith_root(alpha,nl));
     let brdf = fresnel * (distribution / visibility) + broad_lobes(g,nl);
     let density = distribution / (2.0 * (g.nv + root));
+    if technique == AREA_LIGHT { return vec4f(brdf * nl, density); }
     if !GLASS || transmit == 0.0 {
         return vec4f(brdf * nl, mix(nl / PI, density, g.probability));
     }
@@ -158,7 +163,7 @@ fn sample_gloss(g: Gloss, entering: bool, state: ptr<function,u32>) -> Scatter {
         }
         direction = reflect(-g.view,h);
     }
-    let response = reflection(g, direction, false);
+    let response = reflection(g, direction, CONTINUATION);
     if response.w <= 0.0 { return Scatter(vec3f(0),vec3f(0)); }
     return Scatter(direction, response.xyz / response.w);
 }
