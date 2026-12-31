@@ -1,6 +1,6 @@
 # Path tracing
 
-Use the [standalone Rust crate](../crates/renderer/README.md) for in-memory scenes and linear pixels. Use the [JSON Lines worker](render-agent.md) to keep geometry and shaders loaded between agent requests. Both use the same integrator as the project command below.
+Use the [standalone Rust crate](../crates/renderer/README.md) for in-memory scenes and linear pixels. Use the [JSON Lines worker](render-agent.md) to keep geometry and shaders loaded between agent requests. Both default to the same integrator as the project command below.
 
 ## Rendering a saved project
 
@@ -31,8 +31,20 @@ For repeated shots, replace the output filename with `--serve`. Each request can
 ## Choosing a device
 
 * **CPU** is the default and works without a graphics adapter. Rendering uses Rayon across pixels. The editor, browser and existing agent commands also use the shared CPU integrator.
-* **GPU** uses wgpu compute to intersect batches of up to 65,536 camera, continuation and analytic shadow rays with the triangle hierarchy. Material evaluation, light sampling, further transparent layers, visibility to mesh lights and the environment, denoising and file encoding run on CPU. Synchronization and readback can outweigh the traversal savings, particularly with many lights or small batches.
+* **GPU (hybrid)** is the path selected by `--device gpu` and `Renderer::render` with `RenderDevice::Gpu`. It uses wgpu compute to intersect batches of up to 65,536 camera, continuation and analytic shadow rays with the triangle hierarchy. Material evaluation, light sampling, further transparent layers, visibility to mesh lights and the environment, and file encoding run on CPU. Synchronization and readback can outweigh traversal savings, particularly with many lights or small batches.
+* **GPU (resident Lambertian)** is an explicit option for simple diffuse scenes in the Rust crate and worker. The GPU generates camera samples, traces all bounces and shadows, evaluates lighting, samples the cosine hemisphere, accumulates the film and optionally denoises it. The host prepares geometry, schedules cancellable batches, reads back the final film once, converts output primaries and encodes files.
 * The command prefers a discrete adapter. Set `WGPU_ADAPTER_NAME` to a case-insensitive part of the device name to select another discrete or integrated adapter. Missing hardware, unsupported buffer sizes and device failures return errors. Software adapters are excluded. The scene must fit the device's storage buffer limits.
+
+Both GPU modes run the three full-frame scales of `Job.denoise` on the tracing device. Hybrid jobs prepare the guides on CPU and restore the original alpha after filtering. Resident jobs compute the guides and restore alpha on GPU. The saved camera's incremental filter remains a separate CPU operation.
+
+### Resident diffuse scenes
+
+Call `Renderer::render_diffuse_gpu` with `Job.device = RenderDevice::Gpu`, or send `render_diffuse_gpu` after loading an inline scene in the [worker](render-agent.md). For example, use a material such as `{"base_color":[0.5,0.25,0.75,1],"dielectric_f0":[0,0,0]}`. Base color is Lambertian reflectance. The general renderer retains some grazing dielectric reflection even at zero F0, so the two modes can produce different images. Unsupported requests return an error without switching integrators.
+
+* Use the built-in `Lights` with a constant environment and at most 32 point or directional lights. Directional and point shadows respect each lamp's setting. The last diffuse interaction still samples the visible sky at the bounce limit.
+* Use opaque, uniform, lit materials with zero dielectric F0. Meshes may include vertex normals. Textures, vertex colors, MaterialX bindings, emission, metallic reflection, transmission, coats, sheen and subsurface effects are unsupported.
+* Use fixed sampling, at most 16 bounces and a pinhole or thin-lens camera. Transparent backgrounds are supported. Disable extra passes and `settings.denoise`. To use the native GPU filter set the top-level `denoise` flag.
+* In addition to the triangle hierarchy, allow one storage binding of 48 bytes per triangle for normals and another of 16 bytes per pixel for the film. Filtering needs an additional binding of 48 bytes per pixel for statistics, plus separate 16-byte-per-pixel filter planes and readback. For example, a device limited to 128 MiB per binding can fit 1920 × 1080 statistics, while 3840 × 2160 statistics exceed that limit. These binding checks are separate from total memory availability.
 
 ## Sampling a shot
 
@@ -150,3 +162,12 @@ python3 tests/agent/render_devices.py target/release/pentimento-render --runs 3
 ```
 
 The script alternates CPU and GPU jobs using the studio project, ceramic graph, 384 × 224 pixels and 16 paths per pixel. It times each process from launch through PNG publication, so the median includes project loading, GPU initialization and encoding. It reports mean and maximum absolute differences in RGB display levels for the last pair. Override `--width`, `--height` and `--samples` for a larger shot. For a scene-linear comparison use the EXR hardware test in the verification plan.
+
+For the resident path, build the release worker and run the standard-library Python benchmark. To select a second adapter, repeat the Python command with `WGPU_ADAPTER_NAME=Intel` or another matching name.
+
+```sh
+cargo build --locked --release -p pentimento-renderer --bin pentimento-render-agent
+python3 tests/agent/render_diffuse.py target/release/pentimento-render-agent --runs 3
+```
+
+This benchmark checks linear RGBA pixels against the analytic response of a half-shadowed receiver and three diffuse bounces between parallel panels. The two scenes have only two triangles each. It compares the general CPU integrator and the resident Lambertian GPU integrator, with separate tolerances for their different reflectance models. After the first image warms each device, the benchmark alternates requests and measures median elapsed time through the worker's statistics reply. The timing includes final readback and statistics, excludes scene loading and file encoding, and counts camera paths regardless of their length. Use `--denoise` to include native filtering. These timings describe the two fixtures only.

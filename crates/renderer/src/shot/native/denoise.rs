@@ -7,7 +7,7 @@ use rayon::prelude::*;
 // Three dilations of the cubic B-spline kernel reach a radius of 14 pixels.
 // Normalizing per pixel accounts for rejected taps and truncated image edges.
 const KERNEL: [f32; 5] = [1., 4., 6., 4., 1.];
-const STEPS: [isize; 3] = [1, 2, 4];
+const STEPS: [u32; 3] = [1, 2, 4];
 const BATCH: usize = 32 * 1024;
 
 pub(super) fn filter(
@@ -50,11 +50,58 @@ pub(super) fn filter(
                 .enumerate()
                 .for_each(|(offset, pixel)| {
                     let i = batch * BATCH + offset;
-                    *pixel = smooth(&input, passes, width, i, step);
+                    *pixel = smooth(&input, passes, width, i, step as isize);
                 });
         }
         std::mem::swap(&mut input, &mut output);
     }
+    finish(job, passes, input, progress)
+}
+
+/// The GPU owns every spatial filtering pass. Estimating uncertainty and
+/// restoring premultiplied alpha use exactly the CPU sample convention.
+#[cfg(feature = "gpu")]
+pub(super) fn filter_gpu(
+    job: &mut Film,
+    passes: &[Passes],
+    progress: &mut impl FnMut(usize, usize) -> bool,
+    device: &mut crate::gpu::Intersector,
+) -> Result<bool, String> {
+    if passes.len() != job.pixels.len() {
+        return Err("Denoising requires one set of guides per pixel".into());
+    }
+    let height = job.height();
+    if !progress(height, height) {
+        return Ok(false);
+    }
+    let samples = job.settings.samples as f32;
+    let filtered = device.denoise(
+        [job.settings.width, job.settings.height],
+        job.pixels.len(),
+        STEPS,
+        |i| {
+            let pass = &passes[i];
+            Ok([
+                estimate(job.pixels[i], pass, samples)?,
+                pass.albedo.extend(pass.distance),
+                pass.normal.extend(pass.coverage),
+            ])
+        },
+        || progress(height, height),
+    )?;
+    match filtered {
+        Some(pixels) => finish(job, passes, pixels, progress),
+        None => Ok(false),
+    }
+}
+
+fn finish(
+    job: &mut Film,
+    passes: &[Passes],
+    mut input: Vec<Vec4>,
+    progress: &mut impl FnMut(usize, usize) -> bool,
+) -> Result<bool, String> {
+    let height = job.height();
     for ((filtered, &sum), pass) in input.iter_mut().zip(&job.pixels).zip(passes) {
         if pass.coverage == 0. || sum.w == 0. {
             *filtered = sum;
@@ -157,19 +204,24 @@ mod tests {
     use super::*;
     use crate::{ColorSpace, RenderSettings, View};
     fn fixture(width: u32) -> (Film, Vec<Passes>) {
+        image(width, 1)
+    }
+
+    fn image(width: u32, height: u32) -> (Film, Vec<Passes>) {
         let mut job = Film::new(
             RenderSettings {
                 width,
-                height: 1,
+                height,
                 samples: 8,
+                denoise: false,
                 ..Default::default()
             },
             View::default(),
             ColorSpace::Rec709,
         )
         .unwrap();
-        job.first = width as usize;
-        let guides = (0..width)
+        job.first = job.pixels.len();
+        let guides = (0..job.first)
             .map(|_| Passes {
                 albedo: Vec3::ONE,
                 normal: Vec3::Z,
@@ -249,5 +301,86 @@ mod tests {
             "Invalid radiance or guides for denoising"
         );
         assert_eq!(job.pixels, raw);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore = "requires a hardware compute adapter"]
+    fn gpu_denoise_matches_cpu_across_wave_boundaries_and_preserves_raw_on_cancel() {
+        use crate::{Lights, Scene, Studio, gpu::Intersector};
+        let scene = Studio::new(Scene::default(), Lights::default()).unwrap();
+        let mut gpu = Intersector::new(&scene).unwrap();
+        eprintln!("GPU beauty filtering on {}", gpu.name());
+        // Odd extents exercise partial workgroups. The last rows extend
+        // past the maximum number of rays per wave.
+        let mut worst = 0f32;
+        for (width, height) in [(257, 259), (1, 7), (11, 1)] {
+            let (mut film, mut guides) = image(width, height);
+            for (i, (pixel, g)) in film.pixels.iter_mut().zip(&mut guides).enumerate() {
+                let (x, y) = (i % width as usize, i / width as usize);
+                g.coverage = if y % 29 == 5 {
+                    0.
+                } else if x % 17 == 1 {
+                    0.5
+                } else {
+                    1.
+                };
+                g.samples = if y % 11 == 7 { 1 } else { 4 };
+                g.distance = if y > 110 { 1.4 } else { 1. };
+                if x > 110 {
+                    g.albedo = Vec3::new(0.3, 0.2, 0.1);
+                }
+                if x + y > 180 {
+                    g.normal = Vec3::X;
+                }
+                let noise = (i * 487 % 1021) as f32 / 1021.;
+                let alpha = if i % 23 == 0 {
+                    0.
+                } else if g.coverage == 0. {
+                    8.
+                } else {
+                    8. * g.coverage
+                };
+                *pixel = (Vec3::new(noise - 0.5, 2. + noise, 9. - noise) * alpha).extend(alpha);
+            }
+            let raw = film.pixels.clone();
+            let mut checks = 0;
+            assert!(
+                !filter_gpu(
+                    &mut film,
+                    &guides,
+                    &mut |_, _| {
+                        checks += 1;
+                        checks < 3
+                    },
+                    &mut gpu
+                )
+                .unwrap()
+            );
+            assert_eq!(checks, 3);
+            assert_eq!(film.pixels, raw);
+            let variance = guides[0].guide_variance;
+            guides[0].guide_variance = f32::NAN;
+            assert_eq!(
+                filter_gpu(&mut film, &guides, &mut |_, _| true, &mut gpu).unwrap_err(),
+                "Invalid radiance or guides for denoising"
+            );
+            assert_eq!(film.pixels, raw);
+            guides[0].guide_variance = variance;
+            assert!(filter_gpu(&mut film, &guides, &mut |_, _| true, &mut gpu).unwrap());
+            let actual = std::mem::replace(&mut film.pixels, raw.clone());
+            assert!(filter(&mut film, &guides, &mut |_, _| true).unwrap());
+            assert_ne!(actual, raw);
+            for (i, (&cpu, &gpu)) in film.pixels.iter().zip(&actual).enumerate() {
+                assert_eq!(gpu.w, raw[i].w);
+                if guides[i].coverage == 0. || raw[i].w == 0. {
+                    assert_eq!(gpu, raw[i]);
+                }
+                let error = (gpu - cpu).abs().max_element() / cpu.abs().max_element().max(1.);
+                worst = worst.max(error);
+                assert!(error <= 2e-5, "pixel {i}, CPU {cpu}, GPU {gpu}");
+            }
+        }
+        eprintln!("Maximum relative pixel error {worst}");
     }
 }

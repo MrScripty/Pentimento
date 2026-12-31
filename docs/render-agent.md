@@ -224,3 +224,7 @@ In Rust call `Frame::display_png` or `FrameLightmap::display_png` with a validat
 ## Object-specific shader inputs
 
 Each MaterialX binding in `load` and `set_materials` accepts optional `properties`. Supply a JSON object keyed by the graph's `geompropvalue` names, for example `{"finish":{"type":"color3","value":[0.2,0.4,0.6]}}`. Types include boolean, integer, float, vector2 through vector4 and color3 or color4. Colors use scene-linear Rec.709. Missing properties use graph defaults. Type errors reject the replacement and leave prior bindings intact. A float `pentimento:frame` supplies the frame node independently of seconds. See the [MaterialX coverage report](materialx-coverage.md).
+
+## GPU-resident rendering
+
+For supported Lambertian scenes send `render_diffuse_gpu` with the same format, size, sample and seed fields as `render`. Omit the job to request GPU with the session defaults. An explicit job requires `"device":"gpu"`. Unsupported features, disabled GPU builds and missing adapters fail the command. See [device requirements and example](renderer.md#resident-diffuse-scenes). The general `render` command keeps its CPU and hybrid modes.

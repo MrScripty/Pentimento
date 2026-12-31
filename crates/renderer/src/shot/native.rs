@@ -117,6 +117,8 @@ pub struct Renderer {
     pub(crate) studio: Studio,
     #[cfg(feature = "gpu")]
     device: Option<gpu::Intersector>,
+    #[cfg(feature = "gpu")]
+    diffuse_lights: Result<Lights, &'static str>,
 }
 
 impl Renderer {
@@ -129,13 +131,95 @@ impl Renderer {
         lights: impl Lighting + 'static,
         working_space: ColorSpace,
     ) -> Result<Self, String> {
+        #[cfg(feature = "gpu")]
+        let diffuse_lights = gpu::resident::lights(&lights);
         let mut studio = Studio::prepare(scene, lights, working_space)?;
         studio.prepare_lights()?;
         Ok(Self {
             studio,
             #[cfg(feature = "gpu")]
             device: None,
+            #[cfg(feature = "gpu")]
+            diffuse_lights,
         })
+    }
+
+    /// Trace opaque Lambertian materials entirely on the selected hardware
+    /// GPU. This explicit integrator uses base color as diffuse reflectance
+    /// without the hybrid renderer's grazing dielectric reflection.
+    ///
+    /// Requires built-in [Lights], [RenderDevice::Gpu], zero dielectric F0,
+    /// fixed sampling, at most 32 analytic lights and 16 bounces. Textures,
+    /// MaterialX, vertex colors, non-diffuse lobes, emission, extra passes
+    /// and saved settings.denoise are unsupported. Job.denoise runs on the
+    /// same device. No other integrator is selected on error.
+    /// Returning false from progress discards the unfinished frame.
+    pub fn render_diffuse_gpu(
+        &mut self,
+        options: &Job,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        if options.device != RenderDevice::Gpu {
+            return Err("Resident Lambertian tracing requires device gpu".into());
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = progress;
+            Err("GPU support is disabled in this build".into())
+        }
+        #[cfg(feature = "gpu")]
+        {
+            let mut progress = progress;
+            let lights = self.diffuse_lights.as_ref().map_err(|e| e.to_string())?;
+            gpu::resident::validate(&self.studio, options)?;
+            let mut film = Film::new(options.settings.clone(), options.view, options.output_space)?;
+            if !progress(0, film.height()) {
+                return Ok(None);
+            }
+            if self.device.is_none() {
+                self.device = Some(gpu::Intersector::new(&self.studio)?);
+            }
+            let device = self.device.as_mut().ok_or("GPU initialization failed")?;
+            let lens = &film.lens;
+            let camera = gpu::resident::Camera {
+                eye: lens.eye,
+                forward: lens.forward,
+                right: lens.right,
+                up: lens.up,
+                scale: lens.scale,
+                aperture: lens.aperture,
+                focus: lens.focus,
+            };
+            let size = [film.settings.width, film.settings.height];
+            let report = RenderReport {
+                device: format!("GPU (resident Lambertian) {}", device.name()),
+                working_space: self.studio.working_space,
+                output_space: options.output_space,
+                size,
+                paths: film.pixels.len() as u64 * u64::from(film.settings.samples),
+            };
+            match device.diffuse(
+                &self.studio,
+                lights,
+                options,
+                camera,
+                &mut film.pixels,
+                &mut progress,
+            ) {
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    self.device = None;
+                    return Err(error);
+                }
+                Ok(true) => {}
+            }
+            film.first = film.pixels.len();
+            Ok(Some(Frame {
+                report,
+                film,
+                passes: None,
+            }))
+        }
     }
 
     /// The color space used for light transport in the prepared scene.
@@ -210,6 +294,9 @@ impl Renderer {
                     self.device = Some(gpu::Intersector::new(&self.studio)?);
                 }
                 let gpu = self.device.as_ref().ok_or("GPU initialization failed")?;
+                if options.denoise {
+                    gpu.check_denoise([job.settings.width, job.settings.height])?;
+                }
                 format!("GPU (hybrid) {}", gpu.name())
             }
             #[cfg(not(feature = "gpu"))]
@@ -271,7 +358,7 @@ impl Renderer {
                     if !progress(job.rows(), total) {
                         return Ok(None);
                     }
-                    if let Err(error) = job.step(
+                    let step = job.step(
                         &self.studio,
                         &mut rays,
                         #[cfg(feature = "gpu")]
@@ -280,13 +367,12 @@ impl Renderer {
                         } else {
                             None
                         },
-                    ) {
-                        #[cfg(feature = "gpu")]
-                        {
-                            self.device = None;
-                        }
-                        return Err(error);
+                    );
+                    #[cfg(feature = "gpu")]
+                    if step.is_err() {
+                        self.device = None;
                     }
+                    step?;
                     for ray in rays.iter().filter(|r| r.finished) {
                         tile[ray.index].add(ray, variance_transform)?;
                         if let (Some(frame), Some(rec)) = (&mut capture, &ray.path.recording) {
@@ -327,8 +413,28 @@ impl Renderer {
             return Ok(None);
         }
 
-        if options.denoise && !denoise::filter(&mut job, &passes, &mut progress)? {
-            return Ok(None);
+        if options.denoise {
+            let result = match options.device {
+                RenderDevice::Cpu => denoise::filter(&mut job, &passes, &mut progress),
+                #[cfg(feature = "gpu")]
+                RenderDevice::Gpu => denoise::filter_gpu(
+                    &mut job,
+                    &passes,
+                    &mut progress,
+                    self.device
+                        .as_mut()
+                        .ok_or("GPU denoising requires an initialized device")?,
+                ),
+                #[cfg(not(feature = "gpu"))]
+                RenderDevice::Gpu => return Err("GPU support is disabled in this build".into()),
+            };
+            #[cfg(feature = "gpu")]
+            if options.device == RenderDevice::Gpu && result.is_err() {
+                self.device = None;
+            }
+            if !result? {
+                return Ok(None);
+            }
         }
 
         // Only transform the completed film. Stopping and denoising always

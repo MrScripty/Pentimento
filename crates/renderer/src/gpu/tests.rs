@@ -143,3 +143,55 @@ fn analytic_shadows_stop_at_lamp_and_transmit_through_glass() {
     assert!((through.x / through.z - 4.).abs() < 1e-5);
     assert!(measure(0.25, 0.).min_element() > 0.);
 }
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn gpu_denoise_render_matches_cpu_in_aces_with_stochastic_coverage() {
+    use crate::{AlphaMode, ColorSpace, Job, RenderDevice, Renderer};
+    let scene = Scene {
+        meshes: vec![Mesh {
+            id: 1,
+            positions: vec![[-4., -4., 0.], [4., -4., 0.], [0., 4., 0.]],
+            indices: vec![0, 1, 2],
+            ..Mesh::default()
+        }],
+        materials: vec![Material {
+            base_color: [0.75, 0.35, 0.2, 0.65],
+            alpha_mode: AlphaMode::Blend,
+            ..Material::default()
+        }],
+        ..Scene::default()
+    };
+    let mut renderer = Renderer::with_space(scene, Lights::default(), ColorSpace::AcesCg).unwrap();
+    let mut job = Job::default();
+    job.settings.width = 19;
+    job.settings.height = 17;
+    job.settings.eye = [0., 0., 2.];
+    job.settings.samples = 8;
+    job.settings.transparent = true;
+    job.settings.denoise = true; // Native selection must override the saved filter.
+    job.denoise = true;
+    job.passes = true;
+    let mut render = |options: &Job| renderer.render(options, |_, _| true).unwrap().unwrap();
+    let cpu = render(&job);
+    job.device = RenderDevice::Gpu;
+    let gpu = render(&job);
+    eprintln!("Filtered beauty integration on {}", gpu.report.device);
+    assert_eq!(gpu.report.paths, cpu.report.paths);
+    job.settings.denoise = false;
+    job.denoise = false;
+    let raw = render(&job);
+    let mut changed = false;
+    for ((a, b), c) in cpu.pixels().zip(gpu.pixels()).zip(raw.pixels()) {
+        assert_eq!(a[3], b[3]);
+        assert_eq!(b[3], c[3]);
+        for k in 0..3 {
+            assert!((a[k] - b[k]).abs() < 2e-5, "CPU {a:?} GPU {b:?}");
+            changed |= (b[k] - c[k]).abs() > 1e-5;
+        }
+    }
+    assert!(
+        changed,
+        "expected filtered radiance to differ from raw samples"
+    );
+}

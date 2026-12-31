@@ -31,8 +31,6 @@ struct Contact {
 
 @group(0) @binding(0) var<storage, read> nodes: array<Node>;
 @group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
-@group(0) @binding(2) var<storage, read> rays: array<Ray>;
-@group(0) @binding(3) var<storage, read_write> contacts: array<Contact>;
 
 const MISS = 0xffffffffu;
 
@@ -62,10 +60,8 @@ fn edge(a: vec3f, b: vec3f) -> f32 {
     return a.x * b.y - a.y * b.x;
 }
 
-@compute @workgroup_size(64)
-fn trace(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= rays[0].count { return; }
-    let ray = rays[id.x];
+// Return the packed triangle index. Both integrators need its geometry.
+fn closest_hit(ray: Ray) -> Contact {
     let d = ray.direction;
     let inverse = 1.0 / select(d, vec3f(1.0), d == vec3f(0.0));
     let major = select(0u, 1u, abs(d.y) > abs(d.x));
@@ -100,9 +96,9 @@ fn trace(@builtin(global_invocation_id) id: vec3u) {
                 closest = t;
                 let w = clamp(weights, vec3f(0.0), vec3f(1.0));
                 let p = tri.a * w.x + tri.b * w.y + tri.c * w.z;
-                hit = Contact(p, tri.object, w, tri.face);
+                hit = Contact(p, tri.object, w, i);
             }
         }
     }
-    contacts[id.x] = hit;
+    return hit;
 }

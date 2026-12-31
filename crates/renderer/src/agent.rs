@@ -279,7 +279,7 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","set_display","view","load","set_materials","render","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","read_chunk","release","clear"],
+                    "operations":["describe","set_display","view","load","set_materials","render","render_diffuse_gpu","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","read_chunk","release","clear"],
                     "atlas_id":self.atlas.current(),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats","preview","rgba32f"],
@@ -329,9 +329,12 @@ impl Session {
                 self.exports.clear();
                 Ok(json!({"bindings":count}))
             }
-            "render" => {
+            "render" | "render_diffuse_gpu" => {
                 limits::render(raw)?;
-                self.render(serde_json::from_str(raw)?)
+                self.render(
+                    serde_json::from_str(raw)?,
+                    header.op == "render_diffuse_gpu",
+                )
             }
             "bake" => self.bake(raw),
             "atlas" => self.atlas(raw),
@@ -408,8 +411,12 @@ impl Session {
         Ok(json!({"loaded":true}))
     }
 
-    fn render(&mut self, command: Render) -> Result<Value, Failure> {
-        let (format, job) = command.resolve(&self.defaults, MAX_PIXELS)?;
+    fn render(&mut self, command: Render, resident: bool) -> Result<Value, Failure> {
+        let use_defaults = command.job.is_none();
+        let (format, mut job) = command.resolve(&self.defaults, MAX_PIXELS)?;
+        if resident && use_defaults {
+            job.device = crate::RenderDevice::Gpu;
+        }
         if matches!(format, Format::Preview) {
             self.display()?;
         }
@@ -431,10 +438,13 @@ impl Session {
             .renderer
             .as_mut()
             .ok_or_else(|| Failure::new(Code::NoScene, "Load a scene before rendering"))?;
-        let frame = renderer
-            .render(&job, |_, _| true)
-            .map_err(|e| Failure::new(Code::RenderFailed, e))?
-            .ok_or_else(|| Failure::new(Code::RenderFailed, "Render cancelled"))?;
+        let frame = if resident {
+            renderer.render_diffuse_gpu(&job, |_, _| true)
+        } else {
+            renderer.render(&job, |_, _| true)
+        }
+        .map_err(|e| Failure::new(Code::RenderFailed, e))?
+        .ok_or_else(|| Failure::new(Code::RenderFailed, "Render cancelled"))?;
         let output = match format {
             Format::Png => OutputFormat::Png,
             Format::Exr => OutputFormat::Exr,

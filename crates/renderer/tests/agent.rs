@@ -912,3 +912,53 @@ fn object_property_bindings_are_typed_and_transactional() {
         "{pixels}"
     );
 }
+
+#[test]
+fn resident_command_never_substitutes_a_cpu_job() {
+    let mut session = Session::default();
+    call(&mut session, json!({"op":"load","scene":{}}));
+    let mut render = json!({"op":"render_diffuse_gpu","job":{"device":"cpu"},"size":[1,1],"format":"stats","samples":1});
+    let failed = call(&mut session, render.clone());
+    assert_eq!(failed["error"]["code"], "render_failed");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("device gpu")
+    );
+    if !pentimento_renderer::GPU_ENABLED {
+        render.as_object_mut().unwrap().remove("job");
+        let disabled = call(&mut session, render);
+        assert!(
+            disabled["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires physical GPU"]
+#[cfg(feature = "gpu")]
+fn resident_worker_matches_the_lambertian_integral() {
+    let mut session = Session::default();
+    let scene = json!({"meshes":[{"id":7,"positions":[[-5,-5,0],[5,-5,0],[0,5,0]],"indices":[0,1,2]}],
+        "materials":[{"base_color":[0.5,0.25,0.75,1],"dielectric_f0":[0,0,0]}]});
+    let lights = json!({"environment":[0.5,0.25,0.75],"sources":[{"kind":"directional","direction":[0,0,1],"color":[1,0.5,0.25],"intensity":std::f32::consts::PI}]});
+    let loaded = call(
+        &mut session,
+        json!({"op":"load","scene":scene,"lights":lights,"working_space":"rec709"}),
+    );
+    assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
+    let result = call(
+        &mut session,
+        json!({"op":"render_diffuse_gpu","size":[17,13],"samples":4,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"bounces":2}}}),
+    );
+    for (i, expected) in [0.75, 0.1875, 0.75, 1.0].into_iter().enumerate() {
+        let actual = result["result"]["mean_rgba"][i]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{result}"));
+        assert!((actual - expected).abs() < 1e-5, "{result}");
+    }
+}

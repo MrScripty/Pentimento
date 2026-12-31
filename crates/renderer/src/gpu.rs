@@ -1,6 +1,5 @@
-//! Native closest-hit compute for primary and continuation rays. Device
-//! buffers belong to one render. The CPU uses returned face IDs and weights
-//! to run precisely the same material and lighting code on both paths.
+//! Native compute for the hybrid integrator and the resident Lambertian
+//! integrator. Both reuse the same prepared geometry and WGSL traversal.
 use super::{Geometry, Studio, Vec3};
 use bytemuck::{Pod, Zeroable};
 use painting::SurfacePoint;
@@ -8,6 +7,8 @@ use pollster::block_on;
 use std::time::Duration;
 use wgpu::*;
 
+mod denoise;
+pub(crate) mod resident;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -41,6 +42,10 @@ pub(super) struct Intersector {
     device: Device,
     queue: Queue,
     pipeline: ComputePipeline,
+    denoiser: Option<ComputePipeline>,
+    resident: Option<resident::Diffuse>,
+    nodes: Buffer,
+    triangles: Buffer,
     group: BindGroup,
     rays: Buffer,
     contacts: Buffer,
@@ -88,10 +93,17 @@ fn checked<T>(device: &Device, operation: impl FnOnce() -> Result<T, String>) ->
     let mut result = operation();
     for scope in scopes.into_iter().rev() {
         if let Some(error) = block_on(scope.pop()) {
-            result = Err(format!("GPU ray tracing failed: {error}"));
+            result = Err(format!("GPU computation failed: {error}"));
         }
     }
     result
+}
+
+fn binding(binding: u32, buf: &Buffer) -> BindGroupEntry<'_> {
+    BindGroupEntry {
+        binding,
+        resource: buf.as_entire_binding(),
+    }
 }
 
 impl Intersector {
@@ -117,7 +129,16 @@ impl Intersector {
         .map_err(|e| format!("Cannot start GPU ray tracing: {e}"))?;
 
         let pipeline = checked(&device, || {
-            let module = device.create_shader_module(include_wgsl!("gpu/intersect.wgsl"));
+            let module = device.create_shader_module(ShaderModuleDescriptor {
+                label: Some("Hybrid intersection"),
+                source: ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("gpu/intersect.wgsl"),
+                        include_str!("gpu/trace.wgsl")
+                    )
+                    .into(),
+                ),
+            });
             Ok(device.create_compute_pipeline(&ComputePipelineDescriptor {
                 label: Some("Closest ray hits"),
                 layout: None,
@@ -149,12 +170,6 @@ impl Intersector {
         let group = checked(&device, || {
             queue.write_buffer(&nodes, 0, bytemuck::cast_slice(&tree.nodes));
             queue.write_buffer(&triangles, 0, bytemuck::cast_slice(&tree.triangles));
-            fn binding(binding: u32, buf: &Buffer) -> BindGroupEntry<'_> {
-                BindGroupEntry {
-                    binding,
-                    resource: buf.as_entire_binding(),
-                }
-            }
             Ok(device.create_bind_group(&BindGroupDescriptor {
                 label: Some("Ray hierarchy and batch"),
                 layout: &pipeline.get_bind_group_layout(0),
@@ -171,6 +186,10 @@ impl Intersector {
             device,
             queue,
             pipeline,
+            denoiser: None,
+            resident: None,
+            nodes,
+            triangles,
             group,
             rays,
             contacts,
@@ -217,35 +236,50 @@ impl Intersector {
                 pass.dispatch_workgroups((rays.len() as u32).div_ceil(WORKGROUP), 1, 1);
             }
             encoder.copy_buffer_to_buffer(&self.contacts, 0, &self.staging, 0, bytes);
-            let submission = self.queue.submit([encoder.finish()]);
-            let slice = self.staging.slice(..bytes);
-            let (send, receive) = std::sync::mpsc::channel();
-            slice.map_async(MapMode::Read, move |status| {
-                // The receiver may have left after a timeout or device loss.
-                let _ = send.send(status);
-            });
-            self.device
-                .poll(PollType::Wait {
-                    submission_index: Some(submission),
-                    timeout: Some(Duration::from_secs(20)),
-                })
-                .map_err(|e| format!("GPU tracing stopped: {e}"))?;
-            receive
-                .try_recv()
-                .map_err(|e| format!("GPU tracing callback missing: {e}"))?
-                .map_err(|e| format!("GPU hit readback failed: {e}"))?;
-            let result = slice
-                .get_mapped_range()
-                .map_err(|e| e.to_string())
-                .and_then(|data| {
-                    bytemuck::cast_slice::<_, Contact>(&data)
-                        .iter()
-                        .map(|contact| self.decode(contact))
-                        .collect()
-                });
-            self.staging.unmap();
-            result
+            self.readback(encoder, &self.staging, bytes, |data| {
+                bytemuck::cast_slice::<_, Contact>(data)
+                    .iter()
+                    .map(|contact| self.decode(contact))
+                    .collect()
+            })
         })
+    }
+
+    fn wait(&self, submission: SubmissionIndex) -> Result<(), String> {
+        self.device
+            .poll(PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(20)),
+            })
+            .map_err(|e| format!("GPU computation stopped: {e}"))?;
+        Ok(())
+    }
+
+    fn readback<T>(
+        &self,
+        encoder: CommandEncoder,
+        staging: &Buffer,
+        bytes: u64,
+        read: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let submission = self.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..bytes);
+        let (send, receive) = std::sync::mpsc::channel();
+        slice.map_async(MapMode::Read, move |status| {
+            // The receiver may have left after a timeout or device loss.
+            let _ = send.send(status);
+        });
+        self.wait(submission)?;
+        receive
+            .try_recv()
+            .map_err(|e| format!("GPU readback callback missing: {e}"))?
+            .map_err(|e| format!("GPU readback failed: {e}"))?;
+        let result = slice
+            .get_mapped_range()
+            .map_err(|e| e.to_string())
+            .and_then(|data| read(&data));
+        staging.unmap();
+        result
     }
 
     fn decode(&self, contact: &Contact) -> Result<Intersection, String> {
