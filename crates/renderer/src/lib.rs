@@ -41,10 +41,12 @@ mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod materialx;
 #[cfg(not(target_arch = "wasm32"))]
-pub use materialx::{GeometryProperty, MaterialImage, MaterialX};
+pub use materialx::{GeometryProperty, MaterialImage, MaterialX, MaterialXLight};
 mod shot;
 mod surface;
 mod tone;
+#[cfg(not(target_arch = "wasm32"))]
+mod volume;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::native::{
     Frame, Job, OutputFormat, Progress, Progressive, RenderDevice, RenderReport, Renderer,
@@ -140,6 +142,8 @@ struct Hit {
 }
 
 struct Studio {
+    #[cfg(not(target_arch = "wasm32"))]
+    volumes: volume::Volumes,
     emitters: emitter::Emitters,
     environment: environment::EnvironmentSampler,
     objects: Vec<Geometry>,
@@ -151,6 +155,11 @@ struct Studio {
 }
 
 impl Studio {
+    #[cfg(target_arch = "wasm32")]
+    fn volume_pass(&self, _origin: Vec3, _dir: Vec3, _distance: f32) -> Vec3 {
+        Vec3::ONE
+    }
+
     #[cfg(test)]
     fn new(scene: Scene, lights: impl Lighting + 'static) -> Result<Self, String> {
         Self::prepare(scene, lights, ColorSpace::Rec709)
@@ -226,6 +235,8 @@ impl Studio {
         let index =
             painting::RayIndex::new(&bounds).map_err(|e| format!("Invalid render bounds: {e}"))?;
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            volumes: Default::default(),
             emitters: Default::default(),
             environment: Default::default(),
             index,
@@ -287,6 +298,8 @@ impl Hit {
 /// surviving rays after a bounce. Only intersection varies by device.
 struct LightPath {
     #[cfg(not(target_arch = "wasm32"))]
+    medium_seed: u64,
+    #[cfg(not(target_arch = "wasm32"))]
     recording: Option<Box<shot::native::lightmap::Recording>>,
     plain: Vec3,
     sharp: bool,
@@ -306,6 +319,8 @@ struct LightPath {
 impl LightPath {
     fn new(origin: Vec3, dir: Vec3, random: Random) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            medium_seed: random.0,
             origin,
             dir,
             random,
@@ -366,6 +381,13 @@ impl LightPath {
             self.throughput *= 1. - canvas.w;
             if settings.transparent && nearest.is_none() {
                 self.alpha = canvas.w;
+                #[cfg(not(target_arch = "wasm32"))]
+                if studio.volumes.active() {
+                    let keep = self.medium_segment(studio, distance);
+                    let rgb = studio.working_space.transform_to(ColorSpace::Rec709) * keep;
+                    let visibility = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0., 1.);
+                    self.alpha += (1. - canvas.w) * (1. - visibility);
+                }
                 self.plain = self.radiance;
                 return false;
             }
@@ -382,6 +404,10 @@ impl LightPath {
                 rec.fixed(fog);
             }
             self.throughput *= to_working * keep;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if studio.volumes.active() {
+            self.medium_segment(studio, distance);
         }
         let Some(hit) = nearest else {
             let sky = self.throughput

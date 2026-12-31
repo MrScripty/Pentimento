@@ -426,6 +426,14 @@ fn shadows_enabled() -> bool {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Light {
+    /// Validated shader compiled by the host. The worker accepts documents
+    /// separately via materialx_lights and never serializes executable state.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    MaterialX {
+        light: crate::MaterialXLight,
+        shadows: bool,
+    },
     /// Intensity is total isotropic power.
     Point {
         position: [f32; 3],
@@ -483,6 +491,8 @@ impl Lights {
         }
         for (i, &light) in self.sources.iter().enumerate() {
             let (valid, color, intensity) = match light {
+                #[cfg(not(target_arch = "wasm32"))]
+                Light::MaterialX { .. } => continue,
                 Light::Point {
                     position,
                     color,
@@ -544,6 +554,8 @@ impl Lighting for Lights {
     }
     fn sample(&self, index: usize, at: Vec3, jitter: Vec2) -> Option<LightSample> {
         Some(match *self.sources.get(index)? {
+            #[cfg(not(target_arch = "wasm32"))]
+            Light::MaterialX { light, shadows } => return light.sample(at, shadows),
             Light::Point {
                 position,
                 color,

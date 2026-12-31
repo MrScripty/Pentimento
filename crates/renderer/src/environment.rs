@@ -91,7 +91,7 @@ impl Studio {
         }
         let incoming = |dir| {
             let pass = self.mesh_visibility(origin, dir, f32::INFINITY);
-            self.sky(dir, false, Vec2::ZERO) * pass
+            self.sky(dir, false, Vec2::ZERO) * pass * self.volume_pass(origin, dir, f32::INFINITY)
         };
         let (dir, density) = self.environment.sample(random);
         let cosine = hit.normal.dot(dir);

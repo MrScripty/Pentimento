@@ -26,6 +26,7 @@ use std::{collections::HashMap, sync::Arc};
 mod displacement;
 pub(crate) use displacement::Originals;
 mod graph;
+pub use graph::MaterialXLight;
 #[path = "materialx/image.rs"]
 mod managed_image;
 pub use managed_image::MaterialImage;
@@ -35,7 +36,7 @@ mod patterns;
 mod tests;
 mod texture;
 
-/// A compiled MaterialX 1.38/1.39 surface for offline rendering.
+/// A compiled MaterialX 1.38/1.39 surface or homogeneous volume for offline rendering.
 ///
 /// Supports Standard Surface, unlit, OpenPBR, glTF PBR and USD Preview
 /// Surface terminals with a subset of their inputs and the standard library.
@@ -47,7 +48,8 @@ mod texture;
 /// defaults and expose multiple numeric outputs. Up to 16 nested definitions,
 /// 32 aliases per port, 1024 expanded nodes and 512 numeric registers are
 /// supported per program. Material displacement moves existing vertices when
-/// bound. No external includes, executable code, volumes or custom closures.
+/// bound. Volume terminals assign static coefficients to a closed convex
+/// boundary. No external includes, executable code or custom closures.
 #[derive(Clone)]
 pub struct MaterialX(Arc<Program>);
 
@@ -136,6 +138,21 @@ impl MaterialX {
             .map_err(|error| format!("MaterialX: {error}"))
     }
 
+    pub(crate) fn volume_only(&self) -> bool {
+        self.0.medium.is_some()
+    }
+
+    pub(crate) fn medium(
+        &self,
+        space: ColorSpace,
+    ) -> Result<Option<crate::volume::Medium>, String> {
+        self.0
+            .medium
+            .as_ref()
+            .map(|medium| medium.evaluate(space))
+            .transpose()
+    }
+
     pub(super) fn can_emit(&self) -> bool {
         let program = &self.0;
         let weight = &program.code[program.surface.emission].op;
@@ -187,6 +204,7 @@ struct Program {
     code: Vec<Instruction>,
     surface: Surface,
     displacement: Option<Displacement>,
+    medium: Option<graph::MediumGraph>,
 }
 
 struct Displacement {
@@ -194,7 +212,7 @@ struct Displacement {
     offset: Slot,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Surface {
     unlit: bool,
     base: Slot,
@@ -364,22 +382,16 @@ fn pair(v: Vec2) -> Vec4 {
 }
 
 impl Op {
-    fn eval(&self, sample: &Sample, r: &[Vec4]) -> Vec4 {
-        let Sample {
-            object,
-            point,
-            normal,
-            seconds,
-            working_space,
-        } = *sample;
-        match *self {
+    fn eval(&self, sample: Option<&Sample>, working_space: ColorSpace, r: &[Vec4]) -> Option<Vec4> {
+        Some(match *self {
             Self::Hex(ref hex) => hex.eval(r, working_space),
             Self::Gradient(ref gradient) => gradient.eval(r),
             Self::Unified(ref unified) => unified.eval(r),
             Self::Literal(v) => v,
             Self::Color(v, src) => convert_color(v, src, working_space),
-            Self::Uv => pair(object.surface.uv(point).unwrap_or_default()),
+            Self::Uv => pair(sample?.object.surface.uv(sample?.point).unwrap_or_default()),
             Self::Position { world } => {
+                let Sample { object, point, .. } = *sample?;
                 let p = if world {
                     point.position
                 } else {
@@ -391,6 +403,7 @@ impl Op {
                 p.extend(0.)
             }
             Self::Normal { world } => {
+                let Sample { object, normal, .. } = *sample?;
                 let n = if world {
                     normal
                 } else {
@@ -399,6 +412,7 @@ impl Op {
                 n.extend(0.)
             }
             Self::Transform(v, ref kind, to_world) => {
+                let Sample { object, .. } = *sample?;
                 let affine = if to_world {
                     object.world_from_local
                 } else {
@@ -415,6 +429,12 @@ impl Op {
                 result.extend(0.)
             }
             Self::NormalMap(v, scale) => {
+                let Sample {
+                    object,
+                    point,
+                    normal,
+                    ..
+                } = *sample?;
                 let n = graph::filters::decode_normal(r[v], r[scale]);
                 object
                     .mapped_normal(point.face, normal, n, false)
@@ -422,6 +442,12 @@ impl Op {
                     .extend(0.)
             }
             Self::Tangent { world, bitangent } => {
+                let Sample {
+                    object,
+                    point,
+                    normal,
+                    ..
+                } = *sample?;
                 let axis = if bitangent { Vec3::Y } else { Vec3::X };
                 let tangent = object
                     .mapped_normal(point.face, normal, axis, false)
@@ -444,8 +470,9 @@ impl Op {
             Self::Height(..) | Self::Blur(..) => unreachable!("filters need upstream instructions"),
             Self::Matrix(..) | Self::Reserved => unreachable!("matrix results occupy four slots"),
             Self::VertexColor => {
+                let Sample { object, point, .. } = *sample?;
                 if object.colors.is_empty() {
-                    return Vec4::ONE;
+                    return Some(Vec4::ONE);
                 }
                 let [a, b, c] = object
                     .surface
@@ -458,7 +485,7 @@ impl Op {
                     working_space,
                 )
             }
-            Self::Time => Vec4::splat(seconds),
+            Self::Time => Vec4::splat(sample?.seconds),
             Self::Image(ref image, uv, default) => {
                 image.sample(xy(r[uv]), r[default], working_space)
             }
@@ -537,12 +564,30 @@ impl Op {
                 ) * r[amplitude]
                     + r[pivot]
             }
-        }
+        })
     }
 }
 
 impl Program {
     fn evaluate(code: &[Instruction], sample: &Sample, registers: &mut [Vec4]) {
+        Self::run(code, Some(sample), sample.working_space, registers)
+            .expect("sample provides all geometric inputs");
+    }
+
+    fn uniform(code: &[Instruction], space: ColorSpace) -> Result<Vec<Vec4>, String> {
+        let mut values = vec![Vec4::ZERO; code.len()];
+        Self::run(code, None, space, &mut values).ok_or(
+            "lights and volumes require finite, static inputs independent of surface geometry",
+        )?;
+        Ok(values)
+    }
+
+    fn run(
+        code: &[Instruction],
+        sample: Option<&Sample>,
+        space: ColorSpace,
+        registers: &mut [Vec4],
+    ) -> Option<()> {
         for (i, op) in code.iter().enumerate() {
             let finite = |x: f32| if x.is_finite() { x } else { 0. };
             let value = match &op.op {
@@ -554,6 +599,9 @@ impl Program {
                         m.z_axis,
                         if *small { Vec4::W } else { m.w_axis },
                     ];
+                    if sample.is_none() && columns.iter().any(|v| !v.is_finite()) {
+                        return None;
+                    }
                     registers[i..i + 4].copy_from_slice(&columns.map(|v| v.map(finite)));
                     continue;
                 }
@@ -568,20 +616,20 @@ impl Program {
                             &registers[..i],
                             radius,
                             *gaussian,
-                            sample.working_space,
+                            space,
                         )
                     }
                 }
                 Op::Height(input, uv, scale, images) => graph::filters::height(
                     &code[..i],
-                    sample,
+                    sample?,
                     &registers[..i],
                     *input,
                     *uv,
                     *scale,
                     images,
                 ),
-                op => op.eval(sample, &registers[..i]),
+                op => op.eval(sample, space, &registers[..i])?,
             };
             // Scalars broadcast in mixed-type operations. Unused vector lanes
             // must be zero for geometry operations such as normalize and dot.
@@ -592,8 +640,12 @@ impl Program {
                 _ => value,
             };
             // Singular math (e.g. divide by zero) must not poison an entire pixel.
+            if sample.is_none() && !value.is_finite() {
+                return None;
+            }
             registers[i] = value.map(finite);
         }
+        Some(())
     }
 
     fn shade(&self, sample: &Sample, entering: bool, registers: &mut [Vec4]) -> Hit {

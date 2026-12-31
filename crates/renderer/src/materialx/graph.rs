@@ -7,7 +7,11 @@ use std::collections::HashSet;
 #[path = "definitions.rs"]
 mod definitions;
 mod displacement;
+mod transport;
 use definitions::{Compiled, Definitions, Instance};
+use transport::Closure;
+pub use transport::MaterialXLight;
+pub(super) use transport::MediumGraph;
 pub(super) mod filters;
 pub(super) mod hex;
 pub(super) mod matrix;
@@ -51,6 +55,16 @@ pub(super) fn compile(
     images: &Images,
     properties: &HashMap<String, GeometryProperty>,
 ) -> Result<Program> {
+    with_document(xml, material, images, properties, compile_material)
+}
+
+fn with_document<T>(
+    xml: &str,
+    selector: Option<&str>,
+    images: &Images,
+    properties: &HashMap<String, GeometryProperty>,
+    compile: impl for<'a> FnOnce(Compiler<'a>, Option<&'a str>) -> Result<T>,
+) -> Result<T> {
     if xml.len() > MaterialX::MAX_XML_BYTES {
         return Err("document exceeds 4 MiB".into());
     }
@@ -88,6 +102,7 @@ pub(super) fn compile(
         names: HashMap::new(),
         slots: HashMap::new(),
         shaders: HashMap::new(),
+        closures: HashMap::new(),
         uniforms: HashMap::new(),
         outputs: HashMap::new(),
         requested: HashMap::new(),
@@ -110,9 +125,14 @@ pub(super) fn compile(
         }
     }
 
+    compile(c, selector)
+}
+
+fn compile_material<'a>(mut c: Compiler<'a>, material: Option<&'a str>) -> Result<Program> {
+    let root = c.root;
     let mut candidates = root
         .children()
-        .filter(|n| n.is_element() && tag(*n) == "surfacematerial");
+        .filter(|n| n.is_element() && matches!(tag(*n), "surfacematerial" | "volumematerial"));
     let selected = if let Some(id) = material {
         c.lookup(root, id)?
     } else if let Some(first) = candidates.next() {
@@ -123,13 +143,16 @@ pub(super) fn compile(
     } else {
         let mut shaders = root
             .children()
-            .filter(|n| n.attribute("type") == Some("surfaceshader"));
+            .filter(|n| matches!(n.attribute("type"), Some("surfaceshader" | "volumeshader")));
         let first = shaders.next().ok_or("no surface material")?;
         if shaders.next().is_some() {
             return Err("select one of multiple surfaces by name".into());
         }
         first
     };
+    if tag(selected) == "volumematerial" || ty(selected)? == "volumeshader" {
+        return c.compile_medium(selected);
+    }
     let mut displacement = None;
     let surface = if tag(selected) == "surfacematerial" && ty(selected)? == "material" {
         let input = c.lookup(selected, "surfaceshader")?;
@@ -178,6 +201,7 @@ pub(super) fn compile(
         code: c.code,
         surface,
         displacement,
+        medium: None,
     })
 }
 
@@ -191,6 +215,7 @@ struct Compiler<'a> {
     expanded: usize,
     slots: HashMap<NodeId, Slot>,
     shaders: HashMap<NodeId, Surface>,
+    closures: HashMap<NodeId, Closure>,
     uniforms: HashMap<NodeId, Uniform<'a>>,
     outputs: HashMap<NodeId, definitions::Outputs<'a>>,
     requested: HashMap<NodeId, HashSet<&'a str>>,
@@ -202,6 +227,8 @@ impl<'a> Compiler<'a> {
         let order = self.lower_nodes(&[root])?;
         let compiled = if let Some(shader) = self.shaders.get(&root.id()) {
             Compiled::Shader(shader.clone())
+        } else if let Some(value) = self.closures.get(&root.id()) {
+            Compiled::Closure(*value)
         } else if let Some(value) = self.uniforms.get(&root.id()) {
             Compiled::Uniform(*value)
         } else {
@@ -220,6 +247,8 @@ impl<'a> Compiler<'a> {
                 let mut ports = Ports::new(self, el)?;
                 let result = if matches!(ty(el)?, "string" | "filename") {
                     Compiled::Uniform(ports.uniform_node()?)
+                } else if matches!(ty(el)?, "VDF" | "EDF" | "lightshader" | "volumeshader") {
+                    Compiled::Closure(ports.closure()?)
                 } else if ty(el)? == "displacementshader" {
                     Compiled::Value(ports.displacement()?)
                 } else if ty(el)? == "surfaceshader" {
@@ -249,6 +278,9 @@ impl<'a> Compiler<'a> {
                 Compiled::Outputs(outputs) => {
                     self.outputs.insert(el.id(), outputs);
                 }
+                Compiled::Closure(value) => {
+                    self.closures.insert(el.id(), value);
+                }
                 Compiled::Shader(s) => {
                     self.shaders.insert(el.id(), s);
                 }
@@ -274,6 +306,7 @@ impl<'a> Compiler<'a> {
         for el in order {
             self.slots.remove(&el.id());
             self.shaders.remove(&el.id());
+            self.closures.remove(&el.id());
             self.uniforms.remove(&el.id());
             self.outputs.remove(&el.id());
             self.requested.remove(&el.id());
@@ -408,6 +441,7 @@ impl<'a> Compiler<'a> {
             if done.contains(&el.id())
                 || self.slots.contains_key(&el.id())
                 || self.shaders.contains_key(&el.id())
+                || self.closures.contains_key(&el.id())
                 || self.uniforms.contains_key(&el.id())
                 || self.outputs.contains_key(&el.id())
             {

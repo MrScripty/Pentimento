@@ -24,7 +24,7 @@ impl Studio {
                 let pass = if c.sample.shadows {
                     self.transmission(c.origin, c.sample.direction, c.sample.distance)
                 } else {
-                    Vec3::ONE
+                    self.volume_pass(c.origin, c.sample.direction, c.sample.distance)
                 };
                 let value = c.radiance * pass;
                 total += value;

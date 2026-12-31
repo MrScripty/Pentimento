@@ -74,10 +74,12 @@ impl Originals {
             } else {
                 None
             };
-            Ok((index, emitter::Emitters::new(studio)?))
+            let volumes = crate::volume::Volumes::new(studio)?;
+            Ok((index, emitter::Emitters::new(studio)?, volumes))
         };
         match prepare() {
-            Ok((index, lights)) => {
+            Ok((index, lights, volumes)) => {
+                studio.volumes = volumes;
                 if let Some(index) = index {
                     studio.index = index;
                 }

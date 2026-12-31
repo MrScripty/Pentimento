@@ -539,7 +539,7 @@ impl Atlas<'_> {
             let pass = if sample.shadows {
                 studio.transmission(origin, sample.direction, sample.distance)
             } else {
-                Vec3::ONE
+                studio.volume_pass(origin, sample.direction, sample.distance)
             };
             let flux = studio.working_space.from_rec709() * sample.irradiance * pass;
             if self.settings.directional {
@@ -569,10 +569,20 @@ impl Atlas<'_> {
         let incoming = loop {
             let hit = studio.visible(path.origin, path.dir, &mut path.random);
             if self.settings.bounces == 0 {
+                let distance = hit
+                    .as_ref()
+                    .map_or(f32::INFINITY, |h| h.position.distance(origin));
                 let (source, value) = match hit {
                     None => (0, studio.sky(dir, false, path.random.pair())),
                     Some(h) => (1, h.emission),
                 };
+                if studio.volumes.active() {
+                    let (pass, emission) = studio.unscattered_volume(origin, dir, distance);
+                    self.groups
+                        .direct(&mut sum.groups, source, pass * value * weight);
+                    self.groups.direct(&mut sum.groups, 1, emission * weight);
+                    break pass * value + emission;
+                }
                 self.groups.direct(&mut sum.groups, source, value * weight);
                 break value;
             }
@@ -638,6 +648,11 @@ impl Renderer {
         let mut faces = Vec::with_capacity(face_count);
         let scale = DVec2::new(width as f64, height as f64);
         for (object, &(id, corners)) in objects.into_iter().zip(receivers) {
+            if object.volume_only() {
+                return Err(format!(
+                    "Volume boundary {id} cannot receive a surface bake"
+                ));
+            }
             let n = object.surface.face_count();
             if !corners.is_empty() && corners.len() != 3 * n {
                 return Err(format!(

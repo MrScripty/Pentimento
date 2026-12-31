@@ -1,6 +1,6 @@
 # MaterialX graph coverage
 
-Pentimento compiles connected MaterialX 1.38 and 1.39 surfaces into a bounded program evaluated at ray intersections. The worker and the Rust API use the same compiler. The MaterialX SDK is needed only to reproduce the independent document checks below.
+Pentimento compiles connected MaterialX 1.38 and 1.39 graphs. It evaluates surfaces at ray intersections and resolves static displacement, lights and homogeneous volumes at binding time. The worker and the Rust API use the same compiler. The MaterialX SDK is needed only to reproduce the independent document checks below.
 
 ## Reproduce the checks
 
@@ -10,27 +10,28 @@ Use a Python environment with the `MaterialX==1.39.4` package and its standard l
 cargo +1.99.1 test --locked --offline --profile ci -p pentimento-renderer --lib materialx
 cargo +1.99.1 build --locked --offline --profile ci -p pentimento-renderer --bin pentimento-render-agent
 python3 tests/agent/materialx_coverage.py target/ci/pentimento-render-agent \
-  --output /tmp/pentimento-materialx-check --minimum 685
+  --output /tmp/pentimento-materialx-check --minimum 689
 ```
 
-The probe writes the XML fixtures and `results.tsv` with one row per definition, style and output port. It round-trips each fixture through the SDK, checks document validity and verifies overload resolution. It then loads the XML onto a triangle in the worker and requests a one-sample, 1×1 CPU render with finite mean RGBA. Numeric results connect to an unlit surface through a suitable adapter. Matrices connect through a determinant. Each scalar output of a multi-output node is exercised separately.
+The probe writes the XML fixtures and `results.tsv` with one row per definition, style and output port. It round-trips each fixture through the SDK, checks document validity and verifies overload resolution. It then loads the XML into a scene in the worker and requests a one-sample, 1×1 CPU render with finite mean RGBA. Numeric results connect to an unlit surface through a suitable adapter. Matrices connect through a determinant. Each scalar output of a multi-output node is exercised separately.
 
-The explicit form supplies the SDK definition name and declared literal defaults. Geometric defaults stay implicit and file inputs use a bound 1×1 texture. The compact form omits uniform and string controls where possible, removes the definition name when the SDK still selects the intended overload, and specifies object-to-world transforms. A definition passes a form only when every probed output passes that form.
+For ordinary value nodes the explicit form supplies the SDK definition name and declared literal defaults. Resource, displacement, light and volume probes supply nonzero test values. Geometric defaults stay implicit and file inputs use a bound 1×1 texture. The compact form omits uniform and string controls where possible, removes the definition name when the SDK still selects the intended overload, and specifies object-to-world transforms. A definition passes a form only when every probed output passes that form.
 
 | MaterialX 1.39.4 `stdlib_defs.mtlx` result | Definitions |
 | --- | ---: |
-| Both forms passed | 682 |
+| Both forms passed | 686 |
 | Only compact passed | 3 |
 | Both forms rejected | 0 |
-| No output adapter | 4 |
+| No output adapter | 0 |
 | Total | 689 |
 
-**685 of 685 tested definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
+**689 of 689 standard-library definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
 
 - `transformpoint`, `transformvector` and `transformnormal` require explicit `object` or `world` spaces. The SDK's empty literal defaults are rejected.
 - The six string and filename definitions use a second, two-texel red and green image. Each graph must select the right filename and nearest filtering at U = 0.4. The worker must report opaque red within 0.00001 per channel. The uniform-property probes exercise the default in explicit form and a property override in compact form.
 - The displacement `dot` and `mix` definitions use an unlit shader that emits the displaced world-space Z in its red channel. The original triangle is at Z = 0. The probe requires red values of 0.5 and 0.75 respectively, within 0.00001. Both scalar and vector `displacement` constructors from `pbrlib` also pass this check separately at Z = 0.5.
-- The probe skips two volume shader definitions, one light shader definition and one volume material definition.
+- The volume `dot`, `mix` and `volumematerial` fixtures render a closed, one-metre slab against a white environment. The red, green and blue channels must match Beer–Lambert transmission to within 0.00005 per channel. The `volume` constructor from `pbrlib` passes the same check.
+- The light `dot` fixture illuminates a white triangle. Its output must match the built-in directional light. The point, spot and directional definitions from the SDK hardware lighting library and the PBR `light` constructor also pass comparisons against calibrated built-in lamps. Absolute tolerance is 0.0004 for a one-degree field of view. These comparisons exercise the CPU integrator.
 - Seven additional surface definitions from outside `stdlib_defs.mtlx` are checked separately with default ports. Standard Surface 1.0.0 and 1.0.1, OpenPBR 1.1, glTF PBR 2.0.1 and USD Preview Surface 2.6 pass. Disney Principled and generic `surface` are rejected.
 
 ## Surface semantics
@@ -46,6 +47,47 @@ The lit terminals lower to Pentimento's common layered BSDF. Reflectance is boun
 | Unlit and numeric surface conversions | Emission, emission color and opacity. Four-channel conversions use the fourth component for coverage. A shader `dot` passes through any supported surface. A shader `mix` combines two unlit surfaces by interpolating premultiplied radiance and coverage. Lit closure mixes are rejected. |
 
 See the [surface parsers](../crates/renderer/src/materialx/graph/surfaces.rs) and [Standard Surface inputs](../crates/renderer/src/materialx/graph.rs) for the accepted port names and defaults.
+
+## Analytic lights
+
+Compile `MaterialXLight::parse(xml, name)` or `MaterialXLight::with_bindings(xml, name, images, properties)` and add the result to `Light::MaterialX`. In a worker `load` request, add `materialx_lights` beside `lights`. Each entry accepts the XML document, an optional terminal name, optional typed properties and an optional `shadows` flag that defaults to true. The following binding fragment adds a light that shines down the negative Z axis.
+
+```json
+{
+  "materialx_lights": [{
+    "name": "key",
+    "xml": "<materialx version='1.39'><directional_light name='key' type='lightshader'><input name='direction' type='vector3' value='0,0,-1'/><input name='color' type='color3' value='1,0.85,0.65'/><input name='intensity' type='float' value='2'/></directional_light></materialx>"
+  }]
+}
+```
+
+`directional_light`, `point_light` and `spot_light` follow the SDK hardware lighting library. Directions point out of the lamp. A local light divides color times intensity by `(1 + distance)^decay_rate`, with a default rate of 2. For spots, supply cosine cutoffs in the range −1 through 1, with `inner_angle` greater than or equal to `outer_angle`. The implementation interpolates smoothly between them. These conventions differ from the worker's native spot light, which accepts radians.
+
+The generic PBR `light` terminal accepts a uniform emission distribution function (EDF), intensity and exposure in stops. Pentimento hosts it as an isotropic point source at the origin or at the `pentimento:position` vector3 property. Its irradiance is `EDF × intensity × 2^exposure / distance²`. Light color operations use linear Rec.709. The renderer converts sampled irradiance into the working space.
+
+## Homogeneous volumes
+
+Use `volumematerial` in the same object binding as a surface material. A `volume` node may connect a volume distribution function (VDF), an EDF, or both. The boundary has no surface coverage. The example below gives a one-metre red-channel transmission of about 0.61.
+
+```xml
+<materialx version="1.39">
+  <absorption_vdf name="absorb" type="VDF">
+    <input name="absorption" type="vector3" value="0.5,0.2,0.1"/>
+  </absorption_vdf>
+  <volume name="fog" type="volumeshader">
+    <input name="vdf" type="VDF" nodename="absorb"/>
+  </volume>
+  <volumematerial name="mist" type="material">
+    <input name="volumeshader" type="volumeshader" nodename="fog"/>
+  </volumematerial>
+</materialx>
+```
+
+- `absorption_vdf` and `anisotropic_vdf` supply nonnegative absorption and scattering coefficients per metre as three raw working-space channels. Anisotropy must be strictly between −1 and 1. `uniform_edf` supplies color-managed emission. VDF and uniform EDF graphs accept addition, scaling and mixing. Mixing different scattering phase functions is rejected. A volume `mix` interpolates the coefficients and emission.
+- Use closed, consistently wound convex meshes with disjoint bounds. Up to 16 boundaries and 4,096 boundary triangles in total are supported. Transport integrates homogeneous extinction and emission and samples single scattering. Heterogeneous fields, multiple scattering and combined surface and volume closures are unsupported.
+- Light and volume terminals both accept `dot` connections. Their upstream numerical graphs can use uniform properties and explicit image coordinates. They reject geometry-dependent inputs and the render clock. Bind `pentimento:frame` for an explicit static frame. Measured and directional EDFs are unsupported.
+
+See the [light and medium tests](../crates/renderer/src/materialx/tests/transport.rs) for numerical examples and rejected inputs.
 
 ## Material displacement
 
@@ -102,4 +144,4 @@ Pass per-object geometry properties to `MaterialX::with_bindings` or add `proper
 
 `geompropvalue` reads a matching property or evaluates its own default input when absent. Supported property types are `boolean`, `integer`, `float`, `vector2`, `vector3`, `vector4`, `color3` and `color4`. RGB values are linear Rec.709. Alpha and vectors are raw data. The `frame` node reads the reserved float property `pentimento:frame` and defaults to 1. The `time` node independently reads render time in seconds.
 
-Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations, custom BSDF closures and volumes. Local nodegraph definitions can use typed interface bindings and literal defaults. Multi-output definitions support named scalar, integer, boolean, vector and color results. Shared branches within one instance are compiled once. Unused output branches are skipped. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes across both programs and 512 registers per program. Each matrix occupies four registers.
+Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations, custom BSDF closures and heterogeneous volumes. Local nodegraph definitions can use typed interface bindings and literal defaults. Multi-output definitions support named scalar, integer, boolean, vector and color results. Shared branches within one instance are compiled once. Unused output branches are skipped. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes across both programs and 512 registers per program. Each matrix occupies four registers.

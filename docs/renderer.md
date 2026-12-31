@@ -108,7 +108,7 @@ Use `--image KEY FILE` for each image. For a graph with file prefix `textures/` 
 
 For a UDIM filename such as `ink.<UDIM>.exr`, supply each concrete tile with `--image ink.1001.exr textures/ink.1001.exr` and repeat for other tiles. The first ten columns begin at 1001 and the next row begins at 1011. At least one tile must be bound. An absent tile uses the image node's default value, or zero if omitted. Filtering stays within the selected tile.
 
-The native compiler implements a **subset of MaterialX 1.38 and 1.39**. It resolves connected inputs, named graph outputs, interface defaults, channel outputs and locally defined single-output node graphs. It evaluates the compiled graph at intersections. The MaterialX SDK is unnecessary at runtime.
+The native compiler implements a **subset of MaterialX 1.38 and 1.39**. It resolves connected inputs, named graph outputs, interface defaults, channel outputs and locally defined single- and multi-output node graphs. It evaluates the compiled graph at intersections. The MaterialX SDK is unnecessary at runtime.
 
 | Group | Supported examples and boundaries |
 | --- | --- |
@@ -117,7 +117,7 @@ The native compiler implements a **subset of MaterialX 1.38 and 1.39**. It resol
 | Math and color | Scalar, vector and color arithmetic, comparisons, remap, range, channel extraction and assembly, `separate2/3/4`, color correction, HSV operations, numeric mixes and compositing. |
 | Patterns | Checkers, ramps, splits, tiled shapes, grid, crosshatch, noise, fractal and cellular patterns. Procedural noise uses the MaterialX Jenkins lookup3 lattice. See the [SDK coverage report](materialx-coverage.md) for differences. |
 
-See the [node signatures](../crates/renderer/src/materialx/nodes.rs) and [executable examples](../crates/renderer/src/materialx/tests.rs) for exact input and type combinations. Documents are limited to 4 MiB, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes and 512 numeric registers. Unsupported features include external includes, arbitrary shader code, general closure mixing, custom BSDFs and volume outputs. Scalar and vector MaterialX displacement move existing vertices and rebuild acceleration structures. Supply enough mesh resolution for the displacement frequencies. There is no MaterialX editor or persistent binding in the project format.
+See the [node signatures](../crates/renderer/src/materialx/nodes.rs) and [executable examples](../crates/renderer/src/materialx/tests.rs) for exact input and type combinations. Documents are limited to 4 MiB, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes and 512 numeric registers. Unsupported features include external includes, arbitrary shader code, general closure mixing and custom BSDFs. Native jobs support static light graphs and [homogeneous media on closed convex meshes](volume.md). Scalar and vector MaterialX displacement move existing vertices and rebuild acceleration structures. Supply enough mesh resolution for the displacement frequencies. There is no MaterialX editor or persistent binding in the project format.
 
 ## Compositing
 

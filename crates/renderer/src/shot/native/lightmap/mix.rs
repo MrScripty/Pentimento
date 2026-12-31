@@ -69,6 +69,7 @@ pub struct LightMix {
     pub diffuse: f32,
     pub specular: f32,
     pub transmission: f32,
+    pub volume: f32,
     pub exposure_stops: f32,
 }
 
@@ -83,6 +84,7 @@ impl Default for LightMix {
             diffuse: 1.,
             specular: 1.,
             transmission: 1.,
+            volume: 1.,
             exposure_stops: 0.,
         }
     }
@@ -103,6 +105,7 @@ impl FrameLightmap {
                 mix.diffuse,
                 mix.specular,
                 mix.transmission,
+                mix.volume,
                 exposure,
             ]
             .iter()
@@ -151,7 +154,7 @@ impl FrameLightmap {
             for (gain, weight) in
                 gains
                     .iter_mut()
-                    .zip([mix.diffuse, mix.specular, mix.transmission])
+                    .zip([mix.diffuse, mix.specular, mix.transmission, mix.volume])
             {
                 *gain *= path * weight;
             }

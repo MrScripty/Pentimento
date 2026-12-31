@@ -73,11 +73,23 @@ struct Load {
     #[serde(default)]
     lights: Lights,
     #[serde(default)]
+    materialx_lights: Vec<LightBinding>,
+    #[serde(default)]
     working_space: ColorSpace,
     #[serde(default)]
     materials: Vec<Binding>,
     #[serde(default)]
     images: Vec<Image>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LightBinding {
+    xml: String,
+    name: Option<String>,
+    #[serde(default)]
+    properties: HashMap<String, crate::GeometryProperty>,
+    shadows: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -422,9 +434,30 @@ impl Session {
             images.insert(key, MaterialImage::inline(Arc::new(pixels), t.srgb, ap1));
         }
         let materials = compile_bindings(command.materials, &images)?;
-        let mut renderer =
-            Renderer::with_space(command.scene, command.lights, command.working_space)
-                .map_err(|e| Failure::new(Code::InvalidScene, e))?;
+        let mut lights = command.lights;
+        for (slot, input) in command.materialx_lights.into_iter().enumerate() {
+            if input.xml.len() > MaterialX::MAX_XML_BYTES {
+                return Err(Failure::limit());
+            }
+            let light = crate::MaterialXLight::with_bindings(
+                &input.xml,
+                input.name.as_deref(),
+                &images,
+                &input.properties,
+            )
+            .map_err(|e| {
+                Failure::new(
+                    Code::InvalidMaterial,
+                    format!("MaterialX light {slot}: {e}"),
+                )
+            })?;
+            lights.sources.push(crate::Light::MaterialX {
+                light,
+                shadows: input.shadows.unwrap_or(true),
+            });
+        }
+        let mut renderer = Renderer::with_space(command.scene, lights, command.working_space)
+            .map_err(|e| Failure::new(Code::InvalidScene, e))?;
         if !materials.is_empty() {
             renderer
                 .set_materials(materials)

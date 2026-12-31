@@ -13,11 +13,12 @@ const SKY: u32 = u32::MAX;
 // Visible sky and emission have no scattering event. All other contributions
 // retain the camera-side event even when later surfaces use different lobes.
 const PREFIX: usize = 3; // fixed, visible sky, visible emission
-const LOBES: usize = 3;
+const LOBES: usize = 4;
 const SOURCE: usize = 2 * LOBES;
 const DIFFUSE: usize = 0;
 const SPECULAR: usize = 1;
 const TRANSMISSION: usize = 2;
+const VOLUME: usize = 3;
 
 fn offset(source: usize, indirect: bool) -> usize {
     PREFIX + source * SOURCE + usize::from(indirect) * LOBES
@@ -122,6 +123,13 @@ impl Recording {
         self.parts[index] += value;
     }
 
+    // Free-flight scattering has its own contribution on the first
+    // camera segment, and follows the first surface lobe after a bounce.
+    pub(crate) fn volume(&mut self, source: usize, depth: u32, value: Vec3) {
+        let lobe = if depth == 0 { VOLUME } else { self.first };
+        self.parts[offset(source, depth > 0) + lobe] += value;
+    }
+
     pub(crate) fn reflected(&mut self, source: usize, depth: u32, value: Vec3, diffuse: Vec3) {
         let start = offset(source, depth > 0);
         if depth == 0 {
@@ -184,8 +192,8 @@ impl Capture {
         // Include geometry guides, coverage, full float matte layers, wave
         // staging, and space for the encoded file as well as the live film.
         let bytes = lamps
-            .checked_mul(256)
-            .and_then(|n| n.checked_add(1920))
+            .checked_mul(320)
+            .and_then(|n| n.checked_add(2048))
             .and_then(|n| n.checked_mul(pixels))
             .ok_or("Light map size overflow")?;
         if lamps > 1024 {
@@ -438,7 +446,7 @@ impl FrameLightmap {
                 }
                 layers.push((format!("{name}.{kind}"), indices));
             }
-            for (lobe, name) in ["diffuse", "specular", "transmission"]
+            for (lobe, name) in ["diffuse", "specular", "transmission", "volume"]
                 .into_iter()
                 .enumerate()
             {

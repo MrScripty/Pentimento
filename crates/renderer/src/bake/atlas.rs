@@ -146,7 +146,11 @@ impl Renderer {
     pub fn atlas(&self, settings: &AtlasSettings) -> Result<AtlasLayout, String> {
         settings.validate()?;
         let mut selected: Vec<_> = if settings.objects.is_empty() {
-            self.studio.objects.iter().collect()
+            self.studio
+                .objects
+                .iter()
+                .filter(|g| !g.volume_only())
+                .collect()
         } else {
             receivers(&self.studio, settings.objects.iter().copied())?
         };
@@ -163,6 +167,12 @@ impl Renderer {
         let mut objects = Vec::with_capacity(selected.len());
         let mut charts = Vec::new();
         for g in selected {
+            if g.volume_only() {
+                return Err(format!(
+                    "Volume boundary {} cannot receive a surface bake",
+                    g.id
+                ));
+            }
             let faces = g.surface.face_count();
             let (groups, generated) = charts::make(g, objects.len(), settings.mode)?;
             charts.extend(groups);

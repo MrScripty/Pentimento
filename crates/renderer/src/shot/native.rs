@@ -168,8 +168,9 @@ impl Renderer {
         self.render_resident(options, progress, false)
     }
 
-    /// Trace opaque diffuse and isotropic GGX surfaces on the GPU. Unsupported
-    /// material features and lighting are rejected before dispatch.
+    /// Trace diffuse, isotropic GGX and smooth or rough transmissive dielectric
+    /// surfaces on the GPU. Unsupported material features and lighting are
+    /// rejected before dispatch.
     pub fn render_ggx_gpu(
         &mut self,
         options: &Job,

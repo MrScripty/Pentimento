@@ -6,6 +6,7 @@ use super::*;
 pub(super) type Outputs<'a> = HashMap<&'a str, (&'a str, Slot)>;
 
 pub(super) enum Compiled<'a> {
+    Closure(Closure),
     Outputs(Outputs<'a>),
     Uniform(Uniform<'a>),
     Value(Slot),

@@ -718,4 +718,5 @@ fn exr_textures_unassociate_color_but_preserve_raw_channels() {
 
 mod displacement;
 mod resources;
+mod transport;
 mod typed;

@@ -44,6 +44,10 @@ impl Studio {
     pub(super) fn hit(&self, origin: Vec3, dir: Vec3, distance: f32) -> Option<Hit> {
         let (object, point) = self.index.nearest(origin, dir, distance, |i, limit| {
             let obj = &self.objects[i as usize];
+            #[cfg(not(target_arch = "wasm32"))]
+            if obj.volume_only() {
+                return None;
+            }
             let hit = obj
                 .surface
                 .raycast(origin, dir, limit, painting::FaceSides::Both)?;
@@ -218,6 +222,9 @@ impl Studio {
         object: usize,
         point: painting::SurfacePoint,
     ) -> Option<Hit> {
+        if self.objects[object].volume_only() {
+            return self.visible(path.origin, path.dir, &mut path.random);
+        }
         let first = self.shade(&self.objects[object], point, path.dir)?;
         self.coverage(path.origin, path.dir, &mut path.random, first)
     }
@@ -278,7 +285,7 @@ impl Studio {
         mut distance: f32,
         mut blocker: Option<Hit>,
     ) -> Vec3 {
-        let mut amount = Vec3::ONE;
+        let mut amount = self.volume_pass(origin, dir, distance);
         while let Some(hit) = blocker {
             let filter = if hit.entering {
                 hit.transmission_color

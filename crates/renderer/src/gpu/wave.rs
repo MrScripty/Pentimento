@@ -47,9 +47,19 @@ impl Intersector {
                     .filter_map(|((hit, total), path)| {
                         let connection = hit.as_ref()?.connection(path, studio, source, method)?;
                         if !connection.sample.shadows {
-                            *total += connection.radiance;
+                            let pass = studio.volume_pass(
+                                connection.origin,
+                                connection.sample.direction,
+                                connection.sample.distance,
+                            );
+                            *total += connection.radiance * pass;
                             if let Some(rec) = &mut path.recording {
-                                rec.lamp(source, method, connection.radiance, connection.diffuse);
+                                rec.lamp(
+                                    source,
+                                    method,
+                                    connection.radiance * pass,
+                                    connection.diffuse * pass,
+                                );
                             }
                             return None;
                         }
@@ -93,6 +103,12 @@ impl Studio {
         distance: f32,
         contact: Intersection,
     ) -> Vec3 {
+        if contact
+            .as_ref()
+            .is_some_and(|(i, _)| self.objects[*i].volume_only())
+        {
+            return self.transmission(origin, dir, distance);
+        }
         let blocker =
             contact.and_then(|(object, point)| self.shade(&self.objects[object], point, dir));
         self.transmission_from(origin, dir, distance, blocker)

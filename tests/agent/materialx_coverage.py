@@ -139,12 +139,175 @@ def displacement_graph(doc, node, style):
     return doc
 
 
+def transport_graph(doc, node, style):
+    category = node.getCategory()
+    if style == "compact":
+        node.removeAttribute("nodedef")
+    if node.getType() == "lightshader":
+        lamp = node
+        if category == "dot":
+            lamp = doc.addNode("directional_light", "lamp", "lightshader")
+            node.setConnectedNode("in", lamp)
+            if style == "explicit":
+                node.addInput("note", "string").setValueString("directional reference")
+        color = "1,0.5,0.25"
+        if category == "light":
+            emission = doc.addNode("uniform_edf", "emission", "EDF")
+            emission.addInput("color", "color3").setValueString(color)
+            lamp.setConnectedNode("edf", emission)
+            lamp.addInput("intensity", "float").setValueString("1")
+            lamp.addInput("exposure", "float").setValueString("1")
+        else:
+            lamp.addInput("color", "color3").setValueString(color)
+            local = category in ("point_light", "spot_light")
+            lamp.addInput("intensity", "float").setValueString("8" if local else "2")
+            if local:
+                lamp.addInput("position", "vector3").setValueString("0,0,1")
+                lamp.addInput("decay_rate", "float").setValueString("2")
+            if category != "point_light":
+                lamp.addInput("direction", "vector3").setValueString("0,0,-1")
+            if category == "spot_light":
+                lamp.addInput("inner_angle", "float").setValueString("0.9")
+                lamp.addInput("outer_angle", "float").setValueString("0.7")
+        return doc
+
+    def fill(volume, key, coefficients):
+        vdf = doc.addNode("absorption_vdf", key, "VDF")
+        vdf.addInput("absorption", "vector3").setValueString(coefficients)
+        volume.setConnectedNode("vdf", vdf)
+
+    base = (
+        node if category == "volume" else doc.addNode("volume", "base", "volumeshader")
+    )
+    fill(base, "low", "0.2,0.4,0.8")
+    if category == "volumematerial":
+        node.setConnectedNode("volumeshader", base)
+        return doc
+    if category == "dot":
+        node.setConnectedNode("in", base)
+        if style == "explicit":
+            node.addInput("note", "string").setValueString("absorption reference")
+    if category == "mix":
+        second = doc.addNode("volume", "second", "volumeshader")
+        fill(second, "high", "0.6,0.8,1.2")
+        node.setConnectedNode("bg", base)
+        node.setConnectedNode("fg", second)
+        node.addInput("mix", "float").setValueString("0.25")
+    sink = doc.addNode("volumematerial", "sink", "material")
+    sink.setConnectedNode("volumeshader", node)
+    return doc
+
+
+def transport_probe(worker, nd, xml, style):
+    def render():
+        reply = request(
+            worker,
+            "render",
+            format="stats",
+            size=[1, 1],
+            samples=1,
+            job={"settings": {"eye": [0, 0, 2], "vertical_fov": 1, "bounces": 0}},
+        )
+        if "error" in reply:
+            raise RuntimeError(reply)
+        return reply["result"]["mean_rgba"]
+
+    binding = {"xml": xml, "name": "probe"}
+    category = nd.getNodeString()
+    if nd.getType() == "lightshader":
+        # Compare against a built-in, unoccluded lamp on the same diffuse
+        # receiver. Point and spot calibration is at one unit on axis.
+        scene = {
+            "materials": [{"dielectric_f0": [0, 0, 0]}],
+            "meshes": [
+                {
+                    "id": 1,
+                    "positions": [[-2, -2, 0], [2, -2, 0], [0, 2, 0]],
+                    "indices": [0, 1, 2],
+                }
+            ],
+        }
+        lamp = {
+            "kind": "directional",
+            "direction": [0, 0, 1],
+            "color": [1, 0.5, 0.25],
+            "intensity": 2,
+        }
+        if category in ("point_light", "spot_light", "light"):
+            lamp = {
+                "kind": "point",
+                "position": [0, 0, 1],
+                "color": [1, 0.5, 0.25],
+                "intensity": 8 * math.pi,
+            }
+        if category == "light":
+            binding["properties"] = {
+                "pentimento:position": {"type": "vector3", "value": [0, 0, 1]}
+            }
+        reference = request(
+            worker,
+            "load",
+            scene=scene,
+            lights={"sources": [lamp], "environment": [0, 0, 0]},
+        )
+        if "error" in reference:
+            raise RuntimeError(reference)
+        expected = render()
+        if expected[0] < 0.1:
+            raise RuntimeError("reference lamp did not illuminate receiver")
+        reply = request(
+            worker,
+            "load",
+            scene=scene,
+            lights={"environment": [0, 0, 0]},
+            materialx_lights=[binding],
+        )
+        tolerance = 0.0004
+    else:
+        # Unit-thickness convex slab against white, no surface response.
+        vertices = [
+            [x, y, z]
+            for z in (0.5, 1.5)
+            for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        ]
+        faces = [0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7]
+        for i in range(4):
+            j = (i + 1) % 4
+            faces.extend([i, j, j + 4, i, j + 4, i + 4])
+        scene = {
+            "materials": [{}],
+            "meshes": [{"id": 1, "positions": vertices, "indices": faces}],
+        }
+        binding["object"] = 1
+        if category != "volumematerial":
+            binding["name"] = "sink"
+        reply = request(worker, "load", scene=scene, materials=[binding])
+        expected = [
+            math.exp(-(x + (0.1 if category == "mix" else 0))) for x in (0.2, 0.4, 0.8)
+        ] + [1]
+        tolerance = 0.00005
+    if "error" in reply:
+        if reply["error"]["code"] != "invalid_material":
+            raise RuntimeError(reply)
+        return "rejected", reply["error"]["message"]
+    actual = render()
+    if len(actual) != 4 or not all(
+        math.isclose(x, y, abs_tol=tolerance) for x, y in zip(actual, expected)
+    ):
+        raise RuntimeError(
+            f"{nd.getName()} ({style}) expected {expected}, got {actual}"
+        )
+    return "accepted", ""
+
+
 def graph(lib, nd, style, port):
     t = nd.getType()
 
     doc = mx.createDocument()
     doc.setDataLibrary(lib)
     n = doc.addNodeInstance(nd, "probe")
+    if t in ("lightshader", "volumeshader") or nd.getName() == "ND_volumematerial":
+        return transport_graph(doc, n, style)
     if t == "displacementshader":
         return displacement_graph(doc, n, style)
     if t in ("filename", "string"):
@@ -215,12 +378,15 @@ def graph(lib, nd, style, port):
 
 def probe(worker, lib, nd, style, port, output):
     kind = nd.getType()
-    if (
-        kind
-        not in value_types
-        | {"multioutput", "surfaceshader", "filename", "string", "displacementshader"}
-        and nd.getName() != "ND_surfacematerial"
-    ):
+    if kind not in value_types | {
+        "multioutput",
+        "surfaceshader",
+        "filename",
+        "string",
+        "displacementshader",
+        "lightshader",
+        "volumeshader",
+    } and nd.getName() not in ("ND_surfacematerial", "ND_volumematerial"):
         return "untested", f"No isolated output adapter for {kind}"
     xml = mx.writeToXmlString(graph(lib, nd, style, port))
     if output:
@@ -240,6 +406,10 @@ def probe(worker, lib, nd, style, port, output):
             raise ValueError(
                 f"{nd.getName()} ({style}) failed overload resolution on {node.getName()}"
             )
+    if kind in ("lightshader", "volumeshader") or nd.getName() == "ND_volumematerial":
+        state = transport_probe(worker, nd, xml, style)
+        load(worker)
+        return state
     root = "probe" if kind in {"surfaceshader", "material"} else "sink"
     binding = {"object": 1, "xml": xml, "name": root}
     if nd.getNodeString() == "geompropvalueuniform" and style == "compact":
@@ -286,7 +456,12 @@ def measure(worker, library, output):
     for nd in sorted(library.getNodeDefs(), key=lambda n: n.getName()):
         name = nd.getName()
         core = nd.getSourceUri().endswith("stdlib_defs.mtlx")
-        if not core and nd.getType() not in ("surfaceshader", "displacementshader"):
+        if not core and nd.getType() not in (
+            "surfaceshader",
+            "displacementshader",
+            "lightshader",
+            "volumeshader",
+        ):
             continue
         ports = (
             [p.getName() for p in nd.getActiveOutputs()]

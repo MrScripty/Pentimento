@@ -9,7 +9,8 @@ use exr::prelude::{
 };
 use std::io::Cursor;
 
-const KEY: &str = "pentimento/lightmap/v1";
+const PREVIOUS: &str = "pentimento/lightmap/v1";
+const KEY: &str = "pentimento/lightmap/v2";
 const MAX_PLANES: usize = 4096;
 const MAX_SLOTS: usize = 128;
 const MAX_TAG: usize = 4 * 1024 * 1024;
@@ -134,9 +135,11 @@ impl FrameLightmap {
         };
         let (w, h) = (header.layer_size.0, header.layer_size.1);
         let n = w.checked_mul(h).ok_or("Invalid image size")?;
-        let Some(AttributeValue::Text(tag)) = header.own_attributes.other.get(&Text::from(KEY))
-        else {
-            return Err("Missing editable Pentimento light map data".into());
+        let meta = &header.own_attributes.other;
+        let (tag, lobes) = match (meta.get(&Text::from(KEY)), meta.get(&Text::from(PREVIOUS))) {
+            (Some(AttributeValue::Text(tag)), None) => (tag, LOBES),
+            (None, Some(AttributeValue::Text(tag))) => (tag, 3),
+            _ => return Err("Missing or ambiguous editable Pentimento light map data".into()),
         };
         if tag.as_slice().len() > MAX_TAG || header.deep {
             return Err("Invalid light map header".into());
@@ -154,8 +157,9 @@ impl FrameLightmap {
         }
         let stride = PREFIX + (m.lamps + 2) * SOURCE;
         budget(n, header.channels.list.len(), m.active.len(), stride)?;
+        let stored_stride = PREFIX + (m.lamps + 2) * 2 * lobes;
         for entries in &m.active {
-            if entries.iter().any(|&p| p >= stride)
+            if entries.iter().any(|&p| p >= stored_stride)
                 || entries.windows(2).any(|pair| pair[0] >= pair[1])
             {
                 return Err("Invalid contribution index".into());
@@ -177,7 +181,7 @@ impl FrameLightmap {
             .map(|ch| (ch.name.to_string(), ch.sample_data))
             .collect();
         let planes = Planes { channels, n };
-        planes.restore(m, [w as u32, h as u32])
+        planes.restore(m, [w as u32, h as u32], lobes)
     }
 }
 
@@ -213,7 +217,7 @@ impl Planes {
         Ok(move |i| Vec3::new(a[i], b[i], c[i]))
     }
 
-    fn restore(&self, m: Manifest, size: [u32; 2]) -> Result<FrameLightmap, String> {
+    fn restore(&self, m: Manifest, size: [u32; 2], lobes: usize) -> Result<FrameLightmap, String> {
         let mut sources = vec!["environment".to_owned(), "emission".to_owned()];
         sources.extend((0..m.lamps).map(|i| format!("lamp_{i}")));
         let n = self.n;
@@ -279,7 +283,8 @@ impl Planes {
             let mut components = Vec::new();
             for &part in active {
                 let prefix = format!("replay{slot}.p{part}");
-                components.push((part, self.vector(&prefix, ["R", "G", "B"])?));
+                let index = restore_index(part, lobes);
+                components.push((index, self.vector(&prefix, ["R", "G", "B"])?));
             }
             for i in 0..n {
                 if slot > 0 && counts[i] == 0 {
@@ -339,5 +344,32 @@ impl Planes {
             passes,
             beauty,
         })
+    }
+}
+
+// Version 1 stored three scattering components per path class. Preserve
+// those slot numbers and expand the missing volume component to black.
+fn restore_index(part: usize, lobes: usize) -> usize {
+    if part < PREFIX {
+        return part;
+    }
+    let n = part - PREFIX;
+    PREFIX + n / lobes * LOBES + n % lobes
+}
+
+#[test]
+fn old_archives_expand_without_changing_source_or_lobe() {
+    for part in 0..PREFIX {
+        assert_eq!(restore_index(part, 3), part);
+    }
+    for source in 0..10 {
+        for bounce in 0..2 {
+            for lobe in 0..3 {
+                let old = PREFIX + 6 * source + 3 * bounce + lobe;
+                let new = offset(source, bounce == 1) + lobe;
+                assert_eq!(restore_index(old, 3), new);
+                assert_eq!(restore_index(new, LOBES), new);
+            }
+        }
     }
 }

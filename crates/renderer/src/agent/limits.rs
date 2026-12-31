@@ -78,6 +78,8 @@ struct Load {
     #[serde(default, deserialize_with = "object")]
     lights: Lights,
     #[serde(default)]
+    materialx_lights: Count,
+    #[serde(default)]
     materials: Count,
     #[serde(default)]
     images: Count,
@@ -88,7 +90,12 @@ pub(super) fn load(raw: &str) -> Result<(), Failure> {
     if shape.scene.meshes.0 > MESHES
         || shape.scene.materials.0 > MATERIALS
         || shape.scene.textures.0 > TEXTURES
-        || shape.lights.sources.0 > LIGHTS
+        || shape
+            .lights
+            .sources
+            .0
+            .saturating_add(shape.materialx_lights.0)
+            > LIGHTS
         || shape.materials.0 > BINDINGS
         || shape.images.0 > TEXTURES
     {
