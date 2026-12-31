@@ -18,9 +18,10 @@ pre-push:
     verify:
       run: ./launcher.sh --test
     history-cleanup-reminder:
-      run: bash -lc 'echo "[advisory] inspect unpushed history for regression/fix pairs: git log --oneline --decorate @{upstream}..HEAD"'
+      run: >-
+        bash -lc 'echo "[advisory] inspect unpushed history for regression/fix pairs: git log --oneline --decorate @{upstream}..HEAD"'
 
 commit-msg:
   commands:
     conventional-commit:
-      run: ./scripts/check-commit-message.sh {1}
+      run: ./scripts/check-commit-message.sh "{1}"

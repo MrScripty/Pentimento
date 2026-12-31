@@ -38,6 +38,11 @@ def exercise(display, editor, window, project, folder, *, first):
     def stage(name, predicate):
         capture(display, editor, folder, name, predicate)
 
+    def outlined(frame):
+        """A text input with the focus has an outline in the accent color."""
+        line = frame.crop((1636, 168, 1900, 196)).getdata()
+        return sum(g > r + 12 and r > b + 10 for r, g, b in line) > 200
+
     def enter(name, x, y, value):
         display.click(x, y, "1")
         # A DragValue becomes a text input on the next frame. On software
@@ -45,7 +50,8 @@ def exercise(display, editor, window, project, folder, *, first):
         if name != "name":
             stage(f"{name}-editing", lambda f: max(f.getpixel((x-20, y-9))) < 40)
         else:
-            time.sleep(0.4)
+            # Keys that arrive before the click has been handled are lost.
+            stage("name-editing", outlined)
         shortcut(editor, "a", True)
         input_event("type", "--delay", "55", value)
         input_event("key", "Return")
