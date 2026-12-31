@@ -184,6 +184,7 @@ pub struct NativeUiState {
     pub look: Option<LookState>,
     /// The traced view; none until the renderer reports it.
     pub render_page: Option<pentimento_ipc::RenderPageState>,
+    pub render_queue: pentimento_ipc::RenderQueueState,
     pub objects: crate::NativeObjects,
     pub timeline: Option<pentimento_ipc::TimelineState>,
     /// Receipt number and clip list from the most recent frame dialog.
@@ -243,6 +244,7 @@ impl Default for NativeUiState {
             surface: ObjectSurface::default(),
             look: None,
             render_page: None,
+            render_queue: Default::default(),
             objects: Default::default(),
             timeline: None,
             sequence_clips: None,
@@ -359,6 +361,7 @@ pub fn apply_native_ui_message(state: &mut NativeUiState, message: &BevyToUi) {
             state.selected_edge_count = *edge_count;
             state.selected_face_count = *face_count;
         }
+        BevyToUi::RenderQueueChanged(queue) => state.render_queue.clone_from(queue),
         BevyToUi::RenderPageChanged(page) => state.render_page = Some(page.as_ref().clone()),
         BevyToUi::ModelingStateChanged(modeling) => {
             state.modeling = modeling.clone();

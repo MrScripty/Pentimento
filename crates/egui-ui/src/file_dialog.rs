@@ -8,7 +8,10 @@ use crate::{
     widgets::{check, hint, name_field, toggle_action},
 };
 use pentimento_frontend_core::file_dialog::FileDialog;
-use pentimento_frontend_core::files::{FileOperation, PICTURE_SIDE, PICTURE_SIZES, SHAPES};
+use pentimento_frontend_core::files::{
+    BAKE_COORDINATES, BakeOptions, FileOperation, PICTURE_SIDE, PICTURE_SIZES, SHAPES,
+};
+use pentimento_ipc::BakeRequest;
 
 use crate::companions;
 
@@ -214,8 +217,60 @@ fn options(ui: &mut Ui, dialog: &mut FileDialog, state: &EguiUiSnapshot) {
             if options.sequence.is_none() {
                 set(ui, "Replace an existing file", &mut options.replace);
             }
+            if let Some(queue) = &mut options.queue {
+                let about = "The picture is made in the background, and you go on working. The Render page shows how far it is.";
+                *queue = check(ui, "Add it to the render queue", *queue, about).unwrap_or(*queue);
+            }
+        }
+        FileOperation::Bake => {
+            bake(ui, &mut options.bake);
+            set(ui, "Replace existing files", &mut options.replace);
         }
         _ => {}
+    }
+}
+
+fn bake(ui: &mut Ui, bake: &mut BakeOptions) {
+    ui.label("Texture coordinates");
+    ui.horizontal(|ui| {
+        for (value, label, _) in BAKE_COORDINATES {
+            if toggle_action(ui, bake.coordinates == value, label) {
+                bake.coordinates = value;
+            }
+        }
+    });
+    let chosen = BAKE_COORDINATES.iter().find(|c| c.0 == bake.coordinates);
+    if let Some((.., about)) = chosen {
+        hint(ui, *about);
+    }
+    ui.label("Pixels along each side");
+    ui.horizontal_wrapped(|ui| {
+        for size in BakeRequest::SIZES {
+            if toggle_action(ui, bake.size == size, &size.to_string()) {
+                bake.size = size;
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (name, value, range) in [
+            ("Samples", &mut bake.samples, 1..=65_536),
+            ("Padding", &mut bake.padding, 0..=64),
+        ] {
+            ui.label(name);
+            let number = egui::DragValue::new(value)
+                .range(range)
+                .update_while_editing(false);
+            let response = ui.add_sized([90.0, 30.0], number);
+            name_field(ui, response.id, name);
+        }
+    });
+    let about = "Keeps how light changes with direction, for surfaces with normal maps.";
+    if let Some(on) = check(ui, "Directions of light", bake.directional, about) {
+        bake.directional = on;
+    }
+    let about = "Adds how open the surroundings of each place are, up to one metre away.";
+    if let Some(on) = check(ui, "Openness", bake.openness.is_some(), about) {
+        bake.openness = on.then_some(1.0);
     }
 }
 

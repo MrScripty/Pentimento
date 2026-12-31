@@ -1,6 +1,9 @@
 //! Words and numbers of the Render page.
 use crate::workspace::Tool;
-use pentimento_ipc::{RenderTool, SceneLightInfo, Solo, TracePhase, TraceProgress};
+use pentimento_ipc::{
+    MixedLight, QueuedJob, QueuedPhase, RenderTool, SceneLightInfo, Solo, TracePass, TracePhase,
+    TraceProgress,
+};
 
 pub const RENDER_TOOLS: [Tool<'static, RenderTool>; 5] = [
     Tool {
@@ -96,6 +99,29 @@ pub fn picture_edges(view: [f32; 2], picture: [u32; 2]) -> [f32; 2] {
     [view[0] / 2.0 - half, view[0] / 2.0 + half]
 }
 
+/// What the traced view can show.
+pub const PASSES: [(Option<TracePass>, &str); 7] = [
+    (None, "Picture"),
+    (Some(TracePass::Albedo), "Colors without light"),
+    (Some(TracePass::Normal), "Normals"),
+    (Some(TracePass::Depth), "Depth"),
+    (Some(TracePass::Direct), "Direct light"),
+    (Some(TracePass::Indirect), "Indirect light"),
+    (Some(TracePass::Noise), "Noise"),
+];
+
+/// The groups of the Light Mixer with their lights, in the order of the list of lights.
+pub fn mixed_groups(lights: &[MixedLight]) -> Vec<(Option<&str>, Vec<&MixedLight>)> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for light in lights {
+        groups
+            .entry(light.group.as_deref())
+            .or_default()
+            .push(light);
+    }
+    groups.into_iter().collect()
+}
+
 /// Choices of samples for the traced view.
 pub const SAMPLES: [u32; 7] = [16, 64, 256, 1024, 4096, 16_384, 65_536];
 
@@ -106,6 +132,24 @@ pub const COARSENESS: [(u32, &str); 4] = [
     (4, "Quarter resolution"),
     (8, "Eighth resolution"),
 ];
+
+/// What a job of the render queue is doing, in one line.
+pub fn queued(job: &QueuedJob, paused: bool) -> String {
+    match &job.phase {
+        QueuedPhase::Waiting => "Waits".into(),
+        QueuedPhase::Running { share, left, .. } => {
+            let share = format!("{:.0} %", share * 100.0);
+            match left {
+                _ if paused => format!("Paused at {share}"),
+                Some(left) => format!("{share}, about {} left", time(*left)),
+                None => share,
+            }
+        }
+        QueuedPhase::Done => "Finished".into(),
+        QueuedPhase::Failed => job.message.clone().unwrap_or_else(|| "Failed".into()),
+        QueuedPhase::Cancelled => "Cancelled".into(),
+    }
+}
 
 fn time(seconds: f32) -> String {
     let whole = seconds as u32;

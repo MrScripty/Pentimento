@@ -4,7 +4,7 @@ use crate::{
     NativeUiState,
     files::{FileOperation, FileOptions},
 };
-use pentimento_ipc::{ModelCommand, UiToBevy};
+use pentimento_ipc::{EditMode, ModelCommand, Renderer, UiToBevy};
 
 const NO_CHOOSER: &str = "This desktop offers no file chooser. Type the path instead.";
 
@@ -43,6 +43,10 @@ impl FileDialog {
                 Some(look) if operation == FileOperation::Render => FileOptions {
                     size: [look.render.width, look.render.height],
                     transparent: look.render.transparent,
+                    // Only the path tracer works beside the editor. The page that shows
+                    // the queue puts pictures into it.
+                    queue: (look.render.renderer == Renderer::PathTracer)
+                        .then_some(state.edit_mode == EditMode::Render),
                     ..FileOptions::default()
                 },
                 _ => FileOptions::default(),
@@ -83,6 +87,7 @@ impl FileDialog {
         sequence.range.frames = sequence.through_end();
         dialog.previous_clips = state.sequence_clips.as_ref().map(|(n, _)| *n);
         dialog.options.sequence = Some(sequence);
+        dialog.options.queue = Some(state.edit_mode == EditMode::Render);
         dialog.unasked = true;
         Some(dialog)
     }
@@ -199,7 +204,7 @@ impl FileDialog {
                 if self.path.trim() != self.path {
                     self.error =
                         Some("Choose a path without leading or trailing whitespace.".into());
-                } else if self.options.sequence.is_none() {
+                } else if self.options.sequence.is_none() && self.operation != FileOperation::Bake {
                     self.submit(state, choice.replace, send);
                 }
             }

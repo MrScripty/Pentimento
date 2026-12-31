@@ -268,3 +268,101 @@ fn views_are_saved_and_the_picture_gets_its_size() {
     let remove = look_asked(h.click("Remove Close"));
     assert_eq!(remove, LookCommand::RemoveCamera { id: 3 });
 }
+
+#[test]
+fn the_mixer_balances_lights_groups_and_surroundings() {
+    use pentimento_ipc::{LightGain, LightMix, MixedLight, MixerState, TracePass};
+    let mut h = open(Default::default());
+    let capture = RenderPageCommand::CaptureLights { samples: 64 };
+    assert_eq!(asked(h.click("Open the Light Mixer")), capture);
+    let pass = viewed(h.choose("Shown part: Picture", "Indirect light"));
+    assert_eq!(pass.pass, Some(TracePass::Indirect));
+
+    let mixer = |change: fn(&mut MixerState)| {
+        with(move |_, page| {
+            let light = |id, name: &str, group: Option<&str>| MixedLight {
+                id,
+                name: name.into(),
+                group: group.map(Into::into),
+            };
+            let mut mixer = MixerState {
+                ready: true,
+                lights: vec![light(4, "Key", None), light(5, "Rim", Some("Rims"))],
+                ..Default::default()
+            };
+            change(&mut mixer);
+            page.mixer = Some(mixer);
+        })
+    };
+    let mixed = |commands| match asked(commands) {
+        RenderPageCommand::SetMix(mix) => mix,
+        other => panic!("{other:?}"),
+    };
+    let mut h = mixer(|_| {});
+    let muted = LightGain {
+        enabled: false,
+        ..Default::default()
+    };
+    assert_eq!(mixed(h.click("Mute Key")).of_light(4), muted);
+    assert_eq!(mixed(h.click("Mute Rims")).of_group("Rims"), muted);
+    assert!(h.click("Key").is_empty(), "only opens its color");
+    let warm = mixed(h.click("Tint by temperature")).of_light(4);
+    assert_eq!(warm.temperature, Some(6500.0));
+    let close = asked(h.click("Close without applying"));
+    assert_eq!(close, RenderPageCommand::CloseMixer);
+
+    let mut h = mixer(|mixer| mixer.mix.surroundings = 0.5);
+    assert_eq!(
+        asked(h.click("Apply to the lights")),
+        RenderPageCommand::ApplyMix
+    );
+    assert_eq!(mixed(h.click("Reset the mix")), LightMix::default());
+
+    let mut h = mixer(|mixer| (mixer.ready, mixer.captured) = (false, 0.3));
+    assert_eq!(asked(h.click("Cancel")), RenderPageCommand::CloseMixer);
+}
+
+#[test]
+fn the_queue_shows_its_jobs_and_takes_pictures_and_light_maps() {
+    use pentimento_ipc::{
+        QueuedJob, QueuedKind, QueuedPhase, RenderQueueCommand, RenderQueueState,
+    };
+    let told = |commands: Vec<UiToBevy>| match &commands[..] {
+        [UiToBevy::RenderQueue(command)] => command.clone(),
+        other => panic!("{other:?}"),
+    };
+    let mut h = open(Default::default());
+    h.click("Bake light onto the selection\u{2026}");
+    assert!(h.click("2048").is_empty());
+    h.click("Cancel");
+    let job = |id, name: &str, phase| QueuedJob {
+        id,
+        kind: QueuedKind::Picture,
+        name: name.into(),
+        phase,
+        message: None,
+    };
+    let running = QueuedPhase::Running {
+        share: 0.5,
+        seconds: 9.0,
+        left: Some(9.0),
+    };
+    h.tell(BevyToUi::RenderQueueChanged(RenderQueueState {
+        paused: false,
+        jobs: vec![
+            job(1, "old.png", QueuedPhase::Done),
+            job(2, "new.png", running),
+        ],
+    }));
+    h.settle();
+    let taken = RenderQueueCommand::Remove { id: 2 };
+    assert_eq!(told(h.click("Give up new.png")), taken);
+    assert_eq!(
+        told(h.click("Pause the queue")),
+        RenderQueueCommand::Pause(true)
+    );
+    assert_eq!(
+        told(h.click("Clear finished jobs")),
+        RenderQueueCommand::Clear
+    );
+}

@@ -1,6 +1,7 @@
 //! File work: which operations there are, their words, and what is sent for them.
 use pentimento_ipc::{
-    FileUse, LookCommand, ModelCommand, PictureRequest, ProjectCommand, UiToBevy,
+    BakeCoordinates, BakeRequest, FileUse, LookCommand, ModelCommand, PictureRequest,
+    ProjectCommand, RenderQueueCommand, UiToBevy,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -14,6 +15,8 @@ pub enum FileOperation {
     Surroundings,
     Render,
     LightPicture,
+    /// Light on the selected objects as textures.
+    Bake,
 }
 
 pub struct FileWords {
@@ -56,6 +59,43 @@ impl SequenceOptions {
     }
 }
 
+/// Settings of a light map besides its path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BakeOptions {
+    pub size: u32,
+    pub samples: u32,
+    pub padding: u32,
+    pub coordinates: BakeCoordinates,
+    pub directional: bool,
+    pub openness: Option<f32>,
+}
+impl Default for BakeOptions {
+    fn default() -> Self {
+        Self {
+            size: 1024,
+            samples: 128,
+            padding: 4,
+            coordinates: BakeCoordinates::Own,
+            directional: false,
+            openness: None,
+        }
+    }
+}
+
+/// Where the texture coordinates of a light map come from: value, name and meaning.
+pub const BAKE_COORDINATES: [(BakeCoordinates, &str, &str); 2] = [
+    (
+        BakeCoordinates::Own,
+        "Their own",
+        "Each object gets a file for the texture coordinates that it has. They must not overlap.",
+    ),
+    (
+        BakeCoordinates::Shared,
+        "New, in one file",
+        "All objects share one texture without overlaps. Its coordinates are saved beside it as .json.",
+    ),
+];
+
 /// What the user chose in a dialog besides the path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileOptions {
@@ -67,6 +107,9 @@ pub struct FileOptions {
     pub size: [u32; 2],
     pub transparent: bool,
     pub sequence: Option<SequenceOptions>,
+    /// Make the picture in the render queue. None where it cannot be.
+    pub queue: Option<bool>,
+    pub bake: BakeOptions,
     /// The light that a picture is chosen for.
     pub light: u32,
 }
@@ -79,6 +122,8 @@ impl Default for FileOptions {
             size: [1920, 1080],
             transparent: false,
             sequence: None,
+            queue: None,
+            bake: BakeOptions::default(),
             light: 0,
         }
     }
@@ -128,7 +173,7 @@ impl DisplacedObjects {
 }
 
 impl FileOperation {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::New,
         Self::Save,
         Self::Open,
@@ -138,6 +183,7 @@ impl FileOperation {
         Self::Surroundings,
         Self::Render,
         Self::LightPicture,
+        Self::Bake,
     ];
 
     /// The name that the renderer gives its receipt.
@@ -152,6 +198,8 @@ impl FileOperation {
             Self::Surroundings => "Surroundings",
             Self::Render => "Render",
             Self::LightPicture => "LightPicture",
+            // Painted height has a receipt called "Bake".
+            Self::Bake => "BakeLight",
         }
     }
     pub fn named(name: &str) -> Option<Self> {
@@ -214,6 +262,12 @@ impl FileOperation {
                 "/home/me/leaves.png",
                 "The light shines through the picture, like a slide in a projector. It is a .png, .jpg, .webp, .tga or .bmp file and becomes part of the project.",
             ),
+            Self::Bake => words(
+                "Bake light",
+                "Add to the queue",
+                "/home/me/light.exr",
+                "Save the light on the selected objects as textures for games. They hold light without the color of the surface. Several objects add their names to the file.",
+            ),
             Self::Render => words(
                 "Save picture",
                 "Save",
@@ -235,6 +289,7 @@ impl FileOperation {
             Self::Surroundings => Some(FileUse::OpenPanorama),
             Self::Render => Some(FileUse::SavePicture),
             Self::LightPicture => Some(FileUse::OpenLightPicture),
+            Self::Bake => Some(FileUse::SaveLightMap),
         }
     }
 
@@ -272,32 +327,63 @@ impl FileOperation {
                 path,
             }),
             Self::Render => match &options.sequence {
-                Some(sequence) => UiToBevy::RenderSequence(pentimento_ipc::SequenceRequest {
-                    expected_generation: generation.into(),
-                    object: sequence.object.clone(),
-                    clip: sequence.clip.clone(),
-                    additional: crate::timeline::targets(&sequence.additional),
-                    range: sequence.range,
-                    path,
-                    profile: pentimento_ipc::RenderProfile {
-                        renderer: pentimento_ipc::Renderer::PathTracer,
+                Some(sequence) => {
+                    let request = pentimento_ipc::SequenceRequest {
+                        expected_generation: generation.into(),
+                        object: sequence.object.clone(),
+                        clip: sequence.clip.clone(),
+                        additional: crate::timeline::targets(&sequence.additional),
+                        range: sequence.range,
+                        path,
+                        profile: pentimento_ipc::RenderProfile {
+                            renderer: pentimento_ipc::Renderer::PathTracer,
+                            width: options.size[0],
+                            height: options.size[1],
+                            transparent: options.transparent,
+                            samples: sequence.samples,
+                            bounces: sequence.bounces,
+                            seed: sequence.seed,
+                            denoise: sequence.denoise,
+                        },
+                    };
+                    match options.queue {
+                        Some(true) => {
+                            UiToBevy::RenderQueue(RenderQueueCommand::AddAnimation(request))
+                        }
+                        _ => UiToBevy::RenderSequence(request),
+                    }
+                }
+                None => {
+                    let request = PictureRequest {
+                        path,
                         width: options.size[0],
                         height: options.size[1],
                         transparent: options.transparent,
-                        samples: sequence.samples,
-                        bounces: sequence.bounces,
-                        seed: sequence.seed,
-                        denoise: sequence.denoise,
-                    },
-                }),
-                None => UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest {
-                    path,
-                    width: options.size[0],
-                    height: options.size[1],
-                    transparent: options.transparent,
-                    replace,
-                })),
+                        replace,
+                    };
+                    match options.queue {
+                        Some(true) => {
+                            UiToBevy::RenderQueue(RenderQueueCommand::AddPicture(request))
+                        }
+                        _ => UiToBevy::LookCommand(LookCommand::SavePicture(request)),
+                    }
+                }
             },
+            Self::Bake => {
+                let bake = options.bake;
+                UiToBevy::RenderQueue(RenderQueueCommand::AddBake(BakeRequest {
+                    path,
+                    size: bake.size,
+                    samples: bake.samples,
+                    padding: bake.padding,
+                    coordinates: bake.coordinates,
+                    directional: bake.directional,
+                    openness: bake.openness,
+                    // The chooser only asked about this name, not about those of
+                    // several objects.
+                    replace: options.replace,
+                }))
+            }
         }
     }
 }
@@ -329,6 +415,25 @@ mod tests {
                 UiToBevy::LookCommand(LookCommand::SavePicture(PictureRequest { replace, width: 1920, .. })) if replace == agreed
             ));
         }
+    }
+
+    #[test]
+    fn pictures_and_animations_go_to_the_queue_if_asked() {
+        let options = FileOptions {
+            queue: Some(true),
+            ..FileOptions::default()
+        };
+        let send = |operation: FileOperation| operation.command("/tmp/a", "7", &options, true);
+        assert!(matches!(
+            send(FileOperation::Render),
+            UiToBevy::RenderQueue(RenderQueueCommand::AddPicture(request)) if request.replace
+        ));
+        // The chooser asked about one name, and there may be several files.
+        assert!(matches!(
+            send(FileOperation::Bake),
+            UiToBevy::RenderQueue(RenderQueueCommand::AddBake(request))
+                if !request.replace && request.validate().is_ok()
+        ));
     }
 
     #[test]

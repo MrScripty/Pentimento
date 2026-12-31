@@ -10,7 +10,8 @@ use crate::{
     widgets::hint,
 };
 use pentimento_ipc::{
-    EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, RenderPageCommand, UiToBevy,
+    EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, RenderPageCommand,
+    RenderQueueCommand, UiToBevy,
 };
 
 use pentimento_frontend_core::workspace::{
@@ -338,6 +339,7 @@ impl EguiUiRuntime {
             asks.height(PaintedHeightCommand::GetState);
             if snapshot.edit_mode == EditMode::Render {
                 asks.send(UiToBevy::RenderPage(RenderPageCommand::GetState));
+                asks.send(UiToBevy::RenderQueue(RenderQueueCommand::GetState));
             }
         }
         self.sync_from_snapshot(ctx, snapshot);

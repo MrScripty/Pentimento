@@ -7,6 +7,8 @@ Parts of the Render page that no other page has. `render.rs` beside this folder 
 | File/Folder | Description |
 |-------------|-------------|
 | `cameras.rs` | The list of views that the project keeps. |
+| `mixer.rs` | The Light Mixer: strength and tint of each light and group. |
+| `queue.rs` | Jobs of the render queue, and baking light. |
 | `snapshots.rs` | Kept pictures of the traced view, and the divider for comparing them. |
 
 ## Problem

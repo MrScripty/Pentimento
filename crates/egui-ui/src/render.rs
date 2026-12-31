@@ -16,7 +16,7 @@ use crate::{
 use pentimento_frontend_core::{
     files::FileOperation,
     numbers::Range,
-    render::{COARSENESS, PICTURE_SIZES, RENDER_TOOLS, SAMPLES, picture_edges, progress},
+    render::{COARSENESS, PASSES, PICTURE_SIZES, RENDER_TOOLS, SAMPLES, picture_edges, progress},
 };
 use pentimento_ipc::{
     EditMode, LookCommand, LookState, RenderPageCommand, RenderPageState, Renderer, TraceDevice,
@@ -24,6 +24,8 @@ use pentimento_ipc::{
 };
 
 mod cameras;
+mod mixer;
+mod queue;
 mod snapshots;
 
 /// What was chosen on this page without changing the scene.
@@ -32,6 +34,7 @@ pub(crate) struct Page {
     /// Show which part of the view a saved picture has.
     frame: bool,
     cameras: cameras::Cameras,
+    mixer: mixer::Mixer,
     snapshots: snapshots::Snapshots,
 }
 
@@ -129,6 +132,13 @@ pub(crate) fn options(
             .hint("Fewer pixels clear up sooner.")
             .show(ui, Some(now.coarseness), &sizes);
         next.coarseness = size.unwrap_or(next.coarseness);
+        if page.mixer.is_none() {
+            let passes = PASSES.map(|(pass, label)| Entry::new(pass, label));
+            let pass = Dropdown::new("Shown part")
+                .hint("One part of the picture for itself, without tracing anew")
+                .show(ui, Some(now.pass), &passes);
+            next.pass = pass.unwrap_or(next.pass);
+        }
         if now.region.is_some() && ui.button("Trace everything").clicked() {
             next.region = None;
         }
@@ -137,7 +147,14 @@ pub(crate) fn options(
         set(asks, next);
     }
     spring(ui, "end", |ui| {
-        hint(ui, progress(&page.progress, now.samples));
+        // The mixer shows a view with samples of its own.
+        let ready = page.mixer.as_ref().is_some_and(|mixer| mixer.ready);
+        let samples = if ready {
+            page.progress.samples
+        } else {
+            now.samples
+        };
+        hint(ui, progress(&page.progress, samples));
         let [undo, redo] = toolbar::history(state);
         if let Some(step) = history(ui, undo, redo) {
             toolbar::step(state, step, asks);
@@ -160,9 +177,11 @@ pub(crate) fn dock(
         return;
     };
     if let Some(page) = page {
+        mixer::show(ui, page, &mut runtime.render.mixer, asks);
         snapshots::show(ui, page, &mut runtime.render.snapshots, asks);
     }
     picture(ui, state, look, runtime, asks);
+    queue::show(ui, state, runtime, asks);
     cameras::show(ui, look, &mut runtime.render.cameras, asks);
     lights::show(ui, state, look, runtime, asks);
     surroundings::show(ui, state, look, runtime, asks);
