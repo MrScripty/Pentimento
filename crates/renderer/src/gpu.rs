@@ -1,5 +1,5 @@
-//! Native compute for the hybrid integrator and the resident Lambertian
-//! integrator. Both reuse the same prepared geometry and WGSL traversal.
+//! Native compute for the hybrid integrator and resident GPU
+//! integrators. Both reuse the same prepared geometry and WGSL traversal.
 use super::{Geometry, Studio, Vec3};
 use bytemuck::{Pod, Zeroable};
 use painting::SurfacePoint;
@@ -43,7 +43,7 @@ pub(super) struct Intersector {
     queue: Queue,
     pipeline: ComputePipeline,
     denoiser: Option<ComputePipeline>,
-    resident: Option<resident::Diffuse>,
+    resident: Option<resident::Transport>,
     nodes: Buffer,
     triangles: Buffer,
     group: BindGroup,

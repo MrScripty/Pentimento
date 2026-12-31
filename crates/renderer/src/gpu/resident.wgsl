@@ -1,5 +1,7 @@
 // One invocation owns one pixel. A batch adds complete camera paths to the
 // same working-space sum, including any previous batches for the pixel.
+override GGX: bool = false;
+
 struct BaseMap {
     texels: u32,
     coordinates: u32,
@@ -14,6 +16,9 @@ struct Pigment {
     color: vec3f,
     first_face: u32,
     image: BaseMap,
+    f0: vec3f,
+    roughness: f32,
+    metallic: f32,
 }
 
 struct Normals {
@@ -134,7 +139,7 @@ fn hemisphere(n: vec3f, sample: vec2f) -> vec3f {
     return normalize(tangent * p.x + cross(n, tangent) * p.y + n * sqrt(1.0 - sample.y));
 }
 
-fn illumination(origin: vec3f, n: vec3f, face: vec3f) -> vec3f {
+fn illumination(origin: vec3f, n: vec3f, face: vec3f, g: Gloss) -> vec3f {
     var irradiance = vec3f(0);
     for (var i = 0u; i < camera.light_count; i++) {
         let lamp = lamps[i];
@@ -154,7 +159,11 @@ fn illumination(origin: vec3f, n: vec3f, face: vec3f) -> vec3f {
         if lamp.shadows != 0u && closest_hit(Ray(origin, 0u, incoming, limit)).object != MISS {
             continue;
         }
-        irradiance += energy * angle;
+        if GGX {
+            irradiance += energy * reflection(g,incoming,true).xyz;
+        } else {
+            irradiance += energy * angle;
+        }
     }
     return irradiance;
 }
@@ -186,25 +195,39 @@ fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
             albedo *= sample_base(pigment.image, tri.face, w);
         }
         albedo = clamp(albedo, vec3f(0), vec3f(1));
+        var g: Gloss;
+        if GGX {
+            g = gloss(n,-ray.direction,albedo,pigment);
+            if g.nv <= 0.0 { break; }
+        }
         if camera.filter_enabled != 0u && depth == 0u {
-            (*moments).color_hits += vec4f(albedo, 1.0);
+            var guide_color = albedo;
+            if GGX { guide_color = guide(g); }
+            (*moments).color_hits += vec4f(guide_color, 1.0);
             (*moments).normal_depth += vec4f(n, distance(ray.origin, hit.position));
         }
         // Project barycentric reconstruction error along the geometric
         // normal, matching the host offset even far from the world origin.
         let scale = abs(tri.a)*w.x + abs(tri.b)*w.y + abs(tri.c)*w.z;
         let origin = hit.position + face * max(4.768371582e-7 * dot(abs(face), scale), 1e-7);
-        weight *= albedo;
-        if all(weight == vec3f(0)) { break; }
-        radiance += (weight / PI) * illumination(origin, n, face);
-
-        // With cosine sampling, the Lambertian BRDF times cosine divided
-        // by the density is exactly the albedo already applied above.
-        let next = hemisphere(n, pair(&state));
+        var next: vec3f;
+        if GGX {
+            radiance += weight * illumination(origin, n, face, g);
+            next = sample_gloss(g, &state);
+            let response = reflection(g, next, false);
+            if response.w <= 0.0 { break; }
+            weight *= response.xyz / response.w;
+        } else {
+            // Lambertian BRDF times cosine divided by density is albedo.
+            weight *= albedo;
+            if all(weight == vec3f(0)) { break; }
+            radiance += (weight / PI) * illumination(origin, n, face, g);
+            next = hemisphere(n, pair(&state));
+        }
         if dot(next, face) <= 0.0 { break; }
         ray = Ray(origin, 0u, next, FAR);
         if depth == camera.bounces {
-            // Last diffuse vertex still receives direct sky lighting. All
+            // Last surface vertex still receives direct sky lighting. All
             // earlier vertices receive sky only through continuation misses.
             if any(camera.sky != vec3f(0)) && closest_hit(ray).object == MISS {
                 radiance += weight * camera.sky;

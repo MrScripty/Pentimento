@@ -971,3 +971,28 @@ fn resident_worker_matches_the_lambertian_integral() {
         assert!((actual - expected).abs() < 1e-5, "{result}");
     }
 }
+
+#[test]
+#[ignore = "requires physical GPU"]
+#[cfg(feature = "gpu")]
+fn resident_worker_ggx_matches_normal_incidence() {
+    let mut session = Session::default();
+    let scene = json!({"meshes":[{"id":7,"positions":[[-5,-5,0],[5,-5,0],[0,5,0]],"indices":[0,1,2]}],
+        "materials":[{"base_color":[0,0,0,1],"roughness":1,"dielectric_f0":[1,0.5,0.25]}]});
+    let lights = json!({"environment":[0,0,0],"sources":[{"kind":"directional","direction":[0,0,1],"color":[1,1,1],"intensity":std::f32::consts::PI}]});
+    let loaded = call(
+        &mut session,
+        json!({"op":"load","scene":scene,"lights":lights,"working_space":"rec709"}),
+    );
+    assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
+    let result = call(
+        &mut session,
+        json!({"op":"render_ggx_gpu","size":[1,1],"samples":16,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"vertical_fov":1,"bounces":0}}}),
+    );
+    for (i, expected) in [0.25, 0.125, 0.0625, 1.0].into_iter().enumerate() {
+        let actual = result["result"]["mean_rgba"][i]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{result}"));
+        assert!((actual - expected).abs() < 1e-4, "{result}");
+    }
+}

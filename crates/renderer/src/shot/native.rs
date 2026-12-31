@@ -160,19 +160,43 @@ impl Renderer {
         options: &Job,
         progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Option<Frame>, String> {
+        self.render_resident(options, progress, false)
+    }
+
+    /// Trace opaque diffuse and isotropic GGX surfaces on the GPU. Unsupported
+    /// material features and lighting are rejected before dispatch.
+    pub fn render_ggx_gpu(
+        &mut self,
+        options: &Job,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        self.render_resident(options, progress, true)
+    }
+
+    fn render_resident(
+        &mut self,
+        options: &Job,
+        progress: impl FnMut(usize, usize) -> bool,
+        ggx: bool,
+    ) -> Result<Option<Frame>, String> {
         if options.device != RenderDevice::Gpu {
-            return Err("Resident Lambertian tracing requires device gpu".into());
+            return Err("Resident tracing requires device gpu".into());
         }
         #[cfg(not(feature = "gpu"))]
         {
-            let _ = progress;
+            let _ = (progress, ggx);
             Err("GPU support is disabled in this build".into())
         }
         #[cfg(feature = "gpu")]
         {
             let mut progress = progress;
             let lights = self.diffuse_lights.as_ref().map_err(|e| e.to_string())?;
-            gpu::resident::validate(&self.studio, options)?;
+            let model = if ggx {
+                gpu::resident::Model::Ggx
+            } else {
+                gpu::resident::Model::Lambertian
+            };
+            gpu::resident::validate(&self.studio, options, model)?;
             let mut film = Film::new(options.settings.clone(), options.view, options.output_space)?;
             if !progress(0, film.height()) {
                 return Ok(None);
@@ -183,6 +207,7 @@ impl Renderer {
             let device = self.device.as_mut().ok_or("GPU initialization failed")?;
             let lens = &film.lens;
             let camera = gpu::resident::Camera {
+                model,
                 eye: lens.eye,
                 forward: lens.forward,
                 right: lens.right,
@@ -193,13 +218,13 @@ impl Renderer {
             };
             let size = [film.settings.width, film.settings.height];
             let report = RenderReport {
-                device: format!("GPU (resident Lambertian) {}", device.name()),
+                device: format!("GPU (resident {}) {}", model.label(), device.name()),
                 working_space: self.studio.working_space,
                 output_space: options.output_space,
                 size,
                 paths: film.pixels.len() as u64 * u64::from(film.settings.samples),
             };
-            match device.diffuse(
+            match device.resident_frame(
                 &self.studio,
                 lights,
                 options,

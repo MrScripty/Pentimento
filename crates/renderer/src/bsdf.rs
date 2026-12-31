@@ -3,6 +3,8 @@
 //! one term of the BSDF, so its weight uses that term's own density.
 use super::{Hit, PI, Random, TAU, Vec2, Vec3};
 mod lobes;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub(crate) use lobes::gpu_ggx_energy;
 
 const COAT_F0: Vec3 = Vec3::splat(0.04);
 const SHARP_LIMIT: f32 = 0.2;

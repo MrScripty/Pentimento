@@ -22,7 +22,12 @@ pub(super) struct Maps {
 }
 
 impl Maps {
-    pub(super) fn new(studio: &Studio, limits: &Limits, scene_bytes: u64) -> Result<Self, String> {
+    pub(super) fn new(
+        studio: &Studio,
+        limits: &Limits,
+        scene_bytes: u64,
+        model: Model,
+    ) -> Result<Self, String> {
         let count = studio.textures.len();
         let directory = count
             .checked_mul(size_of::<Option<u32>>())
@@ -31,7 +36,8 @@ impl Maps {
         let mut first = Vec::new();
         first.try_reserve_exact(count).map_err(|e| e.to_string())?;
         first.resize(count, None);
-        let mut slots = 0usize;
+        let energy = (model == Model::Ggx).then(crate::bsdf::gpu_ggx_energy);
+        let mut slots = energy.as_ref().map_or(0, |table| table.len());
         for object in &studio.objects {
             let Some(index) = studio.materials[object.material].base_texture else {
                 continue;
@@ -58,10 +64,11 @@ impl Maps {
         first.fill(None);
         let total = bytes::<[f32; 4]>(slots, limits)? + scene_bytes;
         painting::memory::room_for(3 * total).map_err(|e| e.to_string())?;
-        Ok(Self {
-            first,
-            data: pack(slots)?,
-        })
+        let mut data = pack(slots)?;
+        if let Some(table) = energy {
+            data.extend_from_slice(&table);
+        }
+        Ok(Self { first, data })
     }
 
     pub(super) fn bind(&mut self, studio: &Studio, object: &Geometry) -> Result<Map, String> {

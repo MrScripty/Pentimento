@@ -32,10 +32,10 @@ For repeated shots, replace the output filename with `--serve`. Each request can
 
 * **CPU** is the default and works without a graphics adapter. Rendering uses Rayon across pixels. The editor, browser and existing agent commands also use the shared CPU integrator.
 * **GPU (hybrid)** is the path selected by `--device gpu` and `Renderer::render` with `RenderDevice::Gpu`. It uses wgpu compute to intersect batches of up to 65,536 camera, continuation and analytic shadow rays with the triangle hierarchy. Material evaluation, light sampling, further transparent layers, visibility to mesh lights and the environment, and file encoding run on CPU. Synchronization and readback can outweigh traversal savings, particularly with many lights or small batches.
-* **GPU (resident Lambertian)** is an explicit option for simple diffuse scenes in the Rust crate and worker. The GPU generates camera samples, traces all bounces and shadows, evaluates lighting, samples the cosine hemisphere, accumulates the film and optionally denoises it. The host prepares geometry, schedules cancellable batches, reads back the final film once, converts output primaries and encodes files.
+* **GPU (resident Lambertian)** and **GPU (resident GGX)** are explicit options for diffuse and glossy scenes. The GPU generates camera samples, traces all bounces and shadows, evaluates lighting, samples surface scattering, accumulates the film and optionally denoises it. The host prepares geometry, schedules cancellable batches, reads back the final film once, converts output primaries and encodes files.
 * The command prefers a discrete adapter. Set `WGPU_ADAPTER_NAME` to a case-insensitive part of the device name to select another discrete or integrated adapter. Missing hardware, unsupported buffer sizes and device failures return errors. Software adapters are excluded. The scene must fit the device's storage buffer limits.
 
-Both GPU modes run the three full-frame scales of `Job.denoise` on the tracing device. Hybrid jobs prepare the guides on CPU and restore the original alpha after filtering. Resident jobs compute the guides and restore alpha on GPU. The saved camera's incremental filter remains a separate CPU operation.
+All GPU modes run the three full-frame scales of `Job.denoise` on the tracing device. Hybrid jobs prepare the guides on CPU and restore the original alpha after filtering. Resident jobs compute the guides and restore alpha on GPU. The saved camera's incremental filter remains a separate CPU operation.
 
 ### Resident diffuse scenes
 
@@ -47,6 +47,12 @@ Call `Renderer::render_diffuse_gpu` with `Job.device = RenderDevice::Gpu`, or se
 * Use fixed sampling, at most 16 bounces and a pinhole or thin-lens camera. Transparent backgrounds are supported. Disable extra passes and `settings.denoise`. To use the native GPU filter set the top-level `denoise` flag.
 * In addition to the triangle hierarchy, allow one storage binding of 48 bytes per triangle for normals and another of 16 bytes per pixel for the film. Filtering needs an additional binding of 48 bytes per pixel for statistics, plus separate 16-byte-per-pixel filter planes and readback. For example, a device limited to 128 MiB per binding can fit 1920 × 1080 statistics, while 3840 × 2160 statistics exceed that limit. These binding checks are separate from total memory availability.
 * Resident tracing requires eight storage buffers per shader stage. The texture binding combines 16 bytes per referenced texel with 32 bytes per textured triangle. Meshes using the same texture index share one copy. Each texture dimension is limited to 8,388,608 texels for floating-point addressing.
+
+### Resident GGX surfaces
+
+For glossy dielectrics or metals, call `Renderer::render_ggx_gpu` with `Job.device = RenderDevice::Gpu`. The same resident limits apply, with support for nonzero `dielectric_f0`, `body.reflections`, `metallic` and isotropic `roughness`. For example, use `{"base_color":[0.8,0.52,0.25,1],"metallic":1,"roughness":0.32}` for a rough, warm-toned metal. The optional base texture modulates the metal's reflection color. The renderer rejects transmission, coats, sheen, subsurface effects and other unsupported inputs.
+
+The GPU uses visible GGX normal sampling and cosine sampling, weighted by their combined probability density. It evaluates Schlick Fresnel, height-correlated Smith masking and the CPU renderer's multiple-scattering compensation. The texture binding includes an additional 16 KiB table shared with the CPU model. Switching between the two resident integrators retains the triangle hierarchy and rebuilds the material buffers and specialized pipeline.
 
 ## Sampling a shot
 

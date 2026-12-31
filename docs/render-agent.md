@@ -227,7 +227,7 @@ Each MaterialX binding in `load` and `set_materials` accepts optional `propertie
 
 ## GPU-resident rendering
 
-For supported Lambertian scenes send `render_diffuse_gpu` with the same format, size, sample and seed fields as `render`. Omit the job to request GPU with the session defaults. An explicit job requires `"device":"gpu"`. Unsupported features, disabled GPU builds and missing adapters fail the command. See [device requirements and example](renderer.md#resident-diffuse-scenes). The general `render` command keeps its CPU and hybrid modes.
+For supported Lambertian scenes send `render_diffuse_gpu`. For [opaque isotropic GGX surfaces](renderer.md#resident-ggx-surfaces) use `render_ggx_gpu`. Both operate with the same format, size, sample and seed fields as `render`. Omit the job to request GPU with the session defaults. An explicit job requires `"device":"gpu"`. Unsupported features, disabled GPU builds and missing adapters fail the command. See [device requirements and example](renderer.md#resident-diffuse-scenes). The general `render` command keeps its CPU and hybrid modes.
 
 ## Scattering controls on retained frames
 

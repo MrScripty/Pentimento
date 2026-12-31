@@ -1,4 +1,4 @@
-//! Explicit GPU Lambertian transport. Scene buffers live on the same
+//! Explicit resident GPU transport. Scene buffers live on the same
 //! hardware device as the BVH. The host schedules bounded batches and
 //! converts the final film to the requested output gamut in one readback.
 use super::*;
@@ -8,6 +8,21 @@ use glam::Vec4;
 mod maps;
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Model {
+    Lambertian,
+    Ggx,
+}
+
+impl Model {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Lambertian => "Lambertian",
+            Self::Ggx => "GGX",
+        }
+    }
+}
 
 const TILE: u32 = 8;
 const MAX_LIGHTS: usize = 32;
@@ -21,22 +36,25 @@ const RAY_BUDGET: u32 = 4 * 1024 * 1024;
 pub(crate) fn lights(source: &(impl Lighting + 'static)) -> Result<Lights, &'static str> {
     let lights = (source as &dyn std::any::Any)
         .downcast_ref::<Lights>()
-        .ok_or("Resident Lambertian tracing requires built-in Lights")?;
+        .ok_or("Resident GPU tracing requires built-in Lights")?;
     if lights.sources.len() > MAX_LIGHTS {
-        return Err("Resident Lambertian tracing supports at most 32 lights");
+        return Err("Resident GPU tracing supports at most 32 lights");
     }
     Ok(lights.clone())
 }
 
-pub(crate) fn validate(studio: &Studio, options: &Job) -> Result<(), String> {
+pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(), String> {
     if options.settings.bounces > MAX_BOUNCES {
-        return Err("Resident Lambertian tracing supports at most 16 bounces".into());
+        return Err(format!(
+            "Resident {} tracing supports at most 16 bounces",
+            model.label()
+        ));
     }
     if options.noise_threshold.is_some() || options.passes || options.settings.denoise {
-        return Err(
-            "Resident Lambertian tracing requires fixed sampling without saved denoising or extra passes"
-                .into(),
-        );
+        return Err(format!(
+            "Resident {} tracing requires fixed sampling without saved denoising or extra passes",
+            model.label()
+        ));
     }
     for object in &studio.objects {
         let m = &studio.materials[object.material];
@@ -62,10 +80,9 @@ pub(crate) fn validate(studio: &Studio, options: &Job) -> Result<(), String> {
             || m.body.reach_texture.is_some()
             || m.unlit
             || !matches!(m.alpha_mode, AlphaMode::Opaque)
-            || m.dielectric_f0 != [0.; 3]
+            || (model == Model::Lambertian && (m.dielectric_f0 != [0.; 3] || m.metallic != 0.))
             || m.emission != [0.; 3]
             || [
-                m.metallic,
                 m.transmission,
                 m.coat,
                 m.finish_coat,
@@ -78,6 +95,12 @@ pub(crate) fn validate(studio: &Studio, options: &Job) -> Result<(), String> {
             .into_iter()
             .any(|v| v != 0.)
         {
+            if model == Model::Ggx {
+                return Err(format!(
+                    "Object {} requires opaque GGX with no emission, transmission, coat, sheen, subsurface, vertex colors, MaterialX or maps other than base color",
+                    object.id
+                ));
+            }
             return Err(format!(
                 "Object {} requires an opaque Lambertian material with dielectric_f0 [0,0,0], no emission, vertex colors, MaterialX or maps other than base color",
                 object.id
@@ -88,6 +111,7 @@ pub(crate) fn validate(studio: &Studio, options: &Job) -> Result<(), String> {
 }
 
 pub(crate) struct Camera {
+    pub model: Model,
     pub eye: Vec3,
     pub forward: Vec3,
     pub right: Vec3,
@@ -128,6 +152,10 @@ struct Pigment {
     color: [f32; 3],
     first_face: u32,
     map: maps::Map,
+    f0: [f32; 3],
+    roughness: f32,
+    metallic: f32,
+    padding: [u32; 3],
 }
 
 #[repr(C)]
@@ -141,7 +169,8 @@ struct Lamp {
 
 type Normals = [[f32; 4]; 3];
 
-pub(super) struct Diffuse {
+pub(super) struct Transport {
+    model: Model,
     pipeline: ComputePipeline,
     pigments: Buffer,
     normals: Buffer,
@@ -177,8 +206,13 @@ fn pack<T: Pod>(count: usize) -> Result<Vec<T>, String> {
     Ok(v)
 }
 
-impl Diffuse {
-    fn new(gpu: &Intersector, studio: &Studio, lights: &Lights) -> Result<Self, String> {
+impl Transport {
+    fn new(
+        gpu: &Intersector,
+        studio: &Studio,
+        lights: &Lights,
+        model: Model,
+    ) -> Result<Self, String> {
         let device = &gpu.device;
         let limits = device.limits();
         if limits.max_storage_buffers_per_shader_stage < 8
@@ -187,7 +221,7 @@ impl Diffuse {
             || limits.max_uniform_buffer_binding_size < size_of::<Params>() as u64
             || limits.max_compute_workgroup_size_y < TILE
         {
-            return Err("GPU does not support resident Lambertian bindings or workgroups".into());
+            return Err("GPU does not support resident GPU bindings or workgroups".into());
         }
         let count = studio
             .objects
@@ -197,18 +231,27 @@ impl Diffuse {
         let total = bytes::<Normals>(count, &limits)?
             + bytes::<Pigment>(studio.objects.len(), &limits)?
             + bytes::<Lamp>(lights.sources.len(), &limits)?;
-        let mut maps = maps::Maps::new(studio, &limits, total)?;
+        let mut maps = maps::Maps::new(studio, &limits, total, model)?;
         let to_working = studio.working_space.from_rec709();
         let mut pigments = pack(studio.objects.len())?;
         let mut normals = pack::<Normals>(count)?;
         for object in &studio.objects {
-            let [r, g, b, _] = studio.materials[object.material].base_color;
+            let material = &studio.materials[object.material];
+            let f0 = (to_working
+                * Vec3::from(material.dielectric_f0)
+                * material.body.reflections.powi(2))
+            .clamp(Vec3::ZERO, Vec3::ONE);
+            let [r, g, b, _] = material.base_color;
             let color = to_working * Vec3::new(r, g, b);
             if !color.is_finite() {
                 return Err("Non-finite GPU reflectance".into());
             }
             pigments.push(Pigment {
                 color: color.to_array(),
+                f0: f0.to_array(),
+                roughness: material.roughness,
+                metallic: material.metallic,
+                padding: [0; 3],
                 map: maps.bind(studio, object)?,
                 first_face: normals.len() as u32,
             });
@@ -261,21 +304,25 @@ impl Diffuse {
 
         let pipeline = checked(device, || {
             let module = device.create_shader_module(ShaderModuleDescriptor {
-                label: Some("Resident Lambertian transport"),
+                label: Some("Resident path transport"),
                 source: ShaderSource::Wgsl(
                     concat!(
                         include_str!("intersect.wgsl"),
-                        include_str!("resident.wgsl")
+                        include_str!("resident.wgsl"),
+                        include_str!("resident/ggx.wgsl")
                     )
                     .into(),
                 ),
             });
             Ok(device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("Resident Lambertian transport"),
+                label: Some("Resident path transport"),
                 layout: None,
                 module: &module,
                 entry_point: Some("integrate"),
-                compilation_options: Default::default(),
+                compilation_options: PipelineCompilationOptions {
+                    constants: &[("GGX", f64::from(model == Model::Ggx))],
+                    ..Default::default()
+                },
                 cache: None,
             }))
         })?;
@@ -302,13 +349,14 @@ impl Diffuse {
             }))
         })?;
         Ok(Self {
+            model,
             pipeline,
             params,
-            pigments: storage("Diffuse colors", bytemuck::cast_slice(&pigments))?,
-            normals: storage("Diffuse shading normals", bytemuck::cast_slice(&normals))?,
+            pigments: storage("Surface pigments", bytemuck::cast_slice(&pigments))?,
+            normals: storage("Shading normals", bytemuck::cast_slice(&normals))?,
             lamps: storage("Analytic lights", bytemuck::cast_slice(&lamps))?,
             maps: storage(
-                "Diffuse texture pixels and UVs",
+                "Surface textures, UVs and GGX coefficients",
                 bytemuck::cast_slice(&maps.data),
             )?,
         })
@@ -316,7 +364,7 @@ impl Diffuse {
 }
 
 impl Intersector {
-    pub(crate) fn diffuse(
+    pub(crate) fn resident_frame(
         &mut self,
         studio: &Studio,
         lights: &Lights,
@@ -340,8 +388,13 @@ impl Intersector {
         } else {
             16
         };
-        if self.resident.is_none() {
-            self.resident = Some(Diffuse::new(self, studio, lights)?);
+        if self
+            .resident
+            .as_ref()
+            .is_none_or(|scene| scene.model != camera.model)
+        {
+            self.resident = None;
+            self.resident = Some(Transport::new(self, studio, lights, camera.model)?);
         }
         let shader = self
             .resident
@@ -367,7 +420,7 @@ impl Intersector {
         })?;
         let group = checked(device, || {
             Ok(device.create_bind_group(&BindGroupDescriptor {
-                label: Some("Lambertian scene, camera and film"),
+                label: Some("Resident scene, camera and film"),
                 layout: &shader.pipeline.get_bind_group_layout(0),
                 entries: &[
                     binding(0, &self.nodes),

@@ -1,3 +1,4 @@
+mod gloss;
 use super::*;
 use crate::{ColorSpace, Frame, Material, Mesh, RenderDevice, RenderSettings, Renderer, Scene};
 
@@ -52,7 +53,7 @@ fn unsupported_inputs_are_rejected_before_device_access() {
     };
     assert_eq!(
         fail(&mut renderer, &Job::default()),
-        "Resident Lambertian tracing requires device gpu"
+        "Resident tracing requires device gpu"
     );
     let mut shot = job();
     shot.settings.bounces = 17;
@@ -276,14 +277,14 @@ fn maps_require_uvs_and_charge_shared_pixels_only_once() {
         max_storage_buffer_binding_size: 8 * 16,
         ..Default::default()
     };
-    let mut maps = maps::Maps::new(&studio, &limits, 0).unwrap();
+    let mut maps = maps::Maps::new(&studio, &limits, 0, Model::Lambertian).unwrap();
     for mesh in &studio.objects {
         maps.bind(&studio, mesh).unwrap();
     }
     // Four shared texels, two UV vectors per face.
     assert_eq!(maps.data.len(), 8);
     limits.max_storage_buffer_binding_size -= 1;
-    assert!(maps::Maps::new(&studio, &limits, 0).is_err());
+    assert!(maps::Maps::new(&studio, &limits, 0, Model::Lambertian).is_err());
 }
 
 #[test]
