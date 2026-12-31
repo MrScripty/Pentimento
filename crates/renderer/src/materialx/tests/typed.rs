@@ -272,3 +272,146 @@ fn frame_is_an_independent_application_property() {
     assert_eq!(sample(&explicit, 0.25).emission, Vec3::splat(12.5));
     assert!(compile("pentimento:frame", GeometryProperty::Integer(5)).is_err());
 }
+
+fn textured(nodes: &str, t: &str, pixels: image::Rgba32FImage, u: f32) -> Hit {
+    let images = HashMap::from([(
+        "tex".to_owned(),
+        Arc::new(DynamicImage::ImageRgba32F(pixels)),
+    )]);
+    let compiled = MaterialX::with_images(&graph(nodes, t), None, &images).unwrap();
+    sample(&compiled, u)
+}
+
+#[test]
+fn blur_uses_bound_texels_and_keeps_constant_fields() {
+    let pixels = image::Rgba32FImage::from_fn(7, 7, |x, y| {
+        let level = if (x, y) == (3, 3) { 1. } else { 0. };
+        Rgba([level, 0., 0., 1.])
+    });
+    let nodes = r#"<image name="spot" type="color3">
+        <input name="file" type="filename" value="tex"/>
+        <input name="texcoord" type="vector2" value="0.5,0.5"/>
+      </image>
+      <blur name="result" type="color3">
+        <input name="in" type="color3" nodename="spot"/>
+        <input name="size" type="float" value="1"/>
+        <input name="filtertype" type="string" value="box"/>
+      </blur>"#;
+    for (xml, expected) in [
+        (nodes.to_owned(), 1. / 49.),
+        (nodes.replace("box", "gaussian"), (20. / 64.) * (20. / 64.)),
+        (nodes.replace("value=\"1\"", "value=\"0\""), 1.),
+    ] {
+        let hit = textured(&xml, "color3", pixels.clone(), 0.25);
+        assert!(hit.emission.abs_diff_eq(Vec3::X * expected, 1e-6));
+    }
+    let constant = r#"<blur name="result" type="float"><input name="in" type="float" value="1.5"/><input name="size" type="float" value="1"/></blur>"#;
+    assert_eq!(evaluate(constant, "float"), Vec3::splat(1.5));
+    let unsupported = r#"<time name="clock" type="float"/><blur name="result" type="float"><input name="in" type="float" nodename="clock"/></blur>"#;
+    assert!(MaterialX::parse(&graph(unsupported, "float"), None).is_err());
+}
+
+#[test]
+fn bump_uses_texel_footprint_on_nearest_images_and_height_accepts_graphs() {
+    let pixels =
+        image::Rgba32FImage::from_fn(8, 1, |x, _| Rgba([(x as f32 + 0.5) / 8., 0., 0., 1.]));
+    let nodes = r#"<image name="slope" type="float">
+        <input name="file" type="filename" value="tex"/>
+        <input name="filtertype" type="string" value="closest"/>
+      </image>
+      <bump name="result" type="vector3">
+        <input name="height" type="float" nodename="slope"/>
+        <input name="scale" type="float" value="16"/>
+      </bump>"#;
+    let hit = textured(nodes, "vector3", pixels, 3.5 / 8.);
+    let expected = Vec3::new(-1., 0., 1.).normalize();
+    assert!(
+        hit.emission.abs_diff_eq(expected, 1e-5),
+        "{:?}",
+        hit.emission
+    );
+    let procedural = r#"<texcoord name="uv" type="vector2"/>
+      <extract name="u" type="float"><input name="in" type="vector2" nodename="uv"/></extract>
+      <heighttonormal name="result" type="vector3">
+        <input name="in" type="float" nodename="u"/>
+        <input name="scale" type="float" value="16"/>
+      </heighttonormal>"#;
+    assert!(evaluate(procedural, "vector3").abs_diff_eq(expected * 0.5 + 0.5, 1e-5));
+    let nested = procedural.replace("result", "first")
+        + r#"
+      <extract name="channel" type="float"><input name="in" type="vector3" nodename="first"/></extract>
+      <bump name="result" type="vector3"><input name="height" type="float" nodename="channel"/></bump>"#;
+    assert!(MaterialX::parse(&graph(&nested, "vector3"), None).is_err());
+}
+
+#[test]
+fn hex_tiling_obeys_offset_alpha_and_tangent_normal_controls() {
+    let image = image::Rgba32FImage::from_fn(2, 1, |x, _| {
+        if x == 0 {
+            Rgba([2., 0., 0., 0.25])
+        } else {
+            Rgba([0., 1., 0., 0.75])
+        }
+    });
+    let nodes = r#"<hextiledimage name="result" type="color4">
+        <input name="file" type="filename" value="tex"/>
+        <input name="rotation" type="float" value="0"/>
+        <input name="scale" type="float" value="0"/>
+        <input name="offset" type="float" value="0"/>
+        <input name="offsetrange" type="vector2" value="0,1"/>
+      </hextiledimage>"#;
+    let hit = textured(nodes, "color4", image.clone(), 0.25);
+    assert!(hit.emission.abs_diff_eq(Vec3::X * 2., 1e-5));
+    assert!((hit.opacity - 0.25).abs() < 1e-5);
+    let shifted = textured(&nodes.replace("0,1", "0.5,1"), "color4", image, 0.25);
+    assert!(shifted.emission.abs_diff_eq(Vec3::Y, 1e-5));
+    assert!((shifted.opacity - 0.75).abs() < 1e-5);
+    let normal = image::Rgba32FImage::from_pixel(1, 1, Rgba([0.5, 0.75, 1., 1.]));
+    let nodes = r#"<hextilednormalmap name="result" type="vector3">
+        <input name="file" type="filename" value="tex"/>
+        <input name="rotation" type="float" value="0"/>
+        <input name="strength" type="float" value="2"/>
+        <input name="flip_g" type="boolean" value="true"/>
+      </hextilednormalmap>"#;
+    let hit = textured(nodes, "vector3", normal, 0.25);
+    assert!(
+        hit.emission
+            .abs_diff_eq(Vec3::new(0., -1., 1.).normalize(), 1e-5)
+    );
+}
+
+#[test]
+fn unrelated_images_do_not_change_height_derivatives() {
+    let xml = r#"<materialx version="1.39">
+      <image name="fine" type="color3"><input name="file" type="filename" value="fine"/></image>
+      <image name="coarse" type="float">
+        <input name="file" type="filename" value="coarse"/>
+        <input name="filtertype" type="string" value="closest"/>
+      </image>
+      <multiply name="slope" type="float">
+        <input name="in1" type="float" nodename="coarse"/>
+        <input name="in2" type="float" value="16"/>
+      </multiply>
+      <bump name="detail" type="vector3"><input name="height" type="float" nodename="slope"/></bump>
+      <standard_surface name="shade" type="surfaceshader">
+        <input name="normal" type="vector3" nodename="detail"/>
+        <input name="base_color" type="color3" nodename="fine"/>
+      </standard_surface>
+    </materialx>"#;
+    let fine = image::Rgba32FImage::from_pixel(256, 1, Rgba([1.; 4]));
+    let coarse =
+        image::Rgba32FImage::from_fn(8, 1, |x, _| Rgba([(x as f32 + 0.5) / 8., 0., 0., 1.]));
+    let images = HashMap::from([
+        (
+            "coarse".to_owned(),
+            Arc::new(DynamicImage::ImageRgba32F(coarse)),
+        ),
+        (
+            "fine".to_owned(),
+            Arc::new(DynamicImage::ImageRgba32F(fine)),
+        ),
+    ]);
+    let compiled = MaterialX::with_images(xml, None, &images).unwrap();
+    let normal = sample(&compiled, 3.5 / 8.).normal;
+    assert!(normal.abs_diff_eq(Vec3::new(-1., 0., 1.).normalize(), 1e-5));
+}

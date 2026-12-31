@@ -10,7 +10,7 @@ Use a Python environment with the `MaterialX==1.39.4` package and its standard l
 cargo +1.99.1 test --locked --offline --profile ci -p pentimento-renderer --lib materialx
 cargo +1.99.1 build --locked --offline --profile ci -p pentimento-renderer --bin pentimento-render-agent
 python3 tests/agent/materialx_coverage.py target/ci/pentimento-render-agent \
-  --output /tmp/pentimento-materialx-check --minimum 666
+  --output /tmp/pentimento-materialx-check --minimum 677
 ```
 
 The probe writes the XML fixtures and `results.tsv` with one row per definition, style and output port. It round-trips each fixture through the SDK, checks document validity and verifies overload resolution. It then loads the XML onto a triangle in the worker and requests a one-sample, 1×1 CPU render with finite mean RGBA. Numeric results connect to an unlit surface through a suitable adapter. Matrices connect through a determinant. Each scalar output of a multi-output node is exercised separately.
@@ -19,16 +19,15 @@ The explicit form supplies the SDK definition name and declared literal defaults
 
 | MaterialX 1.39.4 `stdlib_defs.mtlx` result | Definitions |
 | --- | ---: |
-| Both forms passed | 663 |
+| Both forms passed | 674 |
 | Only compact passed | 3 |
-| Both forms rejected | 11 |
+| Both forms rejected | 0 |
 | No output adapter | 12 |
 | Total | 689 |
 
-**666 of 677 tested definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
+**677 of 677 tested definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
 
 - `transformpoint`, `transformvector` and `transformnormal` require explicit `object` or `world` spaces. The SDK's empty literal defaults are rejected.
-- The rejected definitions are the six `blur` overloads, `bump`, `heighttonormal`, both `hextiledimage` overloads and `hextilednormalmap`.
 - The probe skips three string, three filename, two displacement shader, two volume shader, one light shader and one volume material definitions. Literal filenames and string controls are exercised as inputs. There is no general string or filename graph evaluator.
 - Seven additional surface definitions from outside `stdlib_defs.mtlx` are checked separately with default ports. Standard Surface 1.0.0 and 1.0.1, OpenPBR 1.1, glTF PBR 2.0.1 and USD Preview Surface 2.6 pass. Disney Principled and generic `surface` are rejected.
 
@@ -45,6 +44,12 @@ The lit terminals lower to Pentimento's common layered BSDF. Reflectance is boun
 | Unlit and numeric surface conversions | Emission, emission color and opacity. Four-channel conversions use the fourth component for coverage. A shader `dot` passes through any supported surface. A shader `mix` combines two unlit surfaces by interpolating premultiplied radiance and coverage. Lit closure mixes are rejected. |
 
 See the [surface parsers](../crates/renderer/src/materialx/graph/surfaces.rs) and [Standard Surface inputs](../crates/renderer/src/materialx/graph.rs) for the accepted port names and defaults.
+
+## Spatial filters
+
+- `blur` accepts constant fields and direct image samples, including tiled images. Other graphs feeding the filter are rejected. The bounded 7×7 kernel uses actual texel spacing from the sampled image or UDIM tile. Size ranges from 0 for the original sample to 1 for a three-texel radius, with values clamped to that interval. The box filter uses equal weights and the Gaussian filter uses a separable binomial kernel. This is a renderer-specific implementation. The SDK 1.39.4 standard nodegraph for blur is a pass-through.
+- `heighttonormal` takes finite differences on the hit triangle, accounting for changes in texture coordinates and height. Direct image inputs guide the spacing using the finest contributing texel. Procedural fields use a small barycentric offset. The resulting tangent normal has the MaterialX 1/16 slope scale. `bump` additionally applies the requested strength and transforms into the shading frame. A surface may use one such derivative operation to bound work and scratch memory. There are no raster screen-space derivatives.
+- `hextiledimage` and `hextilednormalmap` sample three randomized sites on a triangular lattice. The image variant supports luminance-weighted blending and separate alpha. The normal variant rotates the tangent basis and blends surface gradients. Samples use bilinear filtering at the supplied resolution without mipmapping or anisotropic filtering.
 
 ## Data and execution limits
 

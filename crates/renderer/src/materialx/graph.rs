@@ -7,6 +7,8 @@ use std::collections::HashSet;
 #[path = "definitions.rs"]
 mod definitions;
 use definitions::{Compiled, Definitions, Instance};
+pub(super) mod filters;
+pub(super) mod hex;
 pub(super) mod matrix;
 #[path = "nodes.rs"]
 mod nodes;

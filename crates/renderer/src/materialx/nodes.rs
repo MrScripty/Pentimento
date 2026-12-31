@@ -319,12 +319,17 @@ impl<'a> Ports<'a, '_> {
                     _ => return Err("expected explicit object or world transform spaces".into()),
                 }
             }
+            "hextiledimage" if matches!(t, "color3" | "color4") => self.hex(t)?,
+            "hextilednormalmap" if t == "vector3" => self.hex(t)?,
+            "blur" => self.blur(t)?,
+            "bump" | "heighttonormal" if t == "vector3" => self.height(kind == "bump")?,
             "normalmap" if t == "vector3" => {
                 if self.text("space", "string", "tangent")? != "tangent" {
                     return Err("expected tangent space".into());
                 }
                 let input = self.input("in", "vector3", Literal(Vec4::new(0.5, 0.5, 1., 0.)))?;
-                NormalMap(input, self.scalar_or("scale", "vector2", 1.)?)
+                let scale = self.scalar_or("scale", "vector2", 1.)?;
+                self.normal_map(input, scale)?
             }
             "image" | "tiledimage" => self.image(t)?,
             "colorcorrect" if t.starts_with("color") => self.color_correct(t)?,

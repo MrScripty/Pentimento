@@ -106,6 +106,12 @@ impl Address {
 }
 
 impl Texture {
+    /// The UV footprint of a texel on the tile containing this sample.
+    pub(super) fn texel_size(&self, uv: Vec2) -> Option<Vec2> {
+        let ((image, _), _) = self.image.resolve(uv)?;
+        Some(Vec2::new(image.width() as f32, image.height() as f32).recip())
+    }
+
     // DynamicImage::get_pixel converts to RGBA8. Read high precision storage
     // directly so height maps retain detail and emission can exceed white.
     fn linear_texel(

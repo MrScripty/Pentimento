@@ -171,7 +171,8 @@ impl MaterialX {
     }
 }
 
-// Includes literals and synthesized inputs. A per-ray stack budget of 8 KiB.
+// Includes literals and synthesized inputs. Each register file takes 8 KiB.
+// A single height derivative may use one extra file for neighboring samples.
 const MAX_REGISTERS: usize = 512;
 const LUMINANCE: Vec3 = Vec3::new(0.2722287, 0.6740818, 0.0536895);
 type Slot = usize;
@@ -290,6 +291,9 @@ enum Op {
     },
     Transform(Slot, TransformKind, bool),
     NormalMap(Slot, Slot),
+    Hex(Box<graph::hex::Hex>),
+    Blur(Slot, Slot, bool),
+    Height(Slot, Slot, Slot, Box<[Slot]>),
     Gradient(graph::procedural::Gradient),
     Unified(graph::procedural::Unified),
     Matrix(graph::matrix::Matrix, bool),
@@ -357,6 +361,7 @@ impl Op {
             working_space,
         } = *sample;
         match *self {
+            Self::Hex(ref hex) => hex.eval(r, working_space),
             Self::Gradient(ref gradient) => gradient.eval(r),
             Self::Unified(ref unified) => unified.eval(r),
             Self::Literal(v) => v,
@@ -398,9 +403,7 @@ impl Op {
                 result.extend(0.)
             }
             Self::NormalMap(v, scale) => {
-                let mut n = r[v].truncate() * 2. - 1.;
-                n.x *= r[scale].x;
-                n.y *= r[scale].y;
+                let n = graph::filters::decode_normal(r[v], r[scale]);
                 object
                     .mapped_normal(point.face, normal, n, false)
                     .unwrap_or(normal)
@@ -426,6 +429,7 @@ impl Op {
             Self::TransformMatrix(matrix, input, axis) => {
                 graph::matrix::load(r, matrix) * (r[input] + axis)
             }
+            Self::Height(..) | Self::Blur(..) => unreachable!("filters need upstream instructions"),
             Self::Matrix(..) | Self::Reserved => unreachable!("matrix results occupy four slots"),
             Self::VertexColor => {
                 if object.colors.is_empty() {
@@ -526,8 +530,8 @@ impl Op {
 }
 
 impl Program {
-    fn shade(&self, sample: &Sample, entering: bool, registers: &mut [Vec4]) -> Hit {
-        for (i, op) in self.code.iter().enumerate() {
+    fn evaluate(code: &[Instruction], sample: &Sample, registers: &mut [Vec4]) {
+        for (i, op) in code.iter().enumerate() {
             let finite = |x: f32| if x.is_finite() { x } else { 0. };
             let value = match &op.op {
                 Op::Matrix(expression, small) => {
@@ -542,6 +546,29 @@ impl Program {
                     continue;
                 }
                 Op::Reserved => continue,
+                Op::Blur(input, size, gaussian) => {
+                    let radius = registers[*size].x;
+                    if radius <= 0. {
+                        registers[*input]
+                    } else {
+                        graph::filters::blur(
+                            &code[*input],
+                            &registers[..i],
+                            radius,
+                            *gaussian,
+                            sample.working_space,
+                        )
+                    }
+                }
+                Op::Height(input, uv, scale, images) => graph::filters::height(
+                    &code[..i],
+                    sample,
+                    &registers[..i],
+                    *input,
+                    *uv,
+                    *scale,
+                    images,
+                ),
                 op => op.eval(sample, &registers[..i]),
             };
             // Scalars broadcast in mixed-type operations. Unused vector lanes
@@ -555,6 +582,10 @@ impl Program {
             // Singular math (e.g. divide by zero) must not poison an entire pixel.
             registers[i] = value.map(finite);
         }
+    }
+
+    fn shade(&self, sample: &Sample, entering: bool, registers: &mut [Vec4]) -> Hit {
+        Self::evaluate(&self.code, sample, registers);
         let s = &self.surface;
         let factor = |i: Slot| registers[i].x.clamp(0., 1.);
         let color = |i: Slot| registers[i].truncate().clamp(Vec3::ZERO, Vec3::ONE);
