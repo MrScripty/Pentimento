@@ -230,7 +230,7 @@ impl Catalog {
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent).map_err(|e| format!("Cannot create brush storage: {e}"))?;
         // Lock a stable sidecar, not the catalog inode replaced by rename.
-        // Nonblocking acquisition keeps another editor's save off the render loop.
+        // Waiting a moment at most keeps another editor's save off the render loop.
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -238,7 +238,7 @@ impl Catalog {
             .truncate(false)
             .open(path.with_extension("json.lock"))
             .map_err(|e| format!("Cannot open brush storage lock: {e}"))?;
-        lock.try_lock().map_err(|_| "Another editor is saving brushes, or storage locking is unavailable. Try saving again.".to_owned())?;
+        crate::project_file::lock_soon(&lock).map_err(|_| "Another editor is saving brushes, or storage locking is unavailable. Try saving again.".to_owned())?;
         if read_file(path)? != self.original {
             self.blocked = true;
             return Err("Saved brushes changed outside this editor. Restart to load them before saving again; the file was left unchanged.".into());
