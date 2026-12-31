@@ -191,10 +191,12 @@ impl Snapshot {
         let work = (self.settings.width as usize)
             .saturating_mul(16)
             .saturating_mul(self.settings.samples as usize)
-            .min(65536);
+            .clamp(4096, 65536);
+        let pixels = (self.settings.width as usize).saturating_mul(total);
         let mut job = self.start()?;
         loop {
-            let complete = job.advance(work);
+            // Noise is taken out of the whole picture at a time.
+            let complete = job.advance(if job.traced() { work.max(pixels) } else { work });
             if !progress(job.rows(), total) {
                 return Ok(None);
             }
@@ -236,6 +238,11 @@ impl OfflineRender {
         let job = Snapshot::with_profile(world, next)?.start()?;
         crate::look::set_render(world, next)?;
         Ok(job)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn traced(&self) -> bool {
+        self.0.traced()
     }
 
     pub fn rows(&self) -> usize {
