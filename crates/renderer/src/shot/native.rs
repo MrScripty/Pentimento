@@ -1,8 +1,11 @@
 //! Native jobs reuse the prepared acceleration structures across frames.
 mod denoise;
 pub(crate) mod lightmap;
+mod progressive;
 use super::*;
 use glam::Mat3;
+pub(crate) use progressive::Paused;
+pub use progressive::{Progress, Progressive};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,24 +344,10 @@ impl Renderer {
             size: [job.settings.width, job.settings.height],
             paths: 0,
         };
-        let need_guides = options.passes || options.denoise;
         let output = (self.working_space() != options.output_space)
             .then(|| self.working_space().transform_to(options.output_space));
         let variance_transform = output.filter(|_| options.passes);
-        let mut passes = Vec::new();
-        if need_guides {
-            let count = job.pixels.len();
-            // Multichannel output needs room for all encoded channels.
-            // The filter checks its own scratch buffers when it runs.
-            let encoding = if options.passes { 128 } else { 0 };
-            let bytes = count
-                .checked_mul(size_of::<Passes>() + encoding)
-                .ok_or("Render workspace overflow")?;
-            painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
-            passes
-                .try_reserve_exact(count)
-                .map_err(|e| format!("Cannot allocate render passes: {e}"))?;
-        }
+        let mut passes = job.allocate_passes(options)?;
         while job.first < job.pixels.len() {
             let count = MAX_RAYS.min(job.pixels.len() - job.first);
             let mut tile = vec![Pixel::default(); count];
@@ -415,20 +404,24 @@ impl Renderer {
                 }
             }
             for pixel in tile {
-                // The existing tone mapper and EXR writer expect sums at fixed spp.
-                let scale = job.settings.samples as f32 / pixel.samples as f32;
-                job.pixels[job.first] = pixel.sum * scale;
-                if scale != 1.
-                    && let Some(cleaner) = &mut job.cleaner
-                {
-                    cleaner.guides()[job.first].scale(scale);
-                }
-                if need_guides {
-                    passes.push(pixel.passes(variance_transform.is_some()));
-                }
-                job.first += 1;
+                job.store(pixel, passes.as_mut(), variance_transform.is_some());
             }
         }
+        self.finish_frame(options, job, passes, report, progress)
+    }
+
+    fn finish_frame(
+        &mut self,
+        options: &Job,
+        mut job: Film,
+        passes: Option<Vec<Passes>>,
+        report: RenderReport,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        let total = job.height();
+        let mut passes = passes.unwrap_or_default();
+        let output = (self.working_space() != options.output_space)
+            .then(|| self.working_space().transform_to(options.output_space));
         while job.cleaner.is_some() {
             if !progress(job.rows(), total) {
                 return Ok(None);
@@ -500,6 +493,41 @@ struct Work {
 }
 
 impl Film {
+    fn allocate_passes(&self, options: &Job) -> Result<Option<Vec<Passes>>, String> {
+        if !options.passes && !options.denoise {
+            return Ok(None);
+        }
+        let count = self.pixels.len();
+        // Multichannel output needs room for all encoded channels.
+        // The filter checks its own scratch buffers when it runs.
+        let encoding = if options.passes { 128 } else { 0 };
+        let bytes = count
+            .checked_mul(size_of::<Passes>() + encoding)
+            .ok_or("Render workspace overflow")?;
+        painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
+        let mut passes = Vec::new();
+        passes
+            .try_reserve_exact(count)
+            .map_err(|e| format!("Cannot allocate render passes: {e}"))?;
+        Ok(Some(passes))
+    }
+
+    /// Scale adaptive pixel sums for the fixed sample count used by film
+    /// encoders. Keep the actual sample count and variance in the passes.
+    fn store(&mut self, pixel: Pixel, passes: Option<&mut Vec<Passes>>, separate_variance: bool) {
+        let scale = self.settings.samples as f32 / pixel.samples as f32;
+        self.pixels[self.first] = pixel.sum * scale;
+        if scale != 1.
+            && let Some(cleaner) = &mut self.cleaner
+        {
+            cleaner.guides()[self.first].scale(scale);
+        }
+        if let Some(passes) = passes {
+            passes.push(pixel.passes(separate_variance));
+        }
+        self.first += 1;
+    }
+
     fn step(
         &self,
         studio: &Studio,

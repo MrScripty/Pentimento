@@ -142,6 +142,11 @@ impl Cleaner {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn saved_guides(&self) -> &[Guide] {
+        &self.guides
+    }
+
     pub fn guides(&mut self) -> &mut [Guide] {
         &mut self.guides
     }

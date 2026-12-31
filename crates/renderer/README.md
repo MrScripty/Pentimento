@@ -25,6 +25,44 @@ cargo run --locked -p pentimento-renderer --no-default-features --example headle
 
 Enable default features to include the hybrid GPU path. Set `job.device = RenderDevice::Gpu` to use hardware traversal and CPU shading. A GPU request returns an error if the adapter is unavailable. Repeated jobs on one renderer reuse the device.
 
+## Preview, pause and resume CPU jobs
+
+Use `renderer.progressive(&job, scene_key)` to sample the whole image in sweeps. Each sweep adds one path per unconverged pixel. The accumulator borrows the prepared renderer. A sweep can pause partway through a frame, and resuming uses the original pixel and sample seeds. Previews show unfiltered, premultiplied beauty in the requested output space. Pixels that have no samples yet are transparent black.
+
+```rust
+use pentimento_renderer::{Frame, Job, Renderer};
+
+fn preview_and_save(
+    renderer: &mut Renderer,
+    job: &Job,
+    scene_key: &str,
+) -> Result<(Frame, Vec<u8>), String> {
+    let mut run = renderer.progressive(job, scene_key)?;
+    run.advance(2, |_| true)?;
+    Ok((run.preview()?, run.checkpoint()?))
+}
+
+fn resume_to_completion(
+    renderer: &mut Renderer,
+    job: &Job,
+    scene_key: &str,
+    saved: &[u8],
+) -> Result<Option<Frame>, String> {
+    let mut run = renderer.resume(job, scene_key, saved)?;
+    while !run.progress().complete {
+        run.advance(4, |_| true)?;
+    }
+    run.finish(|_, _| true)
+}
+```
+
+* `advance(n, callback)` counts a partially completed sweep toward `n`. The callback receives `Progress` with completed sweeps, target, next pixel, traced paths and completion status. Returning false pauses the work and yields `Ok(false)`. Unfinished tiles are retraced from their original seeds. Resume directly on the same accumulator or save a checkpoint. Adaptive jobs can finish early.
+* Call `finish` once `progress().complete` is true. It consumes the accumulator and applies the requested passes, denoising and output conversion. Returning false during this final stage discards the frame. Checkpoint before finishing if you need to retry.
+* Supply the exact same job, working space, renderer build and scene key when resuming. Choose a nonblank key of up to 4,096 bytes that changes with geometry, transforms, textures, shader bindings, lights or custom lighting state. The application owns this identity because a custom `Lighting` implementation can carry opaque state. The key is stored in the checkpoint.
+* Checkpoints require 92 bytes per pixel, plus 60 for the editor filter when `job.settings.denoise` is active without `job.denoise`, and a small header. Budget additional memory for the live film, statistics, preview and encoded output. Save bytes atomically in trusted storage. The checksum detects accidental corruption. The format is versioned and intended for recovery on a compatible build and CPU architecture.
+
+The [integration tests](tests/progressive.rs) compare resumed and uninterrupted frames, including EXR passes, denoising, adaptive stopping, cancellation and different thread counts. Progressive sampling currently supports native CPU jobs.
+
 ## Relight or bake
 
 Call `renderer.lightmap(&job, progress)` to record [one camera frame](../../docs/renderer.md#frame-light-maps) on either device. Iterate over `frame.sources()` to discover the available light names. Each mix starts from the same raw capture.

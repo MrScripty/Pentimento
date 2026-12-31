@@ -996,3 +996,68 @@ fn resident_worker_ggx_matches_normal_incidence() {
         assert!((actual - expected).abs() < 1e-4, "{result}");
     }
 }
+
+#[test]
+fn progressive_handles_survive_previews_and_failed_edits_and_retire_on_finish() {
+    let mut session = Session::default();
+    let load = json!({"op":"load","scene":{"materials":[{}],"meshes":[{"id":7,"positions":[[-2,-2,0],[2,-2,0],[0,2,0]],"indices":[0,1,2]}]},"working_space":"acescg"});
+    call(&mut session, load.clone());
+    let mut request = json!({"op":"begin","size":[12,8],"samples":6,"job":{"settings":{"eye":[0,0,2]},"denoise":true,"output_space":"acescg"}});
+    let start = call(&mut session, request.clone());
+    let id = &start["result"]["job_id"];
+    assert_eq!(start["result"]["progress"]["samples"], 0, "{start}");
+    let step = json!({"op":"advance","job_id":id,"samples":2,"format":"stats"});
+    let preview = call(&mut session, step.clone());
+    assert_eq!(preview["result"]["progress"]["paths"], 192, "{preview}");
+    assert_eq!(preview["result"]["frame"]["report"]["size"], json!([12, 8]));
+    for invalid in [
+        json!({"op":"advance","job_id":id,"samples":1,"format":"png"}),
+        json!({"op":"finish","job_id":id,"format":"stats"}),
+        json!({"op":"begin","size":[0,0]}),
+        json!({"op":"advance","job_id":99,"samples":2}),
+        json!({"op":"set_materials","materials":[{"object":7,"xml":"invalid"}]}),
+    ] {
+        assert!(call(&mut session, invalid).get("error").is_some());
+        assert_eq!(
+            call(&mut session, json!({"op":"describe"}))["result"]["progressive"]["progress"]["samples"],
+            2
+        );
+    }
+    request["op"] = json!("render");
+    request["format"] = json!("stats");
+    let reference = call(&mut session, request);
+    assert!(reference.get("result").is_some());
+    let end = call(
+        &mut session,
+        json!({"op":"advance","job_id":id,"samples":10}),
+    );
+    assert_eq!(end["result"]["progress"]["complete"], true);
+    let final_image = call(
+        &mut session,
+        json!({"op":"finish","job_id":id,"format":"stats"}),
+    );
+    assert_eq!(final_image, reference);
+    assert_eq!(call(&mut session, step)["error"]["code"], "invalid_handle");
+    for change in [
+        json!({"op":"set_materials","materials":[]}),
+        load,
+        json!({"op":"cancel"}),
+        json!({"op":"clear"}),
+    ] {
+        let active = call(&mut session, json!({"op":"begin","size":[1,2],"samples":2}));
+        let current = &active["result"]["job_id"];
+        assert!(current.as_u64().unwrap() > id.as_u64().unwrap());
+        let mut change = change;
+        if change["op"] == "cancel" {
+            change["job_id"] = current.clone();
+        }
+        assert!(call(&mut session, change).get("result").is_some());
+        assert_eq!(
+            call(
+                &mut session,
+                json!({"op":"advance","job_id":current,"samples":1})
+            )["error"]["code"],
+            "invalid_handle"
+        );
+    }
+}

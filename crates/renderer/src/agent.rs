@@ -25,6 +25,7 @@ mod atlas;
 mod display;
 mod lightmap;
 mod limits;
+mod progressive;
 mod transport;
 
 /// Unsupported versions are rejected before command decoding.
@@ -182,6 +183,8 @@ pub struct Session {
     renderer: Option<Renderer>,
     lightmap: Option<crate::FrameLightmap>,
     display: Option<display::Display>,
+    active: Option<progressive::Active>,
+    job_id: u64,
     exports: lightmap::Exports,
     atlas: atlas::Layouts,
     defaults: Job,
@@ -204,6 +207,8 @@ impl Session {
             renderer: Some(renderer),
             lightmap: None,
             display: None,
+            active: None,
+            job_id: 0,
             exports: lightmap::Exports::default(),
             atlas: atlas::Layouts::default(),
             defaults,
@@ -287,8 +292,9 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","set_display","view","load","set_materials","render","render_diffuse_gpu","render_ggx_gpu","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","archive","read_chunk","release","clear"],
+                    "operations":["describe","set_display","view","load","set_materials","render","render_diffuse_gpu","render_ggx_gpu","begin","advance","finish","cancel","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","archive","read_chunk","release","clear"],
                     "atlas_id":self.atlas.current(),
+                    "progressive":self.active.as_ref().map(progressive::Active::info),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats","preview","rgba32f"],
                     "display":self.display.as_ref().map(display::Display::describe),
@@ -337,6 +343,7 @@ impl Session {
                 if displaced || renderer.has_displacement() {
                     self.atlas.clear();
                 }
+                self.active = None;
                 self.lightmap = None;
                 self.exports.clear();
                 Ok(json!({"bindings":count}))
@@ -345,6 +352,10 @@ impl Session {
                 limits::render(raw)?;
                 self.render(serde_json::from_str(raw)?, &header.op)
             }
+            "begin" => self.begin(raw),
+            "advance" => self.step(raw),
+            "finish" => self.finish(raw),
+            "cancel" => self.cancel(raw),
             "bake" => self.bake(raw),
             "atlas" => self.atlas(raw),
             "atlas_uvs" => self.atlas.page(raw),
@@ -372,6 +383,7 @@ impl Session {
         renderer: Option<Renderer>,
         images: HashMap<String, MaterialImage>,
     ) {
+        self.active = None;
         self.renderer = renderer;
         self.defaults = Job::default();
         self.images = images;
@@ -427,23 +439,12 @@ impl Session {
         if operation != "render" && use_defaults {
             job.device = crate::RenderDevice::Gpu;
         }
-        if matches!(format, Format::Preview) {
-            self.display()?;
-        }
         if job.passes
             && u64::from(job.settings.width) * u64::from(job.settings.height) > MAX_PASS_PIXELS
         {
             return Err(Failure::limit());
         }
-        if !matches!(format, Format::Exr) && job.passes {
-            return Err(Failure::new(Code::InvalidRequest, "Passes require EXR"));
-        }
-        if matches!(format, Format::Png) && job.output_space != ColorSpace::Rec709 {
-            return Err(Failure::new(
-                Code::InvalidRequest,
-                "PNG requires Rec.709 output",
-            ));
-        }
+        self.check_format(format, job.output_space, job.passes)?;
         let renderer = self
             .renderer
             .as_mut()
@@ -461,6 +462,26 @@ impl Session {
         }
         .map_err(|e| Failure::new(Code::RenderFailed, e))?
         .ok_or_else(|| Failure::new(Code::RenderFailed, "Render cancelled"))?;
+        self.output(format, &frame)
+    }
+
+    fn check_format(&self, format: Format, space: ColorSpace, passes: bool) -> Result<(), Failure> {
+        if matches!(format, Format::Preview) {
+            self.display()?;
+        }
+        if !matches!(format, Format::Exr) && passes {
+            return Err(Failure::new(Code::InvalidRequest, "Passes require EXR"));
+        }
+        if matches!(format, Format::Png) && space != ColorSpace::Rec709 {
+            return Err(Failure::new(
+                Code::InvalidRequest,
+                "PNG requires Rec.709 output",
+            ));
+        }
+        Ok(())
+    }
+
+    fn output(&mut self, format: Format, frame: &crate::Frame) -> Result<Value, Failure> {
         let output = match format {
             Format::Png => OutputFormat::Png,
             Format::Exr => OutputFormat::Exr,

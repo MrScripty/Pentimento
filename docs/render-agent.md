@@ -249,3 +249,26 @@ The startup argument opens a local file up to 1 GiB. JSON commands cannot open p
 Rust callers can use `FrameLightmap::archive_exr`, `FrameLightmap::from_archive` and `Session::from_lightmap`. The flat file includes viewer-friendly compositing and Cryptomatte layers plus the versioned `pentimento/lightmap/v1` attribute and `replayN.*` channels. Each slot carries a receiver index and sample count as unsigned integers and the nonzero working-space contributions as float32. A slot represents a distinct receiver at that pixel. Its order can differ from Cryptomatte ranking. Rewriting the file through a compositor can strip channels or convert precision. Keep the original archive for future editing.
 
 Storage grows with the number of contributing lights and overlapping objects. This version allows up to 128 receiver slots, 4096 total channels and 4 MiB of encoded object metadata, subject to available memory and the existing worker limits. For delivery alone use ordinary EXR or `exr_chunks`.
+
+## Progressive CPU rendering
+
+The worker retains one CPU accumulation in addition to its light map. Send a small number of sweeps per call to control response time. The JSON worker processes one command at a time, so cancellation takes effect between commands. Rust callers can also cancel inside a sweep and persist a checkpoint for a later process.
+
+```python
+with Worker("target/release/pentimento-render-agent") as worker:
+    worker.request("load", scene={}, working_space="acescg")
+    run = worker.request("begin", size=[640, 360], samples=16,
+                         job={"denoise": True, "output_space": "acescg"})
+    handle = run["job_id"]
+    while not run["progress"]["complete"]:
+        run = worker.request("advance", job_id=handle, samples=4, format="stats")
+        print(run["progress"]["paths"], run["frame"]["mean_rgba"])
+    report = worker.request("finish", job_id=handle, format="stats")
+```
+
+* **begin** accepts the same CPU job, size, sample target and seed as `render`. Omit format. A successful begin replaces any previous accumulation. Inspect the current `job_id` and progress with `describe.progressive`.
+* **advance** accepts `job_id`, `samples` and optional `format`. A zero count reads the current state. Omit format to get only progress. Otherwise `frame` contains an unfiltered preview of the requested type. Adaptive sampling can complete early. Use `progress.complete` to decide when to finish.
+* **finish** takes `job_id` and `format`. It consumes the completed job and applies requested filtering and passes once. Validate the output format and size before final delivery. Extra passes require EXR.
+* **cancel** discards a job by ID. Successful scene or material changes and clear retire the ID. Ordinary shots, display changes and rejected replacements leave the accumulation available.
+
+The Rust [progressive example](../crates/renderer/src/shot/native/progressive.rs) shows checkpoint and restore. Use a stable scene revision covering all lighting, texture and graph inputs. Checkpoints are local trusted data, tied to a job and compatible renderer build.

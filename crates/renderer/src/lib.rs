@@ -46,7 +46,9 @@ mod shot;
 mod surface;
 mod tone;
 #[cfg(not(target_arch = "wasm32"))]
-pub use shot::native::{Frame, Job, OutputFormat, RenderDevice, RenderReport, Renderer};
+pub use shot::native::{
+    Frame, Job, OutputFormat, Progress, Progressive, RenderDevice, RenderReport, Renderer,
+};
 pub use shot::{OfflineRender, View};
 pub use tone::ToneMapping;
 
