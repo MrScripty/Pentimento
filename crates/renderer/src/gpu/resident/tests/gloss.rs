@@ -2,18 +2,18 @@
 use super::*;
 use std::f32::consts::PI;
 
-fn render_gloss(renderer: &mut Renderer, job: &Job) -> Frame {
+pub(super) fn render_gloss(renderer: &mut Renderer, job: &Job) -> Frame {
     let frame = renderer.render_ggx_gpu(job, |_, _| true).unwrap().unwrap();
     assert!(frame.report.device.starts_with("GPU (resident GGX) "));
     frame
 }
 
-fn average(frame: &Frame) -> Vec4 {
+pub(super) fn average(frame: &Frame) -> Vec4 {
     let count = frame.pixels().len() as f32;
     frame.pixels().map(Vec4::from).sum::<Vec4>() / count
 }
 
-fn lamp(z: f32) -> Lights {
+pub(super) fn lamp(z: f32) -> Lights {
     Lights {
         environment: [0.; 3],
         sources: vec![Light::Directional {
@@ -33,14 +33,13 @@ fn ggx_accepts_a_mixed_dielectric_and_metal_but_rejects_unsupported_lobes() {
     let studio = Studio::new(scene.clone(), Lights::default()).unwrap();
     validate(&studio, &job(), Model::Ggx).unwrap();
     assert!(validate(&studio, &job(), Model::Lambertian).is_err());
-    for (transmission, coat, sheen) in [(1., 0., 0.), (0., 0.25, 0.), (0., 0., 1.)] {
+    for (coat, sheen) in [(0.25, 0.), (0., 1.)] {
         let m = &mut scene.materials[0];
-        m.transmission = transmission;
         m.coat = coat;
         m.sheen = sheen;
         let mut renderer = Renderer::new(scene.clone(), Lights::default()).unwrap();
         let err = renderer.render_ggx_gpu(&job(), |_, _| true).err().unwrap();
-        assert!(err.contains("requires opaque GGX"), "{err}");
+        assert!(err.contains("requires GGX"), "{err}");
     }
 }
 

@@ -26,7 +26,9 @@ impl Model {
 
 const TILE: u32 = 8;
 const MAX_LIGHTS: usize = 32;
+// The shader's Media stack holds one index per transmitted continuation.
 const MAX_BOUNCES: u32 = 16;
+const SHADOW_LIMIT: u32 = 64;
 // Bound a submission by nominal ray count, including shadow rays, to
 // provide cancellation points even for a one-row, high-sample image.
 const RAY_BUDGET: u32 = 4 * 1024 * 1024;
@@ -39,6 +41,13 @@ pub(crate) fn lights(source: &(impl Lighting + 'static)) -> Result<Lights, &'sta
         .ok_or("Resident GPU tracing requires built-in Lights")?;
     if lights.sources.len() > MAX_LIGHTS {
         return Err("Resident GPU tracing supports at most 32 lights");
+    }
+    if !lights
+        .sources
+        .iter()
+        .all(|source| matches!(source, Light::Point { .. } | Light::Directional { .. }))
+    {
+        return Err("Resident GPU tracing supports only point and directional lights");
     }
     Ok(lights.clone())
 }
@@ -64,6 +73,9 @@ pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(
                 object.id
             ));
         }
+        if m.transmission > 0. && !m.ior.powi(2).is_finite() {
+            return Err(format!("Object {} has an unsupported glass IOR", object.id));
+        }
         let maps = [
             m.normal_texture,
             m.surface_texture,
@@ -80,10 +92,10 @@ pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(
             || m.body.reach_texture.is_some()
             || m.unlit
             || !matches!(m.alpha_mode, AlphaMode::Opaque)
-            || (model == Model::Lambertian && (m.dielectric_f0 != [0.; 3] || m.metallic != 0.))
+            || (model == Model::Lambertian
+                && (m.dielectric_f0 != [0.; 3] || m.metallic != 0. || m.transmission != 0.))
             || m.emission != [0.; 3]
             || [
-                m.transmission,
                 m.coat,
                 m.finish_coat,
                 m.glow,
@@ -97,7 +109,7 @@ pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(
         {
             if model == Model::Ggx {
                 return Err(format!(
-                    "Object {} requires opaque GGX with no emission, transmission, coat, sheen, subsurface, vertex colors, MaterialX or maps other than base color",
+                    "Object {} requires GGX with opaque alpha and no emission, coat, sheen, subsurface, vertex colors, MaterialX or maps other than base color",
                     object.id
                 ));
             }
@@ -155,7 +167,9 @@ struct Pigment {
     f0: [f32; 3],
     roughness: f32,
     metallic: f32,
-    padding: [u32; 3],
+    glass: f32,
+    ior: f32,
+    padding: u32,
 }
 
 #[repr(C)]
@@ -171,6 +185,7 @@ type Normals = [[f32; 4]; 3];
 
 pub(super) struct Transport {
     model: Model,
+    shadow_steps: u32,
     pipeline: ComputePipeline,
     pigments: Buffer,
     normals: Buffer,
@@ -234,9 +249,15 @@ impl Transport {
         let mut maps = maps::Maps::new(studio, &limits, total, model)?;
         let to_working = studio.working_space.from_rec709();
         let mut pigments = pack(studio.objects.len())?;
+        let mut glass_faces = 0u32;
         let mut normals = pack::<Normals>(count)?;
         for object in &studio.objects {
             let material = &studio.materials[object.material];
+            if material.transmission > 0. && material.metallic < 1. {
+                glass_faces = glass_faces
+                    .saturating_add(object.surface.face_count() as u32)
+                    .min(SHADOW_LIMIT);
+            }
             let f0 = (to_working
                 * Vec3::from(material.dielectric_f0)
                 * material.body.reflections.powi(2))
@@ -251,7 +272,9 @@ impl Transport {
                 f0: f0.to_array(),
                 roughness: material.roughness,
                 metallic: material.metallic,
-                padding: [0; 3],
+                glass: material.transmission,
+                ior: material.ior,
+                padding: 0,
                 map: maps.bind(studio, object)?,
                 first_face: normals.len() as u32,
             });
@@ -269,8 +292,8 @@ impl Transport {
             }
         }
         let mut lamps = pack(lights.sources.len())?;
-        for &source in &lights.sources {
-            let (vector, point, color, intensity, shadows) = match source {
+        for source in &lights.sources {
+            let (vector, point, color, intensity, shadows) = match *source {
                 Light::Point {
                     position,
                     color,
@@ -289,6 +312,11 @@ impl Transport {
                     intensity,
                     shadows,
                 ),
+                _ => {
+                    return Err(
+                        "Resident GPU tracing supports only point and directional lights".into(),
+                    );
+                }
             };
             let energy = to_working * (Vec3::from(color) * intensity);
             if !energy.is_finite() {
@@ -309,7 +337,8 @@ impl Transport {
                     concat!(
                         include_str!("intersect.wgsl"),
                         include_str!("resident.wgsl"),
-                        include_str!("resident/ggx.wgsl")
+                        include_str!("resident/ggx.wgsl"),
+                        include_str!("resident/glass.wgsl")
                     )
                     .into(),
                 ),
@@ -320,7 +349,11 @@ impl Transport {
                 module: &module,
                 entry_point: Some("integrate"),
                 compilation_options: PipelineCompilationOptions {
-                    constants: &[("GGX", f64::from(model == Model::Ggx))],
+                    constants: &[
+                        ("GGX", f64::from(model == Model::Ggx)),
+                        ("GLASS", f64::from(glass_faces > 0)),
+                        ("SHADOW_LIMIT", f64::from(SHADOW_LIMIT)),
+                    ],
                     ..Default::default()
                 },
                 cache: None,
@@ -348,8 +381,10 @@ impl Transport {
                 mapped_at_creation: false,
             }))
         })?;
+        let shadow_steps = lamps.iter().map(|lamp| lamp.shadows * glass_faces).sum();
         Ok(Self {
             model,
+            shadow_steps,
             pipeline,
             params,
             pigments: storage("Surface pigments", bytemuck::cast_slice(&pigments))?,
@@ -461,7 +496,7 @@ impl Intersector {
             filter_enabled: u32::from(options.denoise),
             padding: [0; 2],
         };
-        let work = (s.bounces + 1) * (params.light_count + 2);
+        let work = (s.bounces + 1) * (params.light_count + shader.shadow_steps + 2);
         let budget = (RAY_BUDGET / work / s.width).max(1);
         while params.row < s.height {
             params.rows = (s.height - params.row).min(budget);
@@ -536,6 +571,15 @@ impl Intersector {
         let output = (studio.working_space != options.output_space)
             .then(|| studio.working_space.transform_to(options.output_space));
         for pixel in pixels {
+            // Failed paths store a negative alpha untouched by later batches.
+            if pixel.w == -1. {
+                return Err("Invalid resident glass nesting. Use consistently oriented, non-intersecting shells with one mesh per material boundary".into());
+            }
+            if pixel.w == -2. {
+                return Err(format!(
+                    "Resident glass shadow could not advance or exceeded {SHADOW_LIMIT} interfaces"
+                ));
+            }
             if let Some(transform) = output {
                 *pixel = (transform * pixel.truncate()).extend(pixel.w);
             }

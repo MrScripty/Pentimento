@@ -1,6 +1,8 @@
 // One invocation owns one pixel. A batch adds complete camera paths to the
 // same working-space sum, including any previous batches for the pixel.
 override GGX: bool = false;
+override GLASS: bool = false;
+override SHADOW_LIMIT: u32;
 
 struct BaseMap {
     texels: u32,
@@ -19,6 +21,8 @@ struct Pigment {
     f0: vec3f,
     roughness: f32,
     metallic: f32,
+    glass: f32,
+    ior: f32,
 }
 
 struct Normals {
@@ -139,7 +143,44 @@ fn hemisphere(n: vec3f, sample: vec2f) -> vec3f {
     return normalize(tangent * p.x + cross(n, tangent) * p.y + n * sqrt(1.0 - sample.y));
 }
 
-fn illumination(origin: vec3f, n: vec3f, face: vec3f, g: Gloss) -> vec3f {
+struct Surface {
+    normal: vec3f,
+    face: vec3f,
+    color: vec3f,
+    offset: vec3f,
+    entering: bool,
+}
+
+fn surface(hit: Contact, direction: vec3f) -> Surface {
+    let tri = triangles[hit.face];
+    let pigment = pigments[hit.object];
+    let basis = normals[pigment.first_face + tri.face];
+    let w = hit.weights;
+    let geometric = vec3f(basis.a.w, basis.b.w, basis.c.w);
+    let face = select(geometric, -geometric, dot(geometric,direction)>0.0);
+    var n = w.x * basis.a.xyz + w.y * basis.b.xyz + w.z * basis.c.xyz;
+    if dot(n,n) > 1e-24 { n = normalize(n); } else { n = geometric; }
+    let front = dot(n,direction) <= 0.0;
+    var entering = front;
+    if GLASS && pigment.glass > 0.0 && pigment.metallic < 1.0 {
+        // Use the geometric side near a smooth silhouette. The orientation
+        // of the authored normals distinguishes mirrored instances.
+        let outside = select(geometric, -geometric, dot(geometric,n)<0.0);
+        entering = dot(outside,direction) <= 0.0;
+    }
+    if !front { n = -n; }
+    if front != entering { n = face; }
+    var albedo = pigment.color;
+    if pigment.image.size.x != 0u {
+        albedo *= sample_base(pigment.image, tri.face, w);
+    }
+    // Project barycentric reconstruction error along the geometric normal.
+    let scale = abs(tri.a)*w.x + abs(tri.b)*w.y + abs(tri.c)*w.z;
+    let offset = face * max(4.768371582e-7 * dot(abs(face), scale), 1e-7);
+    return Surface(n, face, clamp(albedo, vec3f(0), vec3f(1)), offset, entering);
+}
+
+fn illumination(origin: vec3f, n: vec3f, face: vec3f, g: Gloss) -> vec4f {
     var irradiance = vec3f(0);
     for (var i = 0u; i < camera.light_count; i++) {
         let lamp = lamps[i];
@@ -156,8 +197,14 @@ fn illumination(origin: vec3f, n: vec3f, face: vec3f, g: Gloss) -> vec3f {
         }
         let angle = dot(n, incoming);
         if angle <= 0.0 || dot(face, incoming) <= 0.0 { continue; }
-        if lamp.shadows != 0u && closest_hit(Ray(origin, 0u, incoming, limit)).object != MISS {
-            continue;
+        if lamp.shadows != 0u {
+            if GLASS {
+                let tint = shadow_filter(origin, incoming, limit);
+                if tint.x < 0.0 { return vec4f(0,0,0,-2); }
+                energy *= tint;
+            } else if closest_hit(Ray(origin, 0u, incoming, limit)).object != MISS {
+                continue;
+            }
         }
         if GGX {
             irradiance += energy * reflection(g,incoming,true).xyz;
@@ -165,12 +212,13 @@ fn illumination(origin: vec3f, n: vec3f, face: vec3f, g: Gloss) -> vec3f {
             irradiance += energy * angle;
         }
     }
-    return irradiance;
+    return vec4f(irradiance,0);
 }
 
 fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
     var state = stream;
     var ray = launch(pixel, &state);
+    var media: Media;
     var weight = vec3f(1);
     var radiance = vec3f(0);
     for (var depth = 0u; depth <= camera.bounces; depth++) {
@@ -180,24 +228,19 @@ fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
             radiance += weight * camera.sky;
             break;
         }
-        let tri = triangles[hit.face];
-        let pigment = pigments[hit.object];
-        let basis = normals[pigment.first_face + tri.face];
-        let w = hit.weights;
-        var face = vec3f(basis.a.w, basis.b.w, basis.c.w);
-        if dot(face, ray.direction) > 0.0 { face = -face; }
-        var n = w.x * basis.a.xyz + w.y * basis.b.xyz + w.z * basis.c.xyz;
-        if dot(n,n) > 1e-24 { n = normalize(n); } else { n = face; }
-        if dot(n, ray.direction) > 0.0 { n = -n; }
-
-        var albedo = pigment.color;
-        if pigment.image.size.x != 0u {
-            albedo *= sample_base(pigment.image, tri.face, w);
-        }
-        albedo = clamp(albedo, vec3f(0), vec3f(1));
+        let boundary = surface(hit, ray.direction);
+        let n = boundary.normal;
+        let face = boundary.face;
+        let albedo = boundary.color;
         var g: Gloss;
         if GGX {
-            g = gloss(n,-ray.direction,albedo,pigment);
+            let pigment = pigments[hit.object];
+            var eta = 1.0;
+            if GLASS && pigment.glass > 0.0 && pigment.metallic < 1.0 {
+                eta = interface_eta(&media, hit.object, boundary.entering);
+                if eta <= 0.0 { return vec4f(0,0,0,-1); }
+            }
+            g = gloss(n,-ray.direction,albedo,pigment,eta);
             if g.nv <= 0.0 { break; }
         }
         if camera.filter_enabled != 0u && depth == 0u {
@@ -206,26 +249,33 @@ fn path(pixel: vec2u, stream: u32, moments: ptr<function, Moments>) -> vec4f {
             (*moments).color_hits += vec4f(guide_color, 1.0);
             (*moments).normal_depth += vec4f(n, distance(ray.origin, hit.position));
         }
-        // Project barycentric reconstruction error along the geometric
-        // normal, matching the host offset even far from the world origin.
-        let scale = abs(tri.a)*w.x + abs(tri.b)*w.y + abs(tri.c)*w.z;
-        let origin = hit.position + face * max(4.768371582e-7 * dot(abs(face), scale), 1e-7);
+        let origin = hit.position + boundary.offset;
         var next: vec3f;
+        var side = 1.0;
         if GGX {
-            radiance += weight * illumination(origin, n, face, g);
-            next = sample_gloss(g, &state);
-            let response = reflection(g, next, false);
-            if response.w <= 0.0 { break; }
-            weight *= response.xyz / response.w;
+            let direct = illumination(origin, n, face, g);
+            if direct.w < 0.0 { return direct; }
+            radiance += weight * direct.xyz;
+            let event = sample_gloss(g, boundary.entering, &state);
+            next = event.direction;
+            weight *= event.weight;
+            if all(weight == vec3f(0)) { break; }
+            if GLASS && dot(next,n) < 0.0 {
+                // Reaching a source through a refractive boundary consumes
+                // one additional bounce, unlike direct sky reflection.
+                if depth == camera.bounces { break; }
+                cross_interface(&media,hit.object,boundary.entering);
+                side = -1.0;
+            }
         } else {
             // Lambertian BRDF times cosine divided by density is albedo.
             weight *= albedo;
             if all(weight == vec3f(0)) { break; }
-            radiance += (weight / PI) * illumination(origin, n, face, g);
+            radiance += (weight / PI) * illumination(origin, n, face, g).xyz;
             next = hemisphere(n, pair(&state));
         }
-        if dot(next, face) <= 0.0 { break; }
-        ray = Ray(origin, 0u, next, FAR);
+        if dot(next, face) * side <= 0.0 { break; }
+        ray = Ray(hit.position + side * boundary.offset, 0u, next, FAR);
         if depth == camera.bounces {
             // Last surface vertex still receives direct sky lighting. All
             // earlier vertices receive sky only through continuation misses.
@@ -250,6 +300,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
     let filtered = camera.filter_enabled != 0u;
     if camera.first > 0u {
         sum = film[i];
+        if sum.w < 0.0 { return; }
         if filtered {
             moments = Moments(statistics[i], statistics[i + area], statistics[i + 2u * area]);
         }
@@ -257,6 +308,13 @@ fn integrate(@builtin(global_invocation_id) id: vec3u) {
     for (var s = 0u; s < camera.count; s++) {
         let sample = camera.first + s;
         let value = path(pixel, permute(stream ^ permute(sample)), &moments);
+        if value.w < 0.0 {
+            // Invalid boundary order or excessive glass shadow depth. Keep
+            // the failure marker across batches and final denoising.
+            film[i] = value;
+            if filtered { statistics[i] = vec4f(0); }
+            return;
+        }
         let old = sum;
         sum += value;
         if filtered {

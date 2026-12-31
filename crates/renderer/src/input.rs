@@ -2,6 +2,7 @@
 use glam::{Affine2, Affine3A, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+mod area;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -433,6 +434,39 @@ pub enum Light {
         #[serde(default = "shadows_enabled")]
         shadows: bool,
     },
+    /// Direction points out from the lamp. Angles are half-angles in radians.
+    /// Intensity is radiant intensity on the cone axis, in watts per steradian.
+    Spot {
+        position: [f32; 3],
+        direction: [f32; 3],
+        inner_angle: f32,
+        outer_angle: f32,
+        color: [f32; 3],
+        intensity: f32,
+        #[serde(default = "shadows_enabled")]
+        shadows: bool,
+    },
+    /// One-sided rectangle. The full edge vectors define the emitting normal
+    /// via axis_u cross axis_v. Intensity is radiance per unit emitting area.
+    Rectangle {
+        center: [f32; 3],
+        axis_u: [f32; 3],
+        axis_v: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        #[serde(default = "shadows_enabled")]
+        shadows: bool,
+    },
+    /// One-sided ellipse with full diameter vectors and constant radiance.
+    Disk {
+        center: [f32; 3],
+        axis_u: [f32; 3],
+        axis_v: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        #[serde(default = "shadows_enabled")]
+        shadows: bool,
+    },
     /// Direction points towards the source. Intensity is normal irradiance.
     Directional {
         direction: [f32; 3],
@@ -455,6 +489,30 @@ impl Lights {
                     intensity,
                     ..
                 } => (Vec3::from(position).is_finite(), color, intensity),
+                Light::Rectangle {
+                    color, intensity, ..
+                }
+                | Light::Disk {
+                    color, intensity, ..
+                } => (light.area().is_some(), color, intensity),
+                Light::Spot {
+                    position,
+                    direction,
+                    inner_angle,
+                    outer_angle,
+                    color,
+                    intensity,
+                    ..
+                } => (
+                    Vec3::from(position).is_finite()
+                        && Vec3::from(direction).try_normalize().is_some()
+                        && inner_angle >= 0.
+                        && inner_angle <= outer_angle
+                        && outer_angle > 0.
+                        && outer_angle <= std::f32::consts::FRAC_PI_2,
+                    color,
+                    intensity,
+                ),
                 Light::Directional {
                     direction,
                     color,
@@ -484,7 +542,7 @@ impl Lighting for Lights {
     fn light_count(&self) -> usize {
         self.sources.len()
     }
-    fn sample(&self, index: usize, at: Vec3, _: Vec2) -> Option<LightSample> {
+    fn sample(&self, index: usize, at: Vec3, jitter: Vec2) -> Option<LightSample> {
         Some(match *self.sources.get(index)? {
             Light::Point {
                 position,
@@ -502,6 +560,39 @@ impl Lighting for Lights {
                     shadows,
                 }
             }
+            light @ (Light::Rectangle { .. } | Light::Disk { .. }) => {
+                return light.area()?.sample(at, jitter);
+            }
+            Light::Spot {
+                position,
+                direction,
+                inner_angle,
+                outer_angle,
+                color,
+                intensity,
+                shadows,
+            } => {
+                let delta = Vec3::from(position) - at;
+                let toward = delta.try_normalize()?;
+                let cosine = -toward.dot(Vec3::from(direction).try_normalize()?);
+                let (outer, inner) = (outer_angle.cos(), inner_angle.cos());
+                if cosine < outer {
+                    return None;
+                }
+                let weight = if cosine >= inner {
+                    1.
+                } else {
+                    let t = (cosine - outer) / (inner - outer);
+                    t * t * (3. - 2. * t)
+                };
+                LightSample {
+                    direction: toward,
+                    distance: delta.length(),
+                    irradiance: Vec3::from(color)
+                        * (intensity * weight / delta.length_squared().max(1e-10)),
+                    shadows,
+                }
+            }
             Light::Directional {
                 direction,
                 color,
@@ -514,6 +605,21 @@ impl Lighting for Lights {
                 shadows,
             },
         })
+    }
+    fn is_extended(&self, index: usize) -> bool {
+        matches!(
+            self.sources.get(index),
+            Some(Light::Rectangle { .. } | Light::Disk { .. })
+        )
+    }
+    fn along(&self, index: usize, at: Vec3, dir: Vec3) -> Option<LightSample> {
+        self.sources.get(index)?.area()?.along(at, dir)
+    }
+    fn density(&self, index: usize, _at: Vec3, sample: &LightSample) -> f32 {
+        self.sources
+            .get(index)
+            .and_then(|v| v.area())
+            .map_or(0., |a| a.density(sample.direction, sample.distance))
     }
     fn environment(&self, _: Vec3, _: bool, _: Vec2) -> Vec3 {
         self.environment.into()
