@@ -3,7 +3,7 @@
 //! converts the final film to the requested output gamut in one readback.
 use super::*;
 use crate::{AlphaMode, Job, Light, Lighting, Lights};
-use glam::Vec4;
+use glam::{Vec2, Vec4};
 
 mod lamps;
 mod maps;
@@ -136,6 +136,7 @@ pub(crate) struct Camera {
     pub scale: f32,
     pub aperture: f32,
     pub focus: f32,
+    pub corner: Vec2,
 }
 
 #[repr(C)]
@@ -160,7 +161,8 @@ struct Params {
     count: u32,
     samples: u32,
     filter_enabled: u32,
-    padding: [u32; 2],
+    /// Pixel at the left and top edge, from the middle of the frame.
+    corner: [f32; 2],
 }
 
 #[repr(C)]
@@ -460,7 +462,7 @@ impl Intersector {
             count: 0,
             samples: s.samples,
             filter_enabled: u32::from(options.denoise),
-            padding: [0; 2],
+            corner: camera.corner.to_array(),
         };
         let work = (s.bounces + 1) * (params.light_count + shader.shadow_steps + 2);
         let budget = (RAY_BUDGET / work / s.width).max(1);

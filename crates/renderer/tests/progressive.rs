@@ -263,3 +263,79 @@ fn halton_cpu_hybrid_match_on_a_glossy_surface() {
     }
     assert!(renderer.render_ggx_gpu(&job, |_, _| true).is_err());
 }
+
+fn part(job: &Job, size: [u32; 2], at: [u32; 2]) -> Job {
+    let mut part = job.clone();
+    part.view.crop = Some(Crop {
+        frame: [job.settings.width, job.settings.height],
+        at,
+    });
+    [part.settings.width, part.settings.height] = size;
+    part
+}
+
+#[test]
+fn a_region_holds_the_pixels_of_the_whole_frame() {
+    let mut whole = camera();
+    whole.settings.samples = 3;
+    let mut renderer = scene();
+    let frame = renderer.render(&whole, |_, _| true).unwrap().unwrap();
+    let pixels: Vec<_> = frame.pixels().collect();
+    let region = part(&whole, [7, 5], [6, 4]);
+    let found = renderer.render(&region, |_, _| true).unwrap().unwrap();
+    assert_eq!(found.report.size, [7, 5]);
+    for (i, pixel) in found.pixels().enumerate() {
+        assert_eq!(pixel, pixels[(i / 7 + 4) * 17 + i % 7 + 6], "pixel {i}");
+    }
+    for (size, at) in [([12, 5], [6, 4]), ([1, 1], [u32::MAX, 0]), ([7, 8], [0, 4])] {
+        let error = renderer.render(&part(&whole, size, at), |_, _| true);
+        assert!(error.err().unwrap().contains("beyond the frame"));
+    }
+}
+
+#[test]
+fn filtered_previews_end_as_the_finished_picture_and_change_nothing() {
+    let mut job = camera();
+    job.settings.denoise = true;
+    let mut renderer = scene();
+    let mut task = renderer.progressive(&job, REVISION).unwrap();
+    // Before the first path there is nothing to filter.
+    assert!(
+        task.cleaned_preview()
+            .unwrap()
+            .pixels()
+            .all(|p| p == [0.; 4])
+    );
+    task.advance(4, |_| true).unwrap();
+    let before = task.checkpoint().unwrap();
+    let raw: Vec<_> = task.preview().unwrap().pixels().collect();
+    let clean: Vec<_> = task.cleaned_preview().unwrap().pixels().collect();
+    assert_ne!(raw, clean);
+    assert_eq!(task.checkpoint().unwrap(), before);
+    task.advance(u32::MAX, |_| true).unwrap();
+    let last = task.cleaned_preview().unwrap();
+    compare(&last, &task.finish(|_, _| true).unwrap().unwrap());
+    assert_eq!(last.rgba8().unwrap().len(), 17 * 11 * 4);
+}
+
+#[test]
+fn other_lights_need_no_new_scene() {
+    let job = camera();
+    let mut renderer = scene();
+    let before = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    let night = || Lights {
+        environment: [0.3, 0.1, 0.],
+        ..Default::default()
+    };
+    renderer.set_lights(night()).unwrap();
+    let changed = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    assert!(before.pixels().ne(changed.pixels()));
+    assert!(changed.pixels().any(|p| p[0] > p[2] + 0.01));
+    let mut wrong = night();
+    wrong.environment[0] = f32::NAN;
+    assert!(renderer.set_lights(wrong).is_err());
+    compare(
+        &renderer.render(&job, |_, _| true).unwrap().unwrap(),
+        &changed,
+    );
+}

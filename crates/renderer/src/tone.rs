@@ -4,7 +4,7 @@ use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
 
 /// Display curve applied only to PNG after exposure.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToneMapping {
     None,

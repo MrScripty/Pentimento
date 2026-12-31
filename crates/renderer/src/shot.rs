@@ -7,9 +7,20 @@ mod grain;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod native;
 
+/// The picture is a part of a larger frame, as when only a region is rendered.
+/// On the CPU it holds exactly the pixels that the whole frame would have there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Crop {
+    /// Width and height of the whole frame, which the field of view refers to.
+    pub frame: [u32; 2],
+    /// Left and top edge of the picture in the frame.
+    pub at: [u32; 2],
+}
+
 /// Display and lens settings. An absent aperture selects a pinhole.
 /// Tone None selects the legacy preview curve. ToneMapping::None clips.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct View {
     pub tone: Option<ToneMapping>,
@@ -20,8 +31,11 @@ pub struct View {
     pub aperture: Option<f32>,
     /// Distance to the plane of focus, in metres. Defaults to the target.
     pub focus: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
 }
 struct Lens {
+    crop: Crop,
     sampler: Sampler,
     eye: Vec3,
     forward: Vec3,
@@ -35,10 +49,14 @@ struct Lens {
 impl Lens {
     fn path(&self, settings: &RenderSettings, i: usize, n: u32) -> LightPath {
         let width = settings.width as usize;
+        let Crop { frame, at } = self.crop;
+        let x = i % width + at[0] as usize;
+        let y = i / width + at[1] as usize;
         let pixel = Vec2::new(
-            (i % width) as f32 - settings.width as f32 * 0.5,
-            (i / width) as f32 - settings.height as f32 * 0.5,
+            x as f32 - frame[0] as f32 * 0.5,
+            y as f32 - frame[1] as f32 * 0.5,
         );
+        let i = y * frame[0] as usize + x;
         let mut random = Random::camera(i, settings.seed, n, self.sampler);
         let (origin, dir) = self.ray(pixel, &mut random);
         LightPath::new(origin, dir, random)
@@ -54,7 +72,11 @@ impl Lens {
             .ok_or("Camera direction parallel to up")?;
         let up = right.cross(forward);
         let tangent = (0.5 * s.vertical_fov.to_radians()).tan();
-        let scale = 2. * tangent / s.height as f32;
+        let crop = view.and_then(|v| v.crop).unwrap_or(Crop {
+            frame: [s.width, s.height],
+            at: [0; 2],
+        });
+        let scale = 2. * tangent / crop.frame[1] as f32;
         // 24 mm sensor height. The aperture radius is half the focal length
         // divided by the f-number. Rays converge on a plane, not a sphere.
         let aperture = view
@@ -62,6 +84,7 @@ impl Lens {
             .map_or(0., |v| 0.006 / (tangent * v));
         let focus = view.and_then(|v| v.focus).unwrap_or_else(|| aim.length());
         Ok(Self {
+            crop,
             sampler: view.map_or(Sampler::Independent, |v| v.sampler),
             eye,
             forward,
@@ -109,6 +132,15 @@ impl RenderSettings {
             || !s.seconds.is_finite()
         {
             return Err("Invalid dimensions, sample count, field of view, time or exposure".into());
+        }
+        if let Some(Crop { frame, at }) = view.crop
+            && ![s.width, s.height]
+                .iter()
+                .zip(at)
+                .zip(frame)
+                .all(|((size, at), frame)| at.checked_add(*size).is_some_and(|end| end <= frame))
+        {
+            return Err("The region reaches beyond the frame".into());
         }
         let count = (s.width as usize)
             .checked_mul(s.height as usize)
@@ -337,6 +369,10 @@ impl Film {
 
     /// Straight-alpha sRGB picture, after the camera's exposure and tone curve.
     pub fn png(&self) -> Result<Vec<u8>, String> {
+        encoding::png_file(&self.rgba()?, self.settings.width, self.settings.height)
+    }
+
+    fn rgba(&self) -> Result<Vec<u8>, String> {
         self.check()?;
         let s = &self.settings;
         let bloom = (self.bloom > 0.).then(|| Bloom::new(&self.pixels, s));
@@ -357,7 +393,7 @@ impl Film {
                 pixel[..3].copy_from_slice(&mapped.to_array().map(painting::srgb::linear_to_srgb));
                 pixel[3] = (sum.w * 255. / s.samples as f32).round() as u8;
             });
-        encoding::png_file(&bytes, s.width, s.height)
+        Ok(bytes)
     }
 
     /// Scene-linear, premultiplied RGBA half floats, for compositing.

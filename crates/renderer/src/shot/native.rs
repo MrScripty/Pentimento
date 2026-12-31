@@ -112,6 +112,14 @@ impl Frame {
         self.film.pixels.iter().map(move |p| (*p / n).to_array())
     }
 
+    /// Straight-alpha sRGB bytes for the screen, after exposure and tone curve.
+    pub fn rgba8(&self) -> Result<Vec<u8>, String> {
+        if self.film.space != ColorSpace::Rec709 {
+            return Err("The screen requires Rec.709 output".into());
+        }
+        self.film.rgba()
+    }
+
     pub fn encode(&self, format: OutputFormat) -> Result<Vec<u8>, String> {
         match format {
             OutputFormat::Png if self.passes.is_some() || self.film.space != ColorSpace::Rec709 => {
@@ -233,6 +241,8 @@ impl Renderer {
                 scale: lens.scale,
                 aperture: lens.aperture,
                 focus: lens.focus,
+                corner: Vec2::from(lens.crop.at.map(|v| v as f32))
+                    - 0.5 * Vec2::from(lens.crop.frame.map(|v| v as f32)),
             };
             let size = [film.settings.width, film.settings.height];
             let report = RenderReport {
@@ -264,6 +274,21 @@ impl Renderer {
                 passes: None,
             }))
         }
+    }
+
+    /// Light the same objects differently. Meshes, materials and their spatial
+    /// index stay as they are.
+    pub fn set_lights(&mut self, lights: impl Lighting + 'static) -> Result<(), String> {
+        lights.validate()?;
+        #[cfg(feature = "gpu")]
+        let diffuse_lights = gpu::resident::lights(&lights);
+        self.studio.environment = environment::EnvironmentSampler::new(&lights);
+        self.studio.lights = Box::new(lights);
+        #[cfg(feature = "gpu")]
+        {
+            self.diffuse_lights = diffuse_lights;
+        }
+        Ok(())
     }
 
     /// The color space used for light transport in the prepared scene.
