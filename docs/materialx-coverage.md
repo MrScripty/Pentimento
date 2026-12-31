@@ -10,7 +10,7 @@ Use a Python environment with the `MaterialX==1.39.4` package and its standard l
 cargo +1.99.1 test --locked --offline --profile ci -p pentimento-renderer --lib materialx
 cargo +1.99.1 build --locked --offline --profile ci -p pentimento-renderer --bin pentimento-render-agent
 python3 tests/agent/materialx_coverage.py target/ci/pentimento-render-agent \
-  --output /tmp/pentimento-materialx-check --minimum 677
+  --output /tmp/pentimento-materialx-check --minimum 683
 ```
 
 The probe writes the XML fixtures and `results.tsv` with one row per definition, style and output port. It round-trips each fixture through the SDK, checks document validity and verifies overload resolution. It then loads the XML onto a triangle in the worker and requests a one-sample, 1×1 CPU render with finite mean RGBA. Numeric results connect to an unlit surface through a suitable adapter. Matrices connect through a determinant. Each scalar output of a multi-output node is exercised separately.
@@ -19,16 +19,17 @@ The explicit form supplies the SDK definition name and declared literal defaults
 
 | MaterialX 1.39.4 `stdlib_defs.mtlx` result | Definitions |
 | --- | ---: |
-| Both forms passed | 674 |
+| Both forms passed | 680 |
 | Only compact passed | 3 |
 | Both forms rejected | 0 |
-| No output adapter | 12 |
+| No output adapter | 6 |
 | Total | 689 |
 
-**677 of 677 tested definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
+**683 of 683 tested definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
 
 - `transformpoint`, `transformvector` and `transformnormal` require explicit `object` or `world` spaces. The SDK's empty literal defaults are rejected.
-- The probe skips three string, three filename, two displacement shader, two volume shader, one light shader and one volume material definitions. Literal filenames and string controls are exercised as inputs. There is no general string or filename graph evaluator.
+- The six string and filename definitions use a second, two-texel red and green image. Each graph must select the right filename and nearest filtering at U = 0.4. The worker must report opaque red within 0.00001 per channel. The uniform-property probes exercise the default in explicit form and a property override in compact form.
+- The probe skips two displacement shader, two volume shader, one light shader and one volume material definitions.
 - Seven additional surface definitions from outside `stdlib_defs.mtlx` are checked separately with default ports. Standard Surface 1.0.0 and 1.0.1, OpenPBR 1.1, glTF PBR 2.0.1 and USD Preview Surface 2.6 pass. Disney Principled and generic `surface` are rejected.
 
 ## Surface semantics
@@ -66,6 +67,8 @@ Pass per-object geometry properties to `MaterialX::with_bindings` or add `proper
 }
 ```
 
+`constant`, `dot` and `geompropvalueuniform` can supply a uniform `string` or `filename` to another node. The latter reads a matching string or filename property, falling back to its default input when absent. The worker syntax for a filename property is `{"type":"filename","value":"paint.png"}`. A filename can select only explicitly supplied image keys.
+
 `geompropvalue` reads a matching property or evaluates its own default input when absent. Supported property types are `boolean`, `integer`, `float`, `vector2`, `vector3`, `vector4`, `color3` and `color4`. RGB values are linear Rec.709. Alpha and vectors are raw data. The `frame` node reads the reserved float property `pentimento:frame` and defaults to 1. The `time` node independently reads render time in seconds.
 
-Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations, custom BSDF closures, volumes and displacement. Local single-output nodegraph definitions can use typed interface bindings and literal defaults. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes and 512 registers. Each matrix occupies four registers.
+Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations, custom BSDF closures, volumes and displacement. Local nodegraph definitions can use typed interface bindings and literal defaults. Multi-output definitions support named scalar, integer, boolean, vector and color results. Shared branches within one instance are compiled once. Unused output branches are skipped. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes and 512 registers. Each matrix occupies four registers.

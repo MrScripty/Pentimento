@@ -1,9 +1,13 @@
-//! Portable, single-output node definitions implemented by local nodegraphs.
+//! Portable node definitions implemented by local nodegraphs.
 //! Each expansion binds caller ports to this instance's interface. References
 //! to the same node from two different instances must never share those slots.
 use super::*;
 
-pub(super) enum Compiled {
+pub(super) type Outputs<'a> = HashMap<&'a str, (&'a str, Slot)>;
+
+pub(super) enum Compiled<'a> {
+    Outputs(Outputs<'a>),
+    Uniform(Uniform<'a>),
     Value(Slot),
     Shader(Surface),
 }
@@ -55,9 +59,16 @@ impl<'a> Definitions<'a> {
                 && node
                     .attribute("version")
                     .is_none_or(|v| def.attribute("version") == Some(v))
-                && def
-                    .children()
-                    .any(|n| tag(n) == "output" && n.attribute("type") == node.attribute("type"))
+                && {
+                    let mut outputs = def.children().filter(|n| tag(*n) == "output");
+                    let first = outputs.next();
+                    if node.attribute("type") == Some("multioutput") {
+                        outputs.next().is_some()
+                    } else {
+                        first.is_some_and(|n| n.attribute("type") == node.attribute("type"))
+                            && outputs.next().is_none()
+                    }
+                }
         });
         let def = matches.next().ok_or("no matching local nodedef")?;
         if matches.next().is_some() {
@@ -68,7 +79,11 @@ impl<'a> Definitions<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    pub(super) fn instantiate(&mut self, node: Element<'a>, def: Element<'a>) -> Result<Compiled> {
+    pub(super) fn instantiate(
+        &mut self,
+        node: Element<'a>,
+        def: Element<'a>,
+    ) -> Result<Compiled<'a>> {
         let graph = *self
             .definitions
             .implementations
@@ -81,7 +96,7 @@ impl<'a> Compiler<'a> {
             return Err("nodedef nesting exceeds 16 instances".into());
         }
         let mut bindings = HashMap::new();
-        let mut output = None;
+        let mut outputs = Vec::new();
         for port in def.children().filter(|n| n.is_element()) {
             match tag(port) {
                 "input" => {
@@ -95,14 +110,14 @@ impl<'a> Compiler<'a> {
                     }
                     bindings.insert(key, actual);
                 }
-                "output" if output.is_none() => {
+                "output" => {
                     let found = self.lookup(graph, name(port)?)?;
                     if tag(found) != "output" || ty(found)? != ty(port)? {
                         return Err("nodedef output does not match implementation".into());
                     }
-                    output = Some(found);
+                    outputs.push(found);
                 }
-                _ => return Err("expected inputs and a single nodedef output".into()),
+                _ => return Err("expected nodedef inputs and outputs".into()),
             }
         }
         for input in node.children().filter(|n| n.is_element()) {
@@ -111,13 +126,61 @@ impl<'a> Compiler<'a> {
             }
         }
         self.instances.push(Instance { graph, bindings });
-        let output = output.ok_or("missing nodedef output")?;
+        if outputs.len() > 1 {
+            let result = self.local_outputs(node, graph, outputs)?;
+            self.instances.pop();
+            return Ok(Compiled::Outputs(result));
+        }
+        let output = outputs.pop().ok_or("missing nodedef output")?;
         let (source, port) = self.source(output)?;
         if port == source || port.has_attribute("channels") || ty(source)? == "multioutput" {
             return Err("nodedef output requires a single typed node".into());
         }
         let result = self.lower(source)?;
         self.instances.pop();
+        Ok(result)
+    }
+
+    // Resolve the requested output branches together. Shared producers are
+    // evaluated once for this instance, and unused branches stay unreachable.
+    fn local_outputs(
+        &mut self,
+        node: Element<'a>,
+        graph: Element<'a>,
+        outputs: Vec<Element<'a>>,
+    ) -> Result<Outputs<'a>> {
+        let names = self
+            .requested
+            .remove(&node.id())
+            .ok_or("missing named local outputs")?;
+        let mut roots = Vec::new();
+        let mut selected = Vec::new();
+        for output in outputs {
+            let key = name(output)?;
+            if names.contains(key) {
+                width(ty(output)?)?;
+                if let Some(root) = self.require(output)? {
+                    roots.push(root);
+                }
+                selected.push((key, output));
+            }
+        }
+        if selected.len() != names.len() {
+            return Err("unknown local output".into());
+        }
+        let order = self.lower_nodes(&roots)?;
+        let mut ports = Ports {
+            c: self,
+            node: graph,
+            inputs: selected.iter().copied().collect(),
+        };
+        let mut result = HashMap::new();
+        for (key, output) in selected {
+            let t = ty(output)?;
+            let value = ports.value(key, t, 0.)?;
+            result.insert(key, (t, value));
+        }
+        self.forget(order);
         Ok(result)
     }
 }

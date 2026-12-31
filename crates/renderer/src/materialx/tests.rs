@@ -716,4 +716,5 @@ fn exr_textures_unassociate_color_but_preserve_raw_channels() {
     }
 }
 
+mod resources;
 mod typed;

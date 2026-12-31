@@ -223,7 +223,7 @@ In Rust call `Frame::display_png` or `FrameLightmap::display_png` with a validat
 
 ## Object-specific shader inputs
 
-Each MaterialX binding in `load` and `set_materials` accepts optional `properties`. Supply a JSON object keyed by the graph's `geompropvalue` names, for example `{"finish":{"type":"color3","value":[0.2,0.4,0.6]}}`. Types include boolean, integer, float, vector2 through vector4 and color3 or color4. Colors use scene-linear Rec.709. Missing properties use graph defaults. Type errors reject the replacement and leave prior bindings intact. A float `pentimento:frame` supplies the frame node independently of seconds. See the [MaterialX coverage report](materialx-coverage.md).
+Each MaterialX binding in `load` and `set_materials` accepts optional `properties`. Supply a JSON object keyed by the graph's `geompropvalue` names, for example `{"finish":{"type":"color3","value":[0.2,0.4,0.6]}}`. Types include boolean, integer, float, vector2 through vector4, color3 or color4, string and filename. Filenames resolve only to image keys supplied by the host. Colors use scene-linear Rec.709. Missing properties use graph defaults. Type errors reject the replacement and leave prior bindings intact. A float `pentimento:frame` supplies the frame node independently of seconds. See the [MaterialX coverage report](materialx-coverage.md).
 
 ## GPU-resident rendering
 

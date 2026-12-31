@@ -29,7 +29,10 @@ def request(worker, op, **fields):
 def load(worker):
     scene = {
         "materials": [{}],
-        "textures": [{"width": 1, "height": 1, "rgba": [128, 64, 192, 255]}],
+        "textures": [
+            {"width": 1, "height": 1, "rgba": [128, 64, 192, 255]},
+            {"width": 2, "height": 1, "rgba": [255, 0, 0, 255, 0, 255, 0, 255]},
+        ],
         "meshes": [
             {
                 "id": 1,
@@ -40,7 +43,13 @@ def load(worker):
         ],
     }
     reply = request(
-        worker, "load", scene=scene, images=[{"key": "probe.png", "texture": 0}]
+        worker,
+        "load",
+        scene=scene,
+        images=[
+            {"key": "probe.png", "texture": 0},
+            {"key": "selector.png", "texture": 1},
+        ],
     )
     if "error" in reply:
         raise RuntimeError(reply["error"])
@@ -60,12 +69,44 @@ value_types = {
 }
 
 
+def resource_graph(doc, node, style):
+    # At u=0.4 the closest texel is red, while linear filtering also
+    # contributes green. Ignoring a binding or selecting the wrong file
+    # therefore changes the measured output.
+    kind = node.getType()
+    category = node.getCategory()
+    selector = "selector.png" if kind == "filename" else "closest"
+    key = {"constant": "value", "dot": "in", "geompropvalueuniform": "default"}[
+        category
+    ]
+    if category == "geompropvalueuniform":
+        node.addInput("geomprop", "string").setValueString("resource")
+        if style == "compact":
+            selector = "probe.png" if kind == "filename" else "linear"
+    node.addInput(key, kind).setValueString(selector)
+    if style == "compact":
+        node.removeAttribute("nodedef")
+    image = doc.addNode("image", "texture", "color3")
+    image.addInput("texcoord", "vector2").setValueString("0.4,0.5")
+    if kind == "filename":
+        image.setConnectedNode("file", node)
+        image.addInput("filtertype", "string").setValueString("closest")
+    else:
+        image.addInput("file", "filename").setValueString("selector.png")
+        image.setConnectedNode("filtertype", node)
+    sink = doc.addNode("surface_unlit", "sink", "surfaceshader")
+    sink.setConnectedNode("emission_color", image)
+    return doc
+
+
 def graph(lib, nd, style, port):
     t = nd.getType()
 
     doc = mx.createDocument()
     doc.setDataLibrary(lib)
     n = doc.addNodeInstance(nd, "probe")
+    if t in ("filename", "string"):
+        return resource_graph(doc, n, style)
     if style == "surface":
         return doc
     for i in nd.getActiveInputs():
@@ -133,7 +174,7 @@ def graph(lib, nd, style, port):
 def probe(worker, lib, nd, style, port, output):
     kind = nd.getType()
     if (
-        kind not in value_types | {"multioutput", "surfaceshader"}
+        kind not in value_types | {"multioutput", "surfaceshader", "filename", "string"}
         and nd.getName() != "ND_surfacematerial"
     ):
         return "untested", f"No isolated output adapter for {kind}"
@@ -156,9 +197,15 @@ def probe(worker, lib, nd, style, port, output):
                 f"{nd.getName()} ({style}) failed overload resolution on {node.getName()}"
             )
     root = "probe" if kind in {"surfaceshader", "material"} else "sink"
-    reply = request(
-        worker, "set_materials", materials=[{"object": 1, "xml": xml, "name": root}]
-    )
+    binding = {"object": 1, "xml": xml, "name": root}
+    if nd.getNodeString() == "geompropvalueuniform" and style == "compact":
+        binding["properties"] = {
+            "resource": {
+                "type": kind,
+                "value": "selector.png" if kind == "filename" else "closest",
+            }
+        }
+    reply = request(worker, "set_materials", materials=[binding])
     if "error" in reply:
         if reply["error"]["code"] != "invalid_material":
             raise RuntimeError(reply)
@@ -173,6 +220,14 @@ def probe(worker, lib, nd, style, port, output):
     )
     if "error" in reply or not all(map(math.isfinite, reply["result"]["mean_rgba"])):
         raise RuntimeError(f"{nd.getName()} ({style}) failed worker sampling: {reply}")
+    if kind in ("filename", "string"):
+        actual = reply["result"]["mean_rgba"]
+        if len(actual) != 4 or not all(
+            math.isclose(x, y, abs_tol=1e-5) for x, y in zip(actual, [1, 0, 0, 1])
+        ):
+            raise RuntimeError(
+                f"{nd.getName()} ({style}) expected opaque red, got {actual}"
+            )
     return "accepted", ""
 
 
@@ -233,7 +288,7 @@ def measure(worker, library, output):
         failures = sum(summaries[n] == "rejected" for n in names)
         if failures:
             missing.append(f"{category} ({failures})")
-    print("Rejected overloads:", ", ".join(sorted(missing)))
+    print("Rejected overloads:", ", ".join(sorted(missing)) or "none")
     return accepted
 
 

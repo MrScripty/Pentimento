@@ -41,8 +41,8 @@ mod texture;
 /// Unsupported reachable operations fail at compile time. The
 /// selected surface replaces the object's previous material on every ray.
 ///
-/// A local, single-output nodedef with a nodegraph implementation may bind
-/// typed interface inputs or use literal defaults. Up to 16 nested definitions,
+/// Local nodegraph definitions may bind typed interface inputs, use literal
+/// defaults and expose multiple numeric outputs. Up to 16 nested definitions,
 /// 32 aliases per port, 1024 expanded nodes and 512 numeric registers are
 /// supported. No external includes, source-code implementations, volumes,
 /// displacement or custom BSDF closures. Noise nodes use a point-sampled gradient lattice.
@@ -53,7 +53,8 @@ type Images = HashMap<String, MaterialImage>;
 
 /// A per-object MaterialX geometry property. RGB components are scene-linear
 /// Rec.709. Vector, scalar and alpha components are unmodified data.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+/// Filenames select explicitly supplied images. They never open files.
+#[derive(Clone, Debug, serde::Deserialize)]
 #[serde(
     tag = "type",
     content = "value",
@@ -61,6 +62,8 @@ type Images = HashMap<String, MaterialImage>;
     deny_unknown_fields
 )]
 pub enum GeometryProperty {
+    String(String),
+    Filename(String),
     Boolean(bool),
     Integer(i32),
     Float(f32),

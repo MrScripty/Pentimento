@@ -266,7 +266,7 @@ fn frame_is_an_independent_application_property() {
         )
     };
     let frame = GeometryProperty::Float(12.5);
-    let default = compile("frame", frame).unwrap();
+    let default = compile("frame", frame.clone()).unwrap();
     let explicit = compile("pentimento:frame", frame).unwrap();
     assert_eq!(sample(&default, 0.25).emission, Vec3::ONE);
     assert_eq!(sample(&explicit, 0.25).emission, Vec3::splat(12.5));

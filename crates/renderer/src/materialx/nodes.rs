@@ -76,8 +76,10 @@ impl<'a> Ports<'a, '_> {
 
     pub(super) fn texture_source(&mut self, key: &str, t: &str) -> Result<texture::Source> {
         let input = *self.inputs.get(key).ok_or("missing image filename")?;
-        let source = self.c.source(input)?.0;
-        let file = self.text(key, "filename", "")?;
+        let Uniform {
+            value: file,
+            source,
+        } = self.uniform(key, "filename", "")?;
         if file.is_empty() {
             return Err("missing image filename".into());
         }
@@ -86,6 +88,11 @@ impl<'a> Ports<'a, '_> {
             .find_map(|n| n.attribute("fileprefix"))
             .unwrap_or_default();
         let key = format!("{prefix}{file}");
+        let source = if input.has_attribute("colorspace") || self.node.has_attribute("colorspace") {
+            input
+        } else {
+            source
+        };
         let explicit = if t.starts_with("color")
             && !source.ancestors().any(|n| n.has_attribute("colorspace"))
         {

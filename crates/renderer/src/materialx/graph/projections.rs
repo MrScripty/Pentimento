@@ -10,19 +10,19 @@ impl Ports<'_, '_> {
             return Ok(default);
         };
         use GeometryProperty::*;
-        let v = match (t, *value) {
-            ("integer", Integer(i)) => scalar::integer(i),
+        let v = match (t, value) {
+            ("integer", Integer(i)) => scalar::integer(*i),
             ("boolean", Boolean(b)) => {
-                if b {
+                if *b {
                     Vec4::ONE
                 } else {
                     Vec4::ZERO
                 }
             }
-            ("float", Float(x)) => Vec4::splat(x),
-            ("vector2", Vector2(a)) => pair(Vec2::from(a)),
-            ("vector3", Vector3(a)) | ("color3", Color3(a)) => Vec3::from(a).extend(0.),
-            ("vector4", Vector4(a)) | ("color4", Color4(a)) => Vec4::from(a),
+            ("float", Float(x)) => Vec4::splat(*x),
+            ("vector2", Vector2(a)) => pair(Vec2::from(*a)),
+            ("vector3", Vector3(a)) | ("color3", Color3(a)) => Vec3::from(*a).extend(0.),
+            ("vector4", Vector4(a)) | ("color4", Color4(a)) => Vec4::from(*a),
             _ => return Err(format!("expected {t} geometry property '{}'", label(name))),
         };
         if !v.is_finite() {

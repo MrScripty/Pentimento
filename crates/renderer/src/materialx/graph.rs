@@ -87,6 +87,9 @@ pub(super) fn compile(
         names: HashMap::new(),
         slots: HashMap::new(),
         shaders: HashMap::new(),
+        uniforms: HashMap::new(),
+        outputs: HashMap::new(),
+        requested: HashMap::new(),
         code: Vec::new(),
     };
     for el in root.descendants().filter(|n| n.is_element()).skip(1) {
@@ -160,19 +163,36 @@ struct Compiler<'a> {
     expanded: usize,
     slots: HashMap<NodeId, Slot>,
     shaders: HashMap<NodeId, Surface>,
+    uniforms: HashMap<NodeId, Uniform<'a>>,
+    outputs: HashMap<NodeId, definitions::Outputs<'a>>,
+    requested: HashMap<NodeId, HashSet<&'a str>>,
     code: Vec<Instruction>,
 }
 
 impl<'a> Compiler<'a> {
-    fn lower(&mut self, root: Element<'a>) -> Result<Compiled> {
-        let order = self.order(root)?;
-        let mut shader = None;
+    fn lower(&mut self, root: Element<'a>) -> Result<Compiled<'a>> {
+        let order = self.lower_nodes(&[root])?;
+        let compiled = if let Some(shader) = self.shaders.get(&root.id()) {
+            Compiled::Shader(shader.clone())
+        } else if let Some(value) = self.uniforms.get(&root.id()) {
+            Compiled::Uniform(*value)
+        } else {
+            Compiled::Value(*self.slots.get(&root.id()).ok_or("missing graph result")?)
+        };
+        self.forget(order);
+        Ok(compiled)
+    }
+
+    fn lower_nodes(&mut self, roots: &[Element<'a>]) -> Result<Vec<Element<'a>>> {
+        let order = self.order(roots)?;
         for &el in &order {
             let result = if let Some(def) = self.definitions.find(el)? {
                 self.instantiate(el, def)?
             } else {
                 let mut ports = Ports::new(self, el)?;
-                let result = if ty(el)? == "surfaceshader" {
+                let result = if matches!(ty(el)?, "string" | "filename") {
+                    Compiled::Uniform(ports.uniform_node()?)
+                } else if ty(el)? == "surfaceshader" {
                     Compiled::Shader(match tag(el) {
                         "standard_surface" | "surface_unlit" | "convert" => ports.surface()?,
                         "mix" | "dot" => ports.compose()?,
@@ -193,7 +213,12 @@ impl<'a> Compiler<'a> {
                 result
             };
             match result {
-                Compiled::Shader(s) if el == root => shader = Some(s),
+                Compiled::Uniform(value) => {
+                    self.uniforms.insert(el.id(), value);
+                }
+                Compiled::Outputs(outputs) => {
+                    self.outputs.insert(el.id(), outputs);
+                }
                 Compiled::Shader(s) => {
                     self.shaders.insert(el.id(), s);
                 }
@@ -205,18 +230,19 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        let compiled = if let Some(shader) = shader {
-            Compiled::Shader(shader)
-        } else {
-            Compiled::Value(*self.slots.get(&root.id()).ok_or("missing graph result")?)
-        };
+        Ok(order)
+    }
+
+    fn forget(&mut self, order: Vec<Element<'a>>) {
         // Keep ancestor slots, but never reuse this instance's intermediate
         // results when another instance binds different inputs.
         for el in order {
             self.slots.remove(&el.id());
             self.shaders.remove(&el.id());
+            self.uniforms.remove(&el.id());
+            self.outputs.remove(&el.id());
+            self.requested.remove(&el.id());
         }
-        Ok(compiled)
     }
 
     fn emit(&mut self, op: Op) -> Result<Slot> {
@@ -252,9 +278,10 @@ impl<'a> Compiler<'a> {
                 };
                 let source = self.lookup(parent, node)?;
                 if ty(source)? == "multioutput" {
-                    if port.attribute("output").is_none() || ty(port)? != "float" {
-                        return Err("select a named scalar output".into());
+                    if port.attribute("output").is_none() || port.has_attribute("channels") {
+                        return Err("select a complete named output".into());
                     }
+                    width(ty(port)?)?;
                 } else if port.attribute("output").is_some_and(|s| s != "out") {
                     return Err("unknown node output".into());
                 } else if !port.has_attribute("channels") && ty(source)? != ty(port)? {
@@ -320,17 +347,34 @@ impl<'a> Compiler<'a> {
         Err("cyclic or excessively nested graph ports".into())
     }
 
+    fn require(&mut self, input: Element<'a>) -> Result<Option<Element<'a>>> {
+        let (source, port) = self.source(input)?;
+        if source == port {
+            return Ok(None);
+        }
+        if ty(source)? == "multioutput" {
+            let output = port.attribute("output").ok_or("missing named output")?;
+            self.requested
+                .entry(source.id())
+                .or_default()
+                .insert(output);
+        }
+        Ok(Some(source))
+    }
+
     // Iterative depth-first postorder. Shared branches are compiled once and
     // depth is bounded by the XML budget instead of the machine stack.
-    fn order(&mut self, root: Element<'a>) -> Result<Vec<Element<'a>>> {
+    fn order(&mut self, roots: &[Element<'a>]) -> Result<Vec<Element<'a>>> {
         let mut order = Vec::new();
         let mut active = HashSet::new();
         let mut done = HashSet::new();
-        let mut pending = vec![(root, false)];
+        let mut pending: Vec<_> = roots.iter().map(|&n| (n, false)).collect();
         while let Some((el, visited)) = pending.pop() {
             if done.contains(&el.id())
                 || self.slots.contains_key(&el.id())
                 || self.shaders.contains_key(&el.id())
+                || self.uniforms.contains_key(&el.id())
+                || self.outputs.contains_key(&el.id())
             {
                 continue;
             }
@@ -352,14 +396,21 @@ impl<'a> Compiler<'a> {
                 if tag(input) != "input" {
                     return Err("unsupported child of shader node".into());
                 }
-                let (source, port) = self.source(input)?;
-                if source != port {
+                if let Some(source) = self.require(input)? {
                     pending.push((source, false));
                 }
             }
         }
         Ok(order)
     }
+}
+
+// Uniform resources resolve before shading. Preserve the value's source for
+// fileprefix and colorspace inheritance through dots and local definitions.
+#[derive(Clone, Copy)]
+struct Uniform<'a> {
+    value: &'a str,
+    source: Element<'a>,
 }
 
 struct Ports<'a, 'b> {
@@ -388,17 +439,56 @@ impl<'a, 'b> Ports<'a, 'b> {
         Ok(())
     }
 
+    fn uniform_node(&mut self) -> Result<Uniform<'a>> {
+        let t = ty(self.node)?;
+        match tag(self.node) {
+            "constant" => self.uniform("value", t, ""),
+            "dot" => {
+                self.text("note", "string", "")?;
+                self.uniform("in", t, "")
+            }
+            "geompropvalueuniform" => {
+                let name = self.text("geomprop", "string", "")?;
+                let fallback = self.uniform("default", t, "")?;
+                let value = match (t, self.c.properties.get(name)) {
+                    (_, None) => return Ok(fallback),
+                    ("string", Some(GeometryProperty::String(s)))
+                    | ("filename", Some(GeometryProperty::Filename(s))) => s.as_str(),
+                    _ => return Err(format!("expected {t} geometry property '{}'", label(name))),
+                };
+                Ok(Uniform {
+                    value,
+                    source: self.node,
+                })
+            }
+            _ => Err("unsupported uniform resource node".into()),
+        }
+    }
+
     fn text(&mut self, id: &str, t: &str, default: &'a str) -> Result<&'a str> {
+        Ok(self.uniform(id, t, default)?.value)
+    }
+
+    fn uniform(&mut self, id: &str, t: &str, default: &'a str) -> Result<Uniform<'a>> {
         let Some(input) = self.inputs.remove(id) else {
-            return Ok(default);
+            return Ok(Uniform {
+                value: default,
+                source: self.node,
+            });
         };
-        let (source, _) = self.c.source(input)?;
-        if ty(input)? != t {
+        let (source, port) = self.c.source(input)?;
+        if ty(input)? != t || port.has_attribute("channels") {
             return Err(format!("expected {t} for {id}"));
         }
-        source
-            .attribute("value")
-            .ok_or_else(|| format!("expected literal {id}"))
+        if source == port {
+            let value = source.attribute("value").ok_or("missing literal")?;
+            return Ok(Uniform { value, source });
+        }
+        self.c
+            .uniforms
+            .get(&source.id())
+            .copied()
+            .ok_or_else(|| format!("expected uniform {id}"))
     }
 
     fn value(&mut self, id: &str, t: &str, default: f32) -> Result<Slot> {
@@ -467,12 +557,23 @@ impl<'a, 'b> Ports<'a, 'b> {
                 None => Op::Literal(linear),
             });
         }
+        if let Some(outputs) = self.c.outputs.get(&source.id()) {
+            let output = port.attribute("output").ok_or("missing named output")?;
+            let &(actual, slot) = outputs.get(output).ok_or("unknown local output")?;
+            if t != actual {
+                return Err(format!("type mismatch on local output '{}'", label(output)));
+            }
+            return Ok(slot);
+        }
         let reg = *self
             .c
             .slots
             .get(&source.id())
             .ok_or("missing compiled input")?;
         if ty(source)? == "multioutput" {
+            if t != "float" {
+                return Err("expected scalar separate output".into());
+            }
             let input = self.c.lookup(source, "in")?;
             let output = port.attribute("output").ok_or("missing named output")?;
             let channel = output.strip_prefix("out").ok_or("invalid named output")?;
