@@ -364,6 +364,26 @@ fn exported(world: &mut World, selected_only: bool) -> Vec<Entity> {
     entities
 }
 
+/// Everything that shows and throws light back, which includes the ground. The ground is
+/// no object, so files of the scene do not have it.
+#[cfg(feature = "atmosphere")]
+fn shown(world: &mut World) -> Vec<Entity> {
+    let mut entities = exported(world, false);
+    let mut grounds = world
+        .query_filtered::<(Entity, Option<&Visibility>), (With<crate::Ground>, With<Mesh3d>)>();
+    let visible =
+        |(_, visible): &(Entity, Option<&Visibility>)| *visible != Some(&Visibility::Hidden);
+    entities.extend(
+        grounds
+            .iter(world)
+            .filter(visible)
+            .map(|(entity, _)| entity),
+    );
+    entities.sort();
+    entities.dedup();
+    entities
+}
+
 /// The surface being sculpted, which its mesh follows only when sculpting ends.
 #[cfg(feature = "sculpting")]
 fn sculpted(world: &World, entity: Entity) -> Option<Mesh> {

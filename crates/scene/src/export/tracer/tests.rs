@@ -298,3 +298,18 @@ fn glow_does_not_depend_on_the_exposure() {
         "all of it real light"
     );
 }
+
+#[test]
+fn the_ground_is_traced_while_it_shows_and_is_never_exported() {
+    let mut world = World::new();
+    let plane = |shown| (Mesh3d::default(), crate::Ground, shown);
+    let ground = world.spawn(plane(Visibility::Visible)).id();
+    let object = world
+        .spawn((Mesh3d::default(), crate::Selectable { id: String::new() }))
+        .id();
+    let both = shown(&mut world);
+    assert!(both.len() == 2 && both.contains(&ground) && both.contains(&object));
+    assert_eq!(exported(&mut world, false), [object]);
+    world.entity_mut(ground).insert(Visibility::Hidden);
+    assert_eq!(shown(&mut world), [object]);
+}

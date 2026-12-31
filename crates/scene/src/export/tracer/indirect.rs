@@ -53,7 +53,7 @@ impl Bake {
     pub(crate) fn capture(world: &mut World) -> Result<Self, String> {
         let settings = world.resource::<SceneLook>().bounce;
         settings.validate()?;
-        let objects = exported(world, false);
+        let objects = shown(world);
         // The floor receives bounces without spreading every probe across the
         // full studio floor. Use all objects when there is only a floor.
         let foreground = objects

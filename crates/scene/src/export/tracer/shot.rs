@@ -99,7 +99,7 @@ impl Snapshot {
             own_geometry: false,
             appearance: true,
         };
-        let mut objects = exported(world, false);
+        let mut objects = shown(world);
         if settings.transparent {
             objects.retain(|entity| world.get::<crate::Ground>(*entity).is_none());
         }
