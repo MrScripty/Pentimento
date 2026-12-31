@@ -59,12 +59,6 @@ impl Session {
             ));
         }
         let (_, job) = command.resolve(&self.defaults, super::MAX_PIXELS)?;
-        if job.passes
-            && u64::from(job.settings.width) * u64::from(job.settings.height)
-                > super::MAX_PASS_PIXELS
-        {
-            return Err(Failure::limit());
-        }
         let id = self.job_id.checked_add(1).ok_or_else(Failure::limit)?;
         let renderer = self
             .renderer
@@ -133,6 +127,14 @@ impl Session {
                 Code::InvalidRequest,
                 "Advance to completion before finishing",
             ));
+        }
+        let job = active.state.job();
+        if job.passes
+            && !matches!(format, Format::ExrChunks)
+            && u64::from(job.settings.width) * u64::from(job.settings.height)
+                > super::MAX_PASS_PIXELS
+        {
+            return Err(Failure::limit());
         }
         self.check_format(
             format,

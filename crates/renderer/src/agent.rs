@@ -114,6 +114,7 @@ enum Format {
     Stats,
     Preview,
     Rgba32f,
+    ExrChunks,
 }
 
 #[derive(Deserialize)]
@@ -296,7 +297,7 @@ impl Session {
                     "atlas_id":self.atlas.current(),
                     "progressive":self.active.as_ref().map(progressive::Active::info),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
-                    "formats":["png","exr","stats","preview","rgba32f"],
+                    "formats":["png","exr","stats","preview","rgba32f","exr_chunks"],
                     "display":self.display.as_ref().map(display::Display::describe),
                     "view_formats":["preview","rgba32f"],
                     "map_formats":["exr","stats","exr_chunks"],
@@ -440,6 +441,7 @@ impl Session {
             job.device = crate::RenderDevice::Gpu;
         }
         if job.passes
+            && !matches!(format, Format::ExrChunks)
             && u64::from(job.settings.width) * u64::from(job.settings.height) > MAX_PASS_PIXELS
         {
             return Err(Failure::limit());
@@ -469,7 +471,7 @@ impl Session {
         if matches!(format, Format::Preview) {
             self.display()?;
         }
-        if !matches!(format, Format::Exr) && passes {
+        if !matches!(format, Format::Exr | Format::ExrChunks) && passes {
             return Err(Failure::new(Code::InvalidRequest, "Passes require EXR"));
         }
         if matches!(format, Format::Png) && space != ColorSpace::Rec709 {
@@ -485,6 +487,11 @@ impl Session {
         let output = match format {
             Format::Png => OutputFormat::Png,
             Format::Exr => OutputFormat::Exr,
+            Format::ExrChunks => {
+                return self
+                    .exports
+                    .store(&frame.report, frame.encode(OutputFormat::Exr));
+            }
             Format::Rgba32f => return self.exports.raw(&frame.report, frame.pixels()),
             Format::Preview => {
                 let display = self.display()?;

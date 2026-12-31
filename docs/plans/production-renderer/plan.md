@@ -4,14 +4,14 @@
 
 [Full production goal and light mapping requirements](goal.md)
 
-**Next slice** Qualify larger worker exports and integrate the light mixer and baking workflows into the editors. See [integration risks and acceptance checks](issues.md) and the [rendering guide](../../renderer.md).
+**Next slice** Integrate the light mixer and baking workflows into the editors, extend volume and light support, and qualify cross-renderer fidelity. See [integration risks and acceptance checks](issues.md) and the [rendering guide](../../renderer.md).
 
 ## Objective and decisions
 
 Artists need reproducible CPU and GPU output from painted Pentimento projects with full MaterialX shading and production controls. Native still rendering comes first. Existing editor, agent, browser and sequence contracts keep their CPU default and existing projects remain readable. New wide-gamut assets require an updated reader. The integration owner starts and maintains this plan in the shared working tree. See [issues](issues.md).
 
 * The renderer crate owns transport and the scene crate owns project reconstruction and publication. Reconstruct the existing output world and bind per-render graphs by object ID. Missing targets, invalid data and unsupported operations must fail before output. Retain the existing PNG and linear EXR publication policy.
-* Use the renderer crate's optional wgpu 30 compute support for batched closest hits. GPU mode traces camera, continuation and first analytic shadow intersections. CPU shading resolves further layers, mesh lights and surroundings. A second WGSL material implementation would split the shading contract. No silent CPU substitution. Hardware acceptance requires actual dispatch and picture comparison.
+* Use the renderer crate's optional wgpu 30 compute support for batched closest hits. GPU mode traces camera, continuation and first analytic shadow intersections. CPU shading resolves further layers, mesh lights and surroundings. The opt-in GPU-resident paths below have separate, restricted shading contracts and reject unsupported inputs. No silent CPU substitution. Hardware acceptance requires actual dispatch and picture comparison.
 * Parse XML with roxmltree 0.21.1 (MIT or Apache-2.0, existing registry lock, immutable nodes for resolving links). Use SDK 1.39.4 for independent validation only. Use a bounded graph compiler for the supported surface vocabulary and explicit texture inputs. Maintain it against the MaterialX definitions and test unsupported cases. Single-output local definitions are included. Broader coverage requires additional conformance work.
 * Scope initial runtime evidence to native Linux x86_64 using Rust 1.99.1 with the agent features. No release or speed claim. Reopen if device limits, representation loss, resource use or authoring requirements invalidate these decisions.
 
@@ -151,3 +151,17 @@ The SDK is used for conformance tests. No runtime plugin loading or automatic in
 | F3 | Integration | Retain the camera scattering event per source and receiver. Check linear lobe gains, neutral reconstruction, PNG views and EXR layers. |
 | F4 | Integration | Reopen an editable single-file EXR with no geometry or device. Validate neutral and altered frames, overlap, metadata and invalid data. |
 | U3 | Texture baking | Directional lighting, AO, bent normals and per-source or grouped direct and indirect outputs. Verify energy, gutters and independent runtime consumption. |
+| A3 | Integration | Preserve CPU sampling state across calls. Resume checkpoints across thread counts and compare both filtered and raw results. Retire worker handles on mutation. |
+
+### Follow-up results on Linux x86-64
+
+The headless APIs and native worker have the following evidence. These checks cover selected scenes. Full production acceptance in [the goal](goal.md) remains open.
+
+* **F2–F4**. [Light map tests](../../../crates/renderer/tests/lightmap.rs) exercise source groups, Kelvin controls, first-event decomposition and receiver-specific relighting at transparent edges. The [restart example](../../../examples/rendering/archive.py) saved one 59,892,888-byte ACEScg EXR with 2,073,600 samples and Cryptomatte. A new process with no scene reproduced the neutral and edited mean RGBA. Switching off one of two symmetrical panels gave a red ratio of 0.50000000018. This fixture used a single camera sample per pixel.
+* **U2–U3**. [Bake tests](../../../crates/renderer/src/bake) cover chart generation and repair, atlas packing, lighting decomposition, gutters, directional response, finite-distance ambient visibility and bent normals. The [Bevy consumer](../../../crates/scene/tests/baked_game.rs) sampled secondary UVs and a half-float lighting texture on two panels. The 128 × 64 GPU frame had linear RGB RMS error 0.000808 against analytic irradiance. The other game engines, GPU baking and compressed runtime textures remain unqualified.
+* **C2**. [Python worker checks](../../../tests/agent/render_client.py) used PyOpenColorIO 2.6, ACES 2.0 SDR and seven patches in each of three output spaces. Maximum absolute float error was 0.00000191. The 65³ preview matched the reference 8-bit codes on these samples. Test gamut boundaries, HDR displays and other processors before making broader accuracy claims.
+* **G2–G3**. Twenty opt-in renderer tests passed on each of the NVIDIA GeForce RTX 5090 Laptop GPU and Intel Graphics ARL. These cover hardware traversal, GPU denoising, resident Lambertian and GGX sampling, textures, displacement refresh and relighting. [Device selection and limits](../../renderer.md) apply. General MaterialX graphs run on the host.
+* **X2–X3**. [MaterialX SDK results](../../materialx-coverage.md) include resource selection, multi-output definitions, scalar and vector vertex displacement and supported surface terminals. Acceptance in an SDK fixture does not establish numerical equivalence.
+* **A2–A3**. Worker commands page chart UVs and reuse prepared geometry. [Progressive tests](../../../crates/renderer/tests/progressive.rs) compare interrupted and uninterrupted CPU renders, including both denoisers, adaptive sampling and exact final EXR bytes. Persistent checkpoints require a trusted caller to supply a stable scene key.
+
+Ordinary `render` and progressive `finish` now also support `exr_chunks` for extra passes. The optimized worker produced an 8,495,909-byte multichannel EXR for the one-sample, denoised 1920 × 1080 test in [render_client.py](../../../tests/agent/render_client.py) with `--hd`. Compression varies by image. The worker retains the complete file during download.

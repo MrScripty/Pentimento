@@ -224,7 +224,7 @@ impl Exports {
         Ok(result)
     }
 
-    fn store(
+    pub(super) fn store(
         &mut self,
         report: impl Serialize,
         bytes: Result<Vec<u8>, String>,

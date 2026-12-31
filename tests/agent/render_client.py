@@ -69,6 +69,22 @@ def archive(worker, executable):
             assert half[:4].tolist() == [2, -0.0625, 0.125, 1]
 
 
+def full_hd(worker):
+    load(worker, [4, -0.125, 0.25])
+    shot = job()
+    shot["passes"] = True
+    shot["denoise"] = True
+    result = worker.request("render", format="exr_chunks", size=[1920, 1080], samples=1, job=shot)
+    assert result["report"]["paths"] == 1920 * 1080
+    with worker.chunks(result) as blocks:
+        first = next(blocks)
+        assert first[:4] == b"\x76\x2f\x31\x01"
+        assert b"albedo.R\0" in first
+        size = len(first) + sum(len(block) for block in blocks)
+        assert size == result["byte_length"]
+        print("1080p multichannel EXR", size, "bytes")
+
+
 def views(worker):
     from PIL import Image
     import PyOpenColorIO as ocio
@@ -107,10 +123,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("worker")
     parser.add_argument("--ocio", action="store_true")
+    parser.add_argument("--hd", action="store_true")
     args = parser.parse_args()
     with Worker(args.worker) as session:
         basic(session)
         archive(session, args.worker)
+        if args.hd:
+            full_hd(session)
         if args.ocio:
             views(session)
     print("Local Python worker passed")

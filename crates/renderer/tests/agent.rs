@@ -586,6 +586,7 @@ fn chunked_maps_reassemble_to_valid_exr_and_release_without_losing_the_raw_frame
     for command in [
         json!({"op":"lightmap","size":[4,3],"samples":1,"format":"exr_chunks"}),
         json!({"op":"relight","mix":{"exposure_stops":1},"format":"exr_chunks"}),
+        json!({"op":"render","size":[4,3],"job":{"passes":true},"samples":1,"format":"exr_chunks"}),
         json!({"op":"bake","settings":{"object":7,"width":4,"height":3,"samples":1},"format":"exr_chunks"}),
     ] {
         let reply = call(&mut session, command);
@@ -665,7 +666,7 @@ fn chunk_limits_and_scene_changes_preserve_or_invalidate_exactly_one_handle() {
     );
     assert_eq!(
         info["result"]["formats"],
-        json!(["png", "exr", "stats", "preview", "rgba32f"])
+        json!(["png", "exr", "stats", "preview", "rgba32f", "exr_chunks"])
     );
     let limits = &info["result"]["limits"];
     assert_eq!(limits["image_bytes"], 96 * 1024 * 1024);
@@ -708,7 +709,7 @@ fn chunk_limits_and_scene_changes_preserve_or_invalidate_exactly_one_handle() {
         for rejected in [
             json!({"op":"release","handle":handle,"path":"bad"}),
             json!({"op":"read_chunk","handle":handle,"offset":0}),
-            json!({"op":"render","format":"exr_chunks"}),
+            json!({"op":"render","format":"exr_chunks","samples":0}),
             json!({"op":"relight","format":"exr_chunks","mix":{"sources":{"unknown":[1,1,1]}}}),
             json!({"op":"lightmap","format":"exr_chunks","samples":0}),
             json!({"op":"load","scene":{"meshes":[{}]}}),
