@@ -88,6 +88,10 @@ impl Lighting {
         })
     }
 
+    pub(crate) fn lights(&self) -> impl Iterator<Item = &crate::look::SceneLight> {
+        self.lights.lights()
+    }
+
     /// Leave out all lights but some. Objects that glow stay.
     pub(crate) fn only(&mut self, solo: &pentimento_ipc::Solo) {
         self.lights.only(solo);
@@ -107,6 +111,8 @@ impl Lighting {
 }
 
 pub(crate) struct Snapshot {
+    #[cfg(not(target_arch = "wasm32"))]
+    entities: Vec<Entity>,
     object_ids: Vec<Option<u64>>,
     scene: Scene,
     light: Lighting,
@@ -165,8 +171,14 @@ impl Snapshot {
                     .map(|id| id.0)
             })
             .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let entities = objects.clone();
+        let since = web_time::Instant::now();
         let scene = input::capture(world, choice, objects)?;
+        debug!("Copied the scene in {:?}", since.elapsed());
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            entities,
             object_ids,
             scene,
             light: Lighting::capture(world)?,
@@ -192,6 +204,29 @@ impl Snapshot {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn only(&mut self, solo: &pentimento_ipc::Solo) {
         self.light.only(solo);
+    }
+
+    /// The numbers that chosen objects have for the tracer. New ones get numbers here.
+    /// Objects that are not in the picture are left out.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn receivers(&mut self, chosen: &[Entity]) -> Vec<(Entity, u64)> {
+        let mut next = self
+            .object_ids
+            .iter()
+            .flatten()
+            .max()
+            .map_or(1, |id| id + 1);
+        let objects = self.entities.iter().zip(&mut self.object_ids);
+        objects
+            .filter(|(entity, _)| chosen.contains(entity))
+            .map(|(entity, id)| {
+                let id = *id.get_or_insert_with(|| {
+                    next += 1;
+                    next - 1
+                });
+                (*entity, id)
+            })
+            .collect()
     }
 
     /// Prepare the scene once for many pictures of it.

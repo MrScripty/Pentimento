@@ -116,6 +116,7 @@ pub fn dispatch_ui_commands(world: &mut World, commands: impl IntoIterator<Item 
             | UiToBevy::Timeline { .. }
             | UiToBevy::LookCommand(_)
             | UiToBevy::RenderPage(_)
+            | UiToBevy::RenderQueue(_)
             | UiToBevy::PaintedHeight(_)
             | UiToBevy::NodeGraphUpdate(_) => {
                 debug!("Unhandled shared UI command: {:?}", command);

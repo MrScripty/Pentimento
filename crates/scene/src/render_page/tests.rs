@@ -153,3 +153,42 @@ fn a_kept_picture_stays_while_the_view_goes_on() {
     forget(&mut world);
     assert!(world.resource::<RenderPage>().snapshots.is_empty());
 }
+
+#[test]
+fn the_mixer_is_opened_balanced_and_closed() {
+    let mut world = world();
+    let refused = |world: &mut World, command: &RenderPageCommand| {
+        dispatch(world, command);
+        let told = world.resource_mut::<OutboundUiMessages>().drain();
+        matches!(told[..], [BevyToUi::Error { .. }])
+    };
+    let mut mix = pentimento_ipc::LightMix::default();
+    let set = |mix: &pentimento_ipc::LightMix| RenderPageCommand::SetMix(mix.clone());
+    assert!(refused(&mut world, &set(&mix)));
+    let open = |samples| RenderPageCommand::CaptureLights { samples };
+    assert!(refused(&mut world, &open(0)));
+    let solo = Solo {
+        lights: vec![1],
+        surroundings: false,
+    };
+    world.resource_mut::<RenderPage>().solo = Some(solo);
+    assert!(!refused(&mut world, &open(16)));
+    mix.surroundings = 2.0;
+    assert!(!refused(&mut world, &set(&mix)));
+    mix.surroundings = f32::NAN;
+    assert!(refused(&mut world, &set(&mix)));
+    // Nothing was captured yet, and a snapshot would not have these lights.
+    assert!(refused(&mut world, &RenderPageCommand::ApplyMix));
+    assert!(refused(&mut world, &RenderPageCommand::TakeSnapshot));
+    let page = world.resource::<RenderPage>();
+    assert!(page.solo.is_none() && page.stale.light);
+    // Another capture keeps the balance.
+    assert!(!refused(&mut world, &open(32)));
+    let kept = |world: &World| {
+        let mixer = world.resource::<RenderPage>().mixer.as_ref();
+        mixer.map(|m| m.state.mix.surroundings)
+    };
+    assert_eq!(kept(&world), Some(2.0));
+    assert!(!refused(&mut world, &RenderPageCommand::CloseMixer));
+    assert_eq!(kept(&world), None);
+}

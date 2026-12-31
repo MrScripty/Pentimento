@@ -10,8 +10,9 @@ use crate::commands::{
     ObjectCommand, PAINT_TEXTURE_SIZES, PaintBrushPresetInfo, PaintBrushSettings, PaintCommand,
     PaintFillArea, PaintFillAreaInfo, PaintTargetState, PaintTip, PaintTipInfo, PaintTool,
     PaintToolInfo, PaintedHeightCommand, PaintedHeightInfo, RenderPageCommand, RenderPageState,
-    SculptAlpha, SculptAlphaInfo, SculptBrushSettings, SculptCommand, SculptMeshInfo, SculptTool,
-    SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind, UvLayerBlendMode,
+    RenderQueueCommand, RenderQueueState, SculptAlpha, SculptAlphaInfo, SculptBrushSettings,
+    SculptCommand, SculptMeshInfo, SculptTool, SculptToolInfo, SurfaceMaskInfo, SurfaceMaskKind,
+    UvLayerBlendMode,
 };
 use crate::types::{
     AddObjectRequest, AmbientOcclusionSettings, AppSettings, DiffusionRequest, LayoutInfo,
@@ -249,6 +250,9 @@ pub enum BevyToUi {
     LookStateChanged(Box<LookState>),
     /// The traced view of the Render page. Sent once asked for, and when it changes.
     RenderPageChanged(Box<RenderPageState>),
+    /// Pictures, animations and light maps in the making. Sent once asked for, and when
+    /// it changes.
+    RenderQueueChanged(RenderQueueState),
     TimelineChanged(Option<Box<crate::TimelineState>>),
     SequenceClips(crate::SequenceClips),
 
@@ -454,6 +458,7 @@ pub enum UiToBevy {
     /// Lights, surroundings, camera, materials, and undo in object mode.
     LookCommand(LookCommand),
     RenderPage(RenderPageCommand),
+    RenderQueue(RenderQueueCommand),
     Timeline {
         object: String,
         action: crate::TimelineAction,

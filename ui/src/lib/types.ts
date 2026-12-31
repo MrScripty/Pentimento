@@ -53,6 +53,7 @@ export type BevyToUi =
     | { type: 'AmbientOcclusionChanged'; data: { settings: AmbientOcclusionSettings } }
     | { type: 'EditModeChanged'; data: { mode: EditMode } }
     | { type: 'RenderPageChanged'; data: RenderPageState }
+    | { type: 'RenderQueueChanged'; data: RenderQueueState }
     | { type: 'ProjectionModeChanged'; data: { live_projection: boolean } }
     | { type: 'MeshEditModeChanged'; data: { active: boolean; selection_mode: MeshSelectionMode; tool: MeshEditTool } }
     | { type: 'MeshEditSelectionChanged'; data: { vertex_count: number; edge_count: number; face_count: number } }
@@ -124,7 +125,8 @@ export type UiToBevy =
     | { type: 'Timeline'; data: { object: string; action: TimelineAction } }
     | { type: 'LookCommand'; data: LookCommand }
     | { type: 'PaintedHeight'; data: PaintedHeightCommand }
-    | { type: 'RenderPage'; data: RenderPageCommand };
+    | { type: 'RenderPage'; data: RenderPageCommand }
+    | { type: 'RenderQueue'; data: RenderQueueCommand };
 
 // The traced view of the Render page
 export type TraceDevice = 'Cpu' | 'Gpu';
@@ -137,6 +139,7 @@ export interface TracedView {
     samples: number;
     coarseness: number;
     region: Region | null;
+    pass?: TracePass;
 }
 export interface RenderPageState {
     view: TracedView;
@@ -154,6 +157,31 @@ export interface RenderPageState {
     solo: Solo | null;
     snapshots: { id: number; name: string; size: [number, number]; samples: number }[];
     comparison: Comparison | null;
+    mixer: MixerState | null;
+}
+/** A part of the picture that is shown instead of all of it. */
+export type TracePass = 'Albedo' | 'Normal' | 'Depth' | 'Direct' | 'Indirect' | 'Noise';
+export interface LightGain {
+    enabled: boolean;
+    strength: number;
+    tint: [number, number, number];
+    temperature?: number;
+}
+/** A balance of lights that is seen without tracing again. Whatever is not named stays. */
+export interface LightMix {
+    lights: { light: number; gain: LightGain }[];
+    groups: Record<string, LightGain>;
+    surroundings: number;
+    glow: number;
+    exposure: number;
+}
+export interface MixerState {
+    captured: number;
+    ready: boolean;
+    lights: { id: number; name: string; group: string | null }[];
+    mix: LightMix;
+    outdated: boolean;
+    moved: boolean;
 }
 /** Shows some lights alone, in the traced view only. */
 export interface Solo { lights: number[]; surroundings: boolean }
@@ -169,7 +197,42 @@ export type RenderPageCommand =
     | { RenameSnapshot: { id: number; name: string } }
     | { RemoveSnapshot: { id: number } }
     | { RestoreSnapshot: { id: number } }
-    | { Compare: Comparison | null };
+    | { Compare: Comparison | null }
+    | { CaptureLights: { samples: number } }
+    | { SetMix: LightMix }
+    | 'ApplyMix'
+    | 'CloseMixer';
+
+/** Light on the selected objects as textures for games. */
+export interface BakeRequest {
+    path: string;
+    size: number;
+    samples: number;
+    padding: number;
+    coordinates: 'Own' | 'Shared';
+    directional: boolean;
+    openness: number | null;
+    replace: boolean;
+}
+export interface RenderQueueState {
+    paused: boolean;
+    jobs: {
+        id: number;
+        kind: 'Picture' | 'Animation' | 'LightMap';
+        name: string;
+        phase: 'Waiting' | 'Done' | 'Failed' | 'Cancelled'
+            | { Running: { share: number; seconds: number; left: number | null } };
+        message: string | null;
+    }[];
+}
+export type RenderQueueCommand =
+    | 'GetState'
+    | 'Clear'
+    | { AddPicture: PictureRequest }
+    | { AddAnimation: SequenceRequest }
+    | { AddBake: BakeRequest }
+    | { Pause: boolean }
+    | { Remove: { id: number } };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -193,7 +256,7 @@ export type ModelCommand =
         };
     }
     | 'GetDisplaced';
-export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ImportModelAtSource' | 'ExportModel' | 'OpenPanorama' | 'SavePicture' | 'OpenLightPicture';
+export type FileUse = 'OpenProject' | 'SaveProject' | 'ImportModel' | 'ImportModelAtSource' | 'ExportModel' | 'OpenPanorama' | 'SavePicture' | 'OpenLightPicture' | 'SaveLightMap';
 export interface FileChoice {
     purpose: FileUse;
     /** Null if the user closed the chooser. */

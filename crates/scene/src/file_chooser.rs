@@ -110,6 +110,7 @@ fn description(purpose: FileUse) -> (&'static str, &'static str, &'static [&'sta
             &["png", "jpg", "jpeg", "webp", "tga", "bmp"],
         ),
         FileUse::SavePicture => ("Save picture", "Pictures", &["png", "exr"]),
+        FileUse::SaveLightMap => ("Save light map", "Light maps", &["exr"]),
     }
 }
 

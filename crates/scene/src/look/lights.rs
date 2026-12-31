@@ -48,7 +48,7 @@ impl Plugin for LightsPlugin {
     }
 }
 
-pub(super) fn validate(light: &LightSettings) -> Result<(), String> {
+pub(crate) fn validate(light: &LightSettings) -> Result<(), String> {
     let unit = |v: &f32| (0.0..=1.0).contains(v);
     let valid = light.color.iter().all(unit)
         && unit(&light.blend)
@@ -75,7 +75,7 @@ pub(super) fn name(kind: LightKind) -> &'static str {
     }
 }
 
-pub(super) fn color(light: &LightSettings) -> Color {
+pub(crate) fn color(light: &LightSettings) -> Color {
     let [r, g, b] = light.color;
     let own = LinearRgba::from(Srgba::rgb(r, g, b));
     let glow = light

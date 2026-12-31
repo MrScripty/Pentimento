@@ -28,6 +28,9 @@ pub(super) fn take(world: &mut World) -> Result<(), String> {
             "There are {MOST} snapshots already. Remove one of them first."
         ));
     }
+    if page.mixer.is_some() {
+        return Err("Apply or close the Light Mixer first, so that the lights fit.".into());
+    }
     // While the picture catches up with the scene, it does not show the present light.
     let settled = !page.stale.objects
         && !page.stale.light
@@ -109,5 +112,6 @@ pub(crate) fn forget(world: &mut World) {
     if let Some(mut page) = world.get_resource_mut::<RenderPage>() {
         page.snapshots.clear();
         (page.comparison, page.solo) = (None, None);
+        super::mixer::close(&mut page);
     }
 }

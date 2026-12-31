@@ -189,6 +189,12 @@ impl Setup {
         }
     }
 
+    /// The lights in the order in which the tracer numbers them. The sun of the sky
+    /// follows them.
+    pub(crate) fn lights(&self) -> impl Iterator<Item = &SceneLight> {
+        self.placed.iter().map(|(light, _)| light)
+    }
+
     /// Leave out all lights but some.
     pub(crate) fn only(&mut self, solo: &pentimento_ipc::Solo) {
         self.placed

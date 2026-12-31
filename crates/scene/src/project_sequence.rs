@@ -211,23 +211,51 @@ fn desktop_targets(
     Ok(targets)
 }
 
-pub(super) fn begin(
+fn prepare(
     world: &mut World,
     request: &pentimento_ipc::SequenceRequest,
-) -> Result<(), String> {
+) -> Result<Sequence, String> {
     if request.expected_generation != project_generation(world).to_string() {
         return Err("The project changed. Choose the clip again.".into());
     }
     crate::animation::timeline::target(world, &request.object)?;
     let (document, _) = capture(world)?;
     let targets = desktop_targets(&document, request)?;
-    let job = Sequence::new(
+    Sequence::new(
         document,
         targets,
         PathBuf::from(&request.path),
         request.range,
         Some(request.profile),
-    )?;
+    )
+}
+
+fn saved(files: &[PathBuf]) -> String {
+    format!(
+        "Saved {} frames starting at {}",
+        files.len(),
+        files[0].display()
+    )
+}
+
+/// The frames as work for the render queue.
+pub(super) fn queued(
+    world: &mut World,
+    request: &pentimento_ipc::SequenceRequest,
+) -> Result<crate::render_queue::Work, String> {
+    let job = prepare(world, request)?;
+    let confirmation = world.get_resource::<ExportConfirmation>().cloned();
+    Ok(Box::new(move |progress| {
+        let files = job.render(confirmation.as_ref(), progress)?;
+        Ok(files.map(|files| saved(&files)))
+    }))
+}
+
+pub(super) fn begin(
+    world: &mut World,
+    request: &pentimento_ipc::SequenceRequest,
+) -> Result<(), String> {
+    let job = prepare(world, request)?;
     crate::animation::timeline::pause(world);
     let confirmation = world.get_resource::<ExportConfirmation>().cloned();
     let monitor = Arc::new(Monitor {
@@ -244,11 +272,7 @@ pub(super) fn begin(
                 worker.progress(done, total)
             })?
             .ok_or("Rendering cancelled. No frames were published.")?;
-        let message = format!(
-            "Saved {} frames starting at {}",
-            files.len(),
-            files[0].display()
-        );
+        let message = saved(&files);
         Ok(Box::new(move |_| Ok(message)))
     };
     run_in_background(world, "Render", "Preparing animation…", move || {

@@ -128,6 +128,8 @@ mod projection_painting;
 mod render_camera;
 #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
 mod render_page;
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+mod render_queue;
 #[cfg(feature = "mesh_painting")]
 mod rest_shape;
 #[cfg(feature = "mesh_painting")]
@@ -291,7 +293,10 @@ impl Plugin for ScenePlugin {
         #[cfg(feature = "atmosphere")]
         app.add_plugins(look::LookPlugin);
         #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
-        app.add_plugins(render_page::RenderPagePlugin);
+        app.add_plugins((
+            render_page::RenderPagePlugin,
+            render_queue::RenderQueuePlugin,
+        ));
 
         #[cfg(feature = "wireframe")]
         app.add_plugins(WireframeOverlayPlugin);

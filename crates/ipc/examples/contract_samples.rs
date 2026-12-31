@@ -1,23 +1,25 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AnimationEdit,
-    AnimationTarget, AppSettings, BevyToUi, BlendMode, BrushPreview, ColorSampleSource, Comparison,
-    DiffusionRequest, EditMode, ExtrudeAlong, FileChoice, FileUse, GizmoCommand, GizmoMode,
-    Interpolation, KeyboardEvent, LayerInfo, LightKind, LightPattern, LightPatternKind,
-    LightSettings, LightingSettings, LookCommand, LookState, Medium, MediumKind, MeshEditCommand,
-    MeshEditTool, MeshSelectionMode, ModelAction, ModelCommand, ModelOperation, ModelingCommand,
-    ModelingState, Modifiers, ObjectCommand, ObjectMaterial, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
-    PaintTargetState, PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings,
-    PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, RenderPageCommand,
-    RenderPageState, RenderTool, SavedCamera, SceneInfo, SceneLightInfo, SceneObject,
-    SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
-    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
-    SculptLevels, SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo,
-    SculptPreviewStage, SculptRebuild, SculptShading, SculptTool, SelectedMaterial, SnapshotInfo,
-    Solo, SurfaceMaskSettings, SurfaceState, Surroundings, TimelineAction, TimelineBone,
-    TimelineClip, TimelineShape, TimelineState, TimelineTrack, TraceDevice, TracedView,
-    Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState,
-    UvReceiverInfo, ViewSettings,
+    AnimationTarget, AppSettings, BakeCoordinates, BakeRequest, BevyToUi, BlendMode, BrushPreview,
+    ColorSampleSource, Comparison, DiffusionRequest, EditMode, ExtrudeAlong, FileChoice, FileUse,
+    GizmoCommand, GizmoMode, Interpolation, KeyboardEvent, LayerInfo, LightGain, LightKind,
+    LightMix, LightPattern, LightPatternKind, LightSettings, LightingSettings, LookCommand,
+    LookState, Medium, MediumKind, MeshEditCommand, MeshEditTool, MeshSelectionMode, MixedLight,
+    MixerState, ModelAction, ModelCommand, ModelOperation, ModelingCommand, ModelingState,
+    Modifiers, ObjectCommand, ObjectMaterial, PaintBrushPresetInfo, PaintBrushSettings,
+    PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState,
+    PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
+    PictureRequest, PrimitiveType, ProjectCommand, QueuedJob, QueuedKind, QueuedPhase,
+    RenderPageCommand, RenderPageState, RenderQueueCommand, RenderQueueState, RenderTool,
+    SavedCamera, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand, SculptAlpha,
+    SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFlowCommand,
+    SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
+    SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage, SculptRebuild,
+    SculptShading, SculptTool, SelectedMaterial, SnapshotInfo, Solo, SurfaceMaskSettings,
+    SurfaceState, Surroundings, TimelineAction, TimelineBone, TimelineClip, TimelineShape,
+    TimelineState, TimelineTrack, TraceDevice, TracePass, TracedView, Transform3D, Turntable,
+    UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
+    ViewSettings,
 };
 use serde::Serialize;
 
@@ -65,6 +67,25 @@ fn solo() -> Solo {
         lights: vec![1],
         surroundings: false,
     }
+}
+fn light_mix() -> LightMix {
+    let mut mix = LightMix::default();
+    mix.set_light(
+        1,
+        LightGain {
+            strength: 2.0,
+            temperature: Some(3200.0),
+            ..Default::default()
+        },
+    );
+    mix.set_group(
+        "Warm",
+        LightGain {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    mix
 }
 const COMPARISON: Comparison = Comparison {
     snapshot: 2,
@@ -222,6 +243,29 @@ fn main() {
             BevyToUi::EditModeChanged {
                 mode: EditMode::Paint,
             },
+            BevyToUi::RenderQueueChanged(RenderQueueState {
+                paused: false,
+                jobs: vec![
+                    QueuedJob {
+                        id: 3,
+                        kind: QueuedKind::Picture,
+                        name: "chair.png".into(),
+                        phase: QueuedPhase::Running {
+                            share: 0.5,
+                            seconds: 8.0,
+                            left: Some(8.0),
+                        },
+                        message: None,
+                    },
+                    QueuedJob {
+                        id: 4,
+                        kind: QueuedKind::LightMap,
+                        name: "light.exr".into(),
+                        phase: QueuedPhase::Failed,
+                        message: Some("There is no room".into()),
+                    },
+                ],
+            }),
             BevyToUi::RenderPageChanged(Box::new(RenderPageState {
                 view: traced_view(),
                 devices: vec![TraceDevice::Cpu, TraceDevice::Gpu],
@@ -233,6 +277,17 @@ fn main() {
                     samples: 64,
                 }],
                 comparison: Some(COMPARISON),
+                mixer: Some(MixerState {
+                    captured: 1.0,
+                    ready: true,
+                    lights: vec![MixedLight {
+                        id: 1,
+                        name: "Key".into(),
+                        group: Some("Warm".into()),
+                    }],
+                    mix: light_mix(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })),
             BevyToUi::MeshEditModeChanged {
@@ -792,8 +847,26 @@ fn main() {
                 },
             }),
             UiToBevy::CancelSequence,
+            UiToBevy::RenderQueue(RenderQueueCommand::GetState),
+            UiToBevy::RenderQueue(RenderQueueCommand::AddBake(BakeRequest {
+                path: "/tmp/light.exr".into(),
+                size: 1024,
+                samples: 128,
+                padding: 4,
+                coordinates: BakeCoordinates::Shared,
+                directional: true,
+                openness: Some(1.0),
+                replace: false,
+            })),
+            UiToBevy::RenderQueue(RenderQueueCommand::Pause(true)),
+            UiToBevy::RenderQueue(RenderQueueCommand::Remove { id: 3 }),
+            UiToBevy::RenderQueue(RenderQueueCommand::Clear),
             UiToBevy::RenderPage(RenderPageCommand::GetState),
             UiToBevy::RenderPage(RenderPageCommand::SetView(traced_view())),
+            UiToBevy::RenderPage(RenderPageCommand::SetView(TracedView {
+                pass: Some(TracePass::Indirect),
+                ..traced_view()
+            })),
             UiToBevy::RenderPage(RenderPageCommand::SetTool(RenderTool::Region)),
             UiToBevy::RenderPage(RenderPageCommand::Restart),
             UiToBevy::RenderPage(RenderPageCommand::SetSolo(Some(solo()))),
@@ -805,6 +878,10 @@ fn main() {
             UiToBevy::RenderPage(RenderPageCommand::RemoveSnapshot { id: 2 }),
             UiToBevy::RenderPage(RenderPageCommand::RestoreSnapshot { id: 2 }),
             UiToBevy::RenderPage(RenderPageCommand::Compare(Some(COMPARISON))),
+            UiToBevy::RenderPage(RenderPageCommand::CaptureLights { samples: 64 }),
+            UiToBevy::RenderPage(RenderPageCommand::SetMix(light_mix())),
+            UiToBevy::RenderPage(RenderPageCommand::ApplyMix),
+            UiToBevy::RenderPage(RenderPageCommand::CloseMixer),
             UiToBevy::LookCommand(LookCommand::SwitchLights {
                 ids: vec![1, 2],
                 enabled: false,

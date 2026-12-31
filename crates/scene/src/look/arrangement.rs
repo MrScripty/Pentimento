@@ -38,6 +38,13 @@ impl Arrangement {
         }
     }
 
+    /// Change lights and look in one step.
+    pub fn change(world: &mut World, change: impl FnOnce(&mut World)) {
+        let before = Self::of(world);
+        history::record(world, Subject::Once, Change::Arrangement(Box::new(before)));
+        change(world);
+    }
+
     /// Set up the lights and the look as one step that can be undone. The lens, saved
     /// cameras and the size of pictures are no part of the look, so they stay.
     pub fn bring_back(mut self, world: &mut World) {
@@ -51,8 +58,7 @@ impl Arrangement {
             bloom: self.settings.view.bloom,
             ..now.view.clone()
         };
-        history::record(world, Subject::Once, Change::Arrangement(Box::new(before)));
-        self.restore(world);
+        Self::change(world, |world| self.restore(world));
     }
 
     /// Set up everything as it was. Lights that came later are switched off. Lights that

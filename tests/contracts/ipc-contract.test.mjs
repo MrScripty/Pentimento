@@ -25,8 +25,16 @@ function assertTuple(value, length, label) {
   assert.equal(value.length, length, `${label} must have ${length} entries`);
 }
 
+const LIGHT_MIX = {
+  lights: [{ light: 1, gain: { enabled: true, strength: 2, tint: [1, 1, 1], temperature: 3200 } }],
+  groups: { Warm: { enabled: false, strength: 1, tint: [1, 1, 1] } },
+  surroundings: 1, glow: 1, exposure: 0,
+};
+
 function assertTracedView(view) {
-  assert.deepEqual(Object.keys(view).sort(), ['coarseness', 'device', 'paused', 'region', 'samples', 'traced']);
+  const { pass, ...rest } = view;
+  if (pass !== undefined) assert.match(pass, /^(Albedo|Normal|Depth|Direct|Indirect|Noise)$/);
+  assert.deepEqual(Object.keys(rest).sort(), ['coarseness', 'device', 'paused', 'region', 'samples', 'traced']);
   assert.match(view.device, /^(Cpu|Gpu)$/);
   if (view.region !== null) assertTuple(view.region, 4, 'region');
 }
@@ -164,6 +172,15 @@ function assertBevyToUiMessage(message) {
     case 'EditModeChanged':
       assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt|Render)$/);
       return;
+    case 'RenderQueueChanged':
+      assert.deepEqual(message.data, {
+        paused: false,
+        jobs: [
+          { id: 3, kind: 'Picture', name: 'chair.png', phase: { Running: { share: 0.5, seconds: 8, left: 8 } }, message: null },
+          { id: 4, kind: 'LightMap', name: 'light.exr', phase: 'Failed', message: 'There is no room' },
+        ],
+      });
+      return;
     case 'RenderPageChanged':
       assertTracedView(message.data.view);
       assert.match(message.data.tool, /^(Select|Region|Focus|Aim|Highlight)$/);
@@ -173,6 +190,10 @@ function assertBevyToUiMessage(message) {
       assert.deepEqual(message.data.solo, { lights: [1], surroundings: false });
       assert.deepEqual(message.data.snapshots, [{ id: 2, name: 'Snapshot 2', size: [1280, 720], samples: 64 }]);
       assert.deepEqual(message.data.comparison, { snapshot: 2, divider: 0.5 });
+      assert.deepEqual(message.data.mixer, {
+        captured: 1, ready: true, outdated: false, moved: false, mix: LIGHT_MIX,
+        lights: [{ id: 1, name: 'Key', group: 'Warm' }],
+      });
       return;
     case 'MeshEditModeChanged':
       assert.equal(typeof message.data.active, 'boolean');
@@ -315,8 +336,19 @@ function assertUiToBevyMessage(message) {
       assert.equal(typeof (message.data.Import ?? message.data.ImportAtSource ?? message.data.Export).path, 'string');
       if (message.data.Export) for (const flag of ['selected_only', 'replace', 'own_geometry']) assert.equal(typeof message.data.Export[flag], 'boolean');
       return;
+    case 'RenderQueue':
+      if (['GetState', 'Clear'].includes(message.data)) return;
+      assert.deepEqual(message.data, {
+        AddBake: { AddBake: {
+          path: '/tmp/light.exr', size: 1024, samples: 128, padding: 4,
+          coordinates: 'Shared', directional: true, openness: 1, replace: false,
+        } },
+        Pause: { Pause: true },
+        Remove: { Remove: { id: 3 } },
+      }[Object.keys(message.data)[0]]);
+      return;
     case 'RenderPage':
-      if (['GetState', 'Restart', 'TakeSnapshot'].includes(message.data)) return;
+      if (['GetState', 'Restart', 'TakeSnapshot', 'ApplyMix', 'CloseMixer'].includes(message.data)) return;
       if (message.data.SetView) { assertTracedView(message.data.SetView); return; }
       assert.deepEqual(message.data, {
         SetTool: { SetTool: 'Region' },
@@ -325,6 +357,8 @@ function assertUiToBevyMessage(message) {
         RemoveSnapshot: { RemoveSnapshot: { id: 2 } },
         RestoreSnapshot: { RestoreSnapshot: { id: 2 } },
         Compare: { Compare: { snapshot: 2, divider: 0.5 } },
+        CaptureLights: { CaptureLights: { samples: 64 } },
+        SetMix: { SetMix: LIGHT_MIX },
       }[Object.keys(message.data)[0]]);
       return;
     case 'PaintedHeight':

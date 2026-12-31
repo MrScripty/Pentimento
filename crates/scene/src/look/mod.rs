@@ -82,6 +82,13 @@ pub(crate) use history::{redo, undo};
 #[cfg(feature = "sculpting")]
 pub(crate) use keys::object_key;
 pub(crate) use lights::{SceneLight, pick as pick_light};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use lights::{color as light_color, validate as validate_light};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validate_look(look: &SceneLook) -> Result<(), String> {
+    commands::validate_surroundings(&look.surroundings)?;
+    commands::validate_view(&look.view)
+}
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 pub(crate) use scattering::ScatteringPlugin;
 

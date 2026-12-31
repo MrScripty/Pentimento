@@ -12,6 +12,7 @@ The Render page: a path traced view of the scene that follows edits, and its too
 | `drag.rs` | Drags in the scene that belong to a tool instead of objects. |
 | `area.rs` | The part of the window that is traced, and dragging it. |
 | `lamps.rs` | Turns the selected light to the pointer, or places it by its highlight. |
+| `mixer.rs` | A captured view whose lights are balanced without tracing, and giving the balance to the lights. |
 | `snapshots.rs` | Pictures that were kept with their lights and look, and comparing them. |
 | `shaders/` | The pass that puts view, picture and handles together. |
 

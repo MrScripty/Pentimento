@@ -30,6 +30,157 @@ pub enum RenderTool {
     Highlight,
 }
 
+/// A part of the picture that is looked at instead of all of it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TracePass {
+    /// Colors of surfaces without light.
+    Albedo,
+    Normal,
+    Depth,
+    /// Light that comes to the first surface without a detour.
+    Direct,
+    Indirect,
+    /// How much noise is left.
+    Noise,
+}
+
+/// What the Light Mixer does to the light of one source or group.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightGain {
+    pub enabled: bool,
+    /// Times as bright.
+    pub strength: f32,
+    /// sRGB, beside the color that the light has.
+    pub tint: [f32; 3],
+    /// Kelvin of a further tint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+impl Default for LightGain {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            strength: 1.0,
+            tint: [1.0; 3],
+            temperature: None,
+        }
+    }
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightBalance {
+    pub light: u32,
+    pub gain: LightGain,
+}
+
+/// A balance of lights that is seen without tracing again. Whatever is not named stays.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightMix {
+    pub lights: Vec<LightBalance>,
+    pub groups: std::collections::BTreeMap<String, LightGain>,
+    /// Times as bright, with the sun of the sky.
+    pub surroundings: f32,
+    /// The light of materials that glow. Only the mixed picture has it.
+    pub glow: f32,
+    /// Brighter by this many stops.
+    pub exposure: f32,
+}
+
+impl Default for LightMix {
+    fn default() -> Self {
+        Self {
+            lights: Default::default(),
+            groups: Default::default(),
+            surroundings: 1.0,
+            glow: 1.0,
+            exposure: 0.0,
+        }
+    }
+}
+
+impl LightMix {
+    /// The most that a light becomes brighter.
+    pub const STRONGEST: f32 = 100.0;
+
+    pub fn of_light(&self, id: u32) -> LightGain {
+        let own = self.lights.iter().find(|l| l.light == id);
+        own.map(|l| l.gain).unwrap_or_default()
+    }
+
+    pub fn of_group(&self, name: &str) -> LightGain {
+        self.groups.get(name).copied().unwrap_or_default()
+    }
+
+    /// Set the gain of a light. One that changes nothing is not kept.
+    pub fn set_light(&mut self, light: u32, gain: LightGain) {
+        self.lights.retain(|l| l.light != light);
+        if gain != LightGain::default() {
+            self.lights.push(LightBalance { light, gain });
+        }
+    }
+
+    pub fn set_group(&mut self, name: &str, gain: LightGain) {
+        self.groups.remove(name);
+        if gain != LightGain::default() {
+            self.groups.insert(name.to_owned(), gain);
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let strong = |v: f32| (0.0..=Self::STRONGEST).contains(&v);
+        let gain = |g: &LightGain| {
+            strong(g.strength)
+                && g.tint.iter().all(|v| (0.0..=1.0).contains(v))
+                && g.temperature
+                    .is_none_or(|k| (1000.0..=20_000.0).contains(&k))
+        };
+        let mut ids: Vec<u32> = self.lights.iter().map(|l| l.light).collect();
+        ids.sort_unstable();
+        let valid = ids.windows(2).all(|pair| pair[0] != pair[1])
+            && self.lights.iter().all(|l| gain(&l.gain))
+            && self.groups.values().all(gain)
+            && strong(self.surroundings)
+            && strong(self.glow)
+            && (-10.0..=10.0).contains(&self.exposure);
+        valid
+            .then_some(())
+            .ok_or("This balance of lights is not possible.".into())
+    }
+}
+
+/// A light as it was when the mixer captured the view.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixedLight {
+    pub id: u32,
+    pub name: String,
+    pub group: Option<String>,
+}
+
+/// The Light Mixer while it is open.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MixerState {
+    /// The share of the capture that is done.
+    pub captured: f32,
+    /// Lights can be mixed. The picture is rough until the capture is done.
+    pub ready: bool,
+    pub lights: Vec<MixedLight>,
+    pub mix: LightMix,
+    /// The scene changed since, so that the picture is an earlier one.
+    pub outdated: bool,
+    /// The camera looks elsewhere. The picture comes back when it returns.
+    pub moved: bool,
+}
+
 /// Shows some lights alone. Only the traced view follows it, never a saved picture.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -74,6 +225,9 @@ pub struct TracedView {
     pub coarseness: u32,
     /// Left, top, right and bottom of the part to trace, as shares of the window.
     pub region: Option<[f32; 4]>,
+    /// The part of the picture that is shown. None shows all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<TracePass>,
 }
 
 impl Default for TracedView {
@@ -85,6 +239,7 @@ impl Default for TracedView {
             samples: 256,
             coarseness: 1,
             region: None,
+            pass: None,
         }
     }
 }
@@ -157,6 +312,7 @@ pub struct RenderPageState {
     pub solo: Option<Solo>,
     pub snapshots: Vec<SnapshotInfo>,
     pub comparison: Option<Comparison>,
+    pub mixer: Option<MixerState>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -183,6 +339,15 @@ pub enum RenderPageCommand {
         id: u32,
     },
     Compare(Option<Comparison>),
+    /// Open the Light Mixer: trace the view once more with the light of each source
+    /// apart. An open mixer takes the view anew and keeps its balance.
+    CaptureLights {
+        samples: u32,
+    },
+    SetMix(LightMix),
+    /// Give the lights the balance of the mixer, and close it.
+    ApplyMix,
+    CloseMixer,
 }
 
 #[cfg(test)]

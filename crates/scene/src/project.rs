@@ -2059,6 +2059,15 @@ pub(crate) fn render_sequence(world: &mut World, request: &pentimento_ipc::Seque
     }
 }
 
+/// The frames of an animation as work for the render queue.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+pub(crate) fn queued_sequence(
+    world: &mut World,
+    request: &pentimento_ipc::SequenceRequest,
+) -> Result<crate::render_queue::Work, String> {
+    sequence::queued(world, request)
+}
+
 pub(crate) fn cancel_sequence(world: &World) {
     #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
     if let Some(sequence) = world

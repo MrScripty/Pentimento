@@ -7,6 +7,7 @@
 mod area;
 mod drag;
 mod lamps;
+mod mixer;
 mod show;
 mod snapshots;
 mod worker;
@@ -50,6 +51,7 @@ pub(crate) struct RenderPage {
     snapshots: Vec<snapshots::Kept>,
     last_snapshot: u32,
     comparison: Option<Comparison>,
+    mixer: Option<mixer::Mixer>,
 }
 
 /// What the worker does not know yet.
@@ -156,6 +158,10 @@ fn follow_command(world: &mut World, command: &RenderPageCommand) -> Result<(), 
         RenderPageCommand::RemoveSnapshot { id } => snapshots::remove(page, *id)?,
         RenderPageCommand::RestoreSnapshot { id } => snapshots::restore(world, *id)?,
         RenderPageCommand::Compare(with) => snapshots::compare(page, *with)?,
+        RenderPageCommand::CaptureLights { samples } => mixer::open(page, *samples)?,
+        RenderPageCommand::SetMix(mix) => mixer::set(page, mix)?,
+        RenderPageCommand::ApplyMix => mixer::apply(world)?,
+        RenderPageCommand::CloseMixer => mixer::close(page),
     }
     Ok(())
 }
@@ -229,7 +235,7 @@ fn trace(world: &mut World) {
         if page.live.take().is_some() {
             page.progress = TraceProgress::default();
             (page.tool, page.dragged) = (RenderTool::Select, None);
-            (page.solo, page.comparison) = (None, None);
+            (page.solo, page.comparison, page.mixer) = (None, None, None);
             show::hide(world);
         }
         return;
@@ -239,6 +245,9 @@ fn trace(world: &mut World) {
 
 fn follow(world: &mut World, page: &mut RenderPage) {
     if !page.view.traced {
+        if let Some(mixer) = &mut page.mixer {
+            mixer.show_again();
+        }
         if let Some(live) = &mut page.live {
             // The scene stays with the worker, so that the picture is soon back.
             live.worker.pause(true);
@@ -283,7 +292,10 @@ fn follow(world: &mut World, page: &mut RenderPage) {
     if live.sent.is_none() {
         live.worker.pause(page.view.paused);
     }
-    if stale.objects && live.worker.is_free() && Instant::now() >= live.not_before {
+    live.worker.show(page.view.pass);
+    // An open mixer shows the scene as it was captured.
+    let captured = page.mixer.as_ref().is_some_and(|m| m.is_captured());
+    if stale.objects && !captured && live.worker.is_free() && Instant::now() >= live.not_before {
         let begun = Instant::now();
         let profile = world.resource::<SceneLook>().render;
         match Snapshot::with_profile(world, profile) {
@@ -317,6 +329,17 @@ fn follow(world: &mut World, page: &mut RenderPage) {
             return;
         }
     };
+    if let Some(mixer) = &mut page.mixer {
+        // The scene has to be with the worker first.
+        if !captured && page.stale.objects {
+            return;
+        }
+        if let Err(message) = mixer::follow(world, &mut page.stale, mixer, live, &shot) {
+            page.mixer = None;
+            return tell(world, message);
+        }
+        return present_mix(world, page);
+    }
     let exposed = |s: &Shot| s.settings.exposure;
     let other_light = live.sent.as_ref().map(exposed) != Some(exposed(&shot));
     if (page.stale.light || other_light) && !page.stale.objects {
@@ -353,6 +376,33 @@ fn follow(world: &mut World, page: &mut RenderPage) {
     {
         show::hide(world);
         live.outdated = None;
+    }
+    snapshots::show(world, page);
+}
+
+/// Bring the picture of the mixer to the screen.
+fn present_mix(world: &mut World, page: &mut RenderPage) {
+    let (Some(live), Some(mixer)) = (&mut page.live, &mut page.mixer) else {
+        return;
+    };
+    let (picture, progress) = live.worker.news();
+    if let Some(progress) = progress {
+        if progress.phase == TracePhase::Failed {
+            let message = progress.message.unwrap_or_default();
+            mixer::close(page);
+            return tell(world, message);
+        }
+        page.progress = progress;
+    }
+    if let Some(now) = live.worker.captured() {
+        (mixer.state.captured, mixer.state.ready) = (now.share, now.ready);
+    }
+    live.outdated = None;
+    if mixer.state.moved {
+        show::hide(world);
+    } else if let Some(picture) = picture.filter(|_| mixer.state.ready) {
+        live.shown = picture.shot;
+        show::show(world, picture.size, picture.rgba, picture.place);
     }
     snapshots::show(world, page);
 }
@@ -426,6 +476,7 @@ fn publish(
         solo: page.solo.clone(),
         snapshots: page.snapshots.iter().map(|s| s.info.clone()).collect(),
         comparison: page.comparison,
+        mixer: page.mixer.as_ref().map(|m| m.state.clone()),
     };
     if page.last.as_ref() != Some(&now) {
         page.last = Some(now.clone());
