@@ -57,6 +57,7 @@ impl ProbeScene {
         let mut path = LightPath::new(origin, dir, Random(Random::mix(seed)));
         loop {
             let hit = self.0.visible(path.origin, path.dir, &mut path.random);
+            path.glass.check(hit.as_ref())?;
             if !path.bounce(&self.0, &settings, hit.as_ref(), None) {
                 return Ok(path.result());
             }

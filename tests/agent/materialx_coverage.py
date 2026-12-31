@@ -198,20 +198,100 @@ def transport_graph(doc, node, style):
     return doc
 
 
-def transport_probe(worker, nd, xml, style):
-    def render():
-        reply = request(
-            worker,
-            "render",
-            format="stats",
-            size=[1, 1],
-            samples=1,
-            job={"settings": {"eye": [0, 0, 2], "vertical_fov": 1, "bounces": 0}},
-        )
-        if "error" in reply:
-            raise RuntimeError(reply)
-        return reply["result"]["mean_rgba"]
+def render_receiver(worker):
+    reply = request(
+        worker,
+        "render",
+        format="stats",
+        size=[1, 1],
+        samples=1,
+        job={"settings": {"eye": [0, 0, 2], "vertical_fov": 1, "bounces": 0}},
+    )
+    if "error" in reply:
+        raise RuntimeError(reply)
+    return reply["result"]["mean_rgba"]
 
+
+def connected_surface(doc, node):
+    color = doc.addNode("constant", "albedo", "color3")
+    color.addInput("value", "color3").setValueString("0.5,0.25,0.125")
+    if node.getCategory() == "disney_principled":
+        node.setConnectedNode("baseColor", color)
+        specular = doc.addNode("constant", "level", "float")
+        specular.addInput("value", "float").setValueString("0.25")
+        node.setConnectedNode("specular", specular)
+        node.addInput("specularTint", "float").setValueString("0.5")
+        node.addInput("roughness", "float").setValueString("0.625")
+        node.addInput("metallic", "float").setValueString("0.2")
+        node.addInput("ior", "float").setValueString("2.0")
+    else:
+        diffuse = doc.addNode("oren_nayar_diffuse_bsdf", "matte", "BSDF")
+        diffuse.setConnectedNode("color", color)
+        diffuse.addInput("weight", "float").setValueString("0.5")
+        emitter = doc.addNode("uniform_edf", "emitter", "EDF")
+        emitter.addInput("color", "color3").setValueString("0.125,0.25,1")
+        node.setConnectedNode("bsdf", diffuse)
+        node.setConnectedNode("edf", emitter)
+    return doc
+
+
+def surface_probe(worker, nd, xml):
+    base = [0.5, 0.25, 0.125]
+    # Calibrate the dielectric response against explicit F0, independently
+    # of the IOR port. The cosine of the illuminating direction is one.
+    material = {
+        "base_color": base + [1],
+        "dielectric_f0": [0.08 * 0.25 * (0.5 + 0.5 * c) for c in base],
+        "roughness": 0.625,
+        "metallic": 0.2,
+    }
+    scene = {
+        "materials": [material],
+        "meshes": [
+            {
+                "id": 1,
+                "positions": [[-2, -2, 0], [2, -2, 0], [0, 2, 0]],
+                "indices": [0, 1, 2],
+            }
+        ],
+    }
+    lamp = {
+        "kind": "directional",
+        "direction": [0, 0, 1],
+        "color": [1, 1, 1],
+        "intensity": math.pi,
+    }
+    reply = request(
+        worker,
+        "load",
+        scene=scene,
+        lights={"sources": [lamp], "environment": [0, 0, 0]},
+    )
+    if "error" in reply:
+        raise RuntimeError(reply)
+    if nd.getName() == "ND_disney_principled":
+        expected = render_receiver(worker)
+        if expected[0] < 0.1:
+            raise RuntimeError("Disney reference did not light the receiver")
+    else:
+        # At zero roughness the BSDF gives weight * base / pi, plus EDF.
+        expected = [0.5 * c + e for c, e in zip(base, [0.125, 0.25, 1])] + [1]
+    reply = request(
+        worker, "set_materials", materials=[{"object": 1, "name": "probe", "xml": xml}]
+    )
+    if "error" in reply:
+        raise RuntimeError(reply)
+    actual = render_receiver(worker)
+    if len(actual) != 4 or not all(
+        math.isclose(x, y, abs_tol=1e-5) for x, y in zip(actual, expected)
+    ):
+        raise RuntimeError(
+            f"{nd.getName()} connected expected {expected}, got {actual}"
+        )
+    return "accepted", ""
+
+
+def transport_probe(worker, nd, xml, style):
     binding = {"xml": xml, "name": "probe"}
     category = nd.getNodeString()
     if nd.getType() == "lightshader":
@@ -252,7 +332,7 @@ def transport_probe(worker, nd, xml, style):
         )
         if "error" in reference:
             raise RuntimeError(reference)
-        expected = render()
+        expected = render_receiver(worker)
         if expected[0] < 0.1:
             raise RuntimeError("reference lamp did not illuminate receiver")
         reply = request(
@@ -290,7 +370,7 @@ def transport_probe(worker, nd, xml, style):
         if reply["error"]["code"] != "invalid_material":
             raise RuntimeError(reply)
         return "rejected", reply["error"]["message"]
-    actual = render()
+    actual = render_receiver(worker)
     if len(actual) != 4 or not all(
         math.isclose(x, y, abs_tol=tolerance) for x, y in zip(actual, expected)
     ):
@@ -312,6 +392,8 @@ def graph(lib, nd, style, port):
         return displacement_graph(doc, n, style)
     if t in ("filename", "string"):
         return resource_graph(doc, n, style)
+    if style == "connected":
+        return connected_surface(doc, n)
     if style == "surface":
         return doc
     for i in nd.getActiveInputs():
@@ -410,6 +492,10 @@ def probe(worker, lib, nd, style, port, output):
         state = transport_probe(worker, nd, xml, style)
         load(worker)
         return state
+    if style == "connected":
+        state = surface_probe(worker, nd, xml)
+        load(worker)
+        return state
     root = "probe" if kind in {"surfaceshader", "material"} else "sink"
     binding = {"object": 1, "xml": xml, "name": root}
     if nd.getNodeString() == "geompropvalueuniform" and style == "compact":
@@ -468,7 +554,10 @@ def measure(worker, library, output):
             if nd.getType() == "multioutput"
             else [""]
         )
-        for style in ("explicit", "compact") if core else ("surface",):
+        styles = ("explicit", "compact") if core else ("surface",)
+        if name in ("ND_surface", "ND_disney_principled"):
+            styles = ("surface", "connected")
+        for style in styles:
             for port in ports:
                 state, reason = probe(worker, library, nd, style, port, output)
                 rows.append(
@@ -477,7 +566,7 @@ def measure(worker, library, output):
                 if core:
                     states[name][style].append(state)
                 else:
-                    print(name, state, reason)
+                    print(name, style, state, reason)
         if core:
             # Count an overload as accepted only if all output ports passed
             # together under at least one of the two tested serializations.
@@ -532,7 +621,7 @@ def main():
     args = parser.parse_args()
     if args.output:
         args.output.mkdir(parents=True)
-        for folder in ("compact", "explicit", "surface"):
+        for folder in ("compact", "explicit", "surface", "connected"):
             (args.output / folder).mkdir()
     library = mx.createDocument()
     mx.loadLibraries(

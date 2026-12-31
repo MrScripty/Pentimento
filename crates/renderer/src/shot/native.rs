@@ -537,6 +537,7 @@ impl Film {
     ) -> Result<(), String> {
         let finish = |ray: &mut Work, hit: Option<Hit>, direct: Option<Vec3>| {
             let path = &mut ray.path;
+            path.glass.check(hit.as_ref())?;
             let primary = path.depth == 0;
             if primary && let Some(hit) = &hit {
                 if self.settings.denoise {
@@ -551,26 +552,22 @@ impl Film {
             if primary {
                 ray.primary.first = path.radiance;
             }
+            Ok(())
         };
         #[cfg(feature = "gpu")]
         if let Some(device) = gpu {
             let mut paths: Vec<_> = rays.iter_mut().map(|r| &mut r.path).collect();
             let hits = device.wave(studio, &mut paths)?;
-            rays.par_iter_mut()
+            return rays
+                .par_iter_mut()
                 .zip(hits)
-                .for_each(|(ray, (hit, direct))| {
-                    finish(ray, hit, Some(direct));
-                });
-            return Ok(());
+                .try_for_each(|(ray, (hit, direct))| finish(ray, hit, Some(direct)));
         }
-        {
-            rays.par_iter_mut().for_each(|ray| {
-                let path = &mut ray.path;
-                let hit = studio.visible(path.origin, path.dir, &mut path.random);
-                finish(ray, hit, None);
-            });
-        }
-        Ok(())
+        rays.par_iter_mut().try_for_each(|ray| {
+            let path = &mut ray.path;
+            let hit = studio.visible(path.origin, path.dir, &mut path.random);
+            finish(ray, hit, None)
+        })
     }
 }
 

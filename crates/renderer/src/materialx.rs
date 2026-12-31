@@ -38,8 +38,8 @@ mod texture;
 
 /// A compiled MaterialX 1.38/1.39 surface or homogeneous volume for offline rendering.
 ///
-/// Supports Standard Surface, unlit, OpenPBR, glTF PBR and USD Preview
-/// Surface terminals with a subset of their inputs and the standard library.
+/// Supports subsets of Standard Surface, unlit, OpenPBR, glTF PBR, USD
+/// Preview Surface, Disney Principled and generic BSDF/EDF surface graphs.
 /// See docs/materialx-coverage.md for the scope and reproducible probes.
 /// Unsupported reachable operations fail at compile time. The
 /// selected surface replaces the object's previous material on every ray.
@@ -212,8 +212,17 @@ struct Displacement {
     offset: Slot,
 }
 
+#[derive(Clone, Copy)]
+struct Diffuse {
+    burley: bool,
+    roughness: Slot,
+    standalone: bool,
+}
+
 #[derive(Clone, Default)]
 struct Surface {
+    diffuse: Option<Diffuse>,
+    specular_f0: Option<Slot>,
     unlit: bool,
     base: Slot,
     color: Slot,
@@ -674,7 +683,15 @@ impl Program {
             two_sided: true,
             occlusion: s.occlusion.map_or(1., factor),
             ior,
-            dielectric_f0: color(s.specular_color) * (factor(s.specular) * f0),
+            diffuse_bsdf: s.diffuse.map(|d| crate::bsdf::Diffuse {
+                burley: d.burley,
+                roughness: factor(d.roughness),
+                standalone: d.standalone,
+            }),
+            dielectric_f0: s.specular_f0.map_or_else(
+                || color(s.specular_color) * (factor(s.specular) * f0),
+                color,
+            ),
             glass: factor(s.transmission),
             transmission_color: color(s.transmission_color),
             coat: factor(s.coat),

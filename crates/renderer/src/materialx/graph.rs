@@ -247,14 +247,23 @@ impl<'a> Compiler<'a> {
                 let mut ports = Ports::new(self, el)?;
                 let result = if matches!(ty(el)?, "string" | "filename") {
                     Compiled::Uniform(ports.uniform_node()?)
-                } else if matches!(ty(el)?, "VDF" | "EDF" | "lightshader" | "volumeshader") {
+                } else if matches!(
+                    ty(el)?,
+                    "VDF" | "EDF" | "BSDF" | "lightshader" | "volumeshader"
+                ) {
                     Compiled::Closure(ports.closure()?)
+                } else if ty(el)? == "vector2"
+                    && matches!(tag(el), "roughness_anisotropy" | "roughness_dual")
+                {
+                    Compiled::Value(ports.alpha()?)
                 } else if ty(el)? == "displacementshader" {
                     Compiled::Value(ports.displacement()?)
                 } else if ty(el)? == "surfaceshader" {
                     Compiled::Shader(match tag(el) {
                         "standard_surface" | "surface_unlit" | "convert" => ports.surface()?,
                         "mix" | "dot" => ports.compose()?,
+                        "surface" => ports.generic_surface()?,
+                        "disney_principled" => ports.disney()?,
                         "open_pbr_surface" | "gltf_pbr" | "UsdPreviewSurface" => {
                             ports.additional_surface()?
                         }
@@ -615,7 +624,9 @@ impl<'a, 'b> Ports<'a, 'b> {
             }
             // Coefficients and opacity are numeric channels even when
             // their node signature uses color3 storage.
-            let encoding = if matches!(id, "lumacoeffs" | "opacity") {
+            let encoding = if matches!(id, "lumacoeffs" | "opacity")
+                || tag(self.node) == "conductor_bsdf" && matches!(id, "ior" | "extinction")
+            {
                 Encoding::Raw
             } else {
                 encoding(source, t)?
@@ -902,6 +913,8 @@ impl<'a, 'b> Ports<'a, 'b> {
             color: self.value("base_color", "color3", if old { 1. } else { 0.8 })?,
             metalness: self.value("metalness", "float", 0.)?,
             specular: self.value("specular", "float", if unlit { 0. } else { 1. })?,
+            diffuse: None,
+            specular_f0: None,
             specular_color: self.value("specular_color", "color3", 1.)?,
             roughness: self.value("specular_roughness", "float", 0.2)?,
             ior: self.value("specular_IOR", "float", 1.5)?,

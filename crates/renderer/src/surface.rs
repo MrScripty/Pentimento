@@ -62,19 +62,34 @@ impl Studio {
         point: painting::SurfacePoint,
         dir: Vec3,
     ) -> Option<Hit> {
-        let mut hit = self.material(object, point, dir)?;
+        let authored = object.normal(&point)?;
+        let mut hit = self.material(object, point, dir, authored)?;
         hit.set_geometry(
             object.surface.face_positions(point.face),
             point.barycentric,
             dir,
         );
+        if hit.dielectric_boundary() {
+            // Winding can be mirrored. The unperturbed normal selects the
+            // exterior hemisphere, then the face decides which side was hit.
+            let entering = authored.dot(hit.offset_normal) >= 0.;
+            if entering != hit.entering {
+                hit.entering = entering;
+                hit.normal = hit.offset_normal.normalize();
+            }
+        }
         Some(hit)
     }
 
-    fn material(&self, object: &Geometry, point: painting::SurfacePoint, dir: Vec3) -> Option<Hit> {
+    fn material(
+        &self,
+        object: &Geometry,
+        point: painting::SurfacePoint,
+        dir: Vec3,
+        mut normal: Vec3,
+    ) -> Option<Hit> {
         let corners = object.surface.render_corners(point.face);
         let w = point.barycentric;
-        let mut normal = object.normal(&point)?;
         let entering = normal.dot(dir) <= 0.;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(graph) = &object.materialx {
@@ -162,6 +177,7 @@ impl Studio {
             normal = -normal;
         }
         Some(Hit {
+            diffuse_bsdf: None,
             object: object.index,
             sheet: (
                 body.through,
@@ -474,6 +490,31 @@ mod tests {
                 studio.transmission(origin, -Vec3::Z, 2.),
                 Vec3::new(0.5, 0.25, 1.)
             );
+        }
+    }
+
+    #[test]
+    fn smooth_grazing_normals_do_not_swap_glass_entry_and_exit() {
+        let scene = Scene {
+            meshes: vec![Mesh {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                normals: vec![[0.8, 0., 0.6]; 3],
+                indices: vec![0, 1, 2],
+                ..Default::default()
+            }],
+            materials: vec![Material {
+                transmission: 1.,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let studio = Studio::new(scene, Lights::default()).unwrap();
+        for sign in [1., -1.] {
+            let direction = sign * Vec3::new(0.8, 0., -0.6);
+            let origin = Vec3::new(0.25, 0.25, 0.) - direction;
+            let hit = studio.hit(origin, direction, 2.).unwrap();
+            assert_eq!(hit.entering, sign > 0.);
+            assert!(hit.normal.abs_diff_eq(sign * Vec3::Z, 1e-6));
         }
     }
 }

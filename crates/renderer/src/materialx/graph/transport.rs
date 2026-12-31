@@ -4,12 +4,14 @@
 use super::*;
 mod lights;
 mod media;
+mod scattering;
 pub use lights::MaterialXLight;
 pub(in crate::materialx) use media::MediumGraph;
 
 #[derive(Clone, Copy)]
 pub(super) enum Closure {
     Edf(Slot),
+    Bsdf(scattering::Bsdf),
     Light(lights::Lamp),
     Medium(media::Coefficients),
 }
@@ -27,6 +29,7 @@ impl Ports<'_, '_> {
             "lightshader" => self.lamp(kind).map(Closure::Light),
             "VDF" | "volumeshader" => self.coefficients(kind, t).map(Closure::Medium),
             "EDF" => self.emission(kind).map(Closure::Edf),
+            "BSDF" => self.scattering(kind).map(Closure::Bsdf),
             _ => Err("unsupported lighting or volume node".into()),
         }
     }

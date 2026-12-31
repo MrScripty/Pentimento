@@ -114,7 +114,9 @@ struct Geometry {
     material: usize,
 }
 
+#[derive(Clone)]
 struct Hit {
+    diffuse_bsdf: Option<bsdf::Diffuse>,
     object: u32,
     sheet: (f32, Vec3),
     below: Option<below::Below>,
@@ -303,7 +305,7 @@ struct LightPath {
     recording: Option<Box<shot::native::lightmap::Recording>>,
     plain: Vec3,
     sharp: bool,
-    inside: bool,
+    glass: bsdf::Glass,
     before: f32,
     entry: Option<below::Entry>,
     reflection_pdf: f32,
@@ -332,7 +334,7 @@ impl LightPath {
             radiance: Vec3::ZERO,
             alpha: 1.,
             sharp: true,
-            inside: false,
+            glass: bsdf::Glass::default(),
             before: 0.,
             plain: Vec3::ZERO,
             entry: None,
@@ -392,7 +394,7 @@ impl LightPath {
                 return false;
             }
         }
-        if self.sharp && !self.inside {
+        if self.sharp && !self.glass.inside() {
             let (keep, haze) = studio
                 .lights
                 .medium_segment(self.dir, self.before, distance);
@@ -436,6 +438,9 @@ impl LightPath {
         if hit.unlit {
             return false;
         }
+        let boundary = hit;
+        let relative = self.glass.relative(boundary);
+        let hit = relative.as_ref().unwrap_or(boundary);
         let offset = hit.offset_normal;
         let view = -self.dir;
         let direct = batched_direct.unwrap_or_else(|| {
@@ -485,8 +490,10 @@ impl LightPath {
         };
         self.reflection_pdf = hit.reflection_pdf(view, dir);
         self.sharp &= sharp;
+        // Transmission through glass is sharp even for a sampled rough
+        // facet. Thin-sheet transmission is diffuse and crosses no solid.
         if sharp && dir.dot(hit.normal) < 0. {
-            self.inside = hit.entering;
+            self.glass.cross(boundary);
         }
         if body
             && let Some(below) = &hit.below

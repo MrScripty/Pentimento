@@ -26,7 +26,7 @@ impl<'a> Ports<'a, '_> {
     }
 
     // Do not discard linked controls on the strength of an exporter default.
-    fn defaults_only(&mut self, ids: &[&str], t: &str, expected: &[f32]) -> Result<()> {
+    pub(super) fn defaults_only(&mut self, ids: &[&str], t: &str, expected: &[f32]) -> Result<()> {
         for &id in ids {
             if let Some(port) = self.inputs.remove(id) {
                 let value = port.attribute("value").unwrap_or("");
@@ -55,15 +55,15 @@ impl<'a> Ports<'a, '_> {
             .ok_or_else(|| format!("expected literal integer {id} in 0..={max}"))
     }
 
-    fn scalar(&mut self, id: &str, value: f32) -> Result<Slot> {
+    pub(super) fn scalar(&mut self, id: &str, value: f32) -> Result<Slot> {
         self.value(id, "float", value)
     }
 
-    fn constant(&mut self, value: f32) -> Result<Slot> {
+    pub(super) fn constant(&mut self, value: f32) -> Result<Slot> {
         self.c.emit(Op::Literal(Vec4::splat(value)))
     }
 
-    fn optional_normal(&mut self, id: &str) -> Result<Option<Slot>> {
+    pub(super) fn optional_normal(&mut self, id: &str) -> Result<Option<Slot>> {
         self.inputs
             .contains_key(id)
             .then(|| self.value(id, "vector3", 0.))
@@ -130,6 +130,8 @@ impl<'a> Ports<'a, '_> {
             color,
             metalness,
             specular,
+            diffuse: None,
+            specular_f0: None,
             specular_color: self.value("specular_color", "color3", 1.)?,
             roughness: self.scalar("specular_roughness", 0.3)?,
             ior: self.scalar("specular_ior", 1.5)?,
@@ -177,6 +179,8 @@ impl<'a> Ports<'a, '_> {
             color: self.value("base_color", "color3", 1.)?,
             metalness: self.scalar("metallic", 1.)?,
             specular: self.scalar("specular", 1.)?,
+            diffuse: None,
+            specular_f0: None,
             specular_color: self.value("specular_color", "color3", 1.)?,
             roughness: self.scalar("roughness", 1.)?,
             ior: self.scalar("ior", 1.5)?,
@@ -241,6 +245,8 @@ impl<'a> Ports<'a, '_> {
             color: self.value("diffuseColor", "color3", 0.18)?,
             metalness: self.scalar("metallic", 0.)?,
             specular: self.constant(1.)?,
+            diffuse: None,
+            specular_f0: None,
             specular_color: self.constant(1.)?,
             roughness: self.scalar("roughness", 0.5)?,
             ior: self.scalar("ior", 1.5)?,

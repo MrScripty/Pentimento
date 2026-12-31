@@ -2,6 +2,10 @@
 //! All directions point away from the intersection. A continuation samples
 //! one term of the BSDF, so its weight uses that term's own density.
 use super::{Hit, PI, Random, TAU, Vec2, Vec3};
+mod diffuse;
+pub(crate) use diffuse::Diffuse;
+mod glass;
+pub(super) use glass::Glass;
 mod lobes;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) use lobes::gpu_ggx_energy;
@@ -72,6 +76,10 @@ impl Ggx {
 }
 
 impl Hit {
+    fn diffuse_only(&self) -> bool {
+        self.diffuse_bsdf.is_some_and(|d| d.standalone)
+    }
+
     fn eta(&self) -> f32 {
         if self.entering {
             self.ior.recip()
@@ -129,17 +137,21 @@ impl Hit {
         if nv <= 0. || (!sheet && nl <= 0.) || opaque == 0. {
             return Vec3::ZERO;
         }
-        self.matte_energy(self.budget(nv), self.budget(nl.abs()))
-            * self.matte_color(nv, nl.abs(), sheet)
-            * (opaque / PI)
+        let color = self.matte_color(nv, nl.abs(), view.dot(incoming), sheet);
+        if self.diffuse_only() {
+            return color / PI;
+        }
+        self.matte_energy(self.budget(nv), self.budget(nl.abs())) * color * (opaque / PI)
     }
 
-    fn matte_color(&self, nv: f32, nl: f32, sheet: bool) -> Vec3 {
+    fn matte_color(&self, nv: f32, nl: f32, vl: f32, sheet: bool) -> Vec3 {
         if sheet {
             return self.sheet.1;
         }
         let fibers = self.sheen * (1. - nv).powi(2) * (1. - nl).powi(2);
-        self.color.lerp(self.color.sqrt(), fibers)
+        let color = self.color.lerp(self.color.sqrt(), fibers);
+        self.diffuse_bsdf
+            .map_or(color, |d| color * d.response(nv, nl, vl))
     }
 
     /// Reflection per steradian. The lamp integrator applies the cosine.
@@ -159,7 +171,7 @@ impl Hit {
     fn glossy(&self, view: Vec3, incoming: Vec3, minimum: f32) -> Vec3 {
         let nv = self.normal.dot(view);
         let nl = self.normal.dot(incoming);
-        if nv <= 0. || nl <= 0. {
+        if self.diffuse_only() || nv <= 0. || nl <= 0. {
             return Vec3::ZERO;
         }
         let Some(half) = (view + incoming).try_normalize() else {
@@ -188,7 +200,7 @@ impl Hit {
     /// The ordinary lamp sample covers the diffuse multiple-scattering tail.
     pub(super) fn glance(&self, view: Vec3, random: &mut Random) -> Option<Vec3> {
         let nv = self.normal.dot(view);
-        if nv <= 0. {
+        if self.diffuse_only() || nv <= 0. {
             return None;
         }
         let width = if random.next() < self.budget(nv).coat_share(self) {
@@ -203,7 +215,7 @@ impl Hit {
 
     pub(super) fn glance_density(&self, view: Vec3, incoming: Vec3) -> f32 {
         let nv = self.normal.dot(view);
-        if nv <= 0. || self.normal.dot(incoming) <= 0. {
+        if self.diffuse_only() || nv <= 0. || self.normal.dot(incoming) <= 0. {
             return 0.;
         }
         let Some(half) = (view + incoming).try_normalize() else {
@@ -221,6 +233,9 @@ impl Hit {
         let nl = self.normal.dot(incoming);
         if nv <= 0. || nl <= 0. {
             return 0.;
+        }
+        if self.diffuse_only() {
+            return nl / PI;
         }
         let Some(half) = (view + incoming).try_normalize() else {
             return 0.;
@@ -256,6 +271,11 @@ impl Hit {
         if nv <= 0. {
             return None;
         }
+        if self.diffuse_only() {
+            let dir = random.cosine_hemisphere(self.normal);
+            let weight = self.matte_color(nv, self.normal.dot(dir), view.dot(dir), false);
+            return Some((dir, weight, false, true));
+        }
         let v = self.budget(nv);
         let coat = 1. - v.pass;
         if random.next() < coat {
@@ -289,7 +309,7 @@ impl Hit {
             let weight = if metal {
                 self.metal_energy(v, l)
             } else {
-                self.matte_energy(v, l) * self.matte_color(nv, nl, sheet)
+                self.matte_energy(v, l) * self.matte_color(nv, nl, view.dot(dir), sheet)
             };
             return Some((
                 dir,

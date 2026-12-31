@@ -793,7 +793,9 @@ impl<'a> Ports<'a, '_> {
                 if n == 1 && source != "float" {
                     return Err("use extract to select a scalar channel".into());
                 }
-                if n == 4 && matches!(width(source)?, 2 | 3) {
+                if source == "float" {
+                    Swizzle(reg, [0; 4])
+                } else if n == 4 && matches!(width(source)?, 2 | 3) {
                     Unary(reg, |v| v.with_w(1.))
                 } else {
                     Unary(reg, |v| v)

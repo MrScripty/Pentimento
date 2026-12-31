@@ -193,7 +193,7 @@ impl Hit {
     }
 
     pub(crate) fn guide_color(&self, view: Vec3) -> Vec3 {
-        if self.unlit {
+        if self.unlit || self.diffuse_only() {
             return self.color;
         }
         let v = self.budget(self.normal.dot(view));

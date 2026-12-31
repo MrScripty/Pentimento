@@ -45,7 +45,10 @@ impl Intersector {
                     .par_iter_mut()
                     .zip(paths.par_iter_mut())
                     .filter_map(|((hit, total), path)| {
-                        let connection = hit.as_ref()?.connection(path, studio, source, method)?;
+                        let boundary = hit.as_ref()?;
+                        let relative = path.glass.relative(boundary);
+                        let hit = relative.as_ref().unwrap_or(boundary);
+                        let connection = hit.connection(path, studio, source, method)?;
                         if !connection.sample.shadows {
                             let pass = studio.volume_pass(
                                 connection.origin,

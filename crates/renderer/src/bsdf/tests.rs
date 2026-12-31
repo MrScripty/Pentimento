@@ -2,6 +2,7 @@ use super::*;
 
 fn surface() -> Hit {
     Hit {
+        diffuse_bsdf: None,
         object: 0,
         sheet: (0., Vec3::ZERO),
         below: None,
@@ -370,4 +371,70 @@ fn extended_lamp_density_matches_both_reflection_widths() {
     }
     assert!(hits > count / 5);
     assert!((integrated - hits as f32).abs() < 0.01 * count as f32);
+}
+
+#[test]
+fn denser_surrounding_medium_can_cause_total_internal_reflection_on_entry() {
+    let mut glass = Glass::default();
+    glass.cross(&Hit {
+        glass: 1.,
+        ior: 1.5,
+        ..surface()
+    });
+    let boundary = Hit {
+        object: 1,
+        glass: 1.,
+        dielectric_f0: Vec3::ZERO,
+        ior: 1.25,
+        ..surface()
+    };
+    let relative = glass.relative(&boundary).unwrap();
+    assert!((relative.eta() - 1.2).abs() < 1e-6);
+    assert_eq!(relative.glass_reflection(0.5), Vec3::ONE);
+    assert!(relative.glass_reflection(0.6).max_element() < 1.);
+    // Reflection stays on the same side and preserves the surrounding IOR.
+    let mut random = Random(7);
+    let view = Vec3::new(0.96, 0., 0.28);
+    let (reflected, _) = Hit {
+        roughness: 0.,
+        ..relative
+    }
+    .scatter(view, &mut random)
+    .unwrap();
+    assert!(reflected.z > 0.);
+    assert!((glass.relative(&boundary).unwrap().eta() - 1.2).abs() < 1e-6);
+}
+
+#[test]
+fn diffuse_closures_use_the_same_response_for_lights_and_cosine_sampling() {
+    let view = Vec3::new(0.8, 0., 0.6);
+    let mut random = Random(21);
+    for (burley, roughness, expected) in [
+        (false, 0., 1.),
+        (
+            false,
+            0.5,
+            1. - 0.125 / 0.58 + 0.45 * 0.25 / 0.34 * 0.64 / 0.6,
+        ),
+        (true, 0.75, (1. + 0.4f32.powi(5)).powi(2)),
+    ] {
+        let hit = Hit {
+            diffuse_bsdf: Some(Diffuse {
+                burley,
+                roughness,
+                standalone: true,
+            }),
+            dielectric_f0: Vec3::ZERO,
+            ..surface()
+        };
+        assert!((hit.brdf(view, view).x * PI - expected).abs() < 1e-5);
+        assert_eq!(hit.shine(view, view), Vec3::ZERO);
+        assert_eq!(hit.glance_density(view, view), 0.);
+        for _ in 0..512 {
+            let (dir, weight, sharp, body) = hit.scatter_event(view, &mut random).unwrap();
+            assert!(!sharp && body);
+            assert_eq!(hit.reflection_pdf(view, dir), dir.z / PI);
+            assert!(weight.abs_diff_eq(hit.brdf(view, dir) * PI, 1e-5));
+        }
+    }
 }

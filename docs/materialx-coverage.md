@@ -32,7 +32,8 @@ For ordinary value nodes the explicit form supplies the SDK definition name and 
 - The displacement `dot` and `mix` definitions use an unlit shader that emits the displaced world-space Z in its red channel. The original triangle is at Z = 0. The probe requires red values of 0.5 and 0.75 respectively, within 0.00001. Both scalar and vector `displacement` constructors from `pbrlib` also pass this check separately at Z = 0.5.
 - The volume `dot`, `mix` and `volumematerial` fixtures render a closed, one-metre slab against a white environment. The red, green and blue channels must match Beer–Lambert transmission to within 0.00005 per channel. The `volume` constructor from `pbrlib` passes the same check.
 - The light `dot` fixture illuminates a white triangle. Its output must match the built-in directional light. The point, spot and directional definitions from the SDK hardware lighting library and the PBR `light` constructor also pass comparisons against calibrated built-in lamps. Absolute tolerance is 0.0004 for a one-degree field of view. These comparisons exercise the CPU integrator.
-- Seven additional surface definitions from outside `stdlib_defs.mtlx` are checked separately with default ports. Standard Surface 1.0.0 and 1.0.1, OpenPBR 1.1, glTF PBR 2.0.1 and USD Preview Surface 2.6 pass. Disney Principled and generic `surface` are rejected.
+- All seven additional surface definitions from outside `stdlib_defs.mtlx` pass with default ports. These include Standard Surface 1.0.0 and 1.0.1, OpenPBR 1.1, glTF PBR 2.0.1, USD Preview Surface 2.6, Disney Principled and generic `surface`.
+- Two connected graphs also pass numerical checks under a directional lamp at normal incidence. The Disney material uses linked base color and specular level, partial metallic, tint and IOR 2.0. Its pixel must match a native material with independently computed dielectric reflectance. The generic surface combines zero-roughness Oren–Nayar and a uniform emitter. Its pixel must match the analytic sum of weighted albedo and emission at irradiance π. Both comparisons allow an absolute difference of 0.00001 per channel.
 
 ## Surface semantics
 
@@ -44,9 +45,46 @@ The lit terminals lower to Pentimento's common layered BSDF. Reflectance is boun
 | OpenPBR | Base, metalness, isotropic specular, tinted transmission, coat including base darkening, fuzz weight via sheen, emission, geometry normal and opacity. No thin walls, dispersion, thin film or subsurface lobe. |
 | glTF PBR | Metallic and roughness, base color, specular and IOR, transmission, clearcoat, occlusion, normal, emission and opaque, mask or blend alpha. No non-default sheen, iridescence, anisotropy or volume attenuation. |
 | USD Preview Surface | Metallic workflow, diffuse color, roughness, IOR, clearcoat, occlusion, emission, opacity and threshold, signed tangent normal. No specular workflow or displacement. |
+| Disney Principled | Base color, metallic, roughness, specular level and tint, clearcoat and gloss. Uses Burley diffuse. Isotropic, opaque materials only. No sheen or subsurface lobe. |
+| Generic `surface` | Optional BSDF, optional uniform EDF graph and scalar opacity. Omitting both closures produces opaque black by default. No thin walls. |
 | Unlit and numeric surface conversions | Emission, emission color and opacity. Four-channel conversions use the fourth component for coverage. A shader `dot` passes through any supported surface. A shader `mix` combines two unlit surfaces by interpolating premultiplied radiance and coverage. Lit closure mixes are rejected. |
 
 See the [surface parsers](../crates/renderer/src/materialx/graph/surfaces.rs) and [Standard Surface inputs](../crates/renderer/src/materialx/graph.rs) for the accepted port names and defaults.
+
+### Disney Principled and generic surfaces
+
+Disney Principled uses `0.08 × specular × mix(white, baseColor, specularTint)` for dielectric reflectance at normal incidence. Changing `ior` has no effect on opaque reflection. The SDK uses that port for a separate smooth transmission lobe. Pentimento rejects nonzero `specTrans`. Clearcoat roughness is `1 − clearcoatGloss`. Metallic blending, the grazing response and coat attenuation use Pentimento’s shared energy model. This mapping does not reproduce every angle of the SDK reference implementation.
+
+A generic surface can combine emission and reflection at the same intersection. This example puts a reflective dielectric over a rough diffuse layer and adds a red glow.
+
+```xml
+<materialx version="1.39">
+  <burley_diffuse_bsdf name="paint" type="BSDF">
+    <input name="color" type="color3" value="0.6,0.1,0.05"/>
+    <input name="roughness" type="float" value="0.7"/>
+  </burley_diffuse_bsdf>
+  <dielectric_bsdf name="varnish" type="BSDF">
+    <input name="roughness" type="vector2" value="0.09,0.09"/>
+  </dielectric_bsdf>
+  <layer name="finish" type="BSDF">
+    <input name="top" type="BSDF" nodename="varnish"/>
+    <input name="base" type="BSDF" nodename="paint"/>
+  </layer>
+  <uniform_edf name="glow" type="EDF">
+    <input name="color" type="color3" value="0.1,0,0"/>
+  </uniform_edf>
+  <surface name="result" type="surfaceshader">
+    <input name="bsdf" type="BSDF" nodename="finish"/>
+    <input name="edf" type="EDF" nodename="glow"/>
+  </surface>
+</materialx>
+```
+
+- `oren_nayar_diffuse_bsdf` and `burley_diffuse_bsdf` take weight, color, roughness and an optional world normal. Standalone diffuse surfaces have no specular lobe. Oren–Nayar uses single scattering. Energy compensation is unsupported. `multiply` scales diffuse by a scalar or color. `add` and `mix` require the same diffuse model, normal and roughness. Connect a shared node for varying inputs.
+- `dielectric_bsdf` supports IOR and reflection (`R`) or combined reflection and transmission (`RT`) with neutral tint. `generalized_schlick_bsdf` supports reflective `color0`, white `color82` and `color90` and exponent 5. `layer` accepts either reflective model over diffuse with a shared normal.
+- `conductor_bsdf` computes normal-incidence reflectance from the complex IOR. Literal IOR and extinction are raw coefficients. Angular reflection uses the renderer’s metallic Schlick approximation.
+- All three glossy BSDFs use unit weight, isotropic GGX and no thin film. For microfacet roughness supply equal alpha values, a scalar broadcast to vector2, or an isotropic `roughness_anisotropy` or `roughness_dual` output. Alpha 0.09 corresponds to perceptual roughness 0.3. Explicit tangents, anisotropic values, arbitrary closure sums and unsupported BSDFs fail at compilation.
+- `uniform_edf` takes a color. Its `add`, `multiply` and `mix` nodes can depend on the hit position, UV and textures in surface graphs. See the [closure tests](../crates/renderer/src/materialx/tests/closures.rs) for numerical and rejection cases.
 
 ## Analytic lights
 
