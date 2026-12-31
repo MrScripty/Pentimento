@@ -52,6 +52,7 @@ The progress callback receives completed work and total work, counting image row
 | `padding` | 4 | Up to 64 rounds of dilation to neighboring texels, including diagonals. |
 | `uvs` | empty | Optional UV pairs in triangle corner order. Empty selects the mesh's original coordinates. |
 | `seconds` | 0 | MaterialX time in seconds. Poses and prepared lights stay fixed. |
+| `ao_distance` | omitted | Positive maximum distance in meters for an optional ambient visibility and bent normal pass. |
 | `directional` | false | Add three signed RGB coefficients per texel for shading with a varying normal. |
 | `output_space` | `rec709` | Linear `rec709`, `acescg` or `aces2065-1` output. The renderer retains its prepared working space. |
 
@@ -147,6 +148,19 @@ vec3 diffuse = albedo * incidentOverPi;
 ```
 
 Use this diffuse result once. Bevy's standard `Lightmap` consumes only the regular RGB. For a flat receiver with an unchanged normal, the expression reproduces the baked RGB within floating-point error. It keeps the original set of visible, front-facing sources fixed. A large tilt can turn a visible light behind the normal, produce a negative estimate or expose light the bake never saw. Use the regular map for such cases. Directional baking samples the hemisphere uniformly to estimate grazing light, so a smooth sky may need more samples. The extra coefficients add 36 bytes per texel before compression.
+
+## Bake ambient visibility and bent normals
+
+Set `BakeSettings.ao_distance` to `Some(radius)` for nearby occluders within that many meters. This adds a cosine-weighted shadow ray to each receiver sample using its own random sequence. It works independently of the light sources, bounce count and `directional` flag. The `paths` statistic counts receiver samples and excludes these extra shadow rays.
+
+```jsonl
+{"version":1,"request_id":"nearby","command":{"op":"bake","settings":{"object":7,"width":256,"height":256,"samples":64,"bounces":0,"ao_distance":0.25},"format":"exr"}}
+{"version":1,"request_id":"both","command":{"op":"bake_atlas","atlas_id":1,"ao_distance":0.25,"directional":true,"samples":128,"format":"exr_chunks"}}
+```
+
+The EXR `AO` channel stores the fraction of ambient light that reaches the surface. White means open, black means blocked. Alpha masks, partial coverage and colored glass follow the ordinary shadow path, with transmitted color reduced to luminance. A ceiling half a meter above a flat receiver blocks three quarters of the cosine-weighted hemisphere at a one-meter radius when it spans the whole search region. It has no effect at a quarter-meter radius.
+
+The signed `bentNormal.X`, `bentNormal.Y` and `bentNormal.Z` channels point toward the average unblocked direction in world space. Fully blocked texels fall back to the mean surface normal where defined. In Rust, `map.visibility()` returns these three components followed by `AO` for each texel. Import all four channels as data, preserve gutters and renormalize the vector after texture filtering. A game can use that direction to sample a diffuse environment and scale the result by `AO`. Applying the same occlusion to baked lighting would double-count shadows.
 
 ## Check the result
 

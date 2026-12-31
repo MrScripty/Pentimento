@@ -27,52 +27,6 @@ impl BakedLightmap {
     pub fn directions(&self) -> Option<&[[[f32; 3]; 3]]> {
         self.directions.as_deref()
     }
-
-    pub(super) fn directional_exr(&self, axes: &[[[f32; 3]; 3]]) -> Result<Vec<u8>, String> {
-        use exr::prelude::{Encoding, Image, SpecificChannels, Vec2 as Position};
-        painting::memory::room_for(self.pixels.len() as u64 * 156).map_err(|e| e.to_string())?;
-        let size = (self.width as usize, self.height as usize);
-        let channels = SpecificChannels::build()
-            .with_channel("R")
-            .with_channel("G")
-            .with_channel("B")
-            .with_channel("coverage")
-            .with_channel("axisX.R")
-            .with_channel("axisX.G")
-            .with_channel("axisX.B")
-            .with_channel("axisY.R")
-            .with_channel("axisY.G")
-            .with_channel("axisY.B")
-            .with_channel("axisZ.R")
-            .with_channel("axisZ.G")
-            .with_channel("axisZ.B")
-            .with_pixel_fn(|p: Position<usize>| {
-                let i = p.y() * size.0 + p.x();
-                let [r, g, b] = self.pixels[i];
-                let [[xr, xg, xb], [yr, yg, yb], [zr, zg, zb]] = axes[i];
-                (
-                    r,
-                    g,
-                    b,
-                    self.coverage[i],
-                    xr,
-                    xg,
-                    xb,
-                    yr,
-                    yg,
-                    yb,
-                    zr,
-                    zg,
-                    zb,
-                )
-            });
-
-        self.encode(&mut Image::from_encoded_channels(
-            size,
-            Encoding::SMALL_LOSSLESS,
-            channels,
-        ))
-    }
 }
 
 #[cfg(test)]

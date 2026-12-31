@@ -153,6 +153,7 @@ impl Exports {
                 statistics(report, rgba)
             }
         }?;
+        result["visibility"] = json!(map.visibility().is_some());
         result["directional"] = json!(map.directions().is_some());
         Ok(result)
     }
