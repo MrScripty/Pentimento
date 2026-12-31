@@ -149,7 +149,8 @@ impl Renderer {
     /// without the hybrid renderer's grazing dielectric reflection.
     ///
     /// Requires built-in [Lights], [RenderDevice::Gpu], zero dielectric F0,
-    /// fixed sampling, at most 32 analytic lights and 16 bounces. Textures,
+    /// fixed sampling, at most 32 analytic lights and 16 bounces. Opaque UV0
+    /// base textures are supported. Other maps,
     /// MaterialX, vertex colors, non-diffuse lobes, emission, extra passes
     /// and saved settings.denoise are unsupported. Job.denoise runs on the
     /// same device. No other integrator is selected on error.

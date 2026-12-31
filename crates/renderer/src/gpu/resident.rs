@@ -5,6 +5,7 @@ use super::*;
 use crate::{AlphaMode, Job, Light, Lighting, Lights};
 use glam::Vec4;
 
+mod maps;
 #[cfg(test)]
 mod tests;
 
@@ -39,8 +40,13 @@ pub(crate) fn validate(studio: &Studio, options: &Job) -> Result<(), String> {
     }
     for object in &studio.objects {
         let m = &studio.materials[object.material];
+        if m.base_texture.is_some() && object.surface.face_uvs(0).is_none() {
+            return Err(format!(
+                "Object {} needs UVs for its resident base texture",
+                object.id
+            ));
+        }
         let maps = [
-            m.base_texture,
             m.normal_texture,
             m.surface_texture,
             m.occlusion_texture,
@@ -73,7 +79,7 @@ pub(crate) fn validate(studio: &Studio, options: &Job) -> Result<(), String> {
             .any(|v| v != 0.)
         {
             return Err(format!(
-                "Object {} requires an opaque uniform Lambertian material with dielectric_f0 [0,0,0], no emission, textures, vertex colors or MaterialX",
+                "Object {} requires an opaque Lambertian material with dielectric_f0 [0,0,0], no emission, vertex colors, MaterialX or maps other than base color",
                 object.id
             ));
         }
@@ -121,6 +127,7 @@ struct Params {
 struct Pigment {
     color: [f32; 3],
     first_face: u32,
+    map: maps::Map,
 }
 
 #[repr(C)]
@@ -139,6 +146,7 @@ pub(super) struct Diffuse {
     pigments: Buffer,
     normals: Buffer,
     lamps: Buffer,
+    maps: Buffer,
     params: Buffer,
 }
 
@@ -173,8 +181,8 @@ impl Diffuse {
     fn new(gpu: &Intersector, studio: &Studio, lights: &Lights) -> Result<Self, String> {
         let device = &gpu.device;
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 7
-            || limits.max_bindings_per_bind_group < 8
+        if limits.max_storage_buffers_per_shader_stage < 8
+            || limits.max_bindings_per_bind_group < 9
             || limits.max_uniform_buffers_per_shader_stage == 0
             || limits.max_uniform_buffer_binding_size < size_of::<Params>() as u64
             || limits.max_compute_workgroup_size_y < TILE
@@ -189,7 +197,7 @@ impl Diffuse {
         let total = bytes::<Normals>(count, &limits)?
             + bytes::<Pigment>(studio.objects.len(), &limits)?
             + bytes::<Lamp>(lights.sources.len(), &limits)?;
-        painting::memory::room_for(3 * total).map_err(|e| e.to_string())?;
+        let mut maps = maps::Maps::new(studio, &limits, total)?;
         let to_working = studio.working_space.from_rec709();
         let mut pigments = pack(studio.objects.len())?;
         let mut normals = pack::<Normals>(count)?;
@@ -200,7 +208,8 @@ impl Diffuse {
                 return Err("Non-finite GPU reflectance".into());
             }
             pigments.push(Pigment {
-                color: color.clamp(Vec3::ZERO, Vec3::ONE).to_array(),
+                color: color.to_array(),
+                map: maps.bind(studio, object)?,
                 first_face: normals.len() as u32,
             });
             for face in 0..object.surface.face_count() as u32 {
@@ -298,6 +307,10 @@ impl Diffuse {
             pigments: storage("Diffuse colors", bytemuck::cast_slice(&pigments))?,
             normals: storage("Diffuse shading normals", bytemuck::cast_slice(&normals))?,
             lamps: storage("Analytic lights", bytemuck::cast_slice(&lamps))?,
+            maps: storage(
+                "Diffuse texture pixels and UVs",
+                bytemuck::cast_slice(&maps.data),
+            )?,
         })
     }
 }
@@ -365,6 +378,7 @@ impl Intersector {
                     binding(5, &film),
                     binding(6, &shader.params),
                     binding(7, &statistics),
+                    binding(8, &shader.maps),
                 ],
             }))
         })?;
