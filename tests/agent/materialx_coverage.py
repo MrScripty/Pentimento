@@ -99,12 +99,54 @@ def resource_graph(doc, node, style):
     return doc
 
 
+def displacement_graph(doc, node, style):
+    # The original mesh is at Z = 0. A shader that emits its displaced
+    # world-space Z exposes a missing bind or cumulative edits numerically.
+    def set_offset(leaf, kind):
+        value = "0.25" if kind == "float" else "0.05,0.05,0.25"
+        leaf.addInput("displacement", kind).setValueString(value)
+        leaf.addInput("scale", "float").setValueString("2")
+
+    if node.getCategory() == "displacement":
+        set_offset(node, node.getNodeDef().getInput("displacement").getType())
+    else:
+        height = doc.addNode("displacement", "height", "displacementshader")
+        set_offset(height, "float")
+        if node.getCategory() == "dot":
+            node.setConnectedNode("in", height)
+            if style == "explicit":
+                node.addInput("note", "string").setValueString("measure height")
+        else:
+            vector = doc.addNode("displacement", "vector", "displacementshader")
+            set_offset(vector, "vector3")
+            vector.getInput("scale").setValueString("4")
+            node.setConnectedNode("fg", vector)
+            node.setConnectedNode("bg", height)
+            node.addInput("mix", "float").setValueString("0.5")
+    if style == "compact":
+        node.removeAttribute("nodedef")
+    position = doc.addNode("position", "world", "vector3")
+    position.addInput("space", "string").setValueString("world")
+    depth = doc.addNode("extract", "z", "float")
+    depth.setConnectedNode("in", position)
+    depth.addInput("index", "integer").setValueString("2")
+    surface = doc.addNode("surface_unlit", "red", "surfaceshader")
+    surface.setConnectedNode("emission", depth)
+    surface.addInput("emission_color", "color3").setValueString("1,0,0")
+    material = doc.addNode("surfacematerial", "sink", "material")
+    material.setConnectedNode("surfaceshader", surface)
+    material.setConnectedNode("displacementshader", node)
+    return doc
+
+
 def graph(lib, nd, style, port):
     t = nd.getType()
 
     doc = mx.createDocument()
     doc.setDataLibrary(lib)
     n = doc.addNodeInstance(nd, "probe")
+    if t == "displacementshader":
+        return displacement_graph(doc, n, style)
     if t in ("filename", "string"):
         return resource_graph(doc, n, style)
     if style == "surface":
@@ -174,7 +216,9 @@ def graph(lib, nd, style, port):
 def probe(worker, lib, nd, style, port, output):
     kind = nd.getType()
     if (
-        kind not in value_types | {"multioutput", "surfaceshader", "filename", "string"}
+        kind
+        not in value_types
+        | {"multioutput", "surfaceshader", "filename", "string", "displacementshader"}
         and nd.getName() != "ND_surfacematerial"
     ):
         return "untested", f"No isolated output adapter for {kind}"
@@ -220,13 +264,17 @@ def probe(worker, lib, nd, style, port, output):
     )
     if "error" in reply or not all(map(math.isfinite, reply["result"]["mean_rgba"])):
         raise RuntimeError(f"{nd.getName()} ({style}) failed worker sampling: {reply}")
-    if kind in ("filename", "string"):
+    if kind in ("filename", "string", "displacementshader"):
+        red = 1.0
+        if kind == "displacementshader":
+            red = 0.75 if nd.getNodeString() == "mix" else 0.5
+        expected = [red, 0, 0, 1]
         actual = reply["result"]["mean_rgba"]
         if len(actual) != 4 or not all(
-            math.isclose(x, y, abs_tol=1e-5) for x, y in zip(actual, [1, 0, 0, 1])
+            math.isclose(x, y, abs_tol=1e-5) for x, y in zip(actual, expected)
         ):
             raise RuntimeError(
-                f"{nd.getName()} ({style}) expected opaque red, got {actual}"
+                f"{nd.getName()} ({style}) expected {expected}, got {actual}"
             )
     return "accepted", ""
 
@@ -238,7 +286,7 @@ def measure(worker, library, output):
     for nd in sorted(library.getNodeDefs(), key=lambda n: n.getName()):
         name = nd.getName()
         core = nd.getSourceUri().endswith("stdlib_defs.mtlx")
-        if not core and nd.getType() != "surfaceshader":
+        if not core and nd.getType() not in ("surfaceshader", "displacementshader"):
             continue
         ports = (
             [p.getName() for p in nd.getActiveOutputs()]
