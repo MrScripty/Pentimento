@@ -166,6 +166,18 @@ pub(super) struct Capture {
     extra_count: usize,
 }
 
+// Unlike room_for, check even small increments. Otherwise a long series
+// of sparse, individually small receiver allocations has no effective guard.
+fn reserve_receivers(count: usize, stride: usize) -> Result<(), String> {
+    let bytes = (count as u64).saturating_mul(128 + (stride * size_of::<Vec3>()) as u64);
+    painting::memory::Workspace {
+        retained: bytes,
+        temporary: 0,
+    }
+    .check()
+    .map_err(|e| e.to_string())
+}
+
 impl Capture {
     fn new(studio: &Studio, pixels: usize) -> Result<Self, String> {
         let lamps = studio.lights.light_count();
@@ -226,25 +238,23 @@ impl Capture {
             &mut self.parts[i * stride..][..stride]
         } else {
             let row = self.overlaps.entry(i).or_default();
-            let slot = if let Some(index) =
-                row.iter().position(|e| e.receiver.object == sample.object)
-            {
-                &mut row[index]
-            } else {
-                if self.extra_count.is_multiple_of(4096) {
-                    painting::memory::room_for((4096 * (128 + stride * size_of::<Vec3>())) as u64)
-                        .map_err(|e| e.to_string())?;
-                }
-                self.extra_count += 1;
-                row.push(Extra {
-                    receiver: Receiver {
-                        object: sample.object,
-                        count: 0,
-                    },
-                    parts: vec![Vec3::ZERO; stride],
-                });
-                row.last_mut().unwrap()
-            };
+            let slot =
+                if let Some(index) = row.iter().position(|e| e.receiver.object == sample.object) {
+                    &mut row[index]
+                } else {
+                    if self.extra_count.is_multiple_of(4096) {
+                        reserve_receivers(4096, stride)?;
+                    }
+                    self.extra_count += 1;
+                    row.push(Extra {
+                        receiver: Receiver {
+                            object: sample.object,
+                            count: 0,
+                        },
+                        parts: vec![Vec3::ZERO; stride],
+                    });
+                    row.last_mut().unwrap()
+                };
             slot.receiver.count += 1;
             &mut slot.parts[..]
         };

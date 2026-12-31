@@ -262,6 +262,16 @@ impl Planes {
                 ..Default::default()
             });
         }
+        // A sparsely stored contribution still expands into a full stride.
+        let mut extras = 0usize;
+        for slot in 1..m.active.len() {
+            let counts = self.integers(&format!("replay{slot}.count"))?;
+            let occupied = counts.iter().filter(|&&v| v != 0).count();
+            extras = extras.checked_add(occupied).ok_or("Too many receivers")?;
+        }
+        if extras > 0 {
+            reserve_receivers(extras, stride)?;
+        }
         let mut remaining: Vec<u32> = passes.iter().map(|p| p.samples).collect();
         for (slot, active) in m.active.iter().enumerate() {
             let objects = self.integers(&format!("replay{slot}.index"))?;
@@ -290,12 +300,6 @@ impl Planes {
                     capture.primary[i] = receiver;
                     &mut capture.parts[i * stride..][..stride]
                 } else {
-                    if capture.extra_count.is_multiple_of(4096) {
-                        painting::memory::room_for(
-                            (4096 * (128 + stride * size_of::<Vec3>())) as u64,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
                     let extras = capture.overlaps.entry(i).or_default();
                     if extras.len() + 1 != slot
                         || capture.primary[i].object == object

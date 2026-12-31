@@ -516,7 +516,7 @@ impl Film {
     /// encoders. Keep the actual sample count and variance in the passes.
     fn store(&mut self, pixel: Pixel, passes: Option<&mut Vec<Passes>>, separate_variance: bool) {
         let scale = self.settings.samples as f32 / pixel.samples as f32;
-        self.pixels[self.first] = pixel.sum * scale;
+        self.pixels[self.first] = pixel.scaled_sum(self.settings.samples as f32);
         if scale != 1.
             && let Some(cleaner) = &mut self.cleaner
         {
@@ -592,6 +592,14 @@ struct Pixel {
 }
 
 impl Pixel {
+    fn scaled_sum(&self, target: f32) -> Vec4 {
+        // Scaling an opaque sum by 48/21 and dividing by 48 can exceed
+        // one in f32. Normalize coverage before multiplying by the target.
+        let actual = self.samples.max(1) as f32;
+        let rgb = self.sum.truncate() * (target / actual);
+        rgb.extend((self.sum.w / actual).clamp(0., 1.) * target)
+    }
+
     fn add(&mut self, ray: &Work, output: Option<Mat3>) -> Result<(), String> {
         let value = ray.path.result();
         let old_mean = self.sum / self.samples.max(1) as f32;
@@ -830,5 +838,16 @@ mod tests {
                 render(true, false).film.pixels
             );
         }
+    }
+    #[test]
+    fn adaptive_alpha_is_bounded_when_rescaling_an_opaque_pixel() {
+        let pixel = Pixel {
+            samples: 21,
+            sum: Vec4::new(-42., 63., 21., 21.),
+            ..Pixel::default()
+        };
+        let value = pixel.scaled_sum(48.) / 48.;
+        assert_eq!(value.w, 1.);
+        assert!(value.truncate().abs_diff_eq(Vec3::new(-2., 3., 1.), 1e-6));
     }
 }

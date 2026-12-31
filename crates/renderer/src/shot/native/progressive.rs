@@ -286,7 +286,7 @@ impl<'a> Progressive<'a> {
         let mut film = Film::new(settings, state.job.view, state.job.output_space)?;
         let transform = self.output();
         for (dst, pixel) in film.pixels.iter_mut().zip(&state.pixels) {
-            let value = pixel.sum * (spp / pixel.samples.max(1) as f32);
+            let value = pixel.scaled_sum(spp);
             *dst = transform.map_or(value, |m| (m * value.truncate()).extend(value.w));
             if !dst.is_finite() {
                 return Err("Color conversion overflowed the preview".into());
