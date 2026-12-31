@@ -24,4 +24,4 @@ pre-push:
 commit-msg:
   commands:
     conventional-commit:
-      run: ./scripts/check-commit-message.sh {1}
+      run: ./scripts/check-commit-message.sh "{1}"
