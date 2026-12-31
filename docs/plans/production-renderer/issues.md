@@ -2,7 +2,13 @@
 
 ## I · Integration with main · qualification
 
-The tested proposal started at `69b6b21`. The comparison target `fe84dad` includes changes to the same tracer after that point. The standalone integrator now includes the upstream surface, camera, lighting and incremental denoising changes. The focused scene tests and agent workflows pass. Continue qualifying browser, device and editor behavior against both sets of expectations.
+The parent contains `main` up to the 0.1.0 release. The published reef, traced at 480 × 270 with 48 samples, was compared with 0.1.0 on 31 December 2026. Green and blue agree within 0.3%, where two seeds of 0.1.0 differ by 0.05%. Blocks of 30 pixels differ by 2% (two seeds: 1%). Three differences are intended:
+
+* Transport in ACEScg makes light that bounces between strongly colored surfaces redder. The reef gains 5% linear red. In Rec.709 transport the red of the old version returns.
+* The surface model is balanced in both directions, where 0.1.0 balanced only the viewer's. Polished plastic, metal and coats are 1–2% brighter.
+* Glass that overlaps glass is resolved as nested solids and is up to 8% darker. A single body is unchanged.
+
+The comparison found skin 56% too bright under surroundings and glowing meshes, and velvet up to 20% too dark. Both are fixed and [covered](../../../crates/renderer/tests/skin.rs).
 
 * Verify the port from `756834e` for skin, leaf transmission, camera-visible canvases, extended lights, haze and glow. Keep the rest-pose export and posed pattern corrections. Compare both CPU and hybrid outputs for each new sampling path.
 * The compensated lobe restores energy lost by single scattering. The [single-scattering test](../../../crates/renderer/src/bsdf/tests.rs) expects about 31% return from a fully rough white metal at normal incidence. The complete surface test on main requires at least 97.5%. Verify the complete model under uniform illumination, including mixed lobes. In [lit surface sampling](../../../crates/renderer/src/surface.rs), check that HDR texture values above one cannot amplify reflected light. Preserve signed HDR emission.
