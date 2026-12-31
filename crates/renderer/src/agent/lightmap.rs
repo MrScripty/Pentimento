@@ -203,11 +203,21 @@ impl Exports {
         bytes: Result<Vec<u8>, String>,
     ) -> Result<Value, Failure> {
         let bytes = bytes.map_err(|e| Failure::new(Code::EncodeFailed, e))?;
+        self.store_bytes("exr_chunks", report, bytes)
+    }
+
+    pub(super) fn store_bytes(
+        &mut self,
+        format: &str,
+        report: impl Serialize,
+        bytes: Vec<u8>,
+    ) -> Result<Value, Failure> {
         if bytes.len() > limits::EXPORT_BYTES {
             return Err(Failure::limit());
         }
         let handle = self.handle.checked_add(1).ok_or_else(Failure::limit)?;
-        let result = json!({"format":"exr_chunks","report":report,"handle":handle,"byte_length":bytes.len()});
+        let result =
+            json!({"format":format,"report":report,"handle":handle,"byte_length":bytes.len()});
         self.bytes = Some(bytes.into_boxed_slice());
         self.handle = handle;
         Ok(result)

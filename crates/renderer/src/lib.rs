@@ -6,7 +6,7 @@ use glam::{Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
-pub use color::ColorSpace;
+pub use color::{ColorSpace, DisplayLut};
 use pentimento_color as color;
 mod input;
 pub use input::*;
@@ -24,6 +24,8 @@ mod bake;
 pub use bake::{AtlasLayout, AtlasMode, AtlasObject, AtlasSettings, BakeSettings, BakedLightmap};
 #[cfg(not(target_arch = "wasm32"))]
 mod cryptomatte;
+#[cfg(not(target_arch = "wasm32"))]
+mod display;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::native::lightmap::{FrameLightmap, LightGroup, LightMix};
 mod below;

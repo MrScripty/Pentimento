@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pentimento-renderer"
+version = "0.1.0"
+description = "Local Python client for the Pentimento headless renderer"
+requires-python = ">=3.9"
+
+[project.optional-dependencies]
+ocio = ["opencolorio>=2.3"]

@@ -11,7 +11,7 @@
 //! An invalid envelope, encoding or frame has a null request_id. No paths
 //! are accepted. PNG or EXR bytes are returned as standard padded base64.
 //! The stats format returns per-channel statistics without encoding a file.
-//! Map exports can retain one encoded EXR for bounded reads until release.
+//! Chunked exports retain one EXR or RGBA32F frame for bounded reads until release.
 use crate::{ColorSpace, Job, Lights, MaterialImage, MaterialX, OutputFormat, Renderer, Scene};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use std::{
 };
 
 mod atlas;
+mod display;
 mod lightmap;
 mod limits;
 mod transport;
@@ -108,6 +109,8 @@ enum Format {
     Png,
     Exr,
     Stats,
+    Preview,
+    Rgba32f,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +179,7 @@ impl From<serde_json::Error> for Failure {
 pub struct Session {
     renderer: Option<Renderer>,
     lightmap: Option<crate::FrameLightmap>,
+    display: Option<display::Display>,
     exports: lightmap::Exports,
     atlas: atlas::Layouts,
     defaults: Job,
@@ -189,6 +193,7 @@ impl Session {
         Self {
             renderer: Some(renderer),
             lightmap: None,
+            display: None,
             exports: lightmap::Exports::default(),
             atlas: atlas::Layouts::default(),
             defaults,
@@ -272,10 +277,12 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","load","set_materials","render","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","read_chunk","release","clear"],
+                    "operations":["describe","set_display","view","load","set_materials","render","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","read_chunk","release","clear"],
                     "atlas_id":self.atlas.current(),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
-                    "formats":["png","exr","stats"],
+                    "formats":["png","exr","stats","preview","rgba32f"],
+                    "display":self.display.as_ref().map(display::Display::describe),
+                    "view_formats":["preview","rgba32f"],
                     "map_formats":["exr","stats","exr_chunks"],
                     "gpu_compiled":crate::GPU_ENABLED,
                     "working_space":self.renderer.as_ref().map(Renderer::working_space),
@@ -288,6 +295,7 @@ impl Session {
                         "pixels":MAX_PIXELS, "pass_pixels":MAX_PASS_PIXELS,
                         "lightmap_pixels":lightmap::MAX_PIXELS,
                         "atlas_page_faces":atlas::PAGE,
+                        "display_edge":display::MAX_SIZE,
                         "chunk_bytes":limits::CHUNK_BYTES, "export_bytes":limits::EXPORT_BYTES,
                         "samples":MAX_SAMPLES, "bounces":MAX_BOUNCES, "paths":MAX_PATHS,
                         "xml_bytes":MaterialX::MAX_XML_BYTES,
@@ -298,6 +306,8 @@ impl Session {
                     }
                 }))
             }
+            "set_display" => self.set_display(raw),
+            "view" => self.view(raw),
             "load" => {
                 limits::load(raw)?;
                 self.load(serde_json::from_str(raw)?)
@@ -332,6 +342,7 @@ impl Session {
             "clear" => {
                 let _: Empty = serde_json::from_str(raw)?;
                 self.replace_scene(None, HashMap::new());
+                self.display = None;
                 Ok(json!({"loaded":false}))
             }
             _ => Err(Failure::new(
@@ -397,6 +408,9 @@ impl Session {
 
     fn render(&mut self, command: Render) -> Result<Value, Failure> {
         let (format, job) = command.resolve(&self.defaults, MAX_PIXELS)?;
+        if matches!(format, Format::Preview) {
+            self.display()?;
+        }
         if job.passes
             && u64::from(job.settings.width) * u64::from(job.settings.height) > MAX_PASS_PIXELS
         {
@@ -422,6 +436,15 @@ impl Session {
         let output = match format {
             Format::Png => OutputFormat::Png,
             Format::Exr => OutputFormat::Exr,
+            Format::Rgba32f => return self.exports.raw(&frame.report, frame.pixels()),
+            Format::Preview => {
+                let display = self.display()?;
+                return encoded(
+                    format,
+                    &frame.report,
+                    frame.display_png(&display.lut, display.exposure_stops),
+                );
+            }
             Format::Stats => return statistics(&frame.report, frame.pixels()),
         };
         encoded(format, &frame.report, frame.encode(output))

@@ -186,3 +186,37 @@ Each request allows 16 MiB before the line ending. Use a nonblank string ID up t
 Shots and UV bakes allow 8,192 pixels per side, 8,388,608 pixels overall, 4,096 samples per pixel, 64 bounces and 268,435,456 requested primary paths. A `render` with extra passes allows 1,048,576 pixels. A `lightmap` capture allows 2,097,152 pixels, including 1920 × 1080. Capture memory also depends on source count and overlapping objects. For UV bakes, supply at most 1,500,000 corner UVs and up to 64 padding texels. Inline image replies allow 96 MiB before base64. The separate [chunked export limits](#reading-large-exr-files) appear in `describe.result.limits` as `chunk_bytes` and `export_bytes`. Hardware and available memory can impose lower limits. Jobs run synchronously. Apply a client-side process timeout if needed.
 
 Rust clients can use `pentimento_renderer::agent::Session::default()` and `request_json(&mut self, line: &str) -> String` without spawning a process. Use `Session::from_renderer(renderer, defaults)` for a prepared scene. Chain `.with_images(images)` with a `HashMap<String, Arc<image::DynamicImage>>` to make decoded project images available to future materials. For raw pixels without JSON and base64, call `Renderer::render` directly and iterate `Frame::pixels()`.
+
+## Display previews and external color processing
+
+The [Python package](../bindings/python) wraps one local worker, including request IDs, errors, bounded reads and handle release. Install with `pip install ./bindings/python` or put that directory on `PYTHONPATH`. The executable is separate. The optional `ocio` extra enables OpenColorIO. This example uses the built-in studio config shipped with OpenColorIO 2.6.
+
+```python
+import PyOpenColorIO as ocio
+from pentimento_renderer import Worker
+from pentimento_renderer.ocio import install_srgb, processor, transform
+
+config = ocio.Config.CreateFromBuiltinConfig("studio-config-v5.0.0_aces-v2.1_ocio-v2.6")
+display, view = "sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)"
+cpu = processor(config, display, view)
+with Worker("target/release/pentimento-render-agent") as worker:
+    worker.request("load", scene={}, working_space="acescg")
+    worker.request("lightmap", size=[640, 360], samples=4, job={"output_space": "acescg"})
+    install_srgb(worker, cpu, view)
+    png_bytes = worker.preview("view")
+    report, pixels = worker.linear("view")
+    straight_display_rgba = transform(pixels, cpu)
+    export = worker.request("relight", format="exr_chunks")
+    with worker.chunks(export) as blocks, open("lighting.exr", "wb") as output:
+        for block in blocks:
+            output.write(block)
+```
+
+Use `worker.linear(size=[640,360], samples=4, job={"output_space":"acescg"})` for an ordinary render. For other output spaces build the processor with `space=report["output_space"]`. The optional `names` argument maps worker spaces to config-specific names. For HDR and monitor-specific views use the host processor directly on the float image. The host owns the config, look selection and output device. Tests in [render_client.py](../tests/agent/render_client.py) accept a worker path and optional `--ocio` with PyOpenColorIO 2.6 and Pillow installed.
+
+* **render** supports `format:"rgba32f"` for top-down, tightly packed little-endian float32 premultiplied RGBA in the reported output space. Read this via the same handle protocol as `exr_chunks`. A successful chunked export replaces the previous handle. No display transform is applied.
+* **set_display** accepts `name` (1–256 bytes), `size` (4n+1 from 5 to 65), optional `exposure_stops` (−32 to 32) and `data_base64`. Supply encoded sRGB triplets as contiguous little-endian float32, red index fastest, on the signed ACEScg grid returned by Rust `DisplayLut::lattice`. The Python helper builds the same grid. Each view replaces the previous one on success, survives scene loads and expires on clear. Inspect it via `describe.display`.
+* **render** with `format:"preview"` uses that view to return a straight-alpha sRGB PNG. It converts unpremultiplied RGB to ACEScg, applies exposure and tetrahedral interpolation and preserves alpha. Preview inputs clip to the sampled range [−4, 64]. Approximation error depends on gamut, processor and grid size. This path leaves ordinary PNG, linear EXR, numeric passes and retained samples unchanged.
+* **view** accepts `format:"preview"` or `"rgba32f"` and an optional `mix` matching relight. It uses the retained camera light map without tracing again.
+
+In Rust call `Frame::display_png` or `FrameLightmap::display_png` with a validated `DisplayLut` and an exposure. The Rust library accepts edges up to 129. The worker bounds the edge at 65 to keep uploads inside its line limit.

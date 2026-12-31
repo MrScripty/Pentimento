@@ -663,7 +663,10 @@ fn chunk_limits_and_scene_changes_preserve_or_invalidate_exactly_one_handle() {
         info["result"]["map_formats"],
         json!(["exr", "stats", "exr_chunks"])
     );
-    assert_eq!(info["result"]["formats"], json!(["png", "exr", "stats"]));
+    assert_eq!(
+        info["result"]["formats"],
+        json!(["png", "exr", "stats", "preview", "rgba32f"])
+    );
     let limits = &info["result"]["limits"];
     assert_eq!(limits["image_bytes"], 96 * 1024 * 1024);
     assert_eq!(limits["export_bytes"], 1024 * 1024 * 1024);
@@ -802,4 +805,70 @@ fn atlas_pages_bakes_and_failed_replacement_share_one_geometry_revision() {
     let next = call(&mut session, pack);
     assert!(next["result"]["atlas_id"].as_u64().unwrap() > id);
     assert_eq!(call(&mut session, bake)["error"]["code"], "invalid_handle");
+}
+
+#[test]
+fn preview_and_external_processing_retain_original_linear_pixels() {
+    let mut session = Session::default();
+    let preview = json!({"op":"render","size":[2,2],"samples":1,"format":"preview","job":{"output_space":"acescg"}});
+    assert_eq!(
+        call(&mut session, preview.clone())["error"]["code"],
+        "invalid_request"
+    );
+    let cube: Vec<_> = [0.25_f32, 0.5, 0.75]
+        .repeat(125)
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut install = json!({"op":"set_display","size":5,"name":"constant","exposure_stops":1,"data_base64":BASE64_STANDARD.encode(&cube)});
+    assert_eq!(call(&mut session, install.clone())["result"]["size"], 5);
+    for bad in [vec![], vec![0xff; cube.len()], cube[1..].to_vec()] {
+        install["name"] = json!("bad");
+        install["data_base64"] = json!(BASE64_STANDARD.encode(&bad));
+        assert_eq!(
+            call(&mut session, install.clone())["error"]["code"],
+            "invalid_request"
+        );
+    }
+    call(
+        &mut session,
+        json!({"op":"load","scene":{},"working_space":"acescg"}),
+    );
+    assert_eq!(
+        call(&mut session, json!({"op":"describe"}))["result"]["display"]["name"],
+        "constant"
+    );
+    let result = call(&mut session, preview.clone());
+    let png = BASE64_STANDARD
+        .decode(result["result"]["data_base64"].as_str().unwrap())
+        .unwrap();
+    let mut decoder = png::Decoder::new(Cursor::new(&png)).read_info().unwrap();
+    let mut rgba = [0u8; 16];
+    decoder.next_frame(&mut rgba).unwrap();
+    assert_eq!(rgba.as_slice(), [64, 128, 191, 255].repeat(4));
+    let mut command = preview;
+    command["format"] = json!("rgba32f");
+    let raw = call(&mut session, command.clone());
+    let read = |session: &mut Session, value: &Value| {
+        assert_eq!(value["result"]["byte_length"], 64);
+        let handle = value["result"]["handle"].as_u64().unwrap();
+        let data = chunk(session, handle, 0, 64);
+        BASE64_STANDARD
+            .decode(data["result"]["data_base64"].as_str().unwrap())
+            .unwrap()
+    };
+    let before = read(&mut session, &raw);
+    assert_eq!(&before[12..16], &1f32.to_le_bytes());
+    command["op"] = json!("lightmap");
+    command["format"] = json!("stats");
+    assert!(call(&mut session, command).get("result").is_some());
+    let view = call(&mut session, json!({"op":"view","format":"preview"}));
+    assert_eq!(
+        view["result"]["data_base64"],
+        result["result"]["data_base64"]
+    );
+    let after = call(&mut session, json!({"op":"view","format":"rgba32f"}));
+    assert_eq!(read(&mut session, &after), before);
+    call(&mut session, json!({"op":"clear"}));
+    assert!(call(&mut session, json!({"op":"describe"}))["result"]["display"].is_null());
 }

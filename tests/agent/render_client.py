@@ -1,0 +1,99 @@
+"""Integration checks for the local Python client, with optional display probes."""
+import argparse
+import io
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bindings/python"))
+from pentimento_renderer import RenderError, Worker
+
+
+def load(worker, rgb):
+    worker.request(
+        "load",
+        working_space="acescg",
+        scene={
+            "materials": [{"unlit": True, "base_texture": 0}],
+            "textures": [{"width": 1, "height": 1, "acescg": [[*rgb, 1]]}],
+            "meshes": [{
+                "positions": [[-5, -5, 0], [5, -5, 0], [0, 5, 0]],
+                "indices": [0, 1, 2],
+                "uvs": [[0, 0], [1, 0], [0.5, 1]],
+            }],
+        },
+    )
+
+
+def job(space="acescg"):
+    return {"settings": {"eye": [0, 0, 2], "bounces": 0}, "output_space": space}
+
+
+def basic(worker):
+    try:
+        worker.linear(size=[1, 1])
+    except RenderError as e:
+        assert e.code == "no_scene"
+    else:
+        raise AssertionError("Missing scene accepted")
+    load(worker, [4, -0.125, 0.25])
+    _, pixels = worker.linear(size=[257, 257], samples=1, job=job())
+    assert len(pixels) == 257 * 257 * 4
+    assert pixels[:4].tolist() == [4, -0.125, 0.25, 1]
+    worker.request("lightmap", size=[2, 2], samples=1, job=job())
+    _, remixed = worker.linear("view")
+    assert remixed[:4] == pixels[:4]
+    data = worker.request("relight", format="exr_chunks")
+    with worker.chunks(data) as blocks:
+        assert next(blocks)[:4] == b"\x76\x2f\x31\x01"
+    try:
+        worker.request("release", handle=data["handle"])
+    except RenderError as error:
+        assert error.code == "invalid_handle"
+    else:
+        raise AssertionError("Leaked chunk handle")
+
+
+def views(worker):
+    from PIL import Image
+    import PyOpenColorIO as ocio
+    from pentimento_renderer.ocio import install_srgb, processor, transform
+
+    config = ocio.Config.CreateFromBuiltinConfig("studio-config-v5.0.0_aces-v2.1_ocio-v2.6")
+    display, view = "sRGB - Display", "ACES 2.0 - SDR 100 nits (Rec.709)"
+    cpu = processor(config, display, view)
+    install_srgb(worker, cpu, view)
+    values = [
+        [0, 0, 0], [0.18] * 3, [1] * 3, [0.9, 0.3, 0.05],
+        [4, -0.125, 0.25], [-0.5, 8, 0.125], [0.001, 0.25, 20],
+    ]
+    errors, codes = [], []
+    for rgb in values:
+        load(worker, rgb)
+        expected = cpu.applyRGB(rgb)
+        for space in ("acescg", "rec709", "aces2065-1"):
+            shot = dict(size=[1, 1], samples=1, job=job(space))
+            report, pixels = worker.linear(**shot)
+            original = pixels[:]
+            exact = transform(pixels, processor(config, display, view, report["output_space"]))
+            assert pixels == original and exact[3] == 1
+            errors.extend(abs(x - y) for x, y in zip(exact, expected))
+            png = worker.preview(**shot)
+            preview = Image.open(io.BytesIO(png)).getpixel((0, 0))
+            codes.extend(abs(x - round(min(max(y, 0), 1) * 255)) for x, y in zip(preview, expected))
+    print("Maximum OCIO float error", max(errors), "maximum preview code error", max(codes))
+    assert max(errors) < 0.001 and max(codes) <= 5
+    alpha = transform([0.045, 0.045, 0.045, 0.5, 1, 1, 1, 0], cpu, 1)
+    assert alpha[3:].tolist() == [0.5, 0, 0, 0, 0]
+    assert abs(alpha[0] - cpu.applyRGB([0.18] * 3)[0]) < 1e-5
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("worker")
+    parser.add_argument("--ocio", action="store_true")
+    args = parser.parse_args()
+    with Worker(args.worker) as session:
+        basic(session)
+        if args.ocio:
+            views(session)
+    print("Local Python worker passed")

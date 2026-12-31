@@ -4,6 +4,8 @@
 //! See CRISPEN-LICENSE for the MIT terms.
 #![forbid(unsafe_code)]
 
+mod display;
+pub use display::DisplayLut;
 mod input;
 mod profiles;
 pub use input::{
