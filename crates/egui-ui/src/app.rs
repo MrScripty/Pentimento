@@ -3,13 +3,15 @@
 use crate::{
     asks::{Asks, SurfaceEdit},
     egui::{self, Panel, Ui},
-    graph, modeling, notices, object, paint, sculpt,
+    graph, modeling, notices, object, paint, render, sculpt,
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::{self, LINE, PANEL},
     toolbar,
     widgets::hint,
 };
-use pentimento_ipc::{EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, UiToBevy};
+use pentimento_ipc::{
+    EditMode, LookCommand, PaintedHeightCommand, ProjectCommand, RenderPageCommand, UiToBevy,
+};
 
 use pentimento_frontend_core::workspace::{
     DOCK_WIDTH, OPTIONS_HEIGHT, STRIP_WIDTH, Tool, tool_height,
@@ -75,6 +77,7 @@ fn workspace_panels(
     }
     runtime.start_frame(ctx, snapshot, &mut asks);
     keyboard(ctx, runtime);
+    render::keys(ctx, snapshot, runtime, &mut asks);
     let state = &*snapshot;
     let bar = Panel::top("toolbar")
         .exact_size(toolbar::HEIGHT)
@@ -97,6 +100,11 @@ fn workspace_panels(
     }
     if state.edit_mode == EditMode::MeshEdit {
         modeling::menu(ctx, state, runtime, &mut asks);
+    }
+    if state.edit_mode == EditMode::Render
+        && let Some(page) = &state.render_page
+    {
+        render::region(ctx, scene, page);
     }
     crate::add_menu::show(ctx, state, runtime, &mut asks);
     let dismissed = notices::show(ctx, state, runtime);
@@ -183,6 +191,7 @@ fn workspace(ui: &mut Ui, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime, a
     let ready = match mode {
         EditMode::Paint => state.paint.is_some(),
         EditMode::Sculpt => state.sculpt.is_some(),
+        EditMode::Render => state.render_page.is_some(),
         _ => state.mesh_edit_active,
     };
     let options = Panel::top("tool options")
@@ -203,6 +212,11 @@ fn workspace(ui: &mut Ui, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime, a
             }
             EditMode::Paint => paint::options(ui, state, runtime, asks),
             EditMode::Sculpt => sculpt::options(ui, state, runtime, asks),
+            EditMode::Render => {
+                if let Some(page) = &state.render_page {
+                    render::options(ui, state, page, asks);
+                }
+            }
             _ => modeling::options(ui, state, asks),
         });
     });
@@ -215,15 +229,23 @@ fn workspace(ui: &mut Ui, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime, a
     region(strip, ui, runtime, |ui, _| match mode {
         EditMode::Paint => paint::strip(ui, state, asks),
         EditMode::Sculpt => sculpt::strip(ui, state, asks),
+        EditMode::Render => {
+            if let Some(page) = &state.render_page {
+                render::strip(ui, page, asks);
+            }
+        }
         _ => modeling::strip(ui, state, asks),
     });
     dock(ui, mode, runtime, |ui, runtime| match mode {
         EditMode::Paint => paint::dock(ui, state, runtime, asks),
         EditMode::Sculpt => sculpt::dock(ui, state, runtime, asks),
+        EditMode::Render => render::dock(ui, state, runtime, asks),
         _ => modeling::dock(ui, state, asks),
     });
-    if mode == EditMode::Paint {
-        graph::pane(ui, state, runtime, asks);
+    match mode {
+        EditMode::Paint => graph::pane(ui, state, runtime, asks),
+        EditMode::Render => graph::object_pane(ui, state, runtime, asks),
+        _ => {}
     }
 }
 
@@ -314,6 +336,9 @@ impl EguiUiRuntime {
         if self.last_mode != Some(snapshot.edit_mode) {
             asks.send(UiToBevy::RequestBrushState);
             asks.height(PaintedHeightCommand::GetState);
+            if snapshot.edit_mode == EditMode::Render {
+                asks.send(UiToBevy::RenderPage(RenderPageCommand::GetState));
+            }
         }
         self.sync_from_snapshot(ctx, snapshot);
         self.last_mode = Some(snapshot.edit_mode);
@@ -321,7 +346,7 @@ impl EguiUiRuntime {
         if snapshot.live.editing().is_some() && snapshot.edit_mode != EditMode::Paint {
             asks.close_graph();
         }
-        if snapshot.edit_mode != EditMode::None {
+        if !snapshot.edit_mode.on_objects() {
             asks.surface(SurfaceEdit::Close);
         }
     }

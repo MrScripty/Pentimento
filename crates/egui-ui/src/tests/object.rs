@@ -58,6 +58,9 @@ pub(super) fn look() -> LookState {
 fn with(change: impl FnOnce(&mut LookState)) -> Harness {
     let mut h = Harness::new();
     h.project();
+    let mode = EditMode::Render;
+    h.tell(BevyToUi::EditModeChanged { mode });
+    h.tell(super::render::page(Default::default()));
     let mut state = look();
     change(&mut state);
     h.tell(BevyToUi::LookStateChanged(Box::new(state)));
@@ -170,9 +173,9 @@ fn a_color_is_mixed_beside_its_field() {
         rects
     };
     let swatches = named("Color: #");
-    assert_eq!(swatches.len(), 2, "of the material and of the light");
-    let field = named("Color as hex")[0];
-    assert!(h.press(swatches[0].center()).is_empty());
+    assert_eq!(swatches.len(), 2, "of the light and of the material");
+    let field = named("Color as hex")[1];
+    assert!(h.press(swatches[1].center()).is_empty());
     h.settle();
     match asked(h.number("Saturation", "1")) {
         LookCommand::SetMaterial(new) => {

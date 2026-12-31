@@ -31,6 +31,7 @@ fn modes_change_only_when_the_renderer_says_so() {
         ("Paint", EditMode::Paint),
         ("Sculpt", EditMode::Sculpt),
         ("Edit mesh", EditMode::MeshEdit),
+        ("Render", EditMode::Render),
     ] {
         let commands = h.click(label);
         assert!(
@@ -45,7 +46,12 @@ fn modes_change_only_when_the_renderer_says_so() {
 #[test]
 fn a_mode_without_its_state_says_that_it_waits() {
     let mut h = Harness::new();
-    for mode in [EditMode::Paint, EditMode::Sculpt, EditMode::MeshEdit] {
+    for mode in [
+        EditMode::Paint,
+        EditMode::Sculpt,
+        EditMode::MeshEdit,
+        EditMode::Render,
+    ] {
         h.snapshot.edit_mode = mode;
         h.settle();
         assert!(h.shows("Waiting for the renderer."), "{mode:?}");

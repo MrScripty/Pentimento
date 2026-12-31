@@ -6,7 +6,8 @@ brushes, layers and whole-model operations. The Svelte interface (CEF, the defau
 and Electron), the egui one and the Dioxus one show the same tools, because names,
 hints, shortcuts, icons and brush previews all come from the renderer.
 
-Switch with the mode buttons in the title bar. Shift+Tab enters painting.
+Switch with the mode buttons in the title bar. Shift+Tab enters painting. The egui
+interface also has a [Render page](render-page.md) for light and look.
 
 ## Painting
 

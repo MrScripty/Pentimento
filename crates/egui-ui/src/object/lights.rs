@@ -21,7 +21,7 @@ use pentimento_ipc::{
     SceneLightInfo,
 };
 
-pub(super) fn show(
+pub(crate) fn show(
     ui: &mut Ui,
     state: &EguiUiSnapshot,
     look: &LookState,

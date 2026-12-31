@@ -7,14 +7,14 @@ lights, set up the environment and use the camera.
 ## Contents
 | File/Folder | Description |
 |-------------|-------------|
-| `mod.rs` | The order of the sections, and the turntable that is set before it runs. |
+| `mod.rs` | The sections of Object mode, and the turntable that is set before it runs. Lights in full, surroundings, haze and camera stand on the Render page. |
 | `browser.rs` | Search, selection and visibility, with a virtualized list and a local transform draft. |
 | `timeline.rs`, `timeline/` | Rig and shape keys, clip selection, key timing, playback and the frame export dialog for the selected object. |
 | `material.rs` | Material of the one selected object. |
 | `lights.rs` | List of lights, and all settings of the selected one. |
 | `surroundings.rs` | Sky, studio light or a panorama, and the ground. |
 | `medium.rs` | Water or air between the camera and the objects. |
-| `camera.rs` | Exposure, lens, focus, shaded corners, turntable and saving a picture. |
+| `camera.rs` | Exposure, lens, focus, shaded corners and the turntable. |
 
 ## Problem
 The look of a scene is one report with many settings that depend on each other.

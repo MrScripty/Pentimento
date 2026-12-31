@@ -13,7 +13,7 @@ use pentimento_frontend_core::{
 };
 use pentimento_ipc::{LookCommand, LookState, SurroundingsKind, UiToBevy};
 
-pub(super) fn show(
+pub(crate) fn show(
     ui: &mut Ui,
     state: &EguiUiSnapshot,
     look: &LookState,

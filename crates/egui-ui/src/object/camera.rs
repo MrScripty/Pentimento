@@ -1,20 +1,18 @@
-//! Exposure, colors and lens of the view, and what a picture of it needs.
+//! Exposure, colors and lens of the view, and the turntable.
 use crate::{
     asks::Asks,
     egui::{self, Ui},
-    file_dialog,
-    state::{EguiUiRuntime, EguiUiSnapshot},
+    state::EguiUiRuntime,
     theme::ROW,
-    widgets::{Alternative, Dropdown, Entry, Section, Slider, Tip, check, choice, wide_action},
+    widgets::{Alternative, Dropdown, Entry, Section, Slider, Tip, check, choice},
 };
 use pentimento_frontend_core::{
-    files::FileOperation,
     look::{BOUNCE_HINT, SHADE_QUALITIES, TONES, bounce_notice, field_of_view, focal_length},
     numbers::Range,
 };
-use pentimento_ipc::{BounceChange, LookCommand, LookState, Renderer, UiToBevy};
+use pentimento_ipc::{BounceChange, LookCommand, LookState, UiToBevy};
 
-pub(super) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
+pub(crate) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
     Section::new("Camera").show(ui, |ui| {
         let now = &look.view;
         let mut next = now.clone();
@@ -84,7 +82,7 @@ pub(super) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
             asks.look(LookCommand::SetView(next));
         }
         corners(ui, look, asks);
-        bounce(ui,look,asks);
+        bounce(ui, look, asks);
     });
 }
 
@@ -143,9 +141,8 @@ fn corners(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
     }
 }
 
-pub(super) fn present(
+pub(crate) fn turntable(
     ui: &mut Ui,
-    state: &EguiUiSnapshot,
     look: &LookState,
     runtime: &mut EguiUiRuntime,
     asks: &mut Asks,
@@ -173,42 +170,6 @@ pub(super) fn present(
             if on {
                 asks.look(LookCommand::SetTurntable(Some(next)));
             }
-        }
-        let mut output = look.render;
-        let methods = [
-            Alternative::new(Renderer::Viewport, "Viewport"),
-            Alternative::new(Renderer::PathTracer, "Path tracer"),
-        ];
-        if let Some(renderer) = choice(ui, "Renderer", Some(output.renderer), &methods) {
-            output.renderer = renderer;
-        }
-        if output.renderer == Renderer::PathTracer {
-            for (label, value, min, max, power) in [
-                ("Samples", &mut output.samples, 1., 1024., 3.),
-                ("Bounces", &mut output.bounces, 0., 32., 1.),
-                ("Seed", &mut output.seed, 0., 65535., 1.),
-            ] {
-                let range = Range::new(min, max, 1.).power(power);
-                if let Some(next) = Slider::new(label, *value as f32, range).show(ui) {
-                    *value = next.round() as u32;
-                }
-            }
-            let about = "Averages light on the same surface once all paths are traced.";
-            if let Some(on) = check(ui, "Noise reduction", output.denoise, about) {
-                output.denoise = on;
-            }
-        }
-        if output != look.render {
-            asks.look(LookCommand::SetRender(output));
-        }
-        let ready = state.project.available && !state.project.active;
-        let label = if look.busy {
-            "Making the picture…"
-        } else {
-            "Save picture…"
-        };
-        if wide_action(ui, ready && !look.busy, label) {
-            file_dialog::ask(FileOperation::Render, state, runtime);
         }
     });
 }

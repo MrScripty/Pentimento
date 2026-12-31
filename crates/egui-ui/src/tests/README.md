@@ -9,7 +9,7 @@ Tests of the whole workspace through real frames of egui.
 | `mod.rs` | A window without a screen: pointer, keys, and controls found by name. |
 | `shell.rs` | Startup, modes, panels, menus, messages and the keyboard. |
 | `files.rs` | Dialogs for files. |
-| `object.rs`, `paint.rs`, `layers.rs`, `graph.rs`, `height.rs`, `sculpt.rs`, `modeling.rs` | One for each section. |
+| `object.rs`, `paint.rs`, `layers.rs`, `graph.rs`, `height.rs`, `sculpt.rs`, `modeling.rs`, `render.rs` | One for each section. |
 | `widgets.rs` | What all controls share. |
 | `pictures.rs` | Pictures of each mode, on request. |
 
