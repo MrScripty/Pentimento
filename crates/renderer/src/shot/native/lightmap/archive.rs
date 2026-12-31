@@ -335,6 +335,8 @@ impl Planes {
                 working_space: m.working,
                 output_space: m.output,
             },
+            settings: RenderSettings::default(),
+            view: None,
             output: if m.working == m.output {
                 Mat3::IDENTITY
             } else {

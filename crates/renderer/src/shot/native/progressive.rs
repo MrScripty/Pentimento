@@ -281,6 +281,18 @@ impl<'a> Progressive<'a> {
         self.so_far(self.state.film.cleaner.is_some())
     }
 
+    /// One pass of the picture so far for the screen. Pixels without a sample are
+    /// transparent.
+    pub fn pass_rgba8(&self, pass: Pass) -> Result<Vec<u8>, String> {
+        let state = &self.state;
+        if state.job.output_space != ColorSpace::Rec709 {
+            return Err("The screen requires Rec.709 output".into());
+        }
+        let passes = state.pixels.par_iter();
+        let passes = passes.map(|p| (p.samples > 0).then(|| p.passes(false)));
+        Ok(passes::rgba8(&state.film, passes, self.output(), pass))
+    }
+
     fn so_far(&self, clean: bool) -> Result<Frame, String> {
         let state = &self.state;
         let mut settings = state.job.settings.clone();

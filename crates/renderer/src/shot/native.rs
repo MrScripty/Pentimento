@@ -1,9 +1,11 @@
 //! Native jobs reuse the prepared acceleration structures across frames.
 mod denoise;
 pub(crate) mod lightmap;
+mod passes;
 mod progressive;
 use super::*;
 use glam::Mat3;
+pub use passes::Pass;
 pub(crate) use progressive::Paused;
 pub use progressive::{Progress, Progressive};
 use std::collections::BTreeMap;
@@ -118,6 +120,16 @@ impl Frame {
             return Err("The screen requires Rec.709 output".into());
         }
         self.film.rgba()
+    }
+
+    /// One pass as a picture for the screen, if the job asked for passes.
+    pub fn pass_rgba8(&self, pass: Pass) -> Result<Vec<u8>, String> {
+        if self.film.space != ColorSpace::Rec709 {
+            return Err("The screen requires Rec.709 output".into());
+        }
+        let passes = self.passes.as_ref().ok_or("The job has no passes")?;
+        let passes = passes.par_iter().map(|p| Some(*p));
+        Ok(passes::rgba8(&self.film, passes, None, pass))
     }
 
     pub fn encode(&self, format: OutputFormat) -> Result<Vec<u8>, String> {
@@ -405,8 +417,11 @@ impl Renderer {
                     break;
                 }
                 report.paths += rays.len() as u64;
+                // A small picture is a single tile, so its samples count, too.
+                let part = count as u64 * u64::from(sample) / u64::from(job.settings.samples);
+                let rows = (job.first + part as usize) / job.settings.width as usize;
                 while !rays.is_empty() {
-                    if !progress(job.rows(), total) {
+                    if !progress(rows, total) {
                         return Ok(None);
                     }
                     let step = job.step(
@@ -691,7 +706,7 @@ impl Pixel {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Passes {
     indirect: Vec3,

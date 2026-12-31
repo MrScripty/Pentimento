@@ -339,3 +339,38 @@ fn other_lights_need_no_new_scene() {
         &changed,
     );
 }
+
+#[test]
+fn passes_are_seen_while_the_picture_grows() {
+    let mut job = camera();
+    job.passes = true;
+    let mut renderer = scene();
+    let pass = |run: &Progressive, pass| run.pass_rgba8(pass).unwrap();
+    let mut run = renderer.progressive(&job, REVISION).unwrap();
+    assert!(pass(&run, Pass::Albedo).iter().all(|v| *v == 0));
+    while !run.progress().complete {
+        run.advance(4, |_| true).unwrap();
+    }
+    let growing = Pass::ALL.map(|of| pass(&run, of));
+    drop(run);
+    let frame = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    for (of, seen) in Pass::ALL.into_iter().zip(&growing) {
+        let whole = frame.pass_rgba8(of).unwrap();
+        let near = seen.iter().zip(&whole).all(|(a, b)| a.abs_diff(*b) <= 1);
+        assert!(near, "{of:?}");
+    }
+    // The middle of the triangle faces the camera and has the color of its material.
+    let middle = 4 * (5 * 17 + 8);
+    let color = [0.23_f32, 0.6, 0.84].map(|v| 255. * (1.055 * v.powf(1. / 2.4) - 0.055));
+    for (seen, expected) in growing[0][middle..].iter().zip(color) {
+        assert!(
+            (f32::from(*seen) - expected).abs() < 1.5,
+            "{seen} {expected}"
+        );
+    }
+    assert_eq!(growing[1][middle..middle + 4], [128, 128, 255, 255]);
+    assert_eq!(growing[0][..4], [0, 0, 0, 255], "nothing is there");
+    job.passes = false;
+    let frame = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    assert!(frame.pass_rgba8(Pass::Depth).is_err());
+}

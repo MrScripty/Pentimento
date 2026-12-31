@@ -268,3 +268,23 @@ fn output_primaries_leave_adaptive_sampling_and_filtering_in_working_space() {
         }
     }
 }
+
+#[test]
+fn a_small_picture_tells_its_progress_between_samples() {
+    let mut renderer = Renderer::new(panel(), Lights::default()).unwrap();
+    let mut job = job();
+    job.settings.samples = 8;
+    let height = job.settings.height as usize;
+    let mut told = Vec::new();
+    let frame = renderer.render(&job, |rows, total| {
+        assert_eq!(total, height);
+        told.push(rows);
+        true
+    });
+    assert!(frame.unwrap().is_some());
+    assert!(told.is_sorted(), "{told:?}");
+    assert!(
+        told.iter().any(|rows| (1..height).contains(rows)),
+        "{told:?}"
+    );
+}

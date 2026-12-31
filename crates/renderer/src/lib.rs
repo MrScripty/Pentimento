@@ -49,7 +49,7 @@ mod tone;
 mod volume;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::native::{
-    Frame, Job, OutputFormat, Progress, Progressive, RenderDevice, RenderReport, Renderer,
+    Frame, Job, OutputFormat, Pass, Progress, Progressive, RenderDevice, RenderReport, Renderer,
 };
 pub use shot::{Crop, OfflineRender, View};
 mod sampling;
