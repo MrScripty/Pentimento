@@ -295,3 +295,52 @@ fn mixing_one_receiver_preserves_the_other_at_a_transparent_edge() {
         assert!(map.pixels(&serde_json::from_str(bad).unwrap()).is_err());
     }
 }
+
+#[test]
+fn named_groups_share_temperature_and_intensity_without_mutating_the_capture() {
+    let mut studio = renderer(20.);
+    let map = studio.lightmap(&job(), |_, _| true).unwrap().unwrap();
+    let group = |json: &str| serde_json::from_str::<LightMix>(json).unwrap();
+    let dim = group(r#"{"groups":{"key":{"sources":["lamp_0"],"intensity":0.5}}}"#);
+    let mut half = renderer(10.);
+    let reference = half.render(&job(), |_, _| true).unwrap().unwrap();
+    compare(
+        &map.pixels(&dim).unwrap(),
+        &reference.pixels().collect::<Vec<_>>(),
+        2e-5,
+    );
+    let dark = group(
+        r#"{"groups":{"off":{"sources":["environment","emission","lamp_0"],"enabled":false}}}"#,
+    );
+    assert!(
+        map.pixels(&dark)
+            .unwrap()
+            .iter()
+            .all(|p| *p == [0., 0., 0., 1.])
+    );
+    let warm = group(
+        r#"{"groups":{"key":{"sources":["lamp_0"],"temperature_kelvin":1900,"indirect":0}}}"#,
+    );
+    let cool = group(
+        r#"{"groups":{"key":{"sources":["lamp_0"],"temperature_kelvin":12000,"indirect":0}}}"#,
+    );
+    for (w, c) in map
+        .pixels(&warm)
+        .unwrap()
+        .iter()
+        .zip(map.pixels(&cool).unwrap())
+    {
+        assert!(w[0] > c[0] && w[2] < c[2]);
+    }
+    for bad in [
+        r#"{"groups":{"empty":{}}}"#,
+        r#"{"groups":{"key":{"sources":["lamp_0"],"temperature_kelvin":999}}}"#,
+        r#"{"groups":{"key":{"sources":["lamp_0"]},"other":{"sources":["lamp_0"]}}}"#,
+        r#"{"groups":{"key":{"sources":["lamp_0"],"position":[0,0,0]}}}"#,
+        r#"{"groups":{"key":{"sources":["sun"]}}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<LightMix>(bad).map_or(true, |mix| map.pixels(&mix).is_err())
+        );
+    }
+}

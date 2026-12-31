@@ -4,31 +4,10 @@ use super::*;
 use crate::cryptomatte::MatteNames;
 use std::collections::HashMap;
 
+mod mix;
+pub use mix::{LightGroup, LightMix};
+
 const SKY: u32 = u32::MAX;
-
-/// Linear gains in the capture's working primaries. Missing gains are one.
-/// Object-specific gains multiply global gains at the first visible mesh.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LightMix {
-    pub sources: BTreeMap<String, [f32; 3]>,
-    pub objects: BTreeMap<u64, BTreeMap<String, [f32; 3]>>,
-    pub direct: f32,
-    pub indirect: f32,
-    pub exposure_stops: f32,
-}
-
-impl Default for LightMix {
-    fn default() -> Self {
-        Self {
-            sources: BTreeMap::new(),
-            objects: BTreeMap::new(),
-            direct: 1.,
-            indirect: 1.,
-            exposure_stops: 0.,
-        }
-    }
-}
 
 // GPU shadow batches finish before camera attenuation. Stage their radiance
 // until the shared integrator applies the foreground, haze and path weight.
@@ -243,65 +222,9 @@ impl Renderer {
     }
 }
 
-struct Gains {
-    global: Vec<Vec3>,
-    local: HashMap<u32, Vec<Vec3>>,
-}
-
 impl FrameLightmap {
     pub fn sources(&self) -> &[String] {
         &self.capture.sources
-    }
-
-    fn gains(&self, mix: &LightMix) -> Result<Gains, String> {
-        let exposure = mix.exposure_stops.exp2();
-        if !mix.exposure_stops.is_finite()
-            || [mix.direct, mix.indirect, exposure]
-                .iter()
-                .any(|&v| !v.is_finite() || v < 0.)
-        {
-            return Err(
-                "Expected finite exposure and nonnegative direct and indirect gains".into(),
-            );
-        }
-        let apply = |gains: &mut [Vec3], map: &BTreeMap<String, [f32; 3]>| {
-            for (name, &rgb) in map {
-                let source = self
-                    .sources()
-                    .iter()
-                    .position(|s| s == name)
-                    .ok_or_else(|| format!("Unknown light source {name}"))?;
-                let gain = Vec3::from(rgb);
-                if !gain.is_finite() || gain.min_element() < 0. {
-                    return Err(format!("Invalid light gain for {name}"));
-                }
-                gains[2 * source + 1] *= gain;
-                gains[2 * source + 2] *= gain;
-            }
-            if gains.iter().any(|g| !g.is_finite()) {
-                return Err("Light gain overflow".to_string());
-            }
-            Ok(())
-        };
-        let mut global = vec![Vec3::splat(exposure); self.capture.stride()];
-        for pair in global[1..].as_chunks_mut::<2>().0 {
-            pair[0] *= mix.direct;
-            pair[1] *= mix.indirect;
-        }
-        apply(&mut global, &mix.sources)?;
-        let mut local = HashMap::new();
-        for (id, map) in &mix.objects {
-            let object = self
-                .capture
-                .ids
-                .iter()
-                .position(|v| v == id)
-                .ok_or_else(|| format!("Unknown receiver object {id}"))?;
-            let mut gains = global.clone();
-            apply(&mut gains, map)?;
-            local.insert(object as u32, gains);
-        }
-        Ok(Gains { global, local })
     }
 
     /// Premultiplied scene-linear RGBA in the requested output space.

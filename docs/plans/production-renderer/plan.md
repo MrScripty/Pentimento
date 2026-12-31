@@ -128,3 +128,19 @@ After integrating `fe84dad`, the native project tests passed on CPU and the hard
 
 * F — [Frame tests](../../../crates/renderer/tests/lightmap.rs) compare a two-bounce scene with an independent render at twice the lamp power. They verify source reconstruction, camera data, sampled transparency, separate adjustments across overlapping receivers and decoded Cryptomatte planes. The GPU comparison passed on both adapters. The [full HD example](../../../examples/rendering/relight.py) traced 2,073,600 ACEScg paths on CPU and extinguished one of two equal panels. The mean red ratio was 0.50000 and the decoded header contained both mesh IDs in a 1920 × 1080 EXR. This simple fixture does not measure production throughput.
 * U — The [bake tests](../../../crates/renderer/src/bake.rs) exercise diffuse irradiance, UV layout, dilation, invalid input, time, cancellation and camera isolation. See [runtime usage](../../baking.md). External game engine verification, automatic unwrapping, atlases, separate light layers and GPU baking remain open.
+
+## Follow-up implementation
+
+Continue on the open renderer branch. Preserve CPU-only builds, browser compatibility and the existing headless protocol. Work in parallel on disjoint source files. The integration owner maintains public API and worker compatibility, the surface adapters, color processing, tests and acceptance record.
+
+| Work | Owner | Acceptance |
+|---|---|---|
+| X2 | Graph compiler | Typed standard nodes and SDK-generated positive and negative probes. Track per-definition coverage separately from numeric equivalence. |
+| X3 | Integration | Lower supported OpenPBR 1.1, glTF PBR 2.0.1 and USD Preview Surface 2.6 ports to shared shading. Check defaults, linked values, masks, emission, normals, version failures and unsupported non-neutral lobes. |
+| G2 | Device | Native guided denoising on actual GPU compute, with guide, signed HDR, transparency, cancellation and raw-pass parity checks. |
+| U2 | Texture baking | Generate or repair UVs and bake multiple meshes into a shared atlas. Verify overlap, scale, padding, identity and energy against per-object bakes. |
+| A2 | Integration | Expose layout and atlas baking to worker clients with bounded transfer, invalidation on scene changes and no duplicated geometry upload. |
+| F2 | Integration | Extend frame mixing with named groups and color controls and test exact reconstruction, invalid inputs and independent per-receiver adjustments. |
+| C2 | Integration | Allow caller-selected display transforms on the headless path. Preserve original linear pixels and data channels. Compare against independent OCIO results. |
+
+The SDK is used for conformance tests. No runtime plugin loading or automatic includes are added. Test CPU, feature-disabled and Linux hardware paths independently. Track remaining shader, transport, device, frontend and cross-platform coverage separately from these milestones.

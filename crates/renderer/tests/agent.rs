@@ -725,3 +725,81 @@ fn chunk_limits_and_scene_changes_preserve_or_invalidate_exactly_one_handle() {
         );
     }
 }
+
+#[test]
+fn atlas_pages_bakes_and_failed_replacement_share_one_geometry_revision() {
+    let mut session = Session::default();
+    let square = |id: u64, x: f32| {
+        json!({"id":id,
+        "positions":[[x,0,0],[x+1.,0,0],[x+1.,1,0],[x,1,0]],
+        "indices":[0,1,2,0,2,3]})
+    };
+    let scene =
+        json!({"op":"load","scene":{"materials":[{}],"meshes":[square(50,0.),square(7,2.)]}});
+    let pack = json!({"op":"atlas","settings":{"width":64,"height":32,"padding":2}});
+    assert_eq!(
+        call(&mut session, pack.clone())["error"]["code"],
+        "no_scene"
+    );
+    assert_eq!(call(&mut session, scene.clone())["result"]["loaded"], true);
+    let layout = call(&mut session, pack.clone());
+    let id = layout["result"]["atlas_id"].as_u64().unwrap();
+    let objs = layout["result"]["objects"].as_array().unwrap();
+    assert_eq!(objs.len(), 2);
+    assert_eq!(objs[0]["object"], 7);
+    assert_eq!(objs[0]["generated"], true);
+    let page = |offset, count| json!({"op":"atlas_uvs","atlas_id":id,"object":7,"offset":offset,"count":count});
+    let both = call(&mut session, page(0, 10));
+    assert_eq!(both["result"]["count"], 2);
+    let last = call(&mut session, page(1, 1));
+    let uv = both["result"]["uvs"].as_array().unwrap();
+    assert_eq!(uv.len(), 6);
+    assert_eq!(
+        &uv[3..],
+        last["result"]["uvs"].as_array().unwrap().as_slice()
+    );
+    for bad in [
+        page(2, 1),
+        page(0, 0),
+        page(0, 4097),
+        json!({"op":"atlas","settings":{"objects":[7,7]}}),
+        json!({"op":"atlas","settings":{"objects":[1000]}}),
+        json!({"op":"atlas","settings":{"mode":"preserve"}}),
+        json!({"op":"bake_atlas","atlas_id":id,"samples":0}),
+        json!({"op":"bake_atlas","atlas_id":id,"width":64}),
+    ] {
+        assert!(call(&mut session, bad).get("error").is_some());
+    }
+    assert!(
+        call(&mut session, json!({"op":"set_materials","materials":[]}))
+            .get("error")
+            .is_none()
+    );
+    let bake =
+        json!({"op":"bake_atlas","atlas_id":id,"samples":1,"bounces":0,"output_space":"acescg"});
+    let stats = call(&mut session, bake.clone());
+    assert_eq!(
+        stats["result"]["report"]["size"],
+        json!([64, 32]),
+        "{stats}"
+    );
+    assert!(stats["result"]["report"]["paths"].as_u64().unwrap() > 0);
+    let mut export = bake.clone();
+    export["format"] = json!("exr");
+    assert_exr(&call(&mut session, export.clone()));
+    export["format"] = json!("exr_chunks");
+    let file = call(&mut session, export);
+    assert!(file["result"]["byte_length"].as_u64().unwrap() > 0);
+    assert_eq!(
+        call(&mut session, json!({"op":"describe"}))["result"]["atlas_id"],
+        id
+    );
+    assert_eq!(call(&mut session, scene)["result"]["loaded"], true);
+    assert_eq!(
+        call(&mut session, page(0, 1))["error"]["code"],
+        "invalid_handle"
+    );
+    let next = call(&mut session, pack);
+    assert!(next["result"]["atlas_id"].as_u64().unwrap() > id);
+    assert_eq!(call(&mut session, bake)["error"]["code"], "invalid_handle");
+}

@@ -11,7 +11,7 @@ pub(super) const MAX_PIXELS: u64 = 2 * 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum MapFormat {
+pub(super) enum MapFormat {
     #[default]
     Stats,
     Exr,
@@ -70,26 +70,7 @@ impl Session {
             .bake(&settings, |_, _| true)
             .map_err(|e| Failure::new(Code::RenderFailed, e))?
             .ok_or_else(|| Failure::new(Code::RenderFailed, "Bake cancelled"))?;
-        let report = RenderReport {
-            device: "CPU".into(),
-            size: [map.width(), map.height()],
-            paths: map.paths(),
-            working_space: renderer.working_space(),
-            output_space: map.output_space(),
-        };
-        let mut result = match format {
-            MapFormat::Exr => encoded(Format::Exr, report, map.exr()),
-            MapFormat::ExrChunks => self.exports.store(report, map.exr()),
-            MapFormat::Stats => {
-                // UV padding deliberately keeps RGB in uncovered texels.
-                let rgba = map
-                    .pixels()
-                    .iter()
-                    .zip(map.coverage())
-                    .map(|(&[r, g, b], &a)| [r, g, b, a]);
-                statistics(report, rgba)
-            }
-        }?;
+        let mut result = self.exports.baked(map, renderer.working_space(), format)?;
         result["object"] = json!(settings.object);
         Ok(result)
     }
@@ -146,6 +127,34 @@ pub(super) struct Exports {
 }
 
 impl Exports {
+    pub(super) fn baked(
+        &mut self,
+        map: crate::BakedLightmap,
+        working_space: crate::ColorSpace,
+        format: MapFormat,
+    ) -> Result<Value, Failure> {
+        let report = RenderReport {
+            device: "CPU".into(),
+            size: [map.width(), map.height()],
+            paths: map.paths(),
+            working_space,
+            output_space: map.output_space(),
+        };
+        match format {
+            MapFormat::Exr => encoded(Format::Exr, report, map.exr()),
+            MapFormat::ExrChunks => self.store(report, map.exr()),
+            MapFormat::Stats => {
+                // UV padding deliberately keeps RGB in uncovered texels.
+                let rgba = map
+                    .pixels()
+                    .iter()
+                    .zip(map.coverage())
+                    .map(|(&[r, g, b], &a)| [r, g, b, a]);
+                statistics(report, rgba)
+            }
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.bytes = None;
     }

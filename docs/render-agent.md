@@ -52,6 +52,7 @@ Use the error code for branching. Codes include `invalid_request`, `unsupported_
 * **render** accepts `format` (`png` by default, `exr` or `stats`), `job`, `size` as [width, height], `samples` and `seed`. Omit `job` to use the session defaults, including project and startup options. Supplying `job` replaces those defaults for one shot and fills missing fields from the renderer's built-in defaults. The three compact overrides apply last. Copy and edit `describe.result.default_job` to preserve project settings while changing other fields.
 * **lightmap** accepts the same camera job and overrides as `render`, and retains the raw scene-linear frame for [relighting](#relighting-a-camera-frame). Choose `stats` (default), `exr` or [`exr_chunks`](#reading-large-exr-files).
 * **relight** accepts an optional `mix` and returns `stats` (default), `exr` or `exr_chunks` from that frame without tracing new paths.
+* **atlas** packs mesh UVs into a shared texture and retains the layout. **atlas_uvs** returns a page of triangle corners. **bake_atlas** uses the retained layout for a new lighting pass.
 * **bake** requires a `settings` object. It samples lighting in a mesh's UV space and returns `exr` (default), `exr_chunks` or `stats`.
 * **read_chunk** accepts an export `handle`, byte `offset` and requested `length`. It returns up to 1 MiB of EXR bytes in `data_base64`.
 * **release** accepts an export `handle`, frees its encoded file and returns `{"released":true}`. The raw camera frame remains available for relighting.
@@ -76,6 +77,12 @@ The capture always includes passes and disables denoising. Each reply includes `
 
 Each mix starts from the retained raw frame. Source names include `environment` (including visible sky), `emission` and one `lamp_N` for each analytic light, numbered from zero. Use finite nonnegative RGB multipliers in the capture's working space. Under `objects`, key gains by the decimal ID of the first mesh seen by a camera sample. These gains multiply the corresponding global gains. Unknown source names and object IDs are errors. The `direct` and `indirect` controls scale the two path classes. Gains default to one. Global `exposure_stops` defaults to zero, and one stop doubles the result.
 
+Use named `groups` to adjust several sources together or mute them. Each group needs a nonempty name and list of sources. A source can occur in at most one group. The group settings multiply the source and receiver gains. Temperature adds the same approximate blackbody tint as a project light, from 1,000 to 20,000 kelvin. Leave it out to keep the recorded tint. A disabled group contributes no light.
+
+```jsonl
+{"version":1,"request_id":"dawn","command":{"op":"relight","mix":{"groups":{"sky":{"sources":["environment"],"enabled":true,"intensity":0.7,"temperature_kelvin":3200,"color":[1,1,1],"direct":1,"indirect":0.5}}}}}
+```
+
 A successful `lightmap` replaces the retained frame. Successful `load`, `set_materials` and `clear` requests release it. Regular renders, UV bakes and failed requests leave it available. A `relight` before capture returns `no_lightmap`. Capture a new frame after changing the camera, geometry, materials or light placement.
 
 ## Baking an object's UV map
@@ -87,6 +94,21 @@ The triangle above has no UVs. Supply one UV pair per triangle corner in index o
 ```
 
 The worker returns `object`, `report` and an inline EXR, a chunked export handle or a numerical summary. Baked RGB is diffuse irradiance divided by π before applying the receiver's albedo. Padded texels retain RGB at zero coverage. The EXR has a separate `coverage` channel. For `stats`, `mean_rgba` averages the straight RGB values across all texels including padding, with mean coverage in A. See [baking](baking.md) for settings and UV requirements.
+
+## Shared atlas
+
+Send these requests after loading the triangle above. The IDs shown assume the first successful pack in the session. Use the returned `atlas_id` for subsequent requests.
+
+```jsonl
+{"version":1,"request_id":"pack","command":{"op":"atlas","settings":{"objects":[7],"width":512,"height":512,"mode":"repair","padding":4}}}
+{"version":1,"request_id":"corners","command":{"op":"atlas_uvs","atlas_id":1,"object":7,"offset":0,"count":4096}}
+{"version":1,"request_id":"probe","command":{"op":"bake_atlas","atlas_id":1,"samples":2,"format":"stats"}}
+{"version":1,"request_id":"game","command":{"op":"bake_atlas","atlas_id":1,"samples":32,"bounces":3,"output_space":"acescg","format":"exr_chunks"}}
+```
+
+An empty selection includes all meshes. Layout replies include texture size, gutter padding, actual texels per metre and a list of mesh IDs, face counts and regeneration flags. Set `texels_per_meter` for a fixed density. `repair` preserves valid UV charts and regenerates missing or invalid layouts. `generate` builds all charts from geometry. `preserve` requires usable existing UVs. See [baking](baking.md).
+
+Page offsets and counts use triangles. The response clips the last page and returns three UV pairs per triangle, in original corner order, plus a chart ID per triangle. The page limit is `limits.atlas_page_faces` in `describe`. Write a secondary UV set, splitting vertices at chart seams. Reuse the same ID for changes to sampling, seed, seconds, bounces, output color or material bindings. A successful repack, scene load or clear expires it. A failed replacement leaves the layout unchanged. Atlas IDs and chunk handles are separate. Atlas bakes default to stats and support the same EXR formats as ordinary bakes.
 
 ## Reading large EXR files
 

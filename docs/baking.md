@@ -1,6 +1,6 @@
 # Baking diffuse lightmaps
 
-Bake the light reaching one mesh into its UV layout with the [standalone renderer](../crates/renderer/README.md) or the [render agent](render-agent.md). This is a native CPU operation. It works without a camera or display.
+Bake the light reaching one mesh into its UV layout or several meshes into a shared atlas with the [standalone renderer](../crates/renderer/README.md) or the [render agent](render-agent.md). This is a native CPU operation. It works without a camera or display.
 
 Each RGB texel stores **scene-linear incident diffuse irradiance divided by π**. To shade a matte surface, multiply this by its diffuse albedo in the same linear color space. A white surface facing a directional light of intensity π receives the light's RGB color. The bake includes direct and indirect diffuse illumination, so adding the same direct light again at runtime would double count it.
 
@@ -54,9 +54,53 @@ The progress callback receives completed work and total work, counting image row
 | `seconds` | 0 | MaterialX time in seconds. Poses and prepared lights stay fixed. |
 | `output_space` | `rec709` | Linear `rec709`, `acescg` or `aces2065-1` output. The renderer retains its prepared working space. |
 
+## Pack several objects into one map
+
+For a shared atlas, first generate a layout. Keep it alongside your runtime meshes. Reuse the same layout for different lights, seeds or sample counts.
+
+```rust
+use pentimento_renderer::{AtlasLayout, AtlasSettings, BakeSettings, Renderer};
+
+fn shared(renderer: &mut Renderer) -> Result<(AtlasLayout, Vec<u8>), String> {
+    let layout = renderer.atlas(&AtlasSettings {
+        objects: vec![7, 8],
+        width: 1024,
+        height: 512,
+        padding: 4,
+        ..Default::default()
+    })?;
+    let settings = BakeSettings { samples: 32, bounces: 2, ..Default::default() };
+    let map = renderer.bake_atlas(&layout, &settings, |_, _| true)?
+        .ok_or("Bake cancelled")?;
+    Ok((layout, map.exr()?))
+}
+```
+
+An empty `objects` list selects every mesh. Other scene geometry still contributes shadows and bounced light. The layout owns the resolution, padding and UVs. Leave `BakeSettings.object` at zero and `BakeSettings.uvs` empty for this call. Save `AtlasLayout` with Serde and reuse it only with matching mesh IDs, topology and triangle order. The baker checks lengths, coordinate bounds and overlaps. It cannot detect every change to vertex order or geometry.
+
+| `AtlasSettings.mode` | How the baker finds charts |
+| --- | --- |
+| `repair` (default) | Repack the existing UV islands. Regenerate the object's entire layout when UVs are missing, folded or degenerate. |
+| `preserve` | Retain each island's shape and seams. Fail if an island has invalid UVs. Disconnected islands with stacked UVs get separate space. |
+| `generate` | Group adjacent faces with similar world-space normals. Project each group onto a plane and split it further if needed to avoid folds. |
+
+All modes rotate, scale and translate charts. The default 1024 × 1024 atlas reserves four full texels on every side of a chart, including along the image borders. Set `texels_per_meter` to a positive number for a fixed target in world units, assuming one unit equals one meter. At 32 texels per meter, a one-square-meter chart covers 1,024 texels before gutters. This controls the average per chart. Stretched UVs can still have uneven local resolution. The packer tries both orientations of a shelf layout. With no target it searches for a high density that fits. With a target it reports failure if the charts cannot be packed at that density. Complex concave shapes can leave unused space.
+
+The agent exposes the same workflow. After the square example above, request a layout, fetch its two triangles and bake the map. Substitute the returned `atlas_id` if it differs from 1.
+
+```jsonl
+{"version":1,"request_id":"layout","command":{"op":"atlas","settings":{"objects":[7],"width":256,"height":256,"padding":4,"mode":"repair"}}}
+{"version":1,"request_id":"corners","command":{"op":"atlas_uvs","atlas_id":1,"object":7,"offset":0,"count":2}}
+{"version":1,"request_id":"map","command":{"op":"bake_atlas","atlas_id":1,"samples":16,"bounces":2,"output_space":"rec709","format":"exr"}}
+```
+
+Use the returned object list to page through each mesh. Both `offset` and `count` refer to triangles, up to 4,096 per page. Each page contains one atlas-wide chart ID and three UV pairs per triangle. The worker retains one layout until a new atlas or scene replaces it or the scene is cleared. Save the UVs before replacing the layout.
+
 ## Prepare UVs for a game
 
-Use a unique layout in the unit square. Overlaps, zero-area UV triangles, degenerate geometry and out-of-range coordinates cause an error. Edges and corners can touch. For tiled material UVs, supply a separate layout in `settings.uvs`. It contains one pair per **index**, allowing seams at shared vertices. The example square's equivalent secondary layout is `[[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]]`. The original UVs still drive material textures and normal maps.
+For a generated atlas, assign `AtlasObject.uvs` to the secondary texture coordinates. For triangle `t` and corner `k`, fetch the source vertex at `indices[3*t+k]` and append `uvs[3*t+k]` to its attributes. Keep material UVs, normals, tangents and any skinning data from the source vertex. Duplicate vertices at lightmap seams or emit an unindexed triangle list. Bind the same linear lightmap to every receiver with the full UV rectangle. The coordinates already include the atlas transform.
+
+For a single-object bake with your own UVs, use a unique layout in the unit square. Overlaps, zero-area UV triangles, degenerate geometry and out-of-range coordinates cause an error. Edges and corners can touch. For tiled material UVs, supply a separate layout in `settings.uvs`. It contains one pair per **index**, allowing seams at shared vertices. The example square's equivalent secondary layout is `[[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]]`. The original UVs still drive material textures and normal maps.
 
 Leave enough space between charts for padding on both sides and the mip levels used by the game. The baker clips each triangle to each touched texel. A tiny island is covered even if no texel center falls inside it. Distinct islands in the same texel share its samples in proportion to covered area. Separate those islands or increase resolution if they need different lighting.
 
@@ -69,4 +113,4 @@ The EXR contains 32-bit `R`, `G`, `B` and `coverage` channels with tagged chroma
 * Move an opaque blocker between the light and the square. A fully occluded receiver in a black environment should bake black with zero extra bounces.
 * Repeat the bake after changing geometry, light placement, emissive surfaces or receiver normals. Other surfaces' materials affect indirect light. Changing receiver albedo alone does not tint its stored incident light, though it can affect later interreflections.
 
-The bake excludes camera-only canvases, display effects and the primary background. It stores one diffuse lighting value per texel. It does not store view-dependent highlights, directional coefficients or a separate direct-light pass. UV generation, chart packing and game-engine material setup remain external.
+The bake excludes camera-only canvases, display effects and the primary background. It stores one diffuse lighting value per texel. It does not store view-dependent highlights, directional coefficients or a separate direct-light pass.

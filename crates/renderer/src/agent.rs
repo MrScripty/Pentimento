@@ -21,6 +21,7 @@ use std::{
     sync::Arc,
 };
 
+mod atlas;
 mod lightmap;
 mod limits;
 mod transport;
@@ -176,6 +177,7 @@ pub struct Session {
     renderer: Option<Renderer>,
     lightmap: Option<crate::FrameLightmap>,
     exports: lightmap::Exports,
+    atlas: atlas::Layouts,
     defaults: Job,
     images: HashMap<String, MaterialImage>,
 }
@@ -188,6 +190,7 @@ impl Session {
             renderer: Some(renderer),
             lightmap: None,
             exports: lightmap::Exports::default(),
+            atlas: atlas::Layouts::default(),
             defaults,
             images: HashMap::new(),
         }
@@ -269,7 +272,8 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","load","set_materials","render","bake","lightmap","relight","read_chunk","release","clear"],
+                    "operations":["describe","load","set_materials","render","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","read_chunk","release","clear"],
+                    "atlas_id":self.atlas.current(),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats"],
                     "map_formats":["exr","stats","exr_chunks"],
@@ -283,6 +287,7 @@ impl Session {
                         "image_bytes":MAX_IMAGE_BYTES, "edge":MAX_EDGE,
                         "pixels":MAX_PIXELS, "pass_pixels":MAX_PASS_PIXELS,
                         "lightmap_pixels":lightmap::MAX_PIXELS,
+                        "atlas_page_faces":atlas::PAGE,
                         "chunk_bytes":limits::CHUNK_BYTES, "export_bytes":limits::EXPORT_BYTES,
                         "samples":MAX_SAMPLES, "bounces":MAX_BOUNCES, "paths":MAX_PATHS,
                         "xml_bytes":MaterialX::MAX_XML_BYTES,
@@ -317,6 +322,9 @@ impl Session {
                 self.render(serde_json::from_str(raw)?)
             }
             "bake" => self.bake(raw),
+            "atlas" => self.atlas(raw),
+            "atlas_uvs" => self.atlas.page(raw),
+            "bake_atlas" => self.bake_atlas(raw),
             "lightmap" => self.capture(raw),
             "relight" => self.relight(raw),
             "read_chunk" => self.exports.read(raw),
@@ -341,6 +349,7 @@ impl Session {
         self.renderer = renderer;
         self.defaults = Job::default();
         self.images = images;
+        self.atlas.clear();
         self.lightmap = None;
         // Keep the handle counter across loads and clears to reject stale reads.
         self.exports.clear();

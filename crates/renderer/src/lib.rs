@@ -21,11 +21,11 @@ const MAX_RAYS: usize = 65536;
 #[cfg(not(target_arch = "wasm32"))]
 mod bake;
 #[cfg(not(target_arch = "wasm32"))]
-pub use bake::{BakeSettings, BakedLightmap};
+pub use bake::{AtlasLayout, AtlasMode, AtlasObject, AtlasSettings, BakeSettings, BakedLightmap};
 #[cfg(not(target_arch = "wasm32"))]
 mod cryptomatte;
 #[cfg(not(target_arch = "wasm32"))]
-pub use shot::native::lightmap::{FrameLightmap, LightMix};
+pub use shot::native::lightmap::{FrameLightmap, LightGroup, LightMix};
 mod below;
 mod bsdf;
 mod direct;

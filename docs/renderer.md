@@ -131,7 +131,7 @@ Source planes retain the original gains. Adding all direct and indirect planes t
 
 The [Cryptomatte](https://raw.githubusercontent.com/Psyop/Cryptomatte/master/specification/cryptomatte_specification.pdf) manifests distinguish meshes by name and ID. Each input mesh currently represents one asset. Materials use their scene slot or the overridden mesh ID. The coverage accounts for antialiasing and sampled cutout opacity. The in-memory frame separately retains source contributions for each first-hit mesh, even where several meshes share a pixel. Object adjustments apply to that receiver only. The EXR preserves the resulting beauty and the original aggregate source layers. A saved EXR alone cannot reproduce every mixed-pixel receiver edit.
 
-Moving a source, changing its shape or altering visibility, materials or geometry requires a new capture. Groups can share gains by listing their sources together. Individual emissive meshes, separate diffuse and specular gains, deep output and an editor mixer remain open. For a texture that stays on the model when the camera moves, use [UV baking](baking.md).
+Moving a source, changing its shape or altering visibility, materials or geometry requires a new capture. Named groups can share intensity, tint, temperature, direct and indirect weights and enablement. See the [worker examples](render-agent.md#relighting-a-camera-frame). Individual emissive meshes, separate diffuse and specular gains, deep output and an editor mixer remain open. For a texture that stays on the model when the camera moves, use [UV baking](baking.md).
 
 ## Implementation and limits
 

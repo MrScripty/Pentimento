@@ -4,6 +4,9 @@ use super::*;
 use glam::{DVec2, DVec3};
 use rayon::prelude::*;
 
+mod atlas;
+pub use atlas::{AtlasLayout, AtlasMode, AtlasObject, AtlasSettings};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BakeSettings {
@@ -203,7 +206,9 @@ impl Polygon {
             let da = side * (a[axis] - bound);
             let db = side * (b[axis] - bound);
             if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
-                let mut intersection = a.lerp(b, da / (da - db));
+                // Roundoff in the other coordinate must not push an edge
+                // on an integer texel boundary into the filtering gutter.
+                let mut intersection = a.lerp(b, da / (da - db)).clamp(a.min(b), a.max(b));
                 intersection[axis] = bound;
                 result.push(intersection);
             }
@@ -267,56 +272,58 @@ fn overlap(a: Triangle, b: Triangle) -> bool {
     !separates(a, b) && !separates(b, a)
 }
 
+/// Sweep along the narrowest mean extent before testing actual triangles.
+/// Many disjoint subpixel triangles can share a low-resolution texel.
+fn first_pair<T: Copy>(
+    boxes: &mut [(DVec2, DVec2, T)],
+    test: impl Fn(T, T) -> bool,
+) -> Option<(T, T)> {
+    let extent = boxes.iter().map(|&(lo, hi, _)| hi - lo).sum::<DVec2>();
+    let axis = usize::from(extent.x > extent.y);
+    let other = 1 - axis;
+    boxes.sort_unstable_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
+    for (index, &(lo, hi, a)) in boxes.iter().enumerate() {
+        for &(min, max, b) in &boxes[index + 1..] {
+            if min[axis] >= hi[axis] {
+                break;
+            }
+            if min[other] < hi[other] && max[other] > lo[other] && test(a, b) {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
 struct Fragment {
     face: u32,
     polygon: Polygon,
     area: f64,
 }
 
+struct Receiver<'a> {
+    object: &'a Geometry,
+    face: u32,
+    uv: Triangle,
+}
+
 struct Atlas<'a> {
     settings: &'a BakeSettings,
-    object: &'a Geometry,
+    faces: Vec<Receiver<'a>>,
     studio: &'a Studio,
     path: RenderSettings,
 }
 
 impl Atlas<'_> {
-    fn triangle(&self, face: u32) -> Result<Triangle, String> {
-        let uv = if self.settings.uvs.is_empty() {
-            self.object
-                .surface
-                .face_uvs(face)
-                .ok_or("Bake receiver has no UVs")?
-        } else {
-            self.settings.uvs.as_chunks::<3>().0[face as usize].map(Vec2::from)
-        };
-        let scale = DVec2::new(self.settings.width as f64, self.settings.height as f64);
-        if uv
-            .iter()
-            .any(|v| !v.is_finite() || v.min_element() < 0. || v.max_element() > 1.)
-        {
-            return Err(format!("UVs on face {face} are outside the unit square"));
-        }
-        Ok(uv.map(|v| v.as_dvec2() * scale))
-    }
-
     /// Bin by starting row only. Clipping the active faces to a row first
     /// keeps thin diagonals from visiting their entire bounding rectangles.
-    fn bins(&self) -> Result<Vec<Vec<(u32, usize)>>, String> {
+    fn bins(&self) -> Vec<Vec<(u32, usize)>> {
         let mut bins = vec![Vec::new(); self.settings.height as usize];
-        for face in 0..self.object.surface.face_count() as u32 {
-            let [p, q, r] = self.object.surface.face_positions(face);
-            if (q - p).cross(r - p).try_normalize().is_none() {
-                return Err(format!("Degenerate bake geometry on face {face}"));
-            }
-            let tri @ [a, b, c] = self.triangle(face)?;
-            if (b - a).perp_dot(c - a) == 0. {
-                return Err(format!("Degenerate bake UVs on face {face}"));
-            }
-            let rows = Polygon::new(tri).range(1);
-            bins[rows.start].push((face, rows.end));
+        for (index, receiver) in self.faces.iter().enumerate() {
+            let rows = Polygon::new(receiver.uv).range(1);
+            bins[rows.start].push((index as u32, rows.end));
         }
-        Ok(bins)
+        bins
     }
 
     fn raster(&self, y: usize, active: &[(u32, usize)]) -> Result<Vec<Vec<Fragment>>, String> {
@@ -325,7 +332,7 @@ impl Atlas<'_> {
         let mut strips = Vec::with_capacity(active.len());
         let mut spans = 0u64;
         for &(face, _) in active {
-            let strip = Polygon::new(self.triangle(face)?).strip(1, y);
+            let strip = Polygon::new(self.faces[face as usize].uv).strip(1, y);
             let columns = strip.range(0);
             spans += columns.len() as u64;
             strips.push((face, strip, columns));
@@ -353,45 +360,39 @@ impl Atlas<'_> {
     }
 
     fn check_overlap(&self, parts: &[Fragment]) -> Result<(), String> {
-        let check = |a: u32, b: u32| {
-            if overlap(self.triangle(a)?, self.triangle(b)?) {
-                Err(format!("Bake UVs overlap on faces {a} and {b}"))
-            } else {
-                Ok(())
-            }
+        let faces = |a: u32, b: u32| (&self.faces[a as usize], &self.faces[b as usize]);
+        let test = |a, b| {
+            let (a, b) = faces(a, b);
+            overlap(a.uv, b.uv)
         };
-        if let [a, b] = parts {
-            return check(a.face, b.face);
-        }
-        // Sweep along the narrowest mean extent before testing triangles.
-        // Many disjoint subpixel triangles may share a low-resolution texel.
-        let mut extent = DVec2::ZERO;
-        let mut boxes: Vec<_> = parts
-            .iter()
-            .map(|f| {
-                let (lo, hi) = f.polygon.bounds();
-                extent += hi - lo;
-                (lo, hi, f.face)
-            })
-            .collect();
-        let axis = usize::from(extent.x > extent.y);
-        let other = 1 - axis;
-        boxes.sort_unstable_by(|a, b| a.0[axis].total_cmp(&b.0[axis]));
-        for (index, &(lo, hi, a)) in boxes.iter().enumerate() {
-            for &(min, max, b) in &boxes[index + 1..] {
-                if min[axis] >= hi[axis] {
-                    break;
-                }
-                if min[other] < hi[other] && max[other] > lo[other] {
-                    check(a, b)?;
-                }
-            }
+        let pair = if let [a, b] = parts {
+            test(a.face, b.face).then_some((a.face, b.face))
+        } else {
+            let mut boxes: Vec<_> = parts
+                .iter()
+                .map(|f| {
+                    let (lo, hi) = f.polygon.bounds();
+                    (lo, hi, f.face)
+                })
+                .collect();
+            first_pair(&mut boxes, test)
+        };
+        if let Some((a, b)) = pair {
+            let (a, b) = faces(a, b);
+            return Err(format!(
+                "Bake UVs overlap on object {} face {} and object {} face {}",
+                a.object.id, a.face, b.object.id, b.face
+            ));
         }
         Ok(())
     }
 
     fn receiver(&self, face: u32, p: DVec2) -> Result<Hit, String> {
-        let [a, b, c] = self.triangle(face)?;
+        let Receiver {
+            object,
+            face,
+            uv: [a, b, c],
+        } = self.faces[face as usize];
         let det = (b - a).perp_dot(c - a);
         let y = (p - a).perp_dot(c - a) / det;
         let z = (b - a).perp_dot(p - a) / det;
@@ -400,18 +401,17 @@ impl Atlas<'_> {
         if !w.is_finite() {
             return Err(format!("Ill-conditioned bake UVs on face {face}"));
         }
-        let [a, b, c] = self.object.surface.face_positions(face);
+        let [a, b, c] = object.surface.face_positions(face);
         let point = painting::SurfacePoint {
             face,
             barycentric: w,
             position: a * w.x + b * w.y + c * w.z,
         };
-        let normal = self
-            .object
+        let normal = object
             .normal(&point)
             .ok_or("Invalid bake receiver normal")?;
         self.studio
-            .shade(self.object, point, -normal)
+            .shade(object, point, -normal)
             .ok_or_else(|| "Invalid receiver shading".into())
     }
 
@@ -465,6 +465,15 @@ impl Renderer {
     pub fn bake(
         &mut self,
         settings: &BakeSettings,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<BakedLightmap>, String> {
+        self.bake_receivers(settings, &[(settings.object, &settings.uvs)], progress)
+    }
+
+    fn bake_receivers(
+        &mut self,
+        settings: &BakeSettings,
+        receivers: &[(u64, &[[f32; 2]])],
         mut progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Option<BakedLightmap>, String> {
         settings.validate()?;
@@ -472,14 +481,10 @@ impl Renderer {
             geometry.seconds = settings.seconds;
         }
         let studio = &self.studio;
-        let object = studio
-            .objects
-            .iter()
-            .find(|g| g.id == settings.object)
-            .ok_or_else(|| format!("Unknown bake object {}", settings.object))?;
-        let faces = object.surface.face_count();
-        if !settings.uvs.is_empty() && settings.uvs.len() / 3 != faces {
-            return Err("Bake UVs must have one pair per triangle corner".into());
+        let objects = atlas::receivers(studio, receivers.iter().map(|r| r.0))?;
+        let face_count: usize = objects.iter().map(|obj| obj.surface.face_count()).sum();
+        if face_count >= u32::MAX as usize {
+            return Err("Too many faces for a single lightmap".into());
         }
         let (width, height) = (settings.width as usize, settings.height as usize);
         let total = height + settings.padding as usize;
@@ -488,11 +493,50 @@ impl Renderer {
         }
         let count = width * height;
         // Film, dilation queue, active face records and a row of UV fragments.
-        let bytes = count as u64 * 24 + faces as u64 * 224 + width as u64 * 1024;
+        let bytes = count as u64 * 24 + face_count as u64 * 288 + width as u64 * 1024;
         painting::memory::room_for(bytes).map_err(|e| e.to_string())?;
+        let mut faces = Vec::with_capacity(face_count);
+        let scale = DVec2::new(width as f64, height as f64);
+        for (object, &(id, corners)) in objects.into_iter().zip(receivers) {
+            let n = object.surface.face_count();
+            if !corners.is_empty() && corners.len() != 3 * n {
+                return Err(format!(
+                    "Bake UVs must have one pair per triangle corner for object {id}"
+                ));
+            }
+            for face in 0..n as u32 {
+                let [p, q, r] = object.surface.face_positions(face);
+                if (q - p).cross(r - p).try_normalize().is_none() {
+                    return Err(format!(
+                        "Degenerate bake geometry on object {id} face {face}"
+                    ));
+                }
+                let uv = if corners.is_empty() {
+                    object
+                        .surface
+                        .face_uvs(face)
+                        .ok_or("Bake receiver has no UVs")?
+                } else {
+                    corners.as_chunks::<3>().0[face as usize].map(Vec2::from)
+                };
+                if uv
+                    .iter()
+                    .any(|v| !v.is_finite() || v.min_element() < 0. || v.max_element() > 1.)
+                {
+                    return Err(format!(
+                        "UVs on object {id} face {face} are outside the unit square"
+                    ));
+                }
+                let uv @ [a, b, c] = uv.map(|v| v.as_dvec2() * scale);
+                if (b - a).perp_dot(c - a) == 0. {
+                    return Err(format!("Degenerate bake UVs on object {id} face {face}"));
+                }
+                faces.push(Receiver { object, face, uv });
+            }
+        }
         let atlas = Atlas {
             settings,
-            object,
+            faces,
             studio,
             path: RenderSettings {
                 bounces: settings.bounces.saturating_sub(1),
@@ -501,7 +545,7 @@ impl Renderer {
                 ..Default::default()
             },
         };
-        let bins = atlas.bins()?;
+        let bins = atlas.bins();
         let mut map = BakedLightmap {
             width: settings.width,
             height: settings.height,
