@@ -12,7 +12,7 @@ import tomllib
 from release_guides import check_guides, reference_files
 
 ROOT = Path(__file__).resolve().parent.parent
-CRATES = ('ipc', 'config', 'painting', 'sculpting', 'scene', 'frontend-core', 'egui-ui')
+CRATES = ('ipc', 'config', 'painting', 'color', 'renderer', 'sculpting', 'scene', 'frontend-core', 'egui-ui')
 
 
 def workspace_files():
