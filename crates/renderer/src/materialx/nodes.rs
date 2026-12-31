@@ -24,7 +24,7 @@ fn rgb_to_hsv(rgb: Vec4) -> Vec4 {
     Vec4::new((h / 6.).rem_euclid(1.), d / v, v, rgb.w)
 }
 
-fn hsv_to_rgb(hsv: Vec4) -> Vec4 {
+pub(super) fn hsv_to_rgb(hsv: Vec4) -> Vec4 {
     let h = hsv.x.rem_euclid(1.) * 6.;
     let rgb = (Vec3::new(h - 3., h - 2., h - 4.).abs() * Vec3::new(1., -1., -1.)
         + Vec3::new(-1., 2., 2.))
@@ -55,10 +55,29 @@ impl<'a> Ports<'a, '_> {
         self.value(id, if scalar { "float" } else { t }, default)
     }
 
-    fn image(&mut self, t: &str) -> Result<Op> {
-        let input = *self.inputs.get("file").ok_or("missing image filename")?;
+    pub(super) fn texture_options(&mut self) -> Result<bool> {
+        // Static images often carry the SDK defaults for sequence and layer
+        // selection. Refuse non-defaults until those resources are available.
+        for (id, kind, default) in [
+            ("framerange", "string", ""),
+            ("frameoffset", "integer", "0"),
+            ("frameendaction", "string", "constant"),
+        ] {
+            if self.text(id, kind, default)? != default {
+                return Err(format!("unsupported image {id}"));
+            }
+        }
+        Ok(match self.text("filtertype", "string", "linear")? {
+            "closest" => true,
+            "linear" => false,
+            _ => return Err("unsupported filter type".into()),
+        })
+    }
+
+    pub(super) fn texture_source(&mut self, key: &str, t: &str) -> Result<texture::Source> {
+        let input = *self.inputs.get(key).ok_or("missing image filename")?;
         let source = self.c.source(input)?.0;
-        let file = self.text("file", "filename", "")?;
+        let file = self.text(key, "filename", "")?;
         if file.is_empty() {
             return Err("missing image filename".into());
         }
@@ -76,12 +95,16 @@ impl<'a> Ports<'a, '_> {
         };
         let image = texture::Source::bind(self.c.images, &key, explicit)
             .map_err(|e| format!("{e} '{}'", label(&key)))?;
+        Ok(image)
+    }
+
+    fn image(&mut self, t: &str) -> Result<Op> {
+        if !self.text("layer", "string", "")?.is_empty() {
+            return Err("unsupported image layer".into());
+        }
+        let image = self.texture_source("file", t)?;
+        let nearest = self.texture_options()?;
         let default = self.value("default", t, 0.)?;
-        let nearest = match self.text("filtertype", "string", "linear")? {
-            "closest" => true,
-            "linear" => false,
-            _ => return Err("unsupported filter type".into()),
-        };
         let address = [
             Address::parse(self.text("uaddressmode", "string", "periodic")?)?,
             Address::parse(self.text("vaddressmode", "string", "periodic")?)?,
@@ -209,23 +232,65 @@ impl<'a> Ports<'a, '_> {
             }
             return Ok(reg);
         }
+        if matches!(t, "matrix33" | "matrix44") {
+            return self.matrix_node(kind, t);
+        }
         let n = width(t)?;
         let op = match kind {
+            "transformmatrix" | "determinant" => self.matrix_result(kind, t)?,
             "constant" => return self.value("value", t, 0.),
+            "ramp" | "ramp_gradient" if t == "color4" => return self.ramp(kind == "ramp_gradient"),
+            "randomfloat" if t == "float" => self.random(false)?,
+            "randomcolor" if t == "color3" => self.random(true)?,
+            "unifiednoise2d" | "unifiednoise3d" if t == "float" => {
+                self.unified(kind == "unifiednoise3d")?
+            }
+            "geompropvalue" => return self.property(t),
+            "latlongimage" if t == "color3" => self.latlong()?,
+            "triplanarprojection" if !matches!(t, "integer" | "boolean") => self.triplanar(t)?,
             "dot" => {
                 self.text("note", "string", "")?;
                 return self.value("in", t, 0.);
             }
+            "ifgreater" | "ifgreatereq" | "ifequal" => self.conditional(kind, t)?,
+            _ if matches!(t, "integer" | "boolean") => self.typed_scalar(kind, t)?,
+            "switch" => self.switch(t)?,
             "texcoord" | "geomcolor"
                 if (kind == "texcoord" && matches!(t, "vector2" | "vector3"))
-                    || (kind == "geomcolor" && t.starts_with("color")) =>
+                    || (kind == "geomcolor" && (t.starts_with("color") || t == "float")) =>
             {
                 if self.text("index", "integer", "0")? != "0" {
                     return Err("only geometry set 0 is available".into());
                 }
                 if kind == "texcoord" { Uv } else { VertexColor }
             }
-            "time" if t == "float" => Time,
+            "frame" if t == "float" => {
+                let frame = match self.c.properties.get("pentimento:frame") {
+                    Some(GeometryProperty::Float(v)) if v.is_finite() => *v,
+                    Some(_) => return Err("expected finite float for pentimento:frame".into()),
+                    None => 1.,
+                };
+                Literal(Vec4::splat(frame))
+            }
+            "time" if t == "float" => {
+                // fps is explicitly unused by the 1.39 time definition.
+                self.value("fps", "float", 24.)?;
+                Time
+            }
+            "tangent" | "bitangent" if t == "vector3" => {
+                if self.text("index", "integer", "0")? != "0" {
+                    return Err("only tangent set 0 is available".into());
+                }
+                let world = match self.text("space", "string", "object")? {
+                    "world" => true,
+                    "object" => false,
+                    _ => return Err("unsupported coordinate space".into()),
+                };
+                Tangent {
+                    world,
+                    bitangent: kind == "bitangent",
+                }
+            }
             "normal" | "position" if t == "vector3" => {
                 let world = match self.text("space", "string", "object")? {
                     "world" => true,
@@ -275,9 +340,14 @@ impl<'a> Ports<'a, '_> {
                 } else {
                     self.input("position", "vector3", Position { world: false })?
                 };
-                Unary(coords, |p| {
-                    Vec4::splat(painting::tip::noise3(p.truncate().floor()))
-                })
+                Unary(
+                    coords,
+                    if kind == "cellnoise2d" {
+                        |p| Vec4::splat(noise::cell(p.truncate(), false))
+                    } else {
+                        |p| Vec4::splat(noise::cell(p.truncate(), true))
+                    },
+                )
             }
             "worleynoise2d" | "worleynoise3d" if matches!(t, "float" | "vector2" | "vector3") => {
                 let volume = kind == "worleynoise3d";
@@ -297,6 +367,7 @@ impl<'a> Ports<'a, '_> {
                     jitter,
                     volume,
                     solid,
+                    scalar: t == "float",
                 }
             }
             "checkerboard" if t == "color3" => Checker(
@@ -380,8 +451,10 @@ impl<'a> Ports<'a, '_> {
                     |a, b, p| a.lerp(b, p.y.clamp(0., 1.)),
                 )
             }
-            "noise2d" | "noise3d" | "fractal3d" => {
-                let coords = if kind == "noise2d" {
+            "noise2d" | "noise3d" | "fractal2d" | "fractal3d" => {
+                let volume = kind.ends_with("3d");
+                let fractal = kind.starts_with("fractal");
+                let coords = if !volume {
                     self.uv()?
                 } else {
                     self.input("position", "vector3", Position { world: false })?
@@ -395,13 +468,8 @@ impl<'a> Ports<'a, '_> {
                     },
                     1.,
                 )?;
-                let (pivot, octaves, lacunarity, diminish) = if kind == "fractal3d" {
-                    let octaves = self
-                        .text("octaves", "integer", "3")?
-                        .parse::<usize>()
-                        .ok()
-                        .filter(|n| (1..=16).contains(n))
-                        .ok_or("expected 1 to 16 octaves")?;
+                let (pivot, octaves, lacunarity, diminish) = if fractal {
+                    let octaves = self.octaves()?;
                     (
                         self.c.emit(Literal(Vec4::ZERO))?,
                         octaves,
@@ -413,6 +481,9 @@ impl<'a> Ports<'a, '_> {
                     (pivot, 1, pivot, pivot)
                 };
                 Noise {
+                    volume,
+                    fractal,
+                    channels: n,
                     coords,
                     amplitude,
                     pivot,
@@ -449,6 +520,21 @@ impl<'a> Ports<'a, '_> {
                     },
                 )
             }
+            "refract" if t == "vector3" => Ternary(
+                self.input("in", t, Literal(Vec4::X))?,
+                self.input("normal", t, Normal { world: true })?,
+                self.value("ior", "float", 1.)?,
+                |i, n, eta| {
+                    let d = i.dot(n);
+                    let k = 1. - eta.x * eta.x * (1. - d * d);
+                    if k < 0. {
+                        Vec4::ZERO
+                    } else {
+                        i * eta.x - n * (eta.x * d + k.sqrt())
+                    }
+                },
+            ),
+            "fract" => Unary(self.value("in", t, 0.)?, |v| v - v.floor()),
             "trianglewave" if t == "float" => Unary(self.value("in", t, 0.)?, |v| {
                 Vec4::splat(0.5) - (v.abs().fract() - 0.5).abs()
             }),
@@ -510,19 +596,24 @@ impl<'a> Ports<'a, '_> {
                     p = self.c.emit(Binary(p, gamma, |x, g| {
                         pow(x.abs(), g.recip()) * x.signum()
                     }))?;
-                    match self.text("doclamp", "boolean", "false")? {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err("invalid boolean".into()),
-                    }
+                    Some(self.value("doclamp", "boolean", 0.)?)
                 } else {
-                    false
+                    None
                 };
                 let a = self.scalar_or("outlow", t, 0.)?;
                 let b = self.scalar_or("outhigh", t, 1.)?;
                 let remap = Ternary(p, a, b, |p, a, b| a + (b - a) * p);
-                if clamp {
-                    Ternary(self.c.emit(remap)?, a, b, |v, a, b| v.max(a).min(b))
+                if let Some(clamp) = clamp {
+                    let value = self.c.emit(remap)?;
+                    let bounded = self
+                        .c
+                        .emit(Ternary(value, a, b, |v, a, b| v.max(a).min(b)))?;
+                    Ternary(
+                        clamp,
+                        value,
+                        bounded,
+                        |c, v, b| if c.x != 0. { b } else { v },
+                    )
                 } else {
                     remap
                 }
@@ -655,17 +746,6 @@ impl<'a> Ports<'a, '_> {
                 };
                 Ternary(bg, value, mix, |a, b, f| a + (b - a) * f)
             }
-            "ifgreater" | "ifgreatereq" | "ifequal" => Select(
-                self.value("value1", "float", if kind == "ifequal" { 0. } else { 1. })?,
-                self.value("value2", "float", 0.)?,
-                self.value("in1", t, 0.)?,
-                self.value("in2", t, 0.)?,
-                match kind {
-                    "ifgreater" => |a, b| a > b,
-                    "ifgreatereq" => |a, b| a >= b,
-                    _ => |a, b| a == b,
-                },
-            ),
             "dotproduct" | "distance" if t == "float" => {
                 let (source, reg) = self.dynamic("in1")?;
                 if !source.starts_with("vector") {
@@ -695,6 +775,9 @@ impl<'a> Ports<'a, '_> {
             }
             "convert" => {
                 let (source, reg) = self.dynamic("in")?;
+                if matches!(source, "integer" | "boolean") {
+                    return self.c.emit(Unary(reg, |v| Vec4::splat(v.x)));
+                }
                 if n == 1 && source != "float" {
                     return Err("use extract to select a scalar channel".into());
                 }

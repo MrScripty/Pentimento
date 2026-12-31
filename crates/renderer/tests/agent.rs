@@ -876,3 +876,37 @@ fn preview_and_external_processing_retain_original_linear_pixels() {
     call(&mut session, json!({"op":"clear"}));
     assert!(call(&mut session, json!({"op":"describe"}))["result"]["display"].is_null());
 }
+
+#[test]
+fn object_property_bindings_are_typed_and_transactional() {
+    let mut session = Session::default();
+    let xml = r#"<materialx version="1.39">
+      <geompropvalue name="tint" type="color3">
+        <input name="geomprop" type="string" value="finish"/>
+      </geompropvalue>
+      <surface_unlit name="shader" type="surfaceshader">
+        <input name="emission_color" type="color3" nodename="tint"/>
+      </surface_unlit>
+      <surfacematerial name="paint" type="material">
+        <input name="surfaceshader" type="surfaceshader" nodename="shader"/>
+      </surfacematerial>
+    </materialx>"#;
+    let mut binding = json!({"object":7,"xml":xml,"properties":{"finish":{"type":"color3","value":[0.25,0.5,2]}}});
+    let load = json!({"op":"load","scene":{"materials":[{}],"meshes":[{"id":7,
+        "positions":[[-5,-5,0],[5,-5,0],[0,5,0]],"indices":[0,1,2]}]},"materials":[binding]});
+    let result = call(&mut session, load);
+    assert_eq!(result["result"]["loaded"], true, "{result}");
+    binding["properties"]["finish"]["type"] = json!("vector3");
+    let invalid = call(
+        &mut session,
+        json!({"op":"set_materials","materials":[binding]}),
+    );
+    assert_eq!(invalid["error"]["code"], "invalid_material");
+    let render = json!({"op":"render","size":[1,1],"samples":1,"format":"stats","job":{"settings":{"eye":[0,0,1],"bounces":0}}});
+    let pixels = call(&mut session, render);
+    assert_eq!(
+        pixels["result"]["mean_rgba"],
+        json!([0.25, 0.5, 2.0, 1.0]),
+        "{pixels}"
+    );
+}

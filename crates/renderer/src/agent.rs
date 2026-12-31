@@ -91,6 +91,8 @@ struct Image {
 struct Binding {
     object: u64,
     xml: String,
+    #[serde(default)]
+    properties: HashMap<String, crate::GeometryProperty>,
     name: Option<String>,
 }
 
@@ -498,8 +500,13 @@ fn compile_bindings(
                 "Duplicate object binding",
             ));
         }
-        let graph = MaterialX::with_managed_images(&binding.xml, binding.name.as_deref(), images)
-            .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
+        let graph = MaterialX::with_bindings(
+            &binding.xml,
+            binding.name.as_deref(),
+            images,
+            &binding.properties,
+        )
+        .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
         materials.insert(binding.object, graph);
     }
     Ok(materials)

@@ -38,7 +38,7 @@ mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod materialx;
 #[cfg(not(target_arch = "wasm32"))]
-pub use materialx::{MaterialImage, MaterialX};
+pub use materialx::{GeometryProperty, MaterialImage, MaterialX};
 mod shot;
 mod surface;
 mod tone;

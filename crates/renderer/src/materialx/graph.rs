@@ -7,8 +7,13 @@ use std::collections::HashSet;
 #[path = "definitions.rs"]
 mod definitions;
 use definitions::{Compiled, Definitions, Instance};
+pub(super) mod matrix;
 #[path = "nodes.rs"]
 mod nodes;
+pub(super) mod procedural;
+mod projections;
+mod scalar;
+mod surfaces;
 
 type Element<'a> = Node<'a, 'a>;
 type Result<T> = std::result::Result<T, String>;
@@ -26,7 +31,7 @@ fn ty(node: Element<'_>) -> Result<&str> {
 }
 fn width(t: &str) -> Result<usize> {
     match t {
-        "float" => Ok(1),
+        "float" | "boolean" | "integer" => Ok(1),
         "vector2" => Ok(2),
         "vector3" | "color3" => Ok(3),
         "vector4" | "color4" => Ok(4),
@@ -37,7 +42,12 @@ fn label(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
-pub(super) fn compile(xml: &str, material: Option<&str>, images: &Images) -> Result<Program> {
+pub(super) fn compile(
+    xml: &str,
+    material: Option<&str>,
+    images: &Images,
+    properties: &HashMap<String, GeometryProperty>,
+) -> Result<Program> {
     if xml.len() > MaterialX::MAX_XML_BYTES {
         return Err("document exceeds 4 MiB".into());
     }
@@ -68,11 +78,13 @@ pub(super) fn compile(xml: &str, material: Option<&str>, images: &Images) -> Res
     let mut c = Compiler {
         root,
         images,
+        properties,
         definitions: Definitions::new(root)?,
         instances: Vec::new(),
         expanded: 0,
         names: HashMap::new(),
         slots: HashMap::new(),
+        shaders: HashMap::new(),
         code: Vec::new(),
     };
     for el in root.descendants().filter(|n| n.is_element()).skip(1) {
@@ -139,11 +151,13 @@ pub(super) fn compile(xml: &str, material: Option<&str>, images: &Images) -> Res
 struct Compiler<'a> {
     root: Element<'a>,
     images: &'a Images,
+    properties: &'a HashMap<String, GeometryProperty>,
     names: HashMap<(NodeId, &'a str), Element<'a>>,
     definitions: Definitions<'a>,
     instances: Vec<Instance<'a>>,
     expanded: usize,
     slots: HashMap<NodeId, Slot>,
+    shaders: HashMap<NodeId, Surface>,
     code: Vec<Instruction>,
 }
 
@@ -157,10 +171,14 @@ impl<'a> Compiler<'a> {
             } else {
                 let mut ports = Ports::new(self, el)?;
                 let result = if ty(el)? == "surfaceshader" {
-                    if !matches!(tag(el), "standard_surface" | "surface_unlit" | "convert") {
-                        return Err("unsupported surface shader".into());
-                    }
-                    Compiled::Shader(ports.surface()?)
+                    Compiled::Shader(match tag(el) {
+                        "standard_surface" | "surface_unlit" | "convert" => ports.surface()?,
+                        "mix" | "dot" => ports.compose()?,
+                        "open_pbr_surface" | "gltf_pbr" | "UsdPreviewSurface" => {
+                            ports.additional_surface()?
+                        }
+                        _ => return Err("unsupported surface shader".into()),
+                    })
                 } else {
                     Compiled::Value(ports.node().map_err(|e| {
                         format!(
@@ -174,9 +192,11 @@ impl<'a> Compiler<'a> {
             };
             match result {
                 Compiled::Shader(s) if el == root => shader = Some(s),
-                Compiled::Shader(_) => return Err("unsupported surface composition".into()),
+                Compiled::Shader(s) => {
+                    self.shaders.insert(el.id(), s);
+                }
                 Compiled::Value(slot) => {
-                    if ty(el)? != "multioutput" {
+                    if !matches!(ty(el)?, "multioutput" | "integer" | "matrix33" | "matrix44") {
                         self.code[slot].width = width(ty(el)?)?;
                     }
                     self.slots.insert(el.id(), slot);
@@ -192,6 +212,7 @@ impl<'a> Compiler<'a> {
         // results when another instance binds different inputs.
         for el in order {
             self.slots.remove(&el.id());
+            self.shaders.remove(&el.id());
         }
         Ok(compiled)
     }
@@ -305,7 +326,10 @@ impl<'a> Compiler<'a> {
         let mut done = HashSet::new();
         let mut pending = vec![(root, false)];
         while let Some((el, visited)) = pending.pop() {
-            if done.contains(&el.id()) || self.slots.contains_key(&el.id()) {
+            if done.contains(&el.id())
+                || self.slots.contains_key(&el.id())
+                || self.shaders.contains_key(&el.id())
+            {
                 continue;
             }
             if visited {
@@ -376,7 +400,15 @@ impl<'a, 'b> Ports<'a, 'b> {
     }
 
     fn value(&mut self, id: &str, t: &str, default: f32) -> Result<Slot> {
-        self.input(id, t, Op::Literal(Vec4::splat(default)))
+        if matches!(t, "matrix33" | "matrix44") {
+            return self.matrix_input(id, t, false);
+        }
+        let value = if t == "integer" {
+            scalar::integer(default as i32)
+        } else {
+            Vec4::splat(default)
+        };
+        self.input(id, t, Op::Literal(value))
     }
 
     fn input(&mut self, id: &str, t: &str, default: Op) -> Result<Slot> {
@@ -389,6 +421,21 @@ impl<'a, 'b> Ports<'a, 'b> {
         let (source, port) = self.c.source(input)?;
         if source == port {
             let raw = source.attribute("value").ok_or("missing literal")?;
+            if t == "integer" {
+                let value = raw
+                    .trim()
+                    .parse::<i32>()
+                    .map_err(|_| "invalid integer literal")?;
+                return self.c.emit(Op::Literal(scalar::integer(value)));
+            }
+            if t == "boolean" {
+                let value = match raw.trim() {
+                    "true" => Vec4::ONE,
+                    "false" => Vec4::ZERO,
+                    _ => return Err("invalid boolean literal".into()),
+                };
+                return self.c.emit(Op::Literal(value));
+            }
             let mut values = raw.split(',');
             let mut v = Vec4::ZERO;
             let size = width(t)?;
@@ -445,6 +492,9 @@ impl<'a, 'b> Ports<'a, 'b> {
     }
 
     fn swizzle(&mut self, reg: Slot, source: &str, channels: &str, target: &str) -> Result<Slot> {
+        if matches!(source, "boolean" | "integer") || matches!(target, "boolean" | "integer") {
+            return Err("integer and boolean channels require convert".into());
+        }
         if channels.len() != width(target)? {
             return Err("wrong channel count".into());
         }
@@ -542,6 +592,66 @@ impl<'a, 'b> Ports<'a, 'b> {
         Ok(())
     }
 
+    fn shader_input(&mut self, id: &str) -> Result<Surface> {
+        let input = self.inputs.remove(id).ok_or("missing shader connection")?;
+        let (source, port) = self.c.source(input)?;
+        if ty(input)? != "surfaceshader" || port.has_attribute("channels") {
+            return Err("expected a complete surface shader".into());
+        }
+        self.c
+            .shaders
+            .get(&source.id())
+            .cloned()
+            .ok_or_else(|| "expected a connected surface".into())
+    }
+
+    fn compose(&mut self) -> Result<Surface> {
+        let definition = format!("ND_{}_surfaceshader", tag(self.node));
+        if self
+            .node
+            .attribute("nodedef")
+            .is_some_and(|v| v != definition)
+            || self.node.has_attribute("version")
+        {
+            return Err("unsupported surface definition or version".into());
+        }
+        if tag(self.node) == "dot" {
+            self.text("note", "string", "")?;
+            return self.shader_input("in");
+        }
+        let fg = self.shader_input("fg")?;
+        let bg = self.shader_input("bg")?;
+        if !fg.unlit || !bg.unlit {
+            return Err("mix requires two unlit surfaces".into());
+        }
+        // The unlit shader outputs premultiplied radiance. Mix it and
+        // coverage together, then restore straight radiance for Hit.
+        let mut associated = |s: &Surface| {
+            self.c.emit(Op::Ternary(
+                s.emission_color,
+                s.emission,
+                s.opacity,
+                |c, w, a| (c * w.x.max(0.) * a.x).with_w(a.x),
+            ))
+        };
+        let foreground = associated(&fg)?;
+        let background = associated(&bg)?;
+        let weight = self.value("mix", "float", 0.)?;
+        let rgba = self
+            .c
+            .emit(Op::Ternary(background, foreground, weight, |a, b, t| {
+                a.lerp(b, t.x)
+            }))?;
+        Ok(Surface {
+            emission: self.c.emit(Op::Literal(Vec4::ONE))?,
+            emission_color: self.c.emit(Op::Unary(rgba, |v| {
+                if v.w > 0. { v / v.w } else { Vec4::ZERO }
+            }))?,
+            opacity: self.c.emit(Op::Swizzle(rgba, [3; 4]))?,
+            ..bg
+        })
+    }
+
     fn surface(&mut self) -> Result<Surface> {
         // The numeric-to-surface conversion in the standard library makes
         // an unlit shader. Four-channel inputs also supply opacity.
@@ -550,21 +660,41 @@ impl<'a, 'b> Ports<'a, 'b> {
             if !self.inputs.is_empty() {
                 return Err("unexpected surface conversion input".into());
             }
+            if self
+                .node
+                .attribute("nodedef")
+                .is_some_and(|id| id != format!("ND_convert_{source}_surfaceshader"))
+                || self
+                    .node
+                    .attribute("version")
+                    .is_some_and(|version| version != "1.0")
+            {
+                return Err("unsupported surface conversion definition or version".into());
+            }
+            let reg = if source == "integer" {
+                self.c.emit(Op::Unary(reg, |v| Vec4::splat(v.x)))?
+            } else {
+                reg
+            };
             Some((width(source)?, reg))
         } else {
             None
         };
         let unlit = tag(self.node) == "surface_unlit" || converted.is_some();
-        let old = match (
-            unlit,
-            self.node.attribute("nodedef"),
-            self.node.attribute("version"),
-        ) {
-            (false, Some("ND_standard_surface_surfaceshader_100"), None | Some("1.0.0"))
-            | (false, None, Some("1.0.0")) => true,
-            (false, None | Some("ND_standard_surface_surfaceshader"), None | Some("1.0.1"))
-            | (true, None | Some("ND_surface_unlit"), None) => false,
-            _ => return Err("unsupported surface definition or version".into()),
+        let old = if converted.is_some() {
+            false
+        } else {
+            match (
+                unlit,
+                self.node.attribute("nodedef"),
+                self.node.attribute("version"),
+            ) {
+                (false, Some("ND_standard_surface_surfaceshader_100"), None | Some("1.0.0"))
+                | (false, None, Some("1.0.0")) => true,
+                (false, None | Some("ND_standard_surface_surfaceshader"), None | Some("1.0.1"))
+                | (true, None | Some("ND_surface_unlit"), None) => false,
+                _ => return Err("unsupported surface definition or version".into()),
+            }
         };
         self.neutral_inputs(unlit)?;
         let emission = self.value("emission", "float", if unlit { 1. } else { 0. })?;
@@ -611,6 +741,7 @@ impl<'a, 'b> Ports<'a, 'b> {
             emission,
             emission_color,
             opacity,
+            occlusion: None,
             normal: self
                 .inputs
                 .contains_key("normal")

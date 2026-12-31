@@ -27,6 +27,7 @@ mod graph;
 #[path = "materialx/image.rs"]
 mod managed_image;
 pub use managed_image::MaterialImage;
+mod noise;
 mod patterns;
 #[cfg(test)]
 mod tests;
@@ -34,19 +35,41 @@ mod texture;
 
 /// A compiled MaterialX 1.38/1.39 surface for offline rendering.
 ///
-/// Supports Standard Surface and unlit surfaces with a subset of the standard
-/// node library. Unsupported reachable operations fail at compile time. The
+/// Supports Standard Surface, unlit, OpenPBR, glTF PBR and USD Preview
+/// Surface terminals with a subset of their inputs and the standard library.
+/// See docs/materialx-coverage.md for the scope and reproducible probes.
+/// Unsupported reachable operations fail at compile time. The
 /// selected surface replaces the object's previous material on every ray.
 ///
 /// A local, single-output nodedef with a nodegraph implementation may bind
 /// typed interface inputs or use literal defaults. Up to 16 nested definitions,
 /// 32 aliases per port, 1024 expanded nodes and 512 numeric registers are
 /// supported. No external includes, source-code implementations, volumes,
-/// displacement or custom BSDF closures. Noise nodes use Pentimento's basis.
+/// displacement or custom BSDF closures. Noise nodes use a point-sampled gradient lattice.
 #[derive(Clone)]
 pub struct MaterialX(Arc<Program>);
 
 type Images = HashMap<String, MaterialImage>;
+
+/// A per-object MaterialX geometry property. RGB components are scene-linear
+/// Rec.709. Vector, scalar and alpha components are unmodified data.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(
+    tag = "type",
+    content = "value",
+    rename_all = "lowercase",
+    deny_unknown_fields
+)]
+pub enum GeometryProperty {
+    Boolean(bool),
+    Integer(i32),
+    Float(f32),
+    Vector2([f32; 2]),
+    Vector3([f32; 3]),
+    Vector4([f32; 4]),
+    Color3([f32; 3]),
+    Color4([f32; 4]),
+}
 
 impl MaterialX {
     /// Maximum UTF-8 XML document length. The parser also limits XML nodes
@@ -91,7 +114,19 @@ impl MaterialX {
         material: Option<&str>,
         images: &HashMap<String, MaterialImage>,
     ) -> Result<Self, String> {
-        graph::compile(xml, material, images)
+        Self::with_bindings(xml, material, images, &HashMap::new())
+    }
+
+    /// Compile for one object using typed uniform geometry properties. Values
+    /// are copied into the compiled graph. Unbound properties use the node's
+    /// default input, which may itself be a spatially varying graph.
+    pub fn with_bindings(
+        xml: &str,
+        material: Option<&str>,
+        images: &HashMap<String, MaterialImage>,
+        properties: &HashMap<String, GeometryProperty>,
+    ) -> Result<Self, String> {
+        graph::compile(xml, material, images, properties)
             .map(|program| Self(Arc::new(program)))
             .map_err(|error| format!("MaterialX: {error}"))
     }
@@ -108,7 +143,7 @@ impl MaterialX {
         self.0
             .code
             .iter()
-            .any(|op| matches!(op.op, Op::Uv | Op::NormalMap(..)))
+            .any(|op| matches!(op.op, Op::Uv | Op::NormalMap(..) | Op::Tangent { .. }))
     }
 
     pub(super) fn hit(
@@ -146,6 +181,7 @@ struct Program {
     surface: Surface,
 }
 
+#[derive(Clone)]
 struct Surface {
     unlit: bool,
     base: Slot,
@@ -163,6 +199,7 @@ struct Surface {
     emission: Slot,
     emission_color: Slot,
     opacity: Slot,
+    occlusion: Option<Slot>,
     normal: Option<Slot>,
 }
 
@@ -253,13 +290,24 @@ enum Op {
     },
     Transform(Slot, TransformKind, bool),
     NormalMap(Slot, Slot),
+    Gradient(graph::procedural::Gradient),
+    Unified(graph::procedural::Unified),
+    Matrix(graph::matrix::Matrix, bool),
+    Reserved,
+    Determinant(Slot),
+    TransformMatrix(Slot, Slot, Vec4),
     VertexColor,
+    Tangent {
+        world: bool,
+        bitangent: bool,
+    },
     Time,
     Image(texture::Texture, Slot, Slot),
     Unary(Slot, fn(Vec4) -> Vec4),
     Binary(Slot, Slot, fn(Vec4, Vec4) -> Vec4),
     Ternary(Slot, Slot, Slot, fn(Vec4, Vec4, Vec4) -> Vec4),
-    Select(Slot, Slot, Slot, Slot, fn(f32, f32) -> bool),
+    Select(Slot, Slot, Slot, Slot, fn(Vec4, Vec4) -> bool),
+    Switch(Slot, Box<[Slot; 10]>),
     Combine([Slot; 4]),
     Swizzle(Slot, [usize; 4]),
     Checker(Slot, Slot, Slot, Slot, Slot),
@@ -276,8 +324,12 @@ enum Op {
         jitter: Slot,
         volume: bool,
         solid: bool,
+        scalar: bool,
     },
     Noise {
+        volume: bool,
+        channels: usize,
+        fractal: bool,
         coords: Slot,
         amplitude: Slot,
         pivot: Slot,
@@ -305,6 +357,8 @@ impl Op {
             working_space,
         } = *sample;
         match *self {
+            Self::Gradient(ref gradient) => gradient.eval(r),
+            Self::Unified(ref unified) => unified.eval(r),
             Self::Literal(v) => v,
             Self::Color(v, src) => convert_color(v, src, working_space),
             Self::Uv => pair(object.surface.uv(point).unwrap_or_default()),
@@ -352,6 +406,27 @@ impl Op {
                     .unwrap_or(normal)
                     .extend(0.)
             }
+            Self::Tangent { world, bitangent } => {
+                let axis = if bitangent { Vec3::Y } else { Vec3::X };
+                let tangent = object
+                    .mapped_normal(point.face, normal, axis, false)
+                    .unwrap_or(Vec3::ZERO);
+                let vector = if world {
+                    tangent
+                } else {
+                    object
+                        .world_from_local
+                        .inverse()
+                        .transform_vector3(tangent)
+                        .normalize_or_zero()
+                };
+                vector.extend(0.)
+            }
+            Self::Determinant(slot) => Vec4::splat(graph::matrix::load(r, slot).determinant()),
+            Self::TransformMatrix(matrix, input, axis) => {
+                graph::matrix::load(r, matrix) * (r[input] + axis)
+            }
+            Self::Matrix(..) | Self::Reserved => unreachable!("matrix results occupy four slots"),
             Self::VertexColor => {
                 if object.colors.is_empty() {
                     return Vec4::ONE;
@@ -375,12 +450,17 @@ impl Op {
             Self::Binary(a, b, f) => f(r[a], r[b]),
             Self::Ternary(a, b, c, f) => f(r[a], r[b], r[c]),
             Self::Select(a, b, t, f, test) => {
-                if test(r[a].x, r[b].x) {
+                if test(r[a], r[b]) {
                     r[t]
                 } else {
                     r[f]
                 }
             }
+            // The library uses successive strict upper bounds. Negative
+            // selectors therefore choose in1 and values >= 10 select zero.
+            Self::Switch(which, ref choices) => choices
+                .get(r[which].x as usize)
+                .map_or(Vec4::ZERO, |&slot| r[slot]),
             Self::Combine(slots) => Vec4::from_array(slots.map(|i| r[i].x)),
             Self::Swizzle(i, channels) => {
                 let v = r[i];
@@ -417,8 +497,12 @@ impl Op {
                 jitter,
                 volume,
                 solid,
-            } => patterns::worley(r[coords].truncate(), r[jitter].x, volume, solid),
+                scalar,
+            } => patterns::worley(r[coords].truncate(), r[jitter].x, volume, solid, scalar),
             Self::Noise {
+                volume,
+                channels,
+                fractal,
                 coords,
                 amplitude,
                 pivot,
@@ -426,18 +510,16 @@ impl Op {
                 lacunarity,
                 diminish,
             } => {
-                // Use the renderer's coherent noise basis. The standard node
-                // controls are shared, but the basis is implementation specific.
-                let mut p = r[coords].truncate();
-                let mut weight = r[amplitude];
-                let mut sum = r[pivot];
-                for _ in 0..octaves {
-                    let band = |d| 2. * painting::tip::noise3(p + Vec3::splat(d)) - 1.;
-                    sum += weight * Vec4::new(band(0.), band(19.), band(43.), band(83.));
-                    p *= r[lacunarity].x;
-                    weight *= r[diminish].x;
-                }
-                sum
+                noise::field(
+                    r[coords].truncate(),
+                    volume,
+                    channels,
+                    octaves,
+                    r[lacunarity].x,
+                    r[diminish].x,
+                    fractal,
+                ) * r[amplitude]
+                    + r[pivot]
             }
         }
     }
@@ -446,7 +528,22 @@ impl Op {
 impl Program {
     fn shade(&self, sample: &Sample, entering: bool, registers: &mut [Vec4]) -> Hit {
         for (i, op) in self.code.iter().enumerate() {
-            let value = op.op.eval(sample, &registers[..i]);
+            let finite = |x: f32| if x.is_finite() { x } else { 0. };
+            let value = match &op.op {
+                Op::Matrix(expression, small) => {
+                    let m = expression.eval(&registers[..i]);
+                    let columns = [
+                        m.x_axis,
+                        m.y_axis,
+                        m.z_axis,
+                        if *small { Vec4::W } else { m.w_axis },
+                    ];
+                    registers[i..i + 4].copy_from_slice(&columns.map(|v| v.map(finite)));
+                    continue;
+                }
+                Op::Reserved => continue,
+                op => op.eval(sample, &registers[..i]),
+            };
             // Scalars broadcast in mixed-type operations. Unused vector lanes
             // must be zero for geometry operations such as normalize and dot.
             let value = match op.width {
@@ -456,7 +553,7 @@ impl Program {
                 _ => value,
             };
             // Singular math (e.g. divide by zero) must not poison an entire pixel.
-            registers[i] = value.map(|x| if x.is_finite() { x } else { 0. });
+            registers[i] = value.map(finite);
         }
         let s = &self.surface;
         let factor = |i: Slot| registers[i].x.clamp(0., 1.);
@@ -480,7 +577,7 @@ impl Program {
             entering,
             opacity: color(s.opacity).dot(LUMINANCE).clamp(0., 1.),
             two_sided: true,
-            occlusion: 1.,
+            occlusion: s.occlusion.map_or(1., factor),
             ior,
             dielectric_f0: color(s.specular_color) * (factor(s.specular) * f0),
             glass: factor(s.transmission),

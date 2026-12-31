@@ -220,3 +220,7 @@ Use `worker.linear(size=[640,360], samples=4, job={"output_space":"acescg"})` fo
 * **view** accepts `format:"preview"` or `"rgba32f"` and an optional `mix` matching relight. It uses the retained camera light map without tracing again.
 
 In Rust call `Frame::display_png` or `FrameLightmap::display_png` with a validated `DisplayLut` and an exposure. The Rust library accepts edges up to 129. The worker bounds the edge at 65 to keep uploads inside its line limit.
+
+## Object-specific shader inputs
+
+Each MaterialX binding in `load` and `set_materials` accepts optional `properties`. Supply a JSON object keyed by the graph's `geompropvalue` names, for example `{"finish":{"type":"color3","value":[0.2,0.4,0.6]}}`. Types include boolean, integer, float, vector2 through vector4 and color3 or color4. Colors use scene-linear Rec.709. Missing properties use graph defaults. Type errors reject the replacement and leave prior bindings intact. A float `pentimento:frame` supplies the frame node independently of seconds. See the [MaterialX coverage report](materialx-coverage.md).

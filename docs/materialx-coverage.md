@@ -1,0 +1,66 @@
+# MaterialX graph coverage
+
+Pentimento compiles connected MaterialX 1.38 and 1.39 surfaces into a bounded program evaluated at ray intersections. The worker and the Rust API use the same compiler. The MaterialX SDK is needed only to reproduce the independent document checks below.
+
+## Reproduce the checks
+
+Use a Python environment with the `MaterialX==1.39.4` package and its standard libraries. From the repository root, run the focused Rust tests, build the worker, then run the [coverage probe](../tests/agent/materialx_coverage.py). Choose a new output directory for each run.
+
+```sh
+cargo +1.99.1 test --locked --offline --profile ci -p pentimento-renderer --lib materialx
+cargo +1.99.1 build --locked --offline --profile ci -p pentimento-renderer --bin pentimento-render-agent
+python3 tests/agent/materialx_coverage.py target/ci/pentimento-render-agent \
+  --output /tmp/pentimento-materialx-check --minimum 666
+```
+
+The probe writes the XML fixtures and `results.tsv` with one row per definition, style and output port. It round-trips each fixture through the SDK, checks document validity and verifies overload resolution. It then loads the XML onto a triangle in the worker and requests a one-sample, 1×1 CPU render with finite mean RGBA. Numeric results connect to an unlit surface through a suitable adapter. Matrices connect through a determinant. Each scalar output of a multi-output node is exercised separately.
+
+The explicit form supplies the SDK definition name and declared literal defaults. Geometric defaults stay implicit and file inputs use a bound 1×1 texture. The compact form omits uniform and string controls where possible, removes the definition name when the SDK still selects the intended overload, and specifies object-to-world transforms. A definition passes a form only when every probed output passes that form.
+
+| MaterialX 1.39.4 `stdlib_defs.mtlx` result | Definitions |
+| --- | ---: |
+| Both forms passed | 663 |
+| Only compact passed | 3 |
+| Both forms rejected | 11 |
+| No output adapter | 12 |
+| Total | 689 |
+
+**666 of 677 tested definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
+
+- `transformpoint`, `transformvector` and `transformnormal` require explicit `object` or `world` spaces. The SDK's empty literal defaults are rejected.
+- The rejected definitions are the six `blur` overloads, `bump`, `heighttonormal`, both `hextiledimage` overloads and `hextilednormalmap`.
+- The probe skips three string, three filename, two displacement shader, two volume shader, one light shader and one volume material definitions. Literal filenames and string controls are exercised as inputs. There is no general string or filename graph evaluator.
+- Seven additional surface definitions from outside `stdlib_defs.mtlx` are checked separately with default ports. Standard Surface 1.0.0 and 1.0.1, OpenPBR 1.1, glTF PBR 2.0.1 and USD Preview Surface 2.6 pass. Disney Principled and generic `surface` are rejected.
+
+## Surface semantics
+
+The lit terminals lower to Pentimento's common layered BSDF. Reflectance is bounded to [0, 1]. Signed HDR emission is preserved. Opacity is scalar coverage, with colored Standard Surface opacity reduced to luminance. Unsupported controls can appear only when the compiler explicitly recognizes their literal defaults.
+
+| Terminal | Supported controls and limits |
+| --- | --- |
+| Standard Surface | Base weight and color, metalness, specular weight, color, roughness and IOR, transmission and its tint, coat weight and roughness, sheen weight, normal, emission and opacity. Isotropic surfaces only. |
+| OpenPBR | Base, metalness, isotropic specular, tinted transmission, coat including base darkening, fuzz weight via sheen, emission, geometry normal and opacity. No thin walls, dispersion, thin film or subsurface lobe. |
+| glTF PBR | Metallic and roughness, base color, specular and IOR, transmission, clearcoat, occlusion, normal, emission and opaque, mask or blend alpha. No non-default sheen, iridescence, anisotropy or volume attenuation. |
+| USD Preview Surface | Metallic workflow, diffuse color, roughness, IOR, clearcoat, occlusion, emission, opacity and threshold, signed tangent normal. No specular workflow or displacement. |
+| Unlit and numeric surface conversions | Emission, emission color and opacity. Four-channel conversions use the fourth component for coverage. A shader `dot` passes through any supported surface. A shader `mix` combines two unlit surfaces by interpolating premultiplied radiance and coverage. Lit closure mixes are rejected. |
+
+See the [surface parsers](../crates/renderer/src/materialx/graph/surfaces.rs) and [Standard Surface inputs](../crates/renderer/src/materialx/graph.rs) for the accepted port names and defaults.
+
+## Data and execution limits
+
+The [node compiler](../crates/renderer/src/materialx/nodes.rs) covers numeric arithmetic, boolean logic, integer operations, comparisons, ten-way switches, channel operations, colors, matrices, UV and geometry inputs, image sampling and procedural patterns. Integer add and subtract wrap at signed 32-bit boundaries. Matrix operations use MaterialX row-vector order. Singular inverse results and nonfinite arithmetic components become zero. Noise uses a point-sampled gradient lattice with Jenkins lookup3 and up to 16 octaves. Filtering, precision and procedural values can differ from other backends.
+
+Pass per-object geometry properties to `MaterialX::with_bindings` or add `properties` to the worker's material binding. For example, this binding fragment supplies a tint and an application frame.
+
+```json
+{
+  "properties": {
+    "paint": {"type": "color3", "value": [0.8, 0.2, 0.1]},
+    "pentimento:frame": {"type": "float", "value": 12.5}
+  }
+}
+```
+
+`geompropvalue` reads a matching property or evaluates its own default input when absent. Supported property types are `boolean`, `integer`, `float`, `vector2`, `vector3`, `vector4`, `color3` and `color4`. RGB values are linear Rec.709. Alpha and vectors are raw data. The `frame` node reads the reserved float property `pentimento:frame` and defaults to 1. The `time` node independently reads render time in seconds.
+
+Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations, custom BSDF closures, volumes and displacement. Local single-output nodegraph definitions can use typed interface bindings and literal defaults. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes and 512 registers. Each matrix occupies four registers.

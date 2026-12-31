@@ -70,31 +70,24 @@ pub(super) fn line(point: Vec4, segment: Vec4, radius: Vec4) -> Vec4 {
     }
 }
 
-// Use the same lattice as noise2d/3d. Integer lattice samples are independent
-// of interpolation, and cell coordinates never enter a texture index.
-fn cell(p: Vec3) -> Vec3 {
-    let band = |d| painting::tip::noise3(p + Vec3::splat(d));
-    Vec3::new(band(0.), band(19.), band(43.))
-}
-
-pub(super) fn worley(p: Vec3, jitter: f32, volume: bool, solid: bool) -> Vec4 {
+pub(super) fn worley(p: Vec3, jitter: f32, volume: bool, solid: bool, scalar: bool) -> Vec4 {
     let base = p.floor();
     let local = p - base;
     let mut nearest = Vec3::splat(f32::INFINITY);
     let mut value = Vec3::ZERO;
     let depth = if volume { 1 } else { 0 };
-    for z in -depth..=depth {
+    for x in -1..=1 {
         for y in -1..=1 {
-            for x in -1..=1 {
+            for z in -depth..=depth {
                 let offset = Vec3::new(x as f32, y as f32, z as f32);
-                let random = cell(base + offset);
+                let random = noise::cell_vector(base + offset, volume);
                 let mut delta = offset + 0.5 + jitter * (random - 0.5) - local;
                 if !volume {
                     delta.z = 0.;
                 }
                 let d = delta.length_squared();
                 if d < nearest.x {
-                    value = random;
+                    value = p + delta;
                     nearest = Vec3::new(d, nearest.x, nearest.y);
                 } else if d < nearest.y {
                     nearest = Vec3::new(nearest.x, d, nearest.y);
@@ -105,7 +98,11 @@ pub(super) fn worley(p: Vec3, jitter: f32, volume: bool, solid: bool) -> Vec4 {
         }
     }
     if solid {
-        value.extend(0.)
+        if scalar {
+            Vec4::splat(noise::cell(value, volume))
+        } else {
+            noise::cell_vector(value, volume).extend(0.)
+        }
     } else {
         nearest.map(f32::sqrt).extend(0.)
     }

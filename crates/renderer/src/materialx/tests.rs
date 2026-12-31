@@ -2,11 +2,11 @@ use super::*;
 use glam::Affine3A;
 use image::Rgba;
 
-fn sample(graph: &MaterialX, u: f32) -> Hit {
+pub(super) fn sample(graph: &MaterialX, u: f32) -> Hit {
     sample_in(graph, u, ColorSpace::Rec709)
 }
 
-fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) -> Hit {
+pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) -> Hit {
     let object = Geometry {
         name: "material probe".into(),
         index: 0,
@@ -715,3 +715,5 @@ fn exr_textures_unassociate_color_but_preserve_raw_channels() {
         }
     }
 }
+
+mod typed;
