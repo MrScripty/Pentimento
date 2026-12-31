@@ -806,6 +806,7 @@ mod tests {
             turntable: None,
             busy: false,
             light_patterns: true,
+            cameras: Vec::new(),
             medium: None,
         })));
         bridge.read().surface.open();

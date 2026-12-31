@@ -1,7 +1,7 @@
 //! Lights that the user places, moves and changes like objects.
 
 use super::light_pattern::{self, Slide};
-use super::{SceneLook, object_mode};
+use super::{SceneLook, commands::LONGEST_NAME, object_mode};
 use crate::{GizmoState, MainCamera, Selected};
 use bevy::light::RectLight;
 use bevy::prelude::*;
@@ -59,7 +59,8 @@ pub(super) fn validate(light: &LightSettings) -> Result<(), String> {
         && (0.0..=10.0).contains(&light.radius)
         && (1.0..=160.0).contains(&light.cone)
         && light.size.iter().all(|v| (0.01..=100.0).contains(v));
-    valid
+    let grouped = |name: &String| !name.trim().is_empty() && name.len() <= LONGEST_NAME;
+    (valid && light.group.as_ref().is_none_or(grouped))
         .then_some(())
         .ok_or("These light values are not possible.".to_owned())?;
     light_pattern::validate(light)

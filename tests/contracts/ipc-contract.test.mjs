@@ -115,6 +115,10 @@ function assertBevyToUiMessage(message) {
       assert.equal(light.light.pattern.kind, 'Caustics');
       for (const field of ['size', 'strength', 'sharpness', 'turn', 'drift']) assert.equal(typeof light.light.pattern[field], 'number');
       assert.equal(light.light.pattern.repeat, false);
+      assert.equal(light.light.group, 'Rims');
+      const [saved] = message.data.cameras;
+      assertTuple(saved.target, 3, 'saved camera target');
+      for (const field of ['id', 'yaw', 'pitch', 'distance', 'field_of_view', 'aperture']) assert.equal(typeof saved[field], 'number');
       assertMedium(message.data.medium, 'ClearWater');
       assert.equal(message.data.surroundings.kind, 'Sky');
       assert.equal(message.data.view.tone, 'Aces');
@@ -162,10 +166,13 @@ function assertBevyToUiMessage(message) {
       return;
     case 'RenderPageChanged':
       assertTracedView(message.data.view);
-      assert.match(message.data.tool, /^(Select|Region|Focus)$/);
+      assert.match(message.data.tool, /^(Select|Region|Focus|Aim|Highlight)$/);
       assert.match(message.data.progress.phase, /^(Idle|Preparing|Tracing|Paused|Done|Failed)$/);
       assertTuple(message.data.progress.size, 2, 'RenderPageChanged.progress.size');
       assert.deepEqual(message.data.devices, ['Cpu', 'Gpu']);
+      assert.deepEqual(message.data.solo, { lights: [1], surroundings: false });
+      assert.deepEqual(message.data.snapshots, [{ id: 2, name: 'Snapshot 2', size: [1280, 720], samples: 64 }]);
+      assert.deepEqual(message.data.comparison, { snapshot: 2, divider: 0.5 });
       return;
     case 'MeshEditModeChanged':
       assert.equal(typeof message.data.active, 'boolean');
@@ -309,9 +316,16 @@ function assertUiToBevyMessage(message) {
       if (message.data.Export) for (const flag of ['selected_only', 'replace', 'own_geometry']) assert.equal(typeof message.data.Export[flag], 'boolean');
       return;
     case 'RenderPage':
-      if (message.data === 'GetState' || message.data === 'Restart') return;
+      if (['GetState', 'Restart', 'TakeSnapshot'].includes(message.data)) return;
       if (message.data.SetView) { assertTracedView(message.data.SetView); return; }
-      assert.deepEqual(message.data, { SetTool: 'Region' });
+      assert.deepEqual(message.data, {
+        SetTool: { SetTool: 'Region' },
+        SetSolo: { SetSolo: { lights: [1], surroundings: false } },
+        RenameSnapshot: { RenameSnapshot: { id: 2, name: 'Warm' } },
+        RemoveSnapshot: { RemoveSnapshot: { id: 2 } },
+        RestoreSnapshot: { RestoreSnapshot: { id: 2 } },
+        Compare: { Compare: { snapshot: 2, divider: 0.5 } },
+      }[Object.keys(message.data)[0]]);
       return;
     case 'PaintedHeight':
       if (message.data === 'GetState') return;
@@ -345,14 +359,17 @@ function assertUiToBevyMessage(message) {
       return;
     }
     case 'LookCommand':
-      if (message.data === 'GetState') return;
-      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetRender|SetBounce|AdjustBounce|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
+      if (message.data === 'GetState' || message.data === 'SaveCamera') return;
+      assert.match(Object.keys(message.data)[0], /^(SwitchLights|GroupLights|UseCamera|UpdateCamera|RenameCamera|RemoveCamera|AddLight|SetLight|SetSurroundings|SetView|SetRender|SetBounce|AdjustBounce|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
       if (message.data.SetSurface) {
         const { graph, edit } = message.data.SetSurface;
         assert.equal(message.data.SetSurface.owner, '4294967331');
         assert.equal(typeof edit, 'number');
         assert.ok(graph === null || graph.nodes.length === 2);
       }
+      if (message.data.SwitchLights) assert.deepEqual(message.data.SwitchLights, { ids: [1, 2], enabled: false });
+      if (message.data.GroupLights) assert.deepEqual(message.data.GroupLights, { ids: [1, 2], group: 'Rims' });
+      if (message.data.RenameCamera) assert.deepEqual(message.data.RenameCamera, { id: 3, name: 'Close' });
       if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
       if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
       if (message.data.SetMedium) assertMedium(message.data.SetMedium, 'Mist');

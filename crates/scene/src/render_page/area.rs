@@ -1,10 +1,9 @@
 //! Which part of the window is traced.
 use super::RenderPage;
-use crate::picking::clicks::SceneClick;
-use crate::{EditModeState, FrontendInputBlockState, FrontendScenePointerInput};
+use super::drag::{Drag, Step};
 use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, WindowEvent};
-use pentimento_ipc::{EditMode, LayoutRegion, RenderTool};
+use bevy::window::PrimaryWindow;
+use pentimento_ipc::{LayoutRegion, RenderTool};
 
 /// Shorter drags in pixels are clicks, which take the region away.
 const SHORTEST: f32 = 6.0;
@@ -77,66 +76,26 @@ fn region(from: Vec2, to: Vec2, window: Vec2) -> [f32; 4] {
 /// Drag the traced region with the left button. A click traces the whole view again, and
 /// Escape gives the drag up.
 pub(super) fn drag_region(
-    mut raw: MessageReader<WindowEvent>,
-    admitted: Option<Res<FrontendScenePointerInput>>,
-    blocks: Option<Res<FrontendInputBlockState>>,
-    keys: Option<Res<ButtonInput<KeyCode>>>,
-    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
-    mode: Res<EditModeState>,
-    mut clicks: ResMut<Messages<SceneClick>>,
+    drag: Res<Drag>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut page: ResMut<RenderPage>,
-    mut from: Local<Option<Vec2>>,
-    mut cursor: Local<Option<Vec2>>,
 ) {
-    if mode.mode != EditMode::Render || page.tool != RenderTool::Region {
-        raw.clear();
-        *from = None;
+    let Ok(window) = windows.single() else { return };
+    if page.tool != RenderTool::Region || drag.steps.is_empty() {
         return;
     }
-    clicks.clear();
-    let Ok((id, window)) = windows.single() else {
-        return;
-    };
     let size = window.size();
-    let escaped = keys.is_some_and(|keys| keys.just_pressed(KeyCode::Escape));
-    if escaped && from.take().is_some() {
-        page.dragged = None;
-    }
-    let events: Vec<WindowEvent> = match admitted.as_deref() {
-        Some(frame) => {
-            raw.clear();
-            frame.events(id).unwrap_or_default().to_vec()
-        }
-        None if from.is_none() && blocks.is_some_and(|b| b.blocks_pointer()) => {
-            raw.clear();
-            return;
-        }
-        None => raw.read().cloned().collect(),
-    };
-    if cursor.is_none() {
-        *cursor = window.cursor_position();
-    }
-    for event in events {
-        match event {
-            WindowEvent::CursorMoved(moved) if moved.window == id => {
-                *cursor = Some(moved.position);
-                if let Some(from) = *from {
-                    page.dragged = Some(region(from, moved.position, size));
-                }
+    for step in &drag.steps {
+        match *step {
+            Step::Began(_) => {}
+            Step::Moved { from, to } => page.dragged = Some(region(from, to, size)),
+            Step::Ended { from, to } => {
+                page.dragged = None;
+                let drawn = (to - from).abs();
+                page.view.region =
+                    (drawn.min_element() >= SHORTEST).then(|| region(from, to, size));
             }
-            WindowEvent::MouseButtonInput(button)
-                if button.window == id && button.button == MouseButton::Left =>
-            {
-                if button.state.is_pressed() {
-                    *from = cursor.or(window.cursor_position());
-                } else if let (Some(start), Some(end)) = (from.take(), *cursor) {
-                    page.dragged = None;
-                    let drawn = (end - start).abs();
-                    page.view.region =
-                        (drawn.min_element() >= SHORTEST).then(|| region(start, end, size));
-                }
-            }
-            _ => {}
+            Step::GivenUp => page.dragged = None,
         }
     }
 }

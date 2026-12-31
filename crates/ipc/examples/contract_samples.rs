@@ -1,6 +1,6 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AnimationEdit,
-    AnimationTarget, AppSettings, BevyToUi, BlendMode, BrushPreview, ColorSampleSource,
+    AnimationTarget, AppSettings, BevyToUi, BlendMode, BrushPreview, ColorSampleSource, Comparison,
     DiffusionRequest, EditMode, ExtrudeAlong, FileChoice, FileUse, GizmoCommand, GizmoMode,
     Interpolation, KeyboardEvent, LayerInfo, LightKind, LightPattern, LightPatternKind,
     LightSettings, LightingSettings, LookCommand, LookState, Medium, MediumKind, MeshEditCommand,
@@ -9,14 +9,15 @@ use pentimento_ipc::{
     PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
     PaintTargetState, PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings,
     PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, RenderPageCommand,
-    RenderPageState, RenderTool, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand,
-    SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff,
-    SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels,
-    SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage,
-    SculptRebuild, SculptShading, SculptTool, SelectedMaterial, SurfaceMaskSettings, SurfaceState,
-    Surroundings, TimelineAction, TimelineBone, TimelineClip, TimelineShape, TimelineState,
-    TimelineTrack, TraceDevice, TracedView, Transform3D, Turntable, UiToBevy, UvLayerBlendMode,
-    UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    RenderPageState, RenderTool, SavedCamera, SceneInfo, SceneLightInfo, SceneObject,
+    SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
+    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
+    SculptLevels, SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo,
+    SculptPreviewStage, SculptRebuild, SculptShading, SculptTool, SelectedMaterial, SnapshotInfo,
+    Solo, SurfaceMaskSettings, SurfaceState, Surroundings, TimelineAction, TimelineBone,
+    TimelineClip, TimelineShape, TimelineState, TimelineTrack, TraceDevice, TracedView,
+    Transform3D, Turntable, UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState,
+    UvReceiverInfo, ViewSettings,
 };
 use serde::Serialize;
 
@@ -59,6 +60,16 @@ fn surface_graph() -> serde_json::Value {
         "links": [{ "from": 2, "output": "surface", "to": 1, "input": "surface" }],
     })
 }
+fn solo() -> Solo {
+    Solo {
+        lights: vec![1],
+        surroundings: false,
+    }
+}
+const COMPARISON: Comparison = Comparison {
+    snapshot: 2,
+    divider: 0.5,
+};
 fn look_state() -> LookState {
     LookState {
         lights: vec![SceneLightInfo {
@@ -70,6 +81,7 @@ fn look_state() -> LookState {
                     LightPatternKind::Caustics,
                     LightKind::Spot,
                 )),
+                group: Some("Rims".into()),
                 ..LightSettings::new(LightKind::Spot)
             },
             picture: Some("leaves.png".into()),
@@ -103,6 +115,18 @@ fn look_state() -> LookState {
         busy: false,
         light_patterns: true,
         medium: Some(Medium::new(MediumKind::ClearWater)),
+        cameras: vec![SavedCamera {
+            id: 3,
+            name: "Close".into(),
+            target: [0.0, 1.0, 0.0],
+            yaw: 0.5,
+            pitch: 0.2,
+            distance: 4.0,
+            field_of_view: 30.0,
+            depth_of_field: true,
+            focus: None,
+            aperture: 2.8,
+        }],
     }
 }
 
@@ -201,6 +225,14 @@ fn main() {
             BevyToUi::RenderPageChanged(Box::new(RenderPageState {
                 view: traced_view(),
                 devices: vec![TraceDevice::Cpu, TraceDevice::Gpu],
+                solo: Some(solo()),
+                snapshots: vec![SnapshotInfo {
+                    id: 2,
+                    name: "Snapshot 2".into(),
+                    size: [1280, 720],
+                    samples: 64,
+                }],
+                comparison: Some(COMPARISON),
                 ..Default::default()
             })),
             BevyToUi::MeshEditModeChanged {
@@ -764,6 +796,31 @@ fn main() {
             UiToBevy::RenderPage(RenderPageCommand::SetView(traced_view())),
             UiToBevy::RenderPage(RenderPageCommand::SetTool(RenderTool::Region)),
             UiToBevy::RenderPage(RenderPageCommand::Restart),
+            UiToBevy::RenderPage(RenderPageCommand::SetSolo(Some(solo()))),
+            UiToBevy::RenderPage(RenderPageCommand::TakeSnapshot),
+            UiToBevy::RenderPage(RenderPageCommand::RenameSnapshot {
+                id: 2,
+                name: "Warm".into(),
+            }),
+            UiToBevy::RenderPage(RenderPageCommand::RemoveSnapshot { id: 2 }),
+            UiToBevy::RenderPage(RenderPageCommand::RestoreSnapshot { id: 2 }),
+            UiToBevy::RenderPage(RenderPageCommand::Compare(Some(COMPARISON))),
+            UiToBevy::LookCommand(LookCommand::SwitchLights {
+                ids: vec![1, 2],
+                enabled: false,
+            }),
+            UiToBevy::LookCommand(LookCommand::GroupLights {
+                ids: vec![1, 2],
+                group: Some("Rims".into()),
+            }),
+            UiToBevy::LookCommand(LookCommand::SaveCamera),
+            UiToBevy::LookCommand(LookCommand::UseCamera { id: 3 }),
+            UiToBevy::LookCommand(LookCommand::UpdateCamera { id: 3 }),
+            UiToBevy::LookCommand(LookCommand::RenameCamera {
+                id: 3,
+                name: "Close".into(),
+            }),
+            UiToBevy::LookCommand(LookCommand::RemoveCamera { id: 3 }),
             UiToBevy::LookCommand(LookCommand::GetState),
             UiToBevy::LookCommand(LookCommand::AddLight {
                 kind: LightKind::Area,

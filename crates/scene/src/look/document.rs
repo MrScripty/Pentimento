@@ -28,6 +28,8 @@ pub(crate) struct LookDocument {
     bounce: Option<pentimento_ipc::BounceSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     medium: Option<Medium>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cameras: Vec<pentimento_ipc::SavedCamera>,
 }
 
 /// A panorama is large, so saving shares it with the scene.
@@ -133,6 +135,7 @@ impl LookDocument {
                 return Err("The project's surroundings are missing.".into());
             }
         }
+        super::cameras::validate(&self.cameras)?;
         if let Some(settings) = &self.bounce {
             settings.validate()?;
         }
@@ -176,6 +179,7 @@ pub(crate) fn capture(world: &mut World) -> Option<LookDocument> {
         panorama: look.panorama,
         view: Some(look.view).filter(|v| *v != ViewSettings::default()),
         medium: look.medium,
+        cameras: look.cameras,
         bounce: Some(look.bounce).filter(|s| *s != pentimento_ipc::BounceSettings::default()),
         render: Some(look.render).filter(|s| *s != pentimento_ipc::RenderProfile::default()),
     };
@@ -210,6 +214,7 @@ pub(crate) fn install(world: &mut World, document: Option<LookDocument>) {
         panorama: document.panorama,
         view: document.view.unwrap_or_default(),
         medium: document.medium,
+        cameras: document.cameras,
         render: document.render.unwrap_or_default(),
         bounce: document.bounce.unwrap_or_default(),
         ..default()

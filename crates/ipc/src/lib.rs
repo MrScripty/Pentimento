@@ -49,13 +49,13 @@ pub use commands::{
     RenderProfile, Renderer, SceneLightInfo, SceneObjectCommand, SelectedMaterial, SurfaceState,
     Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,
 };
+pub use commands::{
+    Comparison, RenderPageCommand, RenderPageState, RenderTool, SavedCamera, SnapshotInfo, Solo,
+    TraceDevice, TracePhase, TraceProgress, TracedView,
+};
 pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{
     PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
-};
-pub use commands::{
-    RenderPageCommand, RenderPageState, RenderTool, TraceDevice, TracePhase, TraceProgress,
-    TracedView,
 };
 
 // Input types

@@ -88,6 +88,11 @@ impl Lighting {
         })
     }
 
+    /// Leave out all lights but some. Objects that glow stay.
+    pub(crate) fn only(&mut self, solo: &pentimento_ipc::Solo) {
+        self.lights.only(solo);
+    }
+
     /// Unlit drawings and weighted glow follow the exposure of the camera.
     pub(crate) fn prepare(
         self,
@@ -181,6 +186,12 @@ impl Snapshot {
             render::ColorSpace::AcesCg,
         )
         .map(OfflineRender)
+    }
+
+    /// See [`Lighting::only`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn only(&mut self, solo: &pentimento_ipc::Solo) {
+        self.light.only(solo);
     }
 
     /// Prepare the scene once for many pictures of it.

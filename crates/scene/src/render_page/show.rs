@@ -45,6 +45,17 @@ pub(super) struct Picture {
     handles: Handle<Image>,
     /// Left, top, right and bottom, as shares of the view.
     pub place: [f32; 4],
+    snapshot: Option<Shared>,
+    /// A snapshot holds the image, so the next picture needs another one.
+    kept: bool,
+}
+
+/// A snapshot beside the picture.
+#[derive(Clone, PartialEq)]
+struct Shared {
+    image: Handle<Image>,
+    place: [f32; 4],
+    divider: f32,
 }
 
 #[derive(Component)]
@@ -139,8 +150,13 @@ pub(super) fn show(world: &mut World, size: [u32; 2], rgba: Vec<u8>, place: [f32
     if let Some(mut picture) = shown {
         // The asset is replaced as a whole. The renderer keeps no copy of it here.
         let mut images = world.resource_mut::<Assets<Image>>();
-        let _ = images.insert(picture.image.id(), image);
-        if picture.place != place {
+        let kept = std::mem::take(&mut picture.kept);
+        if kept {
+            picture.image = images.add(image);
+        } else {
+            let _ = images.insert(picture.image.id(), image);
+        }
+        if kept || picture.place != place {
             picture.place = place;
             world.resource_mut::<Shown>().0 = Some(picture);
         }
@@ -154,6 +170,8 @@ pub(super) fn show(world: &mut World, size: [u32; 2], rgba: Vec<u8>, place: [f32
         image: images.add(image),
         handles: images.add(handles_target(window)),
         place,
+        snapshot: None,
+        kept: false,
     };
     world.spawn((
         Camera3d::default(),
@@ -172,13 +190,38 @@ pub(super) fn show(world: &mut World, size: [u32; 2], rgba: Vec<u8>, place: [f32
     world.resource_mut::<Shown>().0 = Some(picture);
 }
 
+/// Keep the picture on the screen for comparisons, with its place in the view.
+pub(super) fn keep(world: &mut World) -> Option<(Handle<Image>, [f32; 4])> {
+    let mut shown = world.resource_mut::<Shown>();
+    let picture = shown.0.as_mut()?;
+    picture.kept = true;
+    Some((picture.image.clone(), picture.place))
+}
+
+/// Show a kept picture at the left of the divider.
+pub(super) fn compare(world: &mut World, with: Option<(&Handle<Image>, [f32; 4], f32)>) {
+    let next = with.map(|(image, place, divider)| Shared {
+        image: image.clone(),
+        place,
+        divider,
+    });
+    let mut shown = world.resource_mut::<Shown>();
+    if shown.0.as_ref().is_some_and(|p| p.snapshot != next)
+        && let Some(picture) = &mut shown.0
+    {
+        picture.snapshot = next;
+    }
+}
+
 /// Go back to the view that objects are modeled in.
 pub(super) fn hide(world: &mut World) {
     let Some(picture) = world.resource_mut::<Shown>().0.take() else {
         return;
     };
     let mut images = world.resource_mut::<Assets<Image>>();
-    images.remove(&picture.image);
+    if !picture.kept {
+        images.remove(&picture.image);
+    }
     images.remove(&picture.handles);
     let mut cameras = world.query_filtered::<Entity, With<HandlesCamera>>();
     for camera in cameras.iter(world).collect::<Vec<_>>() {
@@ -236,11 +279,12 @@ impl FromWorld for Pipeline {
         let entries = BindGroupLayoutEntries::sequential(
             ShaderStages::FRAGMENT,
             (
-                uniform_buffer::<Vec4>(false),
+                uniform_buffer::<[Vec4; 3]>(false),
                 color(),
                 color(),
                 color(),
                 sampler(SamplerBindingType::Filtering),
+                color(),
             ),
         );
         let smooth = SamplerDescriptor {
@@ -249,7 +293,7 @@ impl FromWorld for Pipeline {
             ..default()
         };
         Self {
-            layout: BindGroupLayoutDescriptor::new("traced picture", &entries.to_vec()),
+            layout: BindGroupLayoutDescriptor::new("traced picture", &entries),
             sampler: world.resource::<RenderDevice>().create_sampler(&smooth),
             shader: world.load_asset("embedded://pentimento_scene/render_page/shaders/traced.wesl"),
             vertex: world.resource::<FullscreenShader>().to_vertex_state(),
@@ -328,7 +372,19 @@ fn draw(
     let Some(program) = ready.and_then(|p| cache.get_render_pipeline(p.1)) else {
         return;
     };
-    let place: Vec<u8> = picture.place.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    // A snapshot that is not on the graphics card yet is left out for a frame.
+    let kept = picture.snapshot.as_ref();
+    let kept = kept.and_then(|s| Some((images.get(&s.image)?, s)));
+    let (snapshot, beside, divider) = match kept {
+        Some((image, s)) => (image, s.place, s.divider),
+        None => (traced, picture.place, 0.0),
+    };
+    let numbers = [picture.place, beside, [divider; 4]];
+    let place: Vec<u8> = numbers
+        .as_flattened()
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .collect();
     let place = device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("traced picture place"),
         contents: &place,
@@ -344,6 +400,7 @@ fn draw(
             &traced.texture_view,
             &handles.texture_view,
             &pipeline.sampler,
+            &snapshot.texture_view,
         )),
     );
     let mut pass = context

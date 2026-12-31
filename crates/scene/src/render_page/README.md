@@ -9,7 +9,10 @@ The Render page: a path traced view of the scene that follows edits, and its too
 | `mod.rs` | State of the page, its commands, and what the worker has to be told. |
 | `worker.rs` | The thread that traces: from coarse to fine, sample by sample, paused or given up. |
 | `show.rs` | Lays the picture over the modeling view, with handles on top. |
+| `drag.rs` | Drags in the scene that belong to a tool instead of objects. |
 | `area.rs` | The part of the window that is traced, and dragging it. |
+| `lamps.rs` | Turns the selected light to the pointer, or places it by its highlight. |
+| `snapshots.rs` | Pictures that were kept with their lights and look, and comparing them. |
 | `shaders/` | The pass that puts view, picture and handles together. |
 
 ## Problem

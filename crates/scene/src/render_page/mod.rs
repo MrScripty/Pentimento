@@ -5,7 +5,10 @@
 //! never waits for it. This module decides what the worker has to know: another scene when
 //! objects changed, other light, or only another view.
 mod area;
+mod drag;
+mod lamps;
 mod show;
+mod snapshots;
 mod worker;
 
 use crate::export::tracer::{Lighting, Snapshot, live_camera};
@@ -17,10 +20,11 @@ use crate::{EditModeState, OutboundUiMessages};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use pentimento_ipc::{
-    BevyToUi, EditMode, RenderPageCommand, RenderPageState, RenderTool, TraceDevice, TracePhase,
-    TraceProgress, TracedView,
+    BevyToUi, Comparison, EditMode, RenderPageCommand, RenderPageState, RenderTool, Solo,
+    TraceDevice, TracePhase, TraceProgress, TracedView,
 };
 use pentimento_renderer as render;
+pub(crate) use snapshots::forget;
 use std::time::{Duration, Instant};
 use worker::{Shot, Worker};
 
@@ -42,6 +46,10 @@ pub(crate) struct RenderPage {
     progress: TraceProgress,
     stale: Stale,
     live: Option<Live>,
+    solo: Option<Solo>,
+    snapshots: Vec<snapshots::Kept>,
+    last_snapshot: u32,
+    comparison: Option<Comparison>,
 }
 
 /// What the worker does not know yet.
@@ -54,6 +62,8 @@ struct Stale {
 /// The traced view while the page is open.
 struct Live {
     worker: Worker,
+    /// Whether the scene was copied without its ground, for a transparent background.
+    transparent: bool,
     /// The scene must not be copied before.
     not_before: Instant,
     sent: Option<Shot>,
@@ -66,7 +76,10 @@ struct Live {
 impl RenderPage {
     /// Whether a drag in the scene belongs to the tool instead of objects and handles.
     pub fn takes_drags(&self) -> bool {
-        self.tool == RenderTool::Region
+        matches!(
+            self.tool,
+            RenderTool::Region | RenderTool::Aim | RenderTool::Highlight
+        )
     }
 }
 
@@ -75,11 +88,13 @@ pub(crate) struct RenderPagePlugin;
 impl Plugin for RenderPagePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RenderPage>()
+            .init_resource::<drag::Drag>()
             .add_plugins(show::ShowPlugin)
             .add_systems(
                 Update,
                 (
-                    area::drag_region
+                    (drag::read, (area::drag_region, lamps::place))
+                        .chain()
                         .after(crate::picking::clicks::resolve)
                         .before(crate::selection::handle_click_selection),
                     observe.run_if(|page: Res<RenderPage>| page.live.is_some()),
@@ -94,34 +109,34 @@ pub(crate) fn dispatch(world: &mut World, command: &RenderPageCommand) {
     if !world.contains_resource::<RenderPage>() {
         return;
     }
+    if let Err(message) = follow_command(world, command) {
+        // The interface may show what was refused, so it is told the state again.
+        world.resource_mut::<RenderPage>().last = None;
+        tell(world, message);
+    }
+}
+
+fn follow_command(world: &mut World, command: &RenderPageCommand) -> Result<(), String> {
+    let mut page = world.resource_mut::<RenderPage>();
+    let page = &mut *page;
     match command {
-        RenderPageCommand::GetState => {
-            let mut page = world.resource_mut::<RenderPage>();
-            (page.wanted, page.last) = (true, None);
-        }
+        RenderPageCommand::GetState => (page.wanted, page.last) = (true, None),
         RenderPageCommand::SetView(next) => {
-            if let Err(message) = next.validate() {
-                world.resource_mut::<RenderPage>().last = None;
-                return tell(world, message);
-            }
-            let next = *next;
-            let mut page = world.resource_mut::<RenderPage>();
+            next.validate()?;
             if page.view.paused != next.paused
                 && let Some(live) = &page.live
             {
                 live.worker.pause(next.paused);
             }
-            page.view = next;
+            page.view = *next;
         }
         RenderPageCommand::SetTool(tool) => {
-            let mut page = world.resource_mut::<RenderPage>();
             (page.tool, page.dragged) = (*tool, None);
             if let Some(mut look) = world.get_resource_mut::<SceneLook>() {
                 look.picking_focus = *tool == RenderTool::Focus;
             }
         }
         RenderPageCommand::Restart => {
-            let mut page = world.resource_mut::<RenderPage>();
             page.stale = Stale {
                 objects: true,
                 light: true,
@@ -130,7 +145,19 @@ pub(crate) fn dispatch(world: &mut World, command: &RenderPageCommand) {
                 (live.sent, live.not_before) = (None, Instant::now());
             }
         }
+        RenderPageCommand::SetSolo(solo) => {
+            if page.solo != *solo {
+                page.solo.clone_from(solo);
+                page.stale.light = true;
+            }
+        }
+        RenderPageCommand::TakeSnapshot => snapshots::take(world)?,
+        RenderPageCommand::RenameSnapshot { id, name } => snapshots::rename(page, *id, name)?,
+        RenderPageCommand::RemoveSnapshot { id } => snapshots::remove(page, *id)?,
+        RenderPageCommand::RestoreSnapshot { id } => snapshots::restore(world, *id)?,
+        RenderPageCommand::Compare(with) => snapshots::compare(page, *with)?,
     }
+    Ok(())
 }
 
 fn tell(world: &mut World, message: String) {
@@ -202,6 +229,7 @@ fn trace(world: &mut World) {
         if page.live.take().is_some() {
             page.progress = TraceProgress::default();
             (page.tool, page.dragged) = (RenderTool::Select, None);
+            (page.solo, page.comparison) = (None, None);
             show::hide(world);
         }
         return;
@@ -232,6 +260,7 @@ fn follow(world: &mut World, page: &mut RenderPage) {
             Ok(worker) => {
                 page.live = Some(Live {
                     worker,
+                    transparent: false,
                     not_before: Instant::now(),
                     sent: None,
                     outdated: None,
@@ -245,8 +274,12 @@ fn follow(world: &mut World, page: &mut RenderPage) {
             }
         }
     }
-    let stale = page.stale;
     let Some(live) = &mut page.live else { return };
+    let transparent = world.resource::<SceneLook>().render.transparent;
+    if transparent != live.transparent {
+        page.stale.objects = true;
+    }
+    let stale = page.stale;
     if live.sent.is_none() {
         live.worker.pause(page.view.paused);
     }
@@ -254,9 +287,13 @@ fn follow(world: &mut World, page: &mut RenderPage) {
         let begun = Instant::now();
         let profile = world.resource::<SceneLook>().render;
         match Snapshot::with_profile(world, profile) {
-            Ok(scene) => {
+            Ok(mut scene) => {
+                if let Some(solo) = &page.solo {
+                    scene.only(solo);
+                }
                 live.worker.scene(scene);
                 page.stale = Stale::default();
+                live.transparent = transparent;
                 live.not_before = Instant::now() + begun.elapsed() * COPYING;
             }
             Err(message) => {
@@ -284,7 +321,12 @@ fn follow(world: &mut World, page: &mut RenderPage) {
     let other_light = live.sent.as_ref().map(exposed) != Some(exposed(&shot));
     if (page.stale.light || other_light) && !page.stale.objects {
         match Lighting::capture(world) {
-            Ok(light) => live.worker.light(light, shot.settings.clone()),
+            Ok(mut light) => {
+                if let Some(solo) = &page.solo {
+                    light.only(solo);
+                }
+                live.worker.light(light, shot.settings.clone());
+            }
             Err(message) => return tell(world, message),
         }
         page.stale.light = false;
@@ -312,6 +354,7 @@ fn follow(world: &mut World, page: &mut RenderPage) {
         show::hide(world);
         live.outdated = None;
     }
+    snapshots::show(world, page);
 }
 
 /// What to trace now. It has the number of the last view if it is the same.
@@ -380,6 +423,9 @@ fn publish(
         progress: page.progress.clone(),
         dragged: page.dragged,
         devices: devices(),
+        solo: page.solo.clone(),
+        snapshots: page.snapshots.iter().map(|s| s.info.clone()).collect(),
+        comparison: page.comparison,
     };
     if page.last.as_ref() != Some(&now) {
         page.last = Some(now.clone());

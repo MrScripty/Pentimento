@@ -56,7 +56,8 @@ fn a_region_is_dragged_and_a_click_takes_it_away() {
             mode: EditMode::Render,
             ..Default::default()
         })
-        .add_systems(Update, area::drag_region);
+        .init_resource::<drag::Drag>()
+        .add_systems(Update, (drag::read, area::drag_region).chain());
     let resolution = WindowResolution::new(400, 200);
     let window = app
         .world_mut()
@@ -96,4 +97,59 @@ fn a_region_is_dragged_and_a_click_takes_it_away() {
     assert_eq!(send(vec![button(ButtonState::Released)]), (None, region));
     let click = vec![button(ButtonState::Pressed), button(ButtonState::Released)];
     assert_eq!(send(click), (None, None));
+}
+
+#[test]
+fn snapshots_need_a_picture_and_comparisons_a_snapshot() {
+    let mut world = world();
+    let compare =
+        |snapshot, divider| RenderPageCommand::Compare(Some(Comparison { snapshot, divider }));
+    world.init_resource::<show::Shown>();
+    for command in [
+        RenderPageCommand::TakeSnapshot,
+        RenderPageCommand::RestoreSnapshot { id: 1 },
+        RenderPageCommand::RemoveSnapshot { id: 1 },
+        compare(1, 0.5),
+    ] {
+        dispatch(&mut world, &command);
+        let told = world.resource_mut::<OutboundUiMessages>().drain();
+        assert!(matches!(told[..], [BevyToUi::Error { .. }]), "{command:?}");
+    }
+    let page = world.resource::<RenderPage>();
+    assert!(page.snapshots.is_empty() && page.comparison.is_none());
+}
+
+#[test]
+fn a_kept_picture_stays_while_the_view_goes_on() {
+    let mut world = world();
+    world.init_resource::<show::Shown>();
+    world.init_resource::<Assets<Image>>();
+    world.init_resource::<SceneLook>();
+    world.spawn((Window::default(), PrimaryWindow));
+    let whole = [0., 0., 1., 1.];
+    show::show(&mut world, [1, 1], vec![1; 4], whole);
+    let mut page = world.resource_mut::<RenderPage>();
+    page.progress.phase = TracePhase::Tracing;
+    dispatch(&mut world, &RenderPageCommand::TakeSnapshot);
+    assert!(
+        world
+            .resource_mut::<OutboundUiMessages>()
+            .drain()
+            .is_empty()
+    );
+    show::show(&mut world, [1, 1], vec![2; 4], whole);
+    show::show(&mut world, [1, 1], vec![3; 4], whole);
+    let data = |world: &World, image: &Handle<Image>| {
+        let images = world.resource::<Assets<Image>>();
+        images.get(image).and_then(|i| i.data.clone())
+    };
+    let page = world.resource::<RenderPage>();
+    let kept = page.snapshots[0].image.clone();
+    let shown = world.resource::<show::Shown>().0.clone().unwrap().image;
+    assert_eq!(data(&world, &kept), Some(vec![1; 4]));
+    assert_eq!(data(&world, &shown), Some(vec![3; 4]));
+    show::hide(&mut world);
+    assert!(data(&world, &kept).is_some() && data(&world, &shown).is_none());
+    forget(&mut world);
+    assert!(world.resource::<RenderPage>().snapshots.is_empty());
 }

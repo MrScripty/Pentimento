@@ -128,7 +128,7 @@ export type UiToBevy =
 
 // The traced view of the Render page
 export type TraceDevice = 'Cpu' | 'Gpu';
-export type RenderTool = 'Select' | 'Region' | 'Focus';
+export type RenderTool = 'Select' | 'Region' | 'Focus' | 'Aim' | 'Highlight';
 export type Region = [number, number, number, number];
 export interface TracedView {
     traced: boolean;
@@ -151,8 +151,25 @@ export interface RenderPageState {
     };
     dragged: Region | null;
     devices: TraceDevice[];
+    solo: Solo | null;
+    snapshots: { id: number; name: string; size: [number, number]; samples: number }[];
+    comparison: Comparison | null;
 }
-export type RenderPageCommand = 'GetState' | 'Restart' | { SetView: TracedView } | { SetTool: RenderTool };
+/** Shows some lights alone, in the traced view only. */
+export interface Solo { lights: number[]; surroundings: boolean }
+/** A snapshot at the left of the divider, a share of the width of the window. */
+export interface Comparison { snapshot: number; divider: number }
+export type RenderPageCommand =
+    | 'GetState'
+    | 'Restart'
+    | 'TakeSnapshot'
+    | { SetView: TracedView }
+    | { SetTool: RenderTool }
+    | { SetSolo: Solo | null }
+    | { RenameSnapshot: { id: number; name: string } }
+    | { RemoveSnapshot: { id: number } }
+    | { RestoreSnapshot: { id: number } }
+    | { Compare: Comparison | null };
 
 // Renderer-authoritative depth view capability and state.
 export interface DepthViewState {
@@ -219,6 +236,8 @@ export interface LightSettings {
     shadows: boolean;
     /** What a spot or directional light shines through. */
     pattern?: LightPattern | null;
+    /** Lights of a group are switched together. */
+    group?: string | null;
 }
 /** What the settings of a medium started from. */
 export type MediumKind = 'ClearWater' | 'MurkyWater' | 'Mist' | 'Dust';
@@ -321,7 +340,27 @@ export type LookCommand =
     | { ShowSurface: { shown: boolean } }
     | { LoadLightPicture: { id: number; path: string } }
     | { SetMedium: Medium | null }
-    | { StartMedium: MediumKind };
+    | { StartMedium: MediumKind }
+    | { SwitchLights: { ids: number[]; enabled: boolean } }
+    | { GroupLights: { ids: number[]; group: string | null } }
+    | 'SaveCamera'
+    | { UseCamera: { id: number } }
+    | { UpdateCamera: { id: number } }
+    | { RenameCamera: { id: number; name: string } }
+    | { RemoveCamera: { id: number } };
+/** A view that the project keeps. Angles are in radians, the field of view in degrees. */
+export interface SavedCamera {
+    id: number;
+    name: string;
+    target: [number, number, number];
+    yaw: number;
+    pitch: number;
+    distance: number;
+    field_of_view: number;
+    depth_of_field: boolean;
+    focus?: number | null;
+    aperture: number;
+}
 export interface SelectedMaterial {
     /** Session handle for editing the selected object across name changes. */
     owner?: string;
@@ -355,6 +394,7 @@ export interface LookState {
     light_patterns: boolean;
     /** Water or air between the camera and the objects. */
     medium: Medium | null;
+    cameras: SavedCamera[];
 }
 
 // Scene types

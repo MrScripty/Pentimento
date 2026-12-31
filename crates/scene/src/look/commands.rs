@@ -3,7 +3,7 @@
 use super::history::{self, Change, SceneHistory, Subject};
 use super::light_pattern::{self, Slide};
 use super::medium;
-use super::{Ground, LookSettings, SceneLight, SceneLook, lights, tell};
+use super::{Ground, LookSettings, SceneLight, SceneLook, cameras, lights, tell};
 #[cfg(feature = "mesh_painting")]
 use crate::live_pictures::LivePictures;
 use crate::object_material::{self, OwnMaterial};
@@ -90,6 +90,17 @@ pub(crate) fn dispatch(world: &mut World, command: &LookCommand) {
         LookCommand::AddLight { kind } => add_light(world, LightSettings::new(kind)),
         LookCommand::SetLight { id, light } => set_light(world, id, light),
         LookCommand::RenameLight { id, name } => rename_light(world, id, name),
+        LookCommand::SwitchLights { ids, enabled } => {
+            change_lights(world, &ids, |light| light.enabled = enabled)
+        }
+        LookCommand::GroupLights { ids, group } => {
+            change_lights(world, &ids, |light| light.group.clone_from(&group))
+        }
+        LookCommand::SaveCamera => cameras::save(world),
+        LookCommand::UseCamera { id } => cameras::look_through(world, id),
+        LookCommand::UpdateCamera { id } => cameras::update(world, id),
+        LookCommand::RenameCamera { id, name } => cameras::rename(world, id, &name),
+        LookCommand::RemoveCamera { id } => cameras::remove(world, id),
         LookCommand::SelectLight { id } => find_light(world, id).map(|(entity, _)| {
             crate::selection::clear(world);
             crate::selection::add(world, entity);
@@ -201,6 +212,35 @@ fn set_light(world: &mut World, id: u32, next: LightSettings) -> Result<(), Stri
     change_light(world, entity, Subject::Light(id), before, next)
 }
 
+/// Change several lights in one step.
+fn change_lights(
+    world: &mut World,
+    ids: &[u32],
+    change: impl Fn(&mut LightSettings),
+) -> Result<(), String> {
+    let mut lights = Vec::new();
+    for &id in ids {
+        let (entity, light) = find_light(world, id)?;
+        let mut next = light.clone();
+        change(&mut next.settings);
+        lights::validate(&next.settings)?;
+        if next != light {
+            lights.push((entity, light, next));
+        }
+    }
+    if lights.is_empty() {
+        return Ok(());
+    }
+    let mut before = Vec::with_capacity(lights.len());
+    for (entity, light, next) in lights {
+        let name = world.get::<Name>(entity).cloned().unwrap_or_default();
+        world.entity_mut(entity).insert(next);
+        before.push((entity, light, name));
+    }
+    history::record(world, Subject::Once, Change::Lights(before));
+    Ok(())
+}
+
 /// Record a complete, independently editable light.
 fn change_light(
     world: &mut World,
@@ -211,7 +251,7 @@ fn change_light(
 ) -> Result<(), String> {
     light_pattern::check_slide(&next.settings, next.slide.is_some())?;
     let name = world.get::<Name>(entity).cloned().unwrap_or_default();
-    history::record(world, subject, Change::Light(entity, before, name));
+    history::record(world, subject, Change::Lights(vec![(entity, before, name)]));
     world.entity_mut(entity).insert(next);
     Ok(())
 }
@@ -262,7 +302,11 @@ fn rename_light(world: &mut World, id: u32, name: String) -> Result<(), String> 
     let (entity, light) = find_light(world, id)?;
     let before = world.get::<Name>(entity).cloned().unwrap_or_default();
     if before.as_str() != name {
-        history::record(world, Subject::Once, Change::Light(entity, light, before));
+        history::record(
+            world,
+            Subject::Once,
+            Change::Lights(vec![(entity, light, before)]),
+        );
         world.entity_mut(entity).insert(Name::new(name.to_owned()));
     }
     Ok(())
@@ -280,7 +324,7 @@ pub(super) fn validate_surroundings(next: &Surroundings) -> Result<(), String> {
 }
 
 /// Remember the present settings before a change of one part of them.
-fn record_settings(world: &mut World, subject: Subject) {
+pub(super) fn record_settings(world: &mut World, subject: Subject) {
     let before = Box::new(LookSettings::of(world));
     history::record(world, subject, Change::Settings(before));
 }
@@ -371,7 +415,7 @@ pub(crate) fn set_render(
     Ok(())
 }
 
-fn set_view(world: &mut World, next: ViewSettings) -> Result<(), String> {
+pub(super) fn set_view(world: &mut World, next: ViewSettings) -> Result<(), String> {
     validate_view(&next)?;
     if next != world.resource::<SceneLook>().view {
         record_settings(world, Subject::View);
@@ -610,6 +654,7 @@ fn state(world: &mut World) -> LookState {
         busy,
         light_patterns,
         medium: settings.medium,
+        cameras: settings.cameras,
     }
 }
 

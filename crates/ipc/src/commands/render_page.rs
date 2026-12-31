@@ -24,6 +24,38 @@ pub enum RenderTool {
     Region,
     /// Click what the camera focuses on.
     Focus,
+    /// Drag over the scene to turn the selected light towards the pointer.
+    Aim,
+    /// Drag over the scene to place the selected light so that its highlight is there.
+    Highlight,
+}
+
+/// Shows some lights alone. Only the traced view follows it, never a saved picture.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Solo {
+    pub lights: Vec<u32>,
+    /// Whether the light of the surroundings stays.
+    pub surroundings: bool,
+}
+
+/// A picture of the traced view that was kept, with the lights and look it was made with.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub id: u32,
+    pub name: String,
+    pub size: [u32; 2],
+    pub samples: u32,
+}
+
+/// Shows a snapshot at the left of the divider and the traced view at its right.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    pub snapshot: u32,
+    /// As a share of the width of the window.
+    pub divider: f32,
 }
 
 /// How the view of the Render page is traced. It belongs to the open editor, not to
@@ -122,6 +154,9 @@ pub struct RenderPageState {
     pub dragged: Option<[f32; 4]>,
     /// Devices that this build can trace with.
     pub devices: Vec<TraceDevice>,
+    pub solo: Option<Solo>,
+    pub snapshots: Vec<SnapshotInfo>,
+    pub comparison: Option<Comparison>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -133,6 +168,21 @@ pub enum RenderPageCommand {
     SetTool(RenderTool),
     /// Begin the picture anew.
     Restart,
+    SetSolo(Option<Solo>),
+    /// Keep the traced view as it is, with the lights and look that made it.
+    TakeSnapshot,
+    RenameSnapshot {
+        id: u32,
+        name: String,
+    },
+    RemoveSnapshot {
+        id: u32,
+    },
+    /// Bring back the lights and look of a snapshot. Objects and the camera stay.
+    RestoreSnapshot {
+        id: u32,
+    },
+    Compare(Option<Comparison>),
 }
 
 #[cfg(test)]

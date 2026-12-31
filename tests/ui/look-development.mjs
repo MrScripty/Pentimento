@@ -14,7 +14,7 @@ const state = {
     panorama: null, ground: true, view: { exposure: 13, tone: 'Aces', field_of_view: 45, bloom: 0, depth_of_field: false, focus: null, aperture: 1.4 },
     bounce: { enabled: false, resolution: 16, rays: 64, strength: 1, seed: 1 }, bounce_status: 'Off',
     sky, ambient_occlusion: { enabled: false, quality_level: 2, constant_object_thickness: 0.25 }, material: null,
-    selected: 0, can_undo: false, can_redo: false, picking_focus: false, turntable: null, busy: false, light_patterns: true, medium: null,
+    selected: 0, can_undo: false, can_redo: false, picking_focus: false, turntable: null, busy: false, light_patterns: true, medium: null, cameras: [],
 };
 const report = change => receive('LookStateChanged', { ...state, ...change });
 const button = name => page.getByRole('button', { name, exact: true });

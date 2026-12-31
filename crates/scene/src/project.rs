@@ -1574,6 +1574,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     ));
     world.insert_resource(crate::PaintMode::default());
     world.insert_resource(crate::EditModeState::default());
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    crate::render_page::forget(world);
     world.insert_resource(crate::ActiveCanvasPlane::default());
     world.insert_resource(crate::GizmoState::default());
     if let Some(mut p) = world.get_resource_mut::<crate::FrontendScenePointerInput>() {

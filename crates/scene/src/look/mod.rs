@@ -5,7 +5,10 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod area_shadows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod arrangement;
 mod bounce;
+mod cameras;
 mod commands;
 mod copies;
 mod document;
@@ -138,6 +141,7 @@ pub(crate) struct SceneLook {
     /// The next click sets the distance that is in focus.
     pub picking_focus: bool,
     pub turntable: Option<Turntable>,
+    pub cameras: Vec<pentimento_ipc::SavedCamera>,
 }
 
 /// Everything that one step of undo can change at once.
@@ -149,6 +153,7 @@ pub(crate) struct LookSettings {
     render: pentimento_ipc::RenderProfile,
     bounce: pentimento_ipc::BounceSettings,
     medium: Option<Medium>,
+    cameras: Vec<pentimento_ipc::SavedCamera>,
     sky: LightingSettings,
     shading: AmbientOcclusionSettings,
 }
@@ -165,6 +170,7 @@ impl LookSettings {
             render: look.render,
             bounce: look.bounce,
             medium: look.medium.clone(),
+            cameras: look.cameras.clone(),
             sky: sky.map(|s| s.settings.clone()).unwrap_or_default(),
             shading: shading.map(|s| s.settings.clone()).unwrap_or_default(),
         }
@@ -178,6 +184,7 @@ impl LookSettings {
         look.render = self.render;
         look.bounce = self.bounce;
         look.medium = self.medium;
+        look.cameras = self.cameras;
         if let Some(mut sky) = world.get_resource_mut::<crate::SceneLighting>()
             && sky.settings != self.sky
         {
