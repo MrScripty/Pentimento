@@ -310,13 +310,13 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","begin_upload","upload_chunk","discard_upload","set_display","view","load","set_materials","render","render_diffuse_gpu","render_ggx_gpu","begin","advance","finish","cancel","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","archive","read_chunk","release","clear"],
+                    "operations":["describe","begin_upload","upload_chunk","discard_upload","set_display","view","load","set_materials","render","render_diffuse_gpu","render_ggx_gpu","begin","advance","finish","cancel","bake","atlas","atlas_uvs","bake_atlas","lightmap","receivers","relight","archive","read_chunk","release","clear"],
                     "atlas_id":self.atlas.current(),
                     "progressive":self.active.as_ref().map(progressive::Active::info),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
                     "formats":["png","exr","stats","preview","rgba32f","exr_chunks"],
                     "display":self.display.as_ref().map(display::Display::describe),
-                    "view_formats":["preview","rgba32f"],
+                    "view_formats":["preview","rgba32f","png"],
                     "map_formats":["exr","stats","exr_chunks"],
                     "gpu_compiled":crate::GPU_ENABLED,
                     "working_space":self.renderer.as_ref().map(Renderer::working_space),
@@ -383,6 +383,7 @@ impl Session {
             "atlas_uvs" => self.atlas.page(raw),
             "bake_atlas" => self.bake_atlas(raw),
             "lightmap" => self.capture(raw),
+            "receivers" => self.receivers(raw),
             "relight" => self.relight(raw),
             "archive" => self.archive(raw),
             "read_chunk" => self.exports.read(raw),

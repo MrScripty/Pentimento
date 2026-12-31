@@ -85,6 +85,20 @@ Use named `groups` to adjust several sources together or mute them. Each group n
 
 A successful `lightmap` replaces the retained frame. Successful `load`, `set_materials` and `clear` requests release it. Regular renders, UV bakes and failed requests leave it available. A `relight` before capture returns `no_lightmap`. Capture a new frame after changing the camera, geometry, materials or light placement.
 
+## Interactive Light Mixer
+
+Open an [editable frame](#reopening-a-frame-after-closing-the-worker) from the repository root. The desktop panel requires Python 3.9 or later with Tk 8.6. It starts one local worker and requires no editor or GPU.
+
+```sh
+PYTHONPATH=bindings/python python3 -m pentimento_renderer.mixer frame.exr --worker target/release/pentimento-render-agent
+```
+
+Choose a light and adjust intensity, tint, direct and indirect contributions. Choose an object by its Cryptomatte label to apply an additional RGB gain to just that receiver. The global controls affect the whole frame. **Compare original** changes only the preview. **Reset all** clears the edits. **Copy mix JSON** puts the active settings on the clipboard for use as the worker's `mix` argument.
+
+The default sRGB preview clips highlights. For an ACES display transform, add `--ocio CONFIG DISPLAY VIEW` with a local OCIO config, its sRGB display name and its view name. Install the [optional OCIO client](#display-previews-and-external-color-processing) first. The sampled view affects the preview alone.
+
+**Export editable EXR** writes the mixed full-resolution beauty and the original linear contributions to a new path. Reopening in this panel starts from neutral controls. Keep the mix JSON to reproduce a particular set of adjustments. The exporter requires a filesystem supporting hard links. It refuses to overwrite existing files.
+
 ## Baking an object's UV map
 
 The triangle above has no UVs. Supply one UV pair per triangle corner in index order, or omit `uvs` to use existing mesh UVs.
@@ -151,7 +165,7 @@ Use metres, world Y up and linear Rec.709 colors for material constants, vertex 
 * `scene.textures` contains `width`, `height` and row-major `rgba` byte arrays. Optional `srgb` and `repeats` default to false. Only base color and emission texture slots decode sRGB. Normal and other data maps stay linear. For wide-gamut color, replace `rgba` with one signed, straight linear AP1 quadruple per pixel, for example `{"width":1,"height":1,"acescg":[[3,-0.125,0.25,1]]}`. Leave `srgb` false. Alpha must be in [0, 1]. See [color management](color-management.md).
 * `lights` defaults to a white RGB `environment` and empty `sources`. Each source has `kind`, RGB `color`, `intensity` and optional `shadows` (default true). A `point` uses XYZ `position` and total isotropic power. A `directional` light uses XYZ `direction` towards the source and normal irradiance.
 * A `spot` takes a `position`, outgoing `direction`, `inner_angle` and `outer_angle` in radians measured from the beam axis. Use 0 ≤ inner ≤ outer ≤ π/2 with outer greater than zero. Intensity is watts per steradian on axis. The transition uses a smooth falloff in cosine space.
-* A `rectangle` or `disk` has a `center` and two full edge or diameter vectors `axis_u` and `axis_v`. Their cross product points out of the emitting side. Intensity scales radiance, so increasing the area increases total power. General CPU and hybrid transport use sampled visibility and multiple importance sampling. The resident integrators currently require point or directional sources.
+* A `rectangle` or `disk` has a `center` and two full edge or diameter vectors `axis_u` and `axis_v`. Their cross product points out of the emitting side. Intensity scales radiance, so increasing the area increases total power. General CPU and hybrid transport use sampled visibility and multiple importance sampling. Both [resident integrators](resident-lights.md) also support these sources.
 * Optional `materialx_lights` entries contain inline `xml`, an optional top-level lightshader `name`, optional `properties` and `shadows` (default true). These lights follow the built-in sources in the `lamp_N` sequence. The combined limit is 128 lights. Use the [MaterialX guide](materialx-coverage.md) for supported ports, units and attenuation. Both shader lights and [homogeneous volumes](volume.md) work in the general CPU and hybrid paths.
 * The command-level `materials` array assigns [MaterialX surfaces](renderer.md#materialx) by mesh ID. Each record has `object`, inline `xml` and optional material `name`. Use `images` such as `[{"key":"paint.png","texture":0}]` to resolve literal filename keys to texture indices. Both keys and indices must be unique. MaterialX uses the graph's color labels and addressing settings. Unlabeled inline image nodes use the texture encoding. Unmarked color literals default to linear Rec.709. Bind concrete UDIM tiles separately. External includes and arbitrary shader code are unsupported.
 
@@ -248,7 +262,8 @@ Use `worker.linear(size=[640,360], samples=4, job={"output_space":"acescg"})` fo
 * **render** supports `format:"rgba32f"` for top-down, tightly packed little-endian float32 premultiplied RGBA in the reported output space. Read this via the same handle protocol as `exr_chunks`. A successful chunked export replaces the previous handle. No display transform is applied.
 * **set_display** accepts `name` (1–256 bytes), `size` (4n+1 from 5 to 65), optional `exposure_stops` (−32 to 32) and `data_base64`. Supply encoded sRGB triplets as contiguous little-endian float32, red index fastest, on the signed ACEScg grid returned by Rust `DisplayLut::lattice`. The Python helper builds the same grid. Each view replaces the previous one on success, survives scene loads and expires on clear. Inspect it via `describe.display`.
 * **render** with `format:"preview"` uses that view to return a straight-alpha sRGB PNG. It converts unpremultiplied RGB to ACEScg, applies exposure and tetrahedral interpolation and preserves alpha. Preview inputs clip to the sampled range [−4, 64]. Approximation error depends on gamut, processor and grid size. This path leaves ordinary PNG, linear EXR, numeric passes and retained samples unchanged.
-* **view** accepts `format:"preview"` or `"rgba32f"` and an optional `mix` matching relight. It uses the retained camera light map without tracing again.
+* **receivers** returns the capture report, sources, total number of objects, offset and up to 256 objects. Each entry has a decimal string `id` for mix keys and its Cryptomatte `label`. Start with `offset` zero, then increment by the number of objects returned. The catalog includes off-camera geometry.
+* **view** accepts `format` set to `png` (linear to sRGB, clipping outside the display range), `preview` (installed view) or `rgba32f` (full precision). Use an optional `mix` matching relight. For either PNG option, `downsample` from 1 to 64 averages square blocks of premultiplied linear samples before conversion. The returned `size` gives the preview dimensions. The report retains the original resolution. Neither operation retraces the scene.
 
 In Rust call `Frame::display_png` or `FrameLightmap::display_png` with a validated `DisplayLut` and an exposure. The Rust library accepts edges up to 129. The worker bounds the edge at 65 to keep uploads inside its line limit.
 

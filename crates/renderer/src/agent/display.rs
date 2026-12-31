@@ -33,6 +33,7 @@ struct View {
     #[serde(default)]
     mix: LightMix,
     format: Format,
+    downsample: Option<u32>,
 }
 
 impl Display {
@@ -107,21 +108,36 @@ impl Session {
     }
 
     pub(super) fn view(&mut self, raw: &str) -> Result<Value, Failure> {
-        let View { mix, format, .. } = serde_json::from_str(raw)?;
+        let View {
+            mix,
+            format,
+            downsample,
+            ..
+        } = serde_json::from_str(raw)?;
         let map = self
             .lightmap
             .as_ref()
             .ok_or_else(|| Failure::new(Code::NoLightmap, "Capture a lightmap before viewing"))?;
         match format {
-            Format::Preview => {
-                let display = self.display()?;
-                encoded(
-                    format,
-                    &map.report,
-                    map.display_png(&mix, &display.lut, display.exposure_stops),
-                )
+            Format::Preview | Format::Png => {
+                let factor = downsample.unwrap_or(1);
+                if !(1..=64).contains(&factor) {
+                    return Err(Failure::new(
+                        Code::InvalidRequest,
+                        "Use a downsample factor from 1 to 64",
+                    ));
+                }
+                let view = if matches!(format, Format::Preview) {
+                    Some(self.display()?)
+                } else {
+                    None
+                };
+                let [width, height] = map.report.size.map(|v| v.div_ceil(factor));
+                let mut result = encoded(format, &map.report, preview(map, &mix, view, factor))?;
+                result["size"] = json!([width, height]);
+                Ok(result)
             }
-            Format::Rgba32f => {
+            Format::Rgba32f if downsample.is_none() => {
                 let pixels = map
                     .pixels(&mix)
                     .map_err(|e| Failure::new(Code::InvalidRequest, e))?;
@@ -129,7 +145,7 @@ impl Session {
             }
             _ => Err(Failure::new(
                 Code::InvalidRequest,
-                "view requires preview or rgba32f",
+                "Use png, preview or full-resolution rgba32f for view",
             )),
         }
     }
@@ -149,4 +165,55 @@ impl Exports {
         }
         self.store_bytes("rgba32f", report, bytes)
     }
+}
+
+// Filter premultiplied linear values before the display transform. The last
+// block of each row or column may contain fewer than factor samples per side.
+fn preview(
+    map: &crate::FrameLightmap,
+    mix: &LightMix,
+    view: Option<&Display>,
+    factor: u32,
+) -> Result<Vec<u8>, String> {
+    use glam::Vec4;
+    use rayon::prelude::*;
+    let pixels = map.pixels(mix)?;
+    let space = map.report.output_space;
+    let matrix = space.transform_to(crate::ColorSpace::Rec709);
+    let [width, height] = map.report.size;
+    let w = width.div_ceil(factor);
+    let h = height.div_ceil(factor);
+    let mut bytes = vec![0u8; (w * h) as usize * 4];
+    bytes
+        .par_chunks_exact_mut(4)
+        .enumerate()
+        .try_for_each(|(i, rgba)| -> Result<(), String> {
+            let x = (i as u32 % w) * factor;
+            let y = (i as u32 / w) * factor;
+            let mut pixel = Vec4::ZERO;
+            let mut count = 0;
+            for row in y..height.min(y + factor) {
+                for col in x..width.min(x + factor) {
+                    pixel += Vec4::from(pixels[(row * width + col) as usize]);
+                    count += 1;
+                }
+            }
+            pixel /= count as f32;
+            if !pixel.is_finite() {
+                return Err("Nonfinite preview color".into());
+            }
+            if let Some(view) = view {
+                rgba.copy_from_slice(&view.lut.rgba8(
+                    pixel.to_array(),
+                    space,
+                    view.exposure_stops,
+                )?);
+            } else if pixel.w > 0. {
+                let rgb = matrix * (pixel.truncate() / pixel.w);
+                rgba[..3].copy_from_slice(&rgb.to_array().map(painting::srgb::linear_to_srgb));
+                rgba[3] = (255. * pixel.w).round() as u8;
+            }
+            Ok(())
+        })?;
+    crate::encoding::png_file(&bytes, w, h)
 }

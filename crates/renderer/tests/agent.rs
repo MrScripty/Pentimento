@@ -1062,3 +1062,50 @@ fn progressive_handles_survive_previews_and_failed_edits_and_retire_on_finish() 
         );
     }
 }
+
+#[test]
+fn mixer_discovers_receivers_and_filters_color_before_srgb_encoding() {
+    let mut session = Session::default();
+    let list = json!({"op":"receivers"});
+    assert_eq!(
+        call(&mut session, list.clone())["error"]["code"],
+        "no_lightmap"
+    );
+    let id = 9007199254740993u64;
+    let load = json!({"op":"load","working_space":"acescg","scene":{"materials":[{"unlit":true,"base_color":[0.5,0.25,0.125,1.0]}],"meshes":[{"id":id,"name":"Panel","positions":[[-100,-100,0],[100,-100,0],[0,100,0]],"indices":[0,1,2]}]}});
+    assert_eq!(call(&mut session, load)["result"]["loaded"], true);
+    let frame = call(
+        &mut session,
+        json!({"op":"lightmap","size":[5,3],"samples":1,"job":{"settings":{"eye":[0,0,2]},"output_space":"acescg"}}),
+    );
+    let info = call(&mut session, list);
+    assert_eq!(
+        info["result"]["objects"],
+        json!([{"id":id.to_string(),"label":format!("Panel#{id}")}]),
+        "{frame}"
+    );
+    assert_eq!(info["result"]["report"], frame["result"]["report"]);
+    let view = json!({"op":"view","format":"png","downsample":2});
+    let result = call(&mut session, view.clone());
+    assert_eq!(result["result"]["size"], json!([3, 2]));
+    let data = BASE64_STANDARD
+        .decode(result["result"]["data_base64"].as_str().unwrap())
+        .unwrap();
+    let mut decoder = png::Decoder::new(Cursor::new(&data)).read_info().unwrap();
+    let mut rgba = [0; 24];
+    decoder.next_frame(&mut rgba).unwrap();
+    for pixel in rgba.as_chunks::<4>().0 {
+        for (&actual, expected) in pixel.iter().zip([188, 137, 99, 255]) {
+            assert!(actual.abs_diff(expected) <= 1, "{rgba:?}");
+        }
+    }
+    for bad in [
+        json!({"op":"view","format":"png","downsample":0}),
+        json!({"op":"view","format":"preview","downsample":65}),
+        json!({"op":"view","format":"rgba32f","downsample":2}),
+        json!({"op":"receivers","offset":2}),
+    ] {
+        assert_eq!(call(&mut session, bad)["error"]["code"], "invalid_request");
+    }
+    assert_eq!(call(&mut session, view), result);
+}

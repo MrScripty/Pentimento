@@ -170,10 +170,17 @@ Ordinary `render` and progressive `finish` now also support `exr_chunks` for ext
 
 | Slice | Scope | Evidence and limits |
 | --- | --- | --- |
-| G4 | Resident glass | [GPU tests](../../../crates/renderer/src/gpu/resident/tests/glass.rs) cover nested indices, Fresnel events, tint, refraction and internal reflection. General CPU and hybrid paths still assume air at each boundary. |
+| G4 | Resident glass | [GPU tests](../../../crates/renderer/src/gpu/resident/tests/glass.rs) cover nested indices, Fresnel events, tint, refraction and internal reflection. [CPU and hybrid tests](../../../crates/renderer/tests/glass.rs) cover relative indices and invalid crossing order. |
 | T2 | Spot, rectangle and disk lights | [Area light tests](../../../crates/renderer/tests/area_lights.rs) exercise sampling and visibility in the general renderer. |
 | T3 | [Bounded media](../../volume.md) | Homogeneous absorption, emission and single scattering on the CPU and hybrid paths. Relighting stores a fourth scattering category. |
-| X4 | MaterialX lights and volumes | [SDK sweep](../../materialx-coverage.md) accepts at least one form of all 689 standard library definitions. Three transforms pass only in compact form. Two separate surface probes fail. Numerical conformance remains open. |
+| X4 | MaterialX lights and volumes | [SDK sweep](../../materialx-coverage.md) accepts at least one form of all 689 standard library definitions. Three transforms pass only in compact form. The Disney and generic surface probes also pass with the subset below. Numerical conformance remains open. |
 | A4 | [Packed input](../../render-agent.md#uploading-geometry-and-textures) | Native and Python tests cover signed color, multiple chunks, failed loads, retries and handle retirement. |
 
 With Rust 1.99.1, the renderer passed 167 default and 161 CPU-only tests, including doctests. The 30 additional hardware tests passed separately on Intel and NVIDIA. Both builds passed Clippy with warnings denied. The Python OCIO check measured a maximum absolute channel error of 0.00000191 and identical 8-bit preview values for the tested patches.
+
+### Glass, closures and interactive relighting
+
+* **T4 and X5**. CPU and hybrid paths now track enclosing dielectric boundaries. [MaterialX coverage](../../materialx-coverage.md) includes selected Disney Principled and generic surface graphs with independent diffuse lobes. All 14 additional definitions and two connected numerical probes passed alongside the 689 standard library definitions. Restrictions include anisotropy, arbitrary closure networks and nonzero Disney transmission.
+* **G5**. [GPU lamp tests](../../../crates/renderer/src/gpu/resident/tests/lights.rs) cover spot attenuation, projected solid angle, shadows and glossy reflection. The documented disk fixture produced mean RGB (0.100011, 0.050005, 0.150016) on NVIDIA against (0.1, 0.05, 0.15) analytically.
+* **F5**. The [standalone Light Mixer](../../render-agent.md#interactive-light-mixer) edits a retained frame using receiver IDs and Cryptomatte labels. The [interactive test](../../../tests/agent/mixer.py) under Xvfb exercises object isolation, rapid changes, exposure, comparison, reset, clipboard JSON, export, reopening and refusal to replace existing files. Integration in Pentimento's built-in editors remains open.
+* **F4 regression**. The v2 worker read the original v1 frame and a new 60,026,383-byte v2 archive. Both 1920 × 1080 cases returned a red ratio of 0.50000000018 with one panel dark. The v2 example including capture and restart took 30.01 seconds and peaked at 1,984,892 KiB RSS while other builds ran. This measures one test machine under load.

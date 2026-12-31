@@ -14,7 +14,7 @@ The [worker](../../../crates/renderer/src/agent.rs) caps requests at 16 MiB. Use
 
 ## X · MaterialX conformance · high
 
-The [SDK sweep](../../materialx-coverage.md) exercises all 689 standard library definitions with at least one accepted form. Three transforms require explicit spaces. Separate Disney Principled and generic surface shader probes still fail. Numerical conformance to independent shader implementations remains largely untested. Static displacement requires a tessellated input mesh. General closures, arbitrary implementations, external dependencies, scene-level color management, heterogeneous media and GPU-resident graph evaluation remain open.
+The [SDK sweep](../../materialx-coverage.md) exercises all 689 standard library definitions with at least one accepted form. Three transforms require explicit spaces. The Disney Principled and generic surface probes pass. Disney transmission, sheen, anisotropy and subsurface, arbitrary BSDF combinations and thin films remain unsupported. Numerical conformance to independent shader implementations remains largely untested. Static displacement requires a tessellated input mesh. General closures, arbitrary implementations, external dependencies, scene-level color management, heterogeneous media and GPU-resident graph evaluation remain open.
 
 ## Q · Production qualification · high
 

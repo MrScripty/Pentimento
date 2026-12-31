@@ -337,6 +337,15 @@ impl FrameLightmap {
         &self.capture.sources
     }
 
+    /// Mesh IDs and matching Cryptomatte object labels, including off-camera geometry.
+    pub fn receivers(&self) -> impl ExactSizeIterator<Item = (u64, &str)> {
+        self.capture
+            .ids
+            .iter()
+            .copied()
+            .zip(self.capture.objects.iter().map(|o| o.0.as_str()))
+    }
+
     /// Premultiplied scene-linear RGBA in the requested output space.
     pub fn pixels(&self, mix: &LightMix) -> Result<Vec<[f32; 4]>, String> {
         let gains = self.gains(mix)?;

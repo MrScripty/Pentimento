@@ -110,6 +110,40 @@ impl Session {
             .store(&map.report, map.archive_exr(&command.mix))
     }
 
+    pub(super) fn receivers(&self, raw: &str) -> Result<Value, Failure> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Page {
+            #[serde(rename = "op")]
+            _op: String,
+            #[serde(default)]
+            offset: usize,
+        }
+        let Page { offset, .. } = serde_json::from_str(raw)?;
+        let map = self.lightmap.as_ref().ok_or_else(|| {
+            Failure::new(
+                Code::NoLightmap,
+                "Capture a lightmap before listing receivers",
+            )
+        })?;
+        let entries = map.receivers();
+        let total = entries.len();
+        if offset > total {
+            return Err(Failure::new(
+                Code::InvalidRequest,
+                "Receiver offset out of range",
+            ));
+        }
+        let objects = entries
+            .skip(offset)
+            .take(256)
+            .map(|(id, label)| json!({"id":id.to_string(),"label":label}))
+            .collect::<Vec<_>>();
+        Ok(
+            json!({"objects":objects,"total":total,"offset":offset,"report":map.report,"sources":map.sources()}),
+        )
+    }
+
     pub(super) fn relight(&mut self, raw: &str) -> Result<Value, Failure> {
         let command: Relight = serde_json::from_str(raw)?;
         let map = self.lightmap.as_ref().ok_or_else(|| {
