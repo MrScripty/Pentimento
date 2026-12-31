@@ -100,8 +100,9 @@ impl Studio {
         if hit.reflects(dir) {
             let weight = mis(density, hit.reflection_pdf(view, dir));
             let flux = incoming(dir);
-            light += flux * hit.brdf(view, dir) * (cosine * weight / density);
-            diffuse += flux * hit.body_brdf(view, dir) * (cosine * weight / density);
+            let (all, body) = hit.light_response(view, dir, continues);
+            light += flux * all * (cosine * weight / density);
+            diffuse += flux * body * (cosine * weight / density);
         }
         // Normally the path's continuation supplies the second MIS sample.
         // At the depth limit use a direct visibility ray only. This still

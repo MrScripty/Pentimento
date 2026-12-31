@@ -166,10 +166,8 @@ impl Studio {
         };
         let radiance = source.emission * self.volume_pass(origin, shadow, end);
         let scale = nl * hit.occlusion * coverage * mis(light_pdf, alternative) / light_pdf;
-        (
-            hit.brdf(view, dir) * radiance * scale,
-            hit.body_brdf(view, dir) * radiance * scale,
-        )
+        let (all, body) = hit.light_response(view, dir, continues);
+        (all * radiance * scale, body * radiance * scale)
     }
 
     // Alpha cutouts do not consume a bounce. A refractive interface does,
