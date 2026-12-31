@@ -21,6 +21,7 @@ pub(crate) struct Object {
     pub(crate) browser: browser::Browser,
     /// The light whose name is being typed.
     renaming: Option<u32>,
+    renaming_group: Option<String>,
     /// How the turntable will turn once it is on.
     turntable: Turntable,
     /// The renderer was asked which nodes there are.
@@ -32,6 +33,7 @@ impl Default for Object {
         Self {
             browser: Default::default(),
             renaming: None,
+            renaming_group: None,
             turntable: Turntable {
                 lights: false,
                 seconds: 20.0,

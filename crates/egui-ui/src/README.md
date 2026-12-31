@@ -14,7 +14,7 @@ that own an egui context. The standalone example runs without Bevy.
 | `toolbar.rs`, `add_menu.rs`, `file_dialog.rs`, `notices.rs` | Menus and modes, adding objects, all file work, errors and notices. |
 | `object/`, `paint/`, `sculpt/`, `modeling/` | One mode each. |
 | `graph/` | Editor for the graphs of materials and masks. |
-| `render.rs` | The Render page: the traced view, its tools, and the look of the scene from the sections in `object/`. |
+| `render.rs`, `render/` | The Render page: the traced view, its tools, snapshots and cameras, and the look of the scene from the sections in `object/`. |
 | `height.rs` | Showing and baking painted height, in three docks. |
 | `brushes.rs` | The brush shelf that painting and sculpting share. |
 | `widgets/`, `theme.rs`, `icons.rs`, `pictures.rs` | Controls, colors, icons, and pictures on the graphics card. |

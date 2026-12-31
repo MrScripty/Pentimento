@@ -6,7 +6,7 @@ use crate::{
     file_dialog,
     object::{camera, lights, material, medium, surroundings},
     state::{EguiUiRuntime, EguiUiSnapshot},
-    theme::ACCENT,
+    theme::{ACCENT, TEXT},
     toolbar,
     widgets::{
         Alternative, Dropdown, Entry, Section, Slider, check, choice, hint, history, notice,
@@ -16,12 +16,24 @@ use crate::{
 use pentimento_frontend_core::{
     files::FileOperation,
     numbers::Range,
-    render::{COARSENESS, RENDER_TOOLS, SAMPLES, progress},
+    render::{COARSENESS, PICTURE_SIZES, RENDER_TOOLS, SAMPLES, picture_edges, progress},
 };
 use pentimento_ipc::{
     EditMode, LookCommand, LookState, RenderPageCommand, RenderPageState, Renderer, TraceDevice,
     TracedView, UiToBevy,
 };
+
+mod cameras;
+mod snapshots;
+
+/// What was chosen on this page without changing the scene.
+#[derive(Default)]
+pub(crate) struct Page {
+    /// Show which part of the view a saved picture has.
+    frame: bool,
+    cameras: cameras::Cameras,
+    snapshots: snapshots::Snapshots,
+}
 
 /// F12 opens and leaves the page. V changes between traced light and the modeling view.
 pub(crate) fn keys(
@@ -147,7 +159,11 @@ pub(crate) fn dock(
         Section::new("Picture").show(ui, |ui| hint(ui, "Waiting for the renderer."));
         return;
     };
+    if let Some(page) = page {
+        snapshots::show(ui, page, &mut runtime.render.snapshots, asks);
+    }
     picture(ui, state, look, runtime, asks);
+    cameras::show(ui, look, &mut runtime.render.cameras, asks);
     lights::show(ui, state, look, runtime, asks);
     surroundings::show(ui, state, look, runtime, asks);
     medium::show(ui, look, asks);
@@ -194,6 +210,24 @@ fn picture(
         if let Some(on) = check(ui, "Noise reduction", output.denoise, about) {
             output.denoise = on;
         }
+        let size = [output.width, output.height];
+        let sizes = PICTURE_SIZES.map(|(size, label)| Entry::new(size, label));
+        let custom = format!("{} \u{d7} {}", size[0], size[1]);
+        let preset = Dropdown::new("Size of the picture").placeholder(&custom);
+        if let Some(size) = preset.show(ui, Some(size), &sizes) {
+            [output.width, output.height] = size;
+        }
+        let range = Range::new(16., 8192., 1.).power(2.);
+        number(ui, "Picture width", &mut output.width, range, "Pixels");
+        number(ui, "Picture height", &mut output.height, range, "Pixels");
+        let about = "Leaves out the background and the ground";
+        if let Some(on) = check(ui, "Transparent background", output.transparent, about) {
+            output.transparent = on;
+        }
+        let about = "Darkens what a saved picture does not have";
+        if let Some(on) = check(ui, "Show the frame", runtime.render.frame, about) {
+            runtime.render.frame = on;
+        }
         if output != look.render {
             asks.look(LookCommand::SetRender(output));
         }
@@ -209,8 +243,50 @@ fn picture(
     });
 }
 
+/// What lies over the scene: the frame of the picture, the traced region and the divider
+/// of a comparison.
+pub(crate) fn overlay(
+    ctx: &egui::Context,
+    scene: egui::Rect,
+    state: &EguiUiSnapshot,
+    page: &RenderPageState,
+    runtime: &EguiUiRuntime,
+    asks: &mut Asks,
+) {
+    if let Some(look) = &state.look
+        && runtime.render.frame
+    {
+        frame(ctx, scene, [look.render.width, look.render.height]);
+    }
+    region(ctx, scene, page);
+    if page.view.traced
+        && let Some(comparison) = page.comparison
+    {
+        snapshots::divider(ctx, scene, comparison, asks);
+    }
+}
+
+fn frame(ctx: &egui::Context, scene: egui::Rect, picture: [u32; 2]) {
+    let window = ctx.viewport_rect();
+    let [left, right] = picture_edges(window.size().into(), picture);
+    let (left, right) = (window.left() + left, window.left() + right);
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let painter = painter.with_clip_rect(scene);
+    let beside = |from: f32, to: f32| {
+        egui::Rect::from_x_y_ranges(from.min(to)..=to.max(from), window.y_range())
+    };
+    if left > scene.left() {
+        let dark = egui::Color32::from_black_alpha(150);
+        painter.rect_filled(beside(scene.left(), left), 0.0, dark);
+        painter.rect_filled(beside(right, scene.right()), 0.0, dark);
+    }
+    let stroke = egui::Stroke::new(1.0, TEXT);
+    painter.vline(left, window.y_range(), stroke);
+    painter.vline(right, window.y_range(), stroke);
+}
+
 /// The outline of the region that is traced, or of the one being drawn.
-pub(crate) fn region(ctx: &egui::Context, scene: egui::Rect, page: &RenderPageState) {
+fn region(ctx: &egui::Context, scene: egui::Rect, page: &RenderPageState) {
     let drawn = page
         .dragged
         .or(page.view.region.filter(|_| page.view.traced));

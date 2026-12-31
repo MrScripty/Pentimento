@@ -2,23 +2,24 @@
 use super::Object;
 use crate::{
     asks::Asks,
-    egui::{self, Sense, Ui, WidgetInfo, WidgetType},
+    egui::{self, Ui},
     file_dialog,
     icons::Mark,
     state::{EguiUiRuntime, EguiUiSnapshot},
-    theme::{self, ACTIVE, HOVER, ROUND, ROW, STRONG, TEXT},
+    theme::{ACTIVE, ROUND, ROW},
     widgets::{
         Dropdown, Entry, IconButton, Section, Slider, Swatch, TextAnswer, Tip, check, hint,
-        text_field, wide_action,
+        list_name, notice, renames, text_field, wide_action,
     },
 };
 use pentimento_frontend_core::{
     look::{LIGHTS, too_many_shadows},
     numbers::Range,
+    render::{grouped, new_group, toggle_solo},
 };
 use pentimento_ipc::{
-    LightKind, LightPattern, LightPatternKind, LightSettings, LookCommand, LookState,
-    SceneLightInfo,
+    EditMode, LightKind, LightPattern, LightPatternKind, LightSettings, LookCommand, LookState,
+    RenderPageCommand, SceneLightInfo, Solo, UiToBevy,
 };
 
 pub(crate) fn show(
@@ -42,6 +43,12 @@ pub(crate) fn show(
         let kinds = LIGHTS.map(|(kind, label)| Entry::new(kind, label));
         added = Dropdown::actions("Add light").show(ui, None, &kinds);
     };
+    // Lights are shown alone in the traced view only.
+    let solo = state
+        .render_page
+        .as_ref()
+        .filter(|page| state.edit_mode == EditMode::Render && page.view.traced)
+        .map(|page| page.solo.as_ref());
     let mut chosen = look.lights.iter().filter(|l| l.selected);
     let one = chosen.next().filter(|_| chosen.next().is_none());
     let contents = |ui: &mut Ui| {
@@ -50,18 +57,35 @@ pub(crate) fn show(
                 "The surroundings light the scene. Add lights of your own with \"Add light\".";
             hint(ui, about);
         }
+        if solo.is_some_and(|solo| solo.is_some()) {
+            notice(
+                ui,
+                "Only some lights are shown. Saved pictures have all of them.",
+            );
+            if wide_action(ui, true, "Show all lights") {
+                set_solo(asks, None);
+            }
+        }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            for light in &look.lights {
-                ui.push_id(light.id, |ui| {
-                    row(ui, light, one.is_some(), object, asks);
-                });
+            for (group, lights) in grouped(&look.lights) {
+                if let Some(name) = group {
+                    ui.push_id(("group", name), |ui| {
+                        group_row(ui, name, &lights, solo, object, asks);
+                    });
+                }
+                for light in lights {
+                    ui.push_id(light.id, |ui| {
+                        row(ui, light, one.is_some(), solo, object, asks);
+                    });
+                }
             }
         });
         if let Some(light) = one {
             let id = light.id;
             ui.push_id(("light", id), |ui| {
                 let mut next = light.light.clone();
+                group_of(ui, light, &look.lights, asks);
                 settings(ui, &light.light, &mut next);
                 if matches!(light.light.kind, LightKind::Spot | LightKind::Directional) {
                     if !look.light_patterns {
@@ -91,7 +115,110 @@ pub(crate) fn show(
 const NO_PATTERNS: &str =
     "Patterns such as light under water need a graphics card that can use many textures at once.";
 
-fn row(ui: &mut Ui, light: &SceneLightInfo, single: bool, object: &mut Object, asks: &mut Asks) {
+/// None where lights cannot be shown alone.
+type Alone<'a> = Option<Option<&'a Solo>>;
+
+fn set_solo(asks: &mut Asks, solo: Option<Solo>) {
+    asks.send(UiToBevy::RenderPage(RenderPageCommand::SetSolo(solo)));
+}
+
+fn solo_button(ui: &mut Ui, name: &str, ids: &[u32], solo: Alone, asks: &mut Asks) {
+    let Some(now) = solo else { return };
+    let on = now.is_some_and(|solo| ids.iter().all(|id| solo.lights.contains(id)));
+    let label = format!("Show only {name}");
+    let tip = Tip::new(&label).hint("Further ones join it. Saved pictures have all lights.");
+    let button = IconButton::new(Mark::Solo, &label).on(on).tip(tip);
+    if button.clicked(ui) {
+        set_solo(asks, toggle_solo(now, ids));
+    }
+}
+
+/// The name of a group above its lights, with switches for all of them.
+fn group_row(
+    ui: &mut Ui,
+    name: &str,
+    lights: &[&SceneLightInfo],
+    solo: Alone,
+    object: &mut Object,
+    asks: &mut Asks,
+) {
+    let ids: Vec<u32> = lights.iter().map(|light| light.id).collect();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let on = lights.iter().any(|light| light.light.enabled);
+        let (mark, does) = if on {
+            (Mark::Eye, "Switch off")
+        } else {
+            (Mark::ClosedEye, "Switch on")
+        };
+        let label = format!("{does} {name}");
+        if IconButton::new(mark, &label).on(on).quiet().clicked(ui) {
+            let ids = ids.clone();
+            let enabled = !on;
+            asks.look(LookCommand::SwitchLights { ids, enabled });
+        }
+        solo_button(ui, name, &ids, solo, asks);
+        let width = ui.available_width();
+        if object.renaming_group.as_deref() == Some(name) {
+            match text_field(ui, "Name of the group", name, width, true) {
+                TextAnswer::None => {}
+                TextAnswer::Left => object.renaming_group = None,
+                TextAnswer::Entered(text) => {
+                    object.renaming_group = None;
+                    let group = text.trim().chars().take(80).collect::<String>();
+                    let group = Some(group).filter(|name| !name.is_empty());
+                    asks.look(LookCommand::GroupLights { ids, group });
+                }
+            }
+            return;
+        }
+        let response = list_name(ui, name, false, width, "Double-click to rename the group.");
+        if renames(&response) {
+            object.renaming_group = Some(name.to_owned());
+        }
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    None,
+    Known(usize),
+    New,
+}
+
+fn group_of(ui: &mut Ui, light: &SceneLightInfo, all: &[SceneLightInfo], asks: &mut Asks) {
+    let names: Vec<&str> = grouped(all)
+        .into_iter()
+        .filter_map(|(name, _)| name)
+        .collect();
+    let mut entries = vec![Entry::new(Group::None, "Group: none")];
+    let known = names.iter().enumerate();
+    entries.extend(known.map(|(i, name)| Entry::new(Group::Known(i), format!("Group: {name}"))));
+    entries.push(Entry::new(Group::New, "New group").line(true));
+    let own = light.light.group.as_deref();
+    let now = names.iter().position(|name| Some(*name) == own);
+    let now = now.map_or(Group::None, Group::Known);
+    let chosen = Dropdown::new("Group")
+        .hint("Lights of a group are switched and shown together.")
+        .show(ui, Some(now), &entries);
+    let group = match chosen {
+        None => return,
+        Some(Group::None) => None,
+        Some(Group::Known(i)) => Some(names[i].to_owned()),
+        Some(Group::New) => Some(new_group(all)),
+    };
+    let ids = vec![light.id];
+    asks.look(LookCommand::GroupLights { ids, group });
+}
+
+fn row(
+    ui: &mut Ui,
+    light: &SceneLightInfo,
+    single: bool,
+    solo: Alone,
+    object: &mut Object,
+    asks: &mut Asks,
+) {
     let (id, name) = (light.id, &*light.name);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -112,6 +239,7 @@ fn row(ui: &mut Ui, light: &SceneLightInfo, single: bool, object: &mut Object, a
             light.enabled = !on;
             asks.look(LookCommand::SetLight { id, light });
         }
+        solo_button(ui, name, &[id], solo, asks);
         let width = ui.available_width();
         if object.renaming == Some(id) {
             match text_field(ui, "Name of the light", name, width, true) {
@@ -127,23 +255,9 @@ fn row(ui: &mut Ui, light: &SceneLightInfo, single: bool, object: &mut Object, a
             }
             return;
         }
-        let (_, rect) = ui.allocate_space(egui::vec2(width, ROW));
-        let response = ui.interact(rect, ui.make_persistent_id("name"), Sense::click());
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, light.selected, name)
-        });
-        if !light.selected && (response.hovered() || response.has_focus()) {
-            ui.painter().rect_filled(rect, ROUND, HOVER);
-        }
-        let color = if light.selected { STRONG } else { TEXT };
-        let at = egui::pos2(rect.left() + 6.0, rect.center().y);
-        let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        clip.text(at, egui::Align2::LEFT_CENTER, name, theme::font(), color);
-        Tip::new(name)
-            .hint("Click to select, double-click to rename.")
-            .on(&response);
-        // A click elsewhere just before makes it the third in a row.
-        if response.double_clicked() || response.triple_clicked() {
+        let about = "Click to select, double-click to rename.";
+        let response = list_name(ui, name, light.selected, width, about);
+        if renames(&response) {
             object.renaming = Some(id);
         } else if response.clicked() && !(light.selected && single) {
             asks.look(LookCommand::SelectLight { id });

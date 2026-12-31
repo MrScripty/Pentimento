@@ -27,6 +27,9 @@ pub enum Mark {
     Reset,
     /// Two lines to take a row by.
     Grip,
+    /// A lamp that shines alone.
+    Solo,
+    Camera,
 }
 impl Mark {
     pub const fn path(self) -> &'static str {
@@ -69,6 +72,10 @@ impl Mark {
             }
             Self::Reset => "M6 6 L6 11 L11 11 M6.5 10.5 C9 4 19 5 19 12.5 C19 20 8.5 21 6 15",
             Self::Grip => "M6 9 L18 9 M6 15 L18 15",
+            Self::Solo => {
+                "M12 8 C17 8 17 16 12 16 C7 16 7 8 12 8 Z M12 2.5 L12 5 M12 19 L12 21.5 M2.5 12 L5 12 M19 12 L21.5 12 M5.3 5.3 L7 7 M17 17 L18.7 18.7 M18.7 5.3 L17 7 M7 17 L5.3 18.7"
+            }
+            Self::Camera => "M3 7 L15 7 L15 18 L3 18 Z M15 11 L21 8 L21 17 L15 14",
         }
     }
 }

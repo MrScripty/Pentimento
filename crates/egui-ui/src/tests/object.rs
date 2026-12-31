@@ -53,6 +53,7 @@ pub(super) fn look() -> LookState {
         busy: false,
         light_patterns: true,
         medium: None,
+        cameras: Vec::new(),
     }
 }
 fn with(change: impl FnOnce(&mut LookState)) -> Harness {

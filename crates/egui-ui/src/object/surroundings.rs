@@ -11,7 +11,9 @@ use pentimento_frontend_core::{
     look::{SURROUNDINGS, clock},
     numbers::Range,
 };
-use pentimento_ipc::{LookCommand, LookState, SurroundingsKind, UiToBevy};
+use pentimento_ipc::{
+    EditMode, LookCommand, LookState, RenderPageCommand, Solo, SurroundingsKind, UiToBevy,
+};
 
 pub(crate) fn show(
     ui: &mut Ui,
@@ -21,6 +23,20 @@ pub(crate) fn show(
     asks: &mut Asks,
 ) {
     Section::new("Surroundings").show(ui, |ui| {
+        if let Some(page) = &state.render_page
+            && state.edit_mode == EditMode::Render
+            && let Some(solo) = &page.solo
+        {
+            let about = "Whether they stay while only some lights are shown";
+            if let Some(surroundings) = check(ui, "Show them too", solo.surroundings, about) {
+                let next = Solo {
+                    surroundings,
+                    ..solo.clone()
+                };
+                let next = Some(next).filter(|solo| *solo != Solo::default());
+                asks.send(UiToBevy::RenderPage(RenderPageCommand::SetSolo(next)));
+            }
+        }
         let now = &look.surroundings;
         let mut next = now.clone();
         let panorama = look.panorama.as_ref();

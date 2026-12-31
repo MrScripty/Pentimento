@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | M1 | Stable base | All checks pass on the parent. The reef and the example projects match `main` within noise. | Active |
 | M2a | Render page in egui: traced view, device, quality, regions | An artist can enter Render, watch the picture converge, edit a light and see it restart, all through the real window. | Active |
-| M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Planned |
+| M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Implemented, checks pending |
 | M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Planned |
 | M3 | Complete GPU path | The reef renders on the GPU and matches the CPU within noise. Time and memory recorded. | Planned |
 | M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. | Planned |

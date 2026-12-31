@@ -104,7 +104,7 @@ fn workspace_panels(
     if state.edit_mode == EditMode::Render
         && let Some(page) = &state.render_page
     {
-        render::region(ctx, scene, page);
+        render::overlay(ctx, scene, state, page, runtime, &mut asks);
     }
     crate::add_menu::show(ctx, state, runtime, &mut asks);
     let dismissed = notices::show(ctx, state, runtime);
