@@ -153,6 +153,12 @@ impl Exports {
                 statistics(report, rgba)
             }
         }?;
+        result["light_groups"] = json!(
+            map.light_groups()
+                .iter()
+                .map(|group| json!({"name":group.name,"sources":group.sources}))
+                .collect::<Vec<_>>()
+        );
         result["visibility"] = json!(map.visibility().is_some());
         result["directional"] = json!(map.directions().is_some());
         Ok(result)

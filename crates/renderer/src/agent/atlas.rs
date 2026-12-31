@@ -48,6 +48,10 @@ struct Bake {
     directional: bool,
     ao_distance: Option<f32>,
     #[serde(default)]
+    per_light: bool,
+    #[serde(default)]
+    light_groups: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     format: MapFormat,
 }
 
@@ -155,6 +159,8 @@ impl Session {
             padding: layout.padding,
             directional: cmd.directional,
             ao_distance: cmd.ao_distance,
+            per_light: cmd.per_light,
+            light_groups: cmd.light_groups,
             samples: cmd.samples.unwrap_or(defaults.samples),
             seed: cmd.seed.unwrap_or(defaults.seed),
             bounces: cmd.bounces.unwrap_or(defaults.bounces),

@@ -33,6 +33,33 @@ pub(crate) struct Recording {
 }
 
 impl Recording {
+    pub(crate) fn for_bake(lamps: usize) -> Box<Self> {
+        Self::new(lamps)
+    }
+
+    // Bake rays start at a diffuse receiver. Seeing the sky or an emitter
+    // immediately gives direct irradiance. Any intervening scatter is indirect.
+    pub(crate) fn drain_bake(&mut self, mut add: impl FnMut(usize, Vec3, Vec3)) {
+        for (source, lobes) in self.parts[PREFIX..]
+            .as_chunks::<SOURCE>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let direct = if source < 2 {
+                self.parts[source + 1]
+            } else {
+                Vec3::ZERO
+            };
+            add(source, direct, lobes.iter().copied().sum());
+        }
+        self.parts.fill(Vec3::ZERO);
+        self.pending.fill([Vec3::ZERO; LOBES]);
+        self.first = DIFFUSE;
+        self.object = SKY;
+        self.position = Vec3::ZERO;
+    }
+
     fn new(lamps: usize) -> Box<Self> {
         Box::new(Recording {
             object: SKY,

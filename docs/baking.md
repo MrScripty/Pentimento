@@ -54,6 +54,8 @@ The progress callback receives completed work and total work, counting image row
 | `seconds` | 0 | MaterialX time in seconds. Poses and prepared lights stay fixed. |
 | `ao_distance` | omitted | Positive maximum distance in meters for an optional ambient visibility and bent normal pass. |
 | `directional` | false | Add three signed RGB coefficients per texel for shading with a varying normal. |
+| `per_light` | false | Keep a separate direct and indirect RGB layer for each ungrouped light source. |
+| `light_groups` | empty | Named sets of sources combined during baking. |
 | `output_space` | `rec709` | Linear `rec709`, `acescg` or `aces2065-1` output. The renderer retains its prepared working space. |
 
 ## Pack several objects into one map
@@ -162,6 +164,36 @@ The EXR `AO` channel stores the fraction of ambient light that reaches the surfa
 
 The signed `bentNormal.X`, `bentNormal.Y` and `bentNormal.Z` channels point toward the average unblocked direction in world space. Fully blocked texels fall back to the mean surface normal where defined. In Rust, `map.visibility()` returns these three components followed by `AO` for each texel. Import all four channels as data, preserve gutters and renormalize the vector after texture filtering. A game can use that direction to sample a diffuse environment and scale the result by `AO`. Applying the same occlusion to baked lighting would double-count shadows.
 
+## Separate lights for runtime adjustments
+
+Set `per_light` to true for a separate pair of RGB layers for every source. The available sources are `environment` for the sky, `emission` for all luminous meshes together and `lamp_0`, `lamp_1` and so on for analytic lights in scene order. The first two sources are present even when dark. To save space, specify `light_groups` and give each source at most one group. Unassigned sources share an `other` group unless `per_light` is true, which keeps them separate.
+
+```jsonl
+{"version":1,"request_id":"lamps","command":{"op":"bake","settings":{"object":7,"width":256,"height":256,"samples":32,"per_light":true},"format":"exr_chunks"}}
+{"version":1,"request_id":"day","command":{"op":"bake_atlas","atlas_id":1,"light_groups":{"daylight":["environment","lamp_0"]},"samples":64,"format":"exr_chunks"}}
+```
+
+The second example combines the sky and first lamp into `daylight`. The EXR channels `light.daylight.direct.R`, `.G` and `.B` contain light reaching the receiver without scattering from another surface. `light.daylight.indirect.R`, `.G` and `.B` contain the rest of that group's contribution, including reflections and transmission. Zero bounces leave every indirect layer black. The renderer records contributions during the same lighting pass and applies padding to every layer.
+
+In Rust, `map.light_groups()` returns a slice of `BakedLightGroup`. Each entry lists its `name` and `sources` along with the `direct` and `indirect` arrays. For example, to scale daylight to half intensity after baking, evaluate each texel in linear space.
+
+```rust
+fn dim_daylight(map: &pentimento_renderer::BakedLightmap, texel: usize) -> [f32; 3] {
+    let mut rgb = [0.; 3];
+    for group in map.light_groups() {
+        let gain = if group.name == "daylight" { 0.5 } else { 1.0 };
+        for (c, value) in rgb.iter_mut().enumerate() {
+            *value += gain * (group.direct[texel][c] + group.indirect[texel][c]);
+        }
+    }
+    rgb
+}
+```
+
+With every gain set to one, the sum reproduces the ordinary RGB within floating-point error. Use the adjusted sum in place of that RGB before multiplying by albedo. The optional directional coefficients describe the original combined lighting. They cannot track individual gain changes. Ambient visibility and bent normals are independent of lighting.
+
+Group names accept 1–48 ASCII letters, digits, underscores and hyphens. The source names and `other` are reserved. Each group adds 24 bytes per texel before compression. A grouped bake accepts up to 1,024 analytic lamps and 32 output groups, including automatic groups. Width times height times group count must stay within 16,777,216. For example, a 2048 × 2048 atlas supports four groups. The worker also enforces its own image and encoded file size limits.
+
 ## Check the result
 
 * Compare two seeds at the same settings. Noise that changes between seeds usually calls for more samples. Small, bright emitters can need many paths because the receiver samples incoming radiance over the hemisphere.
@@ -169,4 +201,4 @@ The signed `bentNormal.X`, `bentNormal.Y` and `bentNormal.Z` channels point towa
 * Move an opaque blocker between the light and the square. A fully occluded receiver in a black environment should bake black with zero extra bounces.
 * Repeat the bake after changing geometry, light placement, emissive surfaces or receiver normals. Other surfaces' materials affect indirect light. Changing receiver albedo alone does not tint its stored incident light, though it can affect later interreflections.
 
-The bake excludes camera-only canvases, display effects and the primary background. It stores diffuse lighting per texel, with optional directional coefficients. View-dependent highlights and a separate direct-light pass are outside the bake.
+The bake excludes camera-only canvases, display effects and the primary background. It stores diffuse lighting per texel, with optional directional coefficients. View-dependent highlights remain a runtime shading task.

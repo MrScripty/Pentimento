@@ -21,7 +21,10 @@ const MAX_RAYS: usize = 65536;
 #[cfg(not(target_arch = "wasm32"))]
 mod bake;
 #[cfg(not(target_arch = "wasm32"))]
-pub use bake::{AtlasLayout, AtlasMode, AtlasObject, AtlasSettings, BakeSettings, BakedLightmap};
+pub use bake::{
+    AtlasLayout, AtlasMode, AtlasObject, AtlasSettings, BakeSettings, BakedLightGroup,
+    BakedLightmap,
+};
 #[cfg(not(target_arch = "wasm32"))]
 mod cryptomatte;
 #[cfg(not(target_arch = "wasm32"))]

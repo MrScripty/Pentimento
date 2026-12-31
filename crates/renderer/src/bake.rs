@@ -6,8 +6,10 @@ use rayon::prelude::*;
 
 mod atlas;
 mod directional;
+mod groups;
 mod visibility;
 pub use atlas::{AtlasLayout, AtlasMode, AtlasObject, AtlasSettings};
+pub use groups::BakedLightGroup;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -33,6 +35,11 @@ pub struct BakeSettings {
     pub directional: bool,
     /// Maximum distance in metres for the optional ambient visibility and bent normal.
     pub ao_distance: Option<f32>,
+    /// Keep an independent output for each otherwise ungrouped light source.
+    pub per_light: bool,
+    /// Disjoint named source sets. Remaining sources share an 'other' output
+    /// when per_light is false. Empty with per_light false disables recording.
+    pub light_groups: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl Default for BakeSettings {
@@ -50,6 +57,8 @@ impl Default for BakeSettings {
             output_space: ColorSpace::Rec709,
             directional: false,
             ao_distance: None,
+            per_light: false,
+            light_groups: Default::default(),
         }
     }
 }
@@ -67,6 +76,7 @@ impl BakeSettings {
                 "Bake requires 1–65536 samples and at most 64 bounces and 64 padding texels".into(),
             );
         }
+        groups::validate(&self.light_groups)?;
         if self.ao_distance.is_some_and(|d| !d.is_finite() || d <= 0.) {
             return Err("Bake ao_distance must be positive and finite".into());
         }
@@ -91,6 +101,7 @@ pub struct BakedLightmap {
     pixels: Vec<[f32; 3]>,
     directions: Option<Vec<[[f32; 3]; 3]>>,
     visibility: Option<Vec<[f32; 4]>>,
+    light_groups: Vec<BakedLightGroup>,
     coverage: Vec<f32>,
     space: ColorSpace,
     paths: u64,
@@ -119,7 +130,7 @@ impl BakedLightmap {
     /// Float RGB plus a separate coverage channel, preserving gutter color.
     pub fn exr(&self) -> Result<Vec<u8>, String> {
         use exr::prelude::{Encoding, Image, SpecificChannels, Vec2 as Position};
-        if self.directions.is_some() || self.visibility.is_some() {
+        if self.directions.is_some() || self.visibility.is_some() || !self.light_groups.is_empty() {
             return self.multichannel();
         }
         painting::memory::room_for(self.pixels.len() as u64 * 48).map_err(|e| e.to_string())?;
@@ -143,8 +154,10 @@ impl BakedLightmap {
 
     fn multichannel(&self) -> Result<Vec<u8>, String> {
         use exr::prelude::{AnyChannel, AnyChannels, Encoding, FlatSamples, Image};
-        let count =
-            4 + 9 * u64::from(self.directions.is_some()) + 4 * u64::from(self.visibility.is_some());
+        let count = 4
+            + 9 * u64::from(self.directions.is_some())
+            + 4 * u64::from(self.visibility.is_some())
+            + 6 * self.light_groups.len() as u64;
         // Planar float channels plus encoding and the returned in-memory file.
         painting::memory::room_for(self.pixels.len() as u64 * count * 16)
             .map_err(|e| e.to_string())?;
@@ -154,6 +167,14 @@ impl BakedLightmap {
         add("coverage", self.coverage.clone());
         for (c, color) in ["R", "G", "B"].into_iter().enumerate() {
             add(color, self.pixels.iter().map(|p| p[c]).collect());
+            for group in self.light_groups() {
+                for (kind, data) in [("direct", &group.direct), ("indirect", &group.indirect)] {
+                    add(
+                        &format!("light.{}.{kind}.{color}", group.name),
+                        data.iter().map(|p| p[c]).collect(),
+                    );
+                }
+            }
             if let Some(axes) = self.directions() {
                 for (i, axis) in ["axisX", "axisY", "axisZ"].into_iter().enumerate() {
                     add(
@@ -227,6 +248,10 @@ impl BakedLightmap {
                             }
                             if let Some(visibility) = &mut self.visibility {
                                 visibility[i] = visibility[at];
+                            }
+                            for group in &mut self.light_groups {
+                                group.direct[i] = group.direct[at];
+                                group.indirect[i] = group.indirect[at];
                             }
                             seen[i] = true;
                             queue.push(i as u32);
@@ -377,11 +402,12 @@ struct Receiver<'a> {
     uv: Triangle,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Sum {
     light: DVec3,
     axes: [DVec3; 3],
     visibility: visibility::Sum,
+    groups: Vec<[DVec3; 2]>,
 }
 
 struct Atlas<'a> {
@@ -389,6 +415,7 @@ struct Atlas<'a> {
     faces: Vec<Receiver<'a>>,
     studio: &'a Studio,
     path: RenderSettings,
+    groups: groups::Selection,
 }
 
 impl Atlas<'_> {
@@ -492,7 +519,13 @@ impl Atlas<'_> {
             .ok_or_else(|| "Invalid receiver shading".into())
     }
 
-    fn incoming(&self, receiver: &Hit, mut random: Random, axes: &mut [DVec3; 3]) -> Vec3 {
+    fn incoming(
+        &self,
+        receiver: &Hit,
+        mut random: Random,
+        sum: &mut Sum,
+        scratch: &mut Option<Box<shot::native::lightmap::Recording>>,
+    ) -> Vec3 {
         let studio = self.studio;
         let origin = receiver.position + receiver.offset_normal;
         let mut lighting = Vec3::ZERO;
@@ -510,9 +543,11 @@ impl Atlas<'_> {
             };
             let flux = studio.working_space.from_rec709() * sample.irradiance * pass;
             if self.settings.directional {
-                directional::record(axes, sample.direction, flux / PI);
+                directional::record(&mut sum.axes, sample.direction, flux / PI);
             }
-            lighting += flux * (receiver.normal.dot(sample.direction) / PI);
+            let direct = flux * (receiver.normal.dot(sample.direction) / PI);
+            self.groups.direct(&mut sum.groups, 2 + lamp, direct);
+            lighting += direct;
         }
         let dir = if self.settings.directional {
             directional::hemisphere(receiver.normal, random.pair())
@@ -522,27 +557,37 @@ impl Atlas<'_> {
         if !receiver.reflects(dir) {
             return lighting;
         }
+        // Uniform solid-angle sampling uses 2*cosine. Cosine sampling already
+        // accounts for the entire cosine/π factor in the receiver response.
+        let weight = if self.settings.directional {
+            2. * receiver.normal.dot(dir)
+        } else {
+            1.
+        };
         let mut path = LightPath::indirect(origin, dir, random);
+        path.recording = scratch.take();
         let incoming = loop {
             let hit = studio.visible(path.origin, path.dir, &mut path.random);
             if self.settings.bounces == 0 {
-                break hit.map_or_else(
-                    || studio.sky(dir, false, path.random.pair()),
-                    |h| h.emission,
-                );
+                let (source, value) = match hit {
+                    None => (0, studio.sky(dir, false, path.random.pair())),
+                    Some(h) => (1, h.emission),
+                };
+                self.groups.direct(&mut sum.groups, source, value * weight);
+                break value;
             }
             if !path.bounce(studio, &self.path, hit.as_ref(), None) {
                 break path.result().truncate();
             }
         };
-        if self.settings.directional {
-            // Uniform solid-angle density 1/(2π), with 1/π from diffuse response.
-            directional::record(axes, dir, 2. * incoming);
-            lighting + incoming * (2. * receiver.normal.dot(dir))
-        } else {
-            // Cosine sampling already includes the receiver's cosine / π.
-            lighting + incoming
+        if let Some(mut rec) = path.recording {
+            self.groups.finish(&mut sum.groups, &mut rec, weight);
+            *scratch = Some(rec);
         }
+        if self.settings.directional {
+            directional::record(&mut sum.axes, dir, 2. * incoming);
+        }
+        lighting + incoming * weight
     }
 }
 
@@ -580,11 +625,15 @@ impl Renderer {
             return Ok(None);
         }
         let count = width * height;
+        let groups = groups::Selection::new(settings, studio.lights.light_count())?;
         // Film, dilation queue, active face records and a row of UV fragments.
         let texel_bytes = 24
             + 36 * u64::from(settings.directional)
             + 16 * u64::from(settings.ao_distance.is_some());
-        let bytes = count as u64 * texel_bytes + face_count as u64 * 288 + width as u64 * 1024;
+        let bytes = groups.bytes(width, count)
+            + count as u64 * texel_bytes
+            + face_count as u64 * 288
+            + width as u64 * 1024;
         painting::memory::room_for(bytes).map_err(|e| e.to_string())?;
         let mut faces = Vec::with_capacity(face_count);
         let scale = DVec2::new(width as f64, height as f64);
@@ -626,6 +675,7 @@ impl Renderer {
             }
         }
         let atlas = Atlas {
+            groups,
             settings,
             faces,
             studio,
@@ -643,13 +693,20 @@ impl Renderer {
             space: settings.output_space,
             pixels: vec![[0.; 3]; count],
             directions: settings.directional.then(|| vec![[[0.; 3]; 3]; count]),
+            light_groups: atlas.groups.layers(count),
             visibility: settings.ao_distance.map(|_| vec![[0.; 4]; count]),
             coverage: vec![0.; count],
             paths: 0,
         };
         let convert = studio.working_space.transform_to(settings.output_space);
         let mut active = Vec::new();
-        let mut sums = vec![Sum::default(); width];
+        let mut sums = vec![
+            Sum {
+                groups: vec![[DVec3::ZERO; 2]; map.light_groups.len()],
+                ..Sum::default()
+            };
+            width
+        ];
         let wave = (MAX_RAYS / width).max(1) as u32;
         for (y, start) in bins.into_iter().enumerate() {
             active.retain(|&(_, end)| y < end);
@@ -659,14 +716,19 @@ impl Renderer {
                 .iter()
                 .map(|pieces| pieces.iter().map(|p| p.area).sum::<f64>())
                 .collect();
-            sums.fill(Sum::default());
+            for sum in &mut sums {
+                sum.light = DVec3::ZERO;
+                sum.axes = [DVec3::ZERO; 3];
+                sum.visibility = visibility::Sum::default();
+                sum.groups.fill([DVec3::ZERO; 2]);
+            }
             for first in (0..settings.samples).step_by(wave as usize) {
                 if first > 0 && !progress(y, total) {
                     return Ok(None);
                 }
-                sums.par_iter_mut()
-                    .enumerate()
-                    .try_for_each(|(x, sum)| -> Result<(), String> {
+                sums.par_iter_mut().enumerate().try_for_each_init(
+                    || atlas.groups.start(),
+                    |scratch, (x, sum)| -> Result<(), String> {
                         let parts = &row[x];
                         if parts.is_empty() {
                             return Ok(());
@@ -694,10 +756,12 @@ impl Renderer {
                                 sum.visibility
                                     .add(studio, &hit, distance, ao, sample % 2 == 1);
                             }
-                            sum.light += atlas.incoming(&hit, random, &mut sum.axes).as_dvec3();
+                            let light = atlas.incoming(&hit, random, sum, scratch);
+                            sum.light += light.as_dvec3();
                         }
                         Ok(())
-                    })?;
+                    },
+                )?;
             }
             for x in 0..width {
                 if areas[x] <= 0. {
@@ -706,6 +770,18 @@ impl Renderer {
                 let i = y * width + x;
                 let mean = |sum: DVec3| convert * (sum / settings.samples as f64).as_vec3();
                 let light = mean(sums[x].light);
+                for (group, &[direct, indirect]) in map.light_groups.iter_mut().zip(&sums[x].groups)
+                {
+                    let (direct, indirect) = (mean(direct), mean(indirect));
+                    if !direct.is_finite() || !indirect.is_finite() {
+                        return Err(format!(
+                            "Non-finite baked group {} at ({x}, {y})",
+                            group.name
+                        ));
+                    }
+                    group.direct[i] = direct.to_array();
+                    group.indirect[i] = indirect.to_array();
+                }
                 if let Some(visibility) = &mut map.visibility {
                     visibility[i] = sums[x].visibility.finish(settings.samples)?;
                 }

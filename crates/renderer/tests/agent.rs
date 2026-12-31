@@ -791,8 +791,17 @@ fn atlas_pages_bakes_and_failed_replacement_share_one_geometry_revision() {
     let mut export = bake.clone();
     export["directional"] = json!(true);
     export["ao_distance"] = json!(4.0);
+    export["light_groups"] = json!({"sky":["environment"]});
+    export["per_light"] = json!(true);
     export["format"] = json!("exr");
     let image = call(&mut session, export.clone());
+    assert!(
+        image["result"]["light_groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["name"] == "sky")
+    );
     assert_eq!(image["result"]["visibility"], true, "{image}");
     assert_eq!(image["result"]["directional"], true, "{image}");
     assert_exr(&image);
