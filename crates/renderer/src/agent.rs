@@ -330,9 +330,13 @@ impl Session {
                 })?;
                 let count = command.materials.len();
                 let graphs = compile_bindings(command.materials, &self.images)?;
+                let displaced = renderer.has_displacement();
                 renderer
                     .set_materials(graphs)
                     .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
+                if displaced || renderer.has_displacement() {
+                    self.atlas.clear();
+                }
                 self.lightmap = None;
                 self.exports.clear();
                 Ok(json!({"bindings":count}))

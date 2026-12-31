@@ -23,6 +23,8 @@ use image::DynamicImage;
 use painting::SurfacePoint;
 use std::{collections::HashMap, sync::Arc};
 
+mod displacement;
+pub(crate) use displacement::Originals;
 mod graph;
 #[path = "materialx/image.rs"]
 mod managed_image;
@@ -44,8 +46,8 @@ mod texture;
 /// Local nodegraph definitions may bind typed interface inputs, use literal
 /// defaults and expose multiple numeric outputs. Up to 16 nested definitions,
 /// 32 aliases per port, 1024 expanded nodes and 512 numeric registers are
-/// supported. No external includes, source-code implementations, volumes,
-/// displacement or custom BSDF closures. Noise nodes use a point-sampled gradient lattice.
+/// supported per program. Material displacement moves existing vertices when
+/// bound. No external includes, executable code, volumes or custom closures.
 #[derive(Clone)]
 pub struct MaterialX(Arc<Program>);
 
@@ -146,6 +148,7 @@ impl MaterialX {
         self.0
             .code
             .iter()
+            .chain(self.0.displacement.iter().flat_map(|d| &d.code))
             .any(|op| matches!(op.op, Op::Uv | Op::NormalMap(..) | Op::Tangent { .. }))
     }
 
@@ -183,6 +186,12 @@ type Slot = usize;
 struct Program {
     code: Vec<Instruction>,
     surface: Surface,
+    displacement: Option<Displacement>,
+}
+
+struct Displacement {
+    code: Vec<Instruction>,
+    offset: Slot,
 }
 
 #[derive(Clone)]

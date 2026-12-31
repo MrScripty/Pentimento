@@ -6,6 +6,7 @@ use std::collections::HashSet;
 
 #[path = "definitions.rs"]
 mod definitions;
+mod displacement;
 use definitions::{Compiled, Definitions, Instance};
 pub(super) mod filters;
 pub(super) mod hex;
@@ -129,13 +130,39 @@ pub(super) fn compile(
         }
         first
     };
+    let mut displacement = None;
     let surface = if tag(selected) == "surfacematerial" && ty(selected)? == "material" {
         let input = c.lookup(selected, "surfaceshader")?;
-        if selected.children().filter(|n| n.is_element()).count() != 1
-            || tag(input) != "input"
-            || ty(input)? != "surfaceshader"
-        {
-            return Err("expected only the surfaceshader input on the surface material".into());
+        for port in selected.children().filter(|n| n.is_element()) {
+            if tag(port) != "input" {
+                return Err("expected a material input".into());
+            }
+            match (name(port)?, ty(port)?) {
+                ("surfaceshader", "surfaceshader") => {}
+                ("displacementshader", "displacementshader") => {
+                    let (source, end) = c.source(port)?;
+                    if source == end && source.attribute("value") == Some("") {
+                        continue;
+                    }
+                    if ty(source)? != "displacementshader" || end.has_attribute("channels") {
+                        return Err("expected displacement shader".into());
+                    }
+                    let Compiled::Value(offset) = c.lower(source)? else {
+                        return Err("expected displacement shader".into());
+                    };
+                    if c.code.iter().any(|i| matches!(i.op, Op::Time)) {
+                        return Err(
+                            "displacement must be static. Bind pentimento:frame instead of time"
+                                .into(),
+                        );
+                    }
+                    displacement = Some(Displacement {
+                        code: std::mem::take(&mut c.code),
+                        offset,
+                    });
+                }
+                _ => return Err("unsupported surface material input".into()),
+            }
         }
         c.source(input)?.0
     } else {
@@ -150,6 +177,7 @@ pub(super) fn compile(
     Ok(Program {
         code: c.code,
         surface,
+        displacement,
     })
 }
 
@@ -192,6 +220,8 @@ impl<'a> Compiler<'a> {
                 let mut ports = Ports::new(self, el)?;
                 let result = if matches!(ty(el)?, "string" | "filename") {
                     Compiled::Uniform(ports.uniform_node()?)
+                } else if ty(el)? == "displacementshader" {
+                    Compiled::Value(ports.displacement()?)
                 } else if ty(el)? == "surfaceshader" {
                     Compiled::Shader(match tag(el) {
                         "standard_surface" | "surface_unlit" | "convert" => ports.surface()?,
@@ -223,7 +253,12 @@ impl<'a> Compiler<'a> {
                     self.shaders.insert(el.id(), s);
                 }
                 Compiled::Value(slot) => {
-                    if !matches!(ty(el)?, "multioutput" | "integer" | "matrix33" | "matrix44") {
+                    if ty(el)? == "displacementshader" {
+                        self.code[slot].width = 3;
+                    } else if !matches!(
+                        ty(el)?,
+                        "multioutput" | "integer" | "matrix33" | "matrix44"
+                    ) {
                         self.code[slot].width = width(ty(el)?)?;
                     }
                     self.slots.insert(el.id(), slot);

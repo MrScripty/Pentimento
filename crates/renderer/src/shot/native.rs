@@ -115,6 +115,7 @@ impl Frame {
 /// output color does not rebuild meshes, spatial indices or material graphs.
 pub struct Renderer {
     pub(crate) studio: Studio,
+    originals: materialx::Originals,
     #[cfg(feature = "gpu")]
     device: Option<gpu::Intersector>,
     #[cfg(feature = "gpu")]
@@ -137,6 +138,7 @@ impl Renderer {
         studio.prepare_lights()?;
         Ok(Self {
             studio,
+            originals: Default::default(),
             #[cfg(feature = "gpu")]
             device: None,
             #[cfg(feature = "gpu")]
@@ -253,7 +255,14 @@ impl Renderer {
         self.studio.working_space
     }
 
+    pub(crate) fn has_displacement(&self) -> bool {
+        self.originals.active()
+    }
+
     /// Replace all overrides as one operation. A failure keeps the previous set.
+    /// Static displacement runs on the original triangle corners at bind time.
+    /// Supply a sufficiently tessellated mesh and regenerate atlas layouts
+    /// after displacement changes to preserve the requested texel density.
     pub fn set_materials(&mut self, mut materials: BTreeMap<u64, MaterialX>) -> Result<(), String> {
         let mut next = Vec::with_capacity(self.studio.objects.len());
         for object in &self.studio.objects {
@@ -268,17 +277,11 @@ impl Renderer {
         if let Some(id) = materials.keys().next() {
             return Err(format!("No visible renderable object with project ID {id}"));
         }
-        let swap = |studio: &mut Studio, bindings: &mut Vec<Option<MaterialX>>| {
-            for (object, graph) in studio.objects.iter_mut().zip(bindings) {
-                std::mem::swap(&mut object.materialx, graph);
-            }
-        };
-        swap(&mut self.studio, &mut next);
-        match emitter::Emitters::new(&self.studio) {
-            Ok(lights) => self.studio.emitters = lights,
-            Err(error) => {
-                swap(&mut self.studio, &mut next);
-                return Err(error);
+        if self.originals.bind(&mut self.studio, next)? {
+            // Re-upload the new hierarchy lazily on the next GPU job.
+            #[cfg(feature = "gpu")]
+            {
+                self.device = None;
             }
         }
         Ok(())
