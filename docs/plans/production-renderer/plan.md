@@ -2,7 +2,7 @@
 
 **Status** Active · **Acceptance** partial · **Current phase** M2a Render page
 
-**Next slice** Merge `renderer/page`: the page in egui with the traced view, its tools, and lights, surroundings, camera and material beside it.
+**Next slice** Merge `renderer/page`, `renderer/lighting` and `renderer/mixer` into the parent, then begin the complete GPU path on `renderer/gpu`.
 
 [Goal](goal.md) · [Issues](issues.md) · [Record of the foundation](reports/foundation.md) · [Renderer guide](../../renderer.md)
 
@@ -23,7 +23,7 @@
 | M1 | Stable base | All checks pass on the parent. The reef and the example projects match `main` within noise. | Active |
 | M2a | Render page in egui: traced view, device, quality, regions | An artist can enter Render, watch the picture converge, edit a light and see it restart, all through the real window. | Active |
 | M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Implemented, checks pending |
-| M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Planned |
+| M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Implemented, checks pending |
 | M3 | Complete GPU path | The reef renders on the GPU and matches the CPU within noise. Time and memory recorded. | Planned |
 | M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. | Planned |
 | M5 | Motion and effects | Blur, hair, uneven volumes and steady filtering match references on fixtures. | Planned |
