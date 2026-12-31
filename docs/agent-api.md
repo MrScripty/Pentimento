@@ -205,7 +205,7 @@ Use the following edit fields with the corresponding `op`.
   flags. For example `"alpha":{"Mask":0.5}` selects a cutoff of one half.
 - `texture` takes `id`, `slot`, absolute image `path` or null to remove it,
   and optional `repeat` (default false). The `base_color` and `emissive` maps
-  honor embedded profiles. Use [`source_space`](color-management.md#check-or-override-a-texture)
+  honor embedded profiles. Use [`source_space`](https://github.com/MrScripty/Pentimento/blob/main/docs/color-management.md#check-or-override-a-texture)
   to override an image encoding, for example `display-p3` or `acescg`. `metallic_roughness` stores roughness in green and metalness in
   blue. `normal` uses tangent space and `occlusion` uses the red channel.
   These three data maps store linear values. Inspect `textures` for dimensions,
@@ -613,11 +613,11 @@ on its [Render page](render-page.md), the others under **Present**. The agent co
 `render_animation` always use the CPU path tracer. The [camera example](../tests/agent/rendering.py)
 exercises fresh-process rendering, depth of field, exposure, alpha and EXR.
 For hybrid GPU tracing, MaterialX overrides and additional EXR passes, save
-the project and use the [native render command](renderer.md).
+the project and use the [native render command](https://github.com/MrScripty/Pentimento/blob/main/docs/renderer.md).
 For repeated shots use `pentimento-render PROJECT --serve` or load an
-inline mesh with `pentimento-render-agent`. The separate [render protocol](render-agent.md)
+inline mesh with `pentimento-render-agent`. The separate [render protocol](https://github.com/MrScripty/Pentimento/blob/main/docs/render-agent.md)
 returns image bytes or linear pixel statistics. Saved projects default to
-[ACEScg transport](color-management.md). Inline scenes default to linear Rec.709.
+[ACEScg transport](https://github.com/MrScripty/Pentimento/blob/main/docs/color-management.md). Inline scenes default to linear Rec.709.
 
 For a quick preview from another angle, `render` takes these independent
 `settings`. Each field defaults separately.
