@@ -6716,6 +6716,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pentimento-renderer-c"
+version = "0.1.0"
+dependencies = [
+ "pentimento-renderer",
+]
+
+[[package]]
 name = "pentimento-scene"
 version = "0.1.0"
 dependencies = [

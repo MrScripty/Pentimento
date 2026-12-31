@@ -6,6 +6,7 @@ members = [
     "crates/config",
     "crates/scene",
     "crates/renderer",
+    "bindings/c",
     "crates/color",
     "crates/webview",
     "crates/ipc",

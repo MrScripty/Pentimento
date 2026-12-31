@@ -1,6 +1,6 @@
 # Path tracing
 
-Use the [standalone Rust crate](../crates/renderer/README.md) for in-memory scenes and linear pixels. Use the [JSON Lines worker](render-agent.md) to keep geometry and shaders loaded between agent requests. Both default to the same integrator as the project command below.
+Use the [standalone Rust crate](../crates/renderer/README.md) for in-memory scenes and linear pixels. Use the [JSON Lines worker](render-agent.md) to keep geometry and shaders loaded between agent requests. Native hosts can also embed the [C shared library](../bindings/c/README.md) and borrow linear outputs. All three use the same default integrator as the project command below. Open a saved editable EXR in the [Light Mixer](render-agent.md#interactive-light-mixer) for post-render adjustments.
 
 ## Rendering a saved project
 

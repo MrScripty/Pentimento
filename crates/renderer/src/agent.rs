@@ -251,6 +251,12 @@ impl Session {
         self
     }
 
+    /// Borrow the entire encoded or linear output of a chunked request.
+    /// The borrow ends before any further command can mutate the session.
+    pub fn output_bytes(&self, handle: u64) -> Option<&[u8]> {
+        self.exports.get(handle).ok()
+    }
+
     /// Process a single request and return a complete JSON reply without LF.
     pub fn request_json(&mut self, line: &str) -> String {
         if line.len() > MAX_REQUEST_BYTES {

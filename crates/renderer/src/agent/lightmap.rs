@@ -220,7 +220,7 @@ impl Exports {
         self.bytes = None;
     }
 
-    fn get(&self, handle: u64) -> Result<&[u8], Failure> {
+    pub(super) fn get(&self, handle: u64) -> Result<&[u8], Failure> {
         self.bytes
             .as_deref()
             .filter(|_| self.handle == handle)
