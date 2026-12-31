@@ -165,3 +165,15 @@ The headless APIs and native worker have the following evidence. These checks co
 * **A2–A3**. Worker commands page chart UVs and reuse prepared geometry. [Progressive tests](../../../crates/renderer/tests/progressive.rs) compare interrupted and uninterrupted CPU renders, including both denoisers, adaptive sampling and exact final EXR bytes. Persistent checkpoints require a trusted caller to supply a stable scene key.
 
 Ordinary `render` and progressive `finish` now also support `exr_chunks` for extra passes. The optimized worker produced an 8,495,909-byte multichannel EXR for the one-sample, denoised 1920 × 1080 test in [render_client.py](../../../tests/agent/render_client.py) with `--hd`. Compression varies by image. The worker retains the complete file during download.
+
+### Transport and large scenes
+
+| Slice | Scope | Evidence and limits |
+| --- | --- | --- |
+| G4 | Resident glass | [GPU tests](../../../crates/renderer/src/gpu/resident/tests/glass.rs) cover nested indices, Fresnel events, tint, refraction and internal reflection. General CPU and hybrid paths still assume air at each boundary. |
+| T2 | Spot, rectangle and disk lights | [Area light tests](../../../crates/renderer/tests/area_lights.rs) exercise sampling and visibility in the general renderer. |
+| T3 | [Bounded media](../../volume.md) | Homogeneous absorption, emission and single scattering on the CPU and hybrid paths. Relighting stores a fourth scattering category. |
+| X4 | MaterialX lights and volumes | [SDK sweep](../../materialx-coverage.md) accepts at least one form of all 689 standard library definitions. Three transforms pass only in compact form. Two separate surface probes fail. Numerical conformance remains open. |
+| A4 | [Packed input](../../render-agent.md#uploading-geometry-and-textures) | Native and Python tests cover signed color, multiple chunks, failed loads, retries and handle retirement. |
+
+With Rust 1.99.1, the renderer passed 167 default and 161 CPU-only tests, including doctests. The 30 additional hardware tests passed separately on Intel and NVIDIA. Both builds passed Clippy with warnings denied. The Python OCIO check measured a maximum absolute channel error of 0.00000191 and identical 8-bit preview values for the tested patches.

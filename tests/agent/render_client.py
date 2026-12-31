@@ -1,5 +1,6 @@
 """Integration checks for the local Python client, with optional display probes."""
 import argparse
+from array import array
 import io
 from pathlib import Path
 import sys
@@ -69,6 +70,34 @@ def archive(worker, executable):
             assert half[:4].tolist() == [2, -0.0625, 0.125, 1]
 
 
+def uploads(worker):
+    # Force a second request for the last row of this texture.
+    color = array("f", [-0.25, 4, 0.125, 1])
+    buffers = [
+        worker.upload("positions", array("f", [-5, -5, 0, 5, -5, 0, 0, 5, 0]), mesh=0),
+        worker.upload("indices", array("I", [0, 1, 2]), mesh=0),
+        worker.upload("uvs", array("f", [0, 0, 1, 0, 0.5, 1]), mesh=0),
+        worker.upload("texture", color * (256 * 257), size=[256, 257],
+                      source_space="acescg", format="rgba32f"),
+    ]
+    scene = {"materials": [{"unlit": True, "base_texture": 0}], "meshes": [{"id": 7}]}
+    try:
+        worker.request("load", scene=scene, buffers=buffers + buffers[:1])
+    except RenderError as error:
+        assert error.code == "invalid_request"
+    else:
+        raise AssertionError("Duplicate upload consumed")
+    worker.request("load", scene=scene, working_space="acescg", buffers=buffers)
+    _, rgba = worker.linear(size=[2, 2], samples=1, job=job())
+    assert rgba == color * 4
+    try:
+        worker.request("load", scene=scene, buffers=buffers)
+    except RenderError as error:
+        assert error.code == "invalid_handle"
+    else:
+        raise AssertionError("Consumed upload reused")
+
+
 def full_hd(worker):
     load(worker, [4, -0.125, 0.25])
     shot = job()
@@ -128,6 +157,7 @@ if __name__ == "__main__":
     with Worker(args.worker) as session:
         basic(session)
         archive(session, args.worker)
+        uploads(session)
         if args.hd:
             full_hd(session)
         if args.ocio:

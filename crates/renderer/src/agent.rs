@@ -27,6 +27,7 @@ mod lightmap;
 mod limits;
 mod progressive;
 mod transport;
+mod upload;
 
 /// Unsupported versions are rejected before command decoding.
 pub const API_VERSION: u64 = 1;
@@ -80,6 +81,8 @@ struct Load {
     materials: Vec<Binding>,
     #[serde(default)]
     images: Vec<Image>,
+    #[serde(default)]
+    buffers: Vec<upload::Binding>,
 }
 
 #[derive(Deserialize)]
@@ -200,6 +203,7 @@ pub struct Session {
     job_id: u64,
     exports: lightmap::Exports,
     atlas: atlas::Layouts,
+    uploads: upload::Uploads,
     defaults: Job,
     images: HashMap<String, MaterialImage>,
 }
@@ -224,6 +228,7 @@ impl Session {
             job_id: 0,
             exports: lightmap::Exports::default(),
             atlas: atlas::Layouts::default(),
+            uploads: Default::default(),
             defaults,
             images: HashMap::new(),
         }
@@ -305,7 +310,7 @@ impl Session {
                 let _: Empty = serde_json::from_str(raw)?;
                 Ok(json!({
                     "loaded":self.renderer.is_some(),
-                    "operations":["describe","set_display","view","load","set_materials","render","render_diffuse_gpu","render_ggx_gpu","begin","advance","finish","cancel","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","archive","read_chunk","release","clear"],
+                    "operations":["describe","begin_upload","upload_chunk","discard_upload","set_display","view","load","set_materials","render","render_diffuse_gpu","render_ggx_gpu","begin","advance","finish","cancel","bake","atlas","atlas_uvs","bake_atlas","lightmap","relight","archive","read_chunk","release","clear"],
                     "atlas_id":self.atlas.current(),
                     "progressive":self.active.as_ref().map(progressive::Active::info),
                     "lightmap_sources":self.lightmap.as_ref().map(crate::FrameLightmap::sources),
@@ -320,6 +325,7 @@ impl Session {
                     "default_job":self.defaults,
                     "limits":{
                         "request_bytes":MAX_REQUEST_BYTES, "id_bytes":MAX_ID_BYTES,
+                        "upload_bytes":upload::MAX_BYTES,"buffers":upload::MAX_BUFFERS,
                         "image_bytes":MAX_IMAGE_BYTES, "edge":MAX_EDGE,
                         "pixels":MAX_PIXELS, "pass_pixels":MAX_PASS_PIXELS,
                         "lightmap_pixels":lightmap::MAX_PIXELS,
@@ -337,6 +343,9 @@ impl Session {
             }
             "set_display" => self.set_display(raw),
             "view" => self.view(raw),
+            "begin_upload" => self.uploads.begin(raw),
+            "upload_chunk" => self.uploads.append(raw),
+            "discard_upload" => self.uploads.discard(raw),
             "load" => {
                 limits::load(raw)?;
                 self.load(serde_json::from_str(raw)?)
@@ -381,6 +390,7 @@ impl Session {
             "clear" => {
                 let _: Empty = serde_json::from_str(raw)?;
                 self.replace_scene(None, HashMap::new());
+                self.uploads.clear();
                 self.display = None;
                 Ok(json!({"loaded":false}))
             }
@@ -406,7 +416,8 @@ impl Session {
         self.exports.clear();
     }
 
-    fn load(&mut self, command: Load) -> Result<Value, Failure> {
+    fn load(&mut self, mut command: Load) -> Result<Value, Failure> {
+        self.uploads.apply(&mut command.scene, &command.buffers)?;
         limits::geometry(&command.scene)?;
         let mut images = HashMap::new();
         let mut used = HashSet::new();
@@ -463,6 +474,7 @@ impl Session {
                 .set_materials(materials)
                 .map_err(|e| Failure::new(Code::InvalidMaterial, e))?;
         }
+        self.uploads.consume(&command.buffers);
         self.replace_scene(Some(renderer), images);
         Ok(json!({"loaded":true}))
     }

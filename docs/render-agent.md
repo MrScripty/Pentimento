@@ -155,6 +155,34 @@ Use metres, world Y up and linear Rec.709 colors for material constants, vertex 
 * Optional `materialx_lights` entries contain inline `xml`, an optional top-level lightshader `name`, optional `properties` and `shadows` (default true). These lights follow the built-in sources in the `lamp_N` sequence. The combined limit is 128 lights. Use the [MaterialX guide](materialx-coverage.md) for supported ports, units and attenuation. Both shader lights and [homogeneous volumes](volume.md) work in the general CPU and hybrid paths.
 * The command-level `materials` array assigns [MaterialX surfaces](renderer.md#materialx) by mesh ID. Each record has `object`, inline `xml` and optional material `name`. Use `images` such as `[{"key":"paint.png","texture":0}]` to resolve literal filename keys to texture indices. Both keys and indices must be unique. MaterialX uses the graph's color labels and addressing settings. Unlabeled inline image nodes use the texture encoding. Unmarked color literals default to linear Rec.709. Bind concrete UDIM tiles separately. External includes and arbitrary shader code are unsupported.
 
+## Uploading geometry and textures
+
+Use the [Python client](../bindings/python/pentimento_renderer/__init__.py) to send packed arrays across multiple requests. This example loads a signed, scene-linear texture without clipping its red or green channels.
+
+```python
+from array import array
+from pentimento_renderer import Worker
+
+with Worker("target/release/pentimento-render-agent") as worker:
+    buffers = [
+        worker.upload("positions", array("f", [-5,-5,0, 5,-5,0, 0,5,0]), mesh=0),
+        worker.upload("indices", array("I", [0,1,2]), mesh=0),
+        worker.upload("uvs", array("f", [0,0, 1,0, 0.5,1]), mesh=0),
+        worker.upload("texture", array("f", [-0.25,4,0.125,1]), size=[1,1],
+                      format="rgba32f", source_space="acescg"),
+    ]
+    scene = {"materials": [{"unlit": True, "base_texture": 0}], "meshes": [{"id": 7}]}
+    worker.request("load", scene=scene, working_space="acescg", buffers=buffers)
+    print(worker.request("render", format="stats", size=[64,48], samples=1))
+```
+
+For direct protocol use, call `begin_upload` with a positive `byte_length` divisible by four. Append `upload_chunk` requests with the returned `upload_id`, byte `offset` starting at zero and `data_base64` (at most 1 MiB decoded per chunk). Use the returned offset for the next chunk. When `complete` is true, include that ID once in the `load` command's `buffers` array.
+
+* Mesh bindings have `upload_id`, `target` and a zero-based `mesh` index into `scene.meshes`. Use tightly packed little-endian f32 triples for `positions` and `normals`, pairs for `uvs`, RGBA for `colors` and little-endian u32 for `indices`. Leave the corresponding inline array empty.
+* Texture bindings have `upload_id`, `target` set to `texture`, `size` as [width, height], `format` and optional `repeats`. Textures append after inline entries in binding order. Use row-major straight RGBA. Set `source_space` for color to convert RGB into signed linear ACEScg. It is required for little-endian `rgba32f`. Omit it on `rgba8` numeric maps to preserve the bytes.
+
+The worker reserves at most 512 MiB across 4,096 pending buffers. Expanded uploads in a load also have a 512 MiB limit. A successful load consumes the listed handles. Failed loads preserve the pending uploads and the previous scene. Use `discard_upload` with an `upload_id` to release one buffer or `clear` to discard the scene and all uploads.
+
 ## Changing materials between shots
 
 For the triangle above, send these requests after loading it and before clearing it. The first request assigns an unlit green surface to mesh 7. The second measures the image and the third restores the original surface.

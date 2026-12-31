@@ -72,6 +72,38 @@ class Worker:
             raise RenderError(reply["error"])
         return reply["result"]
 
+    def upload(self, target, data, **metadata):
+        """Stage contiguous bytes, float32 attributes or uint32 triangle indices.
+
+        Return an entry for load's buffers list. A successful load consumes it.
+        Supply packed little-endian bytes or a native array.array instance.
+        """
+        if isinstance(data, array.array):
+            expected = "I" if target == "indices" else "f"
+            if target == "texture" and metadata.get("format") == "rgba8":
+                expected = "B"
+            if data.typecode != expected or data.itemsize != (1 if expected == "B" else 4):
+                raise ValueError(f"Expected array typecode {expected}")
+            if sys.byteorder != "little" and data.itemsize > 1:
+                data = data[:]
+                data.byteswap()
+        view = memoryview(data).cast("B")
+        size = self.limits["chunk_bytes"]
+        handle = self.request("begin_upload", byte_length=len(view))["upload_id"]
+        try:
+            for offset in range(0, len(view), size):
+                frame = view[offset:offset + size]
+                reply = self.request(
+                    "upload_chunk", upload_id=handle, offset=offset,
+                    data_base64=base64.b64encode(frame).decode("ascii"),
+                )
+                if reply["offset"] != offset + len(frame):
+                    raise RuntimeError("Unexpected upload offset")
+        except Exception:
+            self.request("discard_upload", upload_id=handle)
+            raise
+        return {**metadata, "target": target, "upload_id": handle}
+
     @contextmanager
     def chunks(self, result):
         """Yield an iterator over a chunked result. Release even on early exit."""

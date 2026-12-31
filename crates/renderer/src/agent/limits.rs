@@ -83,6 +83,8 @@ struct Load {
     materials: Count,
     #[serde(default)]
     images: Count,
+    #[serde(default)]
+    buffers: Count,
 }
 
 pub(super) fn load(raw: &str) -> Result<(), Failure> {
@@ -97,6 +99,7 @@ pub(super) fn load(raw: &str) -> Result<(), Failure> {
             .saturating_add(shape.materialx_lights.0)
             > LIGHTS
         || shape.materials.0 > BINDINGS
+        || shape.buffers.0 > super::upload::MAX_BUFFERS
         || shape.images.0 > TEXTURES
     {
         return Err(Failure::limit());
