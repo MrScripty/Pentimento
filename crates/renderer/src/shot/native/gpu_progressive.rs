@@ -16,6 +16,11 @@ pub struct GpuProgressive {
 }
 
 impl Renderer {
+    /// Whether the scene is already on the GPU, so that pictures start at once.
+    pub fn is_on_gpu(&self) -> bool {
+        self.tracer.is_some()
+    }
+
     /// Start sampling on the GPU, which traces and shades whole paths. The scene is copied
     /// to it the first time. A scene that it cannot trace yet is refused with the reason.
     pub fn gpu_progressive(&mut self, job: &Job) -> Result<GpuProgressive, String> {
@@ -62,13 +67,11 @@ impl GpuProgressive {
 
     pub fn progress(&self) -> Progress {
         let (samples, next_pixel) = self.run.done();
-        let s = &self.job.settings;
-        let count = u64::from(s.width) * u64::from(s.height);
         Progress {
             samples,
             next_pixel,
-            target: s.samples,
-            paths: count * u64::from(samples) + next_pixel as u64,
+            target: self.job.settings.samples,
+            paths: self.run.paths(),
             complete: self.run.is_complete(),
         }
     }
@@ -81,17 +84,58 @@ impl GpuProgressive {
 
     /// As [Progressive::cleaned_preview].
     pub fn cleaned_preview(&self) -> Result<Frame, String> {
-        self.show(true)
+        match self.run.keeps_guides() {
+            true => self.cleaned(),
+            false => self.preview(),
+        }
     }
 
     /// As [Progressive::preview].
     pub fn preview(&self) -> Result<Frame, String> {
-        self.show(false)
+        let state = self.collect(false, false)?;
+        state.so_far(false, state.report(self.device(), self.working))
     }
 
-    fn show(&self, clean: bool) -> Result<Frame, String> {
-        let state = self.collect(clean, false)?;
-        state.so_far(clean, state.report(self.device(), self.working))
+    /// The filter of the host gives the same picture, but later.
+    fn cleaned(&self) -> Result<Frame, String> {
+        let job = &self.job;
+        let mut settings = job.settings.clone();
+        settings.denoise = false;
+        settings.samples = self.progress().samples.max(1);
+        let output =
+            (self.working != job.output_space).then(|| self.working.transform_to(job.output_space));
+        let light = self.run.clean(settings.samples)?;
+        let mut film = Film::new(settings, job.view, job.output_space)?;
+        film.pixels
+            .par_iter_mut()
+            .zip(&light)
+            .for_each(|(pixel, from)| {
+                let from = Vec4::from(*from);
+                *pixel = output.map_or(from, |m| (m * from.truncate()).extend(from.w));
+            });
+        if film.pixels.par_iter().any(|p| !p.is_finite()) {
+            return Err("Color conversion overflowed the picture".into());
+        }
+        film.first = film.pixels.len();
+        let report = RenderReport {
+            device: self.device(),
+            size: [job.settings.width, job.settings.height],
+            paths: self.run.paths(),
+            working_space: self.working,
+            output_space: job.output_space,
+        };
+        Ok(Frame {
+            report,
+            film,
+            passes: None,
+        })
+    }
+
+    /// The same with the filter of the host.
+    #[cfg(test)]
+    fn cleaned_by_host(&self) -> Result<Frame, String> {
+        let state = self.collect(true, false)?;
+        state.so_far(true, state.report(self.device(), self.working))
     }
 
     /// As [Progressive::pass_rgba8].
@@ -102,8 +146,15 @@ impl GpuProgressive {
     /// As [Progressive::finish].
     pub fn finish(
         self,
-        progress: impl FnMut(usize, usize) -> bool,
+        mut progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Option<Frame>, String> {
+        if self.run.keeps_guides() && !self.job.passes && self.run.is_complete() {
+            let rows = self.job.settings.height as usize;
+            return match progress(rows, rows) {
+                true => self.cleaned().map(Some),
+                false => Ok(None),
+            };
+        }
         let state = self.collect(true, true)?;
         let report = state.report(self.device(), self.working);
         state.finish(report, progress)

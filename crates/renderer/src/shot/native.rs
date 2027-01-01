@@ -189,6 +189,15 @@ impl Renderer {
         })
     }
 
+    /// The same scene for a single picture that is traced step by step on the CPU.
+    pub fn offline(
+        self,
+        settings: RenderSettings,
+        view: View,
+    ) -> Result<super::OfflineRender, String> {
+        super::OfflineRender::of(self.studio, settings, view)
+    }
+
     /// Trace opaque Lambertian materials entirely on the selected hardware
     /// GPU. This explicit integrator uses base color as diffuse reflectance
     /// without the hybrid renderer's grazing dielectric reflection.

@@ -58,14 +58,13 @@ fn pattern_at(lamp: Lamp, at: vec3f) -> vec3f {
     let depth = dot(lamp.row_z, whole);
     if depth <= 0.0 { return vec3f(1.0); }
     let uv = vec2f(dot(lamp.row_x, whole), dot(lamp.row_y, whole)) / depth + vec2f(0.5);
-    let image = images[lamp.image];
-    var color: vec3f;
+    var places = array(uv, vec2f(0.0));
+    var shares = vec2f(1.0, 0.0);
     if (lamp.flags & PICTURE) != 0u {
-        let repeated = (lamp.flags & REPEATED) != 0u;
-        if !repeated && (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) {
-            color = vec3f(0.0);
-        } else {
-            color = sample_image(image, select(uv, uv + lamp.drift.xy, repeated), false).xyz;
+        if (lamp.flags & REPEATED) != 0u {
+            places[0] += lamp.drift.xy;
+        } else if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+            shares.x = 0.0;
         }
     } else {
         let bent = uv + 0.016 * vec2f(sin(TAU * (dot(uv, vec2f(0.9, 1.7)) + lamp.sway)),
@@ -73,8 +72,13 @@ fn pattern_at(lamp: Lamp, at: vec3f) -> vec3f {
         let turned = 1.17 * vec2f(dot(bent, vec2f(0.7986, -0.6018)), dot(bent, vec2f(0.6018, 0.7986)));
         let layer = sin(TAU * dot(uv, vec2f(0.31, 0.17))) * sin(TAU * dot(uv, vec2f(-0.13, 0.37)) + 1.0);
         let t = clamp((layer + 0.12) / 0.24, 0.0, 1.0);
-        color = mix(sample_image(image, bent + lamp.drift.xy, false).xyz,
-            sample_image(image, turned + lamp.drift.zw, false).xyz, t * t * (3.0 - 2.0 * t));
+        shares.y = t * t * (3.0 - 2.0 * t);
+        shares.x = 1.0 - shares.y;
+        places = array(bent + lamp.drift.xy, turned + lamp.drift.zw);
+    }
+    var color = vec3f(0.0);
+    for (var i = 0u; i < 2u; i++) {
+        if shares[i] > 0.0 { color += shares[i] * sample_image(images[lamp.image], places[i], false).xyz; }
     }
     return mix(vec3f(1.0), color, lamp.strength);
 }
@@ -83,6 +87,7 @@ struct Beam {
     found: bool,
     direction: vec3f,
     distance: f32,
+    // Without the pattern of the lamp.
     irradiance: vec3f,
     // Per solid angle, for a lamp with an area.
     density: f32,
@@ -104,7 +109,7 @@ fn beam(lamp: Lamp, at: vec3f, direction: vec3f, distance: f32) -> Beam {
         if lamp.kind == BALL { slope = dot(direction, normalize(lamp.place - at)); }
         out.density = square / max(slope * lamp.area, 1e-12);
     }
-    out.irradiance = lamp.energy * (gain / max(square, 1e-10)) * pattern_at(lamp, at);
+    out.irradiance = lamp.energy * (gain / max(square, 1e-10));
     out.found = true;
     return out;
 }
@@ -113,7 +118,7 @@ fn beam(lamp: Lamp, at: vec3f, direction: vec3f, distance: f32) -> Beam {
 fn sample_lamp(lamp: Lamp, at: vec3f, u: vec2f) -> Beam {
     let none = Beam(false, vec3f(0.0), 0.0, vec3f(0.0), 0.0);
     if lamp.kind == DIRECTIONAL {
-        return Beam(true, lamp.place, FAR, lamp.energy * pattern_at(lamp, at), 0.0);
+        return Beam(true, lamp.place, FAR, lamp.energy, 0.0);
     }
     var delta = lamp.place - at;
     if lamp.kind == RECTANGLE {
@@ -170,17 +175,7 @@ fn panorama(direction: vec3f) -> vec3f {
     var turn = 0.0;
     if direction.x != 0.0 || direction.z != 0.0 { turn = atan2(direction.x, -direction.z) / TAU; }
     let place = vec2f(0.5 + turn, acos(clamp(direction.y, -1.0, 1.0)) / PI) * size - vec2f(0.5);
-    let corner = floor(place);
-    let t = place - corner;
-    let width = i32(image.width);
-    let x = i32(corner.x);
-    let y = i32(corner.y);
-    // Around the horizon it repeats. At the poles it ends.
-    let left = ((x % width) + width) % width;
-    let right = (left + 1) % width;
-    let top = mix(texel(image, vec2i(left, y), false), texel(image, vec2i(right, y), false), t.x);
-    let bottom = mix(texel(image, vec2i(left, y + 1), false), texel(image, vec2i(right, y + 1), false), t.x);
-    return mix(top, bottom, t.y).xyz;
+    return blend(image, place, false, true).xyz;
 }
 
 // Light of the surroundings. The camera may see something else.

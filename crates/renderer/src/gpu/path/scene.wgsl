@@ -51,13 +51,21 @@ struct Look {
     far_color: vec4f,
     uv: vec4f,
     shift: vec4f,
-    // Base, normal, surface, occlusion.
-    maps_a: vec4u,
-    // Emission, reflectance, finish, amounts.
-    maps_b: vec4u,
-    // Reach, far color, flags.
-    maps_c: vec4u,
+    // Pictures or NONE in the order of the constants, and flags last.
+    maps: array<vec4u, 3>,
 }
+
+const BASE = 0u;
+const NORMAL = 1u;
+const SURFACE = 2u;
+const OCCLUSION = 3u;
+const EMISSION = 4u;
+const REFLECTANCE = 5u;
+const FINISH = 6u;
+const AMOUNTS = 7u;
+const REACH = 8u;
+const FAR_COLOR = 9u;
+const MAPS = 10u;
 
 struct Image {
     page: u32,
@@ -138,7 +146,10 @@ fn edge(a: vec3f, b: vec3f) -> f32 {
 }
 
 const STACK = 64u;
+// A node, or triangles with their count in the upper bits, and the distance to its box.
 var<private> stack: array<vec2u, STACK>;
+const COUNT_SHIFT = 28u;
+const PLACE = 0x0fffffffu;
 
 // The nearest surface below a node, or below the triangles of a leaf if `count` is not
 // zero. With `any_solid` the first thing that holds back all light ends the search.
@@ -153,12 +164,14 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
     var nearest = ray.limit;
     var hit = Contact(vec3f(0.0), NONE, vec3f(0.0), FAR);
     var height = 0u;
-    var next = vec2u(root, root_count);
+    var next = root | (root_count << COUNT_SHIFT);
     if d[z] == 0.0 || root == NONE { return hit; }
     loop {
-        var found = NONE;
-        if next.y > 0u {
-            for (var i = next.x; i < next.x + next.y; i++) {
+        let count = next >> COUNT_SHIFT;
+        if count > 0u {
+            let first = next & PLACE;
+            var ends = false;
+            for (var i = first; i < first + count; i++) {
                 let a = project(triangles[i].a - ray.origin, axis, shear);
                 let b = project(triangles[i].b - ray.origin, axis, shear);
                 let c = project(triangles[i].c - ray.origin, axis, shear);
@@ -172,20 +185,20 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
                     nearest = t;
                     hit.triangle = i;
                     hit.weights = weights;
-                    if any_solid && triangles[i].solid != 0u { found = i; break; }
+                    if any_solid && triangles[i].solid != 0u { ends = true; break; }
                 }
             }
-            if found != NONE { break; }
+            if ends { break; }
         } else {
-            let node = nodes[next.x];
+            let node = nodes[next];
             let a = enters(node.low_a, node.high_a, ray, inverse, nearest);
             let b = enters(node.low_b, node.high_b, ray, inverse, nearest);
-            let left = vec2u(node.child_a, node.count_a);
-            let right = vec2u(node.child_b, node.count_b);
+            let left = node.child_a | (node.count_a << COUNT_SHIFT);
+            let right = node.child_b | (node.count_b << COUNT_SHIFT);
             if a < FAR && b < FAR {
                 // Visit the nearer child first, so the farther one is usually culled.
                 let first = a <= b;
-                stack[height] = select(left, right, first);
+                stack[height] = vec2u(select(left, right, first), bitcast<u32>(max(a, b)));
                 height++;
                 next = select(right, left, first);
                 continue;
@@ -193,9 +206,14 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
             if a < FAR { next = left; continue; }
             if b < FAR { next = right; continue; }
         }
-        if height == 0u { break; }
-        height--;
-        next = stack[height];
+        // Skip what begins behind the nearest hit.
+        var found = false;
+        while height > 0u && !found {
+            height--;
+            next = stack[height].x;
+            found = bitcast<f32>(stack[height].y) <= nearest;
+        }
+        if !found { break; }
     }
     if hit.triangle != NONE {
         let tri = triangles[hit.triangle];
@@ -221,6 +239,8 @@ fn srgb_to_linear(v: vec3f) -> vec3f {
     return select(curve, v / 12.92, v <= vec3f(0.04045));
 }
 
+// Drivers copy a function to every place that calls it, and take long for large shaders.
+// So everything around these three has one call in a loop instead of several.
 fn texel(image: Image, xy: vec2i, color: bool) -> vec4f {
     let size = vec2i(i32(image.width), i32(image.height));
     var p = clamp(xy, vec2i(0), size - vec2i(1));
@@ -229,55 +249,46 @@ fn texel(image: Image, xy: vec2i, color: bool) -> vec4f {
         p = select(xy, size - vec2i(1), xy < vec2i(0));
         p = select(p, vec2i(0), p >= size);
     }
-    let at = u32(p.y) * image.width + u32(p.x);
+    let words = select(select(1u, 2u, image.kind == HALVES), 4u, image.kind == FLOATS);
+    let first = image.first + words * (u32(p.y) * image.width + u32(p.x));
+    var raw = vec4u(0u);
+    for (var i = 0u; i < words; i++) { raw[i] = word(image.page, first + i); }
     switch image.kind {
         case BYTES: {
-            let v = unpack4x8unorm(word(image.page, image.first + at));
-            if color && (image.flags & SRGB) != 0u {
-                return vec4f(srgb_to_linear(v.xyz), v.w);
-            }
+            let v = unpack4x8unorm(raw.x);
+            if color && (image.flags & SRGB) != 0u { return vec4f(srgb_to_linear(v.xyz), v.w); }
             return v;
         }
-        case HALVES: {
-            let i = image.first + 2u * at;
-            return vec4f(unpack2x16float(word(image.page, i)), unpack2x16float(word(image.page, i + 1u)));
-        }
-        case FLOATS: {
-            let i = image.first + 4u * at;
-            return bitcast<vec4f>(vec4u(word(image.page, i), word(image.page, i + 1u),
-                word(image.page, i + 2u), word(image.page, i + 3u)));
-        }
-        default: {
-            return vec4f(vec3f(bitcast<f32>(word(image.page, image.first + at))), 1.0);
-        }
+        case HALVES: { return vec4f(unpack2x16float(raw.x), unpack2x16float(raw.y)); }
+        case FLOATS: { return bitcast<vec4f>(raw); }
+        default: { return vec4f(vec3f(bitcast<f32>(raw.x)), 1.0); }
     }
 }
 
-// Interpolate around a place in texels.
-fn blend(image: Image, place: vec2f, color: bool) -> vec4f {
+// Interpolate around a place in texels. It goes around the horizon for a panorama.
+fn blend(image: Image, place: vec2f, color: bool, around: bool) -> vec4f {
     let corner = vec2i(floor(place));
     let t = place - floor(place);
-    let top = mix(texel(image, corner, color), texel(image, corner + vec2i(1, 0), color), t.x);
-    let bottom = mix(texel(image, corner + vec2i(0, 1), color), texel(image, corner + vec2i(1, 1), color), t.x);
-    return mix(top, bottom, t.y);
+    var left = vec4f(0.0);
+    var top = vec4f(0.0);
+    var row = vec4f(0.0);
+    for (var i = 0; i < 4; i++) {
+        var at = corner + vec2i(i & 1, i >> 1u);
+        if around {
+            let width = i32(image.width);
+            at.x = ((at.x % width) + width) % width;
+        }
+        let v = texel(image, at, color);
+        if (i & 1) == 0 { left = v; } else { row = mix(left, v, t.x); }
+        if i == 1 { top = row; }
+    }
+    // Shares that add up in steps keep even pictures exact.
+    return mix(top, row, t.y);
 }
 
 fn sample_image(image: Image, uv: vec2f, color: bool) -> vec4f {
     let at = select(clamp(uv, vec2f(0.0), vec2f(1.0)), uv - floor(uv), (image.flags & REPEATS) != 0u);
-    return blend(image, at * vec2f(f32(image.width), f32(image.height)) - vec2f(0.5), color);
-}
-
-fn data_map(index: u32, uv: vec2f) -> vec4f {
-    return sample_image(images[index], uv, false);
-}
-
-fn color_map(index: u32, uv: vec2f, textured: bool) -> vec4f {
-    if index == NONE || !textured { return vec4f(1.0); }
-    let image = images[index];
-    let v = sample_image(image, uv, true);
-    // Extended colors were converted when they were packed.
-    if image.kind != BYTES { return v; }
-    return vec4f(view.to_working * v.xyz, v.w);
+    return blend(image, at * vec2f(f32(image.width), f32(image.height)) - vec2f(0.5), color, false);
 }
 
 fn unpack_normal(bits: u32) -> vec3f {
@@ -349,7 +360,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     let tri = triangles[contact.triangle];
     let object = objects[tri.object];
     let look = looks[object.look];
-    let flags = look.maps_c.z;
+    let flags = look.maps[2].z;
     let w = contact.weights;
     let corners = corners_of(object, tri.face);
     let across = cross(tri.b - tri.a, tri.c - tri.a);
@@ -380,7 +391,21 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
             + corner_vector(object.colors, corners.z) * w.z;
         base *= vec4f(view.to_working * c.xyz, c.w);
     }
-    base *= color_map(look.maps_a.x, uv, textured);
+    // What the pictures of the material say here.
+    var maps: array<vec4f, MAPS>;
+    var drawn = 0u;
+    for (var i = 0u; i < MAPS; i++) {
+        let index = looks[object.look].maps[i >> 2u][i & 3u];
+        if index == NONE || !textured { continue; }
+        let image = images[index];
+        let color = i == BASE || i == EMISSION;
+        var v = sample_image(image, uv, color);
+        // Extended colors were converted when they were packed.
+        if color && image.kind == BYTES { v = vec4f(view.to_working * v.xyz, v.w); }
+        maps[i] = v;
+        drawn |= 1u << i;
+    }
+    if (drawn & (1u << BASE)) != 0u { base *= maps[BASE]; }
     hit.unlit = (flags & UNLIT) != 0u;
     hit.color = select(clamp(base.xyz, vec3f(0.0), vec3f(1.0)), base.xyz, hit.unlit);
     hit.opacity = 1.0;
@@ -389,11 +414,11 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
 
     // Glass, coat, glow and sheen.
     var finish = look.finish;
-    if look.maps_b.z != NONE && textured { finish = data_map(look.maps_b.z, uv); }
+    if (drawn & (1u << FINISH)) != 0u { finish = maps[FINISH]; }
     var rough = vec4f(1.0);
-    if look.maps_a.z != NONE && textured { rough = data_map(look.maps_a.z, uv); }
+    if (drawn & (1u << SURFACE)) != 0u { rough = maps[SURFACE]; }
     hit.occlusion = 1.0;
-    if look.maps_a.w != NONE && textured { hit.occlusion = data_map(look.maps_a.w, uv).x; }
+    if (drawn & (1u << OCCLUSION)) != 0u { hit.occlusion = maps[OCCLUSION].x; }
 
     var reflections = look.f0.w;
     var scatter = look.coat.z;
@@ -401,24 +426,19 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     var through = look.reach.w;
     var reach = look.reach.xyz;
     var far_color = look.far_color.xyz;
-    if look.maps_b.w != NONE && textured {
-        let amounts = data_map(look.maps_b.w, uv);
+    if (drawn & (1u << AMOUNTS)) != 0u {
+        let amounts = maps[AMOUNTS];
         reflections = amounts.x;
         scatter = amounts.y;
         glow = min(amounts.z / max(scatter, 1e-3), 1.0);
         through = amounts.w;
-        reach = vec3f(0.0);
-        if look.maps_c.x != NONE {
-            reach = data_map(look.maps_c.x, uv).xyz * look.far_color.w / max(scatter, 1e-3);
-        }
-        far_color = vec3f(0.0);
-        if look.maps_c.y != NONE {
-            far_color = min(data_map(look.maps_c.y, uv).xyz / max(through, 1e-3), vec3f(1.0));
-        }
+        // Without a picture these are black.
+        reach = maps[REACH].xyz * look.far_color.w / max(scatter, 1e-3);
+        far_color = min(maps[FAR_COLOR].xyz / max(through, 1e-3), vec3f(1.0));
     }
-    if look.maps_b.y != NONE && textured { reflections *= data_map(look.maps_b.y, uv).w; }
+    if (drawn & (1u << REFLECTANCE)) != 0u { reflections *= maps[REFLECTANCE].w; }
 
-    if look.maps_a.y != NONE && textured {
+    if (drawn & (1u << NORMAL)) != 0u {
         let first = uvs[1] - uvs[0];
         let second = uvs[2] - uvs[0];
         let determinant = first.x * second.y - first.y * second.x;
@@ -430,7 +450,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
                 let tangent = lateral / sqrt(size);
                 let side = sign_of(dot(across, normal)) * sign_of(determinant);
                 let other = cross(normal, tangent) * side;
-                var t = data_map(look.maps_a.y, uv).xyz * 2.0 - 1.0;
+                var t = maps[NORMAL].xyz * 2.0 - 1.0;
                 if (flags & FLIP_Y) != 0u { t.y = -t.y; }
                 let bent = tangent * t.x + other * t.y + normal * t.z;
                 let mapped = normalize(bent);
@@ -464,7 +484,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
         hit.emission = hit.color * view.unit;
     } else {
         let weight = look.emission.w;
-        hit.emission = look.emission.xyz * color_map(look.maps_b.x, uv, textured).xyz
+        hit.emission = look.emission.xyz * select(vec3f(1.0), maps[EMISSION].xyz, (drawn & (1u << EMISSION)) != 0u)
             * (view.exposure_unit * (1.0 - weight) + weight)
             + base.xyz * (4.0 * finish.z * view.exposure_unit);
     }

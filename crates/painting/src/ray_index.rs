@@ -1,4 +1,4 @@
-//! Shared median-split hierarchy for picking, rendering and light transport.
+//! Shared hierarchy of boxes for picking, rendering and light transport.
 //! A plain ray mesh retains vertex indices. Only painting needs to weld seams,
 //! find neighbours and build vertex fans.
 use super::*;
@@ -56,20 +56,35 @@ impl RayIndex {
         {
             return Err(SurfaceMeshError::Position);
         }
-        Ok(Self::build(Bounds::Boxes(boxes), boxes.len(), 3))
+        Ok(Self::build(
+            Bounds::Boxes(boxes),
+            boxes.len(),
+            OBJECT_DEPTH,
+            PARALLEL_LEVELS,
+        ))
     }
 
     pub(super) fn mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Self {
-        Self::build(Bounds::Mesh(positions, triangles), triangles.len(), 3)
+        Self::build(
+            Bounds::Mesh(positions, triangles),
+            triangles.len(),
+            MESH_DEPTH,
+            PARALLEL_LEVELS,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn serial(positions: &[Vec3], triangles: &[[u32; 3]]) -> Self {
         assert!(triangles.len() > PARALLEL_TRIANGLES);
-        Self::build(Bounds::Mesh(positions, triangles), triangles.len(), 0)
+        Self::build(
+            Bounds::Mesh(positions, triangles),
+            triangles.len(),
+            MESH_DEPTH,
+            0,
+        )
     }
 
-    fn build(bounds: Bounds, count: usize, splits: u32) -> Self {
+    fn build(bounds: Bounds, count: usize, depth: u32, splits: u32) -> Self {
         let centers: Vec<Vec3> = (0..count)
             .map(|i| {
                 let (min, max) = bounds.at(i);
@@ -79,7 +94,13 @@ impl RayIndex {
         let mut order: Vec<u32> = (0..count as u32).collect();
         let mut nodes = Vec::with_capacity(count);
         if count != 0 {
-            build_node((bounds, &centers), &mut order, 0, &mut nodes, splits);
+            build_node(
+                (bounds, &centers),
+                &mut order,
+                0,
+                &mut nodes,
+                [depth, splits],
+            );
         }
         nodes.shrink_to_fit();
         Self { nodes, order }
@@ -277,10 +298,83 @@ impl RayMesh {
 }
 
 const PARALLEL_TRIANGLES: usize = 1 << 15;
+/// Levels of the hierarchy whose halves are built at the same time.
+const PARALLEL_LEVELS: u32 = 5;
+/// Levels below the first node. Rays walk with stacks of a fixed size, and the GPU walks
+/// objects and their triangles with a single one.
+const MESH_DEPTH: u32 = 36;
+const OBJECT_DEPTH: u32 = 20;
+/// Places along each axis where a node may be divided.
+const BINS: usize = 16;
 
 type Shape<'a> = (Bounds<'a>, &'a [Vec3]);
 
-fn build_node(shape: Shape, order: &mut [u32], offset: usize, nodes: &mut Vec<Node>, splits: u32) {
+/// Places of centers in equal parts of the space that they take.
+#[derive(Clone, Copy)]
+struct Bins {
+    low: Vec3,
+    scale: Vec3,
+}
+
+impl Bins {
+    fn of(self, center: Vec3) -> [usize; 3] {
+        ((center - self.low) * self.scale)
+            .to_array()
+            .map(|v| (v as usize).min(BINS - 1))
+    }
+}
+
+/// The axis and the last bin of the first half for which rays are expected to do the least
+/// work: the chance to meet a box grows with its area (MacDonald and Booth 1990).
+fn cheapest((bounds, centers): Shape, order: &[u32], bins: Bins) -> Option<(usize, usize)> {
+    let nothing = (
+        Vec3::splat(f32::INFINITY),
+        Vec3::splat(f32::NEG_INFINITY),
+        0u32,
+    );
+    let mut all = [[nothing; BINS]; 3];
+    for &i in order {
+        let (low, high) = bounds.at(i as usize);
+        for (axis, bin) in bins.of(centers[i as usize]).into_iter().enumerate() {
+            let (min, max, count) = &mut all[axis][bin];
+            (*min, *max, *count) = (min.min(low), max.max(high), *count + 1);
+        }
+    }
+    let join = |a: (Vec3, Vec3, u32), b: (Vec3, Vec3, u32)| (a.0.min(b.0), a.1.max(b.1), a.2 + b.2);
+    let work = |(min, max, count): (Vec3, Vec3, u32)| {
+        let size = max - min;
+        (size.x * size.y + size.y * size.z + size.z * size.x) * count as f32
+    };
+    let mut best = (f32::INFINITY, None);
+    for (axis, parts) in all.iter().enumerate() {
+        let mut right = [nothing; BINS];
+        let mut sum = nothing;
+        for i in (1..BINS).rev() {
+            sum = join(sum, parts[i]);
+            right[i - 1] = sum;
+        }
+        let mut left = nothing;
+        for i in 0..BINS - 1 {
+            left = join(left, parts[i]);
+            if left.2 == 0 || right[i].2 == 0 {
+                continue;
+            }
+            let cost = work(left) + work(right[i]);
+            if cost < best.0 {
+                best = (cost, Some((axis, i)));
+            }
+        }
+    }
+    best.1
+}
+
+fn build_node(
+    shape: Shape,
+    order: &mut [u32],
+    offset: usize,
+    nodes: &mut Vec<Node>,
+    [depth, splits]: [u32; 2],
+) {
     let (bounds, centers) = shape;
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -303,31 +397,59 @@ fn build_node(shape: Shape, order: &mut [u32], offset: usize, nodes: &mut Vec<No
     if order.len() <= LEAF_TRIANGLES {
         return;
     }
-    // Median splits bound the depth at log2(n), so traversal stacks are fixed.
     let extent = center_max - center_min;
-    let axis = if extent.x >= extent.y && extent.x >= extent.z {
-        0
-    } else if extent.y >= extent.z {
-        1
-    } else {
-        2
+    let bins = Bins {
+        low: center_min,
+        scale: Vec3::select(
+            extent.cmpgt(Vec3::ZERO),
+            Vec3::splat(BINS as f32) / extent,
+            Vec3::ZERO,
+        ),
     };
-    let middle = order.len() / 2;
-    order.select_nth_unstable_by(middle, |&a, &b| {
-        centers[a as usize][axis].total_cmp(&centers[b as usize][axis])
-    });
+    // Halves of the same size need the fewest levels. Keep enough of them in reserve.
+    let halvings = order.len().next_power_of_two().ilog2();
+    let split = (depth > halvings)
+        .then(|| cheapest(shape, order, bins))
+        .flatten();
+    let middle = match split {
+        Some((axis, last)) => {
+            let mut middle = 0;
+            for i in 0..order.len() {
+                if bins.of(centers[order[i] as usize])[axis] <= last {
+                    order.swap(middle, i);
+                    middle += 1;
+                }
+            }
+            middle
+        }
+        None => {
+            let axis = if extent.x >= extent.y && extent.x >= extent.z {
+                0
+            } else if extent.y >= extent.z {
+                1
+            } else {
+                2
+            };
+            let middle = order.len() / 2;
+            order.select_nth_unstable_by(middle, |&a, &b| {
+                centers[a as usize][axis].total_cmp(&centers[b as usize][axis])
+            });
+            middle
+        }
+    };
     let order_len = order.len();
     let (left, right) = order.split_at_mut(middle);
     nodes[index].count = 0;
+    let depth = depth.saturating_sub(1);
     if cfg!(target_arch = "wasm32") || splits == 0 || order_len < PARALLEL_TRIANGLES {
-        build_node(shape, left, offset, nodes, 0);
+        build_node(shape, left, offset, nodes, [depth, 0]);
         nodes[index].start = nodes.len() as u32;
-        build_node(shape, right, offset + middle, nodes, 0);
+        build_node(shape, right, offset + middle, nodes, [depth, 0]);
         return;
     }
     let half = |order, offset| {
         let mut nodes = Vec::new();
-        build_node(shape, order, offset, &mut nodes, splits - 1);
+        build_node(shape, order, offset, &mut nodes, [depth, splits - 1]);
         nodes
     };
     let (left, right) = std::thread::scope(|scope| {
@@ -388,6 +510,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sizes that grow without end would put one triangle on each level.
+    #[test]
+    fn the_depth_has_a_limit_whatever_the_shape_is() {
+        fn depth(index: &RayIndex, at: u32) -> u32 {
+            let node = &index.nodes[at as usize];
+            match node.count {
+                0 => 1 + depth(index, at + 1).max(depth(index, node.start)),
+                _ => 0,
+            }
+        }
+        let mut positions = Vec::new();
+        for i in 0..20_000 {
+            let size = 1.005f32.powi(i % 16_000) * 1e-17;
+            positions.extend([Vec3::X, Vec3::Y, Vec3::Z].map(|axis| axis * size));
+        }
+        let triangles: Vec<_> = (0..20_000).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let index = RayIndex::mesh(&positions, &triangles);
+        let deep = depth(&index, 0);
+        assert!((13..=MESH_DEPTH).contains(&deep), "{deep}");
+        let boxes: Vec<_> = positions.iter().map(|p| (-*p, *p)).collect();
+        let index = RayIndex::new(&boxes).unwrap();
+        let deep = depth(&index, 0);
+        assert!((14..=OBJECT_DEPTH).contains(&deep), "{deep}");
+        let mut order = index.order.clone();
+        order.sort_unstable();
+        assert!(order.into_iter().eq(0..boxes.len() as u32));
     }
 
     #[test]

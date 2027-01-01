@@ -42,6 +42,11 @@ struct View {
     rows: u32,
     sample: u32,
     samples: u32,
+    // Less light than this is followed by chance.
+    glimpse: f32,
+    padding_a: f32,
+    padding_b: f32,
+    padding_c: f32,
     output: mat3x3f,
 }
 
@@ -226,7 +231,8 @@ fn lamp_link(hit: Hit, entry: Entry, outward: vec3f, index: u32, way: u32) -> Li
         }
         if way == FROM_LAMP { response += matte(hit, outward, incoming, false) * (1.0 - hit.below); }
     }
-    out.value = response * (view.to_working * light.irradiance) * cosine;
+    if all(response == vec3f(0.0)) { return out; }
+    out.value = response * (view.to_working * (light.irradiance * pattern_at(lamp, origin))) * cosine;
     out.found = any(out.value != vec3f(0.0));
     out.origin = origin;
     out.direction = incoming;
@@ -360,13 +366,27 @@ struct Notes {
     distance: f32,
 }
 
-fn trace(pixel: vec2u, notes_of: ptr<function, Notes>) -> vec4f {
+// The path that is under way.
+var<private> origin: vec3f;
+var<private> direction: vec3f;
+var<private> radiance: vec3f;
+var<private> weight: vec3f;
+var<private> alpha: f32;
+// Only perfect mirrors and glass so far, and how long the path is.
+var<private> sharp: bool;
+var<private> before: f32;
+// How likely the last turn was, per solid angle.
+var<private> density: f32;
+var<private> depth: u32;
+var<private> kept: Notes;
+
+fn begin_path(pixel: vec2u) {
     glass_count = 0u;
     left_first = false;
     let at = (vec2f(pixel) + random_pair() + view.corner) * view.scale;
     let aim = view.forward + view.right * at.x - view.up * at.y;
-    var origin = view.eye;
-    var direction = normalize(aim);
+    origin = view.eye;
+    direction = normalize(aim);
     if view.aperture > 0.0 {
         let u = random_pair();
         let angle = TAU * u.x;
@@ -374,122 +394,151 @@ fn trace(pixel: vec2u, notes_of: ptr<function, Notes>) -> vec4f {
         origin += lens;
         direction = normalize(aim * view.focus - lens);
     }
-    var radiance = vec3f(0.0);
-    var weight = vec3f(1.0);
-    var alpha = 1.0;
-    var sharp = true;
-    var before = 0.0;
-    var density = 0.0;
-    for (var depth = 0u; depth <= view.bounces; depth++) {
-        let primary = depth == 0u;
-        let outward = -direction;
-        var hit = seen(origin, direction);
-        let distance = select(FAR, distance(hit.position, origin), hit.found);
-        if primary {
-            if view.canvas_count > 0u {
-                let front = drawings(origin, direction, distance);
-                radiance = view.to_working * front.xyz;
-                weight *= 1.0 - front.w;
-                alpha = front.w;
-            }
-            if view.transparent != 0u && !hit.found {
-                (*notes_of).plain = radiance;
-                (*notes_of).first = radiance;
-                return vec4f(radiance, select(0.0, alpha, view.canvas_count > 0u));
-            }
-            alpha = 1.0;
+    radiance = vec3f(0.0);
+    weight = vec3f(1.0);
+    alpha = 1.0;
+    sharp = true;
+    before = 0.0;
+    density = 0.0;
+    depth = 0u;
+    var nothing: Notes;
+    kept = nothing;
+}
+
+// The next connection of a surface to a light that may bring something.
+fn next_link(hit: Hit, entry: Entry, outward: vec3f, continues: bool, next: ptr<function, u32>) -> Link {
+    let lamp_ways = 4u * view.lamp_count;
+    var link: Link;
+    while *next < lamp_ways + 3u {
+        let i = *next;
+        *next += 1u;
+        if i < lamp_ways {
+            link = lamp_link(hit, entry, outward, i / 4u, i % 4u);
+        } else if i == lamp_ways {
+            if view.emitter_count > 0u { link = emitter_link(hit, outward, continues); }
+        } else if view.sky_active != 0u && (i == lamp_ways + 1u || !continues) {
+            link = sky_link(hit, outward, continues, i == lamp_ways + 2u);
         }
-        if sharp && glass_count == 0u && view.haze_kind != NO_HAZE {
-            let haze = haze_between(direction, before, distance);
-            before += distance;
-            radiance += weight * (view.to_working * haze.light);
-            weight *= view.to_working * haze.keep;
-        }
-        if !hit.found {
-            var share = 1.0;
-            if density > 0.0 && view.sky_active != 0u { share = power_share(density, sky_density(direction)); }
-            radiance += weight * share * (view.to_working * surroundings(direction, primary, random_pair()));
-            if primary { (*notes_of).plain = radiance; (*notes_of).first = radiance; }
+        if !link.found { continue; }
+        let amount = weight * link.value;
+        let most = max(amount.x, max(amount.y, amount.z));
+        if most >= view.glimpse { break; }
+        // Follow little light rarely, and count it more often then.
+        if random() * view.glimpse < most {
+            link.value *= view.glimpse / most;
             break;
         }
-        let absolute_ior = hit.ior;
-        let entering = hit.entering;
-        if !relate(&hit) { return vec4f(0.0, 0.0, 0.0, BAD_NESTING); }
-        if any(hit.emission != vec3f(0.0)) {
-            var share = 1.0;
-            if density > 0.0 && view.emitter_count > 0u {
-                let d = hit.position - origin;
-                share = power_share(density, dot(d, d) / max(view.emitter_area * hit.light_cosine, 1e-30));
-            }
-            radiance += weight * share * hit.emission;
-        }
-        if primary {
-            (*notes_of).plain = radiance;
-            (*notes_of).hit = true;
-            (*notes_of).unlit = hit.unlit;
-            if view.planes != 0u {
-                (*notes_of).albedo = hit.color;
-                (*notes_of).color = guide_color(hit, outward);
-                (*notes_of).normal = hit.normal;
-                (*notes_of).place = hit.position;
-                (*notes_of).distance = distance;
-            }
-        }
-        if hit.unlit {
-            if primary { (*notes_of).first = radiance; }
-            break;
-        }
-        var entry: Entry;
-        if hit.below > 0.0 { entry = entry_of(hit); }
-        let continues = depth < view.bounces;
+        link.found = false;
+    }
+    return link;
+}
 
-        // All connections to lights, one after another.
-        let lamp_ways = 4u * view.lamp_count;
-        for (var i = 0u; i < lamp_ways + 3u; i++) {
-            var link: Link;
-            if i < lamp_ways {
-                link = lamp_link(hit, entry, outward, i / 4u, i % 4u);
-            } else if i == lamp_ways {
-                if view.emitter_count > 0u { link = emitter_link(hit, outward, continues); }
-            } else if view.sky_active != 0u && (i == lamp_ways + 1u || !continues) {
-                link = sky_link(hit, outward, continues, i == lamp_ways + 2u);
-            }
-            if link.found { radiance += weight * link.value * arriving(link); }
+// Follow the path to its next surface. False if it ends.
+fn bounce() -> bool {
+    let primary = depth == 0u;
+    let outward = -direction;
+    var hit = seen(origin, direction);
+    let distance = select(FAR, distance(hit.position, origin), hit.found);
+    if primary {
+        if view.canvas_count > 0u {
+            let front = drawings(origin, direction, distance);
+            radiance = view.to_working * front.xyz;
+            weight *= 1.0 - front.w;
+            alpha = front.w;
         }
-        if primary { (*notes_of).first = radiance; }
-        if !continues { break; }
-
-        let next = scatter(hit, outward);
-        if !next.going { break; }
-        direction = next.direction;
-        // Refuse a reflection below the real surface, and a refraction that never crossed
-        // it, even if a normal map allows them.
-        let side = sign_of(dot(direction, hit.normal));
-        if dot(direction, hit.offset) * side <= 0.0 { break; }
-        origin = hit.position + side * hit.offset;
-        density = reflection_density(hit, outward, direction);
-        sharp = sharp && next.sharp;
-        if next.sharp && side < 0.0 && !cross_glass(hit.object, absolute_ior, entering) {
-            return vec4f(0.0, 0.0, 0.0, TOO_DEEP);
+        if view.transparent != 0u && !hit.found {
+            kept.plain = radiance;
+            kept.first = radiance;
+            alpha = select(0.0, alpha, view.canvas_count > 0u);
+            return false;
         }
-        weight *= next.weight * hit.occlusion;
-        if next.body && hit.below > 0.0 && random() < hit.below {
-            if !entry.found { break; }
-            weight *= entry.keep;
-            direction = cosine_hemisphere(entry.normal);
-            origin = entry.position + entry.normal * length(hit.offset);
-            // No light was sampled from that place.
-            density = 0.0;
+        alpha = 1.0;
+    }
+    if sharp && glass_count == 0u && view.haze_kind != NO_HAZE {
+        let haze = haze_between(direction, before, distance);
+        before += distance;
+        radiance += weight * (view.to_working * haze.light);
+        weight *= view.to_working * haze.keep;
+    }
+    if !hit.found {
+        var share = 1.0;
+        if density > 0.0 && view.sky_active != 0u { share = power_share(density, sky_density(direction)); }
+        radiance += weight * share * (view.to_working * surroundings(direction, primary, random_pair()));
+        if primary { kept.plain = radiance; kept.first = radiance; }
+        return false;
+    }
+    let absolute_ior = hit.ior;
+    let entering = hit.entering;
+    if !relate(&hit) { alpha = BAD_NESTING; return false; }
+    if any(hit.emission != vec3f(0.0)) {
+        var share = 1.0;
+        if density > 0.0 && view.emitter_count > 0u {
+            let d = hit.position - origin;
+            share = power_share(density, dot(d, d) / max(view.emitter_area * hit.light_cosine, 1e-30));
         }
-        let most = max(weight.x, max(weight.y, weight.z));
-        if most <= 0.0 { break; }
-        if depth >= 3u {
-            let keep = clamp(most, 0.05, 0.95);
-            if random() >= keep { break; }
-            weight /= keep;
+        radiance += weight * share * hit.emission;
+    }
+    if primary {
+        kept.plain = radiance;
+        kept.hit = true;
+        kept.unlit = hit.unlit;
+        if view.planes != 0u {
+            kept.albedo = hit.color;
+            kept.color = guide_color(hit, outward);
+            kept.normal = hit.normal;
+            kept.place = hit.position;
+            kept.distance = distance;
         }
     }
-    return vec4f(radiance, alpha);
+    if hit.unlit {
+        if primary { kept.first = radiance; }
+        return false;
+    }
+    var entry: Entry;
+    if hit.below > 0.0 { entry = entry_of(hit); }
+    let continues = depth < view.bounces;
+
+    var next_way = 0u;
+    loop {
+        let link = next_link(hit, entry, outward, continues, &next_way);
+        if !link.found { break; }
+        radiance += weight * link.value * arriving(link);
+    }
+    if primary { kept.first = radiance; }
+    if !continues { return false; }
+
+    let next = scatter(hit, outward);
+    if !next.going { return false; }
+    direction = next.direction;
+    // Refuse a reflection below the real surface, and a refraction that never crossed it,
+    // even if a normal map allows them.
+    let side = sign_of(dot(direction, hit.normal));
+    if dot(direction, hit.offset) * side <= 0.0 { return false; }
+    origin = hit.position + side * hit.offset;
+    density = reflection_density(hit, outward, direction);
+    sharp = sharp && next.sharp;
+    if next.sharp && side < 0.0 && !cross_glass(hit.object, absolute_ior, entering) {
+        alpha = TOO_DEEP;
+        return false;
+    }
+    weight *= next.weight * hit.occlusion;
+    if next.body && hit.below > 0.0 && random() < hit.below {
+        if !entry.found { return false; }
+        weight *= entry.keep;
+        direction = cosine_hemisphere(entry.normal);
+        origin = entry.position + entry.normal * length(hit.offset);
+        // No light was sampled from that place.
+        density = 0.0;
+    }
+    let most = max(weight.x, max(weight.y, weight.z));
+    if most <= 0.0 { return false; }
+    if depth >= 3u {
+        let keep = clamp(most, 0.05, 0.95);
+        if random() >= keep { return false; }
+        weight /= keep;
+    }
+    depth++;
+    return true;
 }
 
 fn brightness(v: vec3f) -> f32 {
@@ -508,10 +557,14 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let guides = (view.planes & GUIDES) != 0u;
     let passes = (view.planes & PASSES) != 0u;
     let first = select(0u, 4u, guides);
-    for (var s = 0u; s < view.samples; s++) {
-        begin(view.first_pixel + pixel.y * view.frame_width + pixel.x, view.sample + s);
-        var kept: Notes;
-        let value = trace(pixel, &kept);
+    let number = view.first_pixel + pixel.y * view.frame_width + pixel.x;
+    var s = 0u;
+    begin(number, view.sample);
+    begin_path(pixel);
+    // Begin the next path as soon as one ends, so that nobody waits for the longest.
+    while s < view.samples {
+        if bounce() { continue; }
+        let value = vec4f(radiance, alpha);
         if value.w < 0.0 || any_nonfinite(value) {
             film[i] = vec4f(0.0, 0.0, 0.0, select(NOT_FINITE, value.w, value.w < 0.0));
             return;
@@ -543,6 +596,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
                 notes[i + (first + 4u) * count] += vec4f((view.output * before.xyz) * (view.output * after.xyz), 0.0);
             }
         }
+        s++;
+        begin(number, view.sample + s);
+        begin_path(pixel);
     }
     film[i] = sum;
 }

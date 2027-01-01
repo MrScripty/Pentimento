@@ -3,10 +3,16 @@ use super::images::{Kind, Pages, REPEATS, SRGB, half4};
 use super::*;
 use crate::{AlphaMode, Material, Texture};
 use painting::RayIndex;
+use std::collections::BinaryHeap;
 
 pub(super) const NONE: u32 = u32::MAX;
 /// Depth of the walk in the shader.
 const STACK: u32 = 64;
+/// Nodes or triangles that an entry of the stack can tell apart.
+const MOST_PLACES: usize = 1 << 28;
+/// Parts of each object that the upper levels tell apart, and of the whole scene.
+const PARTS: usize = 16;
+const MOST_PARTS: usize = 1 << 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -90,17 +96,16 @@ impl Tree {
         let objects = &studio.objects;
         let faces: usize = objects.iter().map(|o| o.surface.face_count()).sum();
         let mut tree = Self {
-            nodes: reserve(faces + objects.len() + 1)?,
+            nodes: reserve(faces + objects.len() * PARTS + 1)?,
             triangles: reserve(faces + 1)?,
             objects: vec![Object::zeroed(); objects.len()],
             spans: vec![0..0; objects.len()],
         };
         // The walk begins at the first node, which is always there.
         tree.nodes.push(Node::zeroed());
-        let mut root = None;
-        if !objects.is_empty() {
-            root = Some(tree.scene(&mut studio.index.preorder(), studio));
-        }
+        let parts = (0..objects.len() as u32).map(|i| tree.object(i, studio));
+        let parts = parts.collect();
+        let root = tree.scene(parts)?;
         let nothing = tree.nothing();
         let depth = match root {
             Some(child) if child.count == 0 => {
@@ -114,6 +119,10 @@ impl Tree {
         };
         if depth >= STACK {
             return Err("The scene is nested too deeply for the GPU".into());
+        }
+        // The stack keeps a count beside each index.
+        if tree.nodes.len().max(tree.triangles.len()) > MOST_PLACES {
+            return Err("The scene has too many triangles for the GPU".into());
         }
         Ok(tree)
     }
@@ -146,28 +155,66 @@ impl Tree {
         self.nodes.len() - 1
     }
 
-    fn scene<'a>(
+    /// Join the objects. Their large parts are sorted by place whatever object they belong
+    /// to, because objects that stand in each other share much of their boxes.
+    fn scene(&mut self, mut parts: Vec<Child>) -> Result<Option<Child>, String> {
+        if parts.len() > 1 {
+            let size = |c: &Child| {
+                let size = c.high - c.low;
+                size.x * size.y + size.y * size.z + size.z * size.x
+            };
+            // Areas are positive, so their bits are in the same order.
+            let mut largest: BinaryHeap<_> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, part)| (size(part).to_bits(), i))
+                .collect();
+            let most = (parts.len() * PARTS).min(MOST_PARTS);
+            while parts.len() < most
+                && let Some((_, i)) = largest.pop()
+            {
+                let part = parts[i];
+                if part.count > 0 {
+                    continue;
+                }
+                let [a, b] = self.nodes[part.first as usize].children(part.depth - 1);
+                largest.push((size(&a).to_bits(), i));
+                largest.push((size(&b).to_bits(), parts.len()));
+                parts[i] = a;
+                parts.push(b);
+            }
+        }
+        let boxes: Vec<_> = parts.iter().map(|c| (c.low, c.high)).collect();
+        let index = RayIndex::new(&boxes).map_err(|e| e.to_string())?;
+        if boxes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.upper(&mut index.preorder(), &parts)))
+    }
+
+    fn upper<'a>(
         &mut self,
         walk: &mut impl Iterator<Item = (Vec3, Vec3, &'a [u32])>,
-        studio: &Studio,
+        parts: &[Child],
     ) -> Child {
         let (_, _, children) = walk.next().expect("branches have two children");
         if children.is_empty() {
             let at = self.place();
-            let a = self.scene(walk, studio);
-            let b = self.scene(walk, studio);
+            let a = self.upper(walk, parts);
+            let b = self.upper(walk, parts);
             return self.join(at, a, b);
         }
-        let mut all: Vec<_> = children.iter().map(|&i| self.object(i, studio)).collect();
+        let mut all: Vec<_> = children.iter().map(|&i| parts[i as usize]).collect();
         while let (Some(b), Some(a)) = (all.pop(), all.pop()) {
             let at = self.place();
             let both = self.join(at, a, b);
-            if all.is_empty() {
+            all.insert(0, both);
+            if all.len() == 1 {
                 return both;
             }
-            all.insert(0, both);
         }
-        unreachable!("a leaf holds objects")
+        // A leaf with a single part ends the loop after its first `pop`.
+        parts[children[0] as usize]
     }
 
     fn object(&mut self, index: u32, studio: &Studio) -> Child {
@@ -259,6 +306,23 @@ impl Tree {
             }
         }
         Ok((out, total as f32))
+    }
+}
+
+impl Node {
+    /// What it holds, at most this deep.
+    fn children(&self, depth: u32) -> [Child; 2] {
+        let child = |low: [f32; 3], high: [f32; 3], first, count| Child {
+            low: low.into(),
+            high: high.into(),
+            first,
+            count,
+            depth: if count > 0 { 0 } else { depth },
+        };
+        [
+            child(self.low_a, self.high_a, self.child_a, self.count_a),
+            child(self.low_b, self.high_b, self.child_b, self.count_b),
+        ]
     }
 }
 

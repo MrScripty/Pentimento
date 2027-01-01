@@ -10,8 +10,11 @@ use glam::{Mat3, Vec2, Vec4};
 use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+mod clean;
 mod images;
 mod lights;
 mod scene;
@@ -24,6 +27,12 @@ const STEP: Duration = Duration::from_millis(50);
 const GROUP: u32 = 8;
 /// Samples of a small picture in one dispatch.
 const MOST_SAMPLES: u32 = 16;
+/// Every pixel gets this many samples one by one. Later ones come together, because threads
+/// that begin another path keep their group busy.
+const SINGLE: u32 = 4;
+const TOGETHER: u32 = 4;
+/// Light on the screen that is too little to always be followed.
+const GLIMPSE: f32 = 0.01;
 /// Paths of the first dispatch, when nothing is known about their cost.
 const FIRST: u64 = 1 << 15;
 /// Pages of textures. One more holds the pictures of the light.
@@ -83,6 +92,8 @@ struct View {
     rows: u32,
     sample: u32,
     samples: u32,
+    glimpse: f32,
+    padding: [f32; 3],
     output: [[f32; 4]; 3],
 }
 
@@ -337,20 +348,38 @@ impl Lit {
     }
 }
 
-/// A scene on the device.
-pub(crate) struct Tracer {
+/// The device with the compiled shader. Drivers take seconds to compile it, so every scene
+/// uses the same one.
+#[derive(Clone)]
+struct Engine {
     gpu: Gpu,
     pipeline: ComputePipeline,
-    solid: Solid,
-    lit: Option<Lit>,
+    cleaner: ComputePipeline,
+    lost: Arc<AtomicBool>,
 }
 
-impl Tracer {
-    pub fn new(studio: &Studio) -> Result<Self, String> {
-        if studio.volumes.active() || studio.objects.iter().any(|o| o.materialx.is_some()) {
-            return Err("The GPU does not trace MaterialX graphs yet. Choose the CPU.".into());
+impl Engine {
+    fn get() -> Result<Self, String> {
+        static KEPT: Mutex<Option<Engine>> = Mutex::new(None);
+        // Others wait until it is there instead of compiling another one.
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(engine) = &*kept
+            && !engine.lost.load(Ordering::Relaxed)
+        {
+            return Ok(engine.clone());
         }
+        *kept = None;
+        let engine = Self::new()?;
+        *kept = Some(engine.clone());
+        Ok(engine)
+    }
+
+    fn new() -> Result<Self, String> {
         let gpu = Gpu::open()?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        gpu.device
+            .set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
         let pipeline = checked(&gpu.device, || {
             let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
                 label: Some("Path tracer"),
@@ -377,10 +406,47 @@ impl Tracer {
                     cache: None,
                 }))
         })?;
+        let cleaner = checked(&gpu.device, || Ok(clean::pipeline(&gpu.device)))?;
+        Ok(Self {
+            gpu,
+            pipeline,
+            cleaner,
+            lost,
+        })
+    }
+}
+
+/// Compile what the GPU needs for any scene, which takes some seconds the first time. Call
+/// it from a thread of its own before the first picture, so that one starts sooner.
+pub fn prepare_gpu() -> Result<(), String> {
+    Engine::get().map(|_| ())
+}
+
+/// A scene on the device.
+pub(crate) struct Tracer {
+    gpu: Gpu,
+    pipeline: ComputePipeline,
+    cleaner: ComputePipeline,
+    solid: Solid,
+    lit: Option<Lit>,
+}
+
+impl Tracer {
+    pub fn new(studio: &Studio) -> Result<Self, String> {
+        if studio.volumes.active() || studio.objects.iter().any(|o| o.materialx.is_some()) {
+            return Err("The GPU does not trace MaterialX graphs yet. Choose the CPU.".into());
+        }
+        let Engine {
+            gpu,
+            pipeline,
+            cleaner,
+            ..
+        } = Engine::get()?;
         Ok(Self {
             solid: Solid::new(&gpu, studio)?,
             gpu,
             pipeline,
+            cleaner,
             lit: None,
         })
     }
@@ -436,6 +502,7 @@ impl Tracer {
             seed: s.seed,
             bounces: s.bounces,
             planes,
+            glimpse: GLIMPSE / s.exposure,
             output: columns(output.unwrap_or_default()),
             ..lit.view
         };
@@ -477,6 +544,7 @@ impl Tracer {
         })?;
         Ok(Run {
             pipeline: self.pipeline.clone(),
+            cleaner: self.cleaner.clone(),
             groups: [group, lit.textures.clone()],
             film: (film, bytes),
             notes,
@@ -519,6 +587,7 @@ pub(crate) struct Collected {
 pub(crate) struct Run {
     gpu: Gpu,
     pipeline: ComputePipeline,
+    cleaner: ComputePipeline,
     groups: [BindGroup; 2],
     film: (Buffer, u64),
     notes: Buffer,
@@ -540,6 +609,14 @@ impl Run {
         (self.view.sample, next)
     }
 
+    /// Every path that was traced.
+    pub fn paths(&self) -> u64 {
+        let v = &self.view;
+        let pixels =
+            u64::from(v.height) * u64::from(v.sample) + u64::from(v.row) * u64::from(v.samples);
+        u64::from(v.width) * pixels
+    }
+
     pub fn is_complete(&self) -> bool {
         self.view.sample == self.target
     }
@@ -551,18 +628,20 @@ impl Run {
         }
         let v = &mut self.view;
         let width = u64::from(v.width);
+        if v.row == 0 {
+            let whole = self.budget / (width * u64::from(v.height));
+            let least = if v.sample < SINGLE { 1 } else { TOGETHER };
+            let samples = whole.clamp(least.into(), MOST_SAMPLES.into()) as u32;
+            v.samples = samples.min(self.target - v.sample);
+        }
         let left = v.height - v.row;
-        let rows = (self.budget / width).min(u64::from(left)) as u32;
+        let rows = self.budget / (width * u64::from(v.samples));
+        let rows = rows.min(u64::from(left)) as u32;
         v.rows = if rows == left {
             left
         } else {
             (rows / GROUP * GROUP).max(GROUP).min(left)
         };
-        v.samples = 1;
-        if v.rows == v.height {
-            let whole = (self.budget / (width * u64::from(v.height))) as u32;
-            v.samples = whole.clamp(1, MOST_SAMPLES).min(self.target - v.sample);
-        }
         let groups = [v.width.div_ceil(GROUP), v.rows.div_ceil(GROUP)];
         let paths = width * u64::from(v.rows) * u64::from(v.samples);
         let gpu = &self.gpu;
@@ -617,7 +696,7 @@ impl Run {
         film.par_iter()
             .enumerate()
             .map(|(i, sum)| {
-                let samples = sweeps + u32::from(i < next);
+                let samples = sweeps + if i < next { self.view.samples } else { 0 };
                 if samples == 0 {
                     return Collected::default();
                 }
@@ -633,16 +712,20 @@ impl Run {
             })
             .collect_into_vec(&mut out);
         for pixel in &out {
-            if pixel.sum.w == -1. {
-                return Err(crate::bsdf::NESTING.into());
-            }
-            if pixel.sum.w == -3. {
-                return Err("Glass within glass is limited to 16 layers on the GPU".into());
-            }
-            if pixel.sum.w < 0. || !pixel.sum.is_finite() {
-                return Err("Non-finite path sample. Check material and lighting ranges.".into());
-            }
+            judge(pixel.sum)?;
         }
         Ok(out)
     }
+}
+
+/// What the shader tells about a pixel that it gave up.
+fn judge(sum: Vec4) -> Result<(), String> {
+    if sum.w >= 0. && sum.is_finite() {
+        return Ok(());
+    }
+    Err(match sum.w {
+        -1. => crate::bsdf::NESTING.into(),
+        -3. => "Glass within glass is limited to 16 layers on the GPU".into(),
+        _ => "Non-finite path sample. Check material and lighting ranges.".into(),
+    })
 }

@@ -48,6 +48,8 @@ mod tone;
 #[cfg(not(target_arch = "wasm32"))]
 mod volume;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use gpu::path::prepare_gpu;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub use shot::native::GpuProgressive;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::native::{
