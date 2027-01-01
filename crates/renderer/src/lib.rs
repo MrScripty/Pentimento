@@ -376,7 +376,6 @@ impl LightPath {
         studio: &Studio,
         settings: &RenderSettings,
         nearest: Option<&Hit>,
-        batched_direct: Option<Vec3>,
     ) -> bool {
         let primary = self.depth == 0 && self.sharp;
         let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
@@ -455,10 +454,8 @@ impl LightPath {
         let hit = relative.as_ref().unwrap_or(boundary);
         let offset = hit.offset_normal;
         let view = -self.dir;
-        let direct = batched_direct.unwrap_or_else(|| {
-            self.prepare_entry(studio, hit);
-            studio.direct(hit, self)
-        });
+        self.prepare_entry(studio, hit);
+        let direct = studio.direct(hit, self);
         let (mesh, _matte_mesh) = studio.mesh_light(
             hit,
             hit.position + offset,

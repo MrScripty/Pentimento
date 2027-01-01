@@ -586,7 +586,7 @@ impl Atlas<'_> {
                 self.groups.direct(&mut sum.groups, source, value * weight);
                 break value;
             }
-            if !path.bounce(studio, &self.path, hit.as_ref(), None) {
+            if !path.bounce(studio, &self.path, hit.as_ref()) {
                 break path.result().truncate();
             }
         };

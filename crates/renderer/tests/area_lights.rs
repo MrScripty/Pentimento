@@ -127,7 +127,7 @@ fn capture(kind: &str, device: RenderDevice) -> FrameLightmap {
     };
     job.settings.width = 8;
     job.settings.height = 4;
-    job.settings.samples = 8;
+    job.settings.samples = 2048;
     job.settings.eye = [0., 0., 1.];
     job.settings.bounces = 1;
     renderer.lightmap(&job, |_, _| true).unwrap().unwrap()
@@ -152,13 +152,14 @@ fn lightmap_retains_extended_source_through_both_sampling_techniques() {
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a hardware adapter"]
-fn hybrid_area_sampling_agrees_with_scalar_transport() {
+fn area_sampling_agrees_on_the_gpu() {
     for kind in ["rectangle", "disk"] {
         let rgb = |device| capture(kind, device).pixels(&LightMix::default()).unwrap();
-        for (a, b) in rgb(RenderDevice::Cpu).iter().zip(rgb(RenderDevice::Gpu)) {
-            for channel in 0..4 {
-                assert!((a[channel] - b[channel]).abs() < 2e-5);
-            }
-        }
+        let mean = |pixels: Vec<[f32; 4]>| -> glam::Vec4 {
+            let count = pixels.len() as f32;
+            pixels.into_iter().map(glam::Vec4::from).sum::<glam::Vec4>() / count
+        };
+        let (a, b) = (mean(rgb(RenderDevice::Cpu)), mean(rgb(RenderDevice::Gpu)));
+        assert!(a.abs_diff_eq(b, 0.01 * a.max_element()), "{a} vs {b}");
     }
 }

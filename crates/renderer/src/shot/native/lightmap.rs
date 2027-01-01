@@ -367,11 +367,9 @@ impl Renderer {
         let mut capture = Capture::new(&self.studio, count)?;
         #[cfg(feature = "gpu")]
         let frame = match raw.device {
-            // What the GPU cannot trace alone is left to both.
-            RenderDevice::Gpu => match self.gpu_recorded(&raw, capture.stride()) {
-                Ok(picture) => picture.record(|records| capture.take(records), &mut progress)?,
-                Err(_) => self.render_recorded(&raw, progress, Some(&mut capture))?,
-            },
+            RenderDevice::Gpu => self
+                .gpu_recorded(&raw, capture.stride())?
+                .record(|records| capture.take(records), &mut progress)?,
             RenderDevice::Cpu => self.render_recorded(&raw, progress, Some(&mut capture))?,
         };
         #[cfg(not(feature = "gpu"))]

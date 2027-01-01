@@ -102,17 +102,6 @@ static REFLECTED: LazyLock<Vec<Row>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Roughness-major Schlick coefficients and their cosine-weighted average.
-/// One 16-byte entry per cosine in the same table used by the CPU.
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-pub(crate) fn gpu_ggx_energy() -> [[f32; 4]; SIZE * SIZE] {
-    std::array::from_fn(|i| {
-        let row = &REFLECTED[i / SIZE];
-        let v = row.split[i % SIZE];
-        [v.x, v.y, row.average.x, row.average.y]
-    })
-}
-
 /// All of the table in the order of gpu/path/bsdf.wgsl: single surfaces and their averages,
 /// then what a coat holds back on the way out, and its averages.
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]

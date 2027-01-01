@@ -14,7 +14,7 @@ mod glass;
 pub(super) use glass::{Glass, NESTING};
 mod lobes;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-pub(crate) use lobes::{energy_tables, gpu_ggx_energy};
+pub(crate) use lobes::energy_tables;
 
 const COAT_F0: Vec3 = Vec3::splat(0.04);
 const SHARP_LIMIT: f32 = 0.2;

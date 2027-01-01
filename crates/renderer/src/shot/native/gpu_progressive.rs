@@ -43,8 +43,6 @@ impl Renderer {
         job.validate_sampling()?;
         let (_, lens) = job.settings.film_spec(&job.view)?;
         if self.tracer.is_none() {
-            // Two copies of a large scene may not fit.
-            self.device = None;
             self.tracer = Some(Tracer::new(&self.studio)?);
         }
         let tracer = self.tracer.as_mut().ok_or("The GPU has no scene")?;
@@ -104,6 +102,23 @@ impl GpuProgressive {
         let total = self.job.settings.height as usize;
         if !self.run.record(take, |rows| progress(rows, total))? {
             return Ok(None);
+        }
+        self.finish(progress)
+    }
+
+    /// Trace everything.
+    pub(super) fn complete(
+        mut self,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        let total = self.job.settings.height as usize;
+        let target = u64::from(self.job.settings.samples);
+        while !self.run.is_complete() {
+            let done = u64::from(self.run.done().0) * total as u64 / target.max(1);
+            if !progress(done as usize, total) {
+                return Ok(None);
+            }
+            self.run.step()?;
         }
         self.finish(progress)
     }

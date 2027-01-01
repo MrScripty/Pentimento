@@ -266,20 +266,6 @@ impl Studio {
         self.coverage(origin, dir, random, first)
     }
 
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    pub(super) fn gpu_visible(
-        &self,
-        path: &mut LightPath,
-        object: usize,
-        point: painting::SurfacePoint,
-    ) -> Option<Hit> {
-        if self.objects[object].volume_only() {
-            return self.visible(path.origin, path.dir, &mut path.random);
-        }
-        let first = self.shade(&self.objects[object], point, path.dir)?;
-        self.coverage(path.origin, path.dir, &mut path.random, first)
-    }
-
     // Resolve additional cutout layers locally, as for transparent shadows.
     fn coverage(
         &self,
@@ -324,18 +310,9 @@ impl Studio {
         f32::INFINITY
     }
 
-    pub(super) fn transmission(&self, origin: Vec3, dir: Vec3, distance: f32) -> Vec3 {
-        self.transmission_from(origin, dir, distance, self.hit(origin, dir, distance))
-    }
-
-    /// Continue through glass and cutouts after either device finds the first blocker.
-    pub(super) fn transmission_from(
-        &self,
-        mut origin: Vec3,
-        dir: Vec3,
-        mut distance: f32,
-        mut blocker: Option<Hit>,
-    ) -> Vec3 {
+    /// Light that comes through glass, cutouts and fog.
+    pub(super) fn transmission(&self, mut origin: Vec3, dir: Vec3, mut distance: f32) -> Vec3 {
+        let mut blocker = self.hit(origin, dir, distance);
         let mut amount = self.volume_pass(origin, dir, distance);
         while let Some(hit) = blocker {
             let filter = if hit.entering {

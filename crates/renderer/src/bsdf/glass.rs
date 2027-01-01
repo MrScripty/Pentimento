@@ -25,7 +25,7 @@ impl Glass {
         !self.layers.is_empty()
     }
 
-    // Like the resident integrator, one unmatched exit is allowed for a
+    // One unmatched exit is allowed for a
     // camera starting inside glass. Never guess the order of crossing solids.
     pub(crate) fn check(&self, hit: Option<&Hit>) -> Result<(), String> {
         let Some(hit) = hit.filter(|h| h.dielectric_boundary()) else {

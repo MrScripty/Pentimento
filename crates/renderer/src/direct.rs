@@ -1,4 +1,4 @@
-//! Analytic-light connections shared by the scalar and wavefront paths.
+//! Connections of a path to the lamps.
 use super::*;
 
 #[derive(Clone, Copy)]

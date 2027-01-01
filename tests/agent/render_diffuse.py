@@ -12,7 +12,7 @@ from pentimento_renderer import Worker
 
 
 ALBEDO = (0.5, 0.25, 0.75)
-DEVICES = {"cpu": "render", "gpu": "render_diffuse_gpu"}
+DEVICES = ["cpu", "gpu"]
 
 
 def scene(worker, shadow):
@@ -73,9 +73,9 @@ def check(pixels, shadow, device):
         for value, color in zip(rgba, expected):
             error += abs(value - (0 if dark else color))
     mae = error / (3 * len(pixels) // 4)
-    # The general integrator retains grazing dielectric response at F0=0.
+    # The renderer keeps the grazing reflection of a dielectric at F0=0.
     # Its result converges near the Lambertian reference with this roughness.
-    if mae > (0.02 if device == "cpu" else 0.0001):
+    if mae > 0.02:
         raise ValueError(f"{device} mean RGB error {mae} exceeds reference tolerance")
     return mae
 
@@ -84,12 +84,12 @@ def measure(worker, args, shadow):
     scene(worker, shadow)
     jobs = {key: job(key, shadow, args.denoise) for key in DEVICES}
     print("Half-shadowed receiver" if shadow else "Three bounces between parallel walls")
-    for key, operation in DEVICES.items():
+    for key in DEVICES:
         # Untimed full pixel check also initializes the device and pipelines.
-        report, pixels = worker.linear(operation, size=[64, 36], samples=32, job=jobs[key])
+        report, pixels = worker.linear(size=[64, 36], samples=32, job=jobs[key])
         label = report["device"]
         if (key == "cpu" and label != "CPU") or (
-            key == "gpu" and not label.startswith("GPU (resident Lambertian) ")
+            key == "gpu" and not label.startswith("GPU ")
         ):
             raise ValueError(f"Unexpected device for {key}: {label}")
         print(f"  {label} mean absolute linear RGB error {check(pixels, shadow, key):.7f}")
@@ -100,13 +100,13 @@ def measure(worker, args, shadow):
         for key in (reversed(DEVICES) if run % 2 else DEVICES):
             start = perf_counter()
             result = worker.request(
-                DEVICES[key], size=[args.width, args.height], samples=args.samples,
+                "render", size=[args.width, args.height], samples=args.samples,
                 job=jobs[key], format="stats",
             )
             timings[key].append(perf_counter() - start)
             expected = [v * (0.5 if shadow else 1) for v in reference(shadow)] + [1]
             error = max(abs(x - y) for x, y in zip(result["mean_rgba"], expected))
-            if result["report"]["paths"] != count or error > (0.02 if key == "cpu" else 0.001):
+            if result["report"]["paths"] != count or error > 0.02:
                 raise ValueError(f"Invalid {key} result: {result}")
     for key, seconds in timings.items():
         elapsed = median(seconds)

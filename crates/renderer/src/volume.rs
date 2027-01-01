@@ -1,5 +1,5 @@
 //! Homogeneous, bounded participating media. The polyhedron and coefficients
-//! are checked once per material binding and shared by CPU and hybrid paths.
+//! are checked once per material binding and shared by CPU and GPU paths.
 use super::*;
 mod boundary;
 use boundary::Boundary;
@@ -187,8 +187,7 @@ impl Studio {
 
 impl LightPath {
     /// Integrate the unscattered beam analytically. Sample one location
-    /// on each scattering segment with a separate random stream, independent
-    /// of the hybrid device's advance sampling of surface light connections.
+    /// on each scattering segment with a separate random stream.
     pub(super) fn medium_segment(&mut self, studio: &Studio, distance: f32) -> Vec3 {
         let mut spans = [Span::default(); MAX_VOLUMES];
         let count = studio

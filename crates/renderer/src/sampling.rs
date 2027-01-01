@@ -2,7 +2,7 @@
 //! original SplitMix sequence, including calls made after the Halton prefix.
 use super::*;
 
-/// The low-discrepancy option is for fixed-sample CPU and hybrid camera jobs.
+/// The low-discrepancy option is for camera jobs with a fixed number of samples.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sampler {

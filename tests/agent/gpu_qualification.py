@@ -94,7 +94,7 @@ def parameters(args, mode, reference=False):
 
 def validate(report, params, mode, adapter):
     label = report["device"]
-    prefix = {"cpu": "CPU", "hybrid": "GPU (hybrid) ", "resident": "GPU (resident GGX) "}[mode]
+    prefix = {"cpu": "CPU", "gpu": "GPU "}[mode]
     if not label.startswith(prefix) or adapter.lower() not in label[len(prefix):].lower():
         raise ValueError(f"Unexpected device for {mode} {adapter}: {label}")
     w, h = params["size"]
@@ -120,15 +120,14 @@ def errors(image, reference):
 
 
 def measure(worker, args, mode, adapter):
-    op = "render_ggx_gpu" if mode == "resident" else "render"
     params = parameters(args, mode)
     seconds = []
     for _ in range(args.runs + 1):
         start = perf_counter()
-        result = worker.request(op, format="stats", **params)
+        result = worker.request("render", format="stats", **params)
         seconds.append(perf_counter() - start)
         validate(result["report"], params, mode, adapter)
-    report, image = worker.linear(op, **params)
+    report, image = worker.linear(**params)
     validate(report, params, mode, adapter)
     means = mean_rgb(image)
     if max(abs(x - y) for x, y in zip(means, result["mean_rgba"])) > 1e-5:
@@ -163,19 +162,14 @@ def qualify(args):
     for adapter in args.adapter or [os.getenv("WGPU_ADAPTER_NAME", "")]:
         if adapter:
             os.environ["WGPU_ADAPTER_NAME"] = adapter
-        for mode in ["hybrid", "resident"]:
-            with Worker(args.worker) as worker:
-                worker.request("load", **fixture)
-                image = measure(worker, args, mode, adapter)
-            mae, rms = errors(image, reference)
-            paired, _ = errors(image, cpu)
-            bias = max(abs(x / y - 1) for x, y in zip(mean_rgb(image), means))
-            print(f"  MAE={mae:.7f} RMSE={rms:.7f} matched CPU MAE={paired:.7f} "
-                  f"max channel mean error={bias:.4%}", flush=True)
-            if bias > 0.03 or mae > cpu_mae * 1.5 or rms > cpu_rms * 1.5:
-                raise ValueError(f"{mode} exceeds CPU reference tolerance")
-            if mode == "hybrid" and paired > 0.1 * cpu_mae:
-                raise ValueError("Hybrid differs from same-seed CPU frame")
+        with Worker(args.worker) as worker:
+            worker.request("load", **fixture)
+            image = measure(worker, args, "gpu", adapter)
+        mae, rms = errors(image, reference)
+        bias = max(abs(x / y - 1) for x, y in zip(mean_rgb(image), means))
+        print(f"  MAE={mae:.7f} RMSE={rms:.7f} max channel mean error={bias:.4%}", flush=True)
+        if bias > 0.03 or mae > cpu_mae * 1.5 or rms > cpu_rms * 1.5:
+            raise ValueError("The GPU exceeds the CPU reference tolerance")
 
 
 if __name__ == "__main__":

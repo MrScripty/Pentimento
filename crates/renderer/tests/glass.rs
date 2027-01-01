@@ -153,20 +153,13 @@ fn an_initial_exit_uses_the_inside_index_and_does_not_tint() {
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a hardware compute adapter"]
-fn nested_solid_matches_cpu_hybrid_and_resident() {
+fn nested_solid_matches_on_the_gpu() {
     let mut renderer = nested(0.);
     let mut request = request(2);
     let cpu = renderer.render(&request, |_, _| true).unwrap().unwrap();
     request.device = RenderDevice::Gpu;
-    let hybrid = renderer.render(&request, |_, _| true).unwrap().unwrap();
-    for (a, b) in cpu.pixels().zip(hybrid.pixels()) {
-        assert!(Vec4::from(a).abs_diff_eq(b.into(), 1e-4), "{a:?} vs {b:?}");
-    }
-    let resident = renderer
-        .render_ggx_gpu(&request, |_, _| true)
-        .unwrap()
-        .unwrap();
-    assert!(mean(&cpu).abs_diff_eq(mean(&resident), 0.002));
+    let gpu = renderer.render(&request, |_, _| true).unwrap().unwrap();
+    assert!(mean(&cpu).abs_diff_eq(mean(&gpu), 0.002));
     let err = intersecting().render(&request, |_, _| true).err().unwrap();
     assert!(err.contains("glass nesting"), "{err}");
 }
@@ -248,6 +241,8 @@ fn glass_that_spreads_the_colors_keeps_even_light_white() {
 fn a_prism_sends_red_and_blue_to_different_places() {
     // The line of sight meets a slanted face, so that colors part. A lamp as narrow as a
     // pixel is replaced by the edge of a glowing wall behind the block.
+    // The leaning face bends the sight to this side by about as much.
+    let edge = -1.2;
     let picture = |dispersion: f32| {
         let mut glass = bounds(1, Vec3::new(1., 1., 0.4));
         for p in &mut glass.positions {
@@ -259,7 +254,12 @@ fn a_prism_sends_red_and_blue_to_different_places() {
         let wall = Mesh {
             id: 2,
             material: 1,
-            positions: vec![[0., -9., -6.], [9., -9., -6.], [9., 9., -6.], [0., 9., -6.]],
+            positions: vec![
+                [edge, -9., -6.],
+                [edge + 9., -9., -6.],
+                [edge + 9., 9., -6.],
+                [edge, 9., -6.],
+            ],
             indices: vec![0, 1, 2, 2, 3, 0],
             ..Default::default()
         };
@@ -280,11 +280,14 @@ fn a_prism_sends_red_and_blue_to_different_places() {
             ],
             ..Default::default()
         };
-        let dark = Lights::default();
+        let dark = Lights {
+            environment: [0.; 3],
+            ..Default::default()
+        };
         let mut job = request(4);
-        (job.settings.width, job.settings.height) = (160, 2);
+        (job.settings.width, job.settings.height) = (160, 16);
         job.settings.samples = 400;
-        job.settings.vertical_fov = 0.01;
+        job.settings.vertical_fov = 1.;
         let frame = Renderer::new(scene, dark)
             .unwrap()
             .render(&job, |_, _| true)
@@ -295,11 +298,13 @@ fn a_prism_sends_red_and_blue_to_different_places() {
         [0, 1, 2].map(|c| row.iter().map(|p| p[c]).sum::<f32>())
     };
     let plain = picture(0.);
+    eprintln!("The edge of the wall is at {plain:?}");
     assert!(
         (plain[0] - plain[2]).abs() < 1e-3 && plain[0] > 5. && plain[0] < 155.,
         "{plain:?}"
     );
     let parted = picture(1.);
+    eprintln!("and at {parted:?} with the colors apart");
     assert!((parted[0] - parted[2]).abs() > 4., "{parted:?}");
     assert!(
         (parted[0] - plain[0]).signum() != (parted[2] - plain[2]).signum(),

@@ -924,34 +924,22 @@ fn object_property_bindings_are_typed_and_transactional() {
 }
 
 #[test]
-fn resident_command_never_substitutes_a_cpu_job() {
+#[cfg(not(feature = "gpu"))]
+fn a_job_for_the_gpu_is_never_left_to_the_cpu() {
     let mut session = Session::default();
     call(&mut session, json!({"op":"load","scene":{}}));
-    let mut render = json!({"op":"render_diffuse_gpu","job":{"device":"cpu"},"size":[1,1],"format":"stats","samples":1});
-    let failed = call(&mut session, render.clone());
+    let render =
+        json!({"op":"render","job":{"device":"gpu"},"size":[1,1],"format":"stats","samples":1});
+    let failed = call(&mut session, render);
     assert_eq!(failed["error"]["code"], "render_failed");
-    assert!(
-        failed["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("device gpu")
-    );
-    if !pentimento_renderer::GPU_ENABLED {
-        render.as_object_mut().unwrap().remove("job");
-        let disabled = call(&mut session, render);
-        assert!(
-            disabled["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("disabled")
-        );
-    }
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(message.contains("disabled"), "{message}");
 }
 
 #[test]
 #[ignore = "requires physical GPU"]
 #[cfg(feature = "gpu")]
-fn resident_worker_matches_the_lambertian_integral() {
+fn gpu_worker_matches_the_lambertian_integral() {
     let mut session = Session::default();
     let scene = json!({"meshes":[{"id":7,"positions":[[-5,-5,0],[5,-5,0],[0,5,0]],"indices":[0,1,2]}],
         "materials":[{"base_color":[0.5,0.25,0.75,1],"dielectric_f0":[0,0,0]}]});
@@ -963,20 +951,21 @@ fn resident_worker_matches_the_lambertian_integral() {
     assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
     let result = call(
         &mut session,
-        json!({"op":"render_diffuse_gpu","size":[17,13],"samples":4,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"bounces":2}}}),
+        json!({"op":"render","size":[17,13],"samples":4,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"bounces":2}}}),
     );
     for (i, expected) in [0.75, 0.1875, 0.75, 1.0].into_iter().enumerate() {
         let actual = result["result"]["mean_rgba"][i]
             .as_f64()
             .unwrap_or_else(|| panic!("{result}"));
-        assert!((actual - expected).abs() < 1e-5, "{result}");
+        // A dielectric still reflects along its surface.
+        assert!((actual - expected).abs() < 0.02, "{result}");
     }
 }
 
 #[test]
 #[ignore = "requires physical GPU"]
 #[cfg(feature = "gpu")]
-fn resident_worker_ggx_matches_normal_incidence() {
+fn gpu_worker_ggx_matches_normal_incidence() {
     let mut session = Session::default();
     let scene = json!({"meshes":[{"id":7,"positions":[[-5,-5,0],[5,-5,0],[0,5,0]],"indices":[0,1,2]}],
         "materials":[{"base_color":[0,0,0,1],"roughness":1,"dielectric_f0":[1,0.5,0.25]}]});
@@ -988,7 +977,7 @@ fn resident_worker_ggx_matches_normal_incidence() {
     assert_eq!(loaded["result"]["loaded"], true, "{loaded}");
     let result = call(
         &mut session,
-        json!({"op":"render_ggx_gpu","size":[1,1],"samples":16,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"vertical_fov":1,"bounces":0}}}),
+        json!({"op":"render","size":[1,1],"samples":16,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"vertical_fov":1,"bounces":0}}}),
     );
     for (i, expected) in [0.25, 0.125, 0.0625, 1.0].into_iter().enumerate() {
         let actual = result["result"]["mean_rgba"][i]
