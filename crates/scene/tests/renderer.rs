@@ -112,9 +112,9 @@ fn cpu_preserves_project_camera_and_material_override_is_local_to_the_shot() {
         &[
             "--passes",
             "--noise",
-            "0.001",
+            "0.05",
             "--samples",
-            "32",
+            "64",
             "--named-material",
             "1",
             "ceramic",
@@ -122,8 +122,9 @@ fn cpu_preserves_project_camera_and_material_override_is_local_to_the_shot() {
         ],
     );
     let channels = channels(&scene.0.join("passes.exr"), ColorSpace::Rec709);
-    assert_eq!(channels["samples"][0], 16.);
-    assert!(channels["samples"].contains(&32.));
+    // Such an error is not judged before 40 samples, and then at 48.
+    assert_eq!(channels["samples"][0], 48.);
+    assert!(channels["samples"].contains(&64.));
     let center = 16 * 48 + 24;
     assert_eq!(channels["coverage"][center], 1.);
     assert!(channels["Z"][center] > 0.);

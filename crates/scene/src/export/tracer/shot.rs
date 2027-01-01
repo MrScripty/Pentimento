@@ -444,8 +444,8 @@ pub struct RenderOptions {
     pub seconds: f32,
     /// Project object ID to clip name. Other objects retain their saved poses.
     pub clips: BTreeMap<u64, String>,
-    /// Stop after at least 16 samples if each channel's estimated standard
-    /// error is below this fraction of its mean (floor 0.01 in linear RGBA).
+    /// Stop a pixel once each channel's estimated standard error is below this fraction of
+    /// its mean (floor 0.01 in linear RGBA). The smaller it is, the later is the first look.
     pub noise_threshold: Option<f32>,
     /// Add compositing and diagnostic channels to an EXR.
     pub passes: bool,
