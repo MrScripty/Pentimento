@@ -7,6 +7,7 @@ pub(crate) struct Pixels<'a> {
     pub height: u32,
     pub rgba: &'a [u8],
     pub srgb: bool,
+    pub half: bool,
     pub repeats: bool,
 }
 
@@ -28,7 +29,13 @@ impl Pixels<'_> {
             }
         };
         let read = |x, y| {
-            let i = 4 * (index(y, self.height) * self.width as usize + index(x, self.width));
+            let pixel = index(y, self.height) * self.width as usize + index(x, self.width);
+            if self.half {
+                return Vec4::from_array(crate::paint_pixels::decode(
+                    self.rgba.as_chunks::<8>().0[pixel],
+                ));
+            }
+            let i = 4 * pixel;
             let value = Vec4::from_array(std::array::from_fn(|c| self.rgba[i + c] as f32 / 255.));
             if self.srgb {
                 value.truncate().map(Srgba::gamma_function).extend(value.w)

@@ -2,7 +2,7 @@
 //! sees them, and they neither take nor hold back light.
 use super::*;
 
-pub(super) struct Canvas {
+pub(crate) struct Canvas {
     surface: painting::RayMesh,
     picture: Option<Picture>,
     /// Multiplied by its own coverage, like the picture.

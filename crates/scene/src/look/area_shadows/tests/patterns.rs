@@ -255,6 +255,16 @@ fn a_spot_light_shows_its_picture_upright_and_only_once() {
     studio.set(&lamp, Some(repeated));
     let picture = studio.patterns();
     near(part(&picture, -2.4, 1.3), 1.0);
+
+    // The same lamp must switch from an sRGB slide to a floating-point
+    // texture. The AP1 file represents twice the unfiltered red radiance.
+    let linear = Vec3::new(2., 0.25, 0.5);
+    let ap1 = pentimento_color::ColorSpace::AcesCg.from_rec709() * linear;
+    let exr = crate::look::environment::tests::aces_exr(ap1.extend(1.));
+    crate::look::use_slide_bytes(studio.app.world_mut(), lamp.id, "hdr.exr", &exr).unwrap();
+    studio.app.update();
+    let picture = studio.patterns();
+    near(part(&picture, -2.0, 0.0), linear.x);
 }
 
 #[test]

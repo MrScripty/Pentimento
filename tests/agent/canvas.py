@@ -30,6 +30,21 @@ def artwork():
     ]
 
 
+def linear_canvas(binary, root):
+    """Export AP0, then recover the painted red using the file's chromaticities."""
+    with Client(binary) as client:
+        client.send("edit", edits=artwork())
+        files = client.send("export_images", id="3", folder=str(root),
+                            output_space="aces2065-1")["files"]
+        assert len(files) == 1 and Path(files[0]).suffix == ".exr"
+        client.send("edit", edits=[dict(op="texture", id="1", slot="base_color",
+                                        path=files[0])])
+        color = client.send("sample_texture", id="1", slot="base_color",
+                            uv0=[0.5, 0.5], output_space="acescg")["rgba"]
+        expected = [0.6130974, 0.0701937, 0.0206156, 1.0]
+        assert all(abs(v - e) < 0.0005 for v, e in zip(color, expected, strict=True)), color
+
+
 def canvas(binary, root):
     project = str(root / "poster.pentimento")
     center = [0.5, 0.5]
@@ -116,5 +131,6 @@ def canvas(binary, root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
+        linear_canvas(sys.argv[1], Path(folder))
         canvas(sys.argv[1], Path(folder))
-    print("Canvas layers, projection, occlusion, rollback, render and reopen passed")
+    print("Canvas EXR exchange, layers, projection, occlusion, rollback, render and reopen passed")

@@ -177,6 +177,7 @@ impl Shape {
             started.elapsed().as_millis()
         );
         let picture = Picture {
+            half: false,
             width,
             height,
             rgba,

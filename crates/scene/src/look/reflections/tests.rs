@@ -27,7 +27,7 @@ pub fn sunny(width: u32) -> Environment {
 /// The reflections for one roughness alone, from eight times as many samples and with
 /// finer texels.
 pub fn reference(environment: &Environment, roughness: f32) -> Image {
-    let (_, fine) = sharpest(&environment.level());
+    let (_, fine) = sharpest::<u32>(&environment.level());
     let levels = reduced_levels(fine);
     let lobe = Lobe::new(roughness);
     let small = |edge: usize| levels.iter().find(|level| level.edge() == edge).unwrap();
@@ -46,7 +46,7 @@ pub fn reference(environment: &Environment, roughness: f32) -> Image {
         let sum = Sum::new(small(128));
         Cube::new(edge, |normal| sum.mean(normal, |facing| lobe.whole(facing)))
     };
-    cube_image(edge as u32, &[made.packed()])
+    cube_image(edge as u32, &[made.packed::<u32>()])
 }
 
 /// The mean over all texels of a fine cube, straight from the engine's formula.
@@ -86,7 +86,7 @@ fn reflections_are_means_over_everything_around() {
         let started = std::time::Instant::now();
         let made = lighting(&source);
         println!("{name}: {} ms", started.elapsed().as_millis());
-        let (_, fine) = sharpest(&source.level());
+        let (_, fine) = sharpest::<u32>(&source.level());
         for at in 1..LEVELS as u32 {
             let roughness = at as f32 / (LEVELS - 1) as f32;
             let texels = level(&made.specular, at);

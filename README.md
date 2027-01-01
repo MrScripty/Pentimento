@@ -97,6 +97,9 @@ actors together, save editable clips in the project or export them to GLB.
 - A sky, built-in studio setups, or your own HDR panorama
 - Exposure, five kinds of tone mapping, depth of field, bloom and ambient occlusion
 - Choose **Present → Viewport** for the current look or **Path tracer** for CPU rendering. Save a PNG or linear EXR with optional transparency. The picture dialog accepts up to 8192 pixels per side.
+- [Manage color](docs/color-management.md) across texture imports, painting, HDR lighting and project rendering. Preserve wide-gamut color in ACEScg and export scene-linear EXR.
+- Embed the [headless Rust renderer](crates/renderer/README.md) or use its [JSON Lines agent](docs/render-agent.md) to reuse prepared scenes, inspect lighting statistics and return in-memory images. Choose linear Rec.709 or ACEScg for tracing and export ACEScg or ACES2065-1 EXRs.
+- Use the [native path tracer](docs/renderer.md) for CPU or hybrid GPU rendering from a saved project. Apply supported MaterialX graphs per object, sample animation clips, denoise and export lighting passes. Try the [ceramic studio example](docs/images/ceramic.png).
 
 ### Files
 
@@ -105,7 +108,7 @@ actors together, save editable clips in the project or export them to GLB.
 | Import | glTF, GLB, OBJ, STL, PLY |
 | Export models | GLB, OBJ |
 | Export textures | PNG |
-| Export pictures | PNG, or EXR with 16 bits a channel for grading |
+| Export pictures | PNG, 16-bit linear EXR, or [32-bit EXR with compositing passes](docs/renderer.md#compositing) from the native command |
 | Projects | One `.pentimento` file, in a [documented format](docs/project-format-v5.md). Materials are stored as their nodes, so files stay small |
 
 ## Build it from source

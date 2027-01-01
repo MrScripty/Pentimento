@@ -10,21 +10,48 @@ impl ImageDocument {
             height: self.height,
             srgb,
             rgba: &self.data,
+            half: matches!(self.format, ImageFormat::Rgba16Linear),
             repeats: self.repeats,
         };
-        let sample = |uv: Vec2| {
-            if !uv.is_finite() {
-                return [0; 4];
-            }
-            let v = image.sample(uv);
-            let rgb = if srgb {
-                v.truncate().map(Srgba::gamma_function_inverse)
-            } else {
-                v.truncate()
+        let data = if image.half {
+            let sample = |uv: Vec2| {
+                if uv.is_finite() {
+                    crate::paint_pixels::encode(image.sample(uv).to_array())
+                } else {
+                    [0; 8]
+                }
             };
-            rgb.extend(v.w).to_array().map(|c| (c * 255.).round() as u8)
+            self.redraw(movement, size, sample)
+        } else {
+            self.redraw(movement, size, |uv: Vec2| {
+                if !uv.is_finite() {
+                    return [0; 4];
+                }
+                let v = image.sample(uv);
+                let rgb = if srgb {
+                    v.truncate().map(Srgba::gamma_function_inverse)
+                } else {
+                    v.truncate()
+                };
+                rgb.extend(v.w).to_array().map(|c| (c * 255.).round() as u8)
+            })
         };
-        let data = match movement {
+        Self {
+            width: size.0,
+            height: size.1,
+            data: data.into(),
+            format: self.format,
+            repeats: self.repeats && matches!(movement, Moved::Few(_)),
+        }
+    }
+
+    fn redraw<const N: usize>(
+        &self,
+        movement: &Moved,
+        size: (u32, u32),
+        sample: impl Fn(Vec2) -> [u8; N],
+    ) -> Vec<u8> {
+        match movement {
             Moved::All(_, places) => places.iter().copied().flat_map(sample).collect(),
             Moved::Few(moves) => {
                 let (w, h) = size;
@@ -39,18 +66,11 @@ impl ImageDocument {
                         .collect()
                 };
                 for &(index, uv) in moves {
-                    let offset = index as usize * 4;
-                    data[offset..offset + 4].copy_from_slice(&sample(uv));
+                    let offset = index as usize * N;
+                    data[offset..offset + N].copy_from_slice(&sample(uv));
                 }
                 data
             }
-        };
-        Self {
-            width: size.0,
-            height: size.1,
-            data: data.into(),
-            format: self.format,
-            repeats: self.repeats && matches!(movement, Moved::Few(_)),
         }
     }
 }

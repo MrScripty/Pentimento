@@ -1042,7 +1042,7 @@ fn prepare_targets(world: &mut World, wanted: bool) -> Result<(), String> {
     let edge = crate::graphics_limits::texture_edge(world);
     let mut bytes = 0u64;
     let mut scratch = 0;
-    for &(entity, storage, _, visible, _) in &candidates {
+    for &(entity, storage, ref handle, visible, _) in &candidates {
         let MeshStorageMode::UvAtlas { resolution: (w, h) } = storage else {
             continue;
         };
@@ -1059,7 +1059,27 @@ fn prepare_targets(world: &mut World, wanted: bool) -> Result<(), String> {
         let texels = u64::from(w) * u64::from(h);
         // CPU paint and the display and baseline textures. UV layout is done
         // on one receiver at a time, so its workspace need only fit once.
-        bytes = bytes.saturating_add(texels * 28);
+        let material = world
+            .get_resource::<Assets<StandardMaterial>>()
+            .and_then(|materials| materials.get(handle));
+        let source = material
+            .and_then(|material| material.base_color_texture.as_ref())
+            .and_then(|texture| world.get_resource::<Assets<Image>>()?.get(texture));
+        let stride = if material
+            .is_some_and(|m| crate::paint_pixels::extended(m.base_color.to_linear().to_f32_array()))
+            || source
+                .is_some_and(|image| image.texture_descriptor.format == TextureFormat::Rgba16Float)
+        {
+            8
+        } else {
+            4
+        };
+        let baseline = source
+            .and_then(|image| image.data.as_ref())
+            .map_or(0, |data| data.len() as u64);
+        bytes = bytes
+            .saturating_add(texels * (16 + 2 * stride))
+            .saturating_add(baseline);
         scratch = scratch.max(texels * 96);
     }
     painting::memory::room_for(bytes.saturating_add(scratch))
@@ -1133,6 +1153,12 @@ fn create_target(
     {
         debug!("{entity:?} keeps its UV layout for projection: {message}");
     }
+    let float = crate::paint_pixels::extended(original.base_color.to_linear().to_f32_array())
+        || original
+            .base_color_texture
+            .as_ref()
+            .and_then(|h| world.resource::<Assets<Image>>().get(h))
+            .is_some_and(|i| i.texture_descriptor.format == TextureFormat::Rgba16Float);
     let image = Image::new_fill(
         Extent3d {
             width,
@@ -1140,8 +1166,12 @@ fn create_target(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        &[0, 0, 0, 0],
-        TextureFormat::Rgba8UnormSrgb,
+        if float { &[0; 8] } else { &[0; 4] },
+        if float {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8UnormSrgb
+        },
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     let mut images = world.resource_mut::<Assets<Image>>();
@@ -1784,18 +1814,24 @@ fn original_pixel(
                 | TextureFormat::Rgba8Unorm
                 | TextureFormat::Bgra8UnormSrgb
                 | TextureFormat::Bgra8Unorm
+                | TextureFormat::Rgba16Float
         ) {
             return None;
         }
         let data = image.data.as_ref()?;
-        if data.len() < image.width() as usize * image.height() as usize * 4 {
+        let float = format == TextureFormat::Rgba16Float;
+        let stride = if float { 8 } else { 4 };
+        if data.len() < image.width() as usize * image.height() as usize * stride {
             return None;
         }
         let x = ((uv.x * image.width() as f32) as u32).min(image.width().checked_sub(1)?);
         let y = ((uv.y * image.height() as f32) as u32).min(image.height().checked_sub(1)?);
-        let pixel = data.get(
-            ((y * image.width() + x) * 4) as usize..((y * image.width() + x + 1) * 4) as usize,
-        )?;
+        let offset = (y as usize * image.width() as usize + x as usize) * stride;
+        let pixel = data.get(offset..offset + stride)?;
+        if float {
+            let original = crate::paint_pixels::decode(pixel.try_into().ok()?);
+            return Some(crate::paint_pixels::tint(original, result));
+        }
         let channels = if matches!(
             format,
             TextureFormat::Bgra8UnormSrgb | TextureFormat::Bgra8Unorm
@@ -1804,14 +1840,20 @@ fn original_pixel(
         } else {
             [0, 1, 2]
         };
-        for i in 0..3 {
-            result[i] *= if format.is_srgb() {
-                srgb_to_linear(pixel[channels[i]])
+        let [r, g, b] = channels.map(|channel| {
+            if format.is_srgb() {
+                srgb_to_linear(pixel[channel])
             } else {
-                pixel[channels[i]] as f32 / 255.0
-            };
+                pixel[channel] as f32 / 255.
+            }
+        });
+        let source = [r, g, b, pixel[3] as f32 / 255.];
+        if crate::paint_pixels::extended(result) {
+            return Some(crate::paint_pixels::tint(source, result));
         }
-        result[3] *= pixel[3] as f32 / 255.0;
+        for (c, input) in result.iter_mut().zip(source) {
+            *c *= input;
+        }
     }
     Some(result)
 }
@@ -1873,7 +1915,7 @@ fn upload_projection_textures(
             let appearance = targets.appearances.get_mut(&entity).unwrap();
             if has_paint && !appearance.warned_unreadable {
                 warn!(
-                    "Projection for {entity:?} is waiting for a CPU-readable RGBA8/BGRA8 base texture"
+                    "Projection for {entity:?} is waiting for a CPU-readable RGBA8, BGRA8 or RGBA16F base texture"
                 );
                 appearance.warned_unreadable = true;
             }
@@ -1885,6 +1927,10 @@ fn upload_projection_textures(
             .unwrap()
             .warned_unreadable = false;
         let texture = targets.get_texture(entity).unwrap().clone();
+        let float = images
+            .get(&texture)
+            .is_some_and(|i| i.texture_descriptor.format == TextureFormat::Rgba16Float);
+        let stride = if float { 8 } else { 4 };
         let regions = targets.get_mut(entity).unwrap().take_dirty_regions();
         // Kept in step with our own writes only, so foreign edits still show.
         let mut published = targets
@@ -1894,7 +1940,8 @@ fn upload_projection_textures(
         // Update only changed CPU image rectangles. Bevy manages reliable Image
         // extraction/upload, including images that were not GPU-ready this frame.
         for region in regions {
-            let mut data = Vec::with_capacity((region.size.0 * region.size.1 * 4) as usize);
+            let mut data =
+                Vec::with_capacity(region.size.0 as usize * region.size.1 as usize * stride);
             for y in region.offset.1..region.offset.1 + region.size.1 {
                 for x in region.offset.0..region.offset.0 + region.size.0 {
                     let uv = Vec2::new(
@@ -1910,6 +1957,10 @@ fn upload_projection_textures(
                         .surface()
                         .get_pixel(x, y)
                         .unwrap();
+                    if float {
+                        data.extend(crate::paint_pixels::over(paint, [r, g, b, a]));
+                        continue;
+                    }
                     let pixel = over(paint, base);
                     // Textures hold straight color.
                     let straight = |c: usize| {
@@ -1930,11 +1981,11 @@ fn upload_projection_textures(
             if let Some(mut image) = images.get_mut(&texture)
                 && let Some(bytes) = &mut image.data
             {
-                let row_bytes = (region.size.0 * 4) as usize;
+                let row_bytes = region.size.0 as usize * stride;
                 for row in 0..region.size.1 as usize {
                     let offset = (((region.offset.1 as usize + row) * resolution.0 as usize)
                         + region.offset.0 as usize)
-                        * 4;
+                        * stride;
                     let row = &data[row * row_bytes..(row + 1) * row_bytes];
                     bytes[offset..offset + row_bytes].copy_from_slice(row);
                     if let Some(published) = &mut published {
@@ -2524,6 +2575,36 @@ pub(crate) mod tests {
                 .chunks_exact(4)
                 .all(|p| p == [255, 0, 0, 255])
         );
+    }
+
+    #[test]
+    fn projection_keeps_extended_linear_color() {
+        let (mut app, target, original) = test_app();
+        let source = crate::paint_pixels::encode([3., -0.5, 0.125, 1.]);
+        let image = Image::new_fill(
+            Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &source,
+            TextureFormat::Rgba16Float,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        let texture = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+        app.world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&original)
+            .unwrap()
+            .base_color_texture = Some(texture);
+        set_canvas(&mut app, &[[0.5, 0., 0., 0.5]; 4]);
+        app.update();
+        let display = output(&app, target);
+        assert_eq!(display.len(), 8 * 8 * 8);
+        for &pixel in display.as_chunks::<8>().0 {
+            assert_eq!(crate::paint_pixels::decode(pixel), [2., -0.25, 0.0625, 1.]);
+        }
     }
 
     #[test]

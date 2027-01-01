@@ -30,7 +30,10 @@ impl DirectUvDocument {
             || !painting::valid_extent(self.width, self.height)
             || self.seam_padding > self.width.min(self.height)
             || self.pixels.len() != self.width as usize * self.height as usize
-            || !self.original_linear_color.iter().all(channel)
+            || !self.original_linear_color[..3]
+                .iter()
+                .all(|c| c.is_finite())
+            || !channel(&self.original_linear_color[3])
             || (!reused
                 && !self.pixels.all(|pixels| {
                     pixels.iter().flatten().all(|p| {
@@ -153,13 +156,7 @@ fn capture_impl(
         let image = images
             .get(handle)
             .ok_or("Missing original DirectUV image")?;
-        if image.texture_descriptor.size.width != resolution.0
-            || image.texture_descriptor.size.height != resolution.1
-            || image.texture_descriptor.format
-                != bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb
-        {
-            return Err("DirectUV currently requires a same-size RGBA8 sRGB original image".into());
-        }
+        crate::project_assets::ImageDocument::check_direct_uv(image, resolution.0, resolution.1)?;
     }
     let document = DirectUvDocument {
         width: resolution.0,
@@ -265,7 +262,11 @@ pub(crate) fn put(
         },
         TextureDimension::D2,
         shown.display.clone(),
-        TextureFormat::Rgba8UnormSrgb,
+        if shown.display.len() == width as usize * height as usize * 8 {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8UnormSrgb
+        },
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );
     let image_handle = world.resource_mut::<Assets<Image>>().add(image);

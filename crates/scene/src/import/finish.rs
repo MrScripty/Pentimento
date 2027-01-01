@@ -187,6 +187,8 @@ mod editable {
                 width: image.width(),
                 height: image.height(),
                 rgba: image.data.as_deref()?,
+                half: image.texture_descriptor.format
+                    == bevy::render::render_resource::TextureFormat::Rgba16Float,
                 srgb: image.texture_descriptor.format.is_srgb(),
                 repeats: image.sampler == crate::project_assets::repeating(),
             })

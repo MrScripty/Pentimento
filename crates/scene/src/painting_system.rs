@@ -230,7 +230,7 @@ pub struct DirtyTileUpload {
     pub offset: (u32, u32),
     /// Tile dimensions (width, height)
     pub size: (u32, u32),
-    /// RGBA8 pixel data (row-major, size.0 * size.1 * 4 bytes)
+    /// Tightly packed rows matching the destination texture format.
     pub data: Arc<[u8]>,
 }
 
@@ -238,6 +238,8 @@ pub struct DirtyTileUpload {
 pub struct WholeUpload {
     pub(crate) buffer: wgpu::Buffer,
     pub(crate) bytes_per_row: u32,
+    /// Source bytes before device row alignment.
+    pub(crate) row_bytes: u32,
     pub(crate) size: (u32, u32),
 }
 
@@ -824,10 +826,15 @@ fn upload_dirty_tiles_to_gpu(
             continue;
         };
 
+        let stride = if gpu_image.texture.format() == wgpu::TextureFormat::Rgba16Float {
+            8
+        } else {
+            4
+        };
         if let (Some(whole), Some(device)) = (&canvas.whole, &render_device) {
             let size = gpu_image.texture.size();
             // A picture of a texture that was resized meanwhile is of no use.
-            if (size.width, size.height) == whole.size {
+            if (size.width, size.height) == whole.size && whole.row_bytes == size.width * stride {
                 let mut encoder = device.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_texture(
                     wgpu::TexelCopyBufferInfo {
@@ -845,6 +852,9 @@ fn upload_dirty_tiles_to_gpu(
             }
         }
         for tile in &canvas.tiles {
+            if tile.data.len() != tile.size.0 as usize * tile.size.1 as usize * stride as usize {
+                continue;
+            }
             render_queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &gpu_image.texture,
@@ -859,7 +869,7 @@ fn upload_dirty_tiles_to_gpu(
                 &tile.data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(tile.size.0 * 4), // RGBA8 = 4 bytes per pixel
+                    bytes_per_row: Some(tile.size.0 * stride),
                     rows_per_image: Some(tile.size.1),
                 },
                 wgpu::Extent3d {

@@ -51,6 +51,14 @@ def image_set(client, root):
     assert Path(files[1]).read_bytes() == b"Keep this texture"
     assert client.send("export_images", id="1", folder=str(root), replace=files)["files"] == files
     assert {Path(p).stem: Path(p).read_bytes() for p in files} == images
+    # Changing the color encoding must leave the four numeric maps untouched.
+    with tempfile.TemporaryDirectory() as folder:
+        linear = client.send("export_images", id="1", folder=folder, output_space="acescg")["files"]
+        assert len(linear) == len(files)
+        assert Path(linear[0]).name == "pottery-color.exr"
+        assert Path(linear[0]).read_bytes().startswith(b"\x76\x2f\x31\x01")
+        for path in map(Path, linear[1:]):
+            assert path.suffix == ".png" and path.read_bytes() == images[path.stem]
     return images
 
 

@@ -3,7 +3,8 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-use image::{ImageReader, Limits, RgbaImage};
+use image::{DynamicImage, ImageReader, Limits, RgbaImage};
+use pentimento_color::ColorSpace;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -49,12 +50,42 @@ impl<'a> Texture<'a> {
         }
     }
 
-    fn make(&self) -> Result<Image, DecodeError> {
+    fn make(
+        &self,
+        source_space: Option<pentimento_color::SourceSpace>,
+    ) -> Result<Image, DecodeError> {
         let pixels = match self {
             Self::Color { image, alpha } => {
-                let mut pixels = decode(image)?;
+                let source = decode_source(image)?;
+                let mut managed = match source_space {
+                    Some(space) => pentimento_color::assigned_acescg(space, &source),
+                    None => pentimento_color::into_acescg(image, &source),
+                }
+                .map_err(|e| DecodeError::Color(format!("Cannot convert color texture: {e}")))?;
+                let alpha = alpha.as_deref().map(decode_source).transpose()?;
+                // Even an sRGB8 source needs float storage when its separate
+                // opacity mask carries more than eight bits per channel.
+                if managed.is_none()
+                    && alpha.as_ref().is_some_and(|mask| {
+                        mask.color().bits_per_pixel() > 8 * u16::from(mask.color().channel_count())
+                    })
+                {
+                    let float = DynamicImage::ImageRgba32F(source.to_rgba32f());
+                    managed = pentimento_color::assigned_acescg(
+                        pentimento_color::SourceSpace::Srgb,
+                        &float,
+                    )
+                    .map_err(DecodeError::Color)?;
+                }
+                if let Some(mut aces) = managed {
+                    if image.starts_with(b"\x76\x2f\x31\x01") {
+                        pentimento_color::unassociate(&mut aces);
+                    }
+                    return wide_texture(aces, alpha);
+                }
+                let mut pixels = source.into_rgba8();
                 if let Some(alpha) = alpha {
-                    let alpha = fit(decode(alpha)?, pixels.dimensions());
+                    let alpha = fit(alpha.into_rgba8(), pixels.dimensions());
                     let opaque = alpha.pixels().all(|p| p[3] == 255);
                     for (p, a) in pixels.pixels_mut().zip(alpha.pixels()) {
                         p[3] = if opaque { a[0] } else { a[3] };
@@ -138,7 +169,64 @@ fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     painting::valid_extent(size.0, size.1).then_some(size)
 }
 
+// Bevy samples scene-linear Rec.709. Its float format also holds colors outside
+// those primaries, including negative components. Only display output clips.
+fn wide_texture(
+    mut pixels: image::Rgba32FImage,
+    alpha: Option<DynamicImage>,
+) -> Result<Image, DecodeError> {
+    let (width, height) = pixels.dimensions();
+    if let Some(alpha) = alpha {
+        let opacity = alpha.into_rgba32f();
+        let opacity = if opacity.dimensions() == (width, height) {
+            opacity
+        } else {
+            image::imageops::resize(
+                &opacity,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            )
+        };
+        let opaque = opacity.pixels().all(|p| p[3] == 1.);
+        for (pixel, mask) in pixels.pixels_mut().zip(opacity.pixels()) {
+            pixel[3] = mask[if opaque { 0 } else { 3 }];
+        }
+    }
+    let transform = ColorSpace::AcesCg.transform_to(ColorSpace::Rec709);
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(pixels.len() * 2)
+        .map_err(|e| DecodeError::Resource(format!("Cannot allocate color texture: {e}")))?;
+    for p in pixels.pixels() {
+        let value = Vec4::from_array(p.0);
+        let linear = (transform * value.truncate()).extend(value.w);
+        if !linear.is_finite()
+            || linear.abs().max_element() > 65504.
+            || !(0. ..=1.).contains(&linear.w)
+        {
+            return Err(DecodeError::Color(
+                "The color texture exceeds finite half-float RGB or [0,1] alpha.".into(),
+            ));
+        }
+        output.extend_from_slice(&crate::paint_pixels::encode(linear.to_array()));
+    }
+    Ok(Image::new(
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        output,
+        TextureFormat::Rgba16Float,
+        RenderAssetUsages::default(),
+    ))
+}
+
+#[derive(Debug)]
 enum DecodeError {
+    Color(String),
     Unreadable,
     Resource(String),
 }
@@ -150,7 +238,7 @@ impl DecodeError {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(Self::Unreadable) => Ok(None),
-            Err(Self::Resource(problem)) => Err(problem),
+            Err(Self::Resource(problem) | Self::Color(problem)) => Err(problem),
         }
     }
 }
@@ -158,37 +246,34 @@ impl DecodeError {
 /// Preserve the source resolution. Only explicit operations, such as
 /// creating a slide or matching a separate opacity map, resize the pixels.
 fn decode(bytes: &[u8]) -> Result<RgbaImage, DecodeError> {
+    decode_source(bytes).map(DynamicImage::into_rgba8)
+}
+
+fn decode_source(bytes: &[u8]) -> Result<DynamicImage, DecodeError> {
     let (width, height) = dimensions(bytes).ok_or(DecodeError::Unreadable)?;
     let mut reader = reader(bytes).ok_or(DecodeError::Unreadable)?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(width);
     limits.max_image_height = Some(height);
     // Source samples may be RGBA32F. Include scratch space for decoding.
-    let workspace = u64::from(width) * u64::from(height) * 20 + (1 << 20);
+    let workspace = u64::from(width) * u64::from(height) * 64 + (1 << 20);
     painting::memory::room_for(workspace).map_err(|e| {
         DecodeError::Resource(format!("Cannot decode the {width} × {height} texture. {e}"))
     })?;
     limits.max_alloc = Some(workspace);
     reader.limits(limits);
-    reader
-        .decode()
-        .map(|pixels| pixels.into_rgba8())
-        .map_err(|error| match error {
-            image::ImageError::Limits(limit) => DecodeError::Resource(format!(
-                "Cannot decode the {width} × {height} texture at full resolution. {limit}"
-            )),
-            _ => DecodeError::Unreadable,
-        })
+    reader.decode().map_err(|error| match error {
+        image::ImageError::Limits(limit) => DecodeError::Resource(format!(
+            "Cannot decode the {width} × {height} texture at full resolution. {limit}"
+        )),
+        _ => DecodeError::Unreadable,
+    })
 }
 
-/// Read an image that belongs to no model, with edges of at most this length.
+/// Retain the source precision until the slide has been color managed.
 #[cfg(feature = "atmosphere")]
-pub(crate) fn read_picture(bytes: &[u8], most_edge: u32) -> Option<RgbaImage> {
-    let pixels = decode(bytes).ok()?;
-    let (width, height) = pixels.dimensions();
-    let longest = width.max(height).max(most_edge);
-    let edge = |v: u32| (u64::from(v) * u64::from(most_edge) / u64::from(longest)).max(1) as u32;
-    Some(fit(pixels, (edge(width), edge(height))))
+pub(crate) fn read_picture(bytes: &[u8]) -> Result<DynamicImage, String> {
+    DecodeError::optional(decode_source(bytes))?.ok_or_else(|| "Unreadable image".into())
 }
 
 fn fit(pixels: RgbaImage, size: (u32, u32)) -> RgbaImage {
@@ -199,13 +284,29 @@ fn fit(pixels: RgbaImage, size: (u32, u32)) -> RgbaImage {
     image::imageops::resize(&pixels, size.0, size.1, filter)
 }
 
+#[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
+pub(super) fn make_one(
+    texture: &Texture<'_>,
+    source_space: Option<pentimento_color::SourceSpace>,
+) -> Result<Option<Image>, String> {
+    DecodeError::optional(texture.make(source_space))
+}
+
 /// Make all textures of a model. An image that cannot be read gives none.
 pub(super) fn make_all(textures: &[Texture]) -> Result<Vec<Option<Image>>, String> {
     let sizes = textures.par_iter().map(|t| {
         t.files()
             .into_iter()
             .filter_map(|f| dimensions(f))
-            .map(|(width, height)| u64::from(width) * u64::from(height) * 4)
+            .map(|(width, height)| {
+                u64::from(width)
+                    * u64::from(height)
+                    * if matches!(t, Texture::Color { .. }) {
+                        8
+                    } else {
+                        4
+                    }
+            })
             .max()
             .unwrap_or(0)
     });
@@ -216,7 +317,7 @@ pub(super) fn make_all(textures: &[Texture]) -> Result<Vec<Option<Image>>, Strin
             |(a, first), (b, second)| Some((a.checked_add(b)?, first.max(second))),
         )
         .ok_or("Model texture size overflow")?;
-    let scratch = largest.saturating_mul(6).saturating_add(1 << 20);
+    let scratch = largest.saturating_mul(8).saturating_add(1 << 20);
     if largest != 0 {
         painting::memory::room_for(bytes.saturating_add(scratch))
             .map_err(|e| format!("Cannot load the model's textures at source resolution. {e}"))?;
@@ -230,7 +331,7 @@ pub(super) fn make_all(textures: &[Texture]) -> Result<Vec<Option<Image>>, Strin
     for part in textures.chunks(together) {
         let batch: Result<Vec<_>, String> = part
             .par_iter()
-            .map(|texture| DecodeError::optional(texture.make()))
+            .map(|texture| DecodeError::optional(texture.make(None)))
             .collect();
         made.extend(batch?);
     }
@@ -288,6 +389,24 @@ pub(super) mod tests {
         let format = |i: usize| made[i].as_ref().unwrap().texture_descriptor.format;
         assert_eq!(format(0), TextureFormat::Rgba8Unorm);
         assert_eq!(format(1), TextureFormat::Rgba8UnormSrgb);
+    }
+
+    #[test]
+    fn separate_linear_opacity_preserves_more_than_eight_bits() {
+        let mask = image::ImageBuffer::from_pixel(2, 1, image::Luma([12345_u16]));
+        let mut bytes = Vec::new();
+        mask.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let image = Texture::Color {
+            image: Cow::Owned(png(2, 1, |_, _| [128, 0, 0, 255])),
+            alpha: Some(Cow::Owned(bytes)),
+        }
+        .make(None)
+        .unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba16Float);
+        let pixel = crate::paint_pixels::decode(image.data.unwrap()[..8].try_into().unwrap());
+        assert!((pixel[0] - 0.21586).abs() < 0.0001);
+        assert!((pixel[3] - 12345. / 65535.).abs() < 0.0001);
     }
 
     #[test]

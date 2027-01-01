@@ -34,9 +34,11 @@ fn shown_pixels(
 ) -> Vec<u8> {
     const ROWS: usize = 64;
     let share = width as usize * ROWS;
-    let mut bytes = vec![0; pixels.len() * 4];
+    let stride = display_stride(pixels.len(), original, color);
+    let extent = (width, (pixels.len() / width as usize) as u32);
+    let mut bytes = vec![0; pixels.len() * stride];
     let bands = bytes
-        .par_chunks_mut(share * 4)
+        .par_chunks_mut(share * stride)
         .zip(pixels.par_chunks(share));
     bands.enumerate().for_each(|(i, (out, pixels))| {
         let region = (
@@ -45,26 +47,35 @@ fn shown_pixels(
             width,
             (pixels.len() / width as usize) as u32,
         );
-        display_into(pixels, color, original, width, region, out);
+        display_into(pixels, color, original, extent, region, out);
     });
     bytes
 }
+/// The input is a validated, tightly packed full atlas.
+pub(crate) fn display_stride(count: usize, original: Option<&[u8]>, color: [f32; 4]) -> usize {
+    if crate::paint_pixels::extended(color)
+        || original.is_some_and(|bytes| bytes.len() == count * 8)
+    {
+        8
+    } else {
+        4
+    }
+}
+
 pub(crate) fn display_pixels(
     pixels: &[[f32; 4]],
     color: [f32; 4],
     original: Option<&[u8]>,
 ) -> Vec<u8> {
-    pixels
-        .iter()
-        .enumerate()
-        .flat_map(|(i, pixel)| {
-            display_pixel(
-                *pixel,
-                color,
-                original.and_then(|v| v.get(i * 4..i * 4 + 4)),
-            )
-        })
-        .collect()
+    let width = pixels.len() as u32;
+    display_region(
+        pixels,
+        color,
+        original,
+        (width, 1),
+        (0, 0, width, 1),
+        display_stride(pixels.len(), original, color),
+    )
 }
 
 /// Convert packed region pixels using their original full-atlas coordinates.
@@ -73,11 +84,12 @@ pub(crate) fn display_region(
     pixels: &[[f32; 4]],
     color: [f32; 4],
     original: Option<&[u8]>,
-    surface_width: u32,
+    extent: (u32, u32),
     region: (u32, u32, u32, u32),
+    stride: usize,
 ) -> Vec<u8> {
-    let mut bytes = vec![0; pixels.len() * 4];
-    display_into(pixels, color, original, surface_width, region, &mut bytes);
+    let mut bytes = vec![0; pixels.len() * stride];
+    display_into(pixels, color, original, extent, region, &mut bytes);
     bytes
 }
 
@@ -86,12 +98,42 @@ pub(crate) fn display_into(
     pixels: &[[f32; 4]],
     color: [f32; 4],
     original: Option<&[u8]>,
-    surface_width: u32,
+    extent: (u32, u32),
     (x, y, width, _): (u32, u32, u32, u32),
     out: &mut [u8],
 ) {
-    let (width, across) = (width as usize, surface_width as usize);
+    let (width, across) = (width as usize, extent.0 as usize);
     if width == 0 {
+        return;
+    }
+    if out.len() == pixels.len() * 8 {
+        let count = across * extent.1 as usize;
+        let source = |i: usize| match original {
+            Some(data) if data.len() == count * 8 => {
+                crate::paint_pixels::decode(data.as_chunks::<8>().0[i])
+            }
+            Some(data) if data.len() == count * 4 => {
+                let [r, g, b, a] = data.as_chunks::<4>().0[i];
+                [
+                    srgb_to_linear(r),
+                    srgb_to_linear(g),
+                    srgb_to_linear(b),
+                    a as f32 / 255.,
+                ]
+            }
+            _ => [1.; 4],
+        };
+        for (row, (paint, shown)) in pixels
+            .chunks(width)
+            .zip(out.chunks_mut(width * 8))
+            .enumerate()
+        {
+            let start = (y as usize + row) * across + x as usize;
+            for (i, (pixel, bytes)) in paint.iter().zip(shown.chunks_exact_mut(8)).enumerate() {
+                let base = crate::paint_pixels::tint(source(start + i), color);
+                bytes.copy_from_slice(&crate::paint_pixels::over(*pixel, base));
+            }
+        }
         return;
     }
     // Unpainted and flat areas repeat one input; the color conversion is the slow part.
@@ -147,6 +189,70 @@ fn display_pixel(pixel: [f32; 4], mut base: [f32; 4], raw: Option<&[u8]>) -> [u8
 #[cfg(test)]
 mod blend_display_tests {
     use super::*;
+    #[test]
+    fn signed_tints_promote_legacy_and_untextured_composites() {
+        let tint = [3., -0.5, 0.75, 1.];
+        let input = [[0.; 4], [0.25, 0., 0., 0.5]];
+        let original = [255; 8];
+        for source in [None, Some(original.as_slice())] {
+            let shown = shown_pixels(&input, 2, tint, source);
+            assert_eq!(shown, display_pixels(&input, tint, source));
+            assert_eq!(shown.len(), 16);
+            let pixels = shown.as_chunks::<8>().0;
+            assert_eq!(crate::paint_pixels::decode(pixels[0]), tint);
+            assert_eq!(
+                crate::paint_pixels::decode(pixels[1]),
+                [1.75, -0.25, 0.375, 1.]
+            );
+        }
+    }
+
+    #[test]
+    fn half_float_patch_matches_full_composite_at_atlas_coordinates() {
+        let source: Vec<_> = (0..12)
+            .flat_map(|i| crate::paint_pixels::encode([i as f32, -1., 0., 1.]))
+            .collect();
+        let mut paint = vec![[0.; 4]; 12];
+        let patch = [[0.5, 0., 0., 0.5]; 4];
+        paint[5..7].copy_from_slice(&patch[..2]);
+        paint[9..11].copy_from_slice(&patch[2..]);
+        let expected = shown_pixels(&paint, 4, [1.; 4], Some(&source));
+        let region = (1, 1, 2, 2);
+        let bytes = display_region(&patch, [1.; 4], Some(&source), (4, 3), region, 8);
+        let mut display = source;
+        crate::mesh_painting_system::copy_region(&mut display, 4, region, &bytes);
+        assert_eq!(display, expected);
+        assert_eq!(
+            crate::paint_pixels::decode(display.as_chunks::<8>().0[9]),
+            [5., -0.5, 0., 1.]
+        );
+    }
+
+    #[test]
+    fn half_float_resize_premultiplies_before_filtering() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        let image = Image::new(
+            Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            [[4., -0.5, 0.125, 1.], [50., 50., 50., 0.]]
+                .into_iter()
+                .flat_map(crate::paint_pixels::encode)
+                .collect(),
+            TextureFormat::Rgba16Float,
+            RenderAssetUsages::default(),
+        );
+        let smaller = resized_image(&image, 1, 1).unwrap();
+        assert_eq!(
+            smaller.data.unwrap(),
+            crate::paint_pixels::encode([4., -0.5, 0.125, 0.5])
+        );
+    }
+
     #[test]
     fn values_round_as_they_always_did() {
         let same = |v: f32| assert_eq!(rounded(v), v.round() as u32, "{v}");
@@ -1241,18 +1347,25 @@ impl PlacedPaint {
                     .get(handle)
                     .ok_or("Missing original texture")?
                     .clone();
+                let float = is_float(&image);
+                let stride = if float { 8 } else { 4 };
                 let data = image.data.as_ref();
-                let data = data.filter(|d| d.len() == places.len() * 4);
+                let data = data.filter(|d| d.len() == places.len() * stride);
                 let data = data.filter(|_| (image.width(), image.height()) == (width, height));
                 let data = data.ok_or("This object's own texture cannot be moved.")?;
-                let texels: Vec<[f32; 4]> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|p| p.map(f32::from))
-                    .collect();
-                let moved = carry(places, &texels, width).into_iter();
-                image.data = Some(moved.flat_map(|p| p.map(|v| v.round() as u8)).collect());
+                let texels = movable_texels(data, float);
+                let moved = carry(places, &texels, width);
+                image.data = Some(if float {
+                    moved
+                        .into_iter()
+                        .flat_map(crate::paint_pixels::encode)
+                        .collect()
+                } else {
+                    moved
+                        .into_iter()
+                        .flat_map(|p| p.map(|v| v.round() as u8))
+                        .collect()
+                });
                 Some(images.add(image))
             }
         };
@@ -1343,29 +1456,62 @@ fn moved_image(
         .ok_or("Missing original texture")?
         .clone();
     let (width, height) = (image.width(), image.height());
-    let count = width as usize * height as usize * 4;
+    let float = is_float(&image);
+    let stride = if float { 8 } else { 4 };
+    let count = width as usize * height as usize * stride;
     let data = image.data.as_mut().filter(|data| data.len() == count);
     let data = data.ok_or("This object's own texture cannot be moved.")?;
-    let mut texels: Vec<[f32; 4]> = Vec::with_capacity(count / 4);
-    texels.extend(data.as_chunks::<4>().0.iter().map(|p| p.map(f32::from)));
-    painting::surface_fill::carry_some(moves, &mut texels, width, |p| p.map(f32::round));
+    let mut texels = movable_texels(data, float);
+    painting::surface_fill::carry_some(moves, &mut texels, width, |p| p);
     for (texel, _) in moves {
         let texel = *texel as usize;
-        data[texel * 4..][..4].copy_from_slice(&texels[texel].map(|v| v as u8));
+        if float {
+            data.as_chunks_mut::<8>().0[texel] = crate::paint_pixels::encode(texels[texel]);
+        } else {
+            data.as_chunks_mut::<4>().0[texel] = texels[texel].map(|v| v.round() as u8);
+        }
     }
     Ok(images.add(image))
 }
 
-/// A copy of an sRGB image at another size.
+fn is_float(image: &Image) -> bool {
+    image.texture_descriptor.format == bevy::render::render_resource::TextureFormat::Rgba16Float
+}
+
+#[cfg(any(feature = "sculpting", feature = "mesh_editing"))]
+fn movable_texels(data: &[u8], float: bool) -> Vec<[f32; 4]> {
+    if float {
+        data.as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(crate::paint_pixels::decode)
+            .collect()
+    } else {
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p.map(f32::from))
+            .collect()
+    }
+}
+
+/// Resize in premultiplied linear light, keeping the original storage format.
 pub(crate) fn resized_image(image: &Image, width: u32, height: u32) -> Option<Image> {
     let size = image.texture_descriptor.size;
     let data = image.data.as_ref()?;
-    if data.len() != size.width as usize * size.height as usize * 4 {
+    let float = is_float(image);
+    let stride = if float { 8 } else { 4 };
+    if data.len() != size.width as usize * size.height as usize * stride {
         return None;
     }
     let sampler =
         painting::surface_fill::Resampler::new((size.width, size.height), (width, height))?;
     let texel = |i: usize| {
+        if float {
+            let [r, g, b, a] = crate::paint_pixels::decode(data.as_chunks::<8>().0[i]);
+            return [r * a, g * a, b * a, a];
+        }
         let raw = &data[i * 4..][..4];
         let a = raw[3] as f32 / 255.0;
         [
@@ -1375,13 +1521,22 @@ pub(crate) fn resized_image(image: &Image, width: u32, height: u32) -> Option<Im
             a,
         ]
     };
-    let mut bytes = Vec::with_capacity(width as usize * height as usize * 4);
+    let mut bytes = Vec::with_capacity(width as usize * height as usize * stride);
     for y in 0..height {
         for x in 0..width {
             let center =
                 (Vec2::new(x as f32, y as f32) + 0.5) / Vec2::new(width as f32, height as f32);
             let sum = sampler.sample(center, texel);
             let a = sum[3];
+            if float {
+                let rgba = if a > 0. {
+                    [sum[0] / a, sum[1] / a, sum[2] / a, a]
+                } else {
+                    [0.; 4]
+                };
+                bytes.extend(crate::paint_pixels::encode(rgba));
+                continue;
+            }
             let c = |v: f32| linear_to_srgb(if sum[3] > 0.0 { v / sum[3] } else { 0.0 });
             bytes.extend([c(sum[0]), c(sum[1]), c(sum[2]), (a * 255.0).round() as u8]);
         }

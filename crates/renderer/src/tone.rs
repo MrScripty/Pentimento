@@ -1,7 +1,19 @@
 //! Convert scene-linear output to a display colour. The EXR writer bypasses
 //! these curves. AgX and Filmic use analytic fits in place of the GPU LUTs.
-use bevy::prelude::*;
-use pentimento_ipc::ToneMapping;
+use glam::{Mat3, Vec3};
+use serde::{Deserialize, Serialize};
+
+/// Display curve applied only to PNG after exposure.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToneMapping {
+    None,
+    Reinhard,
+    Neutral,
+    Aces,
+    AgX,
+    Filmic,
+}
 
 pub(super) fn display(rgb: Vec3, tone: Option<ToneMapping>) -> Vec3 {
     let rgb = rgb.clamp(Vec3::ZERO, Vec3::splat(1e10));

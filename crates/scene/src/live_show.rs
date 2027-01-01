@@ -136,6 +136,18 @@ pub(crate) struct Backdrop {
     largest: u32,
 }
 
+impl Backdrop {
+    /// The color map can be half-float. Material and relief stay packed.
+    fn strides(&self) -> [usize; 3] {
+        let count = self.size.0 as usize * self.size.1 as usize;
+        [
+            crate::uv_layer_scene::display_stride(count, self.color.as_deref(), self.base),
+            4,
+            4,
+        ]
+    }
+}
+
 /// Normals and tangents of the object's vertices.
 type Normals = (Vec<[f32; 3]>, Vec<[f32; 4]>);
 
@@ -227,9 +239,10 @@ impl Drawing {
             ..
         } = self.changes;
         let shown = self.backdrop.is.textures;
+        let strides = self.backdrop.strides();
         for (i, changes) in [color, material, relief].into_iter().enumerate() {
             if changes && shown[i].is_some() {
-                stages[i] = Some(stage(device, self.backdrop.size)?);
+                stages[i] = Some(stage(device, self.backdrop.size, strides[i] as u32)?);
             }
         }
         Some(Stages(stages))
@@ -267,9 +280,11 @@ impl Drawing {
             self.changes.material && material,
             self.changes.relief && relief,
         ];
-        let mut textures = changes.map(|on| on.then(|| spare.byte(count * 4)));
+        let strides = back.strides();
+        let mut textures: [Option<Vec<u8>>; 3] =
+            std::array::from_fn(|i| changes[i].then(|| spare.byte(count * strides[i])));
         // By this, edits from outside are found out.
-        let mut witness = changes[0].then(|| spare.byte(count * 4));
+        let mut witness = changes[0].then(|| spare.byte(count * strides[0]));
         let (amount, lies_on) = back.is.height.unwrap_or_default();
 
         let rows = (BAND / across).max(1);
@@ -277,12 +292,16 @@ impl Drawing {
         let mut bands = Vec::new();
         bands.resize_with(count.div_ceil(size), Band::default);
         for (i, bytes) in textures.iter_mut().enumerate() {
-            let parts = bytes.iter_mut().flat_map(|b| b.chunks_mut(size * 4));
+            let parts = bytes
+                .iter_mut()
+                .flat_map(|b| b.chunks_mut(size * strides[i]));
             for (band, part) in bands.iter_mut().zip(parts) {
                 band.textures[i] = Some(part);
             }
         }
-        let parts = witness.iter_mut().flat_map(|b| b.chunks_mut(size * 4));
+        let parts = witness
+            .iter_mut()
+            .flat_map(|b| b.chunks_mut(size * strides[0]));
         for (band, part) in bands.iter_mut().zip(parts) {
             band.witness = Some(part);
         }
@@ -325,7 +344,7 @@ impl Drawing {
                     &texels.color,
                     back.base,
                     own,
-                    width,
+                    whole,
                     region,
                     out,
                 );
@@ -443,7 +462,7 @@ impl Drawing {
         let upload = match &self.device {
             Some(device) => {
                 let whole = (size.0, size.1 * sheet.packing.tiles() as u32);
-                let stage = stage(device, whole)?;
+                let stage = stage(device, whole, 4)?;
                 put(&stage, 0, &sheet.bytes)?;
                 guarded(device, || {
                     stage.buffer.unmap();
@@ -475,9 +494,10 @@ fn guarded<T>(device: &RenderDevice, work: impl FnOnce() -> Option<T>) -> Option
 }
 
 /// Memory for a picture that the card can read. `None` if the device refuses.
-fn stage(device: &RenderDevice, size: (u32, u32)) -> Option<WholeUpload> {
+fn stage(device: &RenderDevice, size: (u32, u32), stride: u32) -> Option<WholeUpload> {
     use wgpu::{BufferDescriptor, BufferUsages};
-    let bytes_per_row = (size.0 * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let row_bytes = size.0 * stride;
+    let bytes_per_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     guarded(device, || {
         let buffer = device.wgpu_device().create_buffer(&BufferDescriptor {
             label: Some("live layer picture"),
@@ -489,6 +509,7 @@ fn stage(device: &RenderDevice, size: (u32, u32)) -> Option<WholeUpload> {
         Some(WholeUpload {
             buffer,
             bytes_per_row,
+            row_bytes,
             size,
         })
     })
@@ -496,7 +517,7 @@ fn stage(device: &RenderDevice, size: (u32, u32)) -> Option<WholeUpload> {
 
 /// Put rows of a picture into that memory, from the row `top` on.
 fn put(stage: &WholeUpload, top: u32, bytes: &[u8]) -> Option<()> {
-    let (row, gap) = (stage.size.0 as usize * 4, stage.bytes_per_row as usize);
+    let (row, gap) = (stage.row_bytes as usize, stage.bytes_per_row as usize);
     let start = top as u64 * gap as u64;
     let rows = bytes.len() / row;
     let place = start..start + (rows * gap) as u64;

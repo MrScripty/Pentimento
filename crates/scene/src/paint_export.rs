@@ -1,8 +1,9 @@
-//! Saving finished paint as ordinary PNG images for other programs.
+//! Save color as sRGB PNG or scene-linear EXR. Data maps retain their PNG encoding.
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::export::{ExportConfirmation, PublicationError};
 use bevy::prelude::*;
+use pentimento_color::ColorSpace;
 use std::io::Write;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -16,10 +17,10 @@ pub fn paint_images(world: &mut World) -> Result<Vec<PaintImage>, String> {
             .get_resource::<crate::PaintMode>()
             .and_then(|p| p.direct_target)
             .ok_or("Choose an object first by painting on it.")?;
-        return object_images(world, entity);
+        return object_images(world, entity, None);
     }
     let id = crate::brush_ui::active_plane_id(world).ok_or("Open a canvas first.")?;
-    canvas_image(world, id)
+    canvas_image(world, id, None)
 }
 
 /// Export the entire set into one folder. A conflict names the complete set
@@ -50,7 +51,7 @@ fn publish(
                 if ordinal == 1 {
                     folder.join(image.filename())
                 } else {
-                    folder.join(format!("{}-{ordinal}.png", image.name))
+                    folder.join(format!("{}-{ordinal}.{}", image.name, image.extension()))
                 }
             })
             .collect();
@@ -64,7 +65,13 @@ fn publish(
             other => other?,
         };
         for (index, image) in images[1..].iter().chain([primary]).enumerate() {
-            batch.write(index, |out| image.write_png(out))?;
+            batch.write(index, |out| {
+                if image.format == Format::Exr {
+                    out.write_all(&image.data)
+                } else {
+                    image.write_png(out)
+                }
+            })?;
         }
         batch.publish()?;
         return Ok(names);
@@ -99,11 +106,12 @@ pub(crate) fn export_for(
     entity: Entity,
     folder: &Path,
     approved: Vec<PathBuf>,
+    output_space: Option<ColorSpace>,
 ) -> Result<Vec<PathBuf>, PublicationError> {
     let images = if let Some(canvas) = world.get::<crate::CanvasPlane>(entity) {
-        canvas_image(world, canvas.plane_id)?
+        canvas_image(world, canvas.plane_id, output_space)?
     } else {
-        object_images(world, entity)?
+        object_images(world, entity, output_space)?
     };
     publish(&images, folder, Some(approved))
 }
@@ -123,6 +131,8 @@ pub struct PaintImage {
 enum Format {
     /// Colour, as opposed to material values stored without a tone curve.
     Color,
+    #[cfg(not(target_arch = "wasm32"))]
+    Exr,
     Values,
     /// Sixteen bits: finer steps than eight show as terraces on a surface.
     #[cfg(feature = "mesh_painting")]
@@ -131,27 +141,48 @@ enum Format {
     Rgb16,
 }
 impl Format {
-    fn png(self) -> (png::ColorType, png::BitDepth) {
-        match self {
+    fn png(self) -> std::io::Result<(png::ColorType, png::BitDepth)> {
+        Ok(match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Exr => return Err(std::io::Error::other("Expected a PNG paint image")),
             Self::Color | Self::Values => (png::ColorType::Rgba, png::BitDepth::Eight),
             #[cfg(feature = "mesh_painting")]
             Self::Gray16 => (png::ColorType::Grayscale, png::BitDepth::Sixteen),
             #[cfg(feature = "mesh_painting")]
             Self::Rgb16 => (png::ColorType::Rgb, png::BitDepth::Sixteen),
-        }
+        })
     }
 }
 
-fn canvas_image(world: &World, id: u32) -> Result<Vec<PaintImage>, String> {
+fn canvas_image(
+    world: &World,
+    id: u32,
+    #[allow(unused_variables)] output_space: Option<ColorSpace>,
+) -> Result<Vec<PaintImage>, String> {
     let painting = world
         .get_resource::<crate::PaintingResource>()
         .ok_or("Canvas painting is unavailable.")?;
     let pipeline = painting
         .get_pipeline(id)
         .ok_or("There is nothing on the canvas yet.")?;
-    let rgba = pipeline
-        .layers
-        .document_composite_pixels()
+    let pixels = pipeline.layers.document_composite_pixels();
+    let name = format!("canvas-{id}");
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(space) = output_space {
+        if (pipeline.width() as usize).checked_mul(pipeline.height() as usize) != Some(pixels.len())
+        {
+            return Err("Invalid canvas paint storage".into());
+        }
+        // Canvas layers already store associated linear color.
+        return Ok(vec![linear_image(
+            name,
+            pipeline.width(),
+            pipeline.height(),
+            space,
+            |i| pixels[i],
+        )?]);
+    }
+    let rgba = pixels
         .iter()
         .flat_map(|p| {
             let c = |v: f32| {
@@ -167,7 +198,7 @@ fn canvas_image(world: &World, id: u32) -> Result<Vec<PaintImage>, String> {
         })
         .collect();
     Ok(vec![PaintImage {
-        name: format!("canvas-{id}"),
+        name,
         width: pipeline.width(),
         height: pipeline.height(),
         format: Format::Color,
@@ -177,7 +208,11 @@ fn canvas_image(world: &World, id: u32) -> Result<Vec<PaintImage>, String> {
 }
 
 #[cfg(feature = "mesh_painting")]
-fn object_images(world: &World, entity: Entity) -> Result<Vec<PaintImage>, String> {
+fn object_images(
+    world: &World,
+    entity: Entity,
+    #[allow(unused_variables)] output_space: Option<ColorSpace>,
+) -> Result<Vec<PaintImage>, String> {
     if let Some(p) = world.get::<crate::PaintableMesh>(entity) {
         crate::live_layers::settled(world, p.mesh_id, |_, _| true)?;
     }
@@ -191,17 +226,44 @@ fn object_images(world: &World, entity: Entity) -> Result<Vec<PaintImage>, Strin
     let picture = |handle: &Handle<Image>, kind: &str, format: Format| {
         let image = images.get(handle)?;
         let size = image.texture_descriptor.size;
+        let bytes = image.data.as_deref()?;
+        let half = format == Format::Color
+            && image.texture_descriptor.format
+                == bevy::render::render_resource::TextureFormat::Rgba16Float;
+        let data = if half {
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .flat_map(|&p| {
+                    let [r, g, b, a] = crate::paint_pixels::decode(p);
+                    let [r, g, b] = [r, g, b].map(painting::srgb::linear_to_srgb);
+                    [r, g, b, (a.clamp(0., 1.) * 255.).round() as u8]
+                })
+                .collect()
+        } else {
+            bytes.to_vec()
+        };
         Some(PaintImage {
             name: format!("{name}-{kind}"),
             width: size.width,
             height: size.height,
             format,
-            data: image.data.clone()?,
-            note: None,
+            data,
+            note: half.then(|| " The color PNG is clipped to sRGB. The project retains the linear color values.".into()),
         })
     };
-    let color = picture(&texture.image_handle, "color", Format::Color)
-        .ok_or("This object's paint is not ready yet.")?;
+    let color = match output_space {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(space) => {
+            let image = images
+                .get(&texture.image_handle)
+                .ok_or("This object's paint is not ready yet.")?;
+            mesh_color(format!("{name}-color"), image, space)?
+        }
+        _ => picture(&texture.image_handle, "color", Format::Color)
+            .ok_or("This object's paint is not ready yet.")?,
+    };
     let mut pictures = vec![color];
     // Other programs take roughness and metalness as separate gray images.
     if let Some(painted) = world
@@ -305,15 +367,88 @@ fn file_name(name: &str) -> String {
     if clean.is_empty() { "object" } else { clean }.to_owned()
 }
 
+/// Convert the straight display texture into associated linear RGB before
+/// applying the primaries transform. Material channels never pass through here.
+#[cfg(all(feature = "mesh_painting", not(target_arch = "wasm32")))]
+fn mesh_color(name: String, image: &Image, space: ColorSpace) -> Result<PaintImage, String> {
+    use bevy::render::render_resource::TextureFormat;
+    let (width, height) = (image.width(), image.height());
+    let bytes = image.data.as_deref().ok_or("Missing CPU paint image")?;
+    let stride = match image.texture_descriptor.format {
+        TextureFormat::Rgba16Float => 8,
+        TextureFormat::Rgba8UnormSrgb => 4,
+        _ => return Err("Unsupported painted color texture".into()),
+    };
+    if (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(stride))
+        != Some(bytes.len())
+    {
+        return Err("Invalid painted color storage".into());
+    }
+    linear_image(name, width, height, space, |i| {
+        let [r, g, b, a] = if stride == 8 {
+            crate::paint_pixels::decode(bytes.as_chunks::<8>().0[i])
+        } else {
+            let [r, g, b, a] = bytes.as_chunks::<4>().0[i];
+            let [r, g, b] = [r, g, b].map(painting::srgb::srgb_to_linear);
+            [r, g, b, a as f32 / 255.]
+        };
+        [r * a, g * a, b * a, a]
+    })
+}
+
+/// Encode from the linear paint snapshot without an intermediate display transform.
+#[cfg(not(target_arch = "wasm32"))]
+fn linear_image(
+    name: String,
+    width: u32,
+    height: u32,
+    space: ColorSpace,
+    read: impl Fn(usize) -> [f32; 4] + Sync,
+) -> Result<PaintImage, String> {
+    use exr::prelude::{Encoding, Image as Exr, SpecificChannels, Vec2 as Point, WritableImage};
+    let matrix = space.from_rec709();
+    let size = (width as usize, height as usize);
+    let channels = SpecificChannels::rgba(|p: Point<usize>| {
+        let [r, g, b, a] = read(p.y() * size.0 + p.x());
+        let rgb = matrix * Vec3::new(r, g, b);
+        (rgb.x, rgb.y, rgb.z, a)
+    });
+    let mut image = Exr::from_encoded_channels(size, Encoding::SMALL_LOSSLESS, channels);
+    image.attributes.chromaticities = Some(space.chromaticities());
+    let mut data = std::io::Cursor::new(Vec::new());
+    image
+        .write()
+        .to_buffered(&mut data)
+        .map_err(|e| format!("Cannot encode painted color as EXR: {e}"))?;
+    Ok(PaintImage {
+        name,
+        width,
+        height,
+        format: Format::Exr,
+        data: data.into_inner(),
+        note: None,
+    })
+}
+
 impl PaintImage {
+    fn extension(&self) -> &'static str {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.format == Format::Exr {
+            return "exr";
+        }
+        "png"
+    }
+
     /// A portable leaf name, without a folder.
     pub fn filename(&self) -> String {
-        format!("{}.png", self.name)
+        format!("{}.{}", self.name, self.extension())
     }
 
     pub fn write_png(&self, out: impl Write) -> std::io::Result<()> {
         let mut encoder = png::Encoder::new(out, self.width, self.height);
-        let (color, depth) = self.format.png();
+        let (color, depth) = self.format.png()?;
         encoder.set_color(color);
         encoder.set_depth(depth);
         if self.format == Format::Color {
@@ -335,6 +470,78 @@ impl PaintImage {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mesh_painting")]
+    #[test]
+    fn painted_exr_preserves_associated_hdr_and_primaries() {
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        use exr::prelude::{ReadChannels, ReadLayers, read};
+        let source = Image::new(
+            Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            crate::paint_pixels::encode([4., -0.25, 0.5, 0.5]).to_vec(),
+            TextureFormat::Rgba16Float,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        for space in [
+            ColorSpace::Rec709,
+            ColorSpace::AcesCg,
+            ColorSpace::Aces2065_1,
+        ] {
+            let image = mesh_color("paint".into(), &source, space).unwrap();
+            assert_eq!(image.filename(), "paint.exr");
+            let decoded = read()
+                .no_deep_data()
+                .largest_resolution_level()
+                .all_channels()
+                .first_valid_layer()
+                .all_attributes()
+                .from_buffered(std::io::Cursor::new(image.data))
+                .unwrap();
+            assert_eq!(
+                decoded.attributes.chromaticities.unwrap().red,
+                space.chromaticities().red
+            );
+            let rgb = space.from_rec709() * Vec3::new(2., -0.125, 0.25);
+            for (name, expected) in [("A", 0.5), ("R", rgb.x), ("G", rgb.y), ("B", rgb.z)] {
+                let channel = decoded
+                    .layer_data
+                    .channel_data
+                    .list
+                    .iter()
+                    .find(|c| c.name.to_string() == name)
+                    .unwrap();
+                let exr::image::FlatSamples::F32(values) = &channel.sample_data else {
+                    panic!("Expected full precision {name}");
+                };
+                assert!((values[0] - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn paint_png_marks_color_only_as_srgb() {
+        for format in [Format::Color, Format::Values] {
+            let image = PaintImage {
+                name: "map".into(),
+                width: 1,
+                height: 1,
+                format,
+                data: vec![12, 34, 56, 78],
+                note: None,
+            };
+            let mut bytes = Vec::new();
+            image.write_png(&mut bytes).unwrap();
+            let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            assert_eq!(reader.info().srgb.is_some(), format == Format::Color);
+        }
+    }
 
     #[test]
     fn exported_images_read_back_and_never_replace_a_file() {

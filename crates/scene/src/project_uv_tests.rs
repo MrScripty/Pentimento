@@ -1076,3 +1076,64 @@ fn new_releases_real_direct_uv_surfaces_and_history_without_touching_owned_file(
     assert!(save(&mut app, &fresh));
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
+
+#[test]
+fn half_float_original_survives_direct_layered_paint_and_reopening() {
+    let owned = Owned::new();
+    let mut app = editor();
+    let mut entity = add(&mut app, 12, true);
+    let handle = app
+        .world()
+        .get::<MeshMaterial3d<StandardMaterial>>(entity)
+        .unwrap()
+        .0
+        .clone();
+    let original = crate::paint_pixels::encode([4., -0.5, 0.125, 1.]).repeat(64);
+    let texture = {
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let mut material = materials.get_mut(&handle).unwrap();
+        material.base_color = Color::WHITE;
+        material.base_color_texture.clone().unwrap()
+    };
+    {
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let mut image = images.get_mut(&texture).unwrap();
+        image.texture_descriptor.format = TextureFormat::Rgba16Float;
+        image.data = Some(original.clone());
+    }
+    app.update();
+    for (name, at) in [("direct", 0.3125), ("layered", 0.6875)] {
+        if name == "layered" {
+            crate::uv_layer_scene::enable(app.world_mut(), entity).unwrap();
+            settle(&mut app);
+        }
+        stroke(&mut app, entity, 12, Some(Vec2::splat(at)), false);
+        settle(&mut app);
+        let displayed = image(&app, entity);
+        assert_eq!(displayed.len(), 64 * 8);
+        assert_ne!(displayed, original);
+        assert!(displayed.as_chunks::<8>().0.iter().any(|p| {
+            let [r, g, _, _] = crate::paint_pixels::decode(*p);
+            r > 1. && r < 4. && g < 0.
+        }));
+        let path = owned.file(name);
+        assert!(
+            save(&mut app, &path),
+            "{:?}",
+            app.world().resource::<ProjectState>().notice
+        );
+        let mut reopened = editor();
+        assert!(open(&mut reopened, &path));
+        entity = named(&mut reopened, 12);
+        settle(&mut reopened);
+        assert_eq!(image(&reopened, entity), displayed);
+        let paint = reopened.world().get::<MeshPaintTexture>(entity).unwrap();
+        let images = reopened.world().resource::<Assets<Image>>();
+        let source = images
+            .get(paint.original_texture.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(source.texture_descriptor.format, TextureFormat::Rgba16Float);
+        assert_eq!(source.data.as_deref(), Some(original.as_slice()));
+        app = reopened;
+    }
+}

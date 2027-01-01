@@ -73,6 +73,34 @@ fn a_pattern_is_changed_undone_copied_saved_and_opened() {
 }
 
 #[test]
+fn signed_acescg_lights_round_trip_in_the_binary_project() {
+    use pentimento_color::ColorSpace;
+    let value = Vec3::new(-0.1234567, 3.141521, 1.12543);
+    let bytes = environment::tests::aces_exr(value.extend(1.));
+    let folder = Folder::new();
+    let mut original = studio();
+    let lamp = add(&mut original, LightKind::Directional);
+    use_panorama_bytes(original.world_mut(), "sun.exr", &bytes).unwrap();
+    use_slide_bytes(original.world_mut(), lamp.id, "gel.exr", &bytes).unwrap();
+    let document = capture(original.world_mut()).unwrap();
+    assert_eq!(document.byte_count(), 2 * 8 * 4 * 12);
+    let path = folder.0.join("managed-light.pentimento");
+    assert!(save(&mut original, &path));
+    let mut restored = studio();
+    assert!(open(&mut restored, &path));
+    let world = restored.world_mut();
+    let reopened = capture(world).unwrap();
+    assert_eq!(document, reopened);
+    let to_aces = ColorSpace::AcesCg.from_rec709();
+    let sky = world.resource::<SceneLook>().panorama.as_ref().unwrap();
+    let sample = sky.light.at(Vec3::Y);
+    assert!(sample.x < 0. && (to_aces * sample).abs_diff_eq(value, 1e-6));
+    let light = world.query::<&SceneLight>().single(world).unwrap();
+    let slide = light.slide.as_ref().unwrap();
+    assert!((to_aces * slide.mean()).abs_diff_eq(value, 1e-6));
+}
+
+#[test]
 fn patterns_that_cannot_be_shown_change_nothing() {
     let folder = Folder::new();
     let mut app = studio();

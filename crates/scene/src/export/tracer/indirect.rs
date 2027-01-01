@@ -3,6 +3,8 @@
 use super::*;
 use crate::look::{SceneLook, illumination::Setup};
 use pentimento_ipc::BounceSettings;
+use pentimento_renderer::{ProbeRandom, ProbeSample, ProbeScene};
+use std::f32::consts::TAU;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -63,11 +65,7 @@ impl Bake {
             own_geometry: false,
             appearance: false,
         };
-        let scene = if objects.is_empty() {
-            Scene::default()
-        } else {
-            copy_entities(world, choice, objects)?
-        };
+        let scene = input::capture(world, choice, objects)?;
         Ok(Self {
             scene,
             lights: Setup::capture(world),
@@ -83,8 +81,11 @@ impl Bake {
             return Ok(None);
         }
         let settings = self.settings;
-        let studio = Studio::new(self.scene, self.lights.indirect())?;
-        let Some((lo, hi)) = bounds(&studio.objects, &self.foreground) else {
+        let studio = ProbeScene::new(
+            input::convert(self.scene, Vec::new())?,
+            self.lights.indirect(),
+        )?;
+        let Some((lo, hi)) = studio.bounds(&self.foreground) else {
             return Ok(None);
         };
         let (place, size) = grid(lo, hi, settings.resolution)?;
@@ -210,7 +211,7 @@ impl Grid {
 }
 
 struct Integrator {
-    studio: Studio,
+    studio: ProbeScene,
     place: Transform,
     size: UVec3,
     settings: BounceSettings,
@@ -272,16 +273,6 @@ impl Incremental {
     }
 }
 
-fn bounds(objects: &[Geometry], foreground: &[bool]) -> Option<(Vec3, Vec3)> {
-    let any = foreground.contains(&true);
-    objects
-        .iter()
-        .zip(foreground)
-        .filter(|(_, visible)| **visible || !any)
-        .map(|(piece, _)| piece.surface.bounds())
-        .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
-}
-
 fn grid(low: Vec3, high: Vec3, resolution: u32) -> Result<(Transform, UVec3), String> {
     let longest = (high - low).max_element().max(0.01);
     let step = longest / (resolution.saturating_sub(2).max(1) as f32);
@@ -299,7 +290,7 @@ fn grid(low: Vec3, high: Vec3, resolution: u32) -> Result<(Transform, UVec3), St
 
 struct Probe {
     position: Vec3,
-    random: Random,
+    random: ProbeRandom,
     turn: f32,
     index: u32,
     back: u32,
@@ -310,8 +301,8 @@ struct Probe {
 
 impl Probe {
     fn new(position: Vec3, seed: u64) -> Self {
-        let mut random = Random(seed);
-        let turn = random.next();
+        let mut random = ProbeRandom::new(seed);
+        let turn = random.uniform();
         Self {
             position,
             random,
@@ -338,19 +329,13 @@ impl Probe {
             let (s, c) = (TAU * self.turn).sin_cos();
             self.turn = (self.turn + 0.38196602).fract();
             let direction = Vec3::new(c * r, y, s * r);
-            let (sum, incoming) = if let Some(hit) = studio.visible(at, direction, random) {
-                let radiance = if !hit.entering && !hit.two_sided && hit.glass < 0.5 {
+            let (sum, incoming) = match studio.sample(at, direction, random) {
+                ProbeSample::Background(value) => (&mut self.sky, value),
+                ProbeSample::Reflected(value) => (&mut self.reflected, value),
+                ProbeSample::BackFace => {
                     self.back += 1;
-                    Vec3::ZERO
-                } else {
-                    studio.diffuse(&hit, random)
-                };
-                (&mut self.reflected, radiance)
-            } else {
-                (
-                    &mut self.sky,
-                    studio.lights.environment(direction, false, Vec2::ZERO),
-                )
+                    (&mut self.reflected, Vec3::ZERO)
+                }
             };
             for (axis, d) in direction.to_array().into_iter().enumerate() {
                 let side = axis * 2 + usize::from(d < 0.);
@@ -390,30 +375,6 @@ impl Probe {
         .map(|dir| scene.studio.clearance(self.position, dir, step));
         let (light, blocked) = self.values(scene.settings.strength, cache);
         (light, blocked, clearance)
-    }
-}
-
-impl Studio {
-    fn diffuse(&self, hit: &Hit, random: &mut Random) -> Vec3 {
-        let origin = hit.position + hit.normal * (1e-5 * hit.position.abs().max_element().max(1.));
-        let mut incoming = Vec3::ZERO;
-        for lamp in &self.lights.sources {
-            let Some(sample) = lamp.sample(origin, random.pair()) else {
-                continue;
-            };
-            let cosine = hit.normal.dot(sample.direction);
-            if cosine <= 0. {
-                continue;
-            }
-            let visible = if sample.shadows {
-                self.transmission(origin, sample.direction, sample.distance)
-            } else {
-                Vec3::ONE
-            };
-            incoming += sample.irradiance * visible * cosine;
-        }
-        hit.emission
-            + incoming * hit.color * ((1. - hit.metallic) * (1. - hit.glass) * hit.occlusion / PI)
     }
 }
 
@@ -488,7 +449,10 @@ pub(crate) fn probe(
         return Err("Supply a finite probe position in world metres".into());
     }
     let bake = Bake::capture(world)?;
-    let studio = Studio::new(bake.scene, bake.lights.indirect())?;
+    let studio = ProbeScene::new(
+        input::convert(bake.scene, Vec::new())?,
+        bake.lights.indirect(),
+    )?;
     let scene = Integrator {
         studio,
         place: Transform::IDENTITY,

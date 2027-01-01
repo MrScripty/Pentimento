@@ -1,5 +1,6 @@
 [package]
 name = "pentimento-scene"
+default-run = "pentimento-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +10,7 @@ description = "Shared 3D scene setup for Pentimento (native and WASM builds)"
 default = []
 agent = [
     "atmosphere", "sculpting", "mesh_editing", "mesh_painting",
-    "dep:schemars", "pentimento-ipc/schema", "painting/schema", "sculpting/schema",
+    "pentimento-renderer/schema", "dep:schemars", "pentimento-ipc/schema", "painting/schema", "sculpting/schema",
 ]
 # Wireframe requires POLYGON_MODE_LINE GPU feature (native only, not WASM/WebGL)
 wireframe = []
@@ -23,9 +24,11 @@ mesh_editing = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "sele
 sculpting = ["bevy/bevy_picking", "bevy/mesh_picking", "painting/bevy", "dep:sculpting", "selection"]
 # The sky, lights and look of the scene. WebGL shares the CPU renderer and scene settings.
 # Area lights need tables, which the engine keeps compressed.
-atmosphere = ["selection", "bevy/area_light_luts", "bevy/pbr_light_textures", "bevy/zstd_rust"]
+atmosphere = ["dep:pentimento-renderer", "selection", "bevy/area_light_luts", "bevy/pbr_light_textures", "bevy/zstd_rust"]
 
 [dependencies]
+pentimento-color = { path = "../color" }
+pentimento-renderer = { path = "../renderer", optional = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
@@ -81,4 +84,9 @@ required-features = ["selection"]
 [[bin]]
 name = "pentimento-agent"
 path = "src/bin/pentimento-agent.rs"
+required-features = ["agent"]
+
+[[bin]]
+name = "pentimento-render"
+path = "src/bin/pentimento-render.rs"
 required-features = ["agent"]

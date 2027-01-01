@@ -1,0 +1,58 @@
+# Production renderer plan
+
+**Status** Active · **Acceptance** partial · **Current phase** M1 Stable base
+
+**Next slice** Merge `renderer/stable-base`: restore the progress and filter steps lost in the move, refresh the legacy lock file and compare the reef with `main`.
+
+[Goal](goal.md) · [Issues](issues.md) · [Record of the foundation](reports/foundation.md) · [Renderer guide](../../renderer.md)
+
+## Decisions
+
+* `crates/renderer` owns light transport and has no editor dependency. `crates/scene` turns projects into renderer scenes and owns the state of the Render page. Frontends show that state and send commands from `crates/ipc`.
+* Every editor, the browser and the agent trace with one integrator. The CPU path is the reference for the GPU paths.
+* The GPU paths report a scene they can't take. They never fall back without telling.
+* Rendering is an edit mode of its own, like Paint and Sculpt. Its settings are part of the project.
+* Interactive rendering works on a snapshot of the scene outside the frame loop, so editing never waits for it.
+* Cycles from Blender 5.0 is the independent reference. Unavailable references stay listed as unproven.
+* One integration owner. Sub-branches start from the parent and merge into it with a pull request. Work with disjoint files may run in parallel. Builds run one at a time.
+
+## Milestones
+
+| | Outcome | Accepted when | State |
+| --- | --- | --- | --- |
+| M1 | Stable base | All checks pass on the parent. The reef and the example projects match `main` within noise. | Active |
+| M2a | Render page in egui: traced view, device, quality, passes, regions | An artist can enter Render, watch the picture converge, edit a light and see it restart, all through the real window. | Planned |
+| M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Planned |
+| M2c | Light Mixer, baking and queue | Mix without tracing and write back. Bake to objects. Run a queue while painting. | Planned |
+| M3 | Complete GPU path | The reef renders on the GPU and matches the CPU within noise. Time and memory recorded. | Planned |
+| M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. | Planned |
+| M5 | Motion and effects | Blur, hair, uneven volumes and steady filtering match references on fixtures. | Planned |
+| M6 | Color and output | Views and files agree with OpenColorIO. Deep EXR read by an independent program. | Planned |
+| M7 | Proof | Reference scenes published with error, time and memory against Cycles. | Planned |
+| M8 | Other frontends | The Render page works in the Svelte interface and Dioxus. The browser states its limits. | Planned |
+
+M3 follows M2a so there is a place to see and use it. M4 to M6 can overlap with M2b and M2c where files are disjoint.
+
+## Acceptance record
+
+| Claim | Kind and environment | State |
+| --- | --- | --- |
+| 1 Nothing lost | integration, all frontends | pending |
+| 2 Render page | user workflow, real window | pending |
+| 3 GPU rendering for real scenes | integration, NVIDIA and Intel | partial, small scenes only |
+| 4 Materials | contract against MaterialX 1.39.4 and analytic cases | partial |
+| 5 Motion and effects | focused and reference pictures | partial, simple fog only |
+| 6 Color and output | contract, external readers | partial |
+| 7 Light maps | integration, Godot, Blender and Bevy | partial, no editor |
+| 8 Dependable work | system, restart and memory limits | partial, CPU jobs only |
+| 9 All frontends | user workflow for each | pending |
+| 10 Proof | measured, required hardware | pending |
+
+The [foundation record](reports/foundation.md) holds the evidence for the parts marked partial.
+
+## Replan when
+
+* The snapshot of a large scene for the traced view stalls editing.
+* A device limit rules out the reef on the GPU.
+* A material model needs a change to the project format.
+* The parent falls so far behind `main` that merging it becomes a task in itself.

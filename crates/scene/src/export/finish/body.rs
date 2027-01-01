@@ -24,16 +24,6 @@ struct Maps {
     far_color: Option<Picture>,
 }
 
-/// The body at one place, with a reach in metres.
-pub(in crate::export) struct At {
-    pub reflections: f32,
-    pub scatter: f32,
-    pub reach: Vec3,
-    pub glow: f32,
-    pub through: f32,
-    pub far_color: Vec3,
-}
-
 impl Body {
     /// Reflections, scatter, glow and through. The others are times those that they belong to.
     #[cfg(test)]
@@ -138,28 +128,27 @@ impl Body {
         })
     }
 
-    pub(in crate::export) fn at(&self, uv: Option<Vec2>) -> At {
-        let mut amounts = [self.reflections, self.scatter, self.glow, self.through];
-        let (mut reach, mut far_color) = (self.reach, self.far_color);
-        if let Some((maps, uv)) = self.maps.as_ref().zip(uv) {
-            amounts = maps.amounts.sample(uv).to_array();
-            reach = maps.reach.as_ref().map_or(Vec3::ZERO, |(map, longest)| {
-                map.sample(uv).truncate() * *longest
-            });
-            far_color = maps
-                .far_color
-                .as_ref()
-                .map_or(Vec3::ZERO, |map| map.sample(uv).truncate());
+    /// Transfer the paint maps without copying their texels.
+    pub(in crate::export) fn into_render(
+        self,
+        mut append: impl FnMut(Picture) -> usize,
+    ) -> pentimento_renderer::Body {
+        let mut body = pentimento_renderer::Body::from_premultiplied(
+            [
+                self.reflections.clamp(0., 1.),
+                self.scatter,
+                self.glow,
+                self.through,
+            ],
+            self.reach,
+            self.far_color,
+        );
+        if let Some(maps) = self.maps {
+            body.amounts_texture = Some(append(maps.amounts));
+            body.reach_texture = maps.reach.map(|(map, scale)| (append(map), scale));
+            body.far_color_texture = maps.far_color.map(append);
         }
-        let [reflections, scatter, glow, through] = amounts;
-        At {
-            reflections,
-            scatter,
-            reach: reach / scatter.max(1e-3),
-            glow: (glow / scatter.max(1e-3)).min(1.),
-            through,
-            far_color: (far_color / through.max(1e-3)).min(Vec3::ONE),
-        }
+        body
     }
 }
 
@@ -199,22 +188,32 @@ mod tests {
         };
         let body = Body::painted(&texels).unwrap();
         assert!(body.is_painted());
-        let at = |x, y| body.at(Some(Vec2::new(x, y)));
+        let mut pictures = Vec::new();
+        let body = body.into_render(|p| {
+            pictures.push(p);
+            pictures.len() - 1
+        });
+        let at = |x, y| body.sample(|id| id.map(|i| pictures[i].sample(Vec2::new(x, y))));
         let (whole, half) = (at(0.1, 0.6), at(0.4, 0.6));
         assert_eq!(whole.scatter, 1.);
         assert!((half.scatter - 0.5).abs() < 0.01);
         for skin in [whole, half] {
             let expected = Vec3::new(0.012, 0., 0.003);
             assert!(
-                (skin.reach - expected).abs().max_element() < 1e-4,
-                "{}",
+                (Vec3::from(skin.reach) - expected).abs().max_element() < 1e-4,
+                "{:?}",
                 skin.reach
             );
             assert!((skin.glow - 0.6).abs() < 0.01 && skin.through == 0.);
         }
         let leaf = at(0.8, 0.6);
         assert!((leaf.through - 0.5).abs() < 0.01 && leaf.scatter == 0.);
-        assert!((leaf.far_color - Vec3::Y * 0.8).abs().max_element() < 0.01);
+        assert!(
+            (Vec3::from(leaf.far_color) - Vec3::Y * 0.8)
+                .abs()
+                .max_element()
+                < 0.01
+        );
         assert_eq!(at(0.5, 0.1).reflections, 1.);
         assert!((leaf.reflections - 0.5).abs() < 0.01);
     }

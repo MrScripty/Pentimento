@@ -1,6 +1,6 @@
 //! Light on the six faces of a cube, as cube textures are laid out.
 
-use super::super::environment::{cube_side, pack};
+use super::super::environment::{PreviewPixel, cube_side};
 use super::lobe::Sample;
 use bevy::math::{Vec2, Vec3};
 use rayon::prelude::*;
@@ -135,10 +135,10 @@ impl Cube {
     }
 
     /// The texels without borders, as the graphics card stores them.
-    pub fn packed(&self) -> Vec<u32> {
+    pub fn packed<P: PreviewPixel>(&self) -> Vec<P> {
         let rows = self.texels.par_chunks_exact(self.edge + 2).enumerate();
         rows.filter(|(row, _)| (1..=self.edge).contains(&(row % (self.edge + 2))))
-            .flat_map_iter(|(_, row)| row[1..=self.edge].iter().copied().map(pack))
+            .flat_map_iter(|(_, row)| row[1..=self.edge].iter().copied().map(P::encode))
             .collect()
     }
 }

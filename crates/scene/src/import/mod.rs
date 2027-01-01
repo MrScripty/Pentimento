@@ -484,9 +484,13 @@ pub(crate) mod tests;
 /// Decode a standalone material map using the same memory checks and color
 /// conversion as textures embedded in a model.
 #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
-pub(crate) fn read_map(path: &Path, srgb: bool) -> Result<Image, String> {
+pub(crate) fn read_map(
+    path: &Path,
+    color: bool,
+    source_space: Option<pentimento_color::SourceSpace>,
+) -> Result<Image, String> {
     let (_, data) = source::Source::open(path)?;
-    let texture = if srgb {
+    let texture = if color {
         Texture::Color {
             image: data.into(),
             alpha: None,
@@ -494,15 +498,12 @@ pub(crate) fn read_map(path: &Path, srgb: bool) -> Result<Image, String> {
     } else {
         Texture::Data(data.into())
     };
-    textures::make_all(&[texture])?
-        .pop()
-        .flatten()
-        .ok_or_else(|| {
-            format!(
-                "Cannot decode texture {}. Use a supported image format.",
-                path.display()
-            )
-        })
+    textures::make_one(&texture, source_space)?.ok_or_else(|| {
+        format!(
+            "Cannot decode texture {}. Use a supported image format.",
+            path.display()
+        )
+    })
 }
 
 #[cfg(feature = "agent")]

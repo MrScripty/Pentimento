@@ -128,7 +128,7 @@ summary.
 | `sample_skin` | Supply `id` and an array of vertex `indices` to read bind and posed positions and positive joint influences. |
 | `preview_weights` | Supply `id` and a spherical `brush` to [measure the transfer before editing](#editing-skin-weights). |
 | `sample_animation` | Supply `id` and a `cursor` or null to [read joint transforms and shape weights](#rigging-and-animation). |
-| `sample_texture` | Read an original `slot` on mesh `id` at top-left `uv0`. Returns bilinear straight linear RGBA, before tint, vertex color or paint. |
+| `sample_texture` | Read an original `slot` on mesh `id` at top-left `uv0`. Returns bilinear straight linear RGBA, before tint, vertex color or paint. For color slots, choose `output_space` from `rec709` (default), `acescg` and `aces2065-1`. |
 | `sample_canvas`, `sample_paint` | Supply `id` and `uv`. For a canvas, optional `layer` reads that layer alone. |
 | `probe` | Supply a world `position` for six directional diffuse light measurements. |
 | `raycast` | Send world `rays` to find the closest visible triangle, object ID, normals, UVs and brush sample per ray. Optional `id` restricts the search. |
@@ -141,7 +141,7 @@ summary.
 | `checkpoint` | Write an independent recovery project at `path`. Preserve the current save destination and unsaved state. |
 | `recover` | Restore a checkpoint from `path` as unsaved work. The discard guard applies. Save the recovered work under a new name. |
 | `export_objects` | As for `export`, with optional `ids` in output order, including hidden meshes, or omit for all visible meshes. Set `own_geometry` to true to skip painted displacement while retaining animation. |
-| `export_images` | Supply `id` and an existing absolute `folder` for a canvas PNG or an object's texture maps. The optional `replace` list authorizes exact paths. |
+| `export_images` | Supply `id` and an existing absolute `folder` for a canvas or a painted object's maps. For a linear float EXR color map supply `output_space` as `rec709`, `acescg` or `aces2065-1`. The default color format is sRGB PNG. Data maps remain PNG. The optional `replace` list authorizes exact paths. |
 | `export` | Absolute GLB or OBJ `path`. Supply the exact existing paths authorized for replacement in `replace`, including MTL and texture files. Defaults to none. |
 | `render` | Absolute PNG or EXR `path` and optional independent preview `settings` below. |
 | `render_project` | Absolute PNG or EXR `path`. Trace the saved camera using the project profile. |
@@ -205,10 +205,11 @@ Use the following edit fields with the corresponding `op`.
   flags. For example `"alpha":{"Mask":0.5}` selects a cutoff of one half.
 - `texture` takes `id`, `slot`, absolute image `path` or null to remove it,
   and optional `repeat` (default false). The `base_color` and `emissive` maps
-  use sRGB. `metallic_roughness` stores roughness in green and metalness in
+  honor embedded profiles. Use [`source_space`](https://github.com/MrScripty/Pentimento/blob/main/docs/color-management.md#check-or-override-a-texture)
+  to override an image encoding, for example `display-p3` or `acescg`. `metallic_roughness` stores roughness in green and metalness in
   blue. `normal` uses tangent space and `occlusion` uses the red channel.
-  These three data maps store linear values. Inspect `textures` for dimensions
-  and repeat behavior. The base color image must match existing paint dimensions.
+  These three data maps store linear values. Inspect `textures` for dimensions,
+  `bits_per_channel`, `srgb` and repeat behavior. The base color image must match existing paint dimensions.
   The [material client](../tests/agent/materials.py) embeds all five maps,
   removes the sources and checks their samples after export and reimport.
 - `surface` takes `id` and a uniform material `graph`. A null graph detaches the
@@ -376,7 +377,9 @@ rollback, further edits and identical exports across a restart.
 `export_images` writes the visible canvas composite or the object's color
 and available roughness, metalness, normal and height maps. The last two use
 16-bit samples. The height PNG carries the surface midpoint and scale in its
-description. Color uses sRGB. Value maps use linear samples. The set is
+description. Color defaults to sRGB PNG. To preserve HDR and extended RGB,
+set `output_space` to `rec709`, `acescg` or `aces2065-1` for a 32-bit float EXR
+with premultiplied alpha. Value maps use linear PNG samples. The set is
 published together. If any destination needs approval, review every path in
 `conflicts` before sending a new `replace` list.
 
@@ -609,6 +612,12 @@ seed 1, `denoise` on and an opaque background. All editors offer both renderers 
 **Present**. The agent commands `render`, `render_project` and
 `render_animation` always use the CPU path tracer. The [camera example](../tests/agent/rendering.py)
 exercises fresh-process rendering, depth of field, exposure, alpha and EXR.
+For hybrid GPU tracing, MaterialX overrides and additional EXR passes, save
+the project and use the [native render command](https://github.com/MrScripty/Pentimento/blob/main/docs/renderer.md).
+For repeated shots use `pentimento-render PROJECT --serve` or load an
+inline mesh with `pentimento-render-agent`. The separate [render protocol](https://github.com/MrScripty/Pentimento/blob/main/docs/render-agent.md)
+returns image bytes or linear pixel statistics. Saved projects default to
+[ACEScg transport](https://github.com/MrScripty/Pentimento/blob/main/docs/color-management.md). Inline scenes default to linear Rec.709.
 
 For a quick preview from another angle, `render` takes these independent
 `settings`. Each field defaults separately.

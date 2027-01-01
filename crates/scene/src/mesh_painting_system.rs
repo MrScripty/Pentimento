@@ -1464,7 +1464,27 @@ pub(crate) fn setup_mesh_paint_textures(
             }
         };
 
-        // Create the paint texture image
+        // Extract original texture and color from material (don't modify material yet)
+        let (original_texture, original_base_color) = if let Some(material_ref) = material_handle {
+            if let Some(material) = materials.get(&material_ref.0) {
+                let color = material.base_color.to_linear();
+                (
+                    material.base_color_texture.clone(),
+                    [color.red, color.green, color.blue, color.alpha],
+                )
+            } else {
+                (None, [0.8, 0.8, 0.8, 1.0])
+            }
+        } else {
+            (None, [0.8, 0.8, 0.8, 1.0])
+        };
+
+        let float = crate::paint_pixels::extended(original_base_color)
+            || original_texture
+                .as_ref()
+                .and_then(|h| images.get(h))
+                .is_some_and(|i| i.texture_descriptor.format == TextureFormat::Rgba16Float);
+        // The display follows the original texture's precision for all edits.
         let mut image = Image::new_fill(
             Extent3d {
                 width,
@@ -1472,8 +1492,12 @@ pub(crate) fn setup_mesh_paint_textures(
                 depth_or_array_layers: 1,
             },
             TextureDimension::D2,
-            &[0, 0, 0, 0], // Transparent
-            TextureFormat::Rgba8UnormSrgb,
+            if float { &[0; 8] } else { &[0; 4] },
+            if float {
+                TextureFormat::Rgba16Float
+            } else {
+                TextureFormat::Rgba8UnormSrgb
+            },
             RenderAssetUsages::RENDER_WORLD | RenderAssetUsages::MAIN_WORLD,
         );
 
@@ -1497,21 +1521,6 @@ pub(crate) fn setup_mesh_paint_textures(
                 painting_res.get_or_create_ptex_surface(paintable.mesh_id, face_resolution);
             }
         }
-
-        // Extract original texture and color from material (don't modify material yet)
-        let (original_texture, original_base_color) = if let Some(material_ref) = material_handle {
-            if let Some(material) = materials.get(&material_ref.0) {
-                let color = material.base_color.to_linear();
-                (
-                    material.base_color_texture.clone(),
-                    [color.red, color.green, color.blue, color.alpha],
-                )
-            } else {
-                (None, [0.8, 0.8, 0.8, 1.0])
-            }
-        } else {
-            (None, [0.8, 0.8, 0.8, 1.0])
-        };
 
         painting_res.shared_display_bytes.insert(
             paintable.mesh_id,
@@ -1809,6 +1818,7 @@ fn surface_point(mesh: &painting::SurfaceMesh, hit: &MeshHit) -> Option<SurfaceP
 }
 
 /// Straight linear colour an object shows at a point, before lighting.
+/// Only the sampled swatch is clipped to the brush's available range.
 fn displayed_color(
     texture: &MeshPaintTexture,
     images: &Assets<Image>,
@@ -1828,17 +1838,29 @@ fn displayed_color(
         )
     };
     let Some(image) = image else {
-        return Some(tint);
+        return Some(tint.map(|v| v.clamp(0., 1.)));
     };
     let uv = mesh.uv(point)?;
     let size = image.texture_descriptor.size;
     let x = ((uv.x * size.width as f32) as u32).min(size.width - 1);
     let y = ((uv.y * size.height as f32) as u32).min(size.height - 1);
+    if image.texture_descriptor.format == TextureFormat::Rgba16Float {
+        let at = (y as usize * size.width as usize + x as usize) * 8;
+        let pixel =
+            crate::paint_pixels::decode(image.data.as_ref()?.get(at..at + 8)?.try_into().ok()?);
+        let tinted = crate::paint_pixels::tint(pixel, [tint[0], tint[1], tint[2], 1.]);
+        return Some(std::array::from_fn(|c| tinted[c].clamp(0., 1.)));
+    }
     let at = (y * size.width + x) as usize * 4;
     let raw = image.data.as_ref()?.get(at..at + 4)?;
-    Some(std::array::from_fn(|c| {
-        painting::pixel_filter::decode(raw[c] as f32 / 255.0) * tint[c]
-    }))
+    let rgb: [f32; 3] =
+        std::array::from_fn(|c| painting::pixel_filter::decode(raw[c] as f32 / 255.0));
+    let color = [tint[0], tint[1], tint[2], 1.];
+    if crate::paint_pixels::extended(color) {
+        let tinted = crate::paint_pixels::tint([rgb[0], rgb[1], rgb[2], 1.], color);
+        return Some(std::array::from_fn(|c| tinted[c].clamp(0., 1.)));
+    }
+    Some(std::array::from_fn(|c| rgb[c] * tint[c]))
 }
 
 impl MeshPaintingResource {
@@ -2075,6 +2097,7 @@ pub(crate) fn upload_mesh_dirty_tiles(
         if !incremental && let Some(changes) = changes.as_mut() {
             changes.is_own(image_id);
         }
+        image.texture_descriptor.format = display.format;
         let bytes = image.data.get_or_insert_with(Vec::new);
         bytes.resize(display.byte_count, 0);
         // The witness is patched alongside so outside edits are still detected.
@@ -2137,6 +2160,7 @@ struct UvDisplay {
     patches: Vec<(Region, Vec<u8>)>,
     width: usize,
     byte_count: usize,
+    format: TextureFormat,
     full: bool,
     /// Whether the object should show paint at all.
     bound: bool,
@@ -2145,9 +2169,14 @@ struct UvDisplay {
 }
 
 pub(crate) fn copy_region(bytes: &mut [u8], width: usize, (x, y, w, h): Region, patch: &[u8]) {
-    let count = w as usize * 4;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let stride = patch.len() / (w as usize * h as usize);
+    debug_assert!(matches!(stride, 4 | 8));
+    let count = w as usize * stride;
     for row in 0..h as usize {
-        let destination = ((y as usize + row) * width + x as usize) * 4;
+        let destination = ((y as usize + row) * width + x as usize) * stride;
         bytes[destination..destination + count]
             .copy_from_slice(&patch[row * count..(row + 1) * count]);
     }
@@ -2162,9 +2191,23 @@ fn compose_uv_tiles(
 ) -> Option<UvDisplay> {
     let surface = painting.uv_surfaces.get(&mesh_id)?;
     let (width, height) = surface.dimensions();
-    let byte_count = width as usize * height as usize * 4;
     let image = images.get(&texture.image_handle)?;
+    let original = texture
+        .original_texture
+        .as_ref()
+        .and_then(|handle| images.get(handle))
+        .and_then(|image| image.data.as_deref());
+    let count = width as usize * height as usize;
+    let stride =
+        crate::uv_layer_scene::display_stride(count, original, texture.original_base_color);
+    let format = if stride == 8 {
+        TextureFormat::Rgba16Float
+    } else {
+        TextureFormat::Rgba8UnormSrgb
+    };
+    let byte_count = count * stride;
     let full = texture.needs_full_upload
+        || image.texture_descriptor.format != format
         || image
             .data
             .as_ref()
@@ -2186,11 +2229,6 @@ fn compose_uv_tiles(
             .map(|tile| surface.atlas.get_tile_bounds(tile))
             .collect()
     };
-    let original = texture
-        .original_texture
-        .as_ref()
-        .and_then(|handle| images.get(handle))
-        .and_then(|image| image.data.as_deref());
     let work = surface.atlas.surface();
     let layers = painting.uv_layers.get(&mesh_id);
     let active = layers.map_or_else(|| Some(work.pixels()), |l| l.at_work(work));
@@ -2210,8 +2248,9 @@ fn compose_uv_tiles(
             &pixels,
             texture.original_base_color,
             original,
-            width,
+            (width, height),
             region,
+            stride,
         );
         (region, bytes)
     };
@@ -2235,6 +2274,7 @@ fn compose_uv_tiles(
         patches,
         width: width as usize,
         byte_count,
+        format,
         full,
         bound,
         painted_texel,

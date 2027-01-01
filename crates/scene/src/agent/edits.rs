@@ -109,6 +109,9 @@ pub enum Edit {
     Texture {
         id: String,
         slot: TextureSlot,
+        /// Override the source encoding of a base color or emission map.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_space: Option<pentimento_color::SourceSpace>,
         #[serde(deserialize_with = "Option::deserialize")]
         #[schemars(schema_with = "schema::nullable::<PathBuf>")]
         path: Option<PathBuf>,
@@ -122,7 +125,7 @@ pub enum Edit {
         metallic: f32,
     },
     /// Create a light if id is omitted, or update that light in place.
-    /// Supply an absolute PNG, JPEG, or WebP path to attach a projector slide.
+    /// Supply an absolute image path for a projector slide, including HDR or EXR.
     Light {
         id: Option<u32>,
         light: PlacedLight,
@@ -518,8 +521,9 @@ impl ProjectDocument {
                 slot,
                 path,
                 repeat,
+                source_space,
             } => {
-                self.edit_map(&id, slot, path.as_deref(), repeat)?;
+                self.edit_map(&id, slot, path.as_deref(), repeat, source_space)?;
             }
             Edit::Material {
                 id,

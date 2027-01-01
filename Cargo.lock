@@ -5686,6 +5686,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moxcms"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
+dependencies = [
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6585,6 +6595,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pentimento-color"
+version = "0.1.0"
+dependencies = [
+ "exr",
+ "glam",
+ "image",
+ "moxcms",
+ "png 0.18.1",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pentimento-config"
 version = "0.1.0"
 dependencies = [
@@ -6671,6 +6695,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pentimento-renderer"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytemuck",
+ "exr",
+ "glam",
+ "image",
+ "painting",
+ "pentimento-color",
+ "png 0.18.1",
+ "pollster 0.4.0",
+ "rayon",
+ "roxmltree 0.21.1",
+ "schemars",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
+name = "pentimento-renderer-c"
+version = "0.1.0"
+dependencies = [
+ "pentimento-renderer",
+]
+
+[[package]]
 name = "pentimento-scene"
 version = "0.1.0"
 dependencies = [
@@ -6682,7 +6734,9 @@ dependencies = [
  "image",
  "indexmap",
  "painting",
+ "pentimento-color",
  "pentimento-ipc",
+ "pentimento-renderer",
  "png 0.18.1",
  "rayon",
  "rfd",
@@ -7076,6 +7130,12 @@ name = "pulp-wasm-simd-flag"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
+name = "pxfm"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "qoi"

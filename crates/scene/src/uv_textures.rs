@@ -112,7 +112,8 @@ fn turns(old: &SurfaceMesh, new: &SurfaceMesh) -> Vec<Mat2> {
 
 /// A texture between its texels.
 struct Sampled<'a> {
-    pixels: &'a [[u8; 4]],
+    pixels: &'a [u8],
+    float: bool,
     width: i64,
     height: i64,
     repeats: bool,
@@ -121,15 +122,18 @@ struct Sampled<'a> {
 impl<'a> Sampled<'a> {
     fn new(image: &'a Image) -> Option<Self> {
         let size = image.texture_descriptor.size;
-        let pixels = image.data.as_ref()?.as_chunks::<4>().0;
-        let usable = matches!(
-            image.texture_descriptor.format,
-            TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb
-        ) && pixels.len() == size.width as usize * size.height as usize;
+        let pixels = image.data.as_deref()?;
+        let stride = match image.texture_descriptor.format {
+            TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => 4,
+            TextureFormat::Rgba16Float => 8,
+            _ => return None,
+        };
+        let usable = pixels.len() == size.width as usize * size.height as usize * stride;
         let repeats = matches!(&image.sampler, ImageSampler::Descriptor(d)
             if d.address_mode_u != ImageAddressMode::ClampToEdge);
         usable.then_some(Self {
             pixels,
+            float: stride == 8,
             width: size.width.into(),
             height: size.height.into(),
             repeats,
@@ -152,7 +156,14 @@ impl<'a> Sampled<'a> {
                 place_in(place.x + x, self.width),
                 place_in(place.y + y, self.height),
             );
-            Vec4::from(self.pixels[(y * self.width + x) as usize].map(f32::from))
+            let i = (y * self.width + x) as usize;
+            if self.float {
+                Vec4::from_array(crate::paint_pixels::decode(
+                    self.pixels.as_chunks::<8>().0[i],
+                ))
+            } else {
+                Vec4::from_array(self.pixels.as_chunks::<4>().0[i].map(f32::from))
+            }
         };
         let top = texel(0, 0).lerp(texel(1, 0), part.x);
         let bottom = texel(0, 1).lerp(texel(1, 1), part.x);
@@ -168,23 +179,37 @@ fn redraw(
     (width, height): (u32, u32),
 ) -> Option<Image> {
     let old = Sampled::new(image)?;
-    let empty: [u8; 4] = match turns {
-        Some(_) => [128, 128, 255, 255],
-        None => [0, 0, 0, 255],
-    };
+    let peak = if old.float { 1. } else { 255. };
+    let empty = if turns.is_some() {
+        Vec4::new(0.5, 0.5, 1., 1.)
+    } else {
+        Vec4::W
+    } * peak;
     let texel = |origin: &Origin| {
         if origin.face == u32::MAX {
             return empty;
         }
         let mut color = old.at(origin.uv);
         if let Some(turns) = turns {
-            let slope = (color.xy() - 127.5) / 127.5;
+            let mid = peak * 0.5;
+            let slope = (color.xy() - mid) / mid;
             let slope = turns[origin.face as usize] * slope;
-            (color.x, color.y) = (slope * 127.5 + 127.5).into();
+            (color.x, color.y) = (slope * mid + mid).into();
         }
-        color.round().to_array().map(|v| v as u8)
+        color
     };
-    let pixels: Vec<[u8; 4]> = origins.par_iter().map(texel).collect();
+    let sampled = origins.par_iter().map(texel);
+    let pixels = if old.float {
+        sampled
+            .map(|v| crate::paint_pixels::encode(v.to_array()))
+            .collect::<Vec<_>>()
+            .into_flattened()
+    } else {
+        sampled
+            .map(|v| v.round().to_array().map(|v| v as u8))
+            .collect::<Vec<_>>()
+            .into_flattened()
+    };
     Some(Image::new(
         Extent3d {
             width,
@@ -192,7 +217,7 @@ fn redraw(
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        pixels.into_flattened(),
+        pixels,
         image.texture_descriptor.format,
         RenderAssetUsages::default(),
     ))
@@ -221,7 +246,7 @@ pub(crate) fn redraw_all(
         let image = images
             .get(&*texture)
             .and_then(|image| redraw(image, &origins, turns, new.dimensions()))
-            .ok_or("This object's textures cannot be read. Use RGBA8 textures to paint it.")?;
+            .ok_or("This object's textures cannot be read. Use RGBA8 or linear RGBA16F textures to paint it.")?;
         drawn.push((texture, image));
     }
     // Nothing is replaced unless every texture could be drawn.
@@ -260,6 +285,34 @@ mod tests {
         );
         image.sampler = crate::project_assets::repeating();
         image
+    }
+
+    #[test]
+    fn redraw_filters_signed_half_float_values_without_byte_clipping() {
+        let source = Image::new(
+            Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            [[4., -0.5, 0.125, 1.], [2., 0., 0.375, 1.]]
+                .into_iter()
+                .flat_map(crate::paint_pixels::encode)
+                .collect(),
+            TextureFormat::Rgba16Float,
+            RenderAssetUsages::default(),
+        );
+        let at = Origin {
+            uv: Vec2::splat(0.5),
+            face: 0,
+        };
+        let drawn = redraw(&source, &[at], None, (1, 1)).unwrap();
+        assert_eq!(drawn.texture_descriptor.format, TextureFormat::Rgba16Float);
+        assert_eq!(
+            drawn.data.unwrap(),
+            crate::paint_pixels::encode([3., -0.25, 0.25, 1.])
+        );
     }
 
     #[test]

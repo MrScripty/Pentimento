@@ -69,6 +69,7 @@ struct Picture {
     height: u32,
     rgba: Vec<u8>,
     srgb: bool,
+    half: bool,
     repeats: bool,
 }
 
@@ -137,10 +138,10 @@ fn write_scene(
     replace: bool,
     confirmation: Option<&ExportConfirmation>,
 ) -> Result<(usize, Vec<PathBuf>), PublicationError> {
-    #[cfg_attr(not(feature = "mesh_painting"), allow(unused_mut))]
     let mut scene = scene;
     #[cfg(feature = "mesh_painting")]
     scene.make_shapes()?;
+    scene.encode_model_textures();
     let count = scene.pieces.len();
     let files = if is_binary(path) {
         glb::write(&scene, path, replace)?;
@@ -446,6 +447,7 @@ fn look(
 fn picture(image: &Image) -> Option<Picture> {
     if image.texture_descriptor.format == TextureFormat::Rgb10a2Unorm {
         return Some(Picture {
+            half: false,
             width: image.width(),
             height: image.height(),
             rgba: eight_bits(image.data.as_ref()?),
@@ -454,6 +456,7 @@ fn picture(image: &Image) -> Option<Picture> {
         });
     }
     let (swapped, srgb) = match image.texture_descriptor.format {
+        TextureFormat::Rgba16Float => (false, false),
         TextureFormat::Rgba8UnormSrgb => (false, true),
         TextureFormat::Rgba8Unorm => (false, false),
         TextureFormat::Bgra8UnormSrgb => (true, true),
@@ -469,6 +472,7 @@ fn picture(image: &Image) -> Option<Picture> {
         height: image.height(),
         rgba,
         srgb,
+        half: image.texture_descriptor.format == TextureFormat::Rgba16Float,
         repeats: matches!(&image.sampler, ImageSampler::Descriptor(d)
             if d.address_mode_u == ImageAddressMode::Repeat),
     })
@@ -484,6 +488,29 @@ fn eight_bits(texels: &[u8]) -> Vec<u8> {
             [part(0), part(10), part(20), 255]
         })
         .collect()
+}
+
+impl Scene {
+    /// glTF and OBJ map files use display sRGB. Convert only when publishing
+    /// these formats. Tracing consumes the original signed scene-linear data.
+    fn encode_model_textures(&mut self) {
+        for p in self.pictures.iter_mut().filter(|p| p.half) {
+            p.rgba = p
+                .rgba
+                .as_chunks::<8>()
+                .0
+                .par_iter()
+                .map(|&pixel| {
+                    let [r, g, b, a] = crate::paint_pixels::decode(pixel);
+                    let [r, g, b] = [r, g, b].map(painting::srgb::linear_to_srgb);
+                    [r, g, b, (a * 255.).round() as u8]
+                })
+                .collect::<Vec<_>>()
+                .into_flattened();
+            p.srgb = true;
+            p.half = false;
+        }
+    }
 }
 
 impl Picture {
@@ -525,7 +552,6 @@ mod tests;
 
 /// Collect visible meshes with the same embedded textures as desktop GLB export.
 pub fn glb_bytes(world: &mut World) -> Result<Vec<u8>, String> {
-    #[cfg_attr(not(feature = "mesh_painting"), allow(unused_mut))]
     let mut scene = copy(
         world,
         Choice {
@@ -536,6 +562,7 @@ pub fn glb_bytes(world: &mut World) -> Result<Vec<u8>, String> {
     )?;
     #[cfg(feature = "mesh_painting")]
     scene.make_shapes()?;
+    scene.encode_model_textures();
     let mut bytes = Vec::new();
     glb::build(&scene)?
         .write(&mut bytes)

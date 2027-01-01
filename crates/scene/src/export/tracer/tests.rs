@@ -1,6 +1,13 @@
 //! Small scenes with a result that is known beforehand.
 use super::*;
-use crate::look::illumination::Setup;
+use crate::look::illumination::{Illumination, Setup};
+use pentimento_renderer::{ColorSpace, ProbeScene};
+use std::f32::consts::PI;
+
+struct Studio {
+    rays: ProbeScene,
+    lights: Illumination,
+}
 use pentimento_ipc::{LightKind, LightSettings, SurroundingsKind};
 
 struct Scenery {
@@ -64,14 +71,26 @@ impl Scenery {
         self.world.spawn((light, place));
     }
 
-    fn studio(mut self) -> Studio {
+    fn studio(self) -> Studio {
+        self.at_exposure(1.)
+    }
+
+    fn at_exposure(mut self, unit: f32) -> Studio {
         let lights = Setup::capture(&mut self.world).prepare(0., false);
         let scene = Scene {
             pieces: self.pieces,
             looks: self.looks,
             ..default()
         };
-        Studio::new(scene, lights).unwrap()
+        let mut trace_lights = Setup::capture(&mut self.world).prepare(0., false);
+        trace_lights.exposure_unit = unit;
+        let rays = ProbeScene::for_rays(
+            input::convert(scene, vec![]).unwrap(),
+            trace_lights,
+            ColorSpace::Rec709,
+        )
+        .unwrap();
+        Studio { rays, lights }
     }
 }
 
@@ -79,10 +98,10 @@ impl Studio {
     fn mean(&self, from: Vec3, dir: Vec3, bounces: u32, count: u64) -> Vec3 {
         let mut sum = Vec3::ZERO;
         for i in 0..count {
-            let mut random = Random(i.wrapping_mul(0x9e3779b97f4a7c15));
-            let dir = dir.normalize();
             sum += self
-                .trace(from, dir, bounces, false, &mut random, None)
+                .rays
+                .radiance(from, dir, bounces, i)
+                .unwrap()
                 .truncate();
         }
         sum / count as f32
@@ -267,10 +286,7 @@ fn glow_does_not_depend_on_the_exposure() {
         };
         let lamp = scenery.look(lamp, body([0.; 4], Vec3::ZERO, Vec3::ZERO));
         scenery.pieces.push(square(Vec3::ZERO, 1., lamp));
-        let studio = Studio {
-            unit,
-            ..scenery.studio()
-        };
+        let studio = scenery.at_exposure(unit);
         // What the camera makes of it.
         studio.mean(Vec3::Y, Vec3::NEG_Y, 0, 1) / unit
     };

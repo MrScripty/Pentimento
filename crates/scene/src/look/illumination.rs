@@ -145,7 +145,11 @@ enum SurroundingLight {
 }
 
 pub(crate) struct Illumination {
+    pub(crate) canvases: Vec<crate::export::tracer::canvases::Canvas>,
+    pub(crate) exposure_unit: f32,
     pub sources: Vec<Source>,
+    /// Radiance of scene white for unlit and MaterialX colors.
+    pub(crate) unit: f32,
     around: SurroundingLight,
     tint: f32,
     rotation: Quat,
@@ -218,7 +222,10 @@ impl Setup {
             natural_light(&sky, &mut sources, of.brightness * unit)
         };
         Illumination {
+            canvases: Vec::new(),
+            exposure_unit: 1.,
             sources,
+            unit,
             around,
             tint: of.brightness * unit,
             rotation: surroundings::rotation(of, 0.).inverse(),

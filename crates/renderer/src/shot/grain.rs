@@ -39,6 +39,9 @@ pub(super) struct Cleaner {
     /// Width of a pixel at a distance of one, and where that is measured from.
     pixel: f32,
     eye: Vec3,
+    /// Incremental rendering converts to the editor's gamut as the final
+    /// pass writes each pixel, keeping the per-advance work bound.
+    pub(super) output: Option<glam::Mat3>,
     pass: u32,
     /// Pixels of this pass that are done.
     done: usize,
@@ -48,7 +51,48 @@ fn brightness(light: Vec3) -> f32 {
     light.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
+/// A primary surface retained until a path finishes. The native wavefront
+/// and incremental CPU tracer use the same guide and sample order.
+#[derive(Clone, Copy)]
+pub(super) struct Surface {
+    color: Vec3,
+    normal: Vec3,
+    place: Vec3,
+}
+
+impl Surface {
+    pub(super) fn of(hit: &Hit, view: Vec3) -> Option<Self> {
+        // Unlit paths already belong entirely to the plain component.
+        (!hit.unlit).then(|| Self {
+            color: hit.guide_color(view),
+            normal: hit.normal,
+            place: hit.position,
+        })
+    }
+}
+
 impl Guide {
+    pub(super) fn path(&mut self, surface: Option<Surface>, path: &LightPath) {
+        if let Some(s) = surface {
+            self.color += s.color;
+            self.normal += s.normal;
+            self.place += s.place;
+            self.hits += 1.;
+        }
+        self.add(path.plain, path.result().truncate());
+    }
+
+    /// Native adaptive sampling stores sums scaled to the requested sample
+    /// count. Match that scale while retaining the actual hit count and
+    /// uncertainty of the traced paths.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn scale(&mut self, factor: f32) {
+        self.plain *= factor;
+        self.color = self.colors() * factor;
+        self.sum *= factor;
+        self.squares *= factor * factor;
+    }
+
     /// Add the light of a path of which `plain` has no grain.
     pub fn add(&mut self, plain: Vec3, all: Vec3) {
         self.plain += plain;
@@ -58,7 +102,8 @@ impl Guide {
     }
 
     fn colors(&self) -> Vec3 {
-        self.color.max(Vec3::splat(LEAST_COLOR * self.hits))
+        // Use a positive divisor without clipping signed scene-linear light.
+        self.color.abs().max(Vec3::splat(LEAST_COLOR * self.hits))
     }
 
     fn uncertainty(&self) -> f32 {
@@ -91,9 +136,15 @@ impl Cleaner {
             width,
             pixel,
             eye,
+            output: None,
             pass: 0,
             done: 0,
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn saved_guides(&self) -> &[Guide] {
+        &self.guides
     }
 
     pub fn guides(&mut self) -> &mut [Guide] {
@@ -127,7 +178,7 @@ impl Cleaner {
             .zip(pixels[part].par_iter().zip(guides))
             .filter(|(_, (_, guide))| guide.hits > 0.)
             .for_each(|(out, (pixel, guide))| {
-                let rest = (pixel.truncate() - guide.plain).max(Vec3::ZERO);
+                let rest = pixel.truncate() - guide.plain;
                 *out = (rest / guide.colors()).extend(guide.uncertainty());
             });
     }
@@ -137,9 +188,14 @@ impl Cleaner {
         pixels[part.clone()]
             .par_iter_mut()
             .zip(light.zip(&self.guides[part]))
-            .filter(|(_, (_, guide))| guide.hits > 0.)
             .for_each(|(pixel, (light, guide))| {
-                let lit = light.truncate() * guide.colors() + guide.plain;
+                let mut lit = pixel.truncate();
+                if guide.hits > 0. {
+                    lit = light.truncate() * guide.colors() + guide.plain;
+                }
+                if let Some(matrix) = self.output {
+                    lit = matrix * lit;
+                }
                 *pixel = lit.extend(pixel.w);
             });
     }
@@ -165,6 +221,11 @@ impl Cleaner {
                         most = most.max(value);
                     }
                 }
+            }
+            // Without a compatible neighbour an isolated surface provides
+            // no evidence that its own radiance is a noisy outlier.
+            if count < 2. {
+                return;
             }
             // Few paths say little about how much they differ. Neighbours know more.
             if guide.hits < 8. {
@@ -203,7 +264,7 @@ impl Cleaner {
                 }
             }
             let bright = brightness(own.truncate());
-            let tolerance = TOLERANCE * (unsure / weights).sqrt() + 1e-4 * bright + 1e-12;
+            let tolerance = TOLERANCE * (unsure / weights).sqrt() + 1e-4 * bright.abs() + 1e-12;
             let (normal, place) = (guide.normal.normalize_or_zero(), guide.place / guide.hits);
             let depth = self.pixel * place.distance(self.eye) * step as f32 + 1e-9;
             let (mut sum, mut variance, mut all) = (Vec3::ZERO, 0., 0.);
@@ -255,13 +316,51 @@ fn around(
 mod tests {
     use super::*;
 
+    #[test]
+    fn isolated_surface_keeps_signed_light_and_hdr() {
+        let mut cleaner = Cleaner::new(1, 1, 0.01, Vec3::Z).unwrap();
+        let guide = &mut cleaner.guides()[0];
+        let plain = Vec3::splat(0.25);
+        let lit = Vec3::new(-2., 16., 0.5);
+        guide.hits = 2.;
+        guide.color = Vec3::splat(2.);
+        guide.normal = Vec3::Z;
+        guide.add(plain, lit);
+        guide.add(plain, plain);
+        let original = (lit + plain).extend(2.);
+        let mut pixels = [original];
+        assert!(cleaner.advance(&mut pixels, usize::MAX));
+        assert_eq!(pixels[0], original);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn adaptive_sample_scaling_preserves_the_filter_estimate_and_uncertainty() {
+        let mut guide = Guide {
+            color: Vec3::new(0., 1., 2.),
+            hits: 2.,
+            ..Guide::default()
+        };
+        let plain = Vec3::splat(0.5);
+        guide.add(plain, Vec3::splat(3.));
+        guide.add(plain, Vec3::ONE);
+        let estimate = |g: Guide, sum: Vec3| (sum - g.plain) / g.colors();
+        let before = estimate(guide, Vec3::splat(4.));
+        let variance = guide.uncertainty();
+        assert!(variance > 0.);
+        guide.scale(4.);
+        assert_eq!(estimate(guide, Vec3::splat(16.)), before);
+        assert_eq!(guide.uncertainty(), variance);
+        assert_eq!(guide.hits, 2.);
+    }
+
     /// A wall with stripes of paint, a step in its light, a corner and an empty part.
     #[test]
     fn grain_goes_while_paint_shadows_corners_and_edges_stay() {
         let (width, height, samples) = (96usize, 64usize, 8);
         let mut cleaner = Cleaner::new(width * height, width, 0.01, Vec3::ZERO).unwrap();
         let mut pixels = vec![Vec4::ZERO; width * height];
-        let mut random = Random(5);
+        let mut random = Random::seeded(5);
         let of = |x: usize, y: usize| {
             let color = if x % 6 < 3 { 0.9 } else { 0.1 };
             let light = if y < 20 { 4. } else { 1. };

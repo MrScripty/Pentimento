@@ -1,0 +1,468 @@
+use super::*;
+
+fn surface() -> Hit {
+    Hit {
+        diffuse_bsdf: None,
+        object: 0,
+        sheet: (0., Vec3::ZERO),
+        below: None,
+        offset_normal: Vec3::ZERO,
+        position: Vec3::ZERO,
+        normal: Vec3::Z,
+        light_cosine: 0.,
+        unlit: false,
+        entering: true,
+        opacity: 1.,
+        two_sided: false,
+        occlusion: 1.,
+        ior: 1.5,
+        dielectric_f0: Vec3::splat(0.04),
+        transmission_color: Vec3::ONE,
+        coat_roughness: 0.55,
+        glass: 0.,
+        coat: 0.,
+        sheen: 0.,
+        color: Vec3::ONE,
+        emission: Vec3::ZERO,
+        metallic: 0.,
+        roughness: 0.6,
+    }
+}
+
+fn sampled_reflection(hit: &Hit, view: Vec3) -> (Vec3, f32) {
+    let mut random = Random::seeded(932);
+    let mut sum = Vec3::ZERO;
+    let mut reflected = 0;
+    let paths = 100_000;
+    for _ in 0..paths {
+        if let Some((dir, weight)) = hit.scatter(view, &mut random) {
+            assert!((dir.length_squared() - 1.).abs() < 2e-5);
+            assert!(weight.is_finite() && weight.min_element() >= 0.);
+            if dir.dot(hit.normal) > 0. {
+                sum += weight;
+                reflected += 1;
+            }
+        }
+    }
+    (sum / paths as f32, reflected as f32 / paths as f32)
+}
+
+#[test]
+fn white_rough_metal_returns_the_known_single_scattering_loss() {
+    let metal = Hit {
+        metallic: 1.,
+        roughness: 1.,
+        ..surface()
+    };
+    // At normal incidence with alpha = F0 = 1, f = 1 / (2π (1 + cos_l)).
+    // Integrating f cos_l over the hemisphere yields 1 - ln(2).
+    let l = Vec3::new(0.8, 0., 0.6);
+    let expected = Vec3::splat(1. / (TAU * (1. + l.z)));
+    let half = (Vec3::Z + l).normalize();
+    let bare = Ggx::new(1.).reflection(Vec3::Z, half, 1., l.z);
+    assert!(Vec3::splat(bare).abs_diff_eq(expected, 1e-6));
+    assert!(metal.brdf(Vec3::Z, l).min_element() > bare);
+    let integral = Vec3::ONE;
+    let (sampled, probability) = sampled_reflection(&metal, Vec3::Z);
+    assert!(sampled.abs_diff_eq(integral, 0.005));
+    // Single scattering is uniform over the sphere. The missing energy
+    // (ln 2) returns on the hemisphere with cosine density.
+    let multiple = 2f32.ln();
+    assert!((probability - 0.5 * (1. + multiple)).abs() < 0.005);
+    let density = (1. - multiple) / (4. * PI) + multiple * l.z / PI;
+    assert!((metal.reflection_pdf(Vec3::Z, l) - density).abs() < 1e-4);
+}
+
+#[test]
+fn reciprocal_layered_reflection_matches_independent_hemisphere_quadrature() {
+    let layered = Hit {
+        metallic: 0.3,
+        coat: 0.7,
+        glass: 0.25,
+        sheen: 0.9,
+        color: Vec3::new(0.95, 0.27, 0.04),
+        dielectric_f0: Vec3::new(0.05, 0.13, 0.08),
+        ..surface()
+    };
+    let view = Vec3::new(0., 0.8, 0.6);
+    let mut integral = Vec3::ZERO;
+    let mut probability = 0.;
+    let steps = 128;
+    for i in 0..steps {
+        let z = (i as f32 + 0.5) / steps as f32;
+        let radius = (1. - z * z).sqrt();
+        for j in 0..steps {
+            let (s, c) = (TAU * j as f32 / steps as f32).sin_cos();
+            let dir = Vec3::new(c * radius, s * radius, z);
+            let forward = layered.brdf(view, dir);
+            assert!(forward.abs_diff_eq(layered.brdf(dir, view), 2e-5));
+            integral += forward * z;
+            probability += layered.reflection_pdf(view, dir);
+        }
+    }
+    integral *= TAU / (steps * steps) as f32;
+    probability *= TAU / (steps * steps) as f32;
+    assert!(integral.min_element() > 0. && integral.max_element() <= 1.);
+    let (sampled, frequency) = sampled_reflection(&layered, view);
+    assert!(
+        (probability - frequency).abs() < 0.005,
+        "{probability} vs {frequency}"
+    );
+    assert!(
+        sampled.abs_diff_eq(integral, 0.01),
+        "{sampled} vs {integral}"
+    );
+    assert_eq!(layered.brdf(view, Vec3::NEG_Z), Vec3::ZERO);
+}
+
+#[test]
+fn clear_glass_scales_radiance_and_tints_only_on_entry() {
+    let mut glass = Hit {
+        transmission_color: Vec3::new(0.8, 0.3, 0.1),
+        glass: 1.,
+        roughness: 0.,
+        ..surface()
+    };
+    let mut random = Random::seeded(123);
+    let view = Vec3::new(0.6, 0., 0.8);
+    let (dir, entering) = glass.scatter(view, &mut random).unwrap();
+    assert!(dir.z < 0. && (dir.x + 0.4).abs() < 0.005);
+    assert!(entering.abs_diff_eq(glass.transmission_color / 2.25, 1e-4));
+    glass.entering = false;
+    let (dir, leaving) = glass.scatter(-dir, &mut random).unwrap();
+    assert!(dir.z < 0. && (dir.x + 0.6).abs() < 0.01);
+    assert!((entering * leaving).abs_diff_eq(glass.transmission_color, 1e-4));
+    // Above the critical angle, the polished exit face reflects instead.
+    let (dir, weight) = glass.scatter(Vec3::new(0.8, 0., 0.6), &mut random).unwrap();
+    assert!(dir.z > 0. && weight.abs_diff_eq(Vec3::ONE, 1e-4));
+}
+
+#[test]
+fn index_matched_glass_at_grazing_is_invisible_even_when_rough() {
+    let matched = Hit {
+        glass: 1.,
+        roughness: 1.,
+        ior: 1.,
+        dielectric_f0: Vec3::ZERO,
+        ..surface()
+    };
+    let view = Vec3::new(1., 0., 0.0001).normalize();
+    let mut random = Random::seeded(516);
+    let mirror = (-view).reflect(matched.normal);
+    assert_eq!(matched.brdf(view, mirror), Vec3::ZERO);
+    assert_eq!(matched.scatter(view, &mut random), Some((-view, Vec3::ONE)));
+}
+
+#[test]
+fn extreme_authored_ior_does_not_poison_a_highlight() {
+    let glass = Hit {
+        glass: 1.,
+        ior: f32::MAX,
+        ..surface()
+    };
+    assert!(glass.brdf(Vec3::Z, Vec3::Z).is_finite());
+}
+
+#[test]
+fn translated_thin_sheets_keep_the_next_interface_and_avoid_grazing_self_hits() {
+    let center = Vec3::new(100_000., 0., 0.);
+    let sheet = [
+        center - Vec3::X - Vec3::Y,
+        center + Vec3::X - Vec3::Y,
+        center + Vec3::Y,
+    ];
+    let mut vertices = sheet.to_vec();
+    vertices.extend(sheet.map(|p| p - Vec3::Z * 0.1));
+    let mesh = painting::RayMesh::new(vertices, vec![[0, 1, 2], [3, 4, 5]], vec![]).unwrap();
+    let ray = |origin, dir| mesh.raycast(origin, dir, 1., painting::FaceSides::Both);
+    let first = ray(center + Vec3::Z * 0.5, Vec3::NEG_Z).unwrap().point;
+    let mut hit = Hit {
+        position: first.position,
+        ..surface()
+    };
+    hit.set_geometry(sheet, first.barycentric, Vec3::NEG_Z);
+
+    let grazing = Vec3::new(0., 1., 0.00001).normalize();
+    let reflected = hit.continuation_origin(grazing).unwrap();
+    assert!(reflected.z > 0. && ray(reflected, grazing).is_none());
+    let transmitted = hit.continuation_origin(Vec3::NEG_Z).unwrap();
+    assert!(transmitted.z < 0.);
+    assert_eq!(ray(transmitted, Vec3::NEG_Z).unwrap().point.face, 1);
+
+    // Reverse side and winding both leave the offset facing the incident ray.
+    hit.set_geometry(sheet, first.barycentric, Vec3::Z);
+    assert!(hit.offset_normal.z < 0.);
+    hit.set_geometry(
+        [sheet[1], sheet[0], sheet[2]],
+        first.barycentric,
+        Vec3::NEG_Z,
+    );
+    assert!(hit.offset_normal.z > 0.);
+}
+
+#[test]
+fn a_steep_normal_map_cannot_reflect_light_below_the_face() {
+    let mut hit = Hit {
+        normal: Vec3::new(0.8, 0., 0.6),
+        ..surface()
+    };
+    hit.set_geometry([Vec3::ZERO, Vec3::X, Vec3::Y], Vec3::X, Vec3::NEG_Z);
+    let wrong_side = Vec3::new(0.8, 0., -0.6);
+    assert!(wrong_side.dot(hit.normal) > 0.);
+    assert!(!hit.reflects(wrong_side));
+    assert!(hit.continuation_origin(wrong_side).is_none());
+    assert!(hit.continuation_origin(-wrong_side).is_none());
+    assert!(hit.reflects(Vec3::Z));
+}
+
+fn view(facing: f32) -> Vec3 {
+    Vec3::new((1. - facing * facing).sqrt(), 0., facing)
+}
+
+/// Compare energy across a glass interface in the same optical medium.
+fn furnace(hit: &Hit, facing: f32) -> Vec3 {
+    let mut random = Random::seeded(7);
+    let count = 60_000;
+    let mut sum = Vec3::ZERO;
+    for _ in 0..count {
+        if let Some((dir, mut weight)) = hit.scatter(view(facing), &mut random) {
+            if hit.glass == 1. && hit.normal.dot(dir) < 0. {
+                weight /= hit.eta().powi(2);
+            }
+            sum += weight;
+        }
+    }
+    sum / count as f32
+}
+#[test]
+fn white_surfaces_neither_lose_nor_make_light() {
+    for facing in [0.2, 0.6, 1.] {
+        for roughness in [0.05, 0.4, 0.7, 1.] {
+            for (metallic, coat, glass, sheet) in [
+                (0., 0., 0., 0.),
+                (1., 0., 0., 0.),
+                (0.5, 0., 0., 0.),
+                (0., 1., 0., 0.),
+                (1., 1., 0., 0.),
+                (0., 0., 1., 0.),
+                (0., 0., 0., 0.6),
+            ] {
+                let mut hit = Hit {
+                    metallic,
+                    roughness,
+                    coat_roughness: 0.1,
+                    ..surface()
+                };
+                (hit.coat, hit.glass, hit.sheet) = (coat, glass, (sheet, Vec3::ONE));
+                let got = furnace(&hit, facing).x;
+                let lost = if glass > 0. && roughness > 0.3 {
+                    0.2
+                } else {
+                    0.025
+                };
+                assert!(
+                    got < 1.025 && got > 1. - lost,
+                    "facing {facing}, roughness {roughness}, metal {metallic}, coat {coat}, \
+                         glass {glass}, sheet {sheet}: {got}"
+                );
+            }
+        }
+    }
+}
+
+/// Lamps are looked up and paths are chosen by different formulas. Both have to
+/// describe the same surface.
+#[test]
+fn cloth_returns_the_fiber_light_the_viewport_shows() {
+    for (color, bright) in [(0.09, false), (0.25, false), (0.9, true)] {
+        let cloth = |sheen| Hit {
+            color: Vec3::splat(color),
+            dielectric_f0: Vec3::ZERO,
+            roughness: 1.,
+            sheen,
+            ..surface()
+        };
+        for facing in [0.2, 0.5, 0.9] {
+            let plain = furnace(&cloth(0.), facing).x;
+            let gained = furnace(&cloth(1.), facing).x - plain;
+            let expected = color.sqrt() * (1. - facing).powi(2) * plain / color;
+            if bright {
+                assert!(gained >= 0. && furnace(&cloth(1.), facing).x <= 1.01);
+            } else {
+                // Edge reflections take some of the grazing light that fibers
+                // respond to most. They can only lower the result.
+                assert!(
+                    gained < expected * 1.03 + 0.002 && gained > expected * 0.84 - 0.002,
+                    "{facing}: {gained} {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lamps_and_paths_agree_on_reflections() {
+    for (roughness, coat) in [(0.5, 0.), (0.8, 0.), (0.6, 1.)] {
+        let mut hit = Hit {
+            color: Vec3::new(0.9, 0.5, 0.2),
+            metallic: 1.,
+            roughness,
+            ..surface()
+        };
+        (hit.coat, hit.coat_roughness) = (coat, 0.5);
+        let view = view(0.7);
+        let mut random = Random::seeded(3);
+        let count = 400_000;
+        let (mut looked, mut chosen) = (Vec3::ZERO, Vec3::ZERO);
+        // Light from one half of the sky only, so that directions matter.
+        let sky = |d: Vec3| if d.x < -0.3 { 1. } else { 0. };
+        for _ in 0..count {
+            let d = random.cosine_hemisphere(Vec3::Z);
+            looked += hit.shine(view, d) * PI * sky(d);
+            if let Some((dir, weight)) = hit.scatter(view, &mut random) {
+                chosen += weight * sky(dir);
+            }
+        }
+        let (looked, chosen) = (looked / count as f32, chosen / count as f32);
+        assert!(
+            (looked - chosen).abs().max_element() < 0.02 && looked.x > 0.1,
+            "{roughness} {coat}: {looked} {chosen}"
+        );
+    }
+}
+
+#[test]
+fn clear_glass_reflects_as_fresnel_says() {
+    let mut hit = surface();
+    assert!((hit.glass_reflection(1.).x - 0.04).abs() < 1e-4);
+    assert!(hit.glass_reflection(0.01).x > 0.9);
+    hit.entering = false;
+    assert!((hit.glass_reflection(1.).x - 0.04).abs() < 1e-4);
+    assert_eq!(
+        hit.glass_reflection(0.5),
+        Vec3::ONE,
+        "all of it beyond the critical angle"
+    );
+}
+
+#[test]
+fn leaf_backlighting_agrees_with_transmission_events() {
+    let leaf = Hit {
+        sheet: (0.6, Vec3::new(0.1, 0.8, 0.4)),
+        roughness: 0.7,
+        ..surface()
+    };
+    let view = view(0.5);
+    let mut random = Random::seeded(123);
+    let mut direct = Vec3::ZERO;
+    let mut indirect = Vec3::ZERO;
+    let count = 50_000;
+    for _ in 0..count {
+        let dir = random.cosine_hemisphere(-leaf.normal);
+        direct += leaf.sheet_brdf(view, dir) * PI;
+        if let Some((dir, weight, sharp, body)) = leaf.scatter_event(view, &mut random)
+            && dir.z < 0.
+        {
+            assert!(!sharp && !body);
+            assert_eq!(leaf.reflection_pdf(view, dir), 0.);
+            indirect += weight;
+        }
+    }
+    assert!(direct.y > 0.4 * count as f32);
+    assert!(indirect.abs_diff_eq(direct, 0.01 * count as f32));
+}
+
+#[test]
+fn extended_lamp_density_matches_both_reflection_widths() {
+    let hit = Hit {
+        coat: 0.8,
+        coat_roughness: 0.5,
+        roughness: 0.9,
+        ..surface()
+    };
+    let view = view(0.7);
+    let mut random = Random::seeded(923);
+    let mut integrated = 0.;
+    let mut hits = 0;
+    let count = 100_000;
+    for _ in 0..count {
+        let z = random.next();
+        let (a, b) = (TAU * random.next()).sin_cos();
+        let r = (1. - z * z).sqrt();
+        let dir = Vec3::new(r * a, r * b, z);
+        if dir.x < -0.3 {
+            integrated += hit.glance_density(view, dir) * TAU;
+        }
+        if hit.glance(view, &mut random).is_some_and(|d| d.x < -0.3) {
+            hits += 1;
+        }
+    }
+    assert!(hits > count / 5);
+    assert!((integrated - hits as f32).abs() < 0.01 * count as f32);
+}
+
+#[test]
+fn denser_surrounding_medium_can_cause_total_internal_reflection_on_entry() {
+    let mut glass = Glass::default();
+    glass.cross(&Hit {
+        glass: 1.,
+        ior: 1.5,
+        ..surface()
+    });
+    let boundary = Hit {
+        object: 1,
+        glass: 1.,
+        dielectric_f0: Vec3::ZERO,
+        ior: 1.25,
+        ..surface()
+    };
+    let relative = glass.relative(&boundary).unwrap();
+    assert!((relative.eta() - 1.2).abs() < 1e-6);
+    assert_eq!(relative.glass_reflection(0.5), Vec3::ONE);
+    assert!(relative.glass_reflection(0.6).max_element() < 1.);
+    // Reflection stays on the same side and preserves the surrounding IOR.
+    let mut random = Random::seeded(7);
+    let view = Vec3::new(0.96, 0., 0.28);
+    let (reflected, _) = Hit {
+        roughness: 0.,
+        ..relative
+    }
+    .scatter(view, &mut random)
+    .unwrap();
+    assert!(reflected.z > 0.);
+    assert!((glass.relative(&boundary).unwrap().eta() - 1.2).abs() < 1e-6);
+}
+
+#[test]
+fn diffuse_closures_use_the_same_response_for_lights_and_cosine_sampling() {
+    let view = Vec3::new(0.8, 0., 0.6);
+    let mut random = Random::seeded(21);
+    for (burley, roughness, expected) in [
+        (false, 0., 1.),
+        (
+            false,
+            0.5,
+            1. - 0.125 / 0.58 + 0.45 * 0.25 / 0.34 * 0.64 / 0.6,
+        ),
+        (true, 0.75, (1. + 0.4f32.powi(5)).powi(2)),
+    ] {
+        let hit = Hit {
+            diffuse_bsdf: Some(Diffuse {
+                burley,
+                roughness,
+                standalone: true,
+            }),
+            dielectric_f0: Vec3::ZERO,
+            ..surface()
+        };
+        assert!((hit.brdf(view, view).x * PI - expected).abs() < 1e-5);
+        assert_eq!(hit.shine(view, view), Vec3::ZERO);
+        assert_eq!(hit.glance_density(view, view), 0.);
+        for _ in 0..512 {
+            let (dir, weight, sharp, body) = hit.scatter_event(view, &mut random).unwrap();
+            assert!(!sharp && body);
+            assert_eq!(hit.reflection_pdf(view, dir), dir.z / PI);
+            assert!(weight.abs_diff_eq(hit.brdf(view, dir) * PI, 1e-5));
+        }
+    }
+}

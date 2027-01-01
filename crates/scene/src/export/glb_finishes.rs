@@ -29,6 +29,7 @@ pub(super) fn textures(
             .into_flattened();
         let index = images.len() + extra.len();
         extra.push(Picture {
+            half: false,
             width: map.width,
             height: map.height,
             rgba: bytes,
