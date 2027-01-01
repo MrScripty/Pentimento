@@ -1,16 +1,16 @@
 # Production renderer plan
 
-**Status** Active · **Acceptance** partial · **Current phase** M3 Complete GPU path
+**Status** Active · **Acceptance** partial · **Current phase** M4 Materials
 
-**Next slice** Merge `renderer/page` and then `renderer/gpu` into the parent. Then begin the materials (M4), which also bring MaterialX graphs to the card.
+**Next slice** Merge `renderer/graphs` into the parent. Then change materials in the traced view without copying the geometry again, and begin motion and effects (M5).
 
 [Goal](goal.md) · [Issues](issues.md) · [Record of the foundation](reports/foundation.md) · [Record of the GPU path](reports/gpu-path.md) · [Record of the materials](reports/materials.md) · [Renderer guide](../../renderer.md)
 
 ## Decisions
 
 * `crates/renderer` owns light transport and has no editor dependency. `crates/scene` turns projects into renderer scenes and owns the state of the Render page. Frontends show that state and send commands from `crates/ipc`.
-* Every editor, the browser and the agent trace with one integrator. The CPU path is the reference for the GPU paths.
-* The GPU paths report a scene they can't take. They never fall back without telling.
+* Every editor, the browser and the agent trace with one integrator. The processor is the reference for the card.
+* The card reports a scene it can't take. Nothing falls back without telling.
 * Rendering is an edit mode of its own, like Paint and Sculpt. What decides about pictures is part of the project. Device, samples and region of the traced view belong to the open editor.
 * Interactive rendering works on a snapshot of the scene outside the frame loop, so editing never waits for it.
 * Cycles from Blender 5.0 is the independent reference. Unavailable references stay listed as unproven.
@@ -21,11 +21,11 @@
 | | Outcome | Accepted when | State |
 | --- | --- | --- | --- |
 | M1 | Stable base | All checks pass on the parent. The reef and the example projects match `main` within noise. | Done |
-| M2a | Render page in egui: traced view, device, quality, regions | An artist can enter Render, watch the picture converge, edit a light and see it restart, all through the real window. | Done, merge pending |
-| M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Done, merge pending |
-| M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Done, merge pending. [Open points](issues.md#r--render-page) |
-| M3 | Complete GPU path | Everything an editor can build is traced on the card and matches the CPU within noise. The reef renders. Time and memory recorded. | [Recorded](reports/gpu-path.md), checks pending |
-| M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. MaterialX graphs and fog run on the card, and the hybrid and resident paths go. | [Stretched highlights, films and dispersion](reports/materials.md) done, rest open |
+| M2a | Render page in egui: traced view, device, quality, regions | An artist can enter Render, watch the picture converge, edit a light and see it restart, all through the real window. | Done |
+| M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Done |
+| M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Done. [Open points](issues.md#r--render-page) |
+| M3 | Complete GPU path | Everything an editor can build is traced on the card and matches the CPU within noise. The reef renders. Time and memory recorded. | [Done](reports/gpu-path.md) |
+| M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. MaterialX graphs and fog run on the card, and the hybrid and resident paths go. | [Done](reports/materials.md), merge pending |
 | M5 | Motion and effects | Blur, hair, uneven volumes and steady filtering match references on fixtures. | Planned |
 | M6 | Color and output | Views and files agree with OpenColorIO. Deep EXR read by an independent program. | Planned |
 | M7 | Proof | Reference scenes published with error, time and memory against Cycles. | Planned |
@@ -39,8 +39,8 @@ M3 follows M2a so there is a place to see and use it. M4 to M6 can overlap with 
 | --- | --- | --- |
 | 1 Nothing lost | integration, all frontends | pending |
 | 2 Render page | user workflow, real window | pending |
-| 3 GPU rendering for real scenes | integration, NVIDIA and Intel | partial, [no MaterialX graphs or fog yet](reports/gpu-path.md) |
-| 4 Materials | contract against MaterialX 1.39.4 and analytic cases | partial |
+| 3 GPU rendering for real scenes | integration, NVIDIA and Intel | [done](reports/gpu-path.md), also for [graphs and fog](reports/materials.md) |
+| 4 Materials | contract against MaterialX 1.39.4 and analytic cases | partial, [limits](reports/materials.md#limits) |
 | 5 Motion and effects | focused and reference pictures | partial, simple fog only |
 | 6 Color and output | contract, external readers | partial |
 | 7 Light maps | integration, Godot, Blender and Bevy | partial, no editor |

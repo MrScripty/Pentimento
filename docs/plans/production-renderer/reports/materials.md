@@ -14,6 +14,20 @@ Light that bounces between the grooves is given back with a table of its own, by
 
 **Dispersion** follows `KHR_materials_dispersion`. A path through glass picks one wave from red to violet when it enters, and the colors add up to white. Glass without dispersion is traced as before.
 
+## Graphs, fog and samplers on the card
+
+MaterialX graphs are written as shader code and compiled for the card, with their pictures, filters and bumps. Fog, the Halton sampler and early stopping follow the same rules as on the processor. With that, the card takes every scene that the processor takes, and the two older paths on the card are gone with over 4,000 lines.
+
+The numbers of a graph lie in a buffer beside the code. A change of a number therefore compiles nothing, where it took about 10 seconds before. Zeros and ones stay in the code, because they switch whole parts of a surface off. Tracing is about 3% slower for it.
+
+## Mixing and layering
+
+Graphs can combine any surfaces and BSDF nodes that the renderer knows. A combination that fits one surface model becomes one surface. Otherwise up to 16 surfaces stay apart, and every hit chooses one by chance. Light that enters a solid through glass may leave it through a leaf mixed with that glass.
+
+Standard Surface, OpenPBR and glTF PBR gained anisotropy, subsurface light, thin films, dispersion, rough bodies, colored fibers and the influence of a coat on what it covers.
+
+Sheen in graphs now follows the two models of MaterialX, where it used the sheen of the editor before. **Pictures of old graphs with sheen therefore look different.**
+
 ## Checks
 
 | Claim | Check | Result |
@@ -23,10 +37,16 @@ Light that bounces between the grooves is given back with a table of its own, by
 | A clear dispersive ball in even light stays white, and a prism parts red from blue | [Glass tests](../../../../crates/renderer/tests/glass.rs) | Passed |
 | The card agrees with the processor | [GPU tests](../../../../crates/renderer/src/shot/native/gpu_progressive/tests.rs) on a GeForce RTX 5090 Laptop | Below 0.3% |
 | Values survive a project, undo, copies and glTF | Editor tests | Passed |
+| Fibers, rough bodies, films with holes and leaves keep the light and are sampled as they are valued | [Model tests](../../../../crates/renderer/src/bsdf/tests.rs) | Passed |
+| A layer of separate surfaces equals the same layer as one surface | [Closure tests](../../../../crates/renderer/src/materialx/tests/closures.rs) | Passed |
+| Each register of 353 graphs has the same value on the card | [Graph tests](../../../../crates/renderer/src/materialx/card/tests.rs) in two color spaces | Passed |
+| Graphs, mixtures and fog agree in pictures | [GPU tests](../../../../crates/renderer/src/shot/native/gpu_progressive/tests.rs) | Below 0.3% |
 
 ## Limits
 
 * The viewport of the editor shows stretched highlights only on meshes with tangents, and neither films nor dispersion. The traced view shows all.
 * Maps of the new properties in glTF files are left out with a note.
 * The index of glass acts with the glass node. Reflections of other surfaces keep their own control.
-* The specialized card renderers of the command line refuse these properties.
+* Separate layers take from what lies below by the direction of view alone. Light that a film adds to or takes from a separate layer is left out.
+* Graphs refuse absorption and scattering inside glass, thin walls, brushed coats, a separate normal or IOR of the coat in Standard Surface, the free colors and exponent of Schlick reflection, subsurface anisotropy and the transmission of Disney Principled.
+* Early stopping makes pictures up to 0.9% darker.

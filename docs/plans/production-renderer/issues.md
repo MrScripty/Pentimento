@@ -10,7 +10,7 @@ The parent contains `main` up to the 0.1.0 release. The published reef, traced a
 
 The comparison found skin 56% too bright under surroundings and glowing meshes, and velvet up to 20% too dark. Both are fixed and [covered](../../../crates/renderer/tests/skin.rs).
 
-* Verify the port from `756834e` for skin, leaf transmission, camera-visible canvases, extended lights, haze and glow. Keep the rest-pose export and posed pattern corrections. Compare both CPU and hybrid outputs for each new sampling path.
+* Verify the port from `756834e` for skin, leaf transmission, camera-visible canvases, extended lights, haze and glow. Keep the rest-pose export and posed pattern corrections. Compare the processor and the card for each new sampling path.
 * The compensated lobe restores energy lost by single scattering. The [single-scattering test](../../../crates/renderer/src/bsdf/tests.rs) expects about 31% return from a fully rough white metal at normal incidence. The complete surface test on main requires at least 97.5%. Verify the complete model under uniform illumination, including mixed lobes. In [lit surface sampling](../../../crates/renderer/src/surface.rs), check that HDR texture values above one cannot amplify reflected light. Preserve signed HDR emission.
 * Preserve the default-on `denoise` setting, saved project and agent compatibility, and incremental editor and browser filtering from `e3d7350`. The proposal's [native output filter](../../../crates/renderer/src/shot/native/denoise.rs) is optional. Test saved files with and without the setting, noise reduction and stability of deterministic lighting, signed colors, transparency, untouched raw passes and cancellation.
 
@@ -22,8 +22,9 @@ The comparison found skin 56% too bright under surroundings and glowing meshes, 
 
 ## G · GPU path
 
-* MaterialX graphs, fog, the Halton sampler and adaptive sampling are refused. The headless renderer and the agent use graphs and keep the hybrid path until M4 moves them.
-* The Light Mixer falls back to the hybrid path without a message when the card can't keep the lights apart.
+* A change of a material copies the whole scene again. That takes many seconds on the reef. The next slice keeps the geometry.
+* Switching a part of a graph on for the first time compiles a shader, which takes about 10 seconds. Another number doesn't.
+* Early stopping makes pictures up to 0.9% darker than all samples would.
 
 ## A · Worker limits for large jobs
 
@@ -31,13 +32,13 @@ The [worker](../../../crates/renderer/src/agent.rs) caps requests at 16 MiB. Use
 
 ## X · MaterialX conformance · high
 
-The [SDK sweep](../../materialx-coverage.md) exercises all 689 standard library definitions with at least one accepted form. Three transforms require explicit spaces. The Disney Principled and generic surface probes pass. Disney transmission, sheen, anisotropy and subsurface, arbitrary BSDF combinations and thin films remain unsupported. Numerical conformance to independent shader implementations remains largely untested. Static displacement requires a tessellated input mesh. General closures, arbitrary implementations, external dependencies, scene-level color management, heterogeneous media and GPU-resident graph evaluation remain open.
+The [SDK sweep](../../materialx-coverage.md) exercises all 689 standard library definitions with at least one accepted form. Three transforms require explicit spaces. The Disney Principled and generic surface probes pass. Disney transmission, sheen, anisotropy and subsurface remain unsupported. So do scattering and absorption inside glass of the surface models, thin walls, brushed coats and the free colors of Schlick reflection. Numerical conformance to independent shader implementations remains largely untested. Static displacement requires a tessellated input mesh. Arbitrary implementations, external dependencies, scene-level color management and heterogeneous media remain open.
 
 ## Q · Production qualification · high
 
-The [Cycles and OIDN comparison](../../renderer-reference.md) covers one smooth shadow. The [glossy studio qualification](../../resident-qualification.md) covers three integrators on a small two-bounce scene. Remaining work includes broader reference scenes, independent reference builds and quality, throughput and memory targets. The small hardware tests measure agreement on selected channels. The included [studio still](../../images/ceramic.png) exercises the workflow. Neither establishes parity with V-Ray, Arnold, Cycles or RenderMan.
+The [Cycles and OIDN comparison](../../renderer-reference.md) covers one smooth shadow. The [glossy studio qualification](../../gpu-qualification.md) covers both devices on a small two-bounce scene. Remaining work includes broader reference scenes, independent reference builds and quality, throughput and memory targets. The small hardware tests measure agreement on selected channels. The included [studio still](../../images/ceramic.png) exercises the workflow. Neither establishes parity with V-Ray, Arnold, Cycles or RenderMan.
 
-* Measure startup, memory and frame time for CPU and hybrid rendering on light-heavy and geometry-heavy shots. Hybrid GPU readback occurs on every wave and shadowed analytic light. Mesh and environment visibility still run on CPU. The separate resident Lambertian, GGX and glass paths only support a subset of scene inputs. A scene has to fit the adapter buffers.
+* Measure startup, memory and frame time on light-heavy and geometry-heavy shots. A scene has to fit into the memory of the card.
 * Qualify temporal stability, low-probability lighting, mapped normals, thin geometry, glass, volumes and color across devices. Adaptive sampling can miss rare events. Direct shadows through glass approximate attenuation along a straight segment.
 * Integrate device selection and graph authoring with the editors and project format. Native overrides currently last for a single render or a worker session. Shutter integration, hair, general volumetric transport and production asset management remain open.
 
