@@ -54,6 +54,8 @@ impl Renderer {
             scale: lens.scale,
             aperture: lens.aperture,
             focus: lens.focus,
+            target: lens.way.map_or(Vec3::ZERO, |[start, _]| start.target),
+            end: lens.way.map(|[_, end]| end),
             frame: lens.crop.frame,
             at: lens.crop.at,
         };

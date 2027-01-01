@@ -27,6 +27,22 @@ pub struct Mesh {
     pub material: usize,
     /// Column-major linear transform followed by translation.
     pub transform: Affine3A,
+    /// Where the mesh is later while the shutter is open, evenly spread. The last one is
+    /// when it closes, and each vertex goes straight from one to the next. Empty for a mesh
+    /// at rest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<Move>,
+}
+
+/// A mesh at a later moment.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Move {
+    pub transform: Affine3A,
+    /// As many as the mesh has, or none if only the transform changes.
+    pub positions: Vec<[f32; 3]>,
+    /// Given if both the mesh has normals and the positions change.
+    pub normals: Vec<[f32; 3]>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -356,6 +372,19 @@ impl Scene {
                 .any(|len| len != 0 && len != n)
             {
                 return Err(format!("Attribute lengths differ on mesh {id}"));
+            }
+            for step in &mesh.moves {
+                let count = step.positions.len();
+                let normals = step.normals.len();
+                let all = step.positions.iter().chain(&step.normals).flatten();
+                if (count != 0 && count != n)
+                    || normals != if count == 0 { 0 } else { mesh.normals.len() }
+                    || !all.copied().all(f32::is_finite)
+                    || !step.transform.is_finite()
+                    || !step.transform.inverse().is_finite()
+                {
+                    return Err(format!("Invalid movement of mesh {id}"));
+                }
             }
             let det = mesh.transform.matrix3.determinant();
             if !mesh.transform.is_finite()

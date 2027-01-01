@@ -49,6 +49,9 @@ struct Piece {
     uv1: Vec<[f32; 2]>,
     indices: Vec<u32>,
     material: usize,
+    /// Its later shapes while the shutter of a traced picture is open.
+    #[cfg(feature = "atmosphere")]
+    moves: Vec<pentimento_renderer::Move>,
 }
 
 /// A material, with its textures as places in the list of the scene.
@@ -75,6 +78,9 @@ struct Picture {
 
 #[derive(Default)]
 struct Scene {
+    /// Seconds that a picture takes, for the blur of what moves.
+    #[cfg(feature = "atmosphere")]
+    shutter: f32,
     pieces: Vec<Piece>,
     looks: Vec<Look>,
     pictures: Vec<Picture>,

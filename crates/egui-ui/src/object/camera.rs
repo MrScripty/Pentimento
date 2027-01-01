@@ -12,6 +12,9 @@ use pentimento_frontend_core::{
 };
 use pentimento_ipc::{BounceChange, LookCommand, LookState, UiToBevy};
 
+/// Of film with 24 frames a second, as is usual.
+const HALF_A_FRAME: f32 = 1.0 / 48.0;
+
 pub(crate) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
     Section::new("Camera").show(ui, |ui| {
         let now = &look.view;
@@ -76,6 +79,23 @@ pub(crate) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
                 let range = Range::new(0.01, 200.0, 0.01).power(3.0);
                 let slider = Slider::new("Focus distance", focus, range).unit("m");
                 set(ui, next, slider);
+            }
+        }
+        let about = "What moves while the shutter is open is blurred in traced pictures";
+        if let Some(on) = check(ui, "Motion blur", now.shutter > 0.0, about) {
+            next.shutter = if on { HALF_A_FRAME } else { 0.0 };
+        }
+        if now.shutter > 0.0 {
+            let range = Range::new(0.1, 1000.0, 0.1).power(3.0);
+            let about = format!(
+                "How long the shutter stays open. This is 1/{:.0} of a second.",
+                now.shutter.recip()
+            );
+            let slider = Slider::new("Shutter", now.shutter * 1000.0, range)
+                .unit("ms")
+                .hint(&about);
+            if let Some(time) = slider.show(ui) {
+                next.shutter = time / 1000.0;
             }
         }
         if next != *now {

@@ -177,7 +177,7 @@ impl MaterialX {
     pub(super) fn hit(
         &self,
         object: &Geometry,
-        point: &SurfacePoint,
+        (point, moment): (&SurfacePoint, f32),
         normal: Vec3,
         entering: bool,
         working_space: ColorSpace,
@@ -188,6 +188,7 @@ impl MaterialX {
             point,
             normal,
             seconds: object.seconds,
+            moment,
             working_space,
             view,
         };
@@ -312,12 +313,32 @@ struct Sample<'a> {
     point: &'a SurfacePoint,
     normal: Vec3,
     seconds: f32,
+    /// See [`Hit::moment`].
+    moment: f32,
     working_space: ColorSpace,
     /// Towards the viewer.
     view: Vec3,
 }
 
 impl Sample<'_> {
+    /// The place of the object at the moment.
+    fn frame(&self) -> glam::Affine3A {
+        let Geometry {
+            world_from_local: first,
+            later_frames: later,
+            ..
+        } = self.object;
+        if later.is_empty() {
+            return *first;
+        }
+        let (step, part) = painting::step_of(self.moment, later.len());
+        let from = if step == 0 { first } else { &later[step - 1] };
+        glam::Affine3A {
+            matrix3: from.matrix3 * (1. - part) + later[step].matrix3 * part,
+            translation: from.translation * (1. - part) + later[step].translation * part,
+        }
+    }
+
     /// An even number that belongs to the place and the direction of view.
     fn chance(&self) -> f32 {
         let of = |v: Vec3, k: [u32; 3]| {
@@ -514,33 +535,27 @@ impl Op {
             Self::Color(v, src) => convert_color(v, src, working_space),
             Self::Uv => pair(sample?.object.surface.uv(sample?.point).unwrap_or_default()),
             Self::Position { world } => {
-                let Sample { object, point, .. } = *sample?;
+                let sample = sample?;
                 let p = if world {
-                    point.position
+                    sample.point.position
                 } else {
-                    object
-                        .world_from_local
-                        .inverse()
-                        .transform_point3(point.position)
+                    let back = sample.frame().inverse();
+                    back.transform_point3(sample.point.position)
                 };
                 p.extend(0.)
             }
             Self::Normal { world } => {
-                let Sample { object, normal, .. } = *sample?;
+                let sample = sample?;
                 let n = if world {
-                    normal
+                    sample.normal
                 } else {
-                    (object.world_from_local.matrix3.transpose() * normal).normalize_or_zero()
+                    (sample.frame().matrix3.transpose() * sample.normal).normalize_or_zero()
                 };
                 n.extend(0.)
             }
             Self::Transform(v, ref kind, to_world) => {
-                let Sample { object, .. } = *sample?;
-                let affine = if to_world {
-                    object.world_from_local
-                } else {
-                    object.world_from_local.inverse()
-                };
+                let frame = sample?.frame();
+                let affine = if to_world { frame } else { frame.inverse() };
                 let input = r[v].truncate();
                 let result = match kind {
                     TransformKind::Point => affine.transform_point3(input),
@@ -556,11 +571,12 @@ impl Op {
                     object,
                     point,
                     normal,
+                    moment,
                     ..
                 } = *sample?;
                 let n = graph::filters::decode_normal(r[v], r[scale]);
                 object
-                    .mapped_normal(point.face, normal, n, false)
+                    .mapped_normal(point.face, normal, n, false, moment)
                     .unwrap_or(normal)
                     .extend(0.)
             }
@@ -569,18 +585,17 @@ impl Op {
                     object,
                     point,
                     normal,
+                    moment,
                     ..
                 } = *sample?;
                 let axis = if bitangent { Vec3::Y } else { Vec3::X };
                 let tangent = object
-                    .mapped_normal(point.face, normal, axis, false)
+                    .mapped_normal(point.face, normal, axis, false, moment)
                     .unwrap_or(Vec3::ZERO);
                 let vector = if world {
                     tangent
                 } else {
-                    object
-                        .world_from_local
-                        .inverse()
+                    (sample?.frame().inverse())
                         .transform_vector3(tangent)
                         .normalize_or_zero()
                 };
@@ -611,7 +626,8 @@ impl Op {
             Self::View => sample?.view.extend(0.),
             Self::Grain => {
                 let sample = sample?;
-                let along = sample.object.grain(sample.point.face, sample.normal, 0.);
+                let along =
+                    (sample.object).grain(sample.point.face, sample.normal, 0., sample.moment);
                 along.extend(0.)
             }
             Self::Time => Vec4::splat(sample?.seconds),
@@ -881,6 +897,7 @@ impl Program {
                 }),
             offset_normal: Vec3::ZERO,
             light_cosine: 0.,
+            moment: sample.moment,
             unlit: s.unlit,
             position: sample.point.position,
             normal: if entering { normal } else { -normal },

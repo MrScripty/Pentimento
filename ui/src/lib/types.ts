@@ -361,6 +361,8 @@ export interface ViewSettings {
     /** Null keeps what the camera turns around in focus. */
     focus: number | null;
     aperture: number;
+    /** Seconds that the shutter stays open in traced pictures, zero if absent. */
+    shutter?: number;
 }
 export interface ObjectMaterial {
     color: Rgb;
@@ -996,6 +998,8 @@ export interface SequenceClips {
     }>;
 }
 export interface SequenceRequest {
+    /** What the camera does. It stays if absent. */
+    camera?: { Turn: { degrees: number } } | { To: { camera: number } };
     additional?: Array<{ id: string; clip: string }>;
     expected_generation: string;
     object: string;

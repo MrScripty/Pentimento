@@ -55,7 +55,7 @@ pub use shot::native::GpuProgressive;
 pub use shot::native::{
     Frame, Job, OutputFormat, Pass, Progress, Progressive, RenderDevice, RenderReport, Renderer,
 };
-pub use shot::{Crop, OfflineRender, View};
+pub use shot::{Crop, OfflineRender, Stance, View};
 mod sampling;
 use sampling::Random;
 pub use sampling::Sampler;
@@ -113,16 +113,23 @@ struct Geometry {
     materialx: Option<MaterialX>,
     #[cfg(not(target_arch = "wasm32"))]
     world_from_local: glam::Affine3A,
+    /// The same at later moments while the shutter is open.
+    #[cfg(not(target_arch = "wasm32"))]
+    later_frames: Vec<glam::Affine3A>,
     #[cfg(not(target_arch = "wasm32"))]
     seconds: f32,
     surface: painting::RayMesh,
     normals: Vec<Vec3>,
+    /// For each of the later places of the surface.
+    later_normals: Vec<Vec<Vec3>>,
     colors: Vec<[f32; 4]>,
     material: usize,
 }
 
 #[derive(Clone)]
 struct Hit {
+    /// When it was hit, from zero as the shutter opens to one.
+    moment: f32,
     diffuse_bsdf: Option<bsdf::Diffuse>,
     object: u32,
     sheet: (f32, Vec3),
@@ -164,6 +171,36 @@ struct Hit {
     dispersion: f32,
 }
 
+/// Vertices and normals of a mesh in the world.
+fn placed(
+    transform: glam::Affine3A,
+    shape: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    faces: &[[u32; 3]],
+) -> (Vec<Vec3>, Vec<Vec3>) {
+    let normal_matrix = transform.matrix3.inverse().transpose();
+    let positions: Vec<_> = shape
+        .iter()
+        .map(|p| transform.transform_point3(Vec3::from(*p)))
+        .collect();
+    let turned = |n: Vec3| (normal_matrix * n).normalize_or_zero();
+    if !normals.is_empty() {
+        let normals = normals.iter().map(|n| turned(Vec3::from(*n)));
+        return (positions, normals.collect());
+    }
+    let mut sums = vec![Vec3::ZERO; positions.len()];
+    for &face in faces {
+        // Generate in local space so mirrored transforms preserve
+        // the same inside/outside convention as supplied normals.
+        let [a, b, c] = face.map(|v| Vec3::from(shape[v as usize]));
+        let n = (b - a).cross(c - a);
+        for i in face {
+            sums[i as usize] += n;
+        }
+    }
+    (positions, sums.into_iter().map(turned).collect())
+}
+
 struct Studio {
     #[cfg(not(target_arch = "wasm32"))]
     volumes: volume::Volumes,
@@ -203,35 +240,21 @@ impl Studio {
         let mut objects = Vec::with_capacity(scene.meshes.len());
         for piece in scene.meshes {
             let transform = piece.transform;
-            let normal_matrix = transform.matrix3.inverse().transpose();
-            let positions: Vec<_> = piece
-                .positions
-                .iter()
-                .map(|p| transform.transform_point3(Vec3::from(*p)))
-                .collect();
             let faces = piece.indices.as_chunks::<3>().0.to_vec();
-            let normals = if piece.normals.is_empty() {
-                let mut sums = vec![Vec3::ZERO; positions.len()];
-                for &face in &faces {
-                    // Generate in local space so mirrored transforms preserve
-                    // the same inside/outside convention as supplied normals.
-                    let [a, b, c] = face.map(|v| Vec3::from(piece.positions[v as usize]));
-                    let n = (b - a).cross(c - a);
-                    for i in face {
-                        sums[i as usize] += n;
-                    }
-                }
-                sums.into_iter()
-                    .map(|n| (normal_matrix * n).normalize_or_zero())
-                    .collect()
-            } else {
-                piece
-                    .normals
-                    .iter()
-                    .map(|n| (normal_matrix * Vec3::from(*n)).normalize_or_zero())
-                    .collect()
-            };
-            let surface = painting::RayMesh::new(positions, faces, piece.uvs)
+            let (positions, normals) = placed(transform, &piece.positions, &piece.normals, &faces);
+            let mut later = Vec::with_capacity(piece.moves.len());
+            let mut later_normals = Vec::with_capacity(piece.moves.len());
+            for step in &piece.moves {
+                let (shape, normals) = if step.positions.is_empty() {
+                    (&piece.positions, &piece.normals)
+                } else {
+                    (&step.positions, &step.normals)
+                };
+                let (positions, normals) = placed(step.transform, shape, normals, &faces);
+                later.push(positions);
+                later_normals.push(normals);
+            }
+            let surface = painting::RayMesh::moving(positions, later, faces, piece.uvs)
                 .map_err(|e| format!("Cannot trace {}: {e:?}", piece.name))?;
             objects.push(Geometry {
                 index: objects.len() as u32,
@@ -244,9 +267,12 @@ impl Studio {
                 #[cfg(not(target_arch = "wasm32"))]
                 world_from_local: transform,
                 #[cfg(not(target_arch = "wasm32"))]
+                later_frames: piece.moves.iter().map(|step| step.transform).collect(),
+                #[cfg(not(target_arch = "wasm32"))]
                 seconds: 0.,
                 surface,
                 normals,
+                later_normals,
                 colors: piece.colors,
                 material: piece.material,
             });
@@ -275,6 +301,11 @@ impl Studio {
         self.emitters = emitter::Emitters::new(self)?;
         self.environment = environment::EnvironmentSampler::new(self.lights.as_ref());
         Ok(())
+    }
+
+    /// Whether anything moves while the shutter is open.
+    fn moves(&self) -> bool {
+        self.objects.iter().any(|o| !o.surface.later().is_empty())
     }
 
     fn sky(&self, dir: Vec3, primary: bool, jitter: Vec2) -> Vec3 {
@@ -330,6 +361,8 @@ struct LightPath {
     before: f32,
     entry: Option<below::Entry>,
     reflection_pdf: f32,
+    /// See [Hit::moment].
+    moment: f32,
     origin: Vec3,
     dir: Vec3,
     random: Random,
@@ -350,6 +383,7 @@ impl LightPath {
             #[cfg(not(target_arch = "wasm32"))]
             recording: None,
             reflection_pdf: 0.,
+            moment: 0.,
             depth: 0,
             throughput: Vec3::ONE,
             radiance: Vec3::ZERO,

@@ -35,8 +35,11 @@ pub(super) struct Triangle {
     b: [f32; 3],
     face: u32,
     c: [f32; 3],
-    solid: u32,
+    kind: u32,
 }
+
+const SOLID: u32 = 1;
+const MOVING: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -49,6 +52,7 @@ pub(super) struct Object {
     root: u32,
     root_count: u32,
     graph: u32,
+    motion: u32,
 }
 
 #[repr(C)]
@@ -228,9 +232,11 @@ impl Tree {
             Some(graph) => graph.solid(),
             None => is_solid(material, &object.colors, &studio.textures),
         };
+        let moves = !object.surface.later().is_empty();
+        let kind = if solid { SOLID } else { 0 } | if moves { MOVING } else { 0 };
         let first = self.triangles.len();
         let tree: &RayIndex = object.surface.index();
-        let root = self.mesh(&mut tree.preorder(), &object.surface, index, solid);
+        let root = self.mesh(&mut tree.preorder(), &object.surface, index, kind);
         self.spans[index as usize] = first..self.triangles.len();
         let packed = &mut self.objects[index as usize];
         (packed.root, packed.root_count) = (root.first, root.count);
@@ -243,13 +249,13 @@ impl Tree {
         walk: &mut impl Iterator<Item = (Vec3, Vec3, &'a [u32])>,
         surface: &painting::RayMesh,
         object: u32,
-        solid: bool,
+        kind: u32,
     ) -> Child {
         let (low, high, faces) = walk.next().expect("branches have two children");
         if faces.is_empty() {
             let at = self.place();
-            let a = self.mesh(walk, surface, object, solid);
-            let b = self.mesh(walk, surface, object, solid);
+            let a = self.mesh(walk, surface, object, kind);
+            let b = self.mesh(walk, surface, object, kind);
             return self.join(at, a, b);
         }
         let first = self.triangles.len() as u32;
@@ -261,7 +267,7 @@ impl Tree {
                 c,
                 object,
                 face,
-                solid: solid.into(),
+                kind,
             }
         }));
         Child {
@@ -409,7 +415,13 @@ pub(super) fn attributes(
         let vertices = o.normals.len();
         let uvs = usize::from(o.surface.face_uvs(0).is_some());
         let graph = o.materialx.as_ref().map_or(0, |_| GRAPH_WORDS);
-        3 * o.surface.face_count() + vertices * (1 + 2 * uvs) + 4 * o.colors.len() + graph
+        let steps = o.surface.later().len();
+        let motion = if steps == 0 {
+            0
+        } else {
+            2 + 12 * (steps + 1) + 4 * steps * vertices
+        };
+        3 * o.surface.face_count() + vertices * (1 + 2 * uvs) + 4 * o.colors.len() + graph + motion
     });
     let words = words.sum::<usize>() + fog.len();
     if words >= NONE as usize {
@@ -441,6 +453,16 @@ pub(super) fn attributes(
             let frames = [world, world.inverse()].map(|m| m.to_cols_array());
             out.extend([*number, from.seconds.to_bits()]);
             out.extend(frames.as_flattened().iter().map(|v| v.to_bits()));
+        }
+        to.motion = NONE;
+        if !surface.later().is_empty() {
+            to.motion = out.len() as u32;
+            out.extend([surface.later().len() as u32, from.normals.len() as u32]);
+            let frames = std::iter::once(&from.world_from_local).chain(&from.later_frames);
+            out.extend(frames.flat_map(|m| m.to_cols_array()).map(f32::to_bits));
+            let places = surface.later().iter().flatten();
+            out.extend(places.flat_map(|p| p.to_array()).map(f32::to_bits));
+            out.extend(from.later_normals.iter().flatten().map(|n| pack_normal(*n)));
         }
     }
     out.extend_from_slice(fog);

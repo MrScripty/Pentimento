@@ -2,6 +2,7 @@ use super::*;
 
 fn surface() -> Hit {
     Hit {
+        moment: 0.,
         diffuse_bsdf: None,
         object: 0,
         sheet: (0., Vec3::ZERO),

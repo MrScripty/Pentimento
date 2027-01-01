@@ -1,5 +1,5 @@
 //! Move snapshot arrays into the headless renderer without copying their contents.
-use crate::export::{Choice, Picture, Scene, copy_entities};
+use crate::export::{Choice, Picture, Piece, Scene, copy_entities};
 use crate::look::illumination::{Illumination, Sample};
 use bevy::prelude::*;
 use pentimento_renderer as render;
@@ -42,6 +42,76 @@ fn texture(mut p: Picture) -> render::Texture {
     }
 }
 
+/// Movement between two moments is a straight line, so a turn needs more of them.
+const MOST_MOMENTS: usize = 9;
+/// How far the straight way may be from the true one, as a share of its length.
+const STRAY: f32 = 0.01;
+
+impl Piece {
+    /// Take the shapes that an animated object has while the shutter is open.
+    fn pass(&mut self, shutter: f32) -> Result<(), String> {
+        let Some(animation) = self.animation.as_ref().filter(|_| shutter > 0.) else {
+            return Ok(());
+        };
+        let Some(cursor) = &animation.cursor else {
+            return Ok(());
+        };
+        let at = |share: f32| crate::animation::Cursor {
+            seconds: (cursor.seconds + (share - 0.5) * shutter).max(0.),
+            ..cursor.clone()
+        };
+        let shape = |share| animation.rig.deform(&animation.bind, Some(&at(share)));
+        let mut shapes = vec![shape(0.)?, shape(1.)?];
+        loop {
+            let count = shapes.len();
+            let bytes = (shapes[0].len() * 24 * (count - 1)) as u64;
+            painting::memory::room_for(bytes).map_err(|e| e.to_string())?;
+            let (mut far, mut stray, mut between) = (0f32, 0f32, Vec::new());
+            for (i, pair) in shapes.windows(2).enumerate() {
+                let middle = shape((i as f32 + 0.5) / (count - 1) as f32)?;
+                let ends = pair[0].iter().zip(&pair[1]);
+                for ((a, b), m) in ends.zip(&middle) {
+                    let [a, b, m] = [a, b, m].map(|p| Vec3::from(*p));
+                    far = far.max(a.distance(b)).max(a.distance(m));
+                    stray = stray.max(m.distance((a + b) * 0.5));
+                }
+                between.push(middle);
+            }
+            if far == 0. {
+                return Ok(());
+            }
+            if stray <= STRAY * far || count >= MOST_MOMENTS {
+                break;
+            }
+            for (i, middle) in between.into_iter().enumerate() {
+                shapes.insert(2 * i + 1, middle);
+            }
+        }
+        let last = (shapes.len() - 1) as f32;
+        let mut normals = Vec::with_capacity(shapes.len());
+        for i in 0..shapes.len() {
+            match animation.normals_at(Some(&at(i as f32 / last)))? {
+                Some(own) if !self.normals.is_empty() => normals.push(own),
+                // Then the tracer makes them from the faces.
+                _ => break,
+            }
+        }
+        if normals.len() != shapes.len() {
+            normals = vec![Vec::new(); shapes.len()];
+        }
+        let transform = self.place.compute_affine();
+        let mut moments = shapes.into_iter().zip(normals);
+        (self.positions, self.normals) = moments.next().ok_or("A shape is missing")?;
+        let later = moments.map(|(positions, normals)| render::Move {
+            transform,
+            positions,
+            normals,
+        });
+        self.moves = later.collect();
+        Ok(())
+    }
+}
+
 pub(super) fn convert(
     #[allow(unused_mut)] mut scene: Scene,
     ids: Vec<Option<u64>>,
@@ -53,11 +123,15 @@ pub(super) fn convert(
     }
     let reserved: HashSet<_> = ids.iter().copied().flatten().collect();
     let mut anonymous = (0..=u64::MAX).rev().filter(|id| !reserved.contains(id));
+    for piece in &mut scene.pieces {
+        piece.pass(scene.shutter)?;
+    }
     let meshes = scene
         .pieces
         .into_iter()
         .enumerate()
         .map(|(i, p)| render::Mesh {
+            moves: p.moves,
             id: ids
                 .get(i)
                 .copied()
@@ -208,6 +282,71 @@ impl render::Lighting for Illumination {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bone that turns needs more moments than one that slides.
+    #[test]
+    fn animated_shapes_pass_while_the_shutter_is_open() {
+        let piece = |property: &str, width: usize, values: &[f32]| {
+            let rig = serde_json::json!({
+                "bones": [{"name": "Root"}],
+                "joints": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
+                "weights": [[1, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]],
+                "clips": [{"name": "Go", "tracks": [{
+                    "target": {"property": property, "bone": 0},
+                    "times": [0, 1],
+                    "values": values,
+                }]}],
+            });
+            assert_eq!(values.len(), 2 * width);
+            let positions = vec![[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+            Piece {
+                positions: positions.clone(),
+                normals: vec![[0., 0., 1.]; 3],
+                indices: vec![0, 1, 2],
+                animation: Some(crate::animation::Animation {
+                    rig: serde_json::from_value(rig).unwrap(),
+                    cursor: Some(crate::animation::Cursor {
+                        clip: "Go".into(),
+                        seconds: 0.5,
+                    }),
+                    bind: positions,
+                    normals: Some(vec![[0., 0., 1.]; 3]),
+                }),
+                ..default()
+            }
+        };
+        let mut slides = piece("translation", 3, &[0., 0., 0., 0., 8., 0.]);
+        slides.pass(0.).unwrap();
+        assert!(slides.moves.is_empty());
+        slides.pass(0.25).unwrap();
+        assert_eq!(slides.positions[0], [1., 3., 0.]);
+        assert_eq!(slides.moves.len(), 1);
+        assert_eq!(slides.moves[0].positions[0], [1., 5., 0.]);
+        assert_eq!(slides.moves[0].normals, [[0., 0., 1.]; 3]);
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let mut turns = piece("rotation", 4, &[0., 0., 0., 1., half, 0., 0., half]);
+        turns.pass(1.).unwrap();
+        assert!(
+            (2..MOST_MOMENTS).contains(&turns.moves.len()),
+            "{}",
+            turns.moves.len()
+        );
+        let normal = Vec3::from(turns.moves.last().unwrap().normals[0]);
+        assert!(normal.abs_diff_eq(Vec3::NEG_Y, 1e-4), "{normal}");
+        // Held at its end, nothing moves.
+        let mut rests = piece("translation", 3, &[0., 0., 0., 0., 8., 0.]);
+        rests
+            .animation
+            .as_mut()
+            .unwrap()
+            .cursor
+            .as_mut()
+            .unwrap()
+            .seconds = 3.;
+        rests.pass(0.25).unwrap();
+        assert!(rests.moves.is_empty());
+    }
+
     use crate::export::Piece;
 
     #[test]

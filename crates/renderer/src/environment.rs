@@ -102,7 +102,7 @@ impl Studio {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let incoming = |dir| {
-            let pass = self.mesh_visibility(origin, dir, f32::INFINITY);
+            let pass = self.mesh_visibility(origin, dir, f32::INFINITY, hit.moment);
             self.sky(dir, false, Vec2::ZERO) * pass * self.volume_pass(origin, dir, f32::INFINITY)
         };
         let (dir, density) = self.environment.sample(random);

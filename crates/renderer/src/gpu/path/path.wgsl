@@ -54,6 +54,14 @@ struct View {
     patience: f32,
     // And has at least this many.
     least: f32,
+    // The camera is elsewhere when the shutter closes.
+    travels: u32,
+    end_eye: vec3f,
+    end_scale: f32,
+    target_place: vec3f,
+    end_aperture: f32,
+    end_target: vec3f,
+    end_focus: f32,
 }
 
 struct Canvas {
@@ -190,7 +198,7 @@ fn arriving(link: Link) -> vec3f {
     for (var i = 0u; i < 1024u; i++) {
         let contact = intersect(ray, 0u, 0u, true);
         if contact.triangle == NONE { return amount; }
-        if triangles[contact.triangle].solid != 0u { return vec3f(0.0); }
+        if (triangles[contact.triangle].kind & SOLID) != 0u { return vec3f(0.0); }
         let hit = surface(contact, link.direction);
         if link.through_glass {
             let tint = select(vec3f(1.0), tint_of(hit), hit.entering);
@@ -320,7 +328,7 @@ fn emitter_link(hit: Hit, outward: vec3f, continues: bool) -> Link {
     }
     if pick.y >= bitcast<f32>(emitters[index].x) { index = emitters[index].y; }
     let triangle = emitters[index].z;
-    let tri = triangles[triangle];
+    let tri = triangle_at(triangle);
     let u = random_pair();
     let r = sqrt(u.x);
     let w = vec3f(1.0 - r, r * (1.0 - u.y), r * u.y);
@@ -487,16 +495,35 @@ fn begin_path(pixel: vec2u, sample: u32) {
     glass_count = 0u;
     left_first = false;
     wave = -1.0;
-    let at = (vec2f(pixel) + random_pair() + view.corner) * view.scale;
-    let aim = view.forward + view.right * at.x - view.up * at.y;
+    let place = vec2f(pixel) + random_pair() + view.corner;
+    var forward = view.forward;
+    var right = view.right;
+    var up = view.up;
+    var scale = view.scale;
+    var aperture = view.aperture;
+    var focus = view.focus;
     origin = view.eye;
+    if MOTION {
+        moment = random();
+        if view.travels != 0u {
+            origin = mix(view.eye, view.end_eye, moment);
+            scale = mix(scale, view.end_scale, moment);
+            aperture = mix(aperture, view.end_aperture, moment);
+            focus = mix(focus, view.end_focus, moment);
+            forward = normalize(mix(view.target_place, view.end_target, moment) - origin);
+            right = normalize(vec3f(-forward.z, 0.0, forward.x));
+            up = cross(right, forward);
+        }
+    }
+    let at = place * scale;
+    let aim = forward + right * at.x - up * at.y;
     direction = normalize(aim);
-    if view.aperture > 0.0 {
+    if aperture > 0.0 {
         let u = random_pair();
         let angle = TAU * u.x;
-        let lens = (view.right * cos(angle) + view.up * sin(angle)) * view.aperture * sqrt(u.y);
+        let lens = (right * cos(angle) + up * sin(angle)) * aperture * sqrt(u.y);
         origin += lens;
-        direction = normalize(aim * view.focus - lens);
+        direction = normalize(aim * focus - lens);
     }
     radiance = vec3f(0.0);
     weight = vec3f(1.0);

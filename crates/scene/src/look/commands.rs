@@ -388,7 +388,8 @@ pub(super) fn validate_view(view: &ViewSettings) -> Result<(), String> {
         && (5.0..=120.0).contains(&view.field_of_view)
         && (0.0..=1.0).contains(&view.bloom)
         && view.focus.is_none_or(|f| (0.01..=10_000.0).contains(&f))
-        && (0.1..=64.0).contains(&view.aperture);
+        && (0.1..=64.0).contains(&view.aperture)
+        && (0.0..=ViewSettings::LONGEST_SHUTTER).contains(&view.shutter);
     valid
         .then_some(())
         .ok_or("These camera values are not possible.".into())

@@ -324,6 +324,17 @@ fn the_camera_and_the_turntable_are_set() {
         asked(h.click("Pick focus")),
         LookCommand::PickFocus { active: true }
     ));
+    match asked(h.click("Motion blur")) {
+        LookCommand::SetView(view) => assert_eq!(view.shutter, 1.0 / 48.0),
+        other => panic!("{other:?}"),
+    }
+    let mut h = with(|look| look.view.shutter = 0.01);
+    match asked(h.number("Shutter", "40")) {
+        LookCommand::SetView(view) => assert!((view.shutter - 0.04).abs() < 1e-6),
+        other => panic!("{other:?}"),
+    }
+    // With fewer values of the lens the rest of the dock is in view.
+    let mut h = with(|_| {});
     h.unfold("Present");
     // The length of a turn is kept until the turntable starts.
     assert!(h.number("One turn takes", "30").is_empty());

@@ -140,6 +140,19 @@ pub struct ViewSettings {
     pub focus: Option<f32>,
     /// F-number. A lower one blurs more.
     pub aperture: f32,
+    /// Seconds that the shutter stays open in traced pictures. What moves meanwhile is
+    /// blurred. Zero stops all movement.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shutter: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl ViewSettings {
+    /// The longest that [`Self::shutter`] may be.
+    pub const LONGEST_SHUTTER: f32 = 10.0;
 }
 
 impl Default for ViewSettings {
@@ -152,6 +165,7 @@ impl Default for ViewSettings {
             depth_of_field: false,
             focus: None,
             aperture: 1.4,
+            shutter: 0.0,
         }
     }
 }

@@ -60,6 +60,8 @@ pub(super) fn prepare(world: &mut World, request: &BakeRequest) -> Result<Prepar
         ..Default::default()
     };
     let (coordinates, replace) = (request.coordinates, request.replace);
+    // Maps hold the light of one moment.
+    scene.still();
     let work: Work = Box::new(move |progress| {
         let mut renderer = scene.renderer()?;
         match coordinates {

@@ -66,8 +66,9 @@ struct Stale {
 /// The traced view while the page is open.
 struct Live {
     worker: Worker,
-    /// Whether the scene was copied without its ground, for a transparent background.
-    transparent: bool,
+    /// Whether the scene was copied without its ground, for a transparent background, and
+    /// for how long the shutter was open.
+    taken: (bool, f32),
     /// The scene must not be copied before.
     not_before: Instant,
     /// Whether [observe] has run since the page was opened. All that changed while it was
@@ -289,7 +290,7 @@ fn follow(world: &mut World, page: &mut RenderPage) {
             Ok(worker) => {
                 page.live = Some(Live {
                     worker,
-                    transparent: false,
+                    taken: (false, 0.0),
                     not_before: Instant::now(),
                     observed: false,
                     sent: None,
@@ -305,8 +306,9 @@ fn follow(world: &mut World, page: &mut RenderPage) {
         }
     }
     let Some(live) = &mut page.live else { return };
-    let transparent = world.resource::<SceneLook>().render.transparent;
-    if transparent != live.transparent {
+    let look = world.resource::<SceneLook>();
+    let taken = (look.render.transparent, look.view.shutter);
+    if taken != live.taken {
         page.stale.objects = true;
     }
     let stale = page.stale;
@@ -327,7 +329,7 @@ fn follow(world: &mut World, page: &mut RenderPage) {
                 }
                 live.worker.scene(scene);
                 page.stale = Stale::default();
-                live.transparent = transparent;
+                live.taken = taken;
                 live.not_before = Instant::now() + begun.elapsed() * COPYING;
             }
             Err(message) => {

@@ -284,6 +284,7 @@ impl Renderer {
             .then(|| self.working_space().transform_to(options.output_space));
         let variance_transform = output.filter(|_| options.passes);
         let mut passes = job.allocate_passes(options)?;
+        let moving = self.studio.moves();
         while job.first < job.pixels.len() {
             let count = MAX_RAYS.min(job.pixels.len() - job.first);
             let mut tile = vec![Pixel::default(); count];
@@ -295,7 +296,8 @@ impl Renderer {
                     .map(|(index, _)| Work {
                         index,
                         path: {
-                            let mut path = job.lens.path(&job.settings, job.first + index, sample);
+                            let mut path =
+                                (job.lens).path(&job.settings, job.first + index, sample, moving);
                             path.recording = capture.as_ref().map(|c| c.start());
                             path
                         },
@@ -436,7 +438,7 @@ impl Film {
     fn step(&self, studio: &Studio, rays: &mut [Work]) -> Result<(), String> {
         rays.par_iter_mut().try_for_each(|ray| {
             let path = &mut ray.path;
-            let hit = studio.visible(path.origin, path.dir, &mut path.random);
+            let hit = studio.visible(path.origin, path.dir, path.moment, &mut path.random);
             path.glass.check(hit.as_ref())?;
             let primary = path.depth == 0;
             if primary && let Some(hit) = &hit {

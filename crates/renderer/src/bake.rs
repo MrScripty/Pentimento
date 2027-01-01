@@ -512,10 +512,10 @@ impl Atlas<'_> {
             position: a * w.x + b * w.y + c * w.z,
         };
         let normal = object
-            .normal(&point)
+            .normal(&point, 0.)
             .ok_or("Invalid bake receiver normal")?;
         self.studio
-            .shade(object, point, -normal)
+            .shade(object, point, -normal, 0.)
             .ok_or_else(|| "Invalid receiver shading".into())
     }
 
@@ -537,7 +537,7 @@ impl Atlas<'_> {
                 continue;
             }
             let pass = if sample.shadows {
-                studio.transmission(origin, sample.direction, sample.distance)
+                studio.transmission(origin, sample.direction, sample.distance, 0.)
             } else {
                 studio.volume_pass(origin, sample.direction, sample.distance)
             };
@@ -567,7 +567,7 @@ impl Atlas<'_> {
         let mut path = LightPath::indirect(origin, dir, random);
         path.recording = scratch.take();
         let incoming = loop {
-            let hit = studio.visible(path.origin, path.dir, &mut path.random);
+            let hit = studio.visible(path.origin, path.dir, 0., &mut path.random);
             if self.settings.bounces == 0 {
                 let distance = hit
                     .as_ref()

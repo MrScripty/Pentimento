@@ -56,7 +56,7 @@ impl ProbeScene {
         };
         let mut path = LightPath::new(origin, dir, Random::seeded(Random::mix(seed)));
         loop {
-            let hit = self.0.visible(path.origin, path.dir, &mut path.random);
+            let hit = self.0.visible(path.origin, path.dir, 0., &mut path.random);
             path.glass.check(hit.as_ref())?;
             if !path.bounce(&self.0, &settings, hit.as_ref()) {
                 return Ok(path.result());
@@ -66,7 +66,7 @@ impl ProbeScene {
 
     pub fn sample(&self, at: Vec3, direction: Vec3, random: &mut ProbeRandom) -> ProbeSample {
         let studio = &self.0;
-        if let Some(hit) = studio.visible(at, direction, &mut random.0) {
+        if let Some(hit) = studio.visible(at, direction, 0., &mut random.0) {
             if !hit.entering && !hit.two_sided && hit.glass < 0.5 {
                 ProbeSample::BackFace
             } else {
@@ -110,7 +110,7 @@ impl Studio {
                 continue;
             }
             let visible = if sample.shadows {
-                self.transmission(origin, sample.direction, sample.distance)
+                self.transmission(origin, sample.direction, sample.distance, 0.)
             } else {
                 Vec3::ONE
             };

@@ -236,6 +236,8 @@ Use the following edit fields with the corresponding `op`.
 - `view`, `sky` and `medium` take `settings` from the corresponding
   `lighting.view`, `sky` and `lighting.medium` inspection fields. A null
   medium clears fog or water. Exposure is EV100 and aperture is an f-number.
+  `shutter` holds the seconds that it stays open, up to 10. Path-traced pictures
+  then blur what a posed clip moves during that time.
 - `ambient_occlusion` takes preview `settings` with `enabled`, `quality_level`
   from 0 to 3 and `constant_object_thickness` from 0.0625 to 4 metres.
 - `bounce` takes `settings` like the `bounce` inspection field. The default

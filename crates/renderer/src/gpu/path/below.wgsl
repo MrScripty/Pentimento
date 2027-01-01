@@ -62,7 +62,7 @@ fn entry_of(hit: Hit) -> Entry {
         if ray.limit <= 0.0 { break; }
     }
     if chosen.triangle == NONE { return out; }
-    let tri = triangles[chosen.triangle];
+    let tri = triangle_at(chosen.triangle);
     let across = cross(tri.b - tri.a, tri.c - tri.a);
     let area = length(across);
     if area == 0.0 { return out; }

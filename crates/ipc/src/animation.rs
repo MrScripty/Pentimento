@@ -333,14 +333,27 @@ pub struct SequenceClips {
     pub others: Vec<AnimatedObject>,
 }
 
+/// What the camera does during a sequence. It begins where it is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum CameraMove {
+    /// Go around its target. A whole turn ends one frame before it would repeat the first.
+    Turn { degrees: f32 },
+    /// Go to a camera of the project, slowly at both ends.
+    To { camera: u32 },
+}
+
 /// Native timeline export. Consent to replace a numbered file always comes
 /// from a separate decision covering the actual destinations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SequenceRequest {
     pub expected_generation: String,
+    /// Empty if only the camera moves, as is the clip.
     pub object: String,
     pub clip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraMove>,
     /// Visible objects to play alongside the selected clip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional: Vec<ClipPlayback>,

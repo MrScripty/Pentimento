@@ -63,6 +63,13 @@ pub(super) fn Camera(
                         on_change:move |v| edit(&|view| view.focus = Some(v)) }
                 }
             }
+            Check { label:"Motion blur", value:value.shutter > 0.,
+                hint:"What moves while the shutter is open is blurred in traced pictures",
+                change:move |v| edit(&|view| view.shutter = if v { 1. / 48. } else { 0. }) }
+            if value.shutter > 0. {
+                Slider { label:"Shutter", unit:"ms", value:value.shutter * 1000., min:0.1, max:1000., step:0.1, power:3.,
+                    on_change:move |v: f32| edit(&|view| view.shutter = v / 1000.) }
+            }
             Check { label:"Shade corners", value:shade.enabled, change:move |v| corners(&|ao| ao.enabled = v) }
             if shade.enabled {
                 Menu { label:"Quality", compact:true, names:SHADE_QUALITIES.map(str::to_owned).to_vec(),

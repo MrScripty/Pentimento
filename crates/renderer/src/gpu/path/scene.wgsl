@@ -17,9 +17,14 @@ struct Triangle {
     b: vec3f,
     face: u32,
     c: vec3f,
-    // Nothing can shine through.
-    solid: u32,
+    // See the constants.
+    kind: u32,
 }
+
+// Nothing can shine through.
+const SOLID = 1u;
+// The corners are those at moment zero.
+const MOVING = 2u;
 
 // Places in the array of attributes, or NONE.
 struct Object {
@@ -32,6 +37,8 @@ struct Object {
     root_count: u32,
     // Its graph with what that needs of the object.
     graph: u32,
+    // Its later places, see triangle_at.
+    motion: u32,
 }
 
 struct Look {
@@ -127,6 +134,64 @@ const REPEATS = 2u;
 // A picture of a graph in the colors of Rec. 709.
 const REC709 = 4u;
 
+// Something moves while the shutter is open. Each path has one moment, from zero to one.
+override MOTION: bool = false;
+var<private> moment: f32;
+
+// Which two places of an object a moment lies between, and how far it is from the first.
+struct Step {
+    before: u32,
+    count: u32,
+    vertices: u32,
+    part: f32,
+}
+
+// An object that moves begins with the number of its later places and that of its vertices.
+// Then come its frames, the first one included, and the vertices and normals of the later
+// places, one place after the other.
+const FRAMES = 2u;
+
+fn step_at(motion: u32) -> Step {
+    let count = attributes[motion];
+    let place = moment * f32(count);
+    let before = min(u32(place), count - 1u);
+    return Step(before, count, attributes[motion + 1u], place - f32(before));
+}
+
+fn later_place(motion: u32, step: Step, later: u32, vertex: u32) -> vec3f {
+    let at = motion + FRAMES + 12u * (step.count + 1u) + 3u * (later * step.vertices + vertex);
+    return bitcast<vec3f>(vec3u(attributes[at], attributes[at + 1u], attributes[at + 2u]));
+}
+
+// A triangle where it is at the moment.
+fn triangle_at(index: u32) -> Triangle {
+    var tri = triangles[index];
+    if !MOTION || (tri.kind & MOVING) == 0u { return tri; }
+    let object = objects[tri.object];
+    let corners = corners_of(object, tri.face);
+    let step = step_at(object.motion);
+    var places = array(tri.a, tri.b, tri.c);
+    for (var i = 0u; i < 3u; i++) {
+        var start = places[i];
+        if step.before > 0u { start = later_place(object.motion, step, step.before - 1u, corners[i]); }
+        places[i] = start + (later_place(object.motion, step, step.before, corners[i]) - start) * step.part;
+    }
+    tri.a = places[0];
+    tri.b = places[1];
+    tri.c = places[2];
+    return tri;
+}
+
+fn normal_at(object: Object, vertex: u32) -> vec3f {
+    let first = unpack_normal(attributes[object.normals + vertex]);
+    if !MOTION || object.motion == NONE { return first; }
+    let step = step_at(object.motion);
+    let normals = object.motion + FRAMES + 12u * (step.count + 1u) + 3u * step.count * step.vertices + vertex;
+    var start = first;
+    if step.before > 0u { start = unpack_normal(attributes[normals + (step.before - 1u) * step.vertices]); }
+    return mix(start, unpack_normal(attributes[normals + step.before * step.vertices]), step.part);
+}
+
 fn enters(low: vec3f, high: vec3f, ray: Ray, inverse: vec3f, limit: f32) -> f32 {
     // A ray parallel to a slab either never enters it or remains inside.
     let parallel = ray.direction == vec3f(0.0);
@@ -180,9 +245,14 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
             let first = next & PLACE;
             var ends = false;
             for (var i = first; i < first + count; i++) {
-                let a = project(triangles[i].a - ray.origin, axis, shear);
-                let b = project(triangles[i].b - ray.origin, axis, shear);
-                let c = project(triangles[i].c - ray.origin, axis, shear);
+                var places = array(triangles[i].a, triangles[i].b, triangles[i].c);
+                if MOTION && (triangles[i].kind & MOVING) != 0u {
+                    let now = triangle_at(i);
+                    places = array(now.a, now.b, now.c);
+                }
+                let a = project(places[0] - ray.origin, axis, shear);
+                let b = project(places[1] - ray.origin, axis, shear);
+                let c = project(places[2] - ray.origin, axis, shear);
                 let areas = vec3f(edge(b, c), edge(c, a), edge(a, b));
                 let total = areas.x + areas.y + areas.z;
                 if total == 0.0 { continue; }
@@ -193,7 +263,7 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
                     nearest = t;
                     hit.triangle = i;
                     hit.weights = weights;
-                    if any_solid && triangles[i].solid != 0u { ends = true; break; }
+                    if any_solid && (triangles[i].kind & SOLID) != 0u { ends = true; break; }
                 }
             }
             if ends { break; }
@@ -222,7 +292,7 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
         if bitcast<f32>(stack[height].y) > nearest { next = NONE; }
     }
     if hit.triangle != NONE {
-        let tri = triangles[hit.triangle];
+        let tri = triangle_at(hit.triangle);
         let w = clamp(hit.weights, vec3f(0.0), vec3f(1.0));
         hit.weights = w;
         hit.position = tri.a * w.x + tri.b * w.y + tri.c * w.z;
@@ -366,9 +436,9 @@ struct Hit {
 
 // The interpolated normal of the object, or that of the face.
 fn authored_normal(object: Object, corners: vec3u, w: vec3f, face: vec3f) -> vec3f {
-    let n = w.x * unpack_normal(attributes[object.normals + corners.x])
-        + w.y * unpack_normal(attributes[object.normals + corners.y])
-        + w.z * unpack_normal(attributes[object.normals + corners.z]);
+    let n = w.x * normal_at(object, corners.x)
+        + w.y * normal_at(object, corners.y)
+        + w.z * normal_at(object, corners.z);
     let square = dot(n, n);
     if square > 1e-24 { return n / sqrt(square); }
     return face;
@@ -385,7 +455,7 @@ fn uv_of(object: Object, vertex: u32) -> vec2f {
 }
 
 fn surface(contact: Contact, direction: vec3f) -> Hit {
-    let tri = triangles[contact.triangle];
+    let tri = triangle_at(contact.triangle);
     let object = objects[tri.object];
     let look = looks[object.look];
     let flags = look.maps[2].z;
@@ -396,6 +466,12 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     var plane = across / max(face_length, 1e-37);
     let authored = authored_normal(object, corners, w, plane);
     if face_length == 0.0 { plane = authored; }
+    var growth = 1.0;
+    if MOTION && (tri.kind & MOVING) != 0u {
+        // Lights are chosen by their areas as the shutter opens.
+        let first = triangles[contact.triangle];
+        growth = face_length / max(length(cross(first.b - first.a, first.c - first.a)), 1e-37);
+    }
 
     var hit: Hit;
     hit.found = true;
@@ -410,7 +486,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
         if !entering { hit.normal = -hit.normal; }
         if dot(hit.normal, direction) > 0.0 { hit.normal = select(-authored, authored, entering); }
         hit.emission *= view.unit;
-        return settle(hit, tri, w, direction, plane, authored);
+        return settle(hit, tri, w, direction, plane, authored, growth);
     }
 
     let textured = object.uvs != NONE;
@@ -547,15 +623,15 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
             * (view.exposure_unit * (1.0 - weight) + weight)
             + base.xyz * (4.0 * finish.z * view.exposure_unit);
     }
-    return settle(hit, tri, w, direction, plane, authored);
+    return settle(hit, tri, w, direction, plane, authored, growth);
 }
 
 // Which side was hit, and how far the next ray has to start from the face.
-fn settle(found: Hit, tri: Triangle, w: vec3f, direction: vec3f, plane: vec3f, authored: vec3f) -> Hit {
+fn settle(found: Hit, tri: Triangle, w: vec3f, direction: vec3f, plane: vec3f, authored: vec3f, growth: f32) -> Hit {
     var hit = found;
     let facing = dot(plane, direction);
     let toward = select(plane, -plane, facing > 0.0);
-    hit.light_cosine = abs(facing);
+    hit.light_cosine = abs(facing) * growth;
     // Project the rounding error of the reconstruction onto the face normal.
     let scale = abs(tri.a) * w.x + abs(tri.b) * w.y + abs(tri.c) * w.z;
     hit.offset = toward * max(4.768371582e-7 * dot(abs(toward), scale), 1e-7);

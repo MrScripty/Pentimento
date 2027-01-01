@@ -27,6 +27,7 @@ fn lens(view: Option<&ViewSettings>) -> render::View {
         bloom: view.bloom,
         sampler: render::Sampler::Independent,
         crop: None,
+        end: None,
     }
 }
 
@@ -120,9 +121,30 @@ pub(crate) struct Snapshot {
     light: Lighting,
     settings: RenderSettings,
     view: Option<ViewSettings>,
+    /// Where the camera is when the shutter closes, if it moves.
+    pub(crate) end: Option<render::Stance>,
 }
 
 impl Snapshot {
+    fn lens(&self) -> render::View {
+        render::View {
+            end: self.end,
+            ..lens(self.view.as_ref())
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn job_view(&self) -> ([f32; 3], [f32; 3]) {
+        (self.settings.eye, self.settings.target)
+    }
+
+    /// Without the blur of what moves.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn still(&mut self) {
+        self.scene.shutter = 0.;
+        self.end = None;
+    }
+
     pub(crate) fn project(world: &mut World) -> Result<Self, String> {
         let profile = world
             .get_resource::<SceneLook>()
@@ -176,7 +198,8 @@ impl Snapshot {
         #[cfg(not(target_arch = "wasm32"))]
         let entities = objects.clone();
         let since = web_time::Instant::now();
-        let scene = input::capture(world, choice, objects)?;
+        let mut scene = input::capture(world, choice, objects)?;
+        scene.shutter = view.as_ref().map_or(0., |view| view.shutter);
         debug!("Copied the scene in {:?}", since.elapsed());
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -188,17 +211,19 @@ impl Snapshot {
             light: Lighting::capture(world)?,
             settings,
             view,
+            end: None,
         })
     }
 
     pub(crate) fn start(self) -> Result<OfflineRender, String> {
+        let view = self.lens();
         let lights = self.light.prepare(&self.settings, self.view.is_some());
         let scene = input::convert(self.scene, self.object_ids)?;
         render::OfflineRender::with_space(
             scene,
             lights,
             self.settings,
-            lens(self.view.as_ref()),
+            view,
             render::ColorSpace::AcesCg,
         )
         .map(OfflineRender)
@@ -320,7 +345,7 @@ impl Snapshot {
     fn job(&self, device: RenderDevice) -> render::Job {
         render::Job {
             settings: self.settings.clone(),
-            view: lens(self.view.as_ref()),
+            view: self.lens(),
             device,
             ..Default::default()
         }
@@ -531,7 +556,7 @@ impl RenderOptions {
         profile.validate()?;
         let snapshot = Snapshot::with_profile_at(&mut world, profile, self.seconds)?;
         drop(world);
-        let mut view = lens(snapshot.view.as_ref());
+        let mut view = snapshot.lens();
         if let Some(tone) = self.tone {
             view.tone = Some(tone);
         }

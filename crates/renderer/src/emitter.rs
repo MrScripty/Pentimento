@@ -118,7 +118,7 @@ impl Studio {
             return (Vec3::ZERO, Vec3::ZERO);
         };
         let object = &self.objects[light.object as usize];
-        let [a, b, c] = object.surface.face_positions(light.face);
+        let [a, b, c] = object.surface.face_positions_at(light.face, hit.moment);
         let u = random.pair();
         let r = u.x.sqrt();
         let w = Vec3::new(1. - r, r * (1. - u.y), r * u.y);
@@ -136,7 +136,7 @@ impl Studio {
             position,
             barycentric: w,
         };
-        let Some(source) = self.shade(object, point, dir) else {
+        let Some(source) = self.shade(object, point, dir, hit.moment) else {
             return (Vec3::ZERO, Vec3::ZERO);
         };
         if source.emission == Vec3::ZERO || source.opacity <= 0. {
@@ -154,7 +154,7 @@ impl Studio {
             return (Vec3::ZERO, Vec3::ZERO);
         };
         let end = segment.length() * (1. - 4. * f32::EPSILON);
-        let coverage = source.opacity * self.mesh_visibility(origin, shadow, end);
+        let coverage = source.opacity * self.mesh_visibility(origin, shadow, end, hit.moment);
         if coverage <= 0. {
             return (Vec3::ZERO, Vec3::ZERO);
         }
@@ -172,10 +172,16 @@ impl Studio {
 
     // Alpha cutouts do not consume a bounce. A refractive interface does,
     // so only the continuation strategy can carry light through glass.
-    pub(super) fn mesh_visibility(&self, mut origin: Vec3, dir: Vec3, mut distance: f32) -> f32 {
+    pub(super) fn mesh_visibility(
+        &self,
+        mut origin: Vec3,
+        dir: Vec3,
+        mut distance: f32,
+        moment: f32,
+    ) -> f32 {
         let mut pass = 1.;
         while distance > 0. {
-            let Some(hit) = self.hit(origin, dir, distance) else {
+            let Some(hit) = self.hit(origin, dir, distance, moment) else {
                 break;
             };
             pass *= 1. - hit.opacity;
@@ -247,7 +253,7 @@ mod tests {
         studio.materials[0].unlit = true;
         studio.materials[0].base_color = [0.25, 0.5, 1., 1.];
         assert_eq!(Emitters::new(&studio).unwrap().faces.len(), 4);
-        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
+        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5, 0.).unwrap();
         assert!(hit.unlit);
         assert_eq!(
             hit.emission,
@@ -270,7 +276,7 @@ mod tests {
         studio.objects[0].materialx = Some(super::super::MaterialX::parse(xml, None).unwrap());
         for sign in [-1., 1.] {
             let dir = Vec3::new(1., 0., -1.).normalize() * sign;
-            let hit = studio.hit(Vec3::Z * (0.1 * sign), dir, 0.5).unwrap();
+            let hit = studio.hit(Vec3::Z * (0.1 * sign), dir, 0.5, 0.).unwrap();
             assert_eq!(hit.normal, Vec3::Z * sign);
         }
     }
@@ -278,7 +284,7 @@ mod tests {
     #[test]
     fn explicit_and_combined_sampling_each_recover_the_same_square_light_once() {
         let studio = studio(None);
-        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
+        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5, 0.).unwrap();
         // An independent midpoint rule over a 2x2 square one metre away.
         // For GGX with alpha = 1 the unreturned fraction at cosine z is
         // z ln(1 + 1/z). Integrating against 2z gives the mean below.
@@ -309,7 +315,7 @@ mod tests {
                     .0;
                 if continues
                     && let Some((dir, weight)) = hit.scatter(Vec3::Z, &mut random)
-                    && let Some(light) = studio.visible(origin, dir, &mut random)
+                    && let Some(light) = studio.visible(origin, dir, 0., &mut random)
                 {
                     let density = hit.reflection_pdf(Vec3::Z, dir);
                     total += weight * studio.mesh_emission(&light, origin, density);
@@ -327,7 +333,7 @@ mod tests {
     fn mesh_light_uses_alpha_coverage_and_opaque_occlusion() {
         let sample = |alpha| {
             let studio = studio(alpha);
-            let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
+            let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5, 0.).unwrap();
             studio
                 .mesh_light(
                     &hit,

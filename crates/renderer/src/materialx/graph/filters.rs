@@ -188,7 +188,7 @@ pub(in crate::materialx) fn height(
         return neutral;
     }
     let point = sample.point;
-    let [a, b, c] = sample.object.surface.face_positions(point.face);
+    let [a, b, c] = (sample.object.surface).face_positions_at(point.face, sample.moment);
     let mut registers = [Vec4::ZERO; MAX_REGISTERS];
     let mut derivative = |axis: Vec2| {
         let at = |distance: f32, registers: &mut [Vec4]| {
@@ -198,7 +198,7 @@ pub(in crate::materialx) fn height(
                 position: point.position + (b - a) * d.x + (c - a) * d.y,
                 barycentric: point.barycentric + Vec3::new(-d.x - d.y, d.x, d.y),
             };
-            let normal = sample.object.normal(&p).unwrap_or(sample.normal);
+            let normal = (sample.object.normal(&p, sample.moment)).unwrap_or(sample.normal);
             let nearby = Sample {
                 point: &p,
                 normal,

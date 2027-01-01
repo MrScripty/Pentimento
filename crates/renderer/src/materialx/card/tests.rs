@@ -427,10 +427,11 @@ fn every_value_of_a_graph_is_the_same_on_the_card() {
                     let sample = Sample {
                         object,
                         point: &point,
-                        normal: object.normal(&point).unwrap(),
+                        normal: object.normal(&point, 0.).unwrap(),
                         seconds: object.seconds,
+                        moment: 0.,
                         working_space: space,
-                        view: object.normal(&point).unwrap(),
+                        view: object.normal(&point, 0.).unwrap(),
                     };
                     let mut registers = vec![Vec4::ZERO; code.len()];
                     Program::evaluate(code, &sample, &mut registers);

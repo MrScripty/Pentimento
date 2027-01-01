@@ -374,7 +374,7 @@ struct Site {
 }
 
 fn site_of(triangle: u32, weights: vec3f, position: vec3f) -> Site {
-    let tri = triangles[triangle];
+    let tri = triangle_at(triangle);
     let object = objects[tri.object];
     let corners = corners_of(object, tri.face);
     var p: Site;
@@ -415,7 +415,7 @@ fn chance_of(p: Site) -> f32 {
 
 // Moved by these shares of the two edges.
 fn beside_site(p: Site, by: vec2f) -> Site {
-    let tri = triangles[p.triangle];
+    let tri = triangle_at(p.triangle);
     let place = p.position + (tri.b - tri.a) * by.x + (tri.c - tri.a) * by.y;
     return site_of(p.triangle, p.weights + vec3f(-by.x - by.y, by.x, by.y), place);
 }
@@ -427,6 +427,21 @@ fn seconds_of(p: Site) -> f32 {
 }
 
 fn frame_of(p: Site, to_world: bool) -> mat4x3f {
+    let motion = objects[p.object].motion;
+    if MOTION && motion != NONE {
+        let step = step_at(motion);
+        var m: mat4x3f;
+        for (var i = 0u; i < 4u; i++) {
+            let at = motion + FRAMES + 12u * step.before + 3u * i;
+            let start = bitcast<vec3f>(vec3u(attributes[at], attributes[at + 1u], attributes[at + 2u]));
+            let end = bitcast<vec3f>(vec3u(attributes[at + 12u], attributes[at + 13u], attributes[at + 14u]));
+            m[i] = start * (1.0 - step.part) + end * step.part;
+        }
+        if to_world { return m; }
+        let rows = mat3x3f(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+        let back = transpose(rows) * (1.0 / dot(m[0], rows[0]));
+        return mat4x3f(back[0], back[1], back[2], -(back * m[3]));
+    }
     let first = objects[p.object].graph + select(14u, 2u, to_world);
     var m: mat4x3f;
     for (var i = 0u; i < 4u; i++) {
@@ -451,7 +466,7 @@ fn moved_normal(p: Site, v: vec3f, to_world: bool) -> vec3f {
 
 // A direction along the texture, or the other one without texture coordinates.
 fn along_texture(p: Site, v: vec3f, otherwise: vec3f) -> vec3f {
-    let tri = triangles[p.triangle];
+    let tri = triangle_at(p.triangle);
     let object = objects[p.object];
     if object.uvs == NONE { return otherwise; }
     let corners = corners_of(object, tri.face);

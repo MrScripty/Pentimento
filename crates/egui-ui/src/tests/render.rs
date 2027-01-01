@@ -335,6 +335,20 @@ fn the_queue_shows_its_jobs_and_takes_pictures_and_light_maps() {
     h.click("Bake light onto the selection\u{2026}");
     assert!(h.click("2048").is_empty());
     h.click("Cancel");
+    h.click("Animate the camera\u{2026}");
+    h.settle();
+    assert!(!h.has("Through last key"));
+    h.click("Absolute local file path");
+    let commands = h.enter("/tmp/around.png");
+    let [UiToBevy::RenderQueue(RenderQueueCommand::AddAnimation(request))] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    assert!(request.object.is_empty() && request.clip.is_empty());
+    assert_eq!(request.range.frames, 120);
+    let turn = pentimento_ipc::CameraMove::Turn { degrees: 360.0 };
+    assert_eq!(request.camera, Some(turn));
+    h.receipt("Render", true, "Added");
+    h.settle();
     let job = |id, name: &str, phase| QueuedJob {
         id,
         kind: QueuedKind::Picture,

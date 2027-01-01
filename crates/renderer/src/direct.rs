@@ -22,7 +22,7 @@ impl Studio {
                     continue;
                 };
                 let pass = if c.sample.shadows {
-                    self.transmission(c.origin, c.sample.direction, c.sample.distance)
+                    self.transmission(c.origin, c.sample.direction, c.sample.distance, hit.moment)
                 } else {
                     self.volume_pass(c.origin, c.sample.direction, c.sample.distance)
                 };

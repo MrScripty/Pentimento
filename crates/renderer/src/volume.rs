@@ -230,7 +230,7 @@ impl LightPath {
                 continue;
             };
             let pass = if light.shadows {
-                studio.transmission(point, light.direction, light.distance)
+                studio.transmission(point, light.direction, light.distance, self.moment)
             } else {
                 studio.volume_pass(point, light.direction, light.distance)
             };
@@ -243,7 +243,7 @@ impl LightPath {
         // Sample the phase function itself for all non-analytic sources.
         // This cancels phase/pdf exactly, including for a strongly forward lobe.
         let dir = sample_phase(self.dir, g, random.pair());
-        let hit = studio.visible(point, dir, random);
+        let hit = studio.visible(point, dir, self.moment, random);
         let distance = hit
             .as_ref()
             .map_or(f32::INFINITY, |h| h.position.distance(point));

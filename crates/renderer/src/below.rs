@@ -97,9 +97,8 @@ impl Studio {
         let (mut found, mut count) = (None, 0);
         let (mut from, mut left) = (start, 2. * half);
         for _ in 0..MEETINGS {
-            let next = object
-                .surface
-                .raycast(from, -along, left, painting::FaceSides::Both);
+            let sides = painting::FaceSides::Both;
+            let next = (object.surface).raycast_at(from, -along, left, sides, hit.moment);
             let Some(next) = next else {
                 break;
             };
@@ -115,9 +114,9 @@ impl Studio {
             }
         }
         let point = found?;
-        let corners = object.surface.face_positions(point.face);
+        let corners = object.surface.face_positions_at(point.face, hit.moment);
         let flat = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
-        let normal = object.normal(&point)?;
+        let normal = object.normal(&point, hit.moment)?;
         let flat = flat.try_normalize()?;
         let flat = flat * flat.dot(normal).signum();
         // An object may be seen from inside.

@@ -829,6 +829,7 @@ fn main() {
                 object: "box".into(),
             },
             UiToBevy::RenderSequence(pentimento_ipc::SequenceRequest {
+                camera: Some(pentimento_ipc::CameraMove::Turn { degrees: 360.0 }),
                 additional: vec![pentimento_ipc::ClipPlayback {
                     id: "lamp".into(),
                     clip: "Turn".into(),

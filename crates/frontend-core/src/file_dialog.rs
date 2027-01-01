@@ -66,14 +66,41 @@ impl FileDialog {
         clip: &pentimento_ipc::TimelineClip,
         additional: &crate::timeline::ClipChoices,
     ) -> Option<Self> {
+        let end = clip.keys.last().copied().unwrap_or(0.);
+        let mut dialog = Self::for_frames(state, object, &clip.name, end, additional)?;
+        let sequence = dialog.options.sequence.as_mut()?;
+        sequence.range.frames = sequence.through_end();
+        Some(dialog)
+    }
+
+    /// Frames in which only the camera moves.
+    pub fn for_camera(state: &NativeUiState) -> Option<Self> {
+        let mut dialog = Self::for_frames(state, "", "", 0., &Default::default())?;
+        let sequence = dialog.options.sequence.as_mut()?;
+        sequence.camera = Some(pentimento_ipc::CameraMove::Turn { degrees: 360. });
+        sequence.range.frames = 120;
+        sequence.follow_last_key = false;
+        Some(dialog)
+    }
+
+    fn for_frames(
+        state: &NativeUiState,
+        object: &str,
+        clip: &str,
+        end: f32,
+        additional: &crate::timeline::ClipChoices,
+    ) -> Option<Self> {
         let mut dialog = Self::new(FileOperation::Render, state)?;
-        let profile = state.look.as_ref()?.render;
-        let mut sequence = crate::files::SequenceOptions {
+        let look = state.look.as_ref()?;
+        let profile = look.render;
+        let sequence = crate::files::SequenceOptions {
             object: object.into(),
-            clip: clip.name.clone(),
+            clip: clip.into(),
+            camera: None,
+            cameras: (look.cameras.iter().map(|c| (c.id, c.name.clone()))).collect(),
             additional: additional.clone(),
             follow_last_key: true,
-            end: clip.keys.last().copied().unwrap_or(0.),
+            end,
             range: pentimento_ipc::FrameRange {
                 frames: 1,
                 fps: 24.,
@@ -84,7 +111,6 @@ impl FileDialog {
             seed: profile.seed,
             denoise: profile.denoise,
         };
-        sequence.range.frames = sequence.through_end();
         dialog.previous_clips = state.sequence_clips.as_ref().map(|(n, _)| *n);
         dialog.options.sequence = Some(sequence);
         dialog.options.queue = Some(state.edit_mode == EditMode::Render);

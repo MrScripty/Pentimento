@@ -45,6 +45,7 @@
 </script>
 {#if now}
     {@const view = now.view}
+    {@const shutter = view.shutter ?? 0}
     <Section title="Camera">
         <Slider label="Exposure value" value={view.exposure} min={-2} max={20} step={0.1} unit="EV" hint="A higher value makes a darker picture. Daylight needs about 13, a lit room about 6." onchange={exposure => set({ exposure })} />
         <Menu label="Colors" value={view.tone} options={tones} onchange={tone => set({ tone })} />
@@ -58,6 +59,10 @@
                 <button type="button" class="action" disabled={view.focus === null} use:tooltip={{ title: 'Automatic focus', hint: 'Keeps what the camera turns around in focus.' }} onclick={() => set({ focus: null })}>Automatic</button>
             </div>
             {#if view.focus !== null}<Slider label="Focus distance" value={view.focus} min={0.01} max={200} step={0.01} power={3} unit="m" onchange={focus => set({ focus })} />{/if}
+        {/if}
+        <Check label="Motion blur" checked={shutter > 0} hint="What moves while the shutter is open is blurred in traced pictures" onchange={on => set({ shutter: on ? 1 / 48 : 0 })} />
+        {#if shutter > 0}
+            <Slider label="Shutter" value={shutter * 1000} min={0.1} max={1000} step={0.1} power={3} unit="ms" hint={`How long the shutter stays open. This is 1/${(1 / shutter).toFixed(0)} of a second.`} onchange={time => set({ shutter: time / 1000 })} />
         {/if}
         <Check label="Shade corners" checked={now.ambient_occlusion.enabled} hint="Darkens creases and places where things touch" onchange={enabled => shade({ enabled })} />
         {#if now.ambient_occlusion.enabled}

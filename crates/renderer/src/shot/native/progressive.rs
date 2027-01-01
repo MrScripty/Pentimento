@@ -152,6 +152,7 @@ impl<'a> Progressive<'a> {
         mut progress: impl FnMut(Progress) -> bool,
     ) -> Result<bool, String> {
         let transform = self.output().filter(|_| self.state.job.passes);
+        let moving = self.renderer.studio.moves();
         let state = &mut self.state;
         let stop = state
             .progress
@@ -171,10 +172,12 @@ impl<'a> Progressive<'a> {
                 .filter(|(_, p)| !p.converged(state.job.noise_threshold))
                 .map(|(index, p)| Work {
                     index,
-                    path: state
-                        .film
-                        .lens
-                        .path(&state.film.settings, start + index, p.samples),
+                    path: state.film.lens.path(
+                        &state.film.settings,
+                        start + index,
+                        p.samples,
+                        moving,
+                    ),
                     primary: Primary::default(),
                     surface: None,
                     finished: false,

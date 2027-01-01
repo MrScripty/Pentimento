@@ -37,7 +37,7 @@ impl Sum {
         if !hit.reflects(dir) {
             return;
         }
-        let pass = studio.transmission(hit.position + hit.offset_normal, dir, distance);
+        let pass = studio.transmission(hit.position + hit.offset_normal, dir, distance, 0.);
         let rgb = studio.working_space.transform_to(ColorSpace::Rec709) * pass;
         let amount = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0., 1.) as f64;
         self.open += amount;

@@ -86,6 +86,9 @@ pub(super) fn show(
             commands.push(RenderQueueCommand::Clear);
         }
         let ready = state.project.available && !state.project.active;
+        if wide_action(ui, ready, "Animate the camera\u{2026}") {
+            file_dialog::ask_camera(state, runtime);
+        }
         if wide_action(ui, ready, "Bake light onto the selection\u{2026}") {
             file_dialog::ask(FileOperation::Bake, state, runtime);
         }

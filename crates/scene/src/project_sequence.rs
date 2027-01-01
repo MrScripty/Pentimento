@@ -2,10 +2,11 @@
 //! moving light at one absolute time. Only staged files survive between frames.
 use super::*;
 use crate::animation::Cursor;
-use crate::export::tracer::Snapshot;
+use crate::export::tracer::{Snapshot, live_camera};
 use crate::export::{Batch, ExportConfirmation, PublicationError};
+use crate::look::{SceneLook, cameras::Way};
 use crate::render_page::Saving;
-use pentimento_ipc::{FrameRange, RenderProfile};
+use pentimento_ipc::{CameraMove, FrameRange, RenderProfile};
 use std::io::Write;
 
 impl ObjectDocument {
@@ -33,6 +34,7 @@ pub(super) struct Sequence {
     total: usize,
     exr: bool,
     saving: Saving,
+    camera: Option<CameraMove>,
 }
 
 impl Sequence {
@@ -78,6 +80,7 @@ impl Sequence {
             total,
             exr,
             saving: Saving::CPU,
+            camera: None,
         })
     }
 
@@ -103,7 +106,27 @@ impl Sequence {
             }))?;
         }
         let mut world = self.document.output_world()?;
+        let mut end = None;
+        if let Some(how) = self.camera {
+            let way = Way::of(&mut world, how)?;
+            let frames = self.range.frames;
+            let shutter = world.resource::<SceneLook>().view.shutter;
+            // Half of the blur is before the frame and half of it after.
+            let half = 0.5 * shutter * self.range.fps as f32;
+            if half > 0. {
+                way.go(&mut world, index as f32 + half, frames)?;
+                let (there, view) = live_camera(&mut world, self.profile)?;
+                end = Some(pentimento_renderer::Stance {
+                    eye: there.eye,
+                    target: there.target,
+                    vertical_fov: Some(there.vertical_fov),
+                    focus: view.focus,
+                });
+            }
+            way.go(&mut world, index as f32 - half, frames)?;
+        }
         let mut shot = Snapshot::with_profile_at(&mut world, self.profile, seconds)?;
+        shot.end = end;
         shot.saving = self.saving;
         Ok(shot)
     }
@@ -194,7 +217,9 @@ fn desktop_targets(
     request: &pentimento_ipc::SequenceRequest,
 ) -> Result<Vec<(usize, String)>, String> {
     let mut choices: std::collections::HashMap<_, _> = std::collections::HashMap::new();
-    choices.insert(request.object.as_str(), &request.clip);
+    if !request.object.is_empty() {
+        choices.insert(request.object.as_str(), &request.clip);
+    }
     for item in &request.additional {
         if choices.insert(&item.id, &item.clip).is_some() {
             return Err(format!("Choose one clip for object {}", item.id));
@@ -224,7 +249,11 @@ fn prepare(
     if request.expected_generation != project_generation(world).to_string() {
         return Err("The project changed. Choose the clip again.".into());
     }
-    crate::animation::timeline::target(world, &request.object)?;
+    if !request.object.is_empty() {
+        crate::animation::timeline::target(world, &request.object)?;
+    } else if request.camera.is_none() || !request.clip.is_empty() {
+        return Err("Choose what moves.".into());
+    }
     let (document, _) = capture(world)?;
     let targets = desktop_targets(&document, request)?;
     let mut job = Sequence::new(
@@ -235,6 +264,7 @@ fn prepare(
         Some(request.profile),
     )?;
     job.saving = crate::render_page::saving(world);
+    job.camera = request.camera;
     Ok(job)
 }
 
@@ -325,6 +355,29 @@ mod tests {
     }
 
     #[test]
+    fn the_camera_goes_on_while_the_shutter_is_open() {
+        let folder = Folder::new();
+        let mut job = sequence(&folder);
+        job.camera = Some(CameraMove::Turn { degrees: 90. });
+        let eye = |shot: &Snapshot| Vec3::from(shot.job_view().0);
+        let first = job.sample(0).unwrap();
+        assert!(first.end.is_none(), "the shutter is as good as closed");
+        let second = job.sample(1).unwrap();
+        let (a, b) = (eye(&first), eye(&second));
+        assert!((a.length() - b.length()).abs() < 1e-3);
+        let turned = a.with_y(0.).angle_between(b.with_y(0.)).to_degrees();
+        assert!((turned - 30.).abs() < 0.1, "{turned}");
+        let mut world = job.document.output_world().unwrap();
+        // Half a frame, a quarter before the picture and a quarter after it.
+        world.resource_mut::<SceneLook>().view.shutter = 1. / 48.;
+        job.document = capture(&mut world).unwrap().0;
+        let shot = job.sample(1).unwrap();
+        let end = Vec3::from(shot.end.unwrap().eye);
+        let turned = eye(&shot).with_y(0.).angle_between(end.with_y(0.));
+        assert!((turned.to_degrees() - 15.).abs() < 0.1, "{turned}");
+    }
+
+    #[test]
     fn a_change_after_approval_restores_earlier_files_and_keeps_the_newer_artwork() {
         let folder = Folder::new();
         let first = folder.file("a.b-000001.png", "first");
@@ -373,6 +426,7 @@ mod tests {
 
     fn request() -> pentimento_ipc::SequenceRequest {
         pentimento_ipc::SequenceRequest {
+            camera: None,
             expected_generation: (u64::MAX - 1).to_string(),
             object: "box".into(),
             clip: "Lift".into(),

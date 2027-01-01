@@ -56,6 +56,18 @@ A scene with MaterialX graphs or fog gets a shader of its own, which takes some 
 
 Saved cameras default to incremental denoising. The native `--denoise` filter takes precedence when requested. For raw quality comparisons, disable denoising in the saved profile, omit `--denoise` and leave adaptive sampling off. Early stopping can miss rare bright paths. In a test scene with polished metal, F = 0.02 took a fifth of the paths and was 0.9% too dark. Denoising can soften small details. Fixed sampling is the default.
 
+## Motion
+
+A `Mesh` can hold later shapes in `moves`, each with a transform, positions and
+normals. They are spread evenly over the time that the shutter is open, and the last
+one is where the mesh is when it closes. Between two of them everything moves in
+straight lines, so a turn takes more of them. `View::end` does the same for the
+camera. Each path draws one moment, and everything that it meets is where it is then.
+
+A moving mesh has one search tree, whose boxes hold all of its shapes. Long ways
+therefore cost time. Lamps, volumes, probes and light maps use the moment at which the
+shutter opens. A moving mesh can't be displaced by its material.
+
 ## Color management
 
 Select the space for light transport independently of the output primaries. To render and composite in [ACEScg](https://docs.acescentral.com/encodings/acescg/), run

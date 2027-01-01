@@ -4,6 +4,8 @@ use super::history::Subject;
 use super::{SceneLook, ViewSettings};
 use crate::{MainCamera, OrbitCamera};
 use bevy::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use pentimento_ipc::CameraMove;
 use pentimento_ipc::SavedCamera;
 
 /// More would not fit into a list.
@@ -119,6 +121,10 @@ pub(super) fn remove(world: &mut World, id: u32) -> Result<(), String> {
 /// undone.
 pub(super) fn look_through(world: &mut World, id: u32) -> Result<(), String> {
     let camera = find(world, id)?;
+    show(world, &camera)
+}
+
+fn show(world: &mut World, camera: &SavedCamera) -> Result<(), String> {
     let mut cameras = world.query_filtered::<&mut OrbitCamera, With<MainCamera>>();
     let mut orbit = cameras
         .iter_mut(world)
@@ -127,7 +133,62 @@ pub(super) fn look_through(world: &mut World, id: u32) -> Result<(), String> {
     orbit.target = camera.target.into();
     (orbit.yaw, orbit.pitch, orbit.distance) = (camera.yaw, camera.pitch, camera.distance);
     let now = world.resource::<SceneLook>().view.clone();
-    super::commands::set_view(world, lens(&camera, now))
+    super::commands::set_view(world, lens(camera, now))
+}
+
+/// The way of the camera during a sequence, from where it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Way {
+    start: SavedCamera,
+    how: CameraMove,
+    end: SavedCamera,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Way {
+    pub fn of(world: &mut World, how: CameraMove) -> Result<Self, String> {
+        let start = present(world, 0, "Start".into())?;
+        let end = match how {
+            CameraMove::Turn { degrees } if !degrees.is_finite() => {
+                return Err("Choose how far the camera turns.".into());
+            }
+            CameraMove::Turn { .. } => start.clone(),
+            CameraMove::To { camera } => find(world, camera)?,
+        };
+        Ok(Self { start, how, end })
+    }
+
+    /// Bring the camera to a share of its way. `frames` is how many share it.
+    pub fn go(&self, world: &mut World, frame: f32, frames: u32) -> Result<(), String> {
+        use std::f32::consts::{PI, TAU};
+        let (start, end) = (&self.start, &self.end);
+        let mut now = start.clone();
+        match self.how {
+            CameraMove::Turn { degrees } => {
+                now.yaw += degrees.to_radians() * frame / frames as f32;
+            }
+            CameraMove::To { .. } => {
+                let share = (frame / frames.saturating_sub(1).max(1) as f32).clamp(0.0, 1.0);
+                let share = share * share * (3.0 - 2.0 * share);
+                let of = |a: f32, b: f32| a + (b - a) * share;
+                now.target = Vec3::from(start.target)
+                    .lerp(end.target.into(), share)
+                    .to_array();
+                // The shorter way around.
+                let turn = (end.yaw - start.yaw + PI).rem_euclid(TAU) - PI;
+                now.yaw += turn * share;
+                now.pitch = of(start.pitch, end.pitch);
+                now.distance = start.distance * (end.distance / start.distance).powf(share);
+                now.field_of_view = of(start.field_of_view, end.field_of_view);
+                now.aperture = of(start.aperture, end.aperture);
+                let sharp = |camera: &SavedCamera| camera.focus.unwrap_or(camera.distance);
+                if start.focus.is_some() || end.focus.is_some() {
+                    now.focus = Some(of(sharp(start), sharp(end)));
+                }
+            }
+        }
+        show(world, &now)
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +227,29 @@ mod tests {
         assert!(look_through(&mut world, 1).is_err());
         let left = &world.resource::<SceneLook>().cameras;
         assert_eq!((left.len(), &*left[0].name), (1, "Close"));
+    }
+
+    #[test]
+    fn a_camera_goes_around_or_to_another() {
+        let mut world = world();
+        orbit(&mut world).yaw = 3.0;
+        save(&mut world).unwrap();
+        orbit(&mut world).yaw = -3.0;
+        world.resource_mut::<SceneLook>().view.field_of_view = 60.0;
+        let way = Way::of(&mut world, CameraMove::To { camera: 1 }).unwrap();
+        for (frame, yaw, lens) in [(0., -3., 60.), (5., -3.1416, 52.5), (10., -3.2832, 45.)] {
+            way.go(&mut world, frame, 11).unwrap();
+            let view = world.resource::<SceneLook>().view.field_of_view;
+            let now = orbit(&mut world).yaw;
+            assert!(
+                (now - yaw).abs() < 1e-3 && (view - lens).abs() < 1e-3,
+                "{now} {view}"
+            );
+        }
+        let way = Way::of(&mut world, CameraMove::Turn { degrees: 360. }).unwrap();
+        way.go(&mut world, 5., 10).unwrap();
+        assert!((orbit(&mut world).yaw + 3.2832 - std::f32::consts::PI).abs() < 1e-3);
+        assert!(Way::of(&mut world, CameraMove::To { camera: 7 }).is_err());
     }
 
     #[test]

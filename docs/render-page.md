@@ -127,6 +127,26 @@ name to look through it again. The camera symbol gives it the present view.
 its sides. A picture is as high as the whole window, so the bars at the top and
 bottom of the window cover a little of it.
 
+## Motion blur
+
+Switch **Motion blur** on in the camera panel and choose how long the shutter stays
+open. Half the time between two frames looks like film: 21 ms at 24 frames per second.
+The blur shows in the traced view and in saved pictures and frames. The viewport stays
+sharp.
+
+Objects that a clip moves or bends are blurred, and so is everything in frames whose
+camera moves. The picture of a clip that is paused takes the time around the playhead.
+The traced view is a picture of a scene at rest, so orbiting does not blur it.
+
+Lamps, painted canvases, water and haze hold still during a picture. Light maps are
+made without blur. An object that is animated can't also be displaced by its material
+while the shutter is open.
+
+**Animate the camera…** in the render queue makes frames in which the camera goes
+around its target or to a saved camera. **Render frames…** in the timeline offers the
+same for a clip, so both can move together. A full turn ends one frame before the
+first would repeat, so the frames loop.
+
 ## Brushed metal, films and rainbows
 
 The material of an object has four looks that only traced pictures show in full:
