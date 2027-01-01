@@ -70,6 +70,9 @@ struct Live {
     transparent: bool,
     /// The scene must not be copied before.
     not_before: Instant,
+    /// Whether [observe] has run since the page was opened. All that changed while it was
+    /// closed is new to it, so a copy that is made earlier would be made twice.
+    observed: bool,
     sent: Option<Shot>,
     /// When the camera left the view that is on the screen.
     outdated: Option<Instant>,
@@ -204,6 +207,9 @@ fn observe(
     >,
     mut page: ResMut<RenderPage>,
 ) {
+    if let Some(live) = &mut page.bypass_change_detection().live {
+        live.observed = true;
+    }
     let altered = changes.collect(&mut next);
     #[cfg(feature = "mesh_painting")]
     let finished = !finishes.is_empty();
@@ -282,6 +288,7 @@ fn follow(world: &mut World, page: &mut RenderPage) {
                     worker,
                     transparent: false,
                     not_before: Instant::now(),
+                    observed: false,
                     sent: None,
                     outdated: None,
                     shown: 0,
@@ -306,7 +313,8 @@ fn follow(world: &mut World, page: &mut RenderPage) {
     live.worker.show(page.view.pass);
     // An open mixer shows the scene as it was captured.
     let captured = page.mixer.as_ref().is_some_and(|m| m.is_captured());
-    if stale.objects && !captured && live.worker.is_free() && Instant::now() >= live.not_before {
+    let may_copy = live.observed && live.worker.is_free() && Instant::now() >= live.not_before;
+    if stale.objects && !captured && may_copy {
         let begun = Instant::now();
         let profile = world.resource::<SceneLook>().render;
         match Snapshot::with_profile(world, profile) {

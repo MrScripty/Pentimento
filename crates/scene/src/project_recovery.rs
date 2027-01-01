@@ -237,8 +237,7 @@ pub(super) fn restore(world: &mut World, path: PathBuf) {
             .write(true)
             .open(path.with_file_name("lease"))
             .map_err(|e| format!("Cannot open recovery lease: {e}"))?;
-        lease
-            .try_lock()
+        crate::project_file::lock_soon(&lease)
             .map_err(|_| "Another editor is recovering this project.")?;
         let (prepared, file) = read_project(&path)?;
         Ok(Box::new(move |world| {
