@@ -1,0 +1,688 @@
+// One path from the camera, as in LightPath::bounce. Every connection to a light is linear
+// in what holds it back, so all of them are traced at one place in the loop.
+struct View {
+    eye: vec3f,
+    scale: f32,
+    forward: vec3f,
+    aperture: f32,
+    right: vec3f,
+    focus: f32,
+    up: vec3f,
+    unit: f32,
+    to_working: mat3x3f,
+    // From the world to the panorama.
+    sky_turn: mat3x3f,
+    // A color that the camera sees instead of the surroundings if w is one.
+    background: vec4f,
+    // Extinction, and how much light the haze scatters.
+    haze: vec4f,
+    // Color of the scattered light, and where the haze begins.
+    haze_color: vec4f,
+    corner: vec2f,
+    sky_tint: f32,
+    sky_blur: f32,
+    exposure_unit: f32,
+    emitter_area: f32,
+    emitter_count: u32,
+    lamp_count: u32,
+    sky_image: u32,
+    haze_kind: u32,
+    canvas_count: u32,
+    transparent: u32,
+    width: u32,
+    height: u32,
+    frame_width: u32,
+    first_pixel: u32,
+    seed: u32,
+    bounces: u32,
+    // What is kept beside the picture: guides, passes, their variance.
+    planes: u32,
+    sky_active: u32,
+    row: u32,
+    rows: u32,
+    sample: u32,
+    samples: u32,
+    // Less light than this is followed by chance.
+    glimpse: f32,
+    // First row whose light is kept apart, and the size of a record.
+    band: u32,
+    record: u32,
+    padding: f32,
+    output: mat3x3f,
+}
+
+struct Canvas {
+    a: vec4f,
+    b: vec4f,
+    c: vec4f,
+    // Premultiplied.
+    color: vec4f,
+    uv_ab: vec4f,
+    uv_c: vec2f,
+    image: u32,
+    canvas: u32,
+}
+
+@group(0) @binding(9) var<uniform> view: View;
+@group(0) @binding(10) var<storage, read> canvases: array<Canvas>;
+@group(0) @binding(11) var<storage, read_write> film: array<vec4f>;
+@group(0) @binding(12) var<storage, read_write> notes: array<vec4f>;
+
+const GUIDES = 1u;
+const PASSES = 2u;
+const VARIANCE = 4u;
+
+const BAD_NESTING = -1.0;
+const NOT_FINITE = -2.0;
+const TOO_DEEP = -3.0;
+
+const LAYERS = 16u;
+var<private> glass_object: array<u32, LAYERS>;
+var<private> glass_ior: array<f32, LAYERS>;
+var<private> glass_count: u32;
+var<private> left_first: bool;
+
+// Take the layer around a boundary into account. False if the order of crossing is wrong.
+fn relate(hit: ptr<function, Hit>) -> bool {
+    if !is_boundary(*hit) { return true; }
+    var outer = glass_count;
+    if (*hit).entering {
+        for (var i = 0u; i < glass_count; i++) {
+            if glass_object[i] == (*hit).object { return false; }
+        }
+    } else {
+        if glass_count == 0u { return !left_first; }
+        outer = glass_count - 1u;
+        if glass_object[outer] != (*hit).object { return false; }
+    }
+    if outer > 0u { (*hit).ior /= glass_ior[outer - 1u]; }
+    return true;
+}
+
+fn cross_glass(object: u32, ior: f32, entering: bool) -> bool {
+    if entering {
+        if glass_count == LAYERS { return false; }
+        glass_object[glass_count] = object;
+        glass_ior[glass_count] = ior;
+        glass_count++;
+    } else if glass_count > 0u {
+        glass_count--;
+    } else {
+        left_first = true;
+    }
+    return true;
+}
+
+// The nearest surface that is there. Holes are chosen by chance and cost no bounce.
+fn seen(origin: vec3f, direction: vec3f) -> Hit {
+    var ray = Ray(origin, direction, FAR);
+    for (var i = 0u; i < 1024u; i++) {
+        let contact = intersect(ray, 0u, 0u, false);
+        if contact.triangle == NONE { break; }
+        let hit = surface(contact, direction);
+        if hit.opacity >= 1.0 || (hit.opacity > 0.0 && random() < hit.opacity) { return hit; }
+        let next = hit.position - hit.offset;
+        if dot(next - ray.origin, direction) <= 0.0 { break; }
+        ray.origin = next;
+    }
+    var none: Hit;
+    return none;
+}
+
+struct Link {
+    found: bool,
+    origin: vec3f,
+    direction: vec3f,
+    distance: f32,
+    value: vec3f,
+    // The part that the body of the surface scatters back.
+    matte: vec3f,
+    // Glass tints light from lamps. Other light only passes holes.
+    through_glass: bool,
+    shadows: bool,
+    // The number of the light: surroundings, glowing objects, lamps.
+    source: u32,
+    sheet: bool,
+}
+
+// How much light arrives.
+fn arriving(link: Link) -> vec3f {
+    if !link.shadows { return vec3f(1.0); }
+    var amount = vec3f(1.0);
+    var ray = Ray(link.origin, link.direction, link.distance);
+    for (var i = 0u; i < 1024u; i++) {
+        let contact = intersect(ray, 0u, 0u, true);
+        if contact.triangle == NONE { return amount; }
+        if triangles[contact.triangle].solid != 0u { return vec3f(0.0); }
+        let hit = surface(contact, link.direction);
+        if link.through_glass {
+            let tint = select(vec3f(1.0), hit.color, hit.entering);
+            amount *= mix(vec3f(1.0), tint * hit.glass * (1.0 - hit.metallic), hit.opacity);
+        } else {
+            amount *= 1.0 - hit.opacity;
+        }
+        if max(amount.x, max(amount.y, amount.z)) < 1e-5 { return vec3f(0.0); }
+        let next = hit.position - hit.offset;
+        let moved = dot(next - ray.origin, link.direction);
+        if moved <= 0.0 { return select(vec3f(0.0), amount, link.through_glass); }
+        ray.limit -= moved;
+        if ray.limit <= 0.0 { return amount; }
+        ray.origin = next;
+    }
+    return vec3f(0.0);
+}
+
+fn reflects(hit: Hit, direction: vec3f) -> bool {
+    return dot(direction, hit.normal) > 0.0 && dot(direction, hit.offset) > 0.0;
+}
+
+// Turn a direction by the shortest arc that takes one unit vector to another.
+fn turned(start: vec3f, end: vec3f, v: vec3f) -> vec3f {
+    let d = dot(start, end);
+    if d > 0.9999999 { return v; }
+    var q = vec4f(cross(start, end), 1.0 + d);
+    if d < -0.9999999 { q = vec4f(beside(start)[0], 0.0); }
+    q /= length(q);
+    return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+const SURROUNDINGS = 0u;
+const GLOWING = 1u;
+
+const FROM_LAMP = 0u;
+const FROM_SHINE = 1u;
+const FROM_SHEET = 2u;
+const FROM_BELOW = 3u;
+
+fn lamp_link(hit: Hit, entry: Entry, outward: vec3f, index: u32, way: u32) -> Link {
+    var out: Link;
+    let lamp = lamps[index];
+    let extended = is_extended(lamp);
+    var origin = hit.position + hit.offset;
+    var normal = hit.normal;
+    if way == FROM_SHINE && !extended { return out; }
+    if way == FROM_SHEET {
+        if hit.sheet <= 0.0 { return out; }
+        origin = hit.position - hit.offset;
+        normal = -normal;
+    }
+    if way == FROM_BELOW {
+        if !entry.found { return out; }
+        origin = entry.position + entry.normal * length(hit.offset);
+        normal = entry.normal;
+    }
+    var light: Beam;
+    if way == FROM_SHINE {
+        let direction = glance(hit, outward);
+        if all(direction == vec3f(0.0)) { return out; }
+        light = lamp_along(lamp, origin, direction);
+    } else {
+        light = sample_lamp(lamp, origin, random_pair());
+    }
+    if !light.found { return out; }
+    let incoming = light.direction;
+    let cosine = dot(normal, incoming);
+    if cosine <= 0.0 { return out; }
+    var response: vec3f;
+    var body = vec3f(0.0);
+    if way == FROM_SHEET {
+        if dot(incoming, hit.offset) >= 0.0 { return out; }
+        response = matte(hit, outward, incoming, true);
+    } else if way == FROM_BELOW {
+        // Map the angle at the entry to the normal where the light leaves.
+        response = matte(hit, outward, turned(entry.normal, hit.normal, incoming), false) * entry.keep * hit.below;
+        body = response;
+    } else {
+        if !reflects(hit, incoming) { return out; }
+        if extended {
+            let other = glance_density(hit, outward, incoming);
+            response = shine(hit, outward, incoming, 0.0) * (light.density / (light.density + other));
+        } else {
+            response = shine(hit, outward, incoming, POINT_WIDTH);
+        }
+        if way == FROM_LAMP {
+            body = matte(hit, outward, incoming, false) * (1.0 - hit.below);
+            response += body;
+        }
+    }
+    if all(response == vec3f(0.0)) { return out; }
+    let light_here = (view.to_working * (light.irradiance * pattern_at(lamp, origin))) * cosine;
+    out.value = response * light_here;
+    out.matte = body * light_here;
+    out.source = SURROUNDINGS + 2u + index;
+    out.sheet = way == FROM_SHEET;
+    out.found = any(out.value != vec3f(0.0));
+    out.origin = origin;
+    out.direction = incoming;
+    out.distance = light.distance;
+    out.through_glass = true;
+    out.shadows = (lamp.flags & SHADOWS) != 0u;
+    return out;
+}
+
+// What the surface sends on, and the part of it that comes from its body.
+struct Response {
+    all: vec3f,
+    matte: vec3f,
+}
+
+fn response_to(hit: Hit, outward: vec3f, incoming: vec3f, continues: bool) -> Response {
+    let share = select(0.0, hit.below, continues);
+    let body = matte(hit, outward, incoming, false) * (1.0 - share);
+    return Response(body + shine(hit, outward, incoming, 0.0), body);
+}
+
+// A place on anything that glows.
+fn emitter_link(hit: Hit, outward: vec3f, continues: bool) -> Link {
+    var out: Link;
+    let pick = random_pair();
+    var index = min(u32(pick.x * f32(view.emitter_count)), view.emitter_count - 1u);
+    if view.emitter_count > 1048576u {
+        // A number has 24 bits, which is coarse for this many triangles.
+        index = draw().x % view.emitter_count;
+    }
+    if pick.y >= bitcast<f32>(emitters[index].x) { index = emitters[index].y; }
+    let triangle = emitters[index].z;
+    let tri = triangles[triangle];
+    let u = random_pair();
+    let r = sqrt(u.x);
+    let w = vec3f(1.0 - r, r * (1.0 - u.y), r * u.y);
+    let place = tri.a * w.x + tri.b * w.y + tri.c * w.z;
+    let origin = hit.position + hit.offset;
+    let delta = place - origin;
+    let square = dot(delta, delta);
+    if square == 0.0 { return out; }
+    let direction = delta / sqrt(square);
+    if !reflects(hit, direction) { return out; }
+    let source = surface(Contact(place, triangle, w, 0.0), direction);
+    if all(source.emission == vec3f(0.0)) || source.opacity <= 0.0 || source.light_cosine <= 0.0 { return out; }
+    let density = square / (view.emitter_area * source.light_cosine);
+    // End on the near side of what glows.
+    let segment = delta + source.offset;
+    let size = length(segment);
+    if size == 0.0 || density <= 0.0 { return out; }
+    var other = 0.0;
+    if continues { other = reflection_density(hit, outward, direction); }
+    let scale = dot(hit.normal, direction) * hit.occlusion * source.opacity * power_share(density, other) / density;
+    let response = response_to(hit, outward, direction, continues);
+    out.value = response.all * source.emission * scale;
+    out.matte = response.matte * source.emission * scale;
+    out.source = GLOWING;
+    out.found = any(out.value != vec3f(0.0));
+    out.origin = origin;
+    out.direction = segment / size;
+    out.distance = size * (1.0 - 4.768371582e-7);
+    out.shadows = true;
+    return out;
+}
+
+fn sky_link(hit: Hit, outward: vec3f, continues: bool, reflected: bool) -> Link {
+    var out: Link;
+    var direction: vec3f;
+    var weight: vec3f;
+    var body: vec3f;
+    if reflected {
+        // At the last surface a ray that only looks for the surroundings takes the place of
+        // the path.
+        let next = scatter(hit, outward);
+        if !next.going || !reflects(hit, next.direction) { return out; }
+        direction = next.direction;
+        weight = next.weight * power_share(reflection_density(hit, outward, direction), sky_density(direction));
+        body = select(vec3f(0.0), weight, next.body);
+    } else {
+        let pick = sample_sky();
+        direction = pick.xyz;
+        if !reflects(hit, direction) { return out; }
+        let response = response_to(hit, outward, direction, continues);
+        let scale = dot(hit.normal, direction)
+            * power_share(pick.w, reflection_density(hit, outward, direction)) / pick.w;
+        weight = response.all * scale;
+        body = response.matte * scale;
+    }
+    let light = (view.to_working * surroundings(direction, false, vec2f(0.0))) * hit.occlusion;
+    out.value = weight * light;
+    out.matte = body * light;
+    out.source = SURROUNDINGS;
+    out.found = any(out.value != vec3f(0.0));
+    out.origin = hit.position + hit.offset;
+    out.direction = direction;
+    out.distance = FAR;
+    out.shadows = true;
+    return out;
+}
+
+// Drawings that only the camera sees, before a distance. Premultiplied, Rec.709.
+fn drawings(origin: vec3f, direction: vec3f, distance: f32) -> vec4f {
+    var sum = vec4f(0.0);
+    var after = 0.0;
+    var done = NONE;
+    for (var layer = 0u; layer < view.canvas_count; layer++) {
+        var nearest = distance;
+        var chosen = NONE;
+        var color = vec4f(0.0);
+        for (var i = 0u; i < view.canvas_count; i++) {
+            let piece = canvases[i];
+            if piece.canvas == done { continue; }
+            let e1 = piece.b.xyz - piece.a.xyz;
+            let e2 = piece.c.xyz - piece.a.xyz;
+            let p = cross(direction, e2);
+            let d = dot(e1, p);
+            if d == 0.0 { continue; }
+            let s = origin - piece.a.xyz;
+            let u = dot(s, p) / d;
+            let q = cross(s, e1);
+            let v = dot(direction, q) / d;
+            let t = dot(e2, q) / d;
+            if u < 0.0 || v < 0.0 || u + v > 1.0 || t < after || t >= nearest || t <= 0.0 { continue; }
+            nearest = t;
+            chosen = piece.canvas;
+            color = piece.color;
+            if piece.image != NONE {
+                let uv = piece.uv_ab.xy * (1.0 - u - v) + piece.uv_ab.zw * u + piece.uv_c * v;
+                color *= sample_image(images[piece.image], uv, true);
+            }
+        }
+        if chosen == NONE { break; }
+        sum += (1.0 - sum.w) * vec4f(color.xyz * view.exposure_unit, color.w);
+        after = nearest;
+        done = chosen;
+    }
+    return sum;
+}
+
+struct Notes {
+    plain: vec3f,
+    first: vec3f,
+    hit: bool,
+    unlit: bool,
+    albedo: vec3f,
+    color: vec3f,
+    normal: vec3f,
+    place: vec3f,
+    distance: f32,
+}
+
+// The path that is under way.
+var<private> origin: vec3f;
+var<private> direction: vec3f;
+var<private> radiance: vec3f;
+var<private> weight: vec3f;
+var<private> alpha: f32;
+// Only perfect mirrors and glass so far, and how long the path is.
+var<private> sharp: bool;
+var<private> before: f32;
+// How likely the last turn was, per solid angle.
+var<private> density: f32;
+var<private> depth: u32;
+var<private> kept: Notes;
+// The lobe that the first surface sent the path through.
+var<private> first_lobe: u32;
+
+// Light without a source, then surroundings and glowing objects that the camera sees. After
+// these every source has its direct light by lobes, and the indirect light in the same way.
+const FIRST_LOBES = 3u;
+const LOBES = 4u;
+const DIFFUSE = 0u;
+const SPECULAR = 1u;
+const TRANSMITTED = 2u;
+
+fn record_seen(source: u32, value: vec3f) {
+    record(select(FIRST_LOBES + source * 2u * LOBES + LOBES + first_lobe, 1u + source, depth == 0u), value);
+}
+
+fn record_link(link: Link, amount: vec3f) {
+    let start = FIRST_LOBES + link.source * 2u * LOBES;
+    let all = amount * link.value;
+    if depth > 0u {
+        record(start + LOBES + first_lobe, all);
+    } else if link.sheet {
+        record(start + TRANSMITTED, all);
+    } else {
+        let body = amount * link.matte;
+        record(start + DIFFUSE, body);
+        record(start + SPECULAR, all - body);
+    }
+}
+
+fn begin_path(pixel: vec2u, sample: u32) {
+    record_begin(pixel, sample);
+    first_lobe = DIFFUSE;
+    glass_count = 0u;
+    left_first = false;
+    let at = (vec2f(pixel) + random_pair() + view.corner) * view.scale;
+    let aim = view.forward + view.right * at.x - view.up * at.y;
+    origin = view.eye;
+    direction = normalize(aim);
+    if view.aperture > 0.0 {
+        let u = random_pair();
+        let angle = TAU * u.x;
+        let lens = (view.right * cos(angle) + view.up * sin(angle)) * view.aperture * sqrt(u.y);
+        origin += lens;
+        direction = normalize(aim * view.focus - lens);
+    }
+    radiance = vec3f(0.0);
+    weight = vec3f(1.0);
+    alpha = 1.0;
+    sharp = true;
+    before = 0.0;
+    density = 0.0;
+    depth = 0u;
+    var nothing: Notes;
+    kept = nothing;
+}
+
+// The next connection of a surface to a light that may bring something.
+fn next_link(hit: Hit, entry: Entry, outward: vec3f, continues: bool, next: ptr<function, u32>) -> Link {
+    let lamp_ways = 4u * view.lamp_count;
+    var link: Link;
+    while *next < lamp_ways + 3u {
+        let i = *next;
+        *next += 1u;
+        if i < lamp_ways {
+            link = lamp_link(hit, entry, outward, i / 4u, i % 4u);
+        } else if i == lamp_ways {
+            if view.emitter_count > 0u { link = emitter_link(hit, outward, continues); }
+        } else if view.sky_active != 0u && (i == lamp_ways + 1u || !continues) {
+            link = sky_link(hit, outward, continues, i == lamp_ways + 2u);
+        }
+        if !link.found { continue; }
+        let amount = weight * link.value;
+        let most = max(amount.x, max(amount.y, amount.z));
+        if most >= view.glimpse { break; }
+        // Follow little light rarely, and count it more often then.
+        if random() * view.glimpse < most {
+            link.value *= view.glimpse / most;
+            link.matte *= view.glimpse / most;
+            break;
+        }
+        link.found = false;
+    }
+    return link;
+}
+
+// Follow the path to its next surface. False if it ends.
+fn bounce() -> bool {
+    let primary = depth == 0u;
+    let outward = -direction;
+    var hit = seen(origin, direction);
+    let distance = select(FAR, distance(hit.position, origin), hit.found);
+    if primary {
+        record_surface(hit.found, hit.object, hit.position);
+        if view.canvas_count > 0u {
+            let front = drawings(origin, direction, distance);
+            radiance = view.to_working * front.xyz;
+            record(0u, radiance);
+            weight *= 1.0 - front.w;
+            alpha = front.w;
+        }
+        if view.transparent != 0u && !hit.found {
+            kept.plain = radiance;
+            kept.first = radiance;
+            alpha = select(0.0, alpha, view.canvas_count > 0u);
+            return false;
+        }
+        alpha = 1.0;
+    }
+    if sharp && glass_count == 0u && view.haze_kind != NO_HAZE {
+        let haze = haze_between(direction, before, distance);
+        before += distance;
+        let fog = weight * (view.to_working * haze.light);
+        radiance += fog;
+        record(0u, fog);
+        weight *= view.to_working * haze.keep;
+    }
+    if !hit.found {
+        var share = 1.0;
+        if density > 0.0 && view.sky_active != 0u { share = power_share(density, sky_density(direction)); }
+        let sky = weight * share * (view.to_working * surroundings(direction, primary, random_pair()));
+        radiance += sky;
+        record_seen(SURROUNDINGS, sky);
+        if primary { kept.plain = radiance; kept.first = radiance; }
+        return false;
+    }
+    let absolute_ior = hit.ior;
+    let entering = hit.entering;
+    if !relate(&hit) { alpha = BAD_NESTING; return false; }
+    if any(hit.emission != vec3f(0.0)) {
+        var share = 1.0;
+        if density > 0.0 && view.emitter_count > 0u {
+            let d = hit.position - origin;
+            share = power_share(density, dot(d, d) / max(view.emitter_area * hit.light_cosine, 1e-30));
+        }
+        let glow = weight * share * hit.emission;
+        radiance += glow;
+        record_seen(GLOWING, glow);
+    }
+    if primary {
+        kept.plain = radiance;
+        kept.hit = true;
+        kept.unlit = hit.unlit;
+        if view.planes != 0u {
+            kept.albedo = hit.color;
+            kept.color = guide_color(hit, outward);
+            kept.normal = hit.normal;
+            kept.place = hit.position;
+            kept.distance = distance;
+        }
+    }
+    if hit.unlit {
+        if primary { kept.first = radiance; }
+        return false;
+    }
+    var entry: Entry;
+    if hit.below > 0.0 { entry = entry_of(hit); }
+    let continues = depth < view.bounces;
+
+    var next_way = 0u;
+    loop {
+        let link = next_link(hit, entry, outward, continues, &next_way);
+        if !link.found { break; }
+        let amount = weight * arriving(link);
+        radiance += amount * link.value;
+        record_link(link, amount);
+    }
+    if primary { kept.first = radiance; }
+    if !continues { return false; }
+
+    let next = scatter(hit, outward);
+    if !next.going { return false; }
+    direction = next.direction;
+    // Refuse a reflection below the real surface, and a refraction that never crossed it,
+    // even if a normal map allows them.
+    let side = sign_of(dot(direction, hit.normal));
+    if dot(direction, hit.offset) * side <= 0.0 { return false; }
+    origin = hit.position + side * hit.offset;
+    density = reflection_density(hit, outward, direction);
+    sharp = sharp && next.sharp;
+    if next.sharp && side < 0.0 && !cross_glass(hit.object, absolute_ior, entering) {
+        alpha = TOO_DEEP;
+        return false;
+    }
+    weight *= next.weight * hit.occlusion;
+    if next.body && hit.below > 0.0 && random() < hit.below {
+        if !entry.found { return false; }
+        weight *= entry.keep;
+        direction = cosine_hemisphere(entry.normal);
+        origin = entry.position + entry.normal * length(hit.offset);
+        // No light was sampled from that place.
+        density = 0.0;
+    }
+    if primary {
+        if next.body {
+            first_lobe = DIFFUSE;
+        } else {
+            first_lobe = select(SPECULAR, TRANSMITTED, side < 0.0);
+        }
+    }
+    let most = max(weight.x, max(weight.y, weight.z));
+    if most <= 0.0 { return false; }
+    if depth >= 3u {
+        let keep = clamp(most, 0.05, 0.95);
+        if random() >= keep { return false; }
+        weight /= keep;
+    }
+    depth++;
+    return true;
+}
+
+fn brightness(v: vec3f) -> f32 {
+    return dot(v, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= view.width || id.y >= view.rows { return; }
+    let pixel = vec2u(id.x, view.row + id.y);
+    let i = pixel.y * view.width + pixel.x;
+    let count = view.width * view.height;
+    var sum = vec4f(0.0);
+    if view.sample > 0u { sum = film[i]; }
+    if sum.w < 0.0 { return; }
+    let guides = (view.planes & GUIDES) != 0u;
+    let passes = (view.planes & PASSES) != 0u;
+    let first = select(0u, 4u, guides);
+    let number = view.first_pixel + pixel.y * view.frame_width + pixel.x;
+    var s = 0u;
+    begin(number, view.sample);
+    begin_path(pixel, view.sample);
+    // Begin the next path as soon as one ends, so that nobody waits for the longest.
+    while s < view.samples {
+        if bounce() { continue; }
+        let value = vec4f(radiance, alpha);
+        if value.w < 0.0 || any_nonfinite(value) {
+            film[i] = vec4f(0.0, 0.0, 0.0, select(NOT_FINITE, value.w, value.w < 0.0));
+            return;
+        }
+        let old = sum;
+        sum += value;
+        if view.sample + s == 0u {
+            for (var plane = 0u; plane < arrayLength(&notes) / count; plane++) { notes[i + plane * count] = vec4f(0.0); }
+        }
+        let hit = f32(u32(kept.hit));
+        if guides {
+            let rest = brightness(value.xyz - kept.plain);
+            // Unlit surfaces belong entirely to the light without grain.
+            let lit = select(hit, 0.0, kept.unlit);
+            notes[i] += vec4f(kept.plain, rest);
+            notes[i + count] += vec4f(kept.color * lit, rest * rest);
+            notes[i + 2u * count] += vec4f(kept.normal * lit, lit);
+            notes[i + 3u * count] += vec4f(kept.place * lit, 0.0);
+        }
+        if passes {
+            let done = f32(view.sample + s);
+            let before = value - old / max(done, 1.0);
+            let after = value - sum / (done + 1.0);
+            notes[i + first * count] += vec4f(kept.albedo * hit, hit);
+            notes[i + (first + 1u) * count] += vec4f(kept.first, kept.distance * hit);
+            notes[i + (first + 2u) * count] += vec4f(kept.normal * hit, 0.0);
+            notes[i + (first + 3u) * count] += before * after;
+            if (view.planes & VARIANCE) != 0u {
+                notes[i + (first + 4u) * count] += vec4f((view.output * before.xyz) * (view.output * after.xyz), 0.0);
+            }
+        }
+        s++;
+        begin(number, view.sample + s);
+        begin_path(pixel, view.sample + s);
+    }
+    film[i] = sum;
+}

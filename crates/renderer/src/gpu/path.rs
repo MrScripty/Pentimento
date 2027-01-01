@@ -1,0 +1,802 @@
+//! The whole path tracer on the GPU. It follows the same steps as [crate::LightPath] with
+//! random numbers of its own, so pictures agree within their noise but not bit by bit.
+//!
+//! The scene stays on the device. Every dispatch adds samples to some rows of a picture,
+//! as many as take a small part of a second, so the desktop stays responsive and a picture
+//! can be given up at any time.
+use super::*;
+use crate::{Job, table};
+use glam::{Mat3, Vec2, Vec4};
+use rayon::prelude::*;
+use std::f32::consts::PI;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+mod clean;
+mod images;
+mod lights;
+mod record;
+mod scene;
+
+use images::{Image, Pages};
+pub(crate) use record::{HEAD, Records};
+
+/// How long a dispatch should take.
+const STEP: Duration = Duration::from_millis(50);
+/// Rows of a workgroup.
+const GROUP: u32 = 8;
+/// Samples of a small picture in one dispatch.
+const MOST_SAMPLES: u32 = 16;
+/// Every pixel gets this many samples one by one. Later ones come together, because threads
+/// that begin another path keep their group busy.
+const SINGLE: u32 = 4;
+const TOGETHER: u32 = 4;
+/// Light on the screen that is too little to always be followed.
+const GLIMPSE: f32 = 0.01;
+/// Paths of the first dispatch, when nothing is known about their cost.
+const FIRST: u64 = 1 << 15;
+/// Pages of textures. One more holds the pictures of the light.
+const PAGES: usize = 3;
+
+const GUIDES: u32 = 1;
+const PASSES: u32 = 2;
+const VARIANCE: u32 = 4;
+const GUIDE_PLANES: usize = 4;
+const PASS_PLANES: usize = 4;
+
+fn reserve<T>(count: usize) -> Result<Vec<T>, String> {
+    let bytes = count as u64 * size_of::<T>() as u64;
+    painting::memory::room_for(bytes).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// The layout of `View` in path.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct View {
+    eye: [f32; 3],
+    scale: f32,
+    forward: [f32; 3],
+    aperture: f32,
+    right: [f32; 3],
+    focus: f32,
+    up: [f32; 3],
+    unit: f32,
+    to_working: [[f32; 4]; 3],
+    sky_turn: [[f32; 4]; 3],
+    background: [f32; 4],
+    haze: [f32; 4],
+    haze_color: [f32; 4],
+    corner: [f32; 2],
+    sky_tint: f32,
+    sky_blur: f32,
+    exposure_unit: f32,
+    emitter_area: f32,
+    emitter_count: u32,
+    lamp_count: u32,
+    sky_image: u32,
+    haze_kind: u32,
+    canvas_count: u32,
+    transparent: u32,
+    width: u32,
+    height: u32,
+    frame_width: u32,
+    first_pixel: u32,
+    seed: u32,
+    bounces: u32,
+    planes: u32,
+    sky_active: u32,
+    row: u32,
+    rows: u32,
+    sample: u32,
+    samples: u32,
+    glimpse: f32,
+    band: u32,
+    record: u32,
+    padding: f32,
+    output: [[f32; 4]; 3],
+}
+
+fn columns(m: Mat3) -> [[f32; 4]; 3] {
+    [m.x_axis, m.y_axis, m.z_axis].map(|v| v.extend(0.).to_array())
+}
+
+/// The device, which pictures keep alive without the scene.
+#[derive(Clone)]
+struct Gpu {
+    name: String,
+    device: Device,
+    queue: Queue,
+}
+
+impl Gpu {
+    fn open() -> Result<Self, String> {
+        let adapter = adapter()?;
+        let limits = adapter.limits();
+        if limits.max_storage_buffers_per_shader_stage < 16
+            || limits.max_bindings_per_bind_group < 13
+        {
+            return Err("This GPU cannot reach enough buffers at a time. Choose the CPU.".into());
+        }
+        let (device, queue) = block_on(adapter.request_device(&DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("Cannot start the GPU: {e}"))?;
+        Ok(Self {
+            name: adapter.get_info().name,
+            device,
+            queue,
+        })
+    }
+
+    fn buffer(&self, label: &str, size: u64, usage: BufferUsages) -> Result<Buffer, String> {
+        let limits = self.device.limits();
+        let most = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if size > most {
+            return Err(format!(
+                "{label}: {} MB are more than this GPU takes at once. Choose the CPU.",
+                size >> 20
+            ));
+        }
+        checked(&self.device, || {
+            Ok(self.device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size: size.max(16),
+                usage,
+                mapped_at_creation: false,
+            }))
+        })
+        .map_err(|e| format!("The memory of the GPU is not enough for the scene ({label}): {e}"))
+    }
+
+    /// A buffer that the shader reads. An empty one gets room for one element.
+    fn storage<T: Pod>(&self, label: &str, data: &[T]) -> Result<Buffer, String> {
+        /// Data waits in memory of the driver until it is sent.
+        const PART: usize = 64 << 20;
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        let size = bytes.len().max(size_of::<T>()) as u64;
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
+        let buffer = self.buffer(label, size, usage)?;
+        for (i, part) in bytes.chunks(PART).enumerate() {
+            checked(&self.device, || {
+                self.queue.write_buffer(&buffer, (i * PART) as u64, part);
+                if bytes.len() > PART {
+                    self.wait(self.queue.submit([]))?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(buffer)
+    }
+
+    fn wait(&self, submission: SubmissionIndex) -> Result<(), String> {
+        self.device
+            .poll(PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_secs(20)),
+            })
+            .map(|_| ())
+            .map_err(|e| format!("The GPU stopped: {e}"))
+    }
+
+    /// Give back the memory of what was dropped. The device keeps it until it is asked.
+    fn settle(&self) -> Result<(), String> {
+        self.wait(self.queue.submit([]))
+    }
+
+    /// Copy parts of buffers to the host, each from a place on and with a size.
+    fn read(&self, parts: &[(&Buffer, u64, u64)]) -> Result<Vec<Vec<[f32; 4]>>, String> {
+        checked(&self.device, || {
+            let copies: Vec<_> = parts
+                .iter()
+                .map(|(.., size)| {
+                    self.device.create_buffer(&BufferDescriptor {
+                        label: Some("Picture on its way back"),
+                        size: *size,
+                        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
+                })
+                .collect();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor::default());
+            for ((from, at, size), to) in parts.iter().zip(&copies) {
+                encoder.copy_buffer_to_buffer(from, *at, to, 0, *size);
+            }
+            let submission = self.queue.submit([encoder.finish()]);
+            let (send, receive) = std::sync::mpsc::channel();
+            for copy in &copies {
+                let send = send.clone();
+                copy.slice(..).map_async(MapMode::Read, move |status| {
+                    // The receiver may have left after a timeout.
+                    let _ = send.send(status);
+                });
+            }
+            self.wait(submission)?;
+            let mut out = Vec::with_capacity(parts.len());
+            for _ in &copies {
+                receive
+                    .try_recv()
+                    .map_err(|e| format!("The GPU returned no picture: {e}"))?
+                    .map_err(|e| format!("Cannot read the picture back: {e}"))?;
+            }
+            for copy in &copies {
+                let data = copy
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| e.to_string())?;
+                let mut values = reserve(data.len() / 16)?;
+                values
+                    .extend_from_slice(bytemuck::try_cast_slice(&data).map_err(|e| e.to_string())?);
+                out.push(values);
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// What does not change with the light.
+struct Solid {
+    nodes: Buffer,
+    triangles: Buffer,
+    attributes: Buffer,
+    objects: Buffer,
+    looks: Buffer,
+    emitters: Buffer,
+    emitter_count: u32,
+    emitter_area: f32,
+    images: Vec<Image>,
+    pages: Vec<Buffer>,
+}
+
+impl Solid {
+    fn new(gpu: &Gpu, studio: &Studio) -> Result<Self, String> {
+        let mut tree = scene::Tree::pack(studio)?;
+        let (emitters, emitter_area) = tree.emitters(studio)?;
+        let emitter_count = emitters.len() as u32;
+        let emitters = gpu.storage("Glowing triangles", &emitters)?;
+        // Free each copy on the host before the next one is made.
+        let nodes = gpu.storage("Nodes", &std::mem::take(&mut tree.nodes))?;
+        let triangles = gpu.storage("Triangles", &std::mem::take(&mut tree.triangles))?;
+        let attributes = scene::attributes(studio, &mut tree.objects)?;
+        let attributes = gpu.storage("Vertices", &attributes)?;
+        let mut pages = Pages::new(0, PAGES, &gpu.device.limits());
+        scene::textures(studio, &mut pages)?;
+        let (pages, images) = pages.upload(gpu)?;
+        Ok(Self {
+            nodes,
+            triangles,
+            attributes,
+            objects: gpu.storage("Objects", &tree.objects)?,
+            looks: gpu.storage("Materials", &scene::looks(studio))?,
+            emitters,
+            emitter_count,
+            emitter_area,
+            images,
+            pages,
+        })
+    }
+}
+
+struct Lit {
+    lamps: Buffer,
+    canvases: Buffer,
+    tables: Buffer,
+    images: Buffer,
+    textures: BindGroup,
+    pages: Vec<Buffer>,
+    /// Filled in as far as the light goes.
+    view: View,
+}
+
+impl Lit {
+    fn new(
+        gpu: &Gpu,
+        pipeline: &ComputePipeline,
+        solid: &Solid,
+        studio: &Studio,
+    ) -> Result<Self, String> {
+        let table = studio.lights.table()?;
+        let mut page = Pages::new(PAGES as u32, 1, &gpu.device.limits());
+        let known = solid.images.len() as u32;
+        let packed = lights::pack(&table, &studio.environment, known, &mut page)?;
+        let (page, images) = page.upload(gpu)?;
+        let around = &table.surroundings;
+        let mut view = View {
+            unit: table.unit,
+            exposure_unit: table.exposure_unit,
+            to_working: columns(studio.working_space.from_rec709()),
+            sky_turn: columns(around.turn),
+            sky_tint: around.tint,
+            sky_blur: around.blur,
+            sky_image: packed.sky_image,
+            sky_active: packed.sky_active.into(),
+            lamp_count: packed.lamps.len() as u32,
+            canvas_count: table.canvases.len() as u32,
+            emitter_count: solid.emitter_count,
+            emitter_area: solid.emitter_area,
+            ..View::zeroed()
+        };
+        if let Some(color) = around.background {
+            view.background = color.extend(1.).to_array();
+        }
+        if let Some(haze) = table.haze {
+            view.haze_kind = 1 + u32::from(haze.own);
+            view.haze = haze.extinction.extend(haze.scattering).to_array();
+            view.haze_color = haze.color.extend(haze.start).to_array();
+        }
+        let all = [solid.images.as_slice(), &images].concat();
+        let pages: Vec<_> = solid.pages.iter().chain(&page).cloned().collect();
+        let textures = group(gpu, pipeline, 1, &pages.iter().collect::<Vec<_>>())?;
+        Ok(Self {
+            lamps: gpu.storage("Lamps", &packed.lamps)?,
+            canvases: gpu.storage("Canvases", &packed.canvases)?,
+            tables: gpu.storage("Tables", &packed.tables)?,
+            images: gpu.storage("Pictures", &all)?,
+            textures,
+            pages,
+            view,
+        })
+    }
+}
+
+/// Bind these buffers in their order.
+fn group(
+    gpu: &Gpu,
+    pipeline: &ComputePipeline,
+    index: u32,
+    buffers: &[&Buffer],
+) -> Result<BindGroup, String> {
+    let entries: Vec<_> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, buffer)| binding(i as u32, buffer))
+        .collect();
+    checked(&gpu.device, || {
+        Ok(gpu.device.create_bind_group(&BindGroupDescriptor {
+            label: Some("Path tracer"),
+            layout: &pipeline.get_bind_group_layout(index),
+            entries: &entries,
+        }))
+    })
+}
+
+fn compile(gpu: &Gpu, source: &str) -> Result<ComputePipeline, String> {
+    checked(&gpu.device, || {
+        let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Path tracer"),
+            source: ShaderSource::Wgsl(source.into()),
+        });
+        Ok(gpu
+            .device
+            .create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some("Path tracer"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            }))
+    })
+}
+
+/// The shader with one of its ways to keep light apart.
+macro_rules! shader {
+    ($record:literal) => {
+        concat!(
+            include_str!("path/scene.wgsl"),
+            include_str!("path/random.wgsl"),
+            include_str!("path/bsdf.wgsl"),
+            include_str!("path/below.wgsl"),
+            include_str!("path/lights.wgsl"),
+            include_str!($record),
+            include_str!("path/path.wgsl")
+        )
+    };
+}
+
+/// The device with the compiled shader. Drivers take seconds to compile it, so every scene
+/// uses the same one.
+#[derive(Clone)]
+struct Engine {
+    gpu: Gpu,
+    pipeline: ComputePipeline,
+    cleaner: ComputePipeline,
+    /// Only the Light Mixer needs it.
+    recorder: Arc<OnceLock<ComputePipeline>>,
+    lost: Arc<AtomicBool>,
+}
+
+impl Engine {
+    fn get() -> Result<Self, String> {
+        static KEPT: Mutex<Option<Engine>> = Mutex::new(None);
+        // Others wait until it is there instead of compiling another one.
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(engine) = &*kept
+            && !engine.lost.load(Ordering::Relaxed)
+        {
+            return Ok(engine.clone());
+        }
+        *kept = None;
+        let engine = Self::new()?;
+        *kept = Some(engine.clone());
+        Ok(engine)
+    }
+
+    fn new() -> Result<Self, String> {
+        let gpu = Gpu::open()?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        gpu.device
+            .set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
+        let pipeline = compile(&gpu, shader!("path/record_none.wgsl"))?;
+        let cleaner = checked(&gpu.device, || Ok(clean::pipeline(&gpu.device)))?;
+        Ok(Self {
+            gpu,
+            pipeline,
+            cleaner,
+            recorder: Arc::default(),
+            lost,
+        })
+    }
+
+    fn recorder(&self) -> Result<ComputePipeline, String> {
+        if let Some(pipeline) = self.recorder.get() {
+            return Ok(pipeline.clone());
+        }
+        let limits = self.gpu.device.limits();
+        if limits.max_storage_buffers_per_shader_stage < 18
+            || limits.max_bindings_per_bind_group < 15
+        {
+            return Err("This GPU cannot keep the lights apart. Choose the CPU.".into());
+        }
+        let pipeline = compile(&self.gpu, shader!("path/record.wgsl"))?;
+        Ok(self.recorder.get_or_init(|| pipeline).clone())
+    }
+}
+
+/// Compile what the GPU needs for any scene, which takes some seconds the first time. Call
+/// it from a thread of its own before the first picture, so that one starts sooner.
+pub fn prepare_gpu() -> Result<(), String> {
+    Engine::get().map(|_| ())
+}
+
+/// A scene on the device.
+pub(crate) struct Tracer {
+    engine: Engine,
+    solid: Solid,
+    lit: Option<Lit>,
+}
+
+impl Tracer {
+    pub fn new(studio: &Studio) -> Result<Self, String> {
+        if studio.volumes.active() || studio.objects.iter().any(|o| o.materialx.is_some()) {
+            return Err("The GPU does not trace MaterialX graphs yet. Choose the CPU.".into());
+        }
+        let engine = Engine::get()?;
+        // Two copies of a large scene may not fit.
+        engine.gpu.settle()?;
+        Ok(Self {
+            solid: Solid::new(&engine.gpu, studio)?,
+            engine,
+            lit: None,
+        })
+    }
+
+    /// The light of the scene changed.
+    pub fn forget_lights(&mut self) {
+        self.lit = None;
+    }
+
+    /// Begin a picture. [Run::record] keeps this many parts of its light apart, if any.
+    pub fn start(
+        &mut self,
+        studio: &Studio,
+        job: &Job,
+        camera: Camera,
+        parts: Option<usize>,
+    ) -> Result<Run, String> {
+        if job.view.sampler != crate::Sampler::Independent || job.noise_threshold.is_some() {
+            return Err(
+                "The GPU takes the same number of independent samples everywhere. Choose the CPU for other samplers."
+                    .into(),
+            );
+        }
+        if self.lit.is_none() {
+            let Engine { gpu, pipeline, .. } = &self.engine;
+            self.lit = Some(Lit::new(gpu, pipeline, &self.solid, studio)?);
+        }
+        let lit = self.lit.as_ref().ok_or("The light is missing")?;
+        let s = &job.settings;
+        let output = (studio.working_space != job.output_space)
+            .then(|| studio.working_space.transform_to(job.output_space));
+        let mut planes = 0;
+        let mut count = 0;
+        if s.denoise && !job.denoise {
+            (planes, count) = (GUIDES, GUIDE_PLANES);
+        }
+        if job.passes || job.denoise {
+            (planes, count) = (planes | PASSES, count + PASS_PLANES);
+            if job.passes && output.is_some() {
+                (planes, count) = (planes | VARIANCE, count + 1);
+            }
+        }
+        let [x, y] = camera.at;
+        let record = parts.map_or(0, |count| HEAD + 3 * count);
+        let view = View {
+            record: record as u32,
+            eye: camera.eye.to_array(),
+            forward: camera.forward.to_array(),
+            right: camera.right.to_array(),
+            up: camera.up.to_array(),
+            scale: camera.scale,
+            aperture: camera.aperture,
+            focus: camera.focus,
+            corner: [
+                x as f32 - 0.5 * camera.frame[0] as f32,
+                y as f32 - 0.5 * camera.frame[1] as f32,
+            ],
+            transparent: s.transparent.into(),
+            width: s.width,
+            height: s.height,
+            frame_width: camera.frame[0],
+            first_pixel: y.wrapping_mul(camera.frame[0]).wrapping_add(x),
+            seed: s.seed,
+            bounces: s.bounces,
+            planes,
+            glimpse: GLIMPSE / s.exposure,
+            output: columns(output.unwrap_or_default()),
+            ..lit.view
+        };
+        let gpu = self.engine.gpu.clone();
+        let limit = gpu.device.limits().max_compute_workgroups_per_dimension;
+        if s.width.max(s.height).div_ceil(GROUP) > limit {
+            return Err("The picture is too wide or too high for the GPU".into());
+        }
+        let bytes = u64::from(s.width) * u64::from(s.height) * 16;
+        let kept = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
+        let film = gpu.buffer("Film", bytes, kept)?;
+        let notes = gpu.buffer("Passes", bytes * count as u64, kept)?;
+        let uniform = gpu.buffer(
+            "View",
+            size_of::<View>() as u64,
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        )?;
+        let recorder = match parts {
+            Some(_) => Some(record::Recorder::new(
+                &self.engine,
+                [s.width, s.height],
+                record,
+            )?),
+            None => None,
+        };
+        let solid = &self.solid;
+        let mut buffers = vec![
+            &solid.nodes,
+            &solid.triangles,
+            &solid.attributes,
+            &solid.objects,
+            &solid.looks,
+            &lit.images,
+            &lit.tables,
+            &lit.lamps,
+            &solid.emitters,
+            &uniform,
+            &lit.canvases,
+            &film,
+            &notes,
+        ];
+        let (pipeline, textures) = match &recorder {
+            Some(own) => {
+                buffers.extend([&own.parts, &own.others]);
+                let pages = lit.pages.iter().collect::<Vec<_>>();
+                (&own.pipeline, group(&gpu, &own.pipeline, 1, &pages)?)
+            }
+            None => (&self.engine.pipeline, lit.textures.clone()),
+        };
+        let groups = [group(&gpu, pipeline, 0, &buffers)?, textures];
+        Ok(Run {
+            pipeline: pipeline.clone(),
+            cleaner: self.engine.cleaner.clone(),
+            groups,
+            film: (film, bytes),
+            notes,
+            uniform,
+            view,
+            target: s.samples,
+            budget: FIRST,
+            most: u64::MAX,
+            most_samples: MOST_SAMPLES,
+            window: [0, s.height],
+            recorder,
+            gpu,
+        })
+    }
+}
+
+pub(crate) struct Camera {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub scale: f32,
+    pub aperture: f32,
+    pub focus: f32,
+    /// Pixels of the whole frame, and where the picture lies in it.
+    pub frame: [u32; 2],
+    pub at: [u32; 2],
+}
+
+/// What a pixel collected, as sums.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Collected {
+    pub sum: Vec4,
+    pub samples: u32,
+    /// Plain light and the brightness of the rest, color and its square, normal and hits,
+    /// place.
+    pub guide: [Vec4; GUIDE_PLANES],
+    /// Albedo and hits, first light and distance, normal, squared deviations, and those of
+    /// the output space.
+    pub passes: [Vec4; PASS_PLANES + 1],
+}
+
+/// A picture that grows on the device.
+pub(crate) struct Run {
+    gpu: Gpu,
+    pipeline: ComputePipeline,
+    cleaner: ComputePipeline,
+    groups: [BindGroup; 2],
+    film: (Buffer, u64),
+    notes: Buffer,
+    uniform: Buffer,
+    view: View,
+    target: u32,
+    /// Paths of the next dispatch, and how many there may be at most.
+    budget: u64,
+    most: u64,
+    most_samples: u32,
+    /// The rows that are traced, from the first one to the one after the last.
+    window: [u32; 2],
+    recorder: Option<record::Recorder>,
+}
+
+impl Run {
+    pub fn name(&self) -> &str {
+        &self.gpu.name
+    }
+
+    /// Whole sweeps over the picture, and pixels of the next one.
+    pub fn done(&self) -> (u32, usize) {
+        let next = self.view.row as usize * self.view.width as usize;
+        (self.view.sample, next)
+    }
+
+    /// Every path that was traced.
+    pub fn paths(&self) -> u64 {
+        let v = &self.view;
+        let pixels =
+            u64::from(v.height) * u64::from(v.sample) + u64::from(v.row) * u64::from(v.samples);
+        u64::from(v.width) * pixels
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.view.sample == self.target
+    }
+
+    /// Trace for a small part of a second.
+    pub fn step(&mut self) -> Result<(), String> {
+        if self.is_complete() {
+            return Ok(());
+        }
+        let v = &mut self.view;
+        let width = u64::from(v.width);
+        let [top, end] = self.window;
+        if v.row == top {
+            let whole = self.budget / (width * u64::from(end - top));
+            let least = if v.sample < SINGLE { 1 } else { TOGETHER };
+            let samples = whole.clamp(least.into(), MOST_SAMPLES.into()) as u32;
+            v.samples = samples.min(self.target - v.sample).min(self.most_samples);
+        }
+        let left = end - v.row;
+        let rows = self.budget.min(self.most) / (width * u64::from(v.samples));
+        let rows = rows.min(u64::from(left)) as u32;
+        v.rows = if rows == left {
+            left
+        } else {
+            (rows / GROUP * GROUP).max(GROUP).min(left)
+        };
+        let groups = [v.width.div_ceil(GROUP), v.rows.div_ceil(GROUP)];
+        let paths = width * u64::from(v.rows) * u64::from(v.samples);
+        let gpu = &self.gpu;
+        let started = Instant::now();
+        checked(&gpu.device, || {
+            gpu.queue
+                .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.view));
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.groups[0], &[]);
+                pass.set_bind_group(1, &self.groups[1], &[]);
+                pass.dispatch_workgroups(groups[0], groups[1], 1);
+            }
+            gpu.wait(gpu.queue.submit([encoder.finish()]))
+        })?;
+        let spent = started.elapsed().as_secs_f64().max(1e-5);
+        let change = (STEP.as_secs_f64() / spent).clamp(0.25, 4.);
+        self.budget = ((paths as f64 * change) as u64).max(u64::from(GROUP) * width);
+        let v = &mut self.view;
+        v.row += v.rows;
+        if v.row == end {
+            v.row = top;
+            v.sample += v.samples;
+        }
+        Ok(())
+    }
+
+    /// What was collected so far. Pixels without a sample stay empty. Guides and passes are
+    /// left out unless they are asked for, which saves most of the time.
+    pub fn read(&self, guides: bool, passes: bool) -> Result<Vec<Collected>, String> {
+        let bytes = self.film.1;
+        let kept = |plane: u32| self.view.planes & plane != 0;
+        let first = if kept(GUIDES) { GUIDE_PLANES } else { 0 };
+        let mut parts = vec![(&self.film.0, 0, bytes)];
+        let mut plane = |i: usize| parts.push((&self.notes, i as u64 * bytes, bytes));
+        let guides = if guides { first } else { 0 };
+        (0..guides).for_each(&mut plane);
+        if passes && kept(PASSES) {
+            let count = PASS_PLANES + usize::from(kept(VARIANCE));
+            (first..first + count).for_each(&mut plane);
+        }
+        let read = self.gpu.read(&parts)?;
+        let film = &read[0];
+        let count = film.len();
+        let (guides, passes) = read[1..].split_at(guides);
+        let (sweeps, next) = self.done();
+        let mut out = reserve(count)?;
+        film.par_iter()
+            .enumerate()
+            .map(|(i, sum)| {
+                let samples = sweeps + if i < next { self.view.samples } else { 0 };
+                if samples == 0 {
+                    return Collected::default();
+                }
+                let plane = |planes: &[Vec<[f32; 4]>], j: usize| {
+                    planes.get(j).map_or(Vec4::ZERO, |p| Vec4::from(p[i]))
+                };
+                Collected {
+                    sum: Vec4::from(*sum),
+                    samples,
+                    guide: std::array::from_fn(|j| plane(guides, j)),
+                    passes: std::array::from_fn(|j| plane(passes, j)),
+                }
+            })
+            .collect_into_vec(&mut out);
+        for pixel in &out {
+            judge(pixel.sum)?;
+        }
+        Ok(out)
+    }
+}
+
+/// What the shader tells about a pixel that it gave up.
+fn judge(sum: Vec4) -> Result<(), String> {
+    if sum.w >= 0. && sum.is_finite() {
+        return Ok(());
+    }
+    Err(match sum.w {
+        -1. => crate::bsdf::NESTING.into(),
+        -3. => "Glass within glass is limited to 16 layers on the GPU".into(),
+        _ => "Non-finite path sample. Check material and lighting ranges.".into(),
+    })
+}

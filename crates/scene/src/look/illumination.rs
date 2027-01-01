@@ -4,6 +4,8 @@ use super::light_pattern::sampling::{Fields, Projection};
 use super::{Environment, Panorama, SceneLight, SceneLook, lights, medium, studio, surroundings};
 use bevy::prelude::*;
 use pentimento_ipc::{LightKind, LightSettings, LightingSettings, SurroundingsKind};
+use pentimento_renderer::table;
+use rayon::prelude::*;
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -30,6 +32,53 @@ impl Source {
             light,
             color,
             projection,
+        }
+    }
+
+    /// The lamp as data. `glow` is how much of a directional one haze shows.
+    fn table(&self, glow: f32) -> table::Lamp {
+        let s = &self.light;
+        let (at, forward) = (self.place.translation, *self.place.forward());
+        let light = self.color * s.intensity;
+        let round = match s.radius > 0. {
+            true => table::LampShape::Ball {
+                center: at,
+                radius: s.radius,
+            },
+            false => table::LampShape::Point { at },
+        };
+        let (shape, share) = match s.kind {
+            LightKind::Directional => {
+                let toward = *self.place.back();
+                (table::LampShape::Directional { toward }, 1.)
+            }
+            LightKind::Area => {
+                // Their cross product points where the light goes.
+                let shape = table::LampShape::Rectangle {
+                    center: at,
+                    u: self.place.rotation * Vec3::Y * s.size[1],
+                    v: self.place.rotation * Vec3::X * s.size[0],
+                };
+                (shape, PI.recip())
+            }
+            _ => (round, (4. * PI).recip()),
+        };
+        let outer = (s.cone * 0.5).to_radians();
+        table::Lamp {
+            shape,
+            energy: light * share,
+            cone: (s.kind == LightKind::Spot).then(|| table::Cone {
+                direction: forward,
+                cos_inner: (outer * (1. - s.blend)).cos(),
+                cos_outer: outer.cos(),
+                squared: true,
+            }),
+            projection: self.projection.as_ref().map(Projection::table),
+            shadows: s.shadows,
+            glow: match s.kind {
+                LightKind::Directional => light * glow / (4. * PI),
+                _ => Vec3::ZERO,
+            },
         }
     }
 
@@ -265,6 +314,52 @@ impl Setup {
 }
 
 impl Illumination {
+    /// All light as data, for a tracer on the GPU.
+    pub(crate) fn table(&self) -> Result<table::LightTable, String> {
+        let glow = self.medium.as_ref().map_or(0., |m| m.glow);
+        let panorama = match &self.around {
+            SurroundingLight::Studio(env) => env.table(),
+            SurroundingLight::File(env) => env.light.table(),
+            SurroundingLight::Sky(sky) => {
+                // Fine enough for the horizon, where the ground begins at once.
+                let size = [2048, 1024];
+                let looks = |i| super::environment::direction(size, i % size[0], i / size[0]);
+                let texels = (0..size[0] * size[1]).into_par_iter();
+                table::Picture {
+                    width: size[0],
+                    height: size[1],
+                    pixels: table::Pixels::Linear(texels.map(|i| sky.at(looks(i))).collect()),
+                    repeats: false,
+                }
+            }
+        };
+        let (canvases, canvas_pictures) = crate::export::tracer::canvases::table(&self.canvases)?;
+        Ok(table::LightTable {
+            lamps: self.sources.iter().map(|s| s.table(glow)).collect(),
+            surroundings: table::Surroundings {
+                panorama,
+                turn: Mat3::from_quat(self.rotation),
+                tint: self.tint,
+                background: self.background,
+                blur: self.blur,
+            },
+            haze: self.medium.as_ref().map(|m| table::Haze {
+                extinction: m.extinction,
+                start: m.start,
+                color: match m.own > 0. {
+                    true => m.color * m.own * self.tint,
+                    false => m.color,
+                },
+                own: m.own > 0.,
+                scattering: m.scattering,
+            }),
+            canvases,
+            canvas_pictures,
+            unit: self.unit,
+            exposure_unit: self.exposure_unit,
+        })
+    }
+
     pub(crate) fn environment(&self, dir: Vec3, primary: bool, jitter: Vec2) -> Vec3 {
         let mut dir = self.rotation * dir;
         if primary {

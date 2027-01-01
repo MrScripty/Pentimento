@@ -1,6 +1,7 @@
 //! Sample the same projection, water field and slide that the viewport uses.
 //! Keep a single shared field for each sharpness in a render.
 use super::*;
+use pentimento_renderer as render;
 use std::f32::consts::TAU;
 
 #[derive(Default)]
@@ -83,6 +84,38 @@ fn sample(
 }
 
 impl Projection {
+    pub(crate) fn table(&self) -> render::table::Projection {
+        use render::table::{Picture, Pixels, Slide as Shown};
+        let slide = match &self.image {
+            Image::Water(net) => Shown::Water {
+                net: Picture {
+                    width: caustics::EDGE as u32,
+                    height: caustics::EDGE as u32,
+                    pixels: Pixels::Gray(net.clone()),
+                    repeats: true,
+                },
+                first: self.first,
+                second: self.second,
+                sway: self.sway,
+            },
+            Image::Picture(slide) => Shown::Picture {
+                picture: Picture {
+                    width: slide.width,
+                    height: slide.height,
+                    pixels: Pixels::Linear(slide.linear_pixels().collect()),
+                    repeats: self.repeat,
+                },
+                moved: self.first,
+            },
+        };
+        let rows = self.rows;
+        render::table::Projection {
+            rows: [rows.x_axis, rows.y_axis, rows.z_axis],
+            slide,
+            strength: self.strength,
+        }
+    }
+
     pub(crate) fn at(&self, position: Vec3) -> Vec3 {
         let whole = position.extend(1.);
         let depth = self.rows.z_axis.dot(whole);

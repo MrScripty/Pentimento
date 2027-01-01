@@ -313,3 +313,140 @@ fn the_ground_is_traced_while_it_shows_and_is_never_exported() {
     world.entity_mut(ground).insert(Visibility::Hidden);
     assert_eq!(shown(&mut world), [object]);
 }
+
+/// Lamps, patterns, haze, surroundings and canvases reach the graphics card as data. It
+/// must find the same light in them as the processor, which calls the functions.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn the_graphics_card_sees_the_light_of_the_scene() {
+    use pentimento_ipc::{LightPattern, LightPatternKind, Medium, MediumKind};
+    use pentimento_renderer::{Job, RenderDevice, Renderer, View};
+    let spot = |radius| {
+        let mut spot = LightSettings::new(LightKind::Spot);
+        (spot.intensity, spot.radius) = (60., radius);
+        spot.pattern = Some(LightPattern {
+            size: 0.6,
+            ..LightPattern::new(LightPatternKind::Caustics, LightKind::Spot)
+        });
+        spot
+    };
+    let mut area = LightSettings::new(LightKind::Area);
+    (area.size, area.intensity) = ([1.2, 0.4], 25.);
+    let mut sun = LightSettings::new(LightKind::Directional);
+    sun.intensity = 2.;
+    let mut slide = LightSettings::new(LightKind::Directional);
+    slide.intensity = 4.;
+    slide.pattern = Some(LightPattern {
+        repeat: true,
+        ..LightPattern::new(LightPatternKind::Picture, LightKind::Directional)
+    });
+    let picture = crate::look::example_slide();
+    let mut water = Medium::new(MediumKind::ClearWater);
+    (water.visibility, water.glow) = (9., 0.8);
+    let haze = Medium {
+        color: Some([0.4, 0.5, 0.6]),
+        start: 1.5,
+        ..water.clone()
+    };
+    let mut own = water.clone();
+    own.scattering = 0.;
+    let kinds = [
+        (SurroundingsKind::SoftBox, vec![spot(0.)], None),
+        (
+            SurroundingsKind::ThreePoint,
+            vec![spot(0.2), area],
+            Some(water),
+        ),
+        (SurroundingsKind::Sky, vec![], Some(haze)),
+        (SurroundingsKind::Rim, vec![sun, slide], Some(own)),
+    ];
+    for (i, (kind, lamps, medium)) in kinds.into_iter().enumerate() {
+        let trace = |device, samples| {
+            let mut scenery = Scenery::new(0.8);
+            let surface = scenery.look(
+                StandardMaterial {
+                    perceptual_roughness: 0.3,
+                    ..default()
+                },
+                body([0.5, 0., 0., 0.], Vec3::ZERO, Vec3::ZERO),
+            );
+            scenery.pieces.push(square(Vec3::ZERO, 4., surface));
+            scenery
+                .pieces
+                .push(square(Vec3::new(0.3, 0.5, 0.), 0.8, surface));
+            for (j, lamp) in lamps.iter().enumerate() {
+                let place = Transform::from_xyz(1.5 - 2. * j as f32, 2., 1.);
+                scenery.world.spawn((
+                    crate::look::SceneLight {
+                        id: j as u32,
+                        settings: lamp.clone(),
+                        slide: Some(picture.clone()),
+                    },
+                    place.looking_at(Vec3::ZERO, Vec3::Y),
+                ));
+            }
+            let mut look = scenery.world.resource_mut::<crate::look::SceneLook>();
+            look.surroundings.kind = kind;
+            look.surroundings.rotation = 40.;
+            look.surroundings.blur = if i == 1 { 0.2 } else { 0. };
+            look.surroundings.background = i != 3;
+            look.medium = medium.clone();
+            let mut lights = Setup::capture(&mut scenery.world).prepare(2.5, false);
+            lights.exposure_unit = 0.7;
+            lights.canvases = vec![
+                canvases::example(Vec3::new(-0.6, 0.5, 1.2), false),
+                canvases::example(Vec3::new(-0.3, 0.3, 1.6), true),
+            ];
+            let scene = Scene {
+                pieces: scenery.pieces,
+                looks: scenery.looks,
+                ..default()
+            };
+            let scene = input::convert(scene, vec![]).unwrap();
+            let mut renderer = Renderer::with_space(scene, lights, ColorSpace::AcesCg).unwrap();
+            let job = Job {
+                settings: RenderSettings {
+                    width: 48,
+                    height: 40,
+                    eye: [0.3, 1.2, 3.5],
+                    target: [0., 0.3, 0.],
+                    samples,
+                    bounces: 2,
+                    denoise: false,
+                    ..default()
+                },
+                view: View::default(),
+                device,
+                ..default()
+            };
+            let frame = match device {
+                RenderDevice::Cpu => renderer.render(&job, |_, _| true).unwrap().unwrap(),
+                RenderDevice::Gpu => {
+                    let mut run = renderer.gpu_progressive(&job).unwrap();
+                    while !run.step().unwrap().complete {}
+                    run.preview().unwrap()
+                }
+            };
+            // Means of blocks have little noise.
+            let mut blocks = vec![Vec3::ZERO; 6 * 5];
+            for (i, p) in frame.pixels().enumerate() {
+                blocks[i / 48 / 8 * 6 + i % 48 / 8] += Vec3::new(p[0], p[1], p[2]) / 64.;
+            }
+            blocks
+        };
+        let (slow, fast) = (
+            trace(RenderDevice::Cpu, 1024),
+            trace(RenderDevice::Gpu, 4096),
+        );
+        let sums = [&slow, &fast].map(|v| v.iter().sum::<Vec3>() / v.len() as f32);
+        let most = slow
+            .iter()
+            .zip(&fast)
+            .map(|(a, b)| (a - b).abs().max_element());
+        let (most, mean) = (most.fold(0., f32::max), sums[0].max_element());
+        eprintln!("{kind:?}: {} {}, off by {most} at most", sums[0], sums[1]);
+        assert!(sums[0].abs_diff_eq(sums[1], 0.006 * mean), "{kind:?}");
+        assert!(mean > 0.01 && most < 0.05 * mean, "{kind:?}");
+    }
+}

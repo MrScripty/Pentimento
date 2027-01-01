@@ -14,6 +14,17 @@ The comparison found skin 56% too bright under surroundings and glowing meshes, 
 * The compensated lobe restores energy lost by single scattering. The [single-scattering test](../../../crates/renderer/src/bsdf/tests.rs) expects about 31% return from a fully rough white metal at normal incidence. The complete surface test on main requires at least 97.5%. Verify the complete model under uniform illumination, including mixed lobes. In [lit surface sampling](../../../crates/renderer/src/surface.rs), check that HDR texture values above one cannot amplify reflected light. Preserve signed HDR emission.
 * Preserve the default-on `denoise` setting, saved project and agent compatibility, and incremental editor and browser filtering from `e3d7350`. The proposal's [native output filter](../../../crates/renderer/src/shot/native/denoise.rs) is optional. Test saved files with and without the setting, noise reduction and stability of deterministic lighting, signed colors, transparency, untouched raw passes and cancellation.
 
+## R · Render page
+
+* Baking shows neither overlaps nor texel density in the view, and not the result on the object.
+* The queue doesn't survive a restart of the editor.
+* The editor keeps drawing the scene behind the traced picture, which takes up to half of the card.
+
+## G · GPU path
+
+* MaterialX graphs, fog, the Halton sampler and adaptive sampling are refused. The headless renderer and the agent use graphs and keep the hybrid path until M4 moves them.
+* The Light Mixer falls back to the hybrid path without a message when the card can't keep the lights apart.
+
 ## A · Worker limits for large jobs
 
 The [worker](../../../crates/renderer/src/agent.rs) caps requests at 16 MiB. Use `exr_chunks` for multichannel stills above the 1,048,576 pixel inline pass limit. Ordinary renders and bakes permit up to 8,388,608 pixels and camera light maps permit 2,097,152 pixels. A 1920 × 1080 editable map passed an independent process restart. Chunked exports are read in blocks of up to 1 MiB, but the full encoded file still occupies worker memory. CPU sweeps support cancellation between commands. GPU, bake and light map requests remain synchronous. Packed input uploads support 512 MiB of staged geometry and textures. Qualify streaming encoding, interruption and recovery before full-resolution batch production.

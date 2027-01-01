@@ -8,6 +8,7 @@ use std::time::Duration;
 use wgpu::*;
 
 mod denoise;
+pub(crate) mod path;
 pub(crate) mod resident;
 #[cfg(test)]
 mod tests;

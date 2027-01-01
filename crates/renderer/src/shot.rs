@@ -193,14 +193,19 @@ impl OfflineRender {
         view: View,
         working_space: ColorSpace,
     ) -> Result<Self, String> {
-        let mut film = Film::new(settings, view, ColorSpace::Rec709)?;
-        if working_space != film.space
-            && let Some(cleaner) = &mut film.cleaner
-        {
-            cleaner.output = Some(working_space.transform_to(film.space));
-        }
+        settings.film_spec(&view)?;
         let mut studio = Studio::prepare(scene, lights, working_space)?;
         studio.prepare_lights()?;
+        Self::of(studio, settings, view)
+    }
+
+    fn of(studio: Studio, settings: RenderSettings, view: View) -> Result<Self, String> {
+        let mut film = Film::new(settings, view, ColorSpace::Rec709)?;
+        if studio.working_space != film.space
+            && let Some(cleaner) = &mut film.cleaner
+        {
+            cleaner.output = Some(studio.working_space.transform_to(film.space));
+        }
         Ok(Self { studio, film })
     }
     pub fn rows(&self) -> usize {

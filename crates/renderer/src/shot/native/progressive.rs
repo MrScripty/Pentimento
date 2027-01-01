@@ -29,9 +29,9 @@ pub struct Progressive<'a> {
 /// prepared scene, lighting, working space or material bindings.
 pub(crate) struct Paused {
     job: Job,
-    film: Film,
-    pixels: Vec<Pixel>,
-    progress: Progress,
+    pub(super) film: Film,
+    pub(super) pixels: Vec<Pixel>,
+    pub(super) progress: Progress,
     converged: usize,
     identity: Vec<u8>,
 }
@@ -126,30 +126,7 @@ impl<'a> Progressive<'a> {
             let (count, _) = settings.film_spec(&job.view)?;
             check_header(bytes, &identity, count, settings.denoise)?;
         }
-        let film = Film::new(settings, job.view, job.output_space)?;
-        let count = film.pixels.len();
-        let bytes = count
-            .checked_mul(size_of::<Pixel>())
-            .and_then(|b| b.checked_add(count.min(TILE) * (size_of::<Work>() + size_of::<Pixel>())))
-            .ok_or("Progressive workspace overflow")?;
-        painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(count).map_err(|e| e.to_string())?;
-        pixels.resize(count, Pixel::default());
-        let mut run = Paused {
-            job: job.clone(),
-            film,
-            pixels,
-            identity,
-            converged: 0,
-            progress: Progress {
-                samples: 0,
-                next_pixel: 0,
-                target: job.settings.samples,
-                paths: 0,
-                complete: false,
-            },
-        };
+        let mut run = Paused::new(job, identity)?;
         if let Some(bytes) = checkpoint {
             run.restore(bytes)?;
         }
@@ -251,86 +228,30 @@ impl<'a> Progressive<'a> {
     }
 
     fn output(&self) -> Option<Mat3> {
-        let working = self.renderer.working_space();
-        (working != self.state.job.output_space)
-            .then(|| working.transform_to(self.state.job.output_space))
+        self.state.output(self.renderer.working_space())
     }
 
     fn report(&self) -> RenderReport {
-        RenderReport {
-            device: "CPU".into(),
-            size: [
-                self.state.job.settings.width,
-                self.state.job.settings.height,
-            ],
-            paths: self.state.progress.paths,
-            working_space: self.renderer.working_space(),
-            output_space: self.state.job.output_space,
-        }
+        self.state
+            .report("CPU".into(), self.renderer.working_space())
     }
 
     /// Unfiltered beauty in the requested output space without auxiliary
     /// passes. Unsampled pixels remain transparent black.
     pub fn preview(&self) -> Result<Frame, String> {
-        self.so_far(false)
+        self.state.so_far(false, self.report())
     }
 
     /// As [Self::preview], but filtered like the finished picture if
     /// settings.denoise is on. The statistics of the job stay as they are.
     pub fn cleaned_preview(&self) -> Result<Frame, String> {
-        self.so_far(self.state.film.cleaner.is_some())
+        self.state.so_far(true, self.report())
     }
 
     /// One pass of the picture so far for the screen. Pixels without a sample are
     /// transparent.
     pub fn pass_rgba8(&self, pass: Pass) -> Result<Vec<u8>, String> {
-        let state = &self.state;
-        if state.job.output_space != ColorSpace::Rec709 {
-            return Err("The screen requires Rec.709 output".into());
-        }
-        let passes = state.pixels.par_iter();
-        let passes = passes.map(|p| (p.samples > 0).then(|| p.passes(false)));
-        Ok(passes::rgba8(&state.film, passes, self.output(), pass))
-    }
-
-    fn so_far(&self, clean: bool) -> Result<Frame, String> {
-        let state = &self.state;
-        let mut settings = state.job.settings.clone();
-        settings.denoise = clean;
-        settings.samples = if state.progress.complete {
-            state.progress.target
-        } else {
-            state.progress.samples.max(1)
-        };
-        let spp = settings.samples as f32;
-        let mut film = Film::new(settings, state.job.view, state.job.output_space)?;
-        let transform = self.output();
-        // The filter works in the space of the light and converts at its end.
-        let direct = transform.filter(|_| !clean);
-        for (dst, pixel) in film.pixels.iter_mut().zip(&state.pixels) {
-            let value = pixel.scaled_sum(spp);
-            *dst = direct.map_or(value, |m| (m * value.truncate()).extend(value.w));
-        }
-        film.first = film.pixels.len();
-        if let (Some(cleaner), Some(from)) = (&mut film.cleaner, &state.film.cleaner) {
-            cleaner.output = transform;
-            let sources = from.saved_guides().iter().zip(&state.pixels);
-            for (guide, (source, pixel)) in cleaner.guides().iter_mut().zip(sources) {
-                *guide = *source;
-                if pixel.samples > 0 {
-                    guide.scale(spp / pixel.samples as f32);
-                }
-            }
-            film.clean(usize::MAX);
-        }
-        if film.pixels.iter().any(|p| !p.is_finite()) {
-            return Err("Color conversion overflowed the preview".into());
-        }
-        Ok(Frame {
-            report: self.report(),
-            film,
-            passes: None,
-        })
+        self.state.pass_rgba8(pass, self.renderer.working_space())
     }
 
     /// Consume a completed accumulation, applying the ordinary render's
@@ -341,17 +262,139 @@ impl<'a> Progressive<'a> {
         progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Option<Frame>, String> {
         let report = self.report();
-        let separate = self.output().is_some() && self.state.job.passes;
-        let mut state = self.state;
-        if !state.progress.complete {
+        self.state.finish(report, progress)
+    }
+}
+
+/// What every progressive session does with its samples, wherever they were traced.
+impl Paused {
+    pub(super) fn new(job: &Job, identity: Vec<u8>) -> Result<Self, String> {
+        let mut settings = job.settings.clone();
+        settings.denoise &= !job.denoise;
+        let film = Film::new(settings, job.view, job.output_space)?;
+        let count = film.pixels.len();
+        let bytes = count
+            .checked_mul(size_of::<Pixel>())
+            .and_then(|b| b.checked_add(count.min(TILE) * (size_of::<Work>() + size_of::<Pixel>())))
+            .ok_or("Progressive workspace overflow")?;
+        painting::memory::room_for(bytes as u64).map_err(|e| e.to_string())?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(count).map_err(|e| e.to_string())?;
+        pixels.resize(count, Pixel::default());
+        Ok(Self {
+            job: job.clone(),
+            film,
+            pixels,
+            identity,
+            converged: 0,
+            progress: Progress {
+                samples: 0,
+                next_pixel: 0,
+                target: job.settings.samples,
+                paths: 0,
+                complete: false,
+            },
+        })
+    }
+
+    fn output(&self, working: ColorSpace) -> Option<Mat3> {
+        (working != self.job.output_space).then(|| working.transform_to(self.job.output_space))
+    }
+
+    pub(super) fn report(&self, device: String, working_space: ColorSpace) -> RenderReport {
+        RenderReport {
+            device,
+            size: [self.job.settings.width, self.job.settings.height],
+            paths: self.progress.paths,
+            working_space,
+            output_space: self.job.output_space,
+        }
+    }
+
+    pub(super) fn pass_rgba8(&self, pass: Pass, working: ColorSpace) -> Result<Vec<u8>, String> {
+        if self.job.output_space != ColorSpace::Rec709 {
+            return Err("The screen requires Rec.709 output".into());
+        }
+        let passes = self.pixels.par_iter();
+        let passes = passes.map(|p| (p.samples > 0).then(|| p.passes(false)));
+        Ok(passes::rgba8(
+            &self.film,
+            passes,
+            self.output(working),
+            pass,
+        ))
+    }
+
+    /// Filtered only if the job asks for it.
+    pub(super) fn so_far(&self, clean: bool, report: RenderReport) -> Result<Frame, String> {
+        let clean = clean && self.film.cleaner.is_some();
+        let mut settings = self.job.settings.clone();
+        settings.denoise = clean;
+        settings.samples = if self.progress.complete {
+            self.progress.target
+        } else {
+            self.progress.samples.max(1)
+        };
+        let spp = settings.samples as f32;
+        let mut film = Film::new(settings, self.job.view, self.job.output_space)?;
+        let transform = self.output(report.working_space);
+        // The filter works in the space of the light and converts at its end.
+        let direct = transform.filter(|_| !clean);
+        film.pixels
+            .par_iter_mut()
+            .zip(&self.pixels)
+            .for_each(|(dst, pixel)| {
+                let value = pixel.scaled_sum(spp);
+                *dst = direct.map_or(value, |m| (m * value.truncate()).extend(value.w));
+            });
+        film.first = film.pixels.len();
+        if let (Some(cleaner), Some(from)) = (&mut film.cleaner, &self.film.cleaner) {
+            cleaner.output = transform;
+            cleaner
+                .guides()
+                .par_iter_mut()
+                .zip(from.saved_guides())
+                .zip(&self.pixels)
+                .for_each(|((guide, source), pixel)| {
+                    *guide = *source;
+                    if pixel.samples > 0 {
+                        guide.scale(spp / pixel.samples as f32);
+                    }
+                });
+            film.clean(usize::MAX);
+        }
+        if film.pixels.par_iter().any(|p| !p.is_finite()) {
+            return Err("Color conversion overflowed the preview".into());
+        }
+        Ok(Frame {
+            report,
+            film,
+            passes: None,
+        })
+    }
+
+    pub(super) fn finish(
+        mut self,
+        report: RenderReport,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        let separate = self.output(report.working_space).is_some() && self.job.passes;
+        if !self.progress.complete {
             return Err("Progressive sampling is incomplete".into());
         }
-        let mut passes = state.film.allocate_passes(&state.job)?;
-        for pixel in state.pixels {
-            state.film.store(pixel, passes.as_mut(), separate);
+        let mut passes = self.film.allocate_passes(&self.job)?;
+        for pixel in self.pixels {
+            self.film.store(pixel, passes.as_mut(), separate);
         }
-        self.renderer
-            .finish_frame(&state.job, state.film, passes, report, progress)
+        finish_frame(
+            &self.job,
+            self.film,
+            passes,
+            report,
+            progress,
+            #[cfg(feature = "gpu")]
+            None,
+        )
     }
 }
 

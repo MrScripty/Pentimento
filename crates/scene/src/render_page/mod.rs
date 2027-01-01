@@ -19,6 +19,7 @@ use crate::look::{
 };
 use crate::{EditModeState, OutboundUiMessages};
 use bevy::prelude::*;
+use bevy::render::renderer::RenderAdapterInfo;
 use bevy::window::PrimaryWindow;
 use pentimento_ipc::{
     BevyToUi, Comparison, EditMode, RenderPageCommand, RenderPageState, RenderTool, Solo,
@@ -44,6 +45,7 @@ pub(crate) struct RenderPage {
     /// An interface has asked for the state.
     wanted: bool,
     last: Option<RenderPageState>,
+    chosen_by: Option<ChosenBy>,
     progress: TraceProgress,
     stale: Stale,
     live: Option<Live>,
@@ -132,6 +134,10 @@ fn follow_command(world: &mut World, command: &RenderPageCommand) -> Result<(), 
                 && let Some(live) = &page.live
             {
                 live.worker.pause(next.paused);
+            }
+            if page.view.device != next.device {
+                page.chosen_by = Some(ChosenBy::Artist);
+                warm_up(next.device);
             }
             page.view = *next;
         }
@@ -271,6 +277,11 @@ fn follow(world: &mut World, page: &mut RenderPage) {
         return tell(world, "The traced view ended unexpectedly.".into());
     }
     if page.live.is_none() {
+        if page.chosen_by != Some(ChosenBy::Artist) {
+            page.chosen_by = Some(ChosenBy::Editor);
+            page.view.device = fastest(world);
+        }
+        warm_up(page.view.device);
         match Worker::start() {
             Ok(worker) => {
                 page.live = Some(Live {
@@ -368,7 +379,14 @@ fn follow(world: &mut World, page: &mut RenderPage) {
         live.sent = Some(shot);
     }
     let (picture, progress) = live.worker.news();
-    if let Some(progress) = progress {
+    if let Some(mut progress) = progress {
+        let editors = page.chosen_by == Some(ChosenBy::Editor);
+        if progress.phase == TracePhase::Failed && editors && page.view.device == TraceDevice::Gpu {
+            page.view.device = TraceDevice::Cpu;
+            let reason = progress.message.take().unwrap_or_default();
+            tell(world, format!("The processor traces this scene. {reason}"));
+            progress.phase = TracePhase::Preparing;
+        }
         page.progress = progress;
     }
     let newest = live.sent.as_ref().map_or(0, |s| s.number);
@@ -454,6 +472,67 @@ fn view(world: &mut World, of: &TracedView, last: Option<&Shot>) -> Result<Shot,
         device: of.device,
         place,
     })
+}
+
+/// Who chose the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChosenBy {
+    /// The editor, for this computer. It takes another one for what this one cannot trace.
+    Editor,
+    Artist,
+}
+
+/// A separate graphics card traces many times faster than the processor. One that is part
+/// of the processor may not, so that is left to the artist.
+fn fastest(world: &World) -> TraceDevice {
+    let separate = world
+        .get_resource::<RenderAdapterInfo>()
+        .is_some_and(|info| info.device_type == wgpu::DeviceType::DiscreteGpu);
+    match separate && render::GPU_ENABLED {
+        true => TraceDevice::Gpu,
+        false => TraceDevice::Cpu,
+    }
+}
+
+/// What traces a picture that is saved.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Saving {
+    pub device: render::RenderDevice,
+    /// The artist chose it, so nothing else may take its place.
+    pub fixed: bool,
+}
+
+impl Saving {
+    pub const CPU: Self = Self {
+        device: render::RenderDevice::Cpu,
+        fixed: true,
+    };
+}
+
+/// The device of the page, if an interface has one.
+pub(crate) fn saving(world: &World) -> Saving {
+    let Some(page) = world
+        .get_resource::<RenderPage>()
+        .filter(|page| page.wanted)
+    else {
+        return Saving::CPU;
+    };
+    let device = match page.chosen_by {
+        Some(_) => page.view.device,
+        None => fastest(world),
+    };
+    Saving {
+        device: worker::device(device),
+        fixed: page.chosen_by == Some(ChosenBy::Artist),
+    }
+}
+
+/// Let the graphics card get ready while the scene is copied.
+fn warm_up(device: TraceDevice) {
+    if device == TraceDevice::Gpu {
+        // The worker reports what goes wrong when it needs the card.
+        std::thread::spawn(render::prepare_gpu);
+    }
 }
 
 fn devices() -> Vec<TraceDevice> {

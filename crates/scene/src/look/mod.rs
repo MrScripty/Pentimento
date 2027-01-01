@@ -135,6 +135,12 @@ pub(crate) struct Panorama {
     pub light: Environment,
 }
 
+/// A picture of four colors that a lamp can throw.
+#[cfg(test)]
+pub(crate) fn example_slide() -> Arc<light_pattern::Slide> {
+    Arc::new(light_pattern::Slide::example())
+}
+
 /// The look of the scene apart from its objects and lights.
 #[derive(Resource, Clone, Default)]
 pub(crate) struct SceneLook {

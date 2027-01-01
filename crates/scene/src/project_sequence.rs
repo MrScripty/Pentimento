@@ -2,7 +2,9 @@
 //! moving light at one absolute time. Only staged files survive between frames.
 use super::*;
 use crate::animation::Cursor;
-use crate::export::{Batch, ExportConfirmation, PublicationError, tracer::Snapshot};
+use crate::export::tracer::Snapshot;
+use crate::export::{Batch, ExportConfirmation, PublicationError};
+use crate::render_page::Saving;
 use pentimento_ipc::{FrameRange, RenderProfile};
 use std::io::Write;
 
@@ -30,6 +32,7 @@ pub(super) struct Sequence {
     profile: RenderProfile,
     total: usize,
     exr: bool,
+    saving: Saving,
 }
 
 impl Sequence {
@@ -74,6 +77,7 @@ impl Sequence {
             profile,
             total,
             exr,
+            saving: Saving::CPU,
         })
     }
 
@@ -99,7 +103,9 @@ impl Sequence {
             }))?;
         }
         let mut world = self.document.output_world()?;
-        Snapshot::with_profile_at(&mut world, self.profile, seconds)
+        let mut shot = Snapshot::with_profile_at(&mut world, self.profile, seconds)?;
+        shot.saving = self.saving;
+        Ok(shot)
     }
 
     pub(super) fn render(
@@ -221,13 +227,15 @@ fn prepare(
     crate::animation::timeline::target(world, &request.object)?;
     let (document, _) = capture(world)?;
     let targets = desktop_targets(&document, request)?;
-    Sequence::new(
+    let mut job = Sequence::new(
         document,
         targets,
         PathBuf::from(&request.path),
         request.range,
         Some(request.profile),
-    )
+    )?;
+    job.saving = crate::render_page::saving(world);
+    Ok(job)
 }
 
 fn saved(files: &[PathBuf]) -> String {
