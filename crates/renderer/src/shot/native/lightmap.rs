@@ -236,6 +236,71 @@ impl Capture {
         PREFIX + SOURCE * self.sources.len()
     }
 
+    /// What another object than the first one in a pixel gets.
+    fn extra(&mut self, i: usize, object: u32) -> Result<&mut Extra, String> {
+        let stride = self.stride();
+        let row = self.overlaps.entry(i).or_default();
+        if let Some(index) = row.iter().position(|e| e.receiver.object == object) {
+            return Ok(&mut row[index]);
+        }
+        if self.extra_count.is_multiple_of(4096) {
+            reserve_receivers(4096, stride)?;
+        }
+        self.extra_count += 1;
+        row.push(Extra {
+            receiver: Receiver { object, count: 0 },
+            parts: vec![Vec3::ZERO; stride],
+        });
+        row.last_mut().ok_or_else(|| "A receiver is missing".into())
+    }
+
+    /// The light that the GPU recorded.
+    #[cfg(feature = "gpu")]
+    fn take(&mut self, records: crate::gpu::path::Records) -> Result<(), String> {
+        use crate::gpu::path::{HEAD, Records};
+        const OVERFLOW: &str = "Light contribution overflow";
+        let stride = self.stride();
+        let size = HEAD + 3 * stride;
+        let vector = |v: &[u32]| Vec3::from_array([v[0], v[1], v[2]].map(f32::from_bits));
+        match records {
+            Records::Rows(first, values) => {
+                let count = values.len() / size;
+                let pixels = first..first + count;
+                let valid = values
+                    .par_chunks_exact(size)
+                    .zip(&mut self.primary[pixels.clone()])
+                    .zip(&mut self.positions[pixels])
+                    .zip(
+                        self.parts[first * stride..][..count * stride].par_chunks_exact_mut(stride),
+                    )
+                    .map(|(((record, receiver), position), parts)| {
+                        *position = vector(record);
+                        (receiver.object, receiver.count) = (record[3], record[4]);
+                        for (part, value) in parts.iter_mut().zip(record[HEAD..].chunks_exact(3)) {
+                            *part = vector(value);
+                        }
+                        parts.iter().all(|p| p.is_finite())
+                    })
+                    .reduce(|| true, |a, b| a && b);
+                valid.then_some(()).ok_or_else(|| OVERFLOW.into())
+            }
+            Records::Others(first, values) => {
+                for record in values.chunks_exact(size) {
+                    let extra = self.extra(first + record[0] as usize, record[3])?;
+                    extra.receiver.count += record[4];
+                    for (part, value) in extra.parts.iter_mut().zip(record[HEAD..].chunks_exact(3))
+                    {
+                        *part += vector(value);
+                        if !part.is_finite() {
+                            return Err(OVERFLOW.into());
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn add(&mut self, i: usize, sample: &Recording) -> Result<(), String> {
         let stride = self.stride();
         self.positions[i] += sample.position;
@@ -245,24 +310,7 @@ impl Capture {
             first.count += 1;
             &mut self.parts[i * stride..][..stride]
         } else {
-            let row = self.overlaps.entry(i).or_default();
-            let slot =
-                if let Some(index) = row.iter().position(|e| e.receiver.object == sample.object) {
-                    &mut row[index]
-                } else {
-                    if self.extra_count.is_multiple_of(4096) {
-                        reserve_receivers(4096, stride)?;
-                    }
-                    self.extra_count += 1;
-                    row.push(Extra {
-                        receiver: Receiver {
-                            object: sample.object,
-                            count: 0,
-                        },
-                        parts: vec![Vec3::ZERO; stride],
-                    });
-                    row.last_mut().unwrap()
-                };
+            let slot = self.extra(i, sample.object)?;
             slot.receiver.count += 1;
             &mut slot.parts[..]
         };
@@ -305,7 +353,7 @@ impl Renderer {
     pub fn lightmap(
         &mut self,
         options: &Job,
-        progress: impl FnMut(usize, usize) -> bool,
+        mut progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Option<FrameLightmap>, String> {
         let mut raw = options.clone();
         raw.settings.denoise = false;
@@ -313,7 +361,18 @@ impl Renderer {
         raw.passes = true;
         let (count, _) = raw.settings.film_spec(&raw.view)?;
         let mut capture = Capture::new(&self.studio, count)?;
-        let Some(frame) = self.render_recorded(&raw, progress, Some(&mut capture))? else {
+        #[cfg(feature = "gpu")]
+        let frame = match raw.device {
+            // What the GPU cannot trace alone is left to both.
+            RenderDevice::Gpu => match self.gpu_recorded(&raw, capture.stride()) {
+                Ok(picture) => picture.record(|records| capture.take(records), &mut progress)?,
+                Err(_) => self.render_recorded(&raw, progress, Some(&mut capture))?,
+            },
+            RenderDevice::Cpu => self.render_recorded(&raw, progress, Some(&mut capture))?,
+        };
+        #[cfg(not(feature = "gpu"))]
+        let frame = self.render_recorded(&raw, &mut progress, Some(&mut capture))?;
+        let Some(frame) = frame else {
             return Ok(None);
         };
         let mut beauty = frame.film.pixels;

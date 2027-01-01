@@ -467,7 +467,7 @@ pub(super) fn looks(studio: &Studio) -> Vec<Look> {
 pub(super) fn textures(studio: &Studio, pages: &mut Pages) -> Result<(), String> {
     let extended = crate::ColorSpace::AcesCg.transform_to(studio.working_space);
     for texture in &studio.textures {
-        let flags = u32::from(texture.srgb) * SRGB | u32::from(texture.repeats) * REPEATS;
+        let flags = (u32::from(texture.srgb) * SRGB) | (u32::from(texture.repeats) * REPEATS);
         let size = [texture.width, texture.height];
         if texture.acescg.is_empty() {
             pages.add(size, Kind::Bytes, flags, &texture.rgba)?;

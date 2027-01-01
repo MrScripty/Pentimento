@@ -69,7 +69,7 @@ pub(super) fn pack(
     for lamp in &table.lamps {
         let mut out = shape(lamp);
         if let Some(cone) = &lamp.cone {
-            out.flags |= CONE | u32::from(cone.squared) * SQUARED;
+            out.flags |= CONE | (u32::from(cone.squared) * SQUARED);
             out.normal = cone.direction.to_array();
             (out.cos_inner, out.cos_outer) = (cone.cos_inner, cone.cos_outer);
         }
@@ -93,7 +93,7 @@ pub(super) fn pack(
                     picture: slide,
                     moved,
                 } => {
-                    out.flags |= PICTURE | u32::from(slide.repeats) * REPEATED;
+                    out.flags |= PICTURE | (u32::from(slide.repeats) * REPEATED);
                     out.drift = [moved.x, moved.y, 0., 0.];
                     picture(pages, slide)?;
                 }

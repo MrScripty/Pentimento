@@ -612,14 +612,14 @@ fn at_once(
 /// A picture that grows, wherever it is traced.
 enum Growing<'a> {
     Cpu(render::Progressive<'a>),
-    Gpu(render::GpuProgressive),
+    Gpu(Box<render::GpuProgressive>),
 }
 
 impl<'a> Growing<'a> {
     fn new(renderer: &'a mut render::Renderer, job: &render::Job) -> Result<Self, String> {
         Ok(match job.device {
             render::RenderDevice::Cpu => Self::Cpu(renderer.progressive(job, "traced view")?),
-            render::RenderDevice::Gpu => Self::Gpu(renderer.gpu_progressive(job)?),
+            render::RenderDevice::Gpu => Self::Gpu(Box::new(renderer.gpu_progressive(job)?)),
         })
     }
 

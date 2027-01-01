@@ -341,7 +341,7 @@ fn textures_cutouts_and_glowing_objects_agree() {
             ..plain([0.3; 3])
         },
     ]);
-    let check = |x: u32, y: u32| (x / 2 + y / 2) % 2 == 0;
+    let check = |x: u32, y: u32| (x / 2 + y / 2).is_multiple_of(2);
     scene.textures = vec![
         texture(8, true, true, |x, y| {
             if check(x, y) {
@@ -459,4 +459,128 @@ fn what_the_gpu_cannot_trace_is_told() {
     let empty = Renderer::new(Scene::default(), Lights::default());
     let frame = gpu(&mut empty.unwrap(), &job(RenderDevice::Gpu, 4));
     assert!(frame.pixels().all(|p| p == [1.; 4]));
+}
+
+/// Each source, lobe and object must have the same share of the light as on the CPU. How
+/// much two pictures may differ is told by two of the CPU.
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn the_light_of_each_source_is_kept_apart() {
+    // Highlights smaller than a pixel would leave the comparison to chance.
+    let leaf = Body {
+        through: 0.6,
+        far_color: [0.4, 0.8, 0.1],
+        scatter: 0.3,
+        reach: [0.1; 3],
+        ..Default::default()
+    };
+    let mut scene = row(vec![
+        plain([0.6, 0.5, 0.4]),
+        Material {
+            roughness: 0.4,
+            coat: 0.8,
+            coat_roughness: 0.4,
+            ..plain([0.8, 0.5, 0.4])
+        },
+        Material {
+            transmission: 1.,
+            roughness: 0.4,
+            ..plain([0.8, 0.95, 0.9])
+        },
+        Material {
+            emission: [0.8, 0.4, 0.1],
+            ..plain([0.3; 3])
+        },
+    ]);
+    scene.materials.push(Material {
+        body: leaf,
+        ..plain([0.2, 0.6, 0.1])
+    });
+    let sheet = [
+        [-0.6, 0.2, 0.5],
+        [0.6, 0.2, 0.5],
+        [0.6, 0.8, 0.3],
+        [-0.6, 0.8, 0.3],
+    ];
+    scene.meshes.push(quad(7, sheet, 4));
+    let mut renderer = Renderer::with_space(scene, lamps(), ColorSpace::AcesCg).unwrap();
+    let mut map = |device, seed| {
+        let mut job = job(device, 512);
+        job.settings.seed = seed;
+        renderer.lightmap(&job, |_, _| true).unwrap().unwrap()
+    };
+    let fast = map(RenderDevice::Gpu, 1);
+    assert!(!fast.report.device.contains("hybrid"));
+    let slow = [map(RenderDevice::Cpu, 2), map(RenderDevice::Cpu, 3)];
+    let names = fast.sources().to_vec();
+    assert_eq!(names, slow[0].sources());
+    // Nothing is lost between the parts and the picture.
+    let neutral = LightMix {
+        objects: [(1, [("lamp_0".to_string(), [1.; 3])].into())].into(),
+        ..Default::default()
+    };
+    let whole = fast.pixels(&LightMix::default()).unwrap();
+    for (a, b) in fast.pixels(&neutral).unwrap().iter().zip(&whole) {
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 1e-3 * b.abs().max(0.01), "{a} {b}");
+        }
+    }
+    let light: f32 = whole.iter().flat_map(|p| &p[..3]).sum();
+    let blocks = |map: &FrameLightmap, mix: &LightMix| {
+        let pixels = map.pixels(mix).unwrap();
+        let mut blocks = vec![Vec3::ZERO; 64];
+        for (i, p) in pixels.iter().enumerate() {
+            let (x, y) = (i % SIZE as usize, i / SIZE as usize);
+            blocks[y / 5 * 8 + x / 5] += Vec4::from(*p).truncate();
+        }
+        blocks
+    };
+    let check = |label: String, mix: LightMix| {
+        let [a, b, c] = [&fast, &slow[0], &slow[1]].map(|map| blocks(map, &mix));
+        let differ = |a: &[Vec3], b: &[Vec3]| -> f32 {
+            a.iter().zip(b).map(|(a, b)| a.distance_squared(*b)).sum()
+        };
+        let sum = |a: &[Vec3]| a.iter().map(|v| v.element_sum()).sum::<f32>();
+        let usual = differ(&b, &c);
+        let other = 0.5 * (differ(&a, &b) + differ(&a, &c));
+        let share = sum(&a) / light;
+        let bias = (sum(&a) - 0.5 * (sum(&b) + sum(&c))) / light;
+        eprintln!(
+            "{label}: {:.2} % of the light, off by {:.3} %, spread {:.2}",
+            100. * share,
+            100. * bias,
+            other / usual.max(1e-12)
+        );
+        assert!(
+            bias.abs() < 0.004 && other < 2.5 * usual + 1e-5 * light,
+            "{label}"
+        );
+    };
+    for (i, name) in names.iter().enumerate() {
+        for indirect in [0., 1.] {
+            for lobe in 0..3 {
+                let [diffuse, specular, transmission] =
+                    std::array::from_fn(|j| f32::from(u8::from(j == lobe)));
+                let others = names.iter().enumerate().filter(|(j, _)| *j != i);
+                let mix = LightMix {
+                    sources: others.map(|(_, name)| (name.clone(), [0.; 3])).collect(),
+                    direct: 1. - indirect,
+                    indirect,
+                    diffuse,
+                    specular,
+                    transmission,
+                    ..Default::default()
+                };
+                let way = ["diffuse", "specular", "transmitted"][lobe];
+                check(format!("{name} {way}, indirect {indirect}"), mix);
+            }
+        }
+    }
+    for id in [1, 3, 7] {
+        let mix = LightMix {
+            objects: [(id, [("lamp_1".to_string(), [0.; 3])].into())].into(),
+            ..Default::default()
+        };
+        check(format!("without the lamp on {id}"), mix);
+    }
 }

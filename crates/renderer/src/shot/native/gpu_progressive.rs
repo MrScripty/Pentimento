@@ -24,6 +24,19 @@ impl Renderer {
     /// Start sampling on the GPU, which traces and shades whole paths. The scene is copied
     /// to it the first time. A scene that it cannot trace yet is refused with the reason.
     pub fn gpu_progressive(&mut self, job: &Job) -> Result<GpuProgressive, String> {
+        self.start_on_gpu(job, None)
+    }
+
+    /// The same for a picture whose light is kept apart in so many parts.
+    pub(super) fn gpu_recorded(
+        &mut self,
+        job: &Job,
+        parts: usize,
+    ) -> Result<GpuProgressive, String> {
+        self.start_on_gpu(job, Some(parts))
+    }
+
+    fn start_on_gpu(&mut self, job: &Job, parts: Option<usize>) -> Result<GpuProgressive, String> {
         if job.device != RenderDevice::Gpu {
             return Err("Choose the GPU for this job".into());
         }
@@ -46,7 +59,7 @@ impl Renderer {
             frame: lens.crop.frame,
             at: lens.crop.at,
         };
-        match tracer.start(&self.studio, job, camera) {
+        match tracer.start(&self.studio, job, camera, parts) {
             Ok(run) => Ok(GpuProgressive {
                 run,
                 job: job.clone(),
@@ -80,6 +93,19 @@ impl GpuProgressive {
     pub fn step(&mut self) -> Result<Progress, String> {
         self.run.step()?;
         Ok(self.progress())
+    }
+
+    /// Trace everything and hand over the light of each source.
+    pub(super) fn record(
+        mut self,
+        take: impl FnMut(crate::gpu::path::Records) -> Result<(), String>,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Option<Frame>, String> {
+        let total = self.job.settings.height as usize;
+        if !self.run.record(take, |rows| progress(rows, total))? {
+            return Ok(None);
+        }
+        self.finish(progress)
     }
 
     /// As [Progressive::cleaned_preview].

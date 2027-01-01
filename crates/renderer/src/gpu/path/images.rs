@@ -145,7 +145,7 @@ pub(super) fn picture(pages: &mut Pages, picture: &table::Picture) -> Result<(),
         Pixels::Extended(v) => half4(pages, size, flags, v.clone()),
         Pixels::Gray(v) => pages.add(size, Kind::Numbers, flags, bytemuck::cast_slice(v)),
         Pixels::Bytes { rgba, srgb } => {
-            pages.add(size, Kind::Bytes, flags | u32::from(*srgb) * SRGB, rgba)
+            pages.add(size, Kind::Bytes, flags | (u32::from(*srgb) * SRGB), rgba)
         }
     }
 }
