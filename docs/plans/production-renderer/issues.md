@@ -22,7 +22,8 @@ The comparison found skin 56% too bright under surroundings and glowing meshes, 
 
 ## G · GPU path
 
-* A change of a material copies the whole scene again. That takes many seconds on the reef. The next slice keeps the geometry.
+* Paint that changes the finish of an object, and another picture or shape, copy the whole scene again. That takes many seconds on the reef. Other values of a material don't.
+* Light below a surface loses energy when it goes about as far as the object is wide. A wax ball with a radius of 0.5 m and a mean path of 0.3 m returns 66% of even light where 90% is right, and turns greenish. A random walk below the surface comes with uneven volumes.
 * Switching a part of a graph on for the first time compiles a shader, which takes about 10 seconds. Another number doesn't.
 * Early stopping makes pictures up to 0.9% darker than all samples would.
 

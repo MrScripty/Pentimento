@@ -266,6 +266,27 @@ impl Snapshot {
         render::Renderer::with_space(scene, lights, render::ColorSpace::AcesCg)
     }
 
+    /// The same with a material for each object, so that [`Looks`] can change any of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live(self) -> Result<render::Renderer, String> {
+        let lights = self.light.prepare(&self.settings, self.view.is_some());
+        let mut scene = input::convert(self.scene, self.object_ids)?;
+        let own = |mesh: &render::Mesh| scene.materials[mesh.material].clone();
+        let materials = scene.meshes.iter().map(own).collect();
+        scene.materials = materials;
+        for (i, mesh) in scene.meshes.iter_mut().enumerate() {
+            mesh.material = i;
+        }
+        render::Renderer::with_space(scene, lights, render::ColorSpace::AcesCg)
+    }
+
+    /// The objects in the order of their materials, and whether paint decides about them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn objects(&self, world: &World) -> Vec<(Entity, bool)> {
+        let object = |&entity: &Entity| (entity, input::Looks::is_painted(world, entity));
+        self.entities.iter().map(object).collect()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_exr(path: &Path) -> Result<bool, String> {
         let exr = path
@@ -664,6 +685,60 @@ mod tests {
         let mut other = renderer.offline(job.settings, job.view).unwrap();
         assert!(usual.advance(usize::MAX) && other.advance(usize::MAX));
         assert_eq!(usual.png().unwrap(), other.png().unwrap());
+    }
+
+    /// Two objects with one material, of which one gets another, and one that is brushed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn changed_materials_look_like_another_copy() {
+        use super::super::Looks;
+        let mut world = sky();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::from_length(0.6));
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let [shared, own] = [Color::WHITE, Color::srgb(0.8, 0.2, 0.1)].map(|c| materials.add(c));
+        let objects = [(-0.7, &shared), (0., &shared), (0.7, &own)].map(|(x, material)| {
+            world
+                .spawn((
+                    #[cfg(feature = "selection")]
+                    crate::Selectable { id: "cube".into() },
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::from_xyz(x, 0., 0.),
+                ))
+                .id()
+        });
+        let shot = Snapshot::project(&mut world).unwrap();
+        let (job, copied) = (shot.job(RenderDevice::Cpu), shot.objects(&world));
+        assert!(copied.iter().all(|(entity, _)| objects.contains(entity)));
+        assert_eq!(copied.len(), objects.len());
+        let mut renderer = shot.live().unwrap();
+        let show = |r: &mut render::Renderer| {
+            let frame = r.render(&job, |_, _| true).unwrap().unwrap();
+            frame.pixels().collect::<Vec<_>>()
+        };
+        let before = show(&mut renderer);
+
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut look = materials.get_mut(&shared).unwrap();
+        (look.base_color, look.perceptual_roughness) = (Color::srgb(0.1, 0.6, 0.3), 0.2);
+        drop(look);
+        world.entity_mut(objects[2]).insert(crate::waves::Waves {
+            film: 400.,
+            ..default()
+        });
+        let looks = Looks::of(&world, &copied, &default()).unwrap();
+        let looks = looks.over(renderer.looks());
+        renderer.set_looks(looks).unwrap();
+        let after = show(&mut renderer);
+        let mut fresh = Snapshot::project(&mut world).unwrap().live().unwrap();
+        assert!(after != before && after == show(&mut fresh));
+        world.despawn(objects[0]);
+        assert!(Looks::of(&world, &copied, &default()).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

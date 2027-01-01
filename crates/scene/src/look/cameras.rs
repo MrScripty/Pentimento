@@ -237,7 +237,11 @@ mod tests {
         orbit(&mut world).yaw = -3.0;
         world.resource_mut::<SceneLook>().view.field_of_view = 60.0;
         let way = Way::of(&mut world, CameraMove::To { camera: 1 }).unwrap();
-        for (frame, yaw, lens) in [(0., -3., 60.), (5., -3.1416, 52.5), (10., -3.2832, 45.)] {
+        for (frame, yaw, lens) in [
+            (0., -3., 60.),
+            (5., -std::f32::consts::PI, 52.5),
+            (10., -3.2832, 45.),
+        ] {
             way.go(&mut world, frame, 11).unwrap();
             let view = world.resource::<SceneLook>().view.field_of_view;
             let now = orbit(&mut world).yaw;

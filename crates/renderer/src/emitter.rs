@@ -83,6 +83,30 @@ pub(super) fn can_emit(studio: &Studio, object: &Geometry) -> bool {
         })
 }
 
+/// What decides whether an object glows and whether light passes it. While this stays the
+/// same, other values of a material leave every table of the scene as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn role(m: &crate::Material) -> impl PartialEq + use<> {
+    let maps = [
+        m.base_texture,
+        m.normal_texture,
+        m.surface_texture,
+        m.occlusion_texture,
+        m.emission_texture,
+        m.reflectance_texture,
+        m.finish_texture,
+    ];
+    (
+        maps,
+        matches!(m.alpha_mode, crate::AlphaMode::Opaque),
+        m.base_color[3] == 1.,
+        m.transmission > 0.,
+        m.unlit,
+        m.emission != [0.; 3],
+        m.glow > 0.,
+    )
+}
+
 // Power heuristic for one sample from each technique. Dividing first keeps
 // both squares from overflowing on narrow specular highlights.
 pub(super) fn mis(own: f32, alternative: f32) -> f32 {

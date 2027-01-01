@@ -963,3 +963,56 @@ fn the_light_of_each_source_is_kept_apart() {
         check(format!("without the lamp on {id}"), mix);
     }
 }
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn other_values_of_materials_look_like_another_scene() {
+    let red = plain([0.8, 0.1, 0.1]);
+    let looks = [
+        // Values alone, which the card takes without another copy.
+        vec![
+            plain([0.2, 0.3, 0.7]),
+            Material {
+                metallic: 1.,
+                roughness: 0.2,
+                ..red.clone()
+            },
+        ],
+        // One begins to glow and the other lets light pass.
+        vec![
+            Material {
+                emission: [0.5, 2., 1.],
+                ..red.clone()
+            },
+            Material {
+                transmission: 1.,
+                ..red.clone()
+            },
+        ],
+        vec![red.clone(), red.clone()],
+    ];
+    let scene = |looks: &[Material]| row(looks.to_vec());
+    let pixels = |r: &mut Renderer, device| {
+        let frame = r.render(&job(device, 8), |_, _| true).unwrap().unwrap();
+        frame.pixels().collect::<Vec<_>>()
+    };
+    let new = |looks: &[Material]| {
+        Renderer::with_space(scene(looks), lamps(), ColorSpace::AcesCg).unwrap()
+    };
+    let mut renderer = new(&[red.clone(), red.clone()]);
+    pixels(&mut renderer, RenderDevice::Gpu);
+    for looks in looks {
+        renderer.set_looks(looks.clone()).unwrap();
+        for device in [RenderDevice::Cpu, RenderDevice::Gpu] {
+            let fresh = pixels(&mut new(&looks), device);
+            assert!(pixels(&mut renderer, device) == fresh, "{device:?}");
+        }
+    }
+    let wrong = Material {
+        roughness: 2.,
+        ..red.clone()
+    };
+    assert!(renderer.set_looks(vec![red.clone(), wrong]).is_err());
+    assert!(renderer.set_looks(vec![red]).is_err());
+    assert_eq!(renderer.looks()[0].base_color[0], 0.8);
+}

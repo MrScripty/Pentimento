@@ -236,6 +236,94 @@ fn nonnegative(value: f32) -> bool {
     value.is_finite() && value >= 0.
 }
 
+/// Check values and references of materials.
+pub(crate) fn validate_materials(
+    materials: &[Material],
+    textures: &[Texture],
+) -> Result<(), String> {
+    for (i, m) in materials.iter().enumerate() {
+        let mask = if let AlphaMode::Mask(a) = m.alpha_mode {
+            a
+        } else {
+            0.
+        };
+        let weights = [
+            mask,
+            m.base_color[3],
+            m.emissive_exposure_weight,
+            m.body.reflections,
+            m.body.scatter,
+            m.body.glow,
+            m.body.through,
+            m.metallic,
+            m.roughness,
+            m.transmission,
+            m.coat,
+            m.coat_roughness,
+            m.finish_coat,
+            m.glow,
+            m.sheen,
+            m.anisotropy,
+        ];
+        if !m.uv_transform.is_finite()
+            || !m.ior.is_finite()
+            || m.ior < 1.
+            || !m.anisotropy_rotation.is_finite()
+            || !(0. ..=THICKEST_FILM).contains(&m.film_thickness)
+            || !(1. ..=3.).contains(&m.film_ior)
+            || !(0. ..=MOST_DISPERSION).contains(&m.dispersion)
+            || !m
+                .base_color
+                .into_iter()
+                .chain(m.emission)
+                .all(f32::is_finite)
+            || !m.body.reach.into_iter().all(nonnegative)
+            || m.body
+                .reach_texture
+                .is_some_and(|(_, scale)| !nonnegative(scale))
+            || (m.body.amounts_texture.is_none()
+                && (m.body.reach_texture.is_some() || m.body.far_color_texture.is_some()))
+            || !weights
+                .into_iter()
+                .chain(m.dielectric_f0)
+                .chain(m.body.far_color)
+                .all(|w| (0.0..=1.).contains(&w))
+        {
+            return Err(format!(
+                "Invalid color, weight, UV transform or IOR in material {i}"
+            ));
+        }
+        let maps = [
+            m.normal_texture,
+            m.surface_texture,
+            m.occlusion_texture,
+            m.reflectance_texture,
+            m.finish_texture,
+            m.body.amounts_texture,
+            m.body.reach_texture.map(|(index, _)| index),
+            m.body.far_color_texture,
+        ];
+        if maps
+            .into_iter()
+            .chain([m.base_texture, m.emission_texture])
+            .flatten()
+            .any(|id| id >= textures.len())
+        {
+            return Err(format!("Missing texture in material {i}"));
+        }
+        if maps
+            .into_iter()
+            .flatten()
+            .any(|id| !textures[id].acescg.is_empty())
+        {
+            return Err(format!(
+                "Material {i} uses an ACEScg color texture as a data map"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Scene {
     /// Check geometry, attributes, transforms, texture storage and references before tracing.
     pub fn validate(&self) -> Result<(), String> {
@@ -262,87 +350,7 @@ impl Scene {
                 ));
             }
         }
-        for (i, m) in self.materials.iter().enumerate() {
-            let mask = if let AlphaMode::Mask(a) = m.alpha_mode {
-                a
-            } else {
-                0.
-            };
-            let weights = [
-                mask,
-                m.base_color[3],
-                m.emissive_exposure_weight,
-                m.body.reflections,
-                m.body.scatter,
-                m.body.glow,
-                m.body.through,
-                m.metallic,
-                m.roughness,
-                m.transmission,
-                m.coat,
-                m.coat_roughness,
-                m.finish_coat,
-                m.glow,
-                m.sheen,
-                m.anisotropy,
-            ];
-            if !m.uv_transform.is_finite()
-                || !m.ior.is_finite()
-                || m.ior < 1.
-                || !m.anisotropy_rotation.is_finite()
-                || !(0. ..=THICKEST_FILM).contains(&m.film_thickness)
-                || !(1. ..=3.).contains(&m.film_ior)
-                || !(0. ..=MOST_DISPERSION).contains(&m.dispersion)
-                || !m
-                    .base_color
-                    .into_iter()
-                    .chain(m.emission)
-                    .all(f32::is_finite)
-                || !m.body.reach.into_iter().all(nonnegative)
-                || m.body
-                    .reach_texture
-                    .is_some_and(|(_, scale)| !nonnegative(scale))
-                || (m.body.amounts_texture.is_none()
-                    && (m.body.reach_texture.is_some() || m.body.far_color_texture.is_some()))
-                || !weights
-                    .into_iter()
-                    .chain(m.dielectric_f0)
-                    .chain(m.body.far_color)
-                    .all(|w| (0.0..=1.).contains(&w))
-            {
-                return Err(format!(
-                    "Invalid color, weight, UV transform or IOR in material {i}"
-                ));
-            }
-            let maps = [
-                m.normal_texture,
-                m.surface_texture,
-                m.occlusion_texture,
-                m.reflectance_texture,
-                m.finish_texture,
-                m.body.amounts_texture,
-                m.body.reach_texture.map(|(index, _)| index),
-                m.body.far_color_texture,
-            ];
-            if maps
-                .into_iter()
-                .chain([m.base_texture, m.emission_texture])
-                .flatten()
-                .any(|id| id >= self.textures.len())
-            {
-                return Err(format!("Missing texture in material {i}"));
-            }
-            if maps
-                .into_iter()
-                .flatten()
-                .any(|id| !self.textures[id].acescg.is_empty())
-            {
-                return Err(format!(
-                    "Material {i} uses an ACEScg color texture as a data map"
-                ));
-            }
-        }
-        Ok(())
+        validate_materials(&self.materials, &self.textures)
     }
 
     fn validate_meshes(&self) -> Result<(), String> {

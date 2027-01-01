@@ -625,6 +625,13 @@ impl Tracer {
         })
     }
 
+    /// The materials of the scene have other values. What they let pass stayed the same.
+    pub fn set_looks(&mut self, studio: &Studio) -> Result<(), String> {
+        let gpu = &self.engine.gpu;
+        self.solid.looks = gpu.storage("Materials", &scene::looks(studio))?;
+        Ok(())
+    }
+
     /// The light of the scene changed.
     pub fn forget_lights(&mut self) {
         self.lit = None;

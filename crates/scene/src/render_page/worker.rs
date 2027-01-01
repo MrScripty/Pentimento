@@ -4,7 +4,7 @@
 //! worker takes what is there, drops the picture it was at, and starts with a coarse one
 //! that is ready at once. Threads of its own keep the shared ones free for the editor.
 use super::mixer::{self, Lamp};
-use crate::export::tracer::{Lighting, Snapshot};
+use crate::export::tracer::{Lighting, Looks, Snapshot};
 use pentimento_ipc::{LightMix, TraceDevice, TracePass, TracePhase, TraceProgress};
 use pentimento_renderer as render;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -117,6 +117,7 @@ pub(super) struct Picture {
 #[derive(Default)]
 struct Inbox {
     scene: Option<Snapshot>,
+    looks: Option<Looks>,
     light: Option<(Lighting, render::RenderSettings)>,
     shot: Option<Shot>,
     /// Open the mixer with a view, or close it.
@@ -132,6 +133,7 @@ impl Inbox {
     /// Whether there is another picture to trace.
     fn is_empty(&self) -> bool {
         self.scene.is_none()
+            && self.looks.is_none()
             && self.light.is_none()
             && self.shot.is_none()
             && self.capture.is_none()
@@ -191,8 +193,13 @@ impl Worker {
     pub fn scene(&self, scene: Snapshot) {
         self.put(|inbox| {
             inbox.scene = Some(scene);
-            inbox.light = None;
+            (inbox.looks, inbox.light) = (None, None);
         });
+    }
+
+    /// Trace the same objects with other values of their materials.
+    pub fn looks(&self, looks: Looks) {
+        self.put(|inbox| inbox.looks = Some(looks));
     }
 
     pub fn light(&self, light: Lighting, settings: render::RenderSettings) {
@@ -267,7 +274,10 @@ enum Interruption {
 impl Shared {
     fn interruption(&self) -> Option<Interruption> {
         let inbox = lock(&self.inbox);
-        let other = inbox.scene.is_some() || inbox.light.is_some() || inbox.capture.is_some();
+        let other = inbox.scene.is_some()
+            || inbox.looks.is_some()
+            || inbox.light.is_some()
+            || inbox.capture.is_some();
         if inbox.stop || other {
             return Some(Interruption::Scene);
         }
@@ -335,7 +345,7 @@ fn run(shared: &Shared, threads: &rayon::ThreadPool) {
     let mut shot: Option<Shot> = None;
     let mut mixed: Option<Mixed> = None;
     loop {
-        let (scene, light, next, capture, mix) = {
+        let (scene, looks, light, next, capture, mix) = {
             let mut inbox = lock(&shared.inbox);
             loop {
                 if inbox.stop {
@@ -351,6 +361,7 @@ fn run(shared: &Shared, threads: &rayon::ThreadPool) {
             }
             (
                 inbox.scene.take(),
+                inbox.looks.take(),
                 inbox.light.take(),
                 inbox.shot.take(),
                 inbox.capture.take(),
@@ -364,9 +375,18 @@ fn run(shared: &Shared, threads: &rayon::ThreadPool) {
                 phase: TracePhase::Preparing,
                 ..Default::default()
             });
-            match threads.install(|| scene.renderer()) {
+            match threads.install(|| scene.live()) {
                 Ok(ready) => renderer = Some(ready),
                 Err(message) => shared.report(failed(message)),
+            }
+        }
+        if let Some(looks) = looks
+            && let Some(renderer) = &mut renderer
+        {
+            let looks = looks.over(renderer.looks());
+            if let Err(message) = threads.install(|| renderer.set_looks(looks)) {
+                shared.report(failed(message));
+                continue;
             }
         }
         if let Some((light, settings)) = light

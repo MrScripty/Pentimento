@@ -44,7 +44,7 @@ pub(super) fn observe(mut changes: Changes, mut preview: ResMut<Preview>, mut ne
     }
     next.settings = changes.look.bounce;
     let altered = changes.collect(&mut next.seen);
-    let assets_changed = altered.lights || altered.objects;
+    let assets_changed = altered.lights || altered.objects || altered.looks;
     preview.change = preview.inputs.difference(&next, assets_changed);
     std::mem::swap(&mut preview.inputs, &mut next);
 }
