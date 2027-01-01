@@ -378,7 +378,20 @@ export interface ObjectMaterial {
     /** Brushed metal, thin films and glass. Left out if it is ordinary. */
     optics?: Optics;
 }
+/** Smoke in the shape of the object, in place of its surface. */
+export interface Smoke {
+    thickness: number;
+    /** From -1, back, to 1, straight on. */
+    forward: number;
+    uneven: number;
+    /** In metres. */
+    size: number;
+    softness: number;
+    detail: number;
+    seed: number;
+}
 export interface Optics {
+    smoke?: Smoke;
     stretch: number;
     /** In degrees. */
     stretch_angle: number;

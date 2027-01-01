@@ -12,7 +12,7 @@ mod show;
 mod snapshots;
 mod worker;
 
-use crate::export::tracer::{Lighting, Looks, Snapshot, live_camera};
+use crate::export::tracer::{Copied, Lighting, Looks, Snapshot, live_camera};
 use crate::look::{
     SceneLook,
     watch::{Changes, Seen},
@@ -71,8 +71,8 @@ struct Stale {
 /// The traced view while the page is open.
 struct Live {
     worker: Worker,
-    /// The objects that the worker has, and whether paint decides about their finish.
-    objects: Vec<(Entity, bool)>,
+    /// The objects that the worker has.
+    objects: Vec<Copied>,
     /// Whether the scene was copied without its ground, for a transparent background, and
     /// for how long the shutter was open.
     taken: (bool, f32),

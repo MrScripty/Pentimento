@@ -32,6 +32,69 @@ pub struct Mesh {
     /// at rest.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<Move>,
+    /// How dense the fog of its material is from place to place. Even without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<Density>,
+}
+
+/// Values at the centers of cells that fill the box around a mesh before it is placed.
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Density {
+    /// Along X, Y and Z, in which order the values are.
+    pub size: [u32; 3],
+    /// One leaves the numbers of the [`Fog`] as they are.
+    pub values: Vec<f32>,
+}
+
+impl Density {
+    /// The highest value.
+    pub fn peak(&self) -> f32 {
+        self.values.iter().copied().fold(0., f32::max)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let count = self.size.iter().try_fold(1usize, |n, &side| {
+            let side = (1..=1024).contains(&side).then_some(side as usize)?;
+            n.checked_mul(side)
+        });
+        if count != Some(self.values.len()) {
+            return Err("needs 1 to 1024 cells along each side, and a value for each".into());
+        }
+        let sound = |v: &f32| v.is_finite() && *v >= 0.;
+        if !self.values.iter().all(sound) {
+            return Err("must be finite and not negative".into());
+        }
+        Ok(())
+    }
+}
+
+/// What light meets inside a closed, convex mesh that does not show itself, per metre.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fog {
+    pub absorption: [f32; 3],
+    pub scattering: [f32; 3],
+    /// Light that each metre adds. One is as bright as a white surface without shading.
+    pub emission: [f32; 3],
+    /// From -1, back where it came from, to 1, straight on.
+    pub anisotropy: f32,
+}
+
+impl Fog {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn medium(&self, space: crate::ColorSpace) -> crate::volume::Medium {
+        // The color of what is scattered belongs to Rec.709. The same light is lost.
+        let scattering = Vec3::from(self.scattering);
+        let all = scattering + Vec3::from(self.absorption);
+        let scattering = (space.from_rec709() * scattering).clamp(Vec3::ZERO, all);
+        crate::volume::Medium {
+            absorption: all - scattering,
+            scattering,
+            emission: space.from_rec709() * Vec3::from(self.emission),
+            anisotropy: self.anisotropy,
+        }
+    }
 }
 
 /// A mesh at a later moment.
@@ -147,6 +210,9 @@ impl Body {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Material {
+    /// Fills the mesh with fog in place of its surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fog: Option<Fog>,
     pub base_color: [f32; 4],
     pub emission: [f32; 3],
     /// Zero compensates for camera exposure. One uses physical scene radiance.
@@ -192,6 +258,7 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            fog: None,
             base_color: [1.; 4],
             emission: [0.; 3],
             emissive_exposure_weight: 1.,
@@ -380,6 +447,10 @@ impl Scene {
                 .any(|len| len != 0 && len != n)
             {
                 return Err(format!("Attribute lengths differ on mesh {id}"));
+            }
+            if let Some(density) = &mesh.density {
+                let told = |e| format!("The density of mesh {id} {e}");
+                density.validate().map_err(told)?;
             }
             for step in &mesh.moves {
                 let count = step.positions.len();

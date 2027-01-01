@@ -143,6 +143,7 @@ impl OwnMaterial {
         let optics = &mut self.values.optics;
         (optics.film, optics.film_ior) = (waves.film, waves.film_ior);
         optics.dispersion = waves.dispersion;
+        optics.smoke = waves.smoke;
         self
     }
 

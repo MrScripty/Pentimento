@@ -1,5 +1,6 @@
 //! Object mode: material, lights, surroundings and camera.
 use super::*;
+use pentimento_ipc::Smoke;
 
 pub(super) fn look() -> LookState {
     LookState {
@@ -114,6 +115,33 @@ fn the_material_of_the_selected_object_changes_one_value_at_a_time() {
     };
     h = with(coated);
     assert!(h.has("Coat roughness"));
+}
+
+#[test]
+fn an_object_is_filled_with_smoke_and_becomes_solid_again() {
+    let set = |commands| match asked(commands) {
+        LookCommand::SetMaterial(material) => material,
+        other => panic!("{other:?}"),
+    };
+    let mut h = with(|_| {});
+    assert!(!h.has("Thickness") && !h.has("Billows"));
+    let filled = set(h.click("Smoke"));
+    let smoke = filled.optics.smoke.unwrap();
+    assert!(smoke == Smoke::default() && filled.opacity < 1.0);
+
+    let mut h = with(|look| look.material.as_mut().unwrap().material = filled.clone());
+    let thicker = set(h.number("Smoke detail", "128")).optics.smoke.unwrap();
+    assert_eq!(
+        thicker,
+        Smoke {
+            detail: 128,
+            ..smoke
+        }
+    );
+    let other = set(h.click("Other billows")).optics.smoke.unwrap();
+    assert_ne!(other.seed, smoke.seed);
+    let solid = set(h.click("Smoke"));
+    assert!(solid.optics.smoke.is_none() && solid.opacity == 1.0);
 }
 
 #[test]

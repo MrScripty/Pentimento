@@ -68,6 +68,20 @@ A moving mesh has one search tree, whose boxes hold all of its shapes. Long ways
 therefore cost time. Lamps, volumes, probes and light maps use the moment at which the
 shutter opens. A moving mesh can't be displaced by its material.
 
+## Fog, smoke and clouds
+
+`Material::fog` fills a closed, convex mesh with a medium: absorption, scattering and
+light per metre, and the direction of scattering after Henyey and Greenstein. A
+MaterialX volume does the same. `Mesh::density` scales all of them by values at the
+centers of cells in the box around the mesh. Up to 16 such meshes may overlap.
+
+Density only makes the way through the medium longer or shorter, so light is lost by
+the exact law for even fog. The amount on the way is summed with one look for each cell,
+without chance. Each segment lights one place, chosen by what scatters there, and the
+path goes on from it or behind the fog. At the first segment both are followed, so that
+thin fog adds no grain to what lies behind. Scattering doesn't count as a bounce. With
+a limit of zero bounces, light is scattered once.
+
 ## Color management
 
 Select the space for light transport independently of the output primaries. To render and composite in [ACEScg](https://docs.acescentral.com/encodings/acescg/), run

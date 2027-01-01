@@ -53,7 +53,7 @@ pub use commands::{
     BounceChange, BounceSettings, BounceStatus, LightKind, LightPattern, LightPatternKind,
     LightSettings, LookCommand, LookState, Medium, MediumKind, ObjectMaterial, Optics,
     PictureRequest, RenderProfile, Renderer, SceneLightInfo, SceneObjectCommand, SelectedMaterial,
-    SurfaceState, Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,
+    Smoke, SurfaceState, Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,
 };
 pub use commands::{FileChoice, FileUse, ModelCommand};
 pub use commands::{

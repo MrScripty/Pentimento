@@ -163,20 +163,15 @@ fn intervals_are_sorted_by_depth_and_failed_rebindings_preserve_the_previous_med
 }
 
 #[test]
-fn nonconvex_or_overlapping_boundaries_and_invalid_coefficients_are_rejected() {
+fn nonconvex_boundaries_and_invalid_coefficients_are_rejected() {
     let mut bent = slab(2, 0.);
     bent.positions[6] = [0., 0., 0.15];
     let mut r = studio(vec![slab(1, 0.), bent, slab(3, 0.4)], Lights::default());
     let fog = graph("1,1,1", "0,0,0", 0., "0,0,0");
     assert!(
-        r.set_materials([(2, fog.clone())].into())
+        r.set_materials([(2, fog)].into())
             .unwrap_err()
             .contains("convex")
-    );
-    assert!(
-        r.set_materials([(1, fog.clone()), (3, fog)].into())
-            .unwrap_err()
-            .contains("overlap")
     );
     for bad in [
         graph("-1,0,0", "0,0,0", 0., "0,0,0"),
@@ -305,6 +300,212 @@ fn frame_and_baked_source_layers_include_medium_transport_once() {
     assert_eq!(layout.objects[0].object, 9);
     bake.object = 1;
     assert!(renderer.bake(&bake, |_, _| true).is_err());
+}
+
+/// A ball of cells with holes in it. Outside of it there is nothing.
+fn puff(size: u32) -> Density {
+    let middle = size as f32 * 0.5;
+    let cell = |i: u32| {
+        let at = [i % size, i / size % size, i / size / size].map(|n| n as f32 + 0.5 - middle);
+        let apart = Vec3::from(at).length() / middle;
+        let waves = Vec3::from(at) * 12. / size as f32;
+        (1. - apart).max(0.) * (1.2 + waves.x.sin() * waves.y.cos() + waves.z.sin()).max(0.)
+    };
+    Density {
+        size: [size; 3],
+        values: (0..size.pow(3)).map(cell).collect(),
+    }
+}
+
+/// Light of one volume passes the part of another that lies before it.
+#[test]
+fn volumes_may_lie_in_each_other() {
+    let mut r = studio(vec![slab(1, 0.), slab(3, 0.4)], Lights::default());
+    let dark = graph("1,2,0.5", "0,0,0", 0., "0,0,0");
+    let bright = graph("0,0,0", "0,0,0", 0., "1,1,1");
+    r.set_materials([(1, dark.clone()), (3, dark.clone())].into())
+        .unwrap();
+    let seen = rgb(pixel(&mut r, &job()));
+    let all = Vec3::new(-2., -4., -1.).exp();
+    assert!(seen.abs_diff_eq(all, 1e-3), "{seen}");
+    r.set_materials([(1, dark), (3, bright)].into()).unwrap();
+    let mut request = job();
+    (request.settings.samples, request.settings.transparent) = (20_000, true);
+    let seen = rgb(pixel(&mut r, &request));
+    // 0.4 m before the dark one and 0.6 m in it.
+    let within = |k: f32| 0.4 + (1. - (-0.6 * k).exp()) / k;
+    let all = Vec3::new(within(1.), within(2.), within(0.5));
+    assert!(seen.abs_diff_eq(all, 0.01), "{seen} {all}");
+}
+
+fn cloud(fog: Fog, density: Option<Density>, light: Lights) -> Renderer {
+    let scene = Scene {
+        meshes: vec![Mesh {
+            density,
+            ..slab(1, 0.)
+        }],
+        materials: vec![Material {
+            fog: Some(fog),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    Renderer::new(scene, light).unwrap()
+}
+
+/// Smoke that takes no light away can't be seen where light comes from everywhere.
+#[test]
+fn white_clouds_vanish_in_even_light() {
+    let light = || Lights {
+        environment: [0.5, 1., 2.],
+        sources: Vec::new(),
+    };
+    for (density, g, thick) in [(None, 0., 3.), (None, 0.7, 12.), (Some(puff(24)), 0.3, 20.)] {
+        let fog = Fog {
+            scattering: [thick, thick * 0.5, thick * 0.1],
+            anisotropy: g,
+            ..Default::default()
+        };
+        let mut renderer = cloud(fog, density, light());
+        let mut request = job();
+        request.settings.samples = 20_000;
+        request.settings.bounces = 1;
+        let seen = rgb(pixel(&mut renderer, &request)) / Vec3::new(0.5, 1., 2.);
+        assert!(seen.abs_diff_eq(Vec3::ONE, 0.02), "{thick} {g}: {seen}");
+    }
+}
+
+#[test]
+fn a_constant_density_is_as_good_as_none() {
+    let fog = |by: f32| Fog {
+        absorption: [0.2 * by, 0.1 * by, 0.],
+        scattering: [0.5 * by, 0.9 * by, 1.5 * by],
+        emission: [0.1 * by, 0., 0.05 * by],
+        anisotropy: 0.4,
+    };
+    let half = Density {
+        size: [3, 9, 20],
+        values: vec![0.5; 540],
+    };
+    for (bounces, samples) in [(0, 64), (4, 4096)] {
+        let mut request = job();
+        (request.settings.bounces, request.settings.samples) = (bounces, samples);
+        let even = pixel(&mut cloud(fog(1.), None, lamp(-1., 4. * PI)), &request);
+        let cells = pixel(
+            &mut cloud(fog(2.), Some(half.clone()), lamp(-1., 4. * PI)),
+            &request,
+        );
+        assert!(
+            rgb(even).abs_diff_eq(rgb(cells), 1e-3),
+            "{even:?} {cells:?}"
+        );
+    }
+}
+
+#[test]
+fn fog_changes_its_values_but_an_object_does_not_turn_into_it() {
+    let fog = |by: f32| Fog {
+        scattering: [by; 3],
+        ..Default::default()
+    };
+    let job = job();
+    let mut renderer = cloud(fog(1.), None, lamp(-1., 4. * PI));
+    let before = pixel(&mut renderer, &job);
+    let mut looks = renderer.looks().to_vec();
+    looks
+        .iter_mut()
+        .for_each(|m| m.fog = m.fog.map(|_| fog(3.)));
+    renderer.set_looks(looks.clone()).unwrap();
+    let after = pixel(&mut renderer, &job);
+    assert_ne!(before, after);
+    assert_eq!(
+        after,
+        pixel(&mut cloud(fog(3.), None, lamp(-1., 4. * PI)), &job)
+    );
+    looks.iter_mut().for_each(|m| m.fog = None);
+    assert!(renderer.set_looks(looks).unwrap_err().contains("fog"));
+    assert_eq!(after, pixel(&mut renderer, &job), "the old values stay");
+}
+
+/// What the lamp loses on its way into thick, white fog comes back out.
+#[test]
+fn light_is_scattered_more_than_once() {
+    let bright = |bounces| {
+        let fog = Fog {
+            scattering: [20.; 3],
+            ..Default::default()
+        };
+        let mut request = job();
+        (request.settings.bounces, request.settings.samples) = (bounces, 4096);
+        rgb(pixel(&mut cloud(fog, None, lamp(1., PI)), &request)).x
+    };
+    let (once, often) = (bright(0), bright(1));
+    // A white, matte surface would show one. Isotropic fog of endless depth shows 1.06
+    // where both look straight at it, after Chandrasekhar. Less the light that leaves on the
+    // far side this is 0.958, after van de Hulst.
+    assert!((once - 0.125).abs() < 0.002, "{once}");
+    assert!((often - 0.958).abs() < 0.05, "{often}");
+}
+
+#[test]
+fn faulty_densities_are_refused() {
+    let wrong = [
+        Density::default(),
+        Density {
+            size: [2, 2, 2],
+            values: vec![1.; 7],
+        },
+        Density {
+            size: [1, 1, 1],
+            values: vec![-1.],
+        },
+    ];
+    for density in wrong {
+        let scene = Scene {
+            meshes: vec![Mesh {
+                density: Some(density),
+                ..slab(1, 0.)
+            }],
+            materials: vec![Material::default()],
+            ..Default::default()
+        };
+        assert!(Renderer::new(scene, Lights::default()).is_err());
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a hardware graphics adapter"]
+fn the_card_sees_the_same_clouds() {
+    let fog = Fog {
+        absorption: [0.1, 0.4, 1.],
+        scattering: [14., 12., 9.],
+        emission: [0.2, 0.05, 0.],
+        anisotropy: 0.5,
+    };
+    let lights = || Lights {
+        environment: [0.1, 0.2, 0.4],
+        ..lamp(0.4, 9.)
+    };
+    for density in [puff(24), puff(61)] {
+        let mut renderer = cloud(fog, Some(density), lights());
+        let mut request = job();
+        (request.settings.width, request.settings.height) = (8, 8);
+        (request.settings.samples, request.settings.bounces) = (4096, 3);
+        request.settings.vertical_fov = 40.;
+        request.settings.eye = [1., 1.5, 4.];
+        let [slow, fast] = [RenderDevice::Cpu, RenderDevice::Gpu].map(|device| {
+            request.device = device;
+            renderer.render(&request, |_, _| true).unwrap().unwrap()
+        });
+        let mut both = [Vec3::ZERO; 2];
+        for (a, b) in slow.pixels().zip(fast.pixels()) {
+            assert!(rgb(a).abs_diff_eq(rgb(b), 0.1), "{a:?} vs {b:?}");
+            both[0] += rgb(a) / 64.;
+            both[1] += rgb(b) / 64.;
+        }
+        assert!((both[0] / both[1]).abs_diff_eq(Vec3::ONE, 0.01), "{both:?}");
+    }
 }
 
 #[cfg(feature = "gpu")]

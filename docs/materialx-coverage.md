@@ -124,7 +124,7 @@ Use `volumematerial` in the same object binding as a surface material. A `volume
 ```
 
 - `absorption_vdf` and `anisotropic_vdf` supply nonnegative absorption and scattering coefficients per metre as three raw working-space channels. Anisotropy must be strictly between −1 and 1. `uniform_edf` supplies color-managed emission. VDF and uniform EDF graphs accept addition, scaling and mixing. Mixing different scattering phase functions is rejected. A volume `mix` interpolates the coefficients and emission.
-- Use closed, consistently wound convex meshes with disjoint bounds. Up to 16 boundaries and 4,096 boundary triangles in total are supported. Transport integrates homogeneous extinction and emission and samples single scattering. Heterogeneous fields, multiple scattering and combined surface and volume closures are unsupported.
+- Use closed, consistently wound convex meshes, which may overlap. Up to 16 boundaries and 4,096 boundary triangles in total are supported. Light is scattered repeatedly if there are bounces. [Volumes](volume.md) tell more.
 - Light and volume terminals both accept `dot` connections. Their upstream numerical graphs can use uniform properties and explicit image coordinates. They reject geometry-dependent inputs and the render clock. Bind `pentimento:frame` for an explicit static frame. Measured and directional EDFs are unsupported.
 
 See the [light and medium tests](../crates/renderer/src/materialx/tests/transport.rs) for numerical examples and rejected inputs.

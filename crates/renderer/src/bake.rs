@@ -577,7 +577,8 @@ impl Atlas<'_> {
                     Some(h) => (1, h.emission),
                 };
                 if studio.volumes.active() {
-                    let (pass, emission) = studio.unscattered_volume(origin, dir, distance);
+                    let (pass, emission) =
+                        studio.unscattered_volume(origin, dir, distance, &mut path.random);
                     self.groups
                         .direct(&mut sum.groups, source, pass * value * weight);
                     self.groups.direct(&mut sum.groups, 1, emission * weight);

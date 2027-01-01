@@ -147,6 +147,26 @@ around its target or to a saved camera. **Render frames…** in the timeline off
 same for a clip, so both can move together. A full turn ends one frame before the
 first would repeat, so the frames loop.
 
+## Smoke, clouds and fire
+
+Check **Smoke** in the material panel to fill an object with smoke in place of its
+surface. Any closed shape can hold it. Color is that of the smoke, and **Glow** makes
+fire of it. The smoke shows in traced pictures. In the viewport the object turns
+translucent, and its opacity there changes nothing in the picture.
+
+- **Thickness** tells how often light meets a particle within a metre. Fog has less
+  than 0.1, a small cloud 10 and more.
+- **Billows** eat away the edges. **Billow size** is that of the largest ones, and
+  **Other billows** draws new ones.
+- **Soft edges** lets the smoke begin gradually.
+- **Direction** says where light goes from a particle. Water droplets send most of it
+  straight on, which gives clouds their bright rims against the sun.
+- **Smoke detail** is the number of cells along the longest side.
+
+Light is scattered as often as it takes, whatever the limit of bounces is. White smoke
+therefore stays white. Objects with smoke may lie in each other and in everything else,
+up to 16 of them. They hold still during a picture, even if a clip moves them.
+
 ## Brushed metal, films and rainbows
 
 The material of an object has four looks that only traced pictures show in full:

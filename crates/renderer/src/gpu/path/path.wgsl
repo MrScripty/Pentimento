@@ -470,9 +470,16 @@ const LOBES = 4u;
 const DIFFUSE = 0u;
 const SPECULAR = 1u;
 const TRANSMITTED = 2u;
+const IN_FOG = 3u;
+
+// How often the path turned in fog. Only surfaces count for the limit of bounces.
+var<private> scatterings: u32;
 
 fn record_seen(source: u32, value: vec3f) {
-    record(select(FIRST_LOBES + source * 2u * LOBES + LOBES + first_lobe, 1u + source, depth == 0u), value);
+    var place = FIRST_LOBES + source * 2u * LOBES + first_lobe;
+    // Light that the first place in the fog receives is direct.
+    if depth != 1u || first_lobe != IN_FOG { place += LOBES; }
+    record(select(place, 1u + source, depth == 0u), value);
 }
 
 fn record_link(link: Link, amount: vec3f) {
@@ -532,6 +539,8 @@ fn begin_path(pixel: vec2u, sample: u32) {
     before = 0.0;
     density = 0.0;
     depth = 0u;
+    scatterings = 0u;
+    fog_begin();
     var nothing: Notes;
     kept = nothing;
 }
@@ -565,6 +574,22 @@ fn next_link(hit: Hit, entry: Entry, outward: vec3f, continues: bool, next: ptr<
     return link;
 }
 
+// Light leaves fog by itself, if only after hundreds of turns, so nearly all of it goes on.
+const FOG_SURVIVES = 0.9995;
+
+// Give up paths that carry little light, and let the others stand for them. At most this
+// share goes on for long.
+fn survives(share: f32) -> bool {
+    let most = max(weight.x, max(weight.y, weight.z));
+    if most <= 0.0 { return false; }
+    if depth > 3u {
+        let keep = clamp(most, 0.05, share);
+        if random() >= keep { return false; }
+        weight /= keep;
+    }
+    return true;
+}
+
 // Follow the path to its next surface. False if it ends.
 fn bounce() -> bool {
     let primary = depth == 0u;
@@ -585,8 +610,9 @@ fn bounce() -> bool {
             kept.first = radiance;
             alpha = select(0.0, alpha, view.canvas_count > 0u);
             if FOG {
-                let keep = clamp(brightness(to_rec709(fog_segment(distance))), 0.0, 1.0);
+                let keep = clamp(brightness(to_rec709(fog_pass(origin, direction, distance))), 0.0, 1.0);
                 alpha += (1.0 - alpha) * (1.0 - keep);
+                if fog_segment(distance) { return survives(FOG_SURVIVES); }
                 kept.plain = radiance;
                 kept.first = radiance;
             }
@@ -602,7 +628,9 @@ fn bounce() -> bool {
         record(0u, fog);
         weight *= view.to_working * haze.keep;
     }
-    if FOG { fog_segment(distance); }
+    if FOG {
+        if fog_segment(distance) { return survives(FOG_SURVIVES); }
+    }
     if !hit.found {
         var share = 1.0;
         if density > 0.0 && view.sky_active != 0u { share = power_share(density, sky_density(direction)); }
@@ -644,7 +672,7 @@ fn bounce() -> bool {
     }
     var entry: Entry;
     if hit.below > 0.0 { entry = entry_of(hit); }
-    let continues = depth < view.bounces;
+    let continues = depth < view.bounces + scatterings;
 
     var next_way = 0u;
     loop {
@@ -706,15 +734,8 @@ fn bounce() -> bool {
             first_lobe = select(SPECULAR, TRANSMITTED, side < 0.0);
         }
     }
-    let most = max(weight.x, max(weight.y, weight.z));
-    if most <= 0.0 { return false; }
-    if depth >= 3u {
-        let keep = clamp(most, 0.05, 0.95);
-        if random() >= keep { return false; }
-        weight /= keep;
-    }
     depth++;
-    return true;
+    return survives(0.95);
 }
 
 // Back from the working space.
@@ -765,7 +786,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     begin_path(pixel, taken);
     // Begin the next path as soon as one ends, so that nobody waits for the longest.
     while s < view.samples {
-        if bounce() { continue; }
+        if bounce() || fog_resume() { continue; }
         let value = vec4f(radiance, alpha);
         if value.w < 0.0 || any_nonfinite(value) {
             film[i] = vec4f(0.0, 0.0, 0.0, select(NOT_FINITE, value.w, value.w < 0.0));

@@ -211,6 +211,62 @@ pub struct Optics {
     pub ior: f32,
     /// How far glass spreads the colors: 20 divided by the Abbe number.
     pub dispersion: f32,
+    /// Fills the object with smoke in place of its surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoke: Option<Smoke>,
+}
+
+/// Smoke, clouds and fog in the shape of an object. The color of the object is that of the
+/// smoke, and its glow makes fire of it. Shown in traced pictures.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Smoke {
+    /// How often light meets something within a metre where it is thickest.
+    pub thickness: f32,
+    /// Where light goes then: 1 is straight on, 0 anywhere and -1 back.
+    pub forward: f32,
+    /// How much of it is eaten away by billows.
+    pub uneven: f32,
+    /// Of the largest billows, in metres.
+    pub size: f32,
+    /// How gradually it begins, as a share of the way to its middle.
+    pub softness: f32,
+    /// Cells along the longest side.
+    pub detail: u32,
+    pub seed: u32,
+}
+
+impl Default for Smoke {
+    fn default() -> Self {
+        Self {
+            thickness: 12.0,
+            forward: 0.4,
+            uneven: 0.7,
+            size: 0.6,
+            softness: 0.4,
+            detail: 96,
+            seed: 1,
+        }
+    }
+}
+
+impl Smoke {
+    pub const MOST_THICKNESS: f32 = 1000.0;
+    /// The sharpest directions that [`Self::forward`] takes either way.
+    pub const MOST_FORWARD: f32 = 0.95;
+    pub const SIZES: [f32; 2] = [0.01, 1000.0];
+    pub const DETAILS: [u32; 2] = [8, 256];
+
+    fn is_valid(&self) -> bool {
+        let share = |v| (0.0..=1.0).contains(v);
+        (0.0..=Self::MOST_THICKNESS).contains(&self.thickness)
+            && self.forward.abs() <= Self::MOST_FORWARD
+            && share(&self.uneven)
+            && share(&self.softness)
+            && (Self::SIZES[0]..=Self::SIZES[1]).contains(&self.size)
+            && (Self::DETAILS[0]..=Self::DETAILS[1]).contains(&self.detail)
+    }
 }
 
 impl Default for Optics {
@@ -222,6 +278,7 @@ impl Default for Optics {
             film_ior: 1.33,
             ior: 1.5,
             dispersion: 0.0,
+            smoke: None,
         }
     }
 }
@@ -245,6 +302,7 @@ impl Optics {
             && index(&self.film_ior)
             && index(&self.ior)
             && (0.0..=Self::MOST_DISPERSION).contains(&self.dispersion)
+            && self.smoke.is_none_or(|smoke| smoke.is_valid())
     }
 }
 

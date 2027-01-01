@@ -546,6 +546,10 @@ fn the_material_changes_below_the_paint() {
     values.roughness = 0.25;
     values.clearcoat = 1.0;
     values.optics = pentimento_ipc::Optics {
+        smoke: Some(pentimento_ipc::Smoke {
+            seed: 7,
+            ..Default::default()
+        }),
         stretch: 0.5,
         stretch_angle: 90.0,
         film: 300.0,

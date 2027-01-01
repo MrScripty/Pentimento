@@ -10,7 +10,7 @@ use pentimento_frontend_core::{
     material_graph::{Catalog, MaterialGraph},
     numbers::Range,
 };
-use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial, Optics};
+use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial, Optics, Smoke};
 
 pub(crate) fn show(
     ui: &mut Ui,
@@ -58,6 +58,7 @@ pub(crate) fn show(
                 asks.surface(SurfaceEdit::Start(graph));
             }
         }
+        smoke(ui, &mut next, &shown.material);
         bar(ui, &mut next.opacity, "Opacity", "");
         let about = "A clear layer like varnish or car paint";
         bar(ui, &mut next.clearcoat, "Coat", about);
@@ -81,6 +82,61 @@ pub(crate) fn show(
             asks.look(LookCommand::SetMaterial(next));
         }
     });
+}
+
+/// Smoke in the shape of the object. What is seen of its surface in the viewport only tells
+/// where it is.
+fn smoke(ui: &mut Ui, next: &mut ObjectMaterial, shown: &ObjectMaterial) {
+    let on = shown.optics.smoke.is_some();
+    let about = "Fills the object with smoke, a cloud or fire in place of its surface. Color and \
+                 glow are those of the smoke. Shown in traced pictures.";
+    if let Some(on) = check(ui, "Smoke", on, about) {
+        next.optics.smoke = on.then(Smoke::default);
+        next.opacity = if on { 0.25 } else { 1.0 };
+    }
+    let Some(now) = &mut next.optics.smoke else {
+        return;
+    };
+    let bar = |ui: &mut Ui, value: &mut f32, range: Range, label: &str, hint: &str| {
+        let asked = Slider::new(label, *value, range).hint(hint).show(ui);
+        *value = asked.unwrap_or(*value);
+    };
+    let share = Range::new(0.0, 1.0, 0.01);
+    let about = "How often light meets a particle within a metre. Fog has less than 0.1, a small \
+                 cloud 10 and more.";
+    let range = Range::new(0.0, Smoke::MOST_THICKNESS, 0.01).power(5.0);
+    bar(ui, &mut now.thickness, range, "Thickness", about);
+    let about = "How much billows eat away from the edges";
+    bar(ui, &mut now.uneven, share, "Billows", about);
+    if now.uneven > 0.0 {
+        let range = Range::new(0.01, 100.0, 0.01).power(4.0);
+        bar(
+            ui,
+            &mut now.size,
+            range,
+            "Billow size (m)",
+            "Of the largest ones",
+        );
+    }
+    let about = "How gradually the smoke begins at the surface";
+    bar(ui, &mut now.softness, share, "Soft edges", about);
+    let about = "Where light goes: 1 straight on, as in clouds, 0 anywhere, -1 back";
+    let range = Range::new(-Smoke::MOST_FORWARD, Smoke::MOST_FORWARD, 0.01);
+    bar(ui, &mut now.forward, range, "Direction", about);
+    let mut detail = now.detail as f32;
+    let [low, high] = Smoke::DETAILS.map(|v| v as f32);
+    let about = "Cells along the longest side. More show finer billows and take longer.";
+    bar(
+        ui,
+        &mut detail,
+        Range::new(low, high, 8.0),
+        "Smoke detail",
+        about,
+    );
+    now.detail = detail as u32;
+    if wide_button(ui, true, egui::Button::new("Other billows")).clicked() {
+        now.seed = now.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 1;
+    }
 }
 
 /// Brushed metal, films and glass, which the path tracer shows.

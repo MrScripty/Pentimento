@@ -52,6 +52,9 @@ struct Piece {
     /// Its later shapes while the shutter of a traced picture is open.
     #[cfg(feature = "atmosphere")]
     moves: Vec<pentimento_renderer::Move>,
+    /// The smoke that it is filled with, whose box it then is.
+    #[cfg(feature = "atmosphere")]
+    density: Option<pentimento_renderer::Density>,
 }
 
 /// A material, with its textures as places in the list of the scene.

@@ -118,6 +118,11 @@ struct Geometry {
     later_frames: Vec<glam::Affine3A>,
     #[cfg(not(target_arch = "wasm32"))]
     seconds: f32,
+    /// Smoke that fills the mesh, which itself does not show.
+    fog: bool,
+    /// How dense it is, with the corners of the mesh before it is placed.
+    #[cfg(not(target_arch = "wasm32"))]
+    density: Option<(std::sync::Arc<Density>, [Vec3; 2])>,
     surface: painting::RayMesh,
     normals: Vec<Vec3>,
     /// For each of the later places of the surface.
@@ -237,6 +242,10 @@ impl Studio {
         }
         scene.validate()?;
         lights.validate()?;
+        #[cfg(target_arch = "wasm32")]
+        if scene.materials.iter().any(|m| m.fog.is_some()) {
+            return Err("The browser can't trace smoke and clouds yet.".into());
+        }
         let mut objects = Vec::with_capacity(scene.meshes.len());
         for piece in scene.meshes {
             let transform = piece.transform;
@@ -270,6 +279,14 @@ impl Studio {
                 later_frames: piece.moves.iter().map(|step| step.transform).collect(),
                 #[cfg(not(target_arch = "wasm32"))]
                 seconds: 0.,
+                fog: scene.materials[piece.material].fog.is_some(),
+                #[cfg(not(target_arch = "wasm32"))]
+                density: piece.density.map(|density| {
+                    let points = piece.positions.iter().map(|p| Vec3::from(*p));
+                    let start = [Vec3::INFINITY, Vec3::NEG_INFINITY];
+                    let grow = |[low, high]: [Vec3; 2], p| [low.min(p), high.max(p)];
+                    (std::sync::Arc::new(density), points.fold(start, grow))
+                }),
                 surface,
                 normals,
                 later_normals,
@@ -300,6 +317,10 @@ impl Studio {
     fn prepare_lights(&mut self) -> Result<(), String> {
         self.emitters = emitter::Emitters::new(self)?;
         self.environment = environment::EnvironmentSampler::new(self.lights.as_ref());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.volumes = volume::Volumes::new(self)?;
+        }
         Ok(())
     }
 
@@ -348,6 +369,11 @@ impl Hit {
     }
 }
 
+/// Light leaves fog by itself, if only after hundreds of turns. The few paths that went on
+/// by chance would then count too much, so nearly all of them do.
+#[cfg(not(target_arch = "wasm32"))]
+const IN_FOG: f32 = 0.9995;
+
 /// A random stream travels with its path, even when GPU batches compact
 /// surviving rays after a bounce. Only intersection varies by device.
 struct LightPath {
@@ -355,6 +381,10 @@ struct LightPath {
     medium_seed: u64,
     #[cfg(not(target_arch = "wasm32"))]
     recording: Option<Box<shot::native::lightmap::Recording>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    fork: Option<Box<volume::Fork>>,
+    /// How often the path turned in fog. Only surfaces count for the limit of bounces.
+    scatterings: u32,
     plain: Vec3,
     sharp: bool,
     glass: bsdf::Glass,
@@ -382,6 +412,9 @@ impl LightPath {
             random,
             #[cfg(not(target_arch = "wasm32"))]
             recording: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fork: None,
+            scatterings: 0,
             reflection_pdf: 0.,
             moment: 0.,
             depth: 0,
@@ -414,12 +447,20 @@ impl LightPath {
         self.radiance.extend(self.alpha)
     }
 
+    /// Follow the path to its next surface. False once all of its light is found.
     fn bounce(
         &mut self,
         studio: &Studio,
         settings: &RenderSettings,
         nearest: Option<&Hit>,
     ) -> bool {
+        let goes_on = self.step(studio, settings, nearest);
+        #[cfg(not(target_arch = "wasm32"))]
+        let goes_on = goes_on || self.resume();
+        goes_on
+    }
+
+    fn step(&mut self, studio: &Studio, settings: &RenderSettings, nearest: Option<&Hit>) -> bool {
         let primary = self.depth == 0 && self.sharp;
         let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
         let to_working = studio.working_space.from_rec709();
@@ -439,10 +480,13 @@ impl LightPath {
                 self.alpha = canvas.w;
                 #[cfg(not(target_arch = "wasm32"))]
                 if studio.volumes.active() {
-                    let keep = self.medium_segment(studio, distance);
+                    let keep = studio.volume_pass(self.origin, self.dir, distance);
                     let rgb = studio.working_space.transform_to(ColorSpace::Rec709) * keep;
                     let visibility = rgb.dot(Vec3::new(0.2126, 0.7152, 0.0722)).clamp(0., 1.);
                     self.alpha += (1. - canvas.w) * (1. - visibility);
+                    if self.medium_segment(studio, settings, distance).is_none() {
+                        return self.survives(IN_FOG);
+                    }
                 }
                 self.plain = self.radiance;
                 return false;
@@ -462,8 +506,8 @@ impl LightPath {
             self.throughput *= to_working * keep;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if studio.volumes.active() {
-            self.medium_segment(studio, distance);
+        if studio.volumes.active() && self.medium_segment(studio, settings, distance).is_none() {
+            return self.survives(IN_FOG);
         }
         let Some(hit) = nearest else {
             let sky = self.throughput
@@ -497,6 +541,7 @@ impl LightPath {
         let hit = relative.as_ref().unwrap_or(boundary);
         let offset = hit.offset_normal;
         let view = -self.dir;
+        let continues = self.depth < settings.bounces + self.scatterings;
         self.prepare_entry(studio, hit);
         let direct = studio.direct(hit, self);
         let (mesh, _matte_mesh) = studio.mesh_light(
@@ -504,14 +549,14 @@ impl LightPath {
             hit.position + offset,
             view,
             &mut self.random,
-            self.depth < settings.bounces,
+            continues,
         );
         let (environment, _matte_sky) = studio.sample_environment(
             hit,
             hit.position + offset,
             view,
             &mut self.random,
-            self.depth < settings.bounces,
+            continues,
         );
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(rec) = &mut self.recording {
@@ -530,7 +575,7 @@ impl LightPath {
             );
         }
         self.radiance += self.throughput * (direct + mesh + environment);
-        if self.depth == settings.bounces {
+        if !continues {
             return false;
         }
         // Each wave has its own way through glass. A path takes one on the first crossing.
@@ -585,17 +630,23 @@ impl LightPath {
         self.dir = dir;
         self.origin = origin;
         self.throughput *= weight * hit.occlusion;
+        self.depth += 1;
+        self.survives(0.95)
+    }
+
+    /// Give up paths that carry little light, and let the others stand for them.
+    /// Whether the path goes on. At most this share of paths does for long.
+    fn survives(&mut self, most: f32) -> bool {
         if self.throughput.max_element() <= 0. {
             return false;
         }
-        if self.depth >= 3 {
-            let keep = self.throughput.max_element().clamp(0.05, 0.95);
+        if self.depth > 3 {
+            let keep = self.throughput.max_element().clamp(0.05, most);
             if self.random.next() >= keep {
                 return false;
             }
             self.throughput /= keep;
         }
-        self.depth += 1;
         true
     }
 }

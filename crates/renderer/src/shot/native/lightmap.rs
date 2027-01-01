@@ -98,6 +98,10 @@ impl Recording {
         };
     }
 
+    pub(crate) fn first_in_fog(&mut self) {
+        self.first = VOLUME;
+    }
+
     pub(crate) fn surface(&mut self, hit: &Hit) {
         self.object = hit.object;
         self.position = hit.position;
@@ -117,6 +121,9 @@ impl Recording {
     fn visible(&mut self, source: usize, depth: u32, value: Vec3) {
         let index = if depth == 0 {
             1 + source
+        } else if depth == 1 && self.first == VOLUME {
+            // Light that the first place in the fog receives.
+            offset(source, false) + VOLUME
         } else {
             offset(source, true) + self.first
         };

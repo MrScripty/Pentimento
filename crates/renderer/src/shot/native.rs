@@ -213,19 +213,26 @@ impl Renderer {
     /// Give the objects other values of their materials. Geometry, textures and MaterialX
     /// graphs stay, so this takes no longer than a change of the camera. An object that
     /// begins or ends to glow or to let light pass makes the next picture on the GPU copy
-    /// the scene again. A failure keeps the previous materials.
+    /// the scene again, as do other values of fog. An object can't turn into fog or back.
+    /// A failure keeps the previous materials.
     pub fn set_looks(&mut self, looks: Vec<Material>) -> Result<(), String> {
         let studio = &mut self.studio;
         if looks.len() != studio.materials.len() {
             return Err("The scene has another number of materials".into());
         }
         crate::input::validate_materials(&looks, &studio.textures)?;
-        let same = (looks.iter().zip(&studio.materials))
-            .all(|(new, old)| emitter::role(new) == emitter::role(old));
+        let pairs = || looks.iter().zip(&studio.materials);
+        if pairs().any(|(new, old)| new.fog.is_some() != old.fog.is_some()) {
+            return Err("An object that turns into fog or back needs a new scene".into());
+        }
+        let same = pairs()
+            .all(|(new, old)| emitter::role(new) == emitter::role(old) && new.fog == old.fog);
         let old = std::mem::replace(&mut studio.materials, looks);
         if !same {
-            match emitter::Emitters::new(studio) {
-                Ok(emitters) => studio.emitters = emitters,
+            let tables = emitter::Emitters::new(studio)
+                .and_then(|emitters| Ok((emitters, crate::volume::Volumes::new(studio)?)));
+            match tables {
+                Ok(tables) => (studio.emitters, studio.volumes) = tables,
                 Err(message) => {
                     studio.materials = old;
                     return Err(message);

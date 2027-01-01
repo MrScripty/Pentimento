@@ -12,10 +12,23 @@ The editor samples the clip at the beginning, in the middle and at the end. It a
 
 **Limits** Lamps, canvases, water and haze hold still. Animated objects with material displacement are refused. The boxes of a mesh hold its whole way, so fast objects trace more slowly.
 
+## Smoke and clouds
+
+Every closed object can be filled with smoke, whose density changes from cell to cell. Light is scattered in it as often as it takes. Both devices trace it, and bodies may overlap.
+
+The density scales all coefficients alike. The way through smoke therefore counts like another length in even fog, and its laws stay exact. There is no majorant and no chance in shadows, which keeps the light of lamps smooth.
+
+Before, light was scattered once. A thick white cloud then showed an eighth of the light that a white wall does. Now it shows as much as the exact solution for an endless one.
+
+**Limits** One color for all of the smoke of an object. Files from simulations (OpenVDB) can't be read yet. Smoke doesn't move during a picture.
+
 ## Checks
 
 | Claim | Check | Result |
 | --- | --- | --- |
 | A pixel holds an object for the share of time that it covers it | [Motion tests](../../../../crates/renderer/tests/motion.rs) | Passes on both |
 | Blur is the average of pictures at single moments, for a mesh, a skeleton and the camera | The same tests, on both devices | Passes |
+| White smoke vanishes in even light, thick, thin and uneven | [Volume tests](../../../../crates/renderer/tests/volume.rs) | Within 2% |
+| Thick fog under a lamp is as bright as the solution of Chandrasekhar and van de Hulst | The same tests | 0.958 within 0.05 |
+| Both devices show the same clouds | The same tests | Within 1% on average |
 | Scenes at rest keep their pictures and their speed | The reef before and after | RESULT |

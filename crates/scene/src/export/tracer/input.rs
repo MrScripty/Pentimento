@@ -145,6 +145,8 @@ fn material(
         film_thickness: waves.film,
         film_ior: waves.film_ior,
         dispersion: waves.dispersion,
+        #[cfg(not(target_arch = "wasm32"))]
+        fog: waves.smoke.map(|smoke| super::smoke::fog(&smoke, from)),
         unlit: from.unlit,
         double_sided: from.double_sided,
         flip_normal_map_y: from.flip_normal_map_y,
@@ -158,6 +160,27 @@ fn material(
     }
 }
 
+/// An object of a copied scene.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Copied {
+    pub entity: Entity,
+    /// Whether paint decides about its finish.
+    painted: bool,
+    /// What its shape was filled with.
+    smoke: Option<pentimento_ipc::Smoke>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Copied {
+    pub fn new(world: &World, entity: Entity) -> Self {
+        Self {
+            entity,
+            painted: Finish::unpainted(world, entity).is_none(),
+            smoke: crate::waves::Waves::of_object(world, entity).smoke,
+        }
+    }
+}
+
 /// What the materials of copied objects are now, without shapes and pictures.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Looks(Vec<(StandardMaterial, crate::waves::Waves, Option<Finish>)>);
@@ -165,27 +188,20 @@ pub(crate) struct Looks(Vec<(StandardMaterial, crate::waves::Waves, Option<Finis
 #[cfg(not(target_arch = "wasm32"))]
 impl Looks {
     /// None if only another copy of the scene can show the change: paint decides about the
-    /// finish of an object whose own `finished` changed, or it did not before.
-    pub fn of(
-        world: &World,
-        objects: &[(Entity, bool)],
-        finished: &HashSet<Entity>,
-    ) -> Option<Self> {
+    /// finish of an object whose own `finished` changed, or it did not before. Other smoke
+    /// has another shape.
+    pub fn of(world: &World, objects: &[Copied], finished: &HashSet<Entity>) -> Option<Self> {
         let materials = world.get_resource::<Assets<StandardMaterial>>()?;
-        let look = |&(entity, painted): &(Entity, bool)| {
+        let look = |copied: &Copied| {
+            let (entity, painted) = (copied.entity, copied.painted);
             let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity)?;
             let from = materials.get(&handle.0)?.clone();
             let finish = Finish::unpainted(world, entity);
             let known = finish.is_none() == painted && !(painted && finished.contains(&entity));
             let waves = crate::waves::Waves::of_object(world, entity);
-            known.then_some((from, waves, finish))
+            (known && waves.smoke == copied.smoke).then_some((from, waves, finish))
         };
         objects.iter().map(look).collect::<Option<_>>().map(Self)
-    }
-
-    /// Whether paint decides about the finish of an object.
-    pub fn is_painted(world: &World, entity: Entity) -> bool {
-        Finish::unpainted(world, entity).is_none()
     }
 
     /// Textures stay with the materials that had them.
@@ -228,6 +244,13 @@ pub(super) fn convert(
     let reserved: HashSet<_> = ids.iter().copied().flatten().collect();
     let mut anonymous = (0..=u64::MAX).rev().filter(|id| !reserved.contains(id));
     for piece in &mut scene.pieces {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(smoke) =
+            (scene.looks.get(piece.material)).and_then(|look| look.finish.waves.smoke)
+        {
+            super::smoke::fill(piece, &smoke)?;
+            continue;
+        }
         piece.pass(scene.shutter)?;
     }
     let meshes = scene
@@ -236,6 +259,7 @@ pub(super) fn convert(
         .enumerate()
         .map(|(i, p)| render::Mesh {
             moves: p.moves,
+            density: p.density,
             id: ids
                 .get(i)
                 .copied()

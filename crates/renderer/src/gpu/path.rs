@@ -318,7 +318,7 @@ impl Solid {
             scene::graph_pictures(studio, &written.pictures, &mut pages)?;
         }
         let fog = if studio.volumes.active() {
-            studio.volumes.packed(studio.lights.unit())
+            studio.volumes.packed(studio.lights.unit())?
         } else {
             Vec::new()
         };

@@ -10,6 +10,7 @@ pub(super) struct Boundary {
     pub high: Vec3,
     pub anchor: DVec3,
     pub planes: Vec<(DVec3, f64)>,
+    pub grid: Option<Grid>,
 }
 
 impl Boundary {
@@ -82,11 +83,8 @@ impl Boundary {
             high,
             anchor,
             planes,
+            grid: None,
         })
-    }
-
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.low.cmplt(other.high).all() && other.low.cmplt(self.high).all()
     }
 
     pub fn segment(&self, origin: Vec3, dir: Vec3, limit: f32) -> Option<Span> {
@@ -129,11 +127,29 @@ impl Boundary {
                 return None;
             }
         }
+        let length = self.amount(origin, dir, [start, end]);
         Some(Span {
-            start,
-            length: end - start,
+            ends: [start, end],
+            length,
             medium: self.medium,
+            body: 0,
         })
+    }
+
+    /// How far it is through an even medium that does the same as this between two places.
+    pub fn amount(&self, origin: Vec3, dir: Vec3, ends: [f64; 2]) -> f64 {
+        match &self.grid {
+            Some(grid) => grid.amount(origin, dir, ends, f64::INFINITY).0,
+            None => ends[1] - ends[0],
+        }
+    }
+
+    /// Where a ray has passed an amount of the medium.
+    pub fn place(&self, origin: Vec3, dir: Vec3, span: Span, amount: f64) -> f64 {
+        match &self.grid {
+            Some(grid) => grid.amount(origin, dir, span.ends, amount).1,
+            None => span.ends[0] + amount,
+        }
     }
 }
 
@@ -156,13 +172,14 @@ mod tests {
             high: (anchor + DVec3::ONE).as_vec3(),
             anchor,
             planes,
+            grid: None,
         };
         let center = anchor.as_vec3();
         let origin = center + Vec3::new(0.25, 0., 3.);
         let span = shape.segment(origin, Vec3::NEG_Z, 3.).unwrap();
-        assert_eq!((span.start, span.length), (2.25, 0.75));
+        assert_eq!((span.ends[0], span.length), (2.25, 0.75));
         let inside = shape.segment(center, Vec3::Z, f32::INFINITY).unwrap();
-        assert_eq!((inside.start, inside.length), (0., 1.));
+        assert_eq!((inside.ends[0], inside.length), (0., 1.));
         assert!(shape.segment(origin, Vec3::NEG_Z, 1.).is_none());
         assert!(shape.segment(origin, Vec3::X, f32::INFINITY).is_none());
     }

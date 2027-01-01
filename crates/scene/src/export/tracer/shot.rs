@@ -280,10 +280,10 @@ impl Snapshot {
         render::Renderer::with_space(scene, lights, render::ColorSpace::AcesCg)
     }
 
-    /// The objects in the order of their materials, and whether paint decides about them.
+    /// The objects in the order of their materials.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn objects(&self, world: &World) -> Vec<(Entity, bool)> {
-        let object = |&entity: &Entity| (entity, input::Looks::is_painted(world, entity));
+    pub(crate) fn objects(&self, world: &World) -> Vec<input::Copied> {
+        let object = |&entity: &Entity| input::Copied::new(world, entity);
         self.entities.iter().map(object).collect()
     }
 
@@ -714,7 +714,7 @@ mod tests {
         });
         let shot = Snapshot::project(&mut world).unwrap();
         let (job, copied) = (shot.job(RenderDevice::Cpu), shot.objects(&world));
-        assert!(copied.iter().all(|(entity, _)| objects.contains(entity)));
+        assert!(copied.iter().all(|c| objects.contains(&c.entity)));
         assert_eq!(copied.len(), objects.len());
         let mut renderer = shot.live().unwrap();
         let show = |r: &mut render::Renderer| {
@@ -737,6 +737,15 @@ mod tests {
         let after = show(&mut renderer);
         let mut fresh = Snapshot::project(&mut world).unwrap().live().unwrap();
         assert!(after != before && after == show(&mut fresh));
+        world.entity_mut(objects[2]).insert(crate::waves::Waves {
+            smoke: Some(default()),
+            ..default()
+        });
+        assert!(
+            Looks::of(&world, &copied, &default()).is_none(),
+            "smoke has another shape"
+        );
+        world.entity_mut(objects[2]).remove::<crate::waves::Waves>();
         world.despawn(objects[0]);
         assert!(Looks::of(&world, &copied, &default()).is_none());
     }

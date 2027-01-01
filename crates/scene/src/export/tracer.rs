@@ -3,13 +3,15 @@ use super::*;
 pub(crate) mod canvases;
 pub(crate) mod indirect;
 mod input;
+#[cfg(not(target_arch = "wasm32"))]
+mod smoke;
 #[cfg(test)]
 mod tests;
 #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
 pub(crate) use indirect::probe;
 mod shot;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use input::Looks;
+pub(crate) use input::{Copied, Looks};
 pub use pentimento_renderer::RenderSettings;
 #[cfg(not(target_arch = "wasm32"))]
 pub use pentimento_renderer::{MaterialX, RenderDevice, RenderReport};

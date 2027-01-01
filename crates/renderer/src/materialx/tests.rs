@@ -8,6 +8,8 @@ pub(super) fn sample(graph: &MaterialX, u: f32) -> Hit {
 
 pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) -> Hit {
     let object = Geometry {
+        fog: false,
+        density: None,
         later_frames: Vec::new(),
         later_normals: Vec::new(),
         name: "material probe".into(),
