@@ -1,5 +1,5 @@
 //! Move snapshot arrays into the headless renderer without copying their contents.
-use crate::export::{Choice, Picture, Scene, copy_entities};
+use crate::export::{Choice, Finish, Picture, Scene, copy_entities};
 use crate::look::illumination::{Illumination, Sample};
 use bevy::prelude::*;
 use pentimento_renderer as render;
@@ -42,6 +42,110 @@ fn texture(mut p: Picture) -> render::Texture {
     }
 }
 
+/// A material without its textures.
+fn material(
+    from: &StandardMaterial,
+    [transmission, finish_coat, glow, sheen]: [f32; 4],
+    waves: crate::waves::Waves,
+    body: render::Body,
+) -> render::Material {
+    // Legacy documents accept finite values outside the unit interval.
+    // Preserve their clipped appearance at the strict renderer boundary.
+    let [r, g, b, a] = from.base_color.to_linear().to_f32_array();
+    render::Material {
+        base_color: [r, g, b, a.clamp(0., 1.)],
+        emission: from.emissive.to_f32_array_no_alpha(),
+        emissive_exposure_weight: from.emissive_exposure_weight.clamp(0., 1.),
+        body,
+        // Body supplies the uniform or painted reflectance multiplier.
+        dielectric_f0: (from.specular_tint.to_linear().to_vec3().powf(2.) * 0.16)
+            .min(Vec3::ONE)
+            .to_array(),
+        metallic: from.metallic.clamp(0., 1.),
+        roughness: from.perceptual_roughness.clamp(0., 1.),
+        transmission,
+        coat: from.clearcoat,
+        coat_roughness: from.clearcoat_perceptual_roughness,
+        finish_coat,
+        glow,
+        sheen,
+        ior: from.ior.max(1.),
+        anisotropy: from.anisotropy_strength.clamp(0., 1.),
+        anisotropy_rotation: from.anisotropy_rotation,
+        film_thickness: waves.film,
+        film_ior: waves.film_ior,
+        dispersion: waves.dispersion,
+        unlit: from.unlit,
+        double_sided: from.double_sided,
+        flip_normal_map_y: from.flip_normal_map_y,
+        uv_transform: from.uv_transform,
+        alpha_mode: match from.alpha_mode {
+            AlphaMode::Opaque => render::AlphaMode::Opaque,
+            AlphaMode::Mask(t) => render::AlphaMode::Mask(t.clamp(0., 1.)),
+            _ => render::AlphaMode::Blend,
+        },
+        ..Default::default()
+    }
+}
+
+/// What the materials of copied objects are now, without shapes and pictures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Looks(Vec<(StandardMaterial, crate::waves::Waves, Option<Finish>)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Looks {
+    /// None if only another copy of the scene can show the change: paint decides about the
+    /// finish of an object whose own `finished` changed, or it did not before.
+    pub fn of(
+        world: &World,
+        objects: &[(Entity, bool)],
+        finished: &HashSet<Entity>,
+    ) -> Option<Self> {
+        let materials = world.get_resource::<Assets<StandardMaterial>>()?;
+        let look = |&(entity, painted): &(Entity, bool)| {
+            let handle = world.get::<MeshMaterial3d<StandardMaterial>>(entity)?;
+            let from = materials.get(&handle.0)?.clone();
+            let finish = Finish::unpainted(world, entity);
+            let known = finish.is_none() == painted && !(painted && finished.contains(&entity));
+            let waves = crate::waves::Waves::of_object(world, entity);
+            known.then_some((from, waves, finish))
+        };
+        objects.iter().map(look).collect::<Option<_>>().map(Self)
+    }
+
+    /// Whether paint decides about the finish of an object.
+    pub fn is_painted(world: &World, entity: Entity) -> bool {
+        Finish::unpainted(world, entity).is_none()
+    }
+
+    /// Textures stay with the materials that had them.
+    pub fn over(self, old: &[render::Material]) -> Vec<render::Material> {
+        self.0
+            .into_iter()
+            .zip(old)
+            .map(|((from, waves, finish), old)| {
+                let (amounts, body) = match finish {
+                    // There is no picture to append, or it would not be unpainted.
+                    Some(finish) => (finish.amounts, finish.body.into_render(|_| usize::MAX)),
+                    None => (
+                        [old.transmission, old.finish_coat, old.glow, old.sheen],
+                        old.body,
+                    ),
+                };
+                render::Material {
+                    base_texture: old.base_texture,
+                    normal_texture: old.normal_texture,
+                    surface_texture: old.surface_texture,
+                    occlusion_texture: old.occlusion_texture,
+                    emission_texture: old.emission_texture,
+                    finish_texture: old.finish_texture,
+                    ..material(&from, amounts, waves, body)
+                }
+            })
+            .collect()
+    }
+}
+
 pub(super) fn convert(
     #[allow(unused_mut)] mut scene: Scene,
     ids: Vec<Option<u64>>,
@@ -78,9 +182,6 @@ pub(super) fn convert(
         .looks
         .into_iter()
         .map(|look| {
-            let from = look.from;
-            let [transmission, finish_coat, glow, sheen] = look.finish.amounts;
-            let waves = look.finish.waves;
             let mut append = |p| {
                 let index = textures.len();
                 textures.push(texture(p));
@@ -88,48 +189,14 @@ pub(super) fn convert(
             };
             let finish_texture = look.finish.map.map(&mut append);
             let body = look.finish.body.into_render(append);
-            // Legacy documents accept finite values outside the unit interval.
-            // Preserve their clipped appearance at the strict renderer boundary.
-            let [r, g, b, a] = from.base_color.to_linear().to_f32_array();
             render::Material {
-                base_color: [r, g, b, a.clamp(0., 1.)],
-                emission: from.emissive.to_f32_array_no_alpha(),
-                emissive_exposure_weight: from.emissive_exposure_weight.clamp(0., 1.),
-                body,
-                // Body supplies the uniform or painted reflectance multiplier.
-                dielectric_f0: (from.specular_tint.to_linear().to_vec3().powf(2.) * 0.16)
-                    .min(Vec3::ONE)
-                    .to_array(),
-                metallic: from.metallic.clamp(0., 1.),
-                roughness: from.perceptual_roughness.clamp(0., 1.),
-                transmission,
-                coat: from.clearcoat,
-                coat_roughness: from.clearcoat_perceptual_roughness,
-                finish_coat,
-                glow,
-                sheen,
-                ior: from.ior.max(1.),
-                anisotropy: from.anisotropy_strength.clamp(0., 1.),
-                anisotropy_rotation: from.anisotropy_rotation,
-                film_thickness: waves.film,
-                film_ior: waves.film_ior,
-                dispersion: waves.dispersion,
-                unlit: from.unlit,
-                double_sided: from.double_sided,
-                flip_normal_map_y: from.flip_normal_map_y,
-                uv_transform: from.uv_transform,
-                alpha_mode: match from.alpha_mode {
-                    AlphaMode::Opaque => render::AlphaMode::Opaque,
-                    AlphaMode::Mask(t) => render::AlphaMode::Mask(t.clamp(0., 1.)),
-                    _ => render::AlphaMode::Blend,
-                },
                 base_texture: look.color,
                 normal_texture: look.normal,
                 surface_texture: look.surface,
                 occlusion_texture: look.occlusion,
                 emission_texture: look.emissive,
                 finish_texture,
-                reflectance_texture: None,
+                ..material(&look.from, look.finish.amounts, look.finish.waves, body)
             }
         })
         .collect();

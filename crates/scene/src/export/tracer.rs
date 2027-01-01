@@ -8,6 +8,8 @@ mod tests;
 #[cfg(all(feature = "agent", not(target_arch = "wasm32")))]
 pub(crate) use indirect::probe;
 mod shot;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use input::Looks;
 pub use pentimento_renderer::RenderSettings;
 #[cfg(not(target_arch = "wasm32"))]
 pub use pentimento_renderer::{MaterialX, RenderDevice, RenderReport};

@@ -33,6 +33,7 @@ pub(super) fn take(world: &mut World) -> Result<(), String> {
     }
     // While the picture catches up with the scene, it does not show the present light.
     let settled = !page.stale.objects
+        && !page.stale.looks
         && !page.stale.light
         && matches!(
             page.progress.phase,

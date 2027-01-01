@@ -23,6 +23,38 @@ impl Finish {
         })
     }
 
+    /// The same for an object whose paint leaves the finish alone.
+    #[cfg(feature = "atmosphere")]
+    pub(super) fn unpainted(world: &World, entity: Entity) -> Option<Self> {
+        #[cfg(feature = "mesh_painting")]
+        {
+            use crate::surface_shading::{OwnSurface, ground};
+            let base = ground(world.get::<OwnSurface>(entity), reflections(world, entity));
+            let stack = layers(world, entity).map(|l| l.document().stack());
+            let shades = match stack {
+                Some(stack) => stack.sole_shading(base)?,
+                None => base,
+            };
+            Some(Self {
+                waves: crate::waves::Waves::of_object(world, entity),
+                ..Self::even(&shades)
+            })
+        }
+        #[cfg(not(feature = "mesh_painting"))]
+        Self::capture(world, entity, true).ok()
+    }
+
+    #[cfg(feature = "mesh_painting")]
+    fn even(shades: &painting::shading::Shades) -> Self {
+        Self {
+            amounts: painting::shading::Property::FINISH.map(|p| shades[p as usize]),
+            map: None,
+            #[cfg(feature = "atmosphere")]
+            body: body::Body::even(shades),
+            waves: Default::default(),
+        }
+    }
+
     fn channels(world: &World, entity: Entity, appearance: bool) -> Result<Self, String> {
         #[cfg(not(feature = "atmosphere"))]
         let _ = appearance;
@@ -33,25 +65,13 @@ impl Finish {
             let channels = |s: &Shades| Property::FINISH.map(|p| s[p as usize]);
             let reflections = reflections(world, entity);
             let base = ground(world.get::<OwnSurface>(entity), reflections);
-            let even = |shades: &Shades| Self {
-                amounts: channels(shades),
-                map: None,
-                #[cfg(feature = "atmosphere")]
-                body: body::Body::even(shades),
-                waves: Default::default(),
-            };
-            let layers = world.get::<crate::PaintableMesh>(entity).and_then(|p| {
-                world
-                    .get_resource::<crate::MeshPaintingResource>()?
-                    .uv_layers(p.mesh_id)
-            });
-            let Some(layers) = layers else {
-                return Ok(even(&base));
+            let Some(layers) = layers(world, entity) else {
+                return Ok(Self::even(&base));
             };
             let doc = layers.document();
             let stack = doc.stack();
             if let Some(sole) = stack.sole_shading(base) {
-                return Ok(even(&sole));
+                return Ok(Self::even(&sole));
             }
             let texels = Texels {
                 size: (doc.width, doc.height),
@@ -89,6 +109,14 @@ impl Finish {
             })
         }
     }
+}
+
+#[cfg(feature = "mesh_painting")]
+fn layers(world: &World, entity: Entity) -> Option<&painting::uv_layers::UvLayers> {
+    let painted = world.get::<crate::PaintableMesh>(entity)?;
+    world
+        .get_resource::<crate::MeshPaintingResource>()?
+        .uv_layers(painted.mesh_id)
 }
 
 /// Strength of reflections of the object's own material, below any paint.
