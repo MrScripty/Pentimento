@@ -273,6 +273,34 @@ fn white_surfaces_neither_lose_nor_make_light() {
 /// Lamps are looked up and paths are chosen by different formulas. Both have to
 /// describe the same surface.
 #[test]
+fn cloth_returns_the_fiber_light_the_viewport_shows() {
+    for (color, bright) in [(0.09, false), (0.25, false), (0.9, true)] {
+        let cloth = |sheen| Hit {
+            color: Vec3::splat(color),
+            dielectric_f0: Vec3::ZERO,
+            roughness: 1.,
+            sheen,
+            ..surface()
+        };
+        for facing in [0.2, 0.5, 0.9] {
+            let plain = furnace(&cloth(0.), facing).x;
+            let gained = furnace(&cloth(1.), facing).x - plain;
+            let expected = color.sqrt() * (1. - facing).powi(2) * plain / color;
+            if bright {
+                assert!(gained >= 0. && furnace(&cloth(1.), facing).x <= 1.01);
+            } else {
+                // Edge reflections take some of the grazing light that fibers
+                // respond to most. They can only lower the result.
+                assert!(
+                    gained < expected * 1.03 + 0.002 && gained > expected * 0.84 - 0.002,
+                    "{facing}: {gained} {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn lamps_and_paths_agree_on_reflections() {
     for (roughness, coat) in [(0.5, 0.), (0.8, 0.), (0.6, 1.)] {
         let mut hit = Hit {

@@ -148,13 +148,32 @@ impl Hit {
         if sheet {
             return self.sheet.1;
         }
-        let fibers = self.sheen * (1. - nv).powi(2) * (1. - nl).powi(2);
-        let color = self.color.lerp(self.color.sqrt(), fibers);
+        // Even light returns `sheen * (1 - nv)²` of the fiber color, as in the
+        // viewport: the cosine-weighted mean of (1 - nl)² is one sixth. The
+        // limit keeps bright cloth from returning more light than arrives.
+        let amount = 6. * (1. - nv).powi(2) * (1. - nl).powi(2);
+        let fibers = (self.color.sqrt() * self.sheen).min((Vec3::ONE - self.color).max(Vec3::ZERO));
+        let color = self.color + fibers * amount;
         self.diffuse_bsdf
             .map_or(color, |d| color * d.response(nv, nl, vl))
     }
 
+    /// What a sample of surrounding light finds at the point that is seen, with its
+    /// diffuse part. If the path goes on, light that spreads below the surface is
+    /// left to the path, which continues from where that light entered.
+    pub(super) fn light_response(
+        &self,
+        view: Vec3,
+        incoming: Vec3,
+        continues: bool,
+    ) -> (Vec3, Vec3) {
+        let share = self.below.as_ref().filter(|_| continues);
+        let body = self.body_brdf(view, incoming) * (1. - share.map_or(0., |b| b.share));
+        (body + self.shine(view, incoming), body)
+    }
+
     /// Reflection per steradian. The lamp integrator applies the cosine.
+    #[cfg(test)]
     pub(super) fn brdf(&self, view: Vec3, incoming: Vec3) -> Vec3 {
         self.body_brdf(view, incoming) + self.shine(view, incoming)
     }

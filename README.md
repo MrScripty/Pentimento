@@ -10,6 +10,22 @@ The usual route goes through several programs: one to sculpt, one to texture, on
 
 Pentimento takes its name from the different implementations of the editor. All four share the same scene and editing tools. Paint sits on layers, materials stay editable, and height stays separate from the shape until you bake it in.
 
+## Download
+
+Pentimento 0.1.0 is an early version with the egui editor and the command-line agent.
+
+| System | Installer |
+| --- | --- |
+| Linux, 64-bit (Ubuntu 24.04 or newer, or a similar Debian-based system) | [`.deb`, 54 MB](https://github.com/MrScripty/Pentimento/releases/download/v0.1.0/pentimento-0.1.0-linux-x86_64.deb) |
+| Windows, 64-bit | [`.exe`, 46 MB](https://github.com/MrScripty/Pentimento/releases/download/v0.1.0/pentimento-0.1.0-windows-x86_64.exe) |
+| Mac with Apple silicon | [`.pkg`, 69 MB](https://github.com/MrScripty/Pentimento/releases/download/v0.1.0/pentimento-0.1.0-macos-arm64.pkg) |
+
+Windows and macOS warn that the installer comes from an unknown developer, because it isn't signed yet.
+
+To explore the scene in the picture above, download the [reef project (92 MB)](https://github.com/MrScripty/Pentimento/releases/download/v0.1.0/reef-demo-small.pentimento) and open it with **File → Open**. It needs about 9 GB of free memory.
+
+The [release notes](https://github.com/MrScripty/Pentimento/releases/tag/v0.1.0) have the details and checksums.
+
 ## Four modes, one scene
 
 | Mode | What you do there |
@@ -95,7 +111,7 @@ actors together, save editable clips in the project or export them to GLB.
 | Export pictures | PNG, 16-bit linear EXR, or [32-bit EXR with compositing passes](docs/renderer.md#compositing) from the native command |
 | Projects | One `.pentimento` file, in a [documented format](docs/project-format-v5.md). Materials are stored as their nodes, so files stay small |
 
-## Try it
+## Build it from source
 
 Build the egui desktop editor on Linux x86-64 with Rust stable, Vulkan and the [system packages](docs/getting-started.md#prerequisites). The [agent CLI](docs/agent-api.md) runs without a display or GPU.
 
@@ -114,7 +130,7 @@ Pentimento is in active development. Expect rough edges, and keep backups of wor
 
 The [project goal](docs/goal.md) explains where we're heading, why we maintain four interfaces and how agents and other applications should be able to use the engine headlessly.
 
-- Linux x86-64 is the tested desktop platform. [Release candidates](docs/releases.md) target egui on Linux, Windows x86-64 and Apple silicon. Windows and macOS still need native verification.
+- Linux x86-64 is the tested desktop platform. The [installers](#download) for Windows x86-64 and Apple silicon pass automatic checks, but nobody has used them by hand yet. [How releases are built](docs/releases.md).
 - The [headless agent](docs/agent-api.md) can edit and save projects, render deterministic CPU previews with indirect lighting and export models. Use `render_viewport` for an offscreen picture with the desktop renderer. The other commands work without a graphics device. Camera, lighting and sampling settings travel with a project.
 - Vertex colors survive supported OBJ, PLY and glTF imports and GLB export. The [timeline](docs/agent-api.md#rigging-and-animation) edits skeletal clips and shape keys. GLB carries them between applications. egui and the agent can [render numbered PNG or EXR frames](docs/agent-api.md#render-an-animation).
 - The [browser build](docs/releases.md#web-distribution) runs the WASM engine with WebGL 2. Every editor can save a viewport picture or trace paths on the CPU. WebGL previews include depth view, lens blur, ambient occlusion, water, projected lights and a diffuse light grid.

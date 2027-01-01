@@ -5259,6 +5259,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "moxcms"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
+dependencies = [
+ "num-traits",
+ "pxfm",
+]
+
+[[package]]
 name = "muda"
 version = "0.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6183,6 +6193,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "pentimento-color"
+version = "0.1.0"
+dependencies = [
+ "exr",
+ "glam",
+ "image",
+ "moxcms",
+ "png 0.18.1",
+ "serde",
+]
+
+[[package]]
 name = "pentimento-config"
 version = "0.1.0"
 dependencies = [
@@ -6267,6 +6289,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pentimento-renderer"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytemuck",
+ "exr",
+ "glam",
+ "image",
+ "painting",
+ "pentimento-color",
+ "png 0.18.1",
+ "pollster 0.4.0",
+ "rayon",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "pentimento-scene"
 version = "0.1.0"
 dependencies = [
@@ -6278,7 +6320,9 @@ dependencies = [
  "image",
  "indexmap 2.14.2",
  "painting",
+ "pentimento-color",
  "pentimento-ipc",
+ "pentimento-renderer",
  "png 0.18.1",
  "rayon",
  "rfd",
@@ -6507,6 +6551,12 @@ dependencies = [
 
 [[package]]
 name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
+name = "pollster"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
@@ -6689,6 +6739,12 @@ name = "pulp-wasm-simd-flag"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
+name = "pxfm"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "qoi"
@@ -7081,7 +7137,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
  "percent-encoding",
- "pollster",
+ "pollster 1.0.3",
  "raw-window-handle",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -7126,6 +7182,15 @@ dependencies = [
  "serde_derive",
  "typeid",
  "unicode-ident",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1964b10c76125c36f8afe190065a4bf9a87bf324842c05701330bba9f1cacbb"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

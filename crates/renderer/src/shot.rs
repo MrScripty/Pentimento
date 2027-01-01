@@ -177,6 +177,11 @@ impl OfflineRender {
     pub fn height(&self) -> usize {
         self.film.height()
     }
+    /// Every path is traced. Only filtering can remain, so callers may then
+    /// raise the work per step to cover whole passes.
+    pub fn traced(&self) -> bool {
+        self.film.first == self.film.pixels.len()
+    }
     /// Trace at most this many paths, then spend each remaining unit on a
     /// pixel of one filtering pass. Return true once encoding can begin.
     pub fn advance(&mut self, paths: usize) -> bool {
