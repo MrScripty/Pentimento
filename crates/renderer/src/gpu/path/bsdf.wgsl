@@ -364,12 +364,42 @@ fn glass_reflection(hit: Hit, cosine: f32) -> vec3f {
     return mix(hit.f0, vec3f(1.0), rim);
 }
 
-fn matte_color(hit: Hit, nv: f32, nl: f32, sheet: bool) -> vec3f {
+// What graphs can ask for instead of an even body, alone or below a highlight.
+const OREN = 1u;
+const BURLEY = 2u;
+const ONLY_DIFFUSE = 4u;
+
+fn only_diffuse(hit: Hit) -> bool {
+    return GRAPHS && (hit.diffuse & ONLY_DIFFUSE) != 0u;
+}
+
+fn tint_of(hit: Hit) -> vec3f {
+    if GRAPHS { return hit.tint; }
+    return hit.color;
+}
+
+// As in bsdf/diffuse.rs, in parts of an even reflection.
+fn diffuse_response(hit: Hit, nv: f32, nl: f32, vl: f32) -> f32 {
+    if (hit.diffuse & BURLEY) != 0u {
+        let edge = hit.diffuse_roughness * (1.0 + vl) - 0.5;
+        let a = 1.0 - nv;
+        let b = 1.0 - nl;
+        return (1.0 + edge * (a * a * a * a * a)) * (1.0 + edge * (b * b * b * b * b));
+    }
+    let variance = hit.diffuse_roughness * hit.diffuse_roughness;
+    let base = 1.0 - 0.5 * variance / (variance + 0.33);
+    let retro = 0.45 * variance / (variance + 0.09);
+    return base + retro * max(vl - nv * nl, 0.0) / max(max(nv, nl), 1.1920929e-7);
+}
+
+fn matte_color(hit: Hit, nv: f32, nl: f32, vl: f32, sheet: bool) -> vec3f {
     if sheet { return hit.sheet_color; }
     let a = 1.0 - nv;
     let b = 1.0 - nl;
     let fibers = min(sqrt(max(hit.color, vec3f(0.0))) * hit.sheen, max(vec3f(0.0), vec3f(1.0) - hit.color));
-    return hit.color + fibers * (6.0 * a * a * b * b);
+    let color = hit.color + fibers * (6.0 * a * a * b * b);
+    if GRAPHS && hit.diffuse != 0u { return color * diffuse_response(hit, nv, nl, vl); }
+    return color;
 }
 
 // Diffuse reflection, or transmission through a leaf.
@@ -378,7 +408,8 @@ fn matte(hit: Hit, outward: vec3f, incoming: vec3f, sheet: bool) -> vec3f {
     let nl = dot(hit.normal, incoming);
     let opaque_share = (1.0 - hit.glass) * (1.0 - hit.metallic);
     if nv <= 0.0 || (!sheet && nl <= 0.0) || opaque_share == 0.0 { return vec3f(0.0); }
-    let color = matte_color(hit, nv, abs(nl), sheet);
+    let color = matte_color(hit, nv, abs(nl), dot(outward, incoming), sheet);
+    if only_diffuse(hit) { return color / PI; }
     let share = select(1.0 - hit.sheet, hit.sheet, sheet);
     return matte_energy(hit, budget(hit, outward), budget(hit, incoming)) * color * (opaque_share / PI * share);
 }
@@ -388,7 +419,7 @@ fn shine(hit: Hit, outward: vec3f, incoming: vec3f, least: f32) -> vec3f {
     let nl = dot(hit.normal, incoming);
     let middle = outward + incoming;
     let size = dot(middle, middle);
-    if nv <= 0.0 || nl <= 0.0 || size == 0.0 { return vec3f(0.0); }
+    if only_diffuse(hit) || nv <= 0.0 || nl <= 0.0 || size == 0.0 { return vec3f(0.0); }
     let h = middle / sqrt(size);
     let vh = clamp(dot(outward, h), 0.0, 1.0);
     var dielectric = reflected(hit, false, vh);
@@ -409,7 +440,7 @@ fn shine(hit: Hit, outward: vec3f, incoming: vec3f, least: f32) -> vec3f {
 // A direction from the two highlights for a lamp with an area. Zero if there is none.
 fn glance(hit: Hit, outward: vec3f) -> vec3f {
     let nv = dot(hit.normal, outward);
-    if nv <= 0.0 { return vec3f(0.0); }
+    if only_diffuse(hit) || nv <= 0.0 { return vec3f(0.0); }
     let coat = random() < coat_share(budget(hit, outward), hit);
     var lobe = base_lobe(hit, 0.0);
     if coat { lobe = coat_lobe(hit, 0.0); }
@@ -422,7 +453,7 @@ fn glance_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
     let nv = dot(hit.normal, outward);
     let middle = outward + incoming;
     let size = dot(middle, middle);
-    if nv <= 0.0 || dot(hit.normal, incoming) <= 0.0 || size == 0.0 { return 0.0; }
+    if only_diffuse(hit) || nv <= 0.0 || dot(hit.normal, incoming) <= 0.0 || size == 0.0 { return 0.0; }
     let h = middle / sqrt(size);
     let coat = coat_share(budget(hit, outward), hit);
     return (1.0 - coat) * lobe_density(base_lobe(hit, 0.0), h, outward)
@@ -436,6 +467,7 @@ fn reflection_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
     let middle = outward + incoming;
     let size = dot(middle, middle);
     if nv <= 0.0 || nl <= 0.0 || size == 0.0 { return 0.0; }
+    if only_diffuse(hit) { return nl / PI; }
     let h = middle / sqrt(size);
     let v = budget(hit, outward);
     let opaque_share = (1.0 - hit.metallic) * (1.0 - hit.glass);
@@ -467,6 +499,13 @@ fn scatter(hit: Hit, outward: vec3f) -> Scatter {
     let n = hit.normal;
     let nv = dot(n, outward);
     if nv <= 0.0 { return out; }
+    if only_diffuse(hit) {
+        out.direction = cosine_hemisphere(n);
+        out.weight = matte_color(hit, nv, dot(n, out.direction), dot(outward, out.direction), false);
+        out.going = true;
+        out.body = true;
+        return out;
+    }
     let v = budget(hit, outward);
     let coat = 1.0 - v.open;
     if random() < coat {
@@ -483,7 +522,7 @@ fn scatter(hit: Hit, outward: vec3f) -> Scatter {
     let choice = random_pair();
     let metal = choice.x < hit.metallic;
     let glass = !metal && choice.y < hit.glass;
-    let tint = select(vec3f(1.0), hit.color, hit.entering);
+    let tint = select(vec3f(1.0), tint_of(hit), hit.entering);
     if glass && hit.ior == 1.0 && all(hit.f0 == vec3f(0.0)) {
         return Scatter(-outward, tint, true, true, false);
     }
@@ -496,7 +535,7 @@ fn scatter(hit: Hit, outward: vec3f) -> Scatter {
         if metal {
             out.weight = metal_energy(hit, v, l);
         } else {
-            out.weight = matte_energy(hit, v, l) * matte_color(hit, nv, nl, sheet);
+            out.weight = matte_energy(hit, v, l) * matte_color(hit, nv, nl, dot(outward, out.direction), sheet);
         }
         out.weight /= v.open * (1.0 - specular);
         out.going = true;
@@ -531,10 +570,10 @@ fn scatter(hit: Hit, outward: vec3f) -> Scatter {
 
 // How much of the light around it a surface returns, for the noise filter.
 fn guide_color(hit: Hit, outward: vec3f) -> vec3f {
-    if hit.unlit { return hit.color; }
+    if hit.unlit || only_diffuse(hit) { return hit.color; }
     let v = budget(hit, outward);
     let body = mix(hit.color, hit.sheet_color, hit.sheet);
-    let glass = mix(hit.color, vec3f(1.0), max(hit.f0.x, max(hit.f0.y, hit.f0.z)));
+    let glass = mix(tint_of(hit), vec3f(1.0), max(hit.f0.x, max(hit.f0.y, hit.f0.z)));
     let dull = v.dielectric * v.open + body_of(v) * body;
     return mix(mix(dull, glass * v.open, hit.glass), table_f0(hit, true, -1.0) * v.open, hit.metallic) + vec3f(1.0 - v.open);
 }

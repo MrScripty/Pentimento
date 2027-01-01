@@ -40,9 +40,15 @@ impl Ports<'_, '_> {
         let tint = self.scalar("specularTint", 0.)?;
         // Disney Principled's dielectric intensity and tint are independent of
         // the IOR of its separate transmission node.
-        let f0 = self.c.emit(Op::Ternary(color, specular, tint, |c, s, t| {
-            Vec4::ONE.lerp(c, t.x) * (0.08 * s.x)
-        }))?;
+        let f0 = self.c.emit(Op::Ternary(
+            color,
+            specular,
+            tint,
+            three(
+                |c, s, t| Vec4::ONE.lerp(c, t.x) * (0.08 * s.x),
+                "mix(vec4f(1.0), a, c.x) * (0.08 * b.x)",
+            ),
+        ))?;
         let gloss = self.scalar("clearcoatGloss", 1.)?;
         let roughness = self.scalar("roughness", 0.5)?;
         Ok(Surface {
@@ -63,7 +69,10 @@ impl Ports<'_, '_> {
             transmission: zero,
             transmission_color: color,
             coat: self.scalar("clearcoat", 0.)?,
-            coat_roughness: self.c.emit(Op::Unary(gloss, |v| Vec4::ONE - v))?,
+            coat_roughness: self.c.emit(Op::Unary(
+                gloss,
+                crate::materialx::one(|v| Vec4::ONE - v, "1.0 - a"),
+            ))?,
             sheen: zero,
             emission: zero,
             emission_color: zero,
@@ -153,7 +162,9 @@ impl Ports<'_, '_> {
                 }
                 let c = self.value("color", "color3", 0.18)?;
                 let w = self.scalar("weight", 1.)?;
-                let color = self.c.emit(Op::Binary(c, w, |c, w| c * w.x))?;
+                let color = self
+                    .c
+                    .emit(Op::Binary(c, w, two(|c, w| c * w.x, "a * b.x")))?;
                 let model = Diffuse {
                     burley,
                     roughness: self.scalar("roughness", 0.)?,
@@ -204,7 +215,9 @@ impl Ports<'_, '_> {
         }
         if kind == "multiply" {
             let w = self.factor_for("bsdf")?;
-            a.color = self.c.emit(Op::Binary(a.color, w, |c, w| c * w))?;
+            a.color = self
+                .c
+                .emit(Op::Binary(a.color, w, two(|c, w| c * w, "a * b")))?;
         } else {
             self.definition(&format!("ND_{kind}_bsdf"))?;
             let other = self.bsdf_input(if kind == "mix" { "fg" } else { "in2" })?;
@@ -225,10 +238,15 @@ impl Ports<'_, '_> {
             }
             a.color = if kind == "mix" {
                 let w = self.scalar("mix", 0.)?;
-                self.c
-                    .emit(Op::Ternary(a.color, b.color, w, |a, b, w| a.lerp(b, w.x)))?
+                self.c.emit(Op::Ternary(
+                    a.color,
+                    b.color,
+                    w,
+                    three(|a, b, w| a.lerp(b, w.x), "mix(a, b, c.x)"),
+                ))?
             } else {
-                self.c.emit(Op::Binary(a.color, b.color, |a, b| a + b))?
+                self.c
+                    .emit(Op::Binary(a.color, b.color, two(|a, b| a + b, "a + b")))?
             };
         }
         Ok(base)
@@ -274,17 +292,28 @@ impl Ports<'_, '_> {
                     "color3",
                     Op::Literal(Vec4::new(3.424, 2.346, 1.770, 0.)),
                 )?;
-                Reflection::Conductor(self.c.emit(Op::Binary(eta, k, |n, k| {
-                    let a = n - 1.;
-                    let b = n + 1.;
-                    (a * a + k * k) / (b * b + k * k)
-                }))?)
+                Reflection::Conductor(self.c.emit(Op::Binary(
+                    eta,
+                    k,
+                    two(
+                        |n, k| {
+                            let a = n - 1.;
+                            let b = n + 1.;
+                            (a * a + k * k) / (b * b + k * k)
+                        },
+                        "over((a - 1.0) * (a - 1.0) + b * b, (a + 1.0) * (a + 1.0) + b * b)",
+                    ),
+                ))?)
             }
         };
         let alpha = self.isotropic_input(0.05, false)?;
-        let roughness = self
-            .c
-            .emit(Op::Unary(alpha, |v| Vec4::splat(v.x.max(0.).sqrt())))?;
+        let roughness = self.c.emit(Op::Unary(
+            alpha,
+            one(
+                |v| Vec4::splat(v.x.max(0.).sqrt()),
+                "vec4f(sqrt(max(a.x, 0.0)))",
+            ),
+        ))?;
         Ok(Bsdf {
             gloss: Some((reflection, roughness)),
             matte: None,
@@ -310,9 +339,13 @@ impl Ports<'_, '_> {
             self.defaults_only(&["anisotropy"], "float", &[0.])?;
             self.scalar("roughness", 0.)?
         };
-        let alpha = self.c.emit(Op::Unary(r, |v| {
-            Vec4::splat((v.x * v.x).clamp(f32::EPSILON, 1.))
-        }))?;
+        let alpha = self.c.emit(Op::Unary(
+            r,
+            one(
+                |v| Vec4::splat((v.x * v.x).clamp(f32::EPSILON, 1.)),
+                "vec4f(clamp(a.x * a.x, EPSILON, 1.0))",
+            ),
+        ))?;
         self.c.emit(Op::Swizzle(alpha, [0; 4]))
     }
 }

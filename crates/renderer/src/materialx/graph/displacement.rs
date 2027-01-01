@@ -57,8 +57,12 @@ impl Ports<'_, '_> {
                 let fg = self.displacement_input("fg")?;
                 let bg = self.displacement_input("bg")?;
                 let mix = self.value("mix", "float", 0.)?;
-                self.c
-                    .emit(Op::Ternary(bg, fg, mix, |a, b, w| a.lerp(b, w.x)))
+                self.c.emit(Op::Ternary(
+                    bg,
+                    fg,
+                    mix,
+                    three(|a, b, w| a.lerp(b, w.x), "mix(a, b, c.x)"),
+                ))
             }
             _ => {
                 let value = self.value("displacement", signature, 0.)?;
@@ -67,9 +71,12 @@ impl Ports<'_, '_> {
                     value,
                     scale,
                     if signature == "float" {
-                        |value, k| Vec4::Z * value.x * k.x
+                        two(
+                            |value, k| Vec4::Z * value.x * k.x,
+                            "vec4f(0.0, 0.0, a.x * b.x, 0.0)",
+                        )
                     } else {
-                        |value, k| value * k.x
+                        two(|value, k| value * k.x, "a * b.x")
                     },
                 ))
             }

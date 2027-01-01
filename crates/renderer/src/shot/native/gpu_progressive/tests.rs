@@ -488,14 +488,239 @@ fn a_picture_grows_in_steps_and_shows_every_pass() {
     agree("after a change of the lights", &fast, &slow);
 }
 
+/// Compare with graphs on some of the objects.
+fn compare_graphs(
+    label: &str,
+    scene: Scene,
+    lights: impl Lighting + 'static,
+    graphs: &[(u64, &str)],
+) {
+    let dots = image::ImageBuffer::from_fn(16, 16, |x, y| {
+        let on = (x / 4 + y / 4) % 2 == 0;
+        image::Rgba(if on {
+            [230u8, 120, 40, 255]
+        } else {
+            [30u8, 90, 160, 0]
+        })
+    });
+    let dots = crate::MaterialImage::inline(
+        std::sync::Arc::new(image::DynamicImage::from(dots)),
+        true,
+        false,
+    );
+    let pictures = [("dots".to_owned(), dots)].into();
+    let graphs = graphs.iter().map(|&(object, nodes)| {
+        let text = format!(r#"<materialx version="1.39">{nodes}</materialx>"#);
+        let graph = crate::MaterialX::with_managed_images(&text, None, &pictures);
+        (
+            object,
+            graph.unwrap_or_else(|e| panic!("{label}, {object}: {e}")),
+        )
+    });
+    let mut renderer = Renderer::with_space(scene, lights, ColorSpace::AcesCg).unwrap();
+    renderer.set_materials(graphs.collect()).unwrap();
+    let slow = renderer.render(&job(RenderDevice::Cpu, 512), |_, _| true);
+    let fast = gpu(&mut renderer, &job(RenderDevice::Gpu, 2048));
+    agree(label, &fast, &slow.unwrap().unwrap());
+}
+
 #[test]
 #[ignore = "requires a hardware compute adapter"]
-fn what_the_gpu_cannot_trace_is_told() {
-    let scene = || row(vec![plain([0.6, 0.5, 0.4]), plain([0.2, 0.4, 0.8])]);
-    let mut renderer = Renderer::new(scene(), day()).unwrap();
-    let mut other = job(RenderDevice::Gpu, 4);
-    other.noise_threshold = Some(0.1);
-    assert!(renderer.gpu_progressive(&other).is_err());
+fn graphs_agree_in_pictures() {
+    const TILES: &str = r#"
+        <checkerboard name="tiles" type="color3"><input name="uvtiling" type="vector2" value="6,6"/>
+          <input name="color1" type="color3" value="0.7,0.6,0.5"/>
+          <input name="color2" type="color3" value="0.2,0.3,0.35"/></checkerboard>
+        <position name="p" type="vector3"/>
+        <multiply name="q" type="vector3"><input name="in1" type="vector3" nodename="p"/>
+          <input name="in2" type="float" value="5"/></multiply>
+        <fractal3d name="n" type="float"><input name="position" type="vector3" nodename="q"/>
+          <input name="amplitude" type="float" value="0.3"/></fractal3d>
+        <add name="rough" type="float"><input name="in1" type="float" nodename="n"/>
+          <input name="in2" type="float" value="0.5"/></add>
+        <bump name="relief" type="vector3"><input name="height" type="float" nodename="n"/>
+          <input name="scale" type="float" value="0.4"/></bump>
+        <standard_surface name="s" type="surfaceshader">
+          <input name="base_color" type="color3" nodename="tiles"/>
+          <input name="specular_roughness" type="float" nodename="rough"/>
+          <input name="normal" type="vector3" nodename="relief"/></standard_surface>"#;
+    const DISNEY: &str = r#"
+        <disney_principled name="s" type="surfaceshader">
+          <input name="baseColor" type="color3" value="0.7,0.2,0.1"/>
+          <input name="roughness" type="float" value="0.7"/>
+          <input name="metallic" type="float" value="0.2"/>
+          <input name="clearcoat" type="float" value="0.6"/>
+          <input name="clearcoatGloss" type="float" value="0.8"/></disney_principled>"#;
+    const CLAY: &str = r#"
+        <image name="dots" type="color3"><input name="file" type="filename" value="dots"/></image>
+        <oren_nayar_diffuse_bsdf name="b" type="BSDF">
+          <input name="color" type="color3" nodename="dots"/>
+          <input name="roughness" type="float" value="0.9"/></oren_nayar_diffuse_bsdf>
+        <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="b"/></surface>"#;
+    const GLASS: &str = r#"
+        <standard_surface name="s" type="surfaceshader">
+          <input name="base_color" type="color3" value="0.1,0.1,0.9"/>
+          <input name="transmission" type="float" value="1"/>
+          <input name="transmission_color" type="color3" value="0.9,0.7,0.3"/>
+          <input name="specular_IOR" type="float" value="1.4"/>
+          <input name="specular_roughness" type="float" value="0.1"/></standard_surface>"#;
+    const HOLES: &str = r#"
+        <image name="dots" type="color4"><input name="file" type="filename" value="dots"/></image>
+        <convert name="color" type="color3"><input name="in" type="color4" nodename="dots"/></convert>
+        <extract name="alpha" type="float"><input name="in" type="color4" nodename="dots"/>
+          <input name="index" type="integer" value="3"/></extract>
+        <gltf_pbr name="s" type="surfaceshader">
+          <input name="base_color" type="color3" nodename="color"/>
+          <input name="metallic" type="float" value="0"/>
+          <input name="alpha" type="float" nodename="alpha"/>
+          <input name="alpha_mode" type="integer" value="1"/></gltf_pbr>"#;
+    const GLOW: &str = r#"
+        <noise3d name="n" type="float"/>
+        <absval name="a" type="float"><input name="in" type="float" nodename="n"/></absval>
+        <standard_surface name="s" type="surfaceshader">
+          <input name="emission" type="float" nodename="a"/>
+          <input name="emission_color" type="color3" value="4,2,1"/></standard_surface>"#;
+    let scene = row(vec![
+        plain([0.6, 0.5, 0.4]),
+        plain([0.5; 3]),
+        plain([0.5; 3]),
+        plain([0.5; 3]),
+    ]);
+    let first = [(1, TILES), (2, DISNEY), (3, CLAY), (4, GLASS)];
+    compare_graphs("graphs in daylight", scene.clone(), day(), &first);
+    compare_graphs("graphs and lamps", scene.clone(), lamps(), &first);
+    // The floor keeps its material.
+    let second = [(2, HOLES), (3, GLOW), (4, TILES)];
+    compare_graphs("holes and glow", scene, lamps(), &second);
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn fog_agrees_around_and_beside_the_camera() {
+    let fog = |absorption, scattering, g, emission| {
+        format!(
+            r#"<anisotropic_vdf name="vdf" type="VDF">
+                 <input name="absorption" type="vector3" value="{absorption}"/>
+                 <input name="scattering" type="vector3" value="{scattering}"/>
+                 <input name="anisotropy" type="float" value="{g}"/></anisotropic_vdf>
+               <uniform_edf name="edf" type="EDF">
+                 <input name="color" type="color3" value="{emission}"/></uniform_edf>
+               <volume name="v" type="volumeshader">
+                 <input name="vdf" type="VDF" nodename="vdf"/>
+                 <input name="edf" type="EDF" nodename="edf"/></volume>
+               <volumematerial name="m" type="material">
+                 <input name="volumeshader" type="volumeshader" nodename="v"/></volumematerial>"#
+        )
+    };
+    let body = |id, low: [f32; 3], high: [f32; 3]| {
+        let corner = |i: usize| [0, 1, 2].map(|a| if i >> a & 1 == 0 { low[a] } else { high[a] });
+        Mesh {
+            id,
+            positions: (0..8).map(corner).collect(),
+            indices: vec![
+                0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2,
+                4, 6, 1, 3, 5, 3, 7, 5,
+            ],
+            ..Default::default()
+        }
+    };
+    let glass = Material {
+        transmission: 1.,
+        roughness: 0.02,
+        ..plain([0.8, 0.95, 0.9])
+    };
+    let glow = Material {
+        emission: [0.9, 0.5, 0.2],
+        ..plain([0.3; 3])
+    };
+    let mut scene = row(vec![
+        plain([0.6, 0.5, 0.4]),
+        glass,
+        glow,
+        plain([0.2, 0.4, 0.8]),
+    ]);
+    scene
+        .meshes
+        .push(body(8, [-1.5, -0.55, -0.6], [0.3, 0.7, 0.6]));
+    scene.meshes.push(body(9, [0.35, -2., -3.], [4., 3., 5.]));
+    let thick = fog("0.1,0.3,0.6", "0.9,0.7,0.5", "0.5", "0.02,0.01,0.0");
+    let thin = fog("0.02,0.01,0", "0.1,0.15,0.3", "-0.3", "0,0,0");
+    let bodies = [(8, thick.as_str()), (9, thin.as_str())];
+    compare_graphs("fog in daylight", scene.clone(), day(), &bodies);
+    compare_graphs("fog and lamps", scene, lamps(), &bodies);
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn even_numbers_and_early_ends_bring_the_same_light() {
+    let scene = || {
+        let metal = Material {
+            roughness: 0.3,
+            metallic: 1.,
+            ..plain([0.9, 0.6, 0.2])
+        };
+        row(vec![plain([0.6, 0.5, 0.4]), metal, plain([0.2, 0.4, 0.8])])
+    };
+    compare("Halton numbers", scene(), lamps(), |job| {
+        job.view.sampler = crate::Sampler::Halton;
+    });
+    let mut renderer = Renderer::with_space(scene(), lamps(), ColorSpace::AcesCg).unwrap();
+    let truth = gpu(&mut renderer, &job(RenderDevice::Gpu, 8192));
+    let mut error = |sampler| {
+        let mut job = job(RenderDevice::Gpu, 128);
+        job.view.sampler = sampler;
+        let frame = gpu(&mut renderer, &job);
+        let squares = frame.pixels().zip(truth.pixels());
+        squares
+            .map(|(a, b)| (Vec4::from(a) - Vec4::from(b)).length_squared())
+            .sum::<f32>()
+    };
+    let (even, independent) = (
+        error(crate::Sampler::Halton),
+        error(crate::Sampler::Independent),
+    );
+    eprintln!("Squared error {even} with even numbers, {independent} without");
+    assert!(even < 0.8 * independent);
+
+    let mut early = job(RenderDevice::Cpu, 2048);
+    early.noise_threshold = Some(0.02);
+    let slow = renderer.render(&early, |_, _| true).unwrap().unwrap();
+    early.device = RenderDevice::Gpu;
+    let fast = gpu(&mut renderer, &early);
+    let all = u64::from(SIZE * SIZE) * 2048;
+    eprintln!("{} of {all} paths", fast.report.paths);
+    assert!(fast.report.paths < all * 9 / 10);
+    let passes = fast.passes.as_ref().unwrap();
+    let paths: u64 = passes.iter().map(|p| u64::from(p.samples)).sum();
+    assert_eq!(paths, fast.report.paths);
+    assert!(passes.iter().all(|p| (64..=2048).contains(&p.samples)));
+    let light = |frame: &Frame| {
+        let sum: Vec3 = frame.pixels().map(|p| Vec3::from_slice(&p)).sum();
+        sum.element_sum()
+    };
+    eprintln!(
+        "{} paths on the host; light {} there, {} here, {} in truth",
+        slow.report.paths,
+        light(&slow),
+        light(&fast),
+        light(&truth)
+    );
+    agree("early ends", &fast, &slow);
+    // Paths so rare that a pixel cannot know of them are missing in both.
+    assert!((light(&fast) / light(&truth) - 1.).abs() < 0.015);
+
+    // Nothing is left to do after the first samples of an even picture.
+    let mut plain = Renderer::new(Scene::default(), Lights::default()).unwrap();
+    early.settings.denoise = true;
+    early.passes = false;
+    let frame = gpu(&mut plain, &early);
+    assert!(frame.pixels().all(|p| p == [1.; 4]));
+    assert!(frame.report.paths < u64::from(SIZE * SIZE) * 128);
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn an_empty_scene_shows_its_surroundings() {
     let empty = Renderer::new(Scene::default(), Lights::default());
     let frame = gpu(&mut empty.unwrap(), &job(RenderDevice::Gpu, 4));
     assert!(frame.pixels().all(|p| p == [1.; 4]));

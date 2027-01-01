@@ -18,7 +18,6 @@ pub(crate) enum Records<'a> {
 }
 
 pub(super) struct Recorder {
-    pub pipeline: ComputePipeline,
     pub parts: Buffer,
     pub others: Buffer,
     /// Rows of a band, and how many records the list takes.
@@ -27,8 +26,7 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(engine: &Engine, [width, height]: [u32; 2], record: usize) -> Result<Self, String> {
-        let gpu = &engine.gpu;
+    pub fn new(gpu: &Gpu, [width, height]: [u32; 2], record: usize) -> Result<Self, String> {
         let bytes = record as u64 * 4;
         let group = u64::from(width) * u64::from(GROUP);
         let rows = (BAND / (bytes * u64::from(width))) as u32 / GROUP * GROUP;
@@ -39,7 +37,6 @@ impl Recorder {
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
         let band = u64::from(width) * u64::from(rows) * bytes;
         Ok(Self {
-            pipeline: engine.recorder()?,
             parts: gpu.buffer("Light of each source", band, usage)?,
             others: gpu.buffer(
                 "Light of other objects",

@@ -111,7 +111,8 @@ impl GpuProgressive {
     /// As [Progressive::cleaned_preview].
     pub fn cleaned_preview(&self) -> Result<Frame, String> {
         match self.run.keeps_guides() {
-            true => self.cleaned(),
+            true if self.job.noise_threshold.is_none() => self.cleaned(),
+            true => self.cleaned_by_host(),
             false => self.preview(),
         }
     }
@@ -157,8 +158,7 @@ impl GpuProgressive {
         })
     }
 
-    /// The same with the filter of the host.
-    #[cfg(test)]
+    /// The same with the filter of the host, which takes pixels with any number of samples.
     fn cleaned_by_host(&self) -> Result<Frame, String> {
         let state = self.collect(true, false)?;
         state.so_far(true, state.report(self.device(), self.working))
@@ -174,7 +174,8 @@ impl GpuProgressive {
         self,
         mut progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Option<Frame>, String> {
-        if self.run.keeps_guides() && !self.job.passes && self.run.is_complete() {
+        let even = self.job.noise_threshold.is_none();
+        if self.run.keeps_guides() && !self.job.passes && even && self.run.is_complete() {
             let rows = self.job.settings.height as usize;
             return match progress(rows, rows) {
                 true => self.cleaned().map(Some),
@@ -190,6 +191,9 @@ impl GpuProgressive {
         let mut state = Paused::new(&self.job, Vec::new())?;
         state.progress = self.progress();
         let collected = self.run.read(guides, passes)?;
+        if self.job.noise_threshold.is_some() {
+            state.progress.paths = collected.iter().map(|p| u64::from(p.samples)).sum();
+        }
         state
             .pixels
             .par_iter_mut()

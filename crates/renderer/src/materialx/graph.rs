@@ -814,22 +814,32 @@ impl<'a, 'b> Ports<'a, 'b> {
                 s.emission_color,
                 s.emission,
                 s.opacity,
-                |c, w, a| (c * w.x.max(0.) * a.x).with_w(a.x),
+                three(
+                    |c, w, a| (c * w.x.max(0.) * a.x).with_w(a.x),
+                    "vec4f(a.xyz * max(b.x, 0.0) * c.x, c.x)",
+                ),
             ))
         };
         let foreground = associated(&fg)?;
         let background = associated(&bg)?;
         let weight = self.value("mix", "float", 0.)?;
-        let rgba = self
-            .c
-            .emit(Op::Ternary(background, foreground, weight, |a, b, t| {
-                a.lerp(b, t.x)
-            }))?;
+        let rgba = self.c.emit(Op::Ternary(
+            background,
+            foreground,
+            weight,
+            three(|a, b, t| a.lerp(b, t.x), "mix(a, b, c.x)"),
+        ))?;
         Ok(Surface {
             emission: self.c.emit(Op::Literal(Vec4::ONE))?,
-            emission_color: self.c.emit(Op::Unary(rgba, |v| {
-                if v.w > 0. { v / v.w } else { Vec4::ZERO }
-            }))?,
+            emission_color: self.c.emit(Op::Unary(
+                rgba,
+                one(
+                    |v| {
+                        if v.w > 0. { v / v.w } else { Vec4::ZERO }
+                    },
+                    "select(vec4f(0.0), over(a, vec4f(a.w)), a.w > 0.0)",
+                ),
+            ))?,
             opacity: self.c.emit(Op::Swizzle(rgba, [3; 4]))?,
             ..bg
         })
@@ -855,7 +865,8 @@ impl<'a, 'b> Ports<'a, 'b> {
                 return Err("unsupported surface conversion definition or version".into());
             }
             let reg = if source == "integer" {
-                self.c.emit(Op::Unary(reg, |v| Vec4::splat(v.x)))?
+                self.c
+                    .emit(Op::Unary(reg, one(|v| Vec4::splat(v.x), "vec4f(a.x)")))?
             } else {
                 reg
             };

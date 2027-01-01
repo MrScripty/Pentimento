@@ -114,7 +114,7 @@ impl Texture {
 
     // DynamicImage::get_pixel converts to RGBA8. Read high precision storage
     // directly so height maps retain detail and emission can exceed white.
-    fn linear_texel(
+    pub(super) fn linear_texel(
         encoding: Encoding,
         image: &DynamicImage,
         x: u32,

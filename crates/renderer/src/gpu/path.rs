@@ -5,13 +5,14 @@
 //! as many as take a small part of a second, so the desktop stays responsive and a picture
 //! can be given up at any time.
 use super::*;
+use crate::materialx::card::Writer;
 use crate::{Job, table};
 use glam::{Mat3, Vec2, Vec4};
 use rayon::prelude::*;
 use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 mod clean;
@@ -97,8 +98,11 @@ struct View {
     glimpse: f32,
     band: u32,
     record: u32,
-    padding: f32,
+    fog: u32,
     output: [[f32; 4]; 3],
+    patience: f32,
+    least: f32,
+    padding: [f32; 2],
 }
 
 fn columns(m: Mat3) -> [[f32; 4]; 3] {
@@ -223,8 +227,9 @@ impl Gpu {
             self.wait(submission)?;
             let mut out = Vec::with_capacity(parts.len());
             for _ in &copies {
+                // Another thread that waits for the card may still be about to tell.
                 receive
-                    .try_recv()
+                    .recv_timeout(Duration::from_secs(20))
                     .map_err(|e| format!("The GPU returned no picture: {e}"))?
                     .map_err(|e| format!("Cannot read the picture back: {e}"))?;
             }
@@ -245,6 +250,9 @@ impl Gpu {
 
 /// What does not change with the light.
 struct Solid {
+    extras: Extras,
+    /// Where the attributes tell about fog.
+    fog: u32,
     nodes: Buffer,
     triangles: Buffer,
     attributes: Buffer,
@@ -266,12 +274,39 @@ impl Solid {
         // Free each copy on the host before the next one is made.
         let nodes = gpu.storage("Nodes", &std::mem::take(&mut tree.nodes))?;
         let triangles = gpu.storage("Triangles", &std::mem::take(&mut tree.triangles))?;
-        let attributes = scene::attributes(studio, &mut tree.objects)?;
-        let attributes = gpu.storage("Vertices", &attributes)?;
         let mut pages = Pages::new(0, PAGES, &gpu.device.limits());
         scene::textures(studio, &mut pages)?;
+        let mut writer = Writer::new(studio.working_space, pages.images.len());
+        let numbers = studio
+            .objects
+            .iter()
+            .map(|o| {
+                let graph = o.materialx.as_ref().filter(|g| !g.volume_only());
+                graph.map(|g| writer.add(g)).transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut graphs = String::new();
+        if numbers.iter().any(Option::is_some) {
+            let (text, pictures) = writer.finish();
+            graphs = text;
+            scene::graph_pictures(studio, &pictures, &mut pages)?;
+        }
+        let fog = studio
+            .volumes
+            .active()
+            .then(|| studio.volumes.packed(studio.lights.unit()))
+            .unwrap_or_default();
+        let extras = Extras {
+            graphs,
+            fog: !fog.is_empty(),
+        };
+        let attributes = scene::attributes(studio, &mut tree.objects, &numbers, &fog)?;
+        let fog = (attributes.len() - fog.len()) as u32;
+        let attributes = gpu.storage("Vertices", &attributes)?;
         let (pages, images) = pages.upload(gpu)?;
         Ok(Self {
+            extras,
+            fog,
             nodes,
             triangles,
             attributes,
@@ -323,6 +358,7 @@ impl Lit {
             canvas_count: table.canvases.len() as u32,
             emitter_count: solid.emitter_count,
             emitter_area: solid.emitter_area,
+            fog: solid.fog,
             ..View::zeroed()
         };
         if let Some(color) = around.background {
@@ -369,7 +405,7 @@ fn group(
     })
 }
 
-fn compile(gpu: &Gpu, source: &str) -> Result<ComputePipeline, String> {
+fn compile(gpu: &Gpu, source: &str, entry: &str, halton: bool) -> Result<ComputePipeline, String> {
     checked(&gpu.device, || {
         let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Path tracer"),
@@ -381,26 +417,58 @@ fn compile(gpu: &Gpu, source: &str) -> Result<ComputePipeline, String> {
                 label: Some("Path tracer"),
                 layout: None,
                 module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
+                entry_point: Some(entry),
+                compilation_options: PipelineCompilationOptions {
+                    constants: &[("HALTON", f64::from(halton))],
+                    ..Default::default()
+                },
                 cache: None,
             }))
     })
 }
 
-/// The shader with one of its ways to keep light apart.
-macro_rules! shader {
-    ($record:literal) => {
-        concat!(
-            include_str!("path/scene.wgsl"),
-            include_str!("path/random.wgsl"),
-            include_str!("path/bsdf.wgsl"),
-            include_str!("path/below.wgsl"),
-            include_str!("path/lights.wgsl"),
-            include_str!($record),
-            include_str!("path/path.wgsl")
-        )
-    };
+/// What the scenes of a shader have beyond the usual.
+#[derive(Clone, Default, PartialEq)]
+struct Extras {
+    /// The functions of their graphs, or nothing.
+    graphs: String,
+    fog: bool,
+}
+
+impl Extras {
+    /// The whole shader, which keeps the light of each source apart for the Light Mixer.
+    fn shader(&self, record: bool) -> String {
+        macro_rules! part {
+            ($name:literal) => {
+                include_str!(concat!("path/", $name, ".wgsl"))
+            };
+        }
+        [
+            part!("scene"),
+            part!("random"),
+            part!("bsdf"),
+            part!("below"),
+            part!("lights"),
+            if record {
+                part!("record")
+            } else {
+                part!("record_none")
+            },
+            if self.fog {
+                part!("fog")
+            } else {
+                part!("fog_none")
+            },
+            part!("path"),
+            if self.graphs.is_empty() {
+                part!("graph_none")
+            } else {
+                part!("graph")
+            },
+            &self.graphs,
+        ]
+        .concat()
+    }
 }
 
 /// The device with the compiled shader. Drivers take seconds to compile it, so every scene
@@ -410,8 +478,10 @@ struct Engine {
     gpu: Gpu,
     pipeline: ComputePipeline,
     cleaner: ComputePipeline,
-    /// Only the Light Mixer needs it.
-    recorder: Arc<OnceLock<ComputePipeline>>,
+    /// Those that few pictures need, by whether they keep the light of each source apart and
+    /// whether they take Halton's numbers.
+    others: Arc<Mutex<Vec<([bool; 2], ComputePipeline)>>>,
+    extras: Arc<Extras>,
     lost: Arc<AtomicBool>,
 }
 
@@ -437,29 +507,59 @@ impl Engine {
         let flag = lost.clone();
         gpu.device
             .set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
-        let pipeline = compile(&gpu, shader!("path/record_none.wgsl"))?;
+        let extras = Extras::default();
+        let pipeline = compile(&gpu, &extras.shader(false), "main", false)?;
         let cleaner = checked(&gpu.device, || Ok(clean::pipeline(&gpu.device)))?;
         Ok(Self {
             gpu,
             pipeline,
             cleaner,
-            recorder: Arc::default(),
+            others: Arc::default(),
+            extras: extras.into(),
             lost,
         })
     }
 
-    fn recorder(&self) -> Result<ComputePipeline, String> {
-        if let Some(pipeline) = self.recorder.get() {
+    fn special(&self, record: bool, halton: bool) -> Result<ComputePipeline, String> {
+        let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, pipeline)) = others.iter().find(|(way, _)| *way == [record, halton]) {
             return Ok(pipeline.clone());
         }
         let limits = self.gpu.device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 18
-            || limits.max_bindings_per_bind_group < 15
+        if record
+            && (limits.max_storage_buffers_per_shader_stage < 18
+                || limits.max_bindings_per_bind_group < 15)
         {
             return Err("This GPU cannot keep the lights apart. Choose the CPU.".into());
         }
-        let pipeline = compile(&self.gpu, shader!("path/record.wgsl"))?;
-        Ok(self.recorder.get_or_init(|| pipeline).clone())
+        let pipeline = compile(&self.gpu, &self.extras.shader(record), "main", halton)?;
+        others.push(([record, halton], pipeline.clone()));
+        Ok(pipeline)
+    }
+
+    /// The same for a scene with graphs or fog. The last one is kept, because a scene is
+    /// often loaded again with the same materials.
+    fn with(&self, extras: &Extras) -> Result<Self, String> {
+        static KEPT: Mutex<Option<Engine>> = Mutex::new(None);
+        if *extras == Extras::default() {
+            return Ok(self.clone());
+        }
+        let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(engine) = &*kept
+            && *engine.extras == *extras
+            && engine.gpu.device == self.gpu.device
+        {
+            return Ok(engine.clone());
+        }
+        *kept = None;
+        let engine = Self {
+            pipeline: compile(&self.gpu, &extras.shader(false), "main", false)?,
+            others: Arc::default(),
+            extras: extras.clone().into(),
+            ..self.clone()
+        };
+        *kept = Some(engine.clone());
+        Ok(engine)
     }
 }
 
@@ -478,15 +578,13 @@ pub(crate) struct Tracer {
 
 impl Tracer {
     pub fn new(studio: &Studio) -> Result<Self, String> {
-        if studio.volumes.active() || studio.objects.iter().any(|o| o.materialx.is_some()) {
-            return Err("The GPU does not trace MaterialX graphs yet. Choose the CPU.".into());
-        }
         let engine = Engine::get()?;
         // Two copies of a large scene may not fit.
         engine.gpu.settle()?;
+        let solid = Solid::new(&engine.gpu, studio)?;
         Ok(Self {
-            solid: Solid::new(&engine.gpu, studio)?,
-            engine,
+            engine: engine.with(&solid.extras)?,
+            solid,
             lit: None,
         })
     }
@@ -504,12 +602,6 @@ impl Tracer {
         camera: Camera,
         parts: Option<usize>,
     ) -> Result<Run, String> {
-        if job.view.sampler != crate::Sampler::Independent || job.noise_threshold.is_some() {
-            return Err(
-                "The GPU takes the same number of independent samples everywhere. Choose the CPU for other samplers."
-                    .into(),
-            );
-        }
         if self.lit.is_none() {
             let Engine { gpu, pipeline, .. } = &self.engine;
             self.lit = Some(Lit::new(gpu, pipeline, &self.solid, studio)?);
@@ -523,7 +615,9 @@ impl Tracer {
         if s.denoise && !job.denoise {
             (planes, count) = (GUIDES, GUIDE_PLANES);
         }
-        if job.passes || job.denoise {
+        // Pixels tell their error and how often they were traced by their passes.
+        let adaptive = job.noise_threshold.is_some();
+        if job.passes || job.denoise || adaptive {
             (planes, count) = (planes | PASSES, count + PASS_PLANES);
             if job.passes && output.is_some() {
                 (planes, count) = (planes | VARIANCE, count + 1);
@@ -554,6 +648,10 @@ impl Tracer {
             planes,
             glimpse: GLIMPSE / s.exposure,
             output: columns(output.unwrap_or_default()),
+            patience: job.noise_threshold.unwrap_or(0.),
+            least: job
+                .noise_threshold
+                .map_or(0., |t| crate::shot::native::least_samples(t) as f32),
             ..lit.view
         };
         let gpu = self.engine.gpu.clone();
@@ -564,18 +662,15 @@ impl Tracer {
         let bytes = u64::from(s.width) * u64::from(s.height) * 16;
         let kept = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
         let film = gpu.buffer("Film", bytes, kept)?;
-        let notes = gpu.buffer("Passes", bytes * count as u64, kept)?;
+        // One more place tells whether any pixel still needs samples.
+        let notes = gpu.buffer("Passes", bytes * count as u64 + 16, kept)?;
         let uniform = gpu.buffer(
             "View",
             size_of::<View>() as u64,
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         )?;
         let recorder = match parts {
-            Some(_) => Some(record::Recorder::new(
-                &self.engine,
-                [s.width, s.height],
-                record,
-            )?),
+            Some(_) => Some(record::Recorder::new(&gpu, [s.width, s.height], record)?),
             None => None,
         };
         let solid = &self.solid;
@@ -594,17 +689,21 @@ impl Tracer {
             &film,
             &notes,
         ];
-        let (pipeline, textures) = match &recorder {
-            Some(own) => {
-                buffers.extend([&own.parts, &own.others]);
-                let pages = lit.pages.iter().collect::<Vec<_>>();
-                (&own.pipeline, group(&gpu, &own.pipeline, 1, &pages)?)
-            }
-            None => (&self.engine.pipeline, lit.textures.clone()),
+        if let Some(own) = &recorder {
+            buffers.extend([&own.parts, &own.others]);
+        }
+        let halton = job.view.sampler == crate::Sampler::Halton;
+        let (pipeline, textures) = if recorder.is_some() || halton {
+            let own = self.engine.special(recorder.is_some(), halton)?;
+            let pages = lit.pages.iter().collect::<Vec<_>>();
+            let textures = group(&gpu, &own, 1, &pages)?;
+            (own, textures)
+        } else {
+            (self.engine.pipeline.clone(), lit.textures.clone())
         };
-        let groups = [group(&gpu, pipeline, 0, &buffers)?, textures];
+        let groups = [group(&gpu, &pipeline, 0, &buffers)?, textures];
         Ok(Run {
-            pipeline: pipeline.clone(),
+            pipeline,
             cleaner: self.engine.cleaner.clone(),
             groups,
             film: (film, bytes),
@@ -617,6 +716,7 @@ impl Tracer {
             most_samples: MOST_SAMPLES,
             window: [0, s.height],
             recorder,
+            settled: false,
             gpu,
         })
     }
@@ -666,6 +766,8 @@ pub(crate) struct Run {
     /// The rows that are traced, from the first one to the one after the last.
     window: [u32; 2],
     recorder: Option<record::Recorder>,
+    /// No pixel needs more samples.
+    settled: bool,
 }
 
 impl Run {
@@ -688,7 +790,7 @@ impl Run {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.view.sample == self.target
+        self.settled || self.view.sample == self.target
     }
 
     /// Trace for a small part of a second.
@@ -739,7 +841,13 @@ impl Run {
         v.row += v.rows;
         if v.row == end {
             v.row = top;
+            let begun = v.sample;
             v.sample += v.samples;
+            if v.patience > 0. && self.recorder.is_none() && begun > 0 {
+                let last = self.notes.size() - 16;
+                let word = self.gpu.read(&[(&self.notes, last, 16)])?;
+                self.settled = word[0][0][0] <= begun as f32;
+            }
         }
         Ok(())
     }
@@ -758,7 +866,13 @@ impl Run {
             let count = PASS_PLANES + usize::from(kept(VARIANCE));
             (first..first + count).for_each(&mut plane);
         }
-        let read = self.gpu.read(&parts)?;
+        // Pixels that need no more samples stay behind the others.
+        let adaptive = self.view.patience > 0.;
+        if adaptive {
+            plane(first + 2);
+        }
+        let mut read = self.gpu.read(&parts)?;
+        let counts = adaptive.then(|| read.pop()).flatten();
         let film = &read[0];
         let count = film.len();
         let (guides, passes) = read[1..].split_at(guides);
@@ -767,7 +881,10 @@ impl Run {
         film.par_iter()
             .enumerate()
             .map(|(i, sum)| {
-                let samples = sweeps + if i < next { self.view.samples } else { 0 };
+                let samples = match &counts {
+                    Some(normals) => normals[i][3] as u32,
+                    None => sweeps + if i < next { self.view.samples } else { 0 },
+                };
                 if samples == 0 {
                     return Collected::default();
                 }
@@ -799,4 +916,123 @@ fn judge(sum: Vec4) -> Result<(), String> {
         -3. => "Glass within glass is limited to 16 layers on the GPU".into(),
         _ => "Non-finite path sample. Check material and lighting ranges.".into(),
     })
+}
+
+/// All registers of each graph at each of these places of every triangle of a scene, and the
+/// faces of the triangles. The values of a place are together, and the triangles of a place.
+#[cfg(test)]
+pub(crate) fn probe(
+    studio: &Studio,
+    graphs: &[&crate::MaterialX],
+    weights: &[Vec3],
+) -> Result<(Vec<u32>, Vec<Vec<Vec4>>), String> {
+    let engine = Engine::get()?;
+    let gpu = &engine.gpu;
+    let mut tree = scene::Tree::pack(studio)?;
+    let faces: Vec<u32> = tree.faces().collect();
+    let mut pages = Pages::new(0, PAGES + 1, &gpu.device.limits());
+    let mut writer = Writer::new(studio.working_space, 0);
+    let mut sizes = Vec::new();
+    for graph in graphs {
+        let number = writer.add(graph)?;
+        sizes.push(writer.probe(number));
+    }
+    let (text, pictures) = writer.finish();
+    scene::graph_pictures(studio, &pictures, &mut pages)?;
+    let (pages, images) = pages.upload(gpu)?;
+    let places = faces.len() * weights.len();
+    let mut calls = String::new();
+    let mut first = 0;
+    for (i, size) in sizes.iter().enumerate() {
+        calls += &format!("    probe_{i}(p, {first}u + {size}u * place);\n");
+        first += size * places;
+    }
+    // A list of constants that is read by a number loses its order with some drivers.
+    let weight = |(i, w): (usize, &Vec3)| {
+        format!(
+            "if id.y == {i}u {{ w = vec3f({:?}, {:?}, {:?}); }}",
+            w.x, w.y, w.z
+        )
+    };
+    let choice = weights.iter().enumerate().map(weight).collect::<String>();
+    let main = format!(
+        "
+@group(2) @binding(0) var<storage, read_write> results: array<vec4f>;
+
+@compute @workgroup_size(1)
+fn probe(@builtin(global_invocation_id) id: vec3u) {{
+    var w: vec3f;
+    {}
+    let tri = triangles[id.x];
+    let p = site_of(id.x, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
+    let place = id.y * {}u + id.x;
+    // Nothing here may be left out of the layout.
+    if view.width == 7u {{
+        results[0].x = f32(images[0].page + page_0[0] + page_1[0] + page_2[0] + page_3[0]);
+    }}
+{calls}}}
+",
+        choice,
+        faces.len()
+    );
+    let extras = Extras {
+        graphs: text + &main,
+        fog: false,
+    };
+    let pipeline = compile(gpu, &extras.shader(false), "probe", false)?;
+    let numbers = vec![Some(0); studio.objects.len()];
+    let attributes = scene::attributes(studio, &mut tree.objects, &numbers, &[])?;
+    let view = View {
+        unit: 1.,
+        exposure_unit: 1.,
+        to_working: columns(studio.working_space.from_rec709()),
+        ..View::zeroed()
+    };
+    let usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
+    let uniform = gpu.buffer("View", size_of::<View>() as u64, usage)?;
+    gpu.queue
+        .write_buffer(&uniform, 0, bytemuck::bytes_of(&view));
+    let bytes = first as u64 * 16;
+    let results = gpu.buffer(
+        "Values",
+        bytes,
+        BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+    )?;
+    let solid = [
+        (1, gpu.storage("Triangles", &tree.triangles)?),
+        (2, gpu.storage("Vertices", &attributes)?),
+        (3, gpu.storage("Objects", &tree.objects)?),
+        (5, gpu.storage("Pictures", &images)?),
+        (9, uniform),
+    ];
+    let pages: Vec<_> = (0..).zip(pages).collect();
+    let groups = [&solid[..], &pages, &[(0, results.clone())]];
+    checked(&gpu.device, || {
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+            pass.set_pipeline(&pipeline);
+            for (i, buffers) in (0..).zip(groups) {
+                let entries: Vec<_> = buffers.iter().map(|(at, b)| binding(*at, b)).collect();
+                let group = gpu.device.create_bind_group(&BindGroupDescriptor {
+                    label: Some("Probe"),
+                    layout: &pipeline.get_bind_group_layout(i),
+                    entries: &entries,
+                });
+                pass.set_bind_group(i, &group, &[]);
+            }
+            pass.dispatch_workgroups(faces.len() as u32, weights.len() as u32, 1);
+        }
+        gpu.wait(gpu.queue.submit([encoder.finish()]))
+    })?;
+    let all = gpu.read(&[(&results, 0, bytes)])?.remove(0);
+    let mut rest = all.as_slice();
+    let found = sizes.iter().map(|size| {
+        let (own, others) = rest.split_at(size * places);
+        rest = others;
+        own.iter().map(|v| Vec4::from(*v)).collect()
+    });
+    Ok((faces, found.collect()))
 }

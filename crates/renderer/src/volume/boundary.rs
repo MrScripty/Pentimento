@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 
 pub(super) struct Boundary {
     pub medium: Medium,
-    low: Vec3,
-    high: Vec3,
-    anchor: DVec3,
-    planes: Vec<(DVec3, f64)>,
+    pub low: Vec3,
+    pub high: Vec3,
+    pub anchor: DVec3,
+    pub planes: Vec<(DVec3, f64)>,
 }
 
 impl Boundary {

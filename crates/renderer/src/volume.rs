@@ -78,6 +78,32 @@ impl Volumes {
         !self.0.is_empty()
     }
 
+    /// Bodies and their planes in the layout of fog.wgsl, without the unit of the light.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn packed(&self, unit: f32) -> Vec<u32> {
+        let mut vectors = Vec::new();
+        let mut planes = 0;
+        for body in &self.0 {
+            let m = &body.medium;
+            let count = body.planes.len() as u32;
+            vectors.extend([
+                body.low.extend(f32::from_bits(count)),
+                body.high.extend(m.anisotropy),
+                body.anchor.as_vec3().extend(f32::from_bits(planes)),
+                m.absorption.extend(0.),
+                m.scattering.extend(0.),
+                (m.emission / unit).extend(0.),
+            ]);
+            planes += count;
+        }
+        for (normal, distance) in self.0.iter().flat_map(|body| &body.planes) {
+            vectors.push(normal.as_vec3().extend(*distance as f32));
+        }
+        let mut out = vec![self.0.len() as u32];
+        out.extend(vectors.iter().flat_map(|v| v.to_array().map(f32::to_bits)));
+        out
+    }
+
     fn segments(
         &self,
         origin: Vec3,

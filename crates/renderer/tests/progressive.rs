@@ -114,7 +114,7 @@ fn split_runs_restore_exact_random_streams_across_thread_counts() {
 fn adaptive_sampling_and_both_filters_preserve_exact_multichannel_exr() {
     for (native, legacy) in [(false, false), (false, true), (true, true)] {
         let mut job = camera();
-        job.settings.samples = 33;
+        job.settings.samples = 97;
         job.noise_threshold = Some(0.025);
         job.passes = true;
         job.denoise = native;
@@ -122,10 +122,10 @@ fn adaptive_sampling_and_both_filters_preserve_exact_multichannel_exr() {
         let mut renderer = scene();
         let reference = renderer.render(&job, |_, _| true).unwrap().unwrap();
         let count = u64::from(job.settings.width * job.settings.height);
-        assert!(reference.report.paths > count * 16 && reference.report.paths < count * 33);
+        assert!(reference.report.paths > count * 64 && reference.report.paths < count * 97);
         let bytes = {
             let mut task = renderer.progressive(&job, REVISION).unwrap();
-            task.advance(18, |_| true).unwrap();
+            task.advance(70, |_| true).unwrap();
             task.checkpoint().unwrap()
         };
         let mut task = renderer.resume(&job, REVISION, &bytes).unwrap();
@@ -191,13 +191,13 @@ fn constant_scene_finishes_early_and_bad_checkpoints_are_rejected() {
     let mut job = camera();
     job.settings.eye = [0., 0., -2.];
     job.settings.target = [0., 0., -3.];
-    job.settings.samples = 64;
+    job.settings.samples = 128;
     job.noise_threshold = Some(0.01);
     let mut renderer = scene();
     let mut task = renderer.progressive(&job, REVISION).unwrap();
-    task.advance(64, |_| true).unwrap();
+    task.advance(128, |_| true).unwrap();
     assert!(task.progress().complete);
-    assert_eq!(task.progress().samples, 16);
+    assert_eq!(task.progress().samples, 64);
     let mut bytes = task.checkpoint().unwrap();
     drop(task);
     assert!(renderer.resume(&job, "triangle-test/v4", &bytes).is_err());

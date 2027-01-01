@@ -23,6 +23,8 @@ use image::DynamicImage;
 use painting::SurfacePoint;
 use std::{collections::HashMap, sync::Arc};
 
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub(crate) mod card;
 mod displacement;
 pub(crate) use displacement::Originals;
 mod graph;
@@ -262,8 +264,8 @@ enum TransformKind {
     Normal,
 }
 
-#[derive(Clone, Copy)]
-enum Encoding {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Encoding {
     Raw,
     Srgb,
     Linear(ColorSpace),
@@ -318,6 +320,34 @@ fn convert_color(value: Vec4, src: ColorSpace, dst: ColorSpace) -> Vec4 {
     }
 }
 
+/// A formula for the processor, and the same one in the language of the graphics card. Its
+/// inputs are called `a`, `b` and `c` there.
+#[derive(Clone, Copy)]
+struct Twin<F> {
+    run: F,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    card: &'static str,
+}
+
+fn one(run: fn(Vec4) -> Vec4, card: &'static str) -> Twin<fn(Vec4) -> Vec4> {
+    Twin { run, card }
+}
+
+fn two(run: fn(Vec4, Vec4) -> Vec4, card: &'static str) -> Twin<fn(Vec4, Vec4) -> Vec4> {
+    Twin { run, card }
+}
+
+fn three(
+    run: fn(Vec4, Vec4, Vec4) -> Vec4,
+    card: &'static str,
+) -> Twin<fn(Vec4, Vec4, Vec4) -> Vec4> {
+    Twin { run, card }
+}
+
+fn test(run: fn(Vec4, Vec4) -> bool, card: &'static str) -> Twin<fn(Vec4, Vec4) -> bool> {
+    Twin { run, card }
+}
+
 enum Op {
     Literal(Vec4),
     Color(Vec4, ColorSpace),
@@ -346,10 +376,10 @@ enum Op {
     },
     Time,
     Image(texture::Texture, Slot, Slot),
-    Unary(Slot, fn(Vec4) -> Vec4),
-    Binary(Slot, Slot, fn(Vec4, Vec4) -> Vec4),
-    Ternary(Slot, Slot, Slot, fn(Vec4, Vec4, Vec4) -> Vec4),
-    Select(Slot, Slot, Slot, Slot, fn(Vec4, Vec4) -> bool),
+    Unary(Slot, Twin<fn(Vec4) -> Vec4>),
+    Binary(Slot, Slot, Twin<fn(Vec4, Vec4) -> Vec4>),
+    Ternary(Slot, Slot, Slot, Twin<fn(Vec4, Vec4, Vec4) -> Vec4>),
+    Select(Slot, Slot, Slot, Slot, Twin<fn(Vec4, Vec4) -> bool>),
     Switch(Slot, Box<[Slot; 10]>),
     Combine([Slot; 4]),
     Swizzle(Slot, [usize; 4]),
@@ -498,11 +528,11 @@ impl Op {
             Self::Image(ref image, uv, default) => {
                 image.sample(xy(r[uv]), r[default], working_space)
             }
-            Self::Unary(a, f) => f(r[a]),
-            Self::Binary(a, b, f) => f(r[a], r[b]),
-            Self::Ternary(a, b, c, f) => f(r[a], r[b], r[c]),
+            Self::Unary(a, f) => (f.run)(r[a]),
+            Self::Binary(a, b, f) => (f.run)(r[a], r[b]),
+            Self::Ternary(a, b, c, f) => (f.run)(r[a], r[b], r[c]),
             Self::Select(a, b, t, f, test) => {
-                if test(r[a], r[b]) {
+                if (test.run)(r[a], r[b]) {
                     r[t]
                 } else {
                     r[f]

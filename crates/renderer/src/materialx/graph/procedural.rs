@@ -3,13 +3,13 @@ use super::nodes::hsv_to_rgb;
 use super::*;
 
 pub(in crate::materialx) struct Gradient {
-    x: Slot,
-    bounds: [Slot; 2],
-    colors: [Slot; 2],
-    previous: Slot,
-    method: Slot,
-    index: Slot,
-    count: Slot,
+    pub(in crate::materialx) x: Slot,
+    pub(in crate::materialx) bounds: [Slot; 2],
+    pub(in crate::materialx) colors: [Slot; 2],
+    pub(in crate::materialx) previous: Slot,
+    pub(in crate::materialx) method: Slot,
+    pub(in crate::materialx) index: Slot,
+    pub(in crate::materialx) count: Slot,
 }
 
 impl Gradient {
@@ -41,14 +41,14 @@ impl Gradient {
 }
 
 pub(in crate::materialx) struct Unified {
-    coordinates: Slot,
-    volume: bool,
-    jitter: Slot,
-    mode: Slot,
-    style: Slot,
-    octaves: usize,
-    lacunarity: Slot,
-    diminish: Slot,
+    pub(in crate::materialx) coordinates: Slot,
+    pub(in crate::materialx) volume: bool,
+    pub(in crate::materialx) jitter: Slot,
+    pub(in crate::materialx) mode: Slot,
+    pub(in crate::materialx) style: Slot,
+    pub(in crate::materialx) octaves: usize,
+    pub(in crate::materialx) lacunarity: Slot,
+    pub(in crate::materialx) diminish: Slot,
 }
 
 impl Unified {
@@ -112,9 +112,12 @@ impl Ports<'_, '_> {
         };
         let freq = self.value("freq", t, 1.)?;
         let offset = self.value("offset", t, 0.)?;
-        let coordinates = self
-            .c
-            .emit(Op::Ternary(coords, freq, offset, |p, f, o| p * f + o))?;
+        let coordinates = self.c.emit(Op::Ternary(
+            coords,
+            freq,
+            offset,
+            three(|p, f, o| p * f + o, "a * b + c"),
+        ))?;
         let field = Unified {
             coordinates,
             volume,
@@ -129,13 +132,25 @@ impl Ports<'_, '_> {
         let lo = self.value("outmin", "float", 0.)?;
         let hi = self.value("outmax", "float", 1.)?;
         let clamp = self.value("clampoutput", "boolean", 1.)?;
-        let mapped = self
-            .c
-            .emit(Op::Ternary(value, lo, hi, |v, a, b| a + (b - a) * v))?;
-        let bounded = self
-            .c
-            .emit(Op::Ternary(mapped, lo, hi, |v, a, b| v.max(a).min(b)))?;
-        Ok(Op::Select(clamp, clamp, bounded, mapped, |x, _| x.x != 0.))
+        let mapped = self.c.emit(Op::Ternary(
+            value,
+            lo,
+            hi,
+            three(|v, a, b| a + (b - a) * v, "b + (c - b) * a"),
+        ))?;
+        let bounded = self.c.emit(Op::Ternary(
+            mapped,
+            lo,
+            hi,
+            three(|v, a, b| v.max(a).min(b), "min(max(a, b), c)"),
+        ))?;
+        Ok(Op::Select(
+            clamp,
+            clamp,
+            bounded,
+            mapped,
+            test(|x, _| x.x != 0., "a.x != 0.0"),
+        ))
     }
 
     pub(super) fn random(&mut self, color: bool) -> Result<Op> {
@@ -147,20 +162,30 @@ impl Ports<'_, '_> {
             .unwrap_or("float");
         let key = self.value("in", t, 0.)?;
         let key = match t {
-            "float" => self.c.emit(Op::Unary(key, |x| x * 4096.))?,
+            "float" => self
+                .c
+                .emit(Op::Unary(key, one(|x| x * 4096., "a * 4096.0")))?,
             "integer" => key,
             _ => return Err("random input must be integer or float".into()),
         };
         let seed = self.value("seed", "integer", 0.)?;
-        let random =
-            |key: Vec4, s: Vec4| Vec4::splat(noise::cell(Vec3::new(key.x, s.x, 0.), false));
+        let random = two(
+            |key, s| Vec4::splat(noise::cell(Vec3::new(key.x, s.x, 0.), false)),
+            "vec4f(cell(vec3f(a.x, b.x, 0.0), false))",
+        );
         if !color {
             let x = self.c.emit(Op::Binary(key, seed, random))?;
             let low = self.value("min", "float", 0.)?;
             let high = self.value("max", "float", 1.)?;
-            return Ok(Op::Ternary(x, low, high, |x, a, b| {
-                a.lerp(b, x.x).max(a).min(b)
-            }));
+            return Ok(Op::Ternary(
+                x,
+                low,
+                high,
+                three(
+                    |x, a, b| a.lerp(b, x.x).max(a).min(b),
+                    "min(max(mix(b, c, a.x), b), c)",
+                ),
+            ));
         }
         let mut hsv = [0; 3];
         for (i, (name, offset, low)) in [
@@ -172,19 +197,30 @@ impl Ports<'_, '_> {
         .enumerate()
         {
             let offset = self.c.emit(Op::Literal(Vec4::splat(offset)))?;
-            let s = self
-                .c
-                .emit(Op::Binary(seed, offset, |s, d| (s + d).ceil()))?;
+            let s = self.c.emit(Op::Binary(
+                seed,
+                offset,
+                two(|s, d| (s + d).ceil(), "ceil(a + b)"),
+            ))?;
             let x = self.c.emit(Op::Binary(key, s, random))?;
             let a = self.value(&format!("{name}low"), "float", low)?;
             let b = self.value(&format!("{name}high"), "float", 1.)?;
-            hsv[i] = self
-                .c
-                .emit(Op::Ternary(x, a, b, |x, a, b| a.lerp(b, x.x)))?;
+            hsv[i] = self.c.emit(Op::Ternary(
+                x,
+                a,
+                b,
+                three(|x, a, b| a.lerp(b, x.x), "mix(b, c, a.x)"),
+            ))?;
         }
-        Ok(Op::Ternary(hsv[0], hsv[1], hsv[2], |h, s, v| {
-            hsv_to_rgb(Vec4::new(h.x, s.x, v.x, 0.))
-        }))
+        Ok(Op::Ternary(
+            hsv[0],
+            hsv[1],
+            hsv[2],
+            three(
+                |h, s, v| hsv_to_rgb(Vec4::new(h.x, s.x, v.x, 0.)),
+                "hsv_to_rgb(vec4f(a.x, b.x, c.x, 0.0))",
+            ),
+        ))
     }
 
     pub(super) fn ramp(&mut self, single: bool) -> Result<Slot> {
@@ -202,17 +238,24 @@ impl Ports<'_, '_> {
         } else {
             let uv = self.input("texcoord", "vector2", Op::Uv)?;
             let mode = self.value("type", "integer", 0.)?;
-            self.c.emit(Op::Binary(uv, mode, |p, m| {
-                let v = xy(p) - 0.5;
-                Vec4::splat(match m.x as usize {
-                    0 => p.x,
-                    1 => v.y.atan2(v.x) / std::f32::consts::TAU + 0.5,
-                    // Match the rounded factor in the SDK ramp graph.
-                    2 => v.length() * (1414. / 1000.),
-                    3 => v.abs().max_element() * 2.,
-                    _ => 0.,
-                })
-            }))?
+            self.c.emit(Op::Binary(
+                uv,
+                mode,
+                two(
+                    |p, m| {
+                        let v = xy(p) - 0.5;
+                        Vec4::splat(match m.x as usize {
+                            0 => p.x,
+                            1 => v.y.atan2(v.x) / std::f32::consts::TAU + 0.5,
+                            // Match the rounded factor in the SDK ramp graph.
+                            2 => v.length() * (1414. / 1000.),
+                            3 => v.abs().max_element() * 2.,
+                            _ => 0.,
+                        })
+                    },
+                    "vec4f(ramp_place(a.xy, b.x))",
+                ),
+            ))?
         };
         for i in 1..=if single { 1 } else { 9 } {
             let index = if single {

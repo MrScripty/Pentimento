@@ -313,6 +313,10 @@ impl Renderer {
         let diffuse_lights = gpu::resident::lights(&lights);
         self.studio.environment = environment::EnvironmentSampler::new(&lights);
         self.studio.lights = Box::new(lights);
+        if self.studio.volumes.active() {
+            // Their own light has its unit.
+            self.studio.volumes = volume::Volumes::new(&self.studio)?;
+        }
         #[cfg(feature = "gpu")]
         {
             self.diffuse_lights = diffuse_lights;
@@ -666,6 +670,19 @@ struct Pixel {
     samples: u32,
 }
 
+/// How many samples a pixel has whenever its error is looked at: 16, 24, 32, 48, 64 and so on.
+/// Looking after each sample ends most pixels at a moment that happens to seem calm, which is
+/// before they meet their rare bright paths, and darkens the picture. The smaller the error
+/// may be, the later is the first look, as in Cycles.
+fn is_judged(samples: u32, threshold: f32) -> bool {
+    let odd = samples >> samples.trailing_zeros().min(31);
+    samples >= least_samples(threshold) && (odd == 1 || odd == 3)
+}
+
+pub(crate) fn least_samples(threshold: f32) -> u32 {
+    (16. / threshold.powf(0.3)).ceil() as u32
+}
+
 impl Pixel {
     fn scaled_sum(&self, target: f32) -> Vec4 {
         // Scaling an opaque sum by 48/21 and dividing by 48 can exceed
@@ -703,9 +720,10 @@ impl Pixel {
         Ok(())
     }
 
+    /// Whether the error is a small enough part of the light.
     fn converged(&self, threshold: Option<f32>) -> bool {
         let Some(t) = threshold else { return false };
-        if self.samples < 16 {
+        if !is_judged(self.samples, t) {
             return false;
         }
         let n = self.samples as f32;

@@ -30,7 +30,8 @@ struct Object {
     look: u32,
     root: u32,
     root_count: u32,
-    padding: u32,
+    // Its graph with what that needs of the object.
+    graph: u32,
 }
 
 struct Look {
@@ -123,6 +124,8 @@ const FLOATS = 2u;
 const NUMBERS = 3u;
 const SRGB = 1u;
 const REPEATS = 2u;
+// A picture of a graph in the colors of Rec. 709.
+const REC709 = 4u;
 
 fn enters(low: vec3f, high: vec3f, ray: Ray, inverse: vec3f, limit: f32) -> f32 {
     // A ray parallel to a slab either never enters it or remains inside.
@@ -344,6 +347,10 @@ struct Hit {
     // A film in nanometres.
     film: f32,
     film_ior: f32,
+    // Only graphs set these: the color of glass, and another kind of diffuse reflection.
+    tint: vec3f,
+    diffuse: u32,
+    diffuse_roughness: f32,
 }
 
 // The interpolated normal of the object, or that of the face.
@@ -385,6 +392,14 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     hit.position = contact.position;
     var normal = authored;
     let entering = dot(normal, direction) <= 0.0;
+    if GRAPHS && object.graph != NONE {
+        graph_at(attributes[object.graph], contact.triangle, w, contact.position, &hit);
+        hit.entering = entering;
+        if !entering { hit.normal = -hit.normal; }
+        if dot(hit.normal, direction) > 0.0 { hit.normal = select(-authored, authored, entering); }
+        hit.emission *= view.unit;
+        return settle(hit, tri, w, direction, plane, authored);
+    }
 
     let textured = object.uvs != NONE;
     var uv = vec2f(0.0);
@@ -507,6 +522,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
         // One width with the same area stands for both in the tables.
         hit.roughness = min(sqrt(sqrt(hit.widths.x * hit.widths.y)), 1.0);
     }
+    hit.tint = hit.color;
     hit.dispersion = look.shift.z;
     hit.film = look.fine.z;
     hit.film_ior = look.fine.w;
@@ -518,7 +534,12 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
             * (view.exposure_unit * (1.0 - weight) + weight)
             + base.xyz * (4.0 * finish.z * view.exposure_unit);
     }
+    return settle(hit, tri, w, direction, plane, authored);
+}
 
+// Which side was hit, and how far the next ray has to start from the face.
+fn settle(found: Hit, tri: Triangle, w: vec3f, direction: vec3f, plane: vec3f, authored: vec3f) -> Hit {
+    var hit = found;
     let facing = dot(plane, direction);
     let toward = select(plane, -plane, facing > 0.0);
     hit.light_cosine = abs(facing);

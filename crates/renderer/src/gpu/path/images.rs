@@ -6,6 +6,7 @@ use glam::Vec4;
 
 pub(super) const SRGB: u32 = 1;
 pub(super) const REPEATS: u32 = 2;
+pub(super) const REC709: u32 = 4;
 
 /// How a texel is stored, in the order of scene.wgsl.
 #[derive(Clone, Copy, PartialEq, Eq)]

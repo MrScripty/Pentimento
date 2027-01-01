@@ -108,22 +108,37 @@ impl<'a> Ports<'a, '_> {
         let coat = self.scalar("coat_weight", 0.)?;
         let darkening = self.scalar("coat_darkening", 1.)?;
         let ior = self.scalar("coat_ior", 1.6)?;
-        let albedo = self
+        let albedo = self.c.emit(Op::Ternary(
+            base,
+            specular,
+            metalness,
+            three(
+                |c, s, m| c * (1. + m.x * (s.x - 1.)),
+                "a * (1.0 + c.x * (b.x - 1.0))",
+            ),
+        ))?;
+        let weight = self
             .c
-            .emit(Op::Ternary(base, specular, metalness, |c, s, m| {
-                c * (1. + m.x * (s.x - 1.))
-            }))?;
-        let weight = self.c.emit(Op::Binary(coat, darkening, |a, b| a * b))?;
-        let attenuation = self
+            .emit(Op::Binary(coat, darkening, two(|a, b| a * b, "a * b")))?;
+        let attenuation = self.c.emit(Op::Ternary(
+            albedo,
+            ior,
+            weight,
+            three(
+                |albedo, n, w| {
+                    let eta = n.x.max(1.);
+                    let f0 = ((eta - 1.) / (eta + 1.)).powi(2);
+                    let k = 1. - (1. - f0) / (eta * eta);
+                    let relative =
+                        (1. - k) / (Vec4::ONE - k * albedo).max(Vec4::splat(f32::EPSILON));
+                    Vec4::ONE.lerp(relative, w.x.clamp(0., 1.))
+                },
+                "under_coat(a, b.x, c.x)",
+            ),
+        ))?;
+        let color = self
             .c
-            .emit(Op::Ternary(albedo, ior, weight, |albedo, n, w| {
-                let eta = n.x.max(1.);
-                let f0 = ((eta - 1.) / (eta + 1.)).powi(2);
-                let k = 1. - (1. - f0) / (eta * eta);
-                let relative = (1. - k) / (Vec4::ONE - k * albedo).max(Vec4::splat(f32::EPSILON));
-                Vec4::ONE.lerp(relative, w.x.clamp(0., 1.))
-            }))?;
-        let color = self.c.emit(Op::Binary(base, attenuation, |a, b| a * b))?;
+            .emit(Op::Binary(base, attenuation, two(|a, b| a * b, "a * b")))?;
         Ok(Surface {
             unlit: false,
             base: self.scalar("base_weight", 1.)?,
@@ -168,9 +183,16 @@ impl<'a> Ports<'a, '_> {
         let threshold = self.scalar("alpha_cutoff", 0.5)?;
         let opacity = match self.mode("alpha_mode", 2)? {
             0 => self.constant(1.)?,
-            1 => self.c.emit(Op::Binary(alpha, threshold, |a, t| {
-                if a.x >= t.x { Vec4::ONE } else { Vec4::ZERO }
-            }))?,
+            1 => self.c.emit(Op::Binary(
+                alpha,
+                threshold,
+                two(
+                    |a, t| {
+                        if a.x >= t.x { Vec4::ONE } else { Vec4::ZERO }
+                    },
+                    "vec4f(select(0.0, 1.0, a.x >= b.x))",
+                ),
+            ))?,
             _ => alpha,
         };
         Ok(Surface {
@@ -204,19 +226,40 @@ impl<'a> Ports<'a, '_> {
         let raw = self.scalar("opacity", 1.)?;
         let threshold = self.scalar("opacityThreshold", 0.)?;
         let presence = self.mode("opacityMode", 1)? == 1;
-        let cutout = self.c.emit(Op::Binary(raw, threshold, |a, t| {
-            if a.x >= t.x { Vec4::ONE } else { Vec4::ZERO }
-        }))?;
+        let cutout = self.c.emit(Op::Binary(
+            raw,
+            threshold,
+            two(
+                |a, t| {
+                    if a.x >= t.x { Vec4::ONE } else { Vec4::ZERO }
+                },
+                "vec4f(select(0.0, 1.0, a.x >= b.x))",
+            ),
+        ))?;
         let opacity = if presence {
-            self.c.emit(Op::Binary(raw, cutout, |a, c| {
-                if a.x == 0. { Vec4::ZERO } else { c }
-            }))?
+            self.c.emit(Op::Binary(
+                raw,
+                cutout,
+                two(
+                    |a, c| {
+                        if a.x == 0. { Vec4::ZERO } else { c }
+                    },
+                    "select(b, vec4f(0.0), a.x == 0.0)",
+                ),
+            ))?
         } else {
             cutout
         };
-        let transmission = self.c.emit(Op::Binary(raw, threshold, |a, t| {
-            if t.x > 0. { Vec4::ZERO } else { Vec4::ONE - a }
-        }))?;
+        let transmission = self.c.emit(Op::Binary(
+            raw,
+            threshold,
+            two(
+                |a, t| {
+                    if t.x > 0. { Vec4::ZERO } else { Vec4::ONE - a }
+                },
+                "select(1.0 - a, vec4f(0.0), b.x > 0.0)",
+            ),
+        ))?;
         // USD uses a signed tangent normal. Avoid creating a UV requirement
         // when an exporter writes the flat default on an untextured mesh.
         let normal = if self
@@ -233,7 +276,9 @@ impl<'a> Ports<'a, '_> {
             self.defaults_only(&["normal"], "vector3", &[0., 0., 1.])?;
             None
         } else if let Some(n) = self.optional_normal("normal")? {
-            let encoded = self.c.emit(Op::Unary(n, |v| v * 0.5 + 0.5))?;
+            let encoded = self
+                .c
+                .emit(Op::Unary(n, one(|v| v * 0.5 + 0.5, "a * 0.5 + 0.5")))?;
             let scale = self.constant(1.)?;
             Some(self.c.emit(Op::NormalMap(encoded, scale))?)
         } else {

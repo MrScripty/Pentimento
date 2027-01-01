@@ -13,7 +13,7 @@ impl Ports<'_, '_> {
         match self.c.code[input].op {
             Op::Image(..) => Ok(Op::Blur(input, size, gaussian)),
             // Every tap on a constant field has the same value.
-            Op::Literal(_) | Op::Color(..) => Ok(Op::Unary(input, |x| x)),
+            Op::Literal(_) | Op::Color(..) => Ok(Op::Unary(input, one(|x| x, "a"))),
             _ => Err("blur requires an image or a constant field".into()),
         }
     }
@@ -98,16 +98,32 @@ impl Ports<'_, '_> {
             return Ok(Op::NormalMap(input, scale));
         }
         let [n, t, b] = self.basis()?;
-        let value = self.c.emit(Op::Binary(input, scale, |v, s| {
-            let v = decode_normal(v, s);
-            v.extend(0.)
-        }))?;
-        let xy = self
-            .c
-            .emit(Op::Ternary(t, b, value, |t, b, v| t * v.x + b * v.y))?;
-        Ok(Op::Ternary(n, xy, value, |n, xy, v| {
-            (n * v.z + xy).truncate().normalize_or_zero().extend(0.)
-        }))
+        let value = self.c.emit(Op::Binary(
+            input,
+            scale,
+            two(
+                |v, s| {
+                    let v = decode_normal(v, s);
+                    v.extend(0.)
+                },
+                "vec4f(decode_normal(a, b), 0.0)",
+            ),
+        ))?;
+        let xy = self.c.emit(Op::Ternary(
+            t,
+            b,
+            value,
+            three(|t, b, v| t * v.x + b * v.y, "a * c.x + b * c.y"),
+        ))?;
+        Ok(Op::Ternary(
+            n,
+            xy,
+            value,
+            three(
+                |n, xy, v| (n * v.z + xy).truncate().normalize_or_zero().extend(0.),
+                "vec4f(unit_or_zero((a * c.z + b).xyz), 0.0)",
+            ),
+        ))
     }
 }
 

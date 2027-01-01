@@ -1,5 +1,5 @@
 //! Geometry, materials and textures as the shader reads them, in the layouts of scene.wgsl.
-use super::images::{Kind, Pages, REPEATS, SRGB, half4};
+use super::images::{Kind, Pages, REC709, REPEATS, SRGB, half4};
 use super::*;
 use crate::{AlphaMode, Material, Texture};
 use painting::RayIndex;
@@ -48,7 +48,7 @@ pub(super) struct Object {
     look: u32,
     root: u32,
     root_count: u32,
-    padding: u32,
+    graph: u32,
 }
 
 #[repr(C)]
@@ -104,7 +104,10 @@ impl Tree {
         };
         // The walk begins at the first node, which is always there.
         tree.nodes.push(Node::zeroed());
-        let parts = (0..objects.len() as u32).map(|i| tree.object(i, studio));
+        // Fog has no surface.
+        let parts = (0..objects.len() as u32)
+            .filter(|&i| !objects[i as usize].volume_only())
+            .map(|i| tree.object(i, studio));
         let parts = parts.collect();
         let root = tree.scene(parts)?;
         let nothing = tree.nothing();
@@ -221,7 +224,10 @@ impl Tree {
     fn object(&mut self, index: u32, studio: &Studio) -> Child {
         let object = &studio.objects[index as usize];
         let material = &studio.materials[object.material];
-        let solid = is_solid(material, &object.colors, &studio.textures);
+        let solid = match &object.materialx {
+            Some(graph) => graph.solid(),
+            None => is_solid(material, &object.colors, &studio.textures),
+        };
         let first = self.triangles.len();
         let tree: &RayIndex = object.surface.index();
         let root = self.mesh(&mut tree.preorder(), &object.surface, index, solid);
@@ -265,6 +271,15 @@ impl Tree {
             count: faces.len() as u32,
             depth: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub fn faces(&self) -> impl Iterator<Item = u32> {
+        let triangles = self
+            .spans
+            .iter()
+            .flat_map(|span| &self.triangles[span.clone()]);
+        triangles.map(|t| t.face)
     }
 
     /// Everything that may glow, so that a triangle is found with one number according to
@@ -378,19 +393,30 @@ fn pack_normal(n: Vec3) -> u32 {
     x | y << 16
 }
 
-/// Corners, normals, coordinates and colors of all vertices in one array.
-pub(super) fn attributes(studio: &Studio, objects: &mut [Object]) -> Result<Vec<u32>, String> {
+/// What a graph needs of its object: its number, the time, the place in the world and the
+/// way back.
+const GRAPH_WORDS: usize = 26;
+
+/// Corners, normals, coordinates and colors of all vertices in one array, and the number of
+/// the graph of each object that has one. The data of the fog is last.
+pub(super) fn attributes(
+    studio: &Studio,
+    objects: &mut [Object],
+    graphs: &[Option<u32>],
+    fog: &[u32],
+) -> Result<Vec<u32>, String> {
     let words = studio.objects.iter().map(|o| {
         let vertices = o.normals.len();
         let uvs = usize::from(o.surface.face_uvs(0).is_some());
-        3 * o.surface.face_count() + vertices * (1 + 2 * uvs) + 4 * o.colors.len()
+        let graph = o.materialx.as_ref().map_or(0, |_| GRAPH_WORDS);
+        3 * o.surface.face_count() + vertices * (1 + 2 * uvs) + 4 * o.colors.len() + graph
     });
-    let words = words.sum::<usize>();
+    let words = words.sum::<usize>() + fog.len();
     if words >= NONE as usize {
         return Err("The scene has too many vertices for the GPU".into());
     }
     let mut out = reserve(words)?;
-    for (from, to) in studio.objects.iter().zip(objects) {
+    for ((from, to), graph) in studio.objects.iter().zip(objects).zip(graphs) {
         let surface = &from.surface;
         to.corners = out.len() as u32;
         for face in 0..surface.face_count() as u32 {
@@ -408,7 +434,16 @@ pub(super) fn attributes(studio: &Studio, objects: &mut [Object]) -> Result<Vec<
             to.colors = out.len() as u32;
             out.extend(from.colors.iter().flatten().map(|v| v.to_bits()));
         }
+        to.graph = NONE;
+        if let Some(number) = graph {
+            to.graph = out.len() as u32;
+            let world = from.world_from_local;
+            let frames = [world, world.inverse()].map(|m| m.to_cols_array());
+            out.extend([*number, from.seconds.to_bits()]);
+            out.extend(frames.as_flattened().iter().map(|v| v.to_bits()));
+        }
     }
+    out.extend_from_slice(fog);
     Ok(out)
 }
 
@@ -485,6 +520,26 @@ pub(super) fn textures(studio: &Studio, pages: &mut Pages) -> Result<(), String>
             .par_iter()
             .map(|&[r, g, b, a]| (extended * Vec3::new(r, g, b)).extend(a));
         half4(pages, size, flags, pixels.collect())?;
+    }
+    Ok(())
+}
+
+/// Pack the pictures of graphs behind the others.
+pub(super) fn graph_pictures(
+    studio: &Studio,
+    pictures: &[crate::materialx::card::Bound],
+    pages: &mut Pages,
+) -> Result<(), String> {
+    use crate::materialx::card::{Texels, texels};
+    for picture in pictures {
+        let size = [picture.0.width(), picture.0.height()];
+        match texels(picture, studio.working_space) {
+            Texels::Bytes { rgba, srgb, rec709 } => {
+                let flags = u32::from(srgb) * SRGB | u32::from(rec709) * REC709;
+                pages.add(size, Kind::Bytes, flags, &rgba)?;
+            }
+            Texels::Numbers(pixels) => half4(pages, size, 0, pixels)?,
+        }
     }
     Ok(())
 }

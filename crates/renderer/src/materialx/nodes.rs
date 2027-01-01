@@ -125,17 +125,23 @@ impl<'a> Ports<'a, '_> {
         if tag(self.node) == "tiledimage" {
             let tiling = self.value("uvtiling", "vector2", 1.)?;
             let offset = self.value("uvoffset", "vector2", 0.)?;
-            uv = self
-                .c
-                .emit(Op::Ternary(uv, tiling, offset, |p, s, o| p * s - o))?;
+            uv = self.c.emit(Op::Ternary(
+                uv,
+                tiling,
+                offset,
+                three(|p, s, o| p * s - o, "a * b - c"),
+            ))?;
             if self.inputs.contains_key("realworldimagesize")
                 || self.inputs.contains_key("realworldtilesize")
             {
                 let size = self.value("realworldimagesize", "vector2", 1.)?;
                 let tile = self.value("realworldtilesize", "vector2", 1.)?;
-                uv = self
-                    .c
-                    .emit(Op::Ternary(uv, size, tile, |p, s, t| p / s * t))?;
+                uv = self.c.emit(Op::Ternary(
+                    uv,
+                    size,
+                    tile,
+                    three(|p, s, t| p / s * t, "over(a, b) * c"),
+                ))?;
             }
         }
         Ok(Op::Image(texture, uv, default))
@@ -150,21 +156,27 @@ impl<'a> Ports<'a, '_> {
         let coords = if tiled {
             let scale = self.value("uvtiling", "vector2", 1.)?;
             let bias = self.value("uvoffset", "vector2", 0.)?;
-            self.c.emit(Ternary(uv, scale, bias, |p, s, o| p * s - o))?
+            self.c.emit(Ternary(
+                uv,
+                scale,
+                bias,
+                three(|p, s, o| p * s - o, "a * b - c"),
+            ))?
         } else {
             let center = self.value("center", "vector2", 0.)?;
-            self.c.emit(Binary(uv, center, |p, c| p - c))?
+            self.c
+                .emit(Binary(uv, center, two(|p, c| p - c, "a - b")))?
         };
         if kind == "line" {
             let a = self.value("point1", "vector2", 0.25)?;
             let b = self.value("point2", "vector2", 0.75)?;
-            let p = self.c.emit(Binary(coords, a, |p, a| p - a))?;
-            let line = self.c.emit(Binary(b, a, |b, a| b - a))?;
+            let p = self.c.emit(Binary(coords, a, two(|p, a| p - a, "a - b")))?;
+            let line = self.c.emit(Binary(b, a, two(|b, a| b - a, "a - b")))?;
             return Ok(Ternary(
                 p,
                 line,
                 self.value("radius", "float", 0.1)?,
-                patterns::line,
+                three(patterns::line, "near_line(a, b, c)"),
             ));
         }
         let shape = match kind {
@@ -199,32 +211,60 @@ impl<'a> Ports<'a, '_> {
         let rgb = self.input("in", t, Op::Literal(Vec4::ONE.with_w(0.)))?;
         let hue = self.value("hue", "float", 0.)?;
         let saturation = self.value("saturation", "float", 1.)?;
-        let adjusted = self.c.emit(Ternary(rgb, hue, saturation, |rgb, h, s| {
-            let mut hsv = rgb_to_hsv(rgb);
-            hsv.x += h.x;
-            let color = hsv_to_rgb(hsv).truncate();
-            Vec3::splat(color.dot(LUMINANCE))
-                .lerp(color, s.x)
-                .extend(rgb.w)
-        }))?;
+        let adjusted = self.c.emit(Ternary(
+            rgb,
+            hue,
+            saturation,
+            three(
+                |rgb, h, s| {
+                    let mut hsv = rgb_to_hsv(rgb);
+                    hsv.x += h.x;
+                    let color = hsv_to_rgb(hsv).truncate();
+                    Vec3::splat(color.dot(LUMINANCE))
+                        .lerp(color, s.x)
+                        .extend(rgb.w)
+                },
+                "adjust_hue(a, b.x, c.x)",
+            ),
+        ))?;
         let gamma = self.value("gamma", "float", 1.)?;
-        let gamma = self.c.emit(Binary(adjusted, gamma, |c, g| {
-            (pow(c.abs(), g.recip()) * c.signum()).with_w(c.w)
-        }))?;
+        let gamma = self.c.emit(Binary(
+            adjusted,
+            gamma,
+            two(
+                |c, g| (pow(c.abs(), g.recip()) * c.signum()).with_w(c.w),
+                "vec4f((root(abs(a), b) * signum(a)).xyz, a.w)",
+            ),
+        ))?;
         let lift = self.value("lift", "float", 0.)?;
         let gain = self.value("gain", "float", 1.)?;
-        let corrected = self.c.emit(Ternary(gamma, lift, gain, |c, l, g| {
-            ((c * (1. - l) + l) * g).with_w(c.w)
-        }))?;
+        let corrected = self.c.emit(Ternary(
+            gamma,
+            lift,
+            gain,
+            three(
+                |c, l, g| ((c * (1. - l) + l) * g).with_w(c.w),
+                "vec4f(((a * (1.0 - b) + b) * c).xyz, a.w)",
+            ),
+        ))?;
         let contrast = self.value("contrast", "float", 1.)?;
         let pivot = self.value("contrastpivot", "float", 0.5)?;
-        let contrast = self.c.emit(Ternary(corrected, contrast, pivot, |c, k, p| {
-            ((c - p) * k + p).with_w(c.w)
-        }))?;
+        let contrast = self.c.emit(Ternary(
+            corrected,
+            contrast,
+            pivot,
+            three(
+                |c, k, p| ((c - p) * k + p).with_w(c.w),
+                "vec4f(((a - c) * b + c).xyz, a.w)",
+            ),
+        ))?;
         Ok(Binary(
             contrast,
             self.value("exposure", "float", 0.)?,
-            |c, e| (c * e.x.exp2()).with_w(c.w),
+            two(
+                |c, e| (c * e.x.exp2()).with_w(c.w),
+                "vec4f((a * exp2(b.x)).xyz, a.w)",
+            ),
         ))
     }
 
@@ -355,9 +395,15 @@ impl<'a> Ports<'a, '_> {
                 Unary(
                     coords,
                     if kind == "cellnoise2d" {
-                        |p| Vec4::splat(noise::cell(p.truncate(), false))
+                        one(
+                            |p| Vec4::splat(noise::cell(p.truncate(), false)),
+                            "vec4f(cell(a.xyz, false))",
+                        )
                     } else {
-                        |p| Vec4::splat(noise::cell(p.truncate(), true))
+                        one(
+                            |p| Vec4::splat(noise::cell(p.truncate(), true)),
+                            "vec4f(cell(a.xyz, true))",
+                        )
                     },
                 )
             }
@@ -408,24 +454,30 @@ impl<'a> Ports<'a, '_> {
                 self.value("in", t, 0.)?,
                 self.value("amount", "float", 0.)?,
                 self.input("axis", t, Literal(Vec4::Y))?,
-                |v, a, axis| {
-                    let Some(axis) = axis.truncate().try_normalize() else {
-                        return v;
-                    };
-                    let (s, c) = (-a.x.to_radians()).sin_cos();
-                    let p = v.truncate();
-                    (p * c + axis.cross(p) * s + axis * axis.dot(p) * (1. - c)).extend(0.)
-                },
+                three(
+                    |v, a, axis| {
+                        let Some(axis) = axis.truncate().try_normalize() else {
+                            return v;
+                        };
+                        let (s, c) = (-a.x.to_radians()).sin_cos();
+                        let p = v.truncate();
+                        (p * c + axis.cross(p) * s + axis * axis.dot(p) * (1. - c)).extend(0.)
+                    },
+                    "turn_around(a, c.xyz, -radians(b.x))",
+                ),
             ),
             "reflect" if t == "vector3" => Binary(
                 self.input("in", t, Literal(Vec4::X))?,
                 self.input("normal", t, Normal { world: true })?,
-                |v, n| v - 2. * v.dot(n) * n,
+                two(|v, n| v - 2. * v.dot(n) * n, "a - 2.0 * dot(a, b) * b"),
             ),
             "rotate2d" if t == "vector2" => Binary(
                 self.value("in", t, 0.)?,
                 self.value("amount", "float", 0.)?,
-                |p, a| pair(xy(p).rotate_angle(-a.x.to_radians())),
+                two(
+                    |p, a| pair(xy(p).rotate_angle(-a.x.to_radians())),
+                    "vec4f(spun(a.xy, -radians(b.x)), 0.0, 0.0)",
+                ),
             ),
             "ramplr" | "ramptb" | "splitlr" | "splittb" => {
                 let horizontal = kind.ends_with("lr");
@@ -433,34 +485,59 @@ impl<'a> Ports<'a, '_> {
                 let mut channel = self.c.emit(Unary(
                     uv,
                     if horizontal {
-                        |p| Vec4::splat(p.x)
+                        one(|p| Vec4::splat(p.x), "vec4f(a.x)")
                     } else {
-                        |p| Vec4::splat(p.y)
+                        one(|p| Vec4::splat(p.y), "vec4f(a.y)")
                     },
                 ))?;
                 if kind.starts_with("split") {
                     let center = self.value("center", "float", 0.5)?;
-                    channel = self.c.emit(Binary(channel, center, |x, c| {
-                        if x.x < c.x { Vec4::ZERO } else { Vec4::ONE }
-                    }))?;
+                    channel = self.c.emit(Binary(
+                        channel,
+                        center,
+                        two(
+                            |x, c| {
+                                if x.x < c.x { Vec4::ZERO } else { Vec4::ONE }
+                            },
+                            "vec4f(select(1.0, 0.0, a.x < b.x))",
+                        ),
+                    ))?;
                 }
                 let a = self.value(if horizontal { "valuel" } else { "valuet" }, t, 0.)?;
                 let b = self.value(if horizontal { "valuer" } else { "valueb" }, t, 0.)?;
-                Ternary(a, b, channel, |a, b, p| a.lerp(b, p.x.clamp(0., 1.)))
+                Ternary(
+                    a,
+                    b,
+                    channel,
+                    three(
+                        |a, b, p| a.lerp(b, p.x.clamp(0., 1.)),
+                        "mix(a, b, clamp(c.x, 0.0, 1.0))",
+                    ),
+                )
             }
             "ramp4" => {
                 let uv = self.uv()?;
                 let mut row = |left, right| -> Result<Slot> {
                     let a = self.value(left, t, 0.)?;
                     let b = self.value(right, t, 0.)?;
-                    self.c
-                        .emit(Ternary(a, b, uv, |a, b, p| a.lerp(b, p.x.clamp(0., 1.))))
+                    self.c.emit(Ternary(
+                        a,
+                        b,
+                        uv,
+                        three(
+                            |a, b, p| a.lerp(b, p.x.clamp(0., 1.)),
+                            "mix(a, b, clamp(c.x, 0.0, 1.0))",
+                        ),
+                    ))
                 };
                 Ternary(
                     row("valuetl", "valuetr")?,
                     row("valuebl", "valuebr")?,
                     uv,
-                    |a, b, p| a.lerp(b, p.y.clamp(0., 1.)),
+                    three(
+                        |a, b, p| a.lerp(b, p.y.clamp(0., 1.)),
+                        "mix(a, b, clamp(c.y, 0.0, 1.0))",
+                    ),
                 )
             }
             "noise2d" | "noise3d" | "fractal2d" | "fractal3d" => {
@@ -519,16 +596,24 @@ impl<'a> Ports<'a, '_> {
                     a,
                     b,
                     match kind {
-                        "add" => |a, b| a + b,
-                        "subtract" => |a, b| a - b,
-                        "multiply" => |a, b| a * b,
-                        "divide" => |a, b| a / b,
-                        "min" => Vec4::min,
-                        "max" => Vec4::max,
-                        "modulo" => |a, b| a - b * (a / b).floor(),
-                        "power" => pow,
-                        "safepower" => |a, b| pow(a.abs(), b) * a.signum(),
-                        _ => |a, b| Vec4::from_array(std::array::from_fn(|i| a[i].atan2(b[i]))),
+                        "add" => two(|a, b| a + b, "a + b"),
+                        "subtract" => two(|a, b| a - b, "a - b"),
+                        "multiply" => two(|a, b| a * b, "a * b"),
+                        "divide" => two(|a, b| a / b, "over(a, b)"),
+                        "min" => two(Vec4::min, "min(a, b)"),
+                        "max" => two(Vec4::max, "max(a, b)"),
+                        "modulo" => {
+                            two(|a, b| a - b * (a / b).floor(), "a - b * floor(over(a, b))")
+                        }
+                        "power" => two(pow, "power(a, b)"),
+                        "safepower" => two(
+                            |a, b| pow(a.abs(), b) * a.signum(),
+                            "power(abs(a), b) * signum(a)",
+                        ),
+                        _ => two(
+                            |a, b| Vec4::from_array(std::array::from_fn(|i| a[i].atan2(b[i]))),
+                            "angle_of(a, b)",
+                        ),
                     },
                 )
             }
@@ -536,24 +621,34 @@ impl<'a> Ports<'a, '_> {
                 self.input("in", t, Literal(Vec4::X))?,
                 self.input("normal", t, Normal { world: true })?,
                 self.value("ior", "float", 1.)?,
-                |i, n, eta| {
-                    let d = i.dot(n);
-                    let k = 1. - eta.x * eta.x * (1. - d * d);
-                    if k < 0. {
-                        Vec4::ZERO
-                    } else {
-                        i * eta.x - n * (eta.x * d + k.sqrt())
-                    }
-                },
+                three(
+                    |i, n, eta| {
+                        let d = i.dot(n);
+                        let k = 1. - eta.x * eta.x * (1. - d * d);
+                        if k < 0. {
+                            Vec4::ZERO
+                        } else {
+                            i * eta.x - n * (eta.x * d + k.sqrt())
+                        }
+                    },
+                    "bend(a, b, c.x)",
+                ),
             ),
-            "fract" => Unary(self.value("in", t, 0.)?, |v| v - v.floor()),
-            "trianglewave" if t == "float" => Unary(self.value("in", t, 0.)?, |v| {
-                Vec4::splat(0.5) - (v.abs().fract() - 0.5).abs()
-            }),
+            "fract" => Unary(
+                self.value("in", t, 0.)?,
+                one(|v| v - v.floor(), "a - floor(a)"),
+            ),
+            "trianglewave" if t == "float" => Unary(
+                self.value("in", t, 0.)?,
+                one(
+                    |v| Vec4::splat(0.5) - (v.abs().fract() - 0.5).abs(),
+                    "vec4f(0.5) - abs(abs(a) - floor(abs(a)) - 0.5)",
+                ),
+            ),
             "invert" => Binary(
                 self.scalar_or("amount", t, 1.)?,
                 self.value("in", t, 0.)?,
-                |x, y| x - y,
+                two(|x, y| x - y, "a - b"),
             ),
             "absval" | "floor" | "ceil" | "round" | "sin" | "cos" | "tan" | "asin" | "acos"
             | "sqrt" | "ln" | "exp" | "sign" | "normalize" => {
@@ -561,20 +656,35 @@ impl<'a> Ports<'a, '_> {
                 Unary(
                     v,
                     match kind {
-                        "absval" => Vec4::abs,
-                        "floor" => Vec4::floor,
-                        "ceil" => Vec4::ceil,
-                        "round" => Vec4::round,
-                        "sin" => |v| v.map(f32::sin),
-                        "cos" => |v| v.map(f32::cos),
-                        "tan" => |v| v.map(f32::tan),
-                        "asin" => |v| v.map(f32::asin),
-                        "acos" => |v| v.map(f32::acos),
-                        "sqrt" => |v| v.map(f32::sqrt),
-                        "ln" => |v| v.map(f32::ln),
-                        "exp" => |v| v.map(f32::exp),
-                        "sign" => |v| v.map(|x| if x == 0. { 0. } else { x.signum() }),
-                        _ => Vec4::normalize_or_zero,
+                        "absval" => one(Vec4::abs, "abs(a)"),
+                        "floor" => one(Vec4::floor, "floor(a)"),
+                        "ceil" => one(Vec4::ceil, "ceil(a)"),
+                        "round" => one(Vec4::round, "rounded(a)"),
+                        "sin" => one(|v| v.map(f32::sin), "sin(a)"),
+                        "cos" => one(|v| v.map(f32::cos), "cos(a)"),
+                        "tan" => one(|v| v.map(f32::tan), "tan(a)"),
+                        "asin" => one(
+                            |v| v.map(f32::asin),
+                            "select(vec4f(0.0), asin(clamp(a, vec4f(-1.0), vec4f(1.0))), abs(a) <= vec4f(1.0))",
+                        ),
+                        "acos" => one(
+                            |v| v.map(f32::acos),
+                            "select(vec4f(0.0), acos(clamp(a, vec4f(-1.0), vec4f(1.0))), abs(a) <= vec4f(1.0))",
+                        ),
+                        "sqrt" => one(|v| v.map(f32::sqrt), "sqrt(max(a, vec4f(0.0)))"),
+                        "ln" => one(
+                            |v| v.map(f32::ln),
+                            "select(vec4f(0.0), log(max(a, vec4f(1e-38))), a > vec4f(0.0))",
+                        ),
+                        "exp" => one(
+                            |v| v.map(f32::exp),
+                            "select(exp(min(a, vec4f(88.0))), vec4f(0.0), a > vec4f(88.722))",
+                        ),
+                        "sign" => one(
+                            |v| v.map(|x| if x == 0. { 0. } else { x.signum() }),
+                            "sign(a)",
+                        ),
+                        _ => one(Vec4::normalize_or_zero, "unit4(a)"),
                     },
                 )
             }
@@ -587,12 +697,15 @@ impl<'a> Ports<'a, '_> {
                     low,
                     high,
                     if kind == "clamp" {
-                        |x, a, b| x.max(a).min(b)
+                        three(|x, a, b| x.max(a).min(b), "min(max(a, b), c)")
                     } else {
-                        |x, a, b| {
-                            let p = ((x - a) / (b - a)).clamp(Vec4::ZERO, Vec4::ONE);
-                            p * p * (3. - 2. * p)
-                        }
+                        three(
+                            |x, a, b| {
+                                let p = ((x - a) / (b - a)).clamp(Vec4::ZERO, Vec4::ONE);
+                                p * p * (3. - 2. * p)
+                            },
+                            "ease(a, b, c)",
+                        )
                     },
                 )
             }
@@ -600,31 +713,45 @@ impl<'a> Ports<'a, '_> {
                 let value = self.value("in", t, 0.)?;
                 let lo = self.scalar_or("inlow", t, 0.)?;
                 let hi = self.scalar_or("inhigh", t, 1.)?;
-                let mut p = self
-                    .c
-                    .emit(Ternary(value, lo, hi, |x, a, b| (x - a) / (b - a)))?;
+                let mut p = self.c.emit(Ternary(
+                    value,
+                    lo,
+                    hi,
+                    three(|x, a, b| (x - a) / (b - a), "over(a - b, c - b)"),
+                ))?;
                 let clamp = if kind == "range" {
                     let gamma = self.scalar_or("gamma", t, 1.)?;
-                    p = self.c.emit(Binary(p, gamma, |x, g| {
-                        pow(x.abs(), g.recip()) * x.signum()
-                    }))?;
+                    p = self.c.emit(Binary(
+                        p,
+                        gamma,
+                        two(
+                            |x, g| pow(x.abs(), g.recip()) * x.signum(),
+                            "root(abs(a), b) * signum(a)",
+                        ),
+                    ))?;
                     Some(self.value("doclamp", "boolean", 0.)?)
                 } else {
                     None
                 };
                 let a = self.scalar_or("outlow", t, 0.)?;
                 let b = self.scalar_or("outhigh", t, 1.)?;
-                let remap = Ternary(p, a, b, |p, a, b| a + (b - a) * p);
+                let remap = Ternary(p, a, b, three(|p, a, b| a + (b - a) * p, "b + (c - b) * a"));
                 if let Some(clamp) = clamp {
                     let value = self.c.emit(remap)?;
-                    let bounded = self
-                        .c
-                        .emit(Ternary(value, a, b, |v, a, b| v.max(a).min(b)))?;
+                    let bounded = self.c.emit(Ternary(
+                        value,
+                        a,
+                        b,
+                        three(|v, a, b| v.max(a).min(b), "min(max(a, b), c)"),
+                    ))?;
                     Ternary(
                         clamp,
                         value,
                         bounded,
-                        |c, v, b| if c.x != 0. { b } else { v },
+                        three(
+                            |c, v, b| if c.x != 0. { b } else { v },
+                            "select(b, c, a.x != 0.0)",
+                        ),
                     )
                 } else {
                     remap
@@ -634,14 +761,19 @@ impl<'a> Ports<'a, '_> {
                 self.value("in", t, 0.)?,
                 self.scalar_or("amount", t, 1.)?,
                 self.scalar_or("pivot", t, 0.5)?,
-                |x, a, p| (x - p) * a + p,
+                three(|x, a, p| (x - p) * a + p, "(a - c) * b + c"),
             ),
             "luminance" | "saturate" if t.starts_with("color") => {
                 let input = self.value("in", t, 0.)?;
                 let coeffs = self.input("lumacoeffs", "color3", Literal(LUMINANCE.extend(0.)))?;
-                let grey = Binary(input, coeffs, |x, c| {
-                    Vec4::splat(x.truncate().dot(c.truncate())).with_w(x.w)
-                });
+                let grey = Binary(
+                    input,
+                    coeffs,
+                    two(
+                        |x, c| Vec4::splat(x.truncate().dot(c.truncate())).with_w(x.w),
+                        "vec4f(vec3f(dot(a.xyz, b.xyz)), a.w)",
+                    ),
+                );
                 if kind == "luminance" {
                     grey
                 } else {
@@ -649,41 +781,47 @@ impl<'a> Ports<'a, '_> {
                         self.c.emit(grey)?,
                         input,
                         self.value("amount", "float", 1.)?,
-                        |g, x, a| g.lerp(x, a.x),
+                        three(|g, x, a| g.lerp(x, a.x), "mix(a, b, c.x)"),
                     )
                 }
             }
             "rgbtohsv" | "hsvtorgb" if t.starts_with("color") => Unary(
                 self.value("in", t, 0.)?,
                 if kind == "rgbtohsv" {
-                    rgb_to_hsv
+                    one(rgb_to_hsv, "rgb_to_hsv(a)")
                 } else {
-                    hsv_to_rgb
+                    one(hsv_to_rgb, "hsv_to_rgb(a)")
                 },
             ),
             "hsvadjust" if t.starts_with("color") => Binary(
                 self.value("in", t, 0.)?,
                 self.input("amount", "vector3", Literal(Vec4::new(0., 1., 1., 0.)))?,
-                |rgb, a| {
-                    let h = rgb_to_hsv(rgb);
-                    hsv_to_rgb(Vec4::new(h.x + a.x, h.y * a.y, h.z * a.z, h.w))
-                },
+                two(
+                    |rgb, a| {
+                        let h = rgb_to_hsv(rgb);
+                        hsv_to_rgb(Vec4::new(h.x + a.x, h.y * a.y, h.z * a.z, h.w))
+                    },
+                    "adjust_hsv(a, b)",
+                ),
             ),
             "premult" | "unpremult" if t == "color4" => Unary(
                 self.input("in", t, Literal(Vec4::W))?,
                 if kind == "premult" {
-                    |c| (c * c.w).with_w(c.w)
+                    one(|c| (c * c.w).with_w(c.w), "vec4f(a.xyz * a.w, a.w)")
                 } else {
-                    |c| (c / c.w).with_w(c.w)
+                    one(
+                        |c| (c / c.w).with_w(c.w),
+                        "vec4f(over(a, vec4f(a.w)).xyz, a.w)",
+                    )
                 },
             ),
             "inside" | "outside" => Binary(
                 self.value("in", t, 0.)?,
                 self.value("mask", "float", if kind == "inside" { 1. } else { 0. })?,
                 if kind == "inside" {
-                    |x, m| x * m
+                    two(|x, m| x * m, "a * b")
                 } else {
-                    |x, m| x * (1. - m)
+                    two(|x, m| x * (1. - m), "a * (1.0 - b)")
                 },
             ),
             "over" | "in" | "out" | "mask" | "matte" | "disjointover" if t == "color4" => Ternary(
@@ -691,22 +829,34 @@ impl<'a> Ports<'a, '_> {
                 self.value("bg", t, 0.)?,
                 self.value("mix", "float", 1.)?,
                 match kind {
-                    "over" => |f, b, m| b.lerp(f + b * (1. - f.w), m.x),
-                    "in" => |f, b, m| b.lerp(f * b.w, m.x),
-                    "mask" => |f, b, m| b.lerp(b * f.w, m.x),
-                    "matte" => |f, b, m| b.lerp((f * f.w).with_w(f.w) + b * (1. - f.w), m.x),
-                    "disjointover" => |f, b, m| {
-                        let sum = f.w + b.w;
-                        let combined = if sum <= 1. {
-                            f + b
-                        } else if b.w.abs() < f32::EPSILON {
-                            Vec4::W
-                        } else {
-                            (f + b * ((1. - f.w) / b.w)).with_w(1.)
-                        };
-                        b.lerp(combined, m.x)
-                    },
-                    _ => |f, b, m| b.lerp(f * (1. - b.w), m.x),
+                    "over" => three(
+                        |f, b, m| b.lerp(f + b * (1. - f.w), m.x),
+                        "mix(b, a + b * (1.0 - a.w), c.x)",
+                    ),
+                    "in" => three(|f, b, m| b.lerp(f * b.w, m.x), "mix(b, a * b.w, c.x)"),
+                    "mask" => three(|f, b, m| b.lerp(b * f.w, m.x), "mix(b, b * a.w, c.x)"),
+                    "matte" => three(
+                        |f, b, m| b.lerp((f * f.w).with_w(f.w) + b * (1. - f.w), m.x),
+                        "mix(b, vec4f(a.xyz * a.w, a.w) + b * (1.0 - a.w), c.x)",
+                    ),
+                    "disjointover" => three(
+                        |f, b, m| {
+                            let sum = f.w + b.w;
+                            let combined = if sum <= 1. {
+                                f + b
+                            } else if b.w.abs() < f32::EPSILON {
+                                Vec4::W
+                            } else {
+                                (f + b * ((1. - f.w) / b.w)).with_w(1.)
+                            };
+                            b.lerp(combined, m.x)
+                        },
+                        "over_disjoint(a, b, c.x)",
+                    ),
+                    _ => three(
+                        |f, b, m| b.lerp(f * (1. - b.w), m.x),
+                        "mix(b, a * (1.0 - b.w), c.x)",
+                    ),
                 },
             ),
             "burn" | "dodge" if t == "float" || t.starts_with("color") => Ternary(
@@ -714,21 +864,27 @@ impl<'a> Ports<'a, '_> {
                 self.value("bg", t, 0.)?,
                 self.value("mix", "float", 1.)?,
                 if kind == "burn" {
-                    |f, b, m| {
-                        Vec4::select(
-                            f.abs().cmplt(Vec4::splat(f32::EPSILON)),
-                            Vec4::ZERO,
-                            b.lerp(1. - (1. - b) / f, m.x),
-                        )
-                    }
+                    three(
+                        |f, b, m| {
+                            Vec4::select(
+                                f.abs().cmplt(Vec4::splat(f32::EPSILON)),
+                                Vec4::ZERO,
+                                b.lerp(1. - (1. - b) / f, m.x),
+                            )
+                        },
+                        "select(mix(b, 1.0 - over(1.0 - b, a), c.x), vec4f(0.0), abs(a) < vec4f(EPSILON))",
+                    )
                 } else {
-                    |f, b, m| {
-                        Vec4::select(
-                            (Vec4::ONE - f).abs().cmplt(Vec4::splat(f32::EPSILON)),
-                            Vec4::ZERO,
-                            b.lerp(b / (1. - f), m.x),
-                        )
-                    }
+                    three(
+                        |f, b, m| {
+                            Vec4::select(
+                                (Vec4::ONE - f).abs().cmplt(Vec4::splat(f32::EPSILON)),
+                                Vec4::ZERO,
+                                b.lerp(b / (1. - f), m.x),
+                            )
+                        },
+                        "select(mix(b, over(b, 1.0 - a), c.x), vec4f(0.0), abs(1.0 - a) < vec4f(EPSILON))",
+                    )
                 },
             ),
             "mix" | "plus" | "minus" | "difference" | "screen" | "overlay" => {
@@ -742,21 +898,26 @@ impl<'a> Ports<'a, '_> {
                         fg,
                         bg,
                         match kind {
-                            "plus" => |a, b| a + b,
-                            "minus" => |a, b| b - a,
-                            "difference" => |a, b| (a - b).abs(),
-                            "screen" => |a, b| a + b - a * b,
-                            _ => |a, b| {
+                            "plus" => two(|a, b| a + b, "a + b"),
+                            "minus" => two(|a, b| b - a, "b - a"),
+                            "difference" => two(|a, b| (a - b).abs(), "abs(a - b)"),
+                            "screen" => two(|a, b| a + b - a * b, "a + b - a * b"),
+                            _ => two(|a, b| {
                                 Vec4::select(
                                     b.cmplt(Vec4::splat(0.5)),
                                     2. * a * b,
                                     1. - 2. * (1. - a) * (1. - b),
                                 )
-                            },
+                            }, "select(1.0 - 2.0 * (1.0 - a) * (1.0 - b), 2.0 * a * b, b < vec4f(0.5))"),
                         },
                     ))?
                 };
-                Ternary(bg, value, mix, |a, b, f| a + (b - a) * f)
+                Ternary(
+                    bg,
+                    value,
+                    mix,
+                    three(|a, b, f| a + (b - a) * f, "a + (b - a) * c"),
+                )
             }
             "dotproduct" | "distance" if t == "float" => {
                 let (source, reg) = self.dynamic("in1")?;
@@ -767,28 +928,33 @@ impl<'a> Ports<'a, '_> {
                     reg,
                     self.value("in2", source, 0.)?,
                     if kind == "distance" {
-                        |a, b| Vec4::splat(a.distance(b))
+                        two(|a, b| Vec4::splat(a.distance(b)), "vec4f(distance(a, b))")
                     } else {
-                        |a, b| Vec4::splat(a.dot(b))
+                        two(|a, b| Vec4::splat(a.dot(b)), "vec4f(dot(a, b))")
                     },
                 )
             }
             "crossproduct" if t == "vector3" => Binary(
                 self.value("in1", t, 0.)?,
                 self.value("in2", t, 0.)?,
-                |a, b| a.truncate().cross(b.truncate()).extend(0.),
+                two(
+                    |a, b| a.truncate().cross(b.truncate()).extend(0.),
+                    "vec4f(cross(a.xyz, b.xyz), 0.0)",
+                ),
             ),
             "magnitude" if t == "float" => {
                 let (source, reg) = self.dynamic("in")?;
                 if !source.starts_with("vector") {
                     return Err("expected vector".into());
                 }
-                Unary(reg, |v| Vec4::splat(v.length()))
+                Unary(reg, one(|v| Vec4::splat(v.length()), "vec4f(length(a))"))
             }
             "convert" => {
                 let (source, reg) = self.dynamic("in")?;
                 if matches!(source, "integer" | "boolean") {
-                    return self.c.emit(Unary(reg, |v| Vec4::splat(v.x)));
+                    return self
+                        .c
+                        .emit(Unary(reg, one(|v| Vec4::splat(v.x), "vec4f(a.x)")));
                 }
                 if n == 1 && source != "float" {
                     return Err("use extract to select a scalar channel".into());
@@ -796,9 +962,9 @@ impl<'a> Ports<'a, '_> {
                 if source == "float" {
                     Swizzle(reg, [0; 4])
                 } else if n == 4 && matches!(width(source)?, 2 | 3) {
-                    Unary(reg, |v| v.with_w(1.))
+                    Unary(reg, one(|v| v.with_w(1.), "vec4f(a.xyz, 1.0)"))
                 } else {
-                    Unary(reg, |v| v)
+                    Unary(reg, one(|v| v, "a"))
                 }
             }
             "swizzle" => {
@@ -820,14 +986,16 @@ impl<'a> Ports<'a, '_> {
             "combine2" if n == 4 => {
                 let (first, a) = self.dynamic("in1")?;
                 match (first, t) {
-                    ("color3", "color4") | ("vector3", "vector4") => {
-                        Binary(a, self.value("in2", "float", 0.)?, |a, b| a.with_w(b.x))
-                    }
-                    ("vector2", "vector4") => {
-                        Binary(a, self.value("in2", "vector2", 0.)?, |a, b| {
-                            Vec4::new(a.x, a.y, b.x, b.y)
-                        })
-                    }
+                    ("color3", "color4") | ("vector3", "vector4") => Binary(
+                        a,
+                        self.value("in2", "float", 0.)?,
+                        two(|a, b| a.with_w(b.x), "vec4f(a.xyz, b.x)"),
+                    ),
+                    ("vector2", "vector4") => Binary(
+                        a,
+                        self.value("in2", "vector2", 0.)?,
+                        two(|a, b| Vec4::new(a.x, a.y, b.x, b.y), "vec4f(a.xy, b.xy)"),
+                    ),
                     _ => return Err("invalid combine2 inputs".into()),
                 }
             }

@@ -19,8 +19,10 @@ pub(in crate::materialx) fn load(r: &[Vec4], i: Slot) -> Mat4 {
     Mat4::from_cols(r[i], r[i + 1], r[i + 2], r[i + 3])
 }
 
+/// Nothing for a matrix that flattens space, where rounding alone decides on the rest.
 fn inverse(m: Mat4) -> Mat4 {
-    if m.determinant() == 0. {
+    let size = m.x_axis.length() * m.y_axis.length() * m.z_axis.length() * m.w_axis.length();
+    if m.determinant().abs() <= 1e-6 * size {
         Mat4::ZERO
     } else {
         m.inverse()
@@ -156,9 +158,9 @@ impl Ports<'_, '_> {
                                 a + i,
                                 b,
                                 if kind == "add" {
-                                    |a, b| a + b
+                                    two(|a, b| a + b, "a + b")
                                 } else {
-                                    |a, b| a - b
+                                    two(|a, b| a - b, "a - b")
                                 },
                             ))?;
                             if small {

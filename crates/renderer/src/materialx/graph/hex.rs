@@ -5,17 +5,17 @@ use super::*;
 use texture::{Address, Texture};
 
 pub(in crate::materialx) struct Hex {
-    image: Texture,
-    fallback: Slot,
-    coordinates: Slot,
-    rotation: [Slot; 2],
-    scale: [Slot; 2],
-    offset: [Slot; 2],
-    falloff: Slot,
-    mode: Mode,
+    pub(in crate::materialx) image: Texture,
+    pub(in crate::materialx) fallback: Slot,
+    pub(in crate::materialx) coordinates: Slot,
+    pub(in crate::materialx) rotation: [Slot; 2],
+    pub(in crate::materialx) scale: [Slot; 2],
+    pub(in crate::materialx) offset: [Slot; 2],
+    pub(in crate::materialx) falloff: Slot,
+    pub(in crate::materialx) mode: Mode,
 }
 
-enum Mode {
+pub(in crate::materialx) enum Mode {
     Color {
         luma: Slot,
         contrast: Slot,
@@ -43,7 +43,9 @@ impl Ports<'_, '_> {
         let fallback = self.input("default", t, Op::Literal(default))?;
         let uv = self.input("texcoord", "vector2", Op::Uv)?;
         let tiling = self.value("tiling", "vector2", 1.)?;
-        let coordinates = self.c.emit(Op::Binary(uv, tiling, |a, b| a * b))?;
+        let coordinates = self
+            .c
+            .emit(Op::Binary(uv, tiling, two(|a, b| a * b, "a * b")))?;
         let mode = if normal {
             Mode::Normal {
                 basis: self.basis()?,
