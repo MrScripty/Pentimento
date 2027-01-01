@@ -22,6 +22,8 @@ const SHARES: [f32; 3] = [5. / 18., 8. / 18., 5. / 18.];
 pub(crate) struct Film {
     thickness: f32,
     ior: f32,
+    /// The part of the surface that it covers.
+    share: f32,
     to_working: Mat3,
     /// What the energy tables take for the reflectance, at each cosine of [`PLACES`]. First
     /// for what is no metal below the film, then for metal.
@@ -51,12 +53,25 @@ impl Film {
         let mut film = Self {
             thickness,
             ior,
+            share: 1.,
             to_working,
             reflectance: [[Vec3::ZERO; 3]; 2],
         };
         film.reflectance =
             [dielectric_f0, metal_f0].map(|f0| PLACES.map(|cosine| film.f0(f0, cosine)));
         Some(film)
+    }
+
+    /// A film with holes too small to see.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn covering(mut self, share: f32, bare: [Vec3; 2]) -> Self {
+        self.share = share;
+        for (places, bare) in self.reflectance.iter_mut().zip(bare) {
+            for value in places {
+                *value = bare.lerp(*value, share);
+            }
+        }
+        self
     }
 
     /// What the eye makes of waves that are late by `path` nanometres and turned by `turn`.
@@ -107,7 +122,11 @@ impl Film {
             light += share * 2. * self.interference(order * path, turn * order);
         }
         // Some colors of the spectrum lie outside of the color space.
-        light.clamp(Vec3::ZERO, Vec3::ONE)
+        let light = light.clamp(Vec3::ZERO, Vec3::ONE);
+        if self.share < 1. {
+            return fresnel(f0, cosine).lerp(light, self.share);
+        }
+        light
     }
 
     /// The reflectance at right angles that gives this one at the cosine.

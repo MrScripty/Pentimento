@@ -144,6 +144,15 @@ struct Hit {
     glass: f32,
     coat: f32,
     sheen: f32,
+    /// Only MaterialX graphs have these. The first is what the chosen surface of a mixture
+    /// counts for.
+    share: Vec3,
+    fuzz: Option<bsdf::Fuzz>,
+    /// Glass that lets light through but mirrors none.
+    clear: bool,
+    /// Glass at some places and something else at others, so light can come in through one
+    /// and leave through the other.
+    patchy: bool,
     color: Vec3,
     emission: Vec3,
     metallic: f32,
@@ -510,10 +519,12 @@ impl LightPath {
         self.reflection_pdf = hit.reflection_pdf(view, dir);
         self.sharp &= sharp;
         // Transmission through glass is sharp even for a sampled rough
-        // facet. Thin-sheet transmission is diffuse and crosses no solid.
-        if sharp && dir.dot(hit.normal) < 0. {
+        // facet. Thin-sheet transmission is diffuse and only crosses a solid with glass
+        // beside the sheet.
+        if (sharp || hit.patchy) && dir.dot(hit.normal) < 0. {
             self.glass.cross(boundary);
-            if self.glass.wave.is_none()
+            if sharp
+                && self.glass.wave.is_none()
                 && let Some(wave) = wave
             {
                 weight *= bsdf::hue(wave);

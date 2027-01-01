@@ -73,10 +73,12 @@ impl<'a> Compiler<'a> {
                 op: Op::Literal(Vec4::ZERO),
                 width: 4,
             }],
-            surface: Surface {
+            sides: Surface {
                 unlit: true,
                 ..Default::default()
-            },
+            }
+            .into(),
+            patchy: false,
             displacement: None,
             medium: Some(medium),
         })

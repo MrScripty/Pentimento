@@ -99,6 +99,15 @@ fn hue(x: f32) -> vec3f {
 // Take the layer around a boundary into account. False if the order of crossing is wrong.
 fn relate(hit: ptr<function, Hit>) -> bool {
     if !is_boundary(*hit) { return true; }
+    if GRAPHS && (*hit).patchy {
+        for (var i = glass_count; i > 0u; i--) {
+            if glass_object[i - 1u] != (*hit).object {
+                (*hit).ior /= glass_ior[i - 1u];
+                break;
+            }
+        }
+        return true;
+    }
     var outer = glass_count;
     if (*hit).entering {
         for (var i = 0u; i < glass_count; i++) {
@@ -125,6 +134,20 @@ fn cross_glass(object: u32, ior: f32, entering: bool) -> bool {
         left_first = true;
     }
     return true;
+}
+
+// Light can come into a solid through glass and leave it through a leaf.
+fn cross_patchy(object: u32, ior: f32, entering: bool) -> bool {
+    var kept = 0u;
+    for (var i = 0u; i < glass_count; i++) {
+        if glass_object[i] != object {
+            glass_object[kept] = glass_object[i];
+            glass_ior[kept] = glass_ior[i];
+            kept++;
+        }
+    }
+    glass_count = kept;
+    return !entering || cross_glass(object, ior, true);
 }
 
 // The nearest surface that is there. Holes are chosen by chance and cost no bounce.
@@ -171,7 +194,7 @@ fn arriving(link: Link) -> vec3f {
         let hit = surface(contact, link.direction);
         if link.through_glass {
             let tint = select(vec3f(1.0), tint_of(hit), hit.entering);
-            amount *= mix(vec3f(1.0), tint * hit.glass * (1.0 - hit.metallic), hit.opacity);
+            amount *= mix(vec3f(1.0), tint * share_of(hit) * hit.glass * (1.0 - hit.metallic), hit.opacity);
         } else {
             amount *= 1.0 - hit.opacity;
         }
@@ -624,9 +647,17 @@ fn bounce() -> bool {
     origin = hit.position + side * hit.offset;
     density = reflection_density(hit, outward, direction);
     sharp = sharp && next.sharp;
-    if next.sharp && side < 0.0 && !cross_glass(hit.object, absolute_ior, entering) {
-        alpha = TOO_DEEP;
-        return false;
+    if side < 0.0 && (next.sharp || GRAPHS && hit.patchy) {
+        var crossed: bool;
+        if GRAPHS && hit.patchy {
+            crossed = cross_patchy(hit.object, absolute_ior, entering);
+        } else {
+            crossed = cross_glass(hit.object, absolute_ior, entering);
+        }
+        if !crossed {
+            alpha = TOO_DEEP;
+            return false;
+        }
     }
     if own >= 0.0 && wave < 0.0 && next.sharp && side < 0.0 {
         weight *= hue(own);

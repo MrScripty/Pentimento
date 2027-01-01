@@ -47,7 +47,14 @@ fn checked<T>(device: &Device, operation: impl FnOnce() -> Result<T, String>) ->
     let mut result = operation();
     for scope in scopes.into_iter().rev() {
         if let Some(error) = block_on(scope.pop()) {
-            result = Err(format!("GPU computation failed: {error}"));
+            let mut text = format!("GPU computation failed: {error}");
+            // Its own text leaves out where a shader is wrong.
+            let mut inner = std::error::Error::source(&error);
+            while let Some(reason) = inner {
+                text += &format!("\n  {reason}");
+                inner = reason.source();
+            }
+            result = Err(text);
         }
     }
     result

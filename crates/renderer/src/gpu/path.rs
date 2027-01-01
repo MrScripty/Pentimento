@@ -326,19 +326,13 @@ struct Lit {
     canvases: Buffer,
     tables: Buffer,
     images: Buffer,
-    textures: BindGroup,
     pages: Vec<Buffer>,
     /// Filled in as far as the light goes.
     view: View,
 }
 
 impl Lit {
-    fn new(
-        gpu: &Gpu,
-        pipeline: &ComputePipeline,
-        solid: &Solid,
-        studio: &Studio,
-    ) -> Result<Self, String> {
+    fn new(gpu: &Gpu, solid: &Solid, studio: &Studio) -> Result<Self, String> {
         let table = studio.lights.table()?;
         let mut page = Pages::new(PAGES as u32, 1, &gpu.device.limits());
         let known = solid.images.len() as u32;
@@ -371,13 +365,11 @@ impl Lit {
         }
         let all = [solid.images.as_slice(), &images].concat();
         let pages: Vec<_> = solid.pages.iter().chain(&page).cloned().collect();
-        let textures = group(gpu, pipeline, 1, &pages.iter().collect::<Vec<_>>())?;
         Ok(Self {
             lamps: gpu.storage("Lamps", &packed.lamps)?,
             canvases: gpu.storage("Canvases", &packed.canvases)?,
             tables: gpu.storage("Tables", &packed.tables)?,
             images: gpu.storage("Pictures", &all)?,
-            textures,
             pages,
             view,
         })
@@ -476,11 +468,10 @@ impl Extras {
 #[derive(Clone)]
 struct Engine {
     gpu: Gpu,
-    pipeline: ComputePipeline,
     cleaner: ComputePipeline,
-    /// Those that few pictures need, by whether they keep the light of each source apart and
+    /// Compiled for the first picture that needs them, by whether they keep the light of each source apart and
     /// whether they take Halton's numbers.
-    others: Arc<Mutex<Vec<([bool; 2], ComputePipeline)>>>,
+    pipelines: Arc<Mutex<Vec<([bool; 2], ComputePipeline)>>>,
     extras: Arc<Extras>,
     lost: Arc<AtomicBool>,
 }
@@ -507,22 +498,24 @@ impl Engine {
         let flag = lost.clone();
         gpu.device
             .set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
-        let extras = Extras::default();
-        let pipeline = compile(&gpu, &extras.shader(false), "main", false)?;
         let cleaner = checked(&gpu.device, || Ok(clean::pipeline(&gpu.device)))?;
-        Ok(Self {
+        let engine = Self {
             gpu,
-            pipeline,
             cleaner,
-            others: Arc::default(),
-            extras: extras.into(),
+            pipelines: Arc::default(),
+            extras: Arc::default(),
             lost,
-        })
+        };
+        engine.pipeline(false, false)?;
+        Ok(engine)
     }
 
-    fn special(&self, record: bool, halton: bool) -> Result<ComputePipeline, String> {
-        let mut others = self.others.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, pipeline)) = others.iter().find(|(way, _)| *way == [record, halton]) {
+    fn pipeline(&self, record: bool, halton: bool) -> Result<ComputePipeline, String> {
+        let mut ready = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, pipeline)) = ready.iter().find(|(way, _)| *way == [record, halton]) {
             return Ok(pipeline.clone());
         }
         let limits = self.gpu.device.limits();
@@ -533,7 +526,7 @@ impl Engine {
             return Err("This GPU cannot keep the lights apart. Choose the CPU.".into());
         }
         let pipeline = compile(&self.gpu, &self.extras.shader(record), "main", halton)?;
-        others.push(([record, halton], pipeline.clone()));
+        ready.push(([record, halton], pipeline.clone()));
         Ok(pipeline)
     }
 
@@ -553,8 +546,7 @@ impl Engine {
         }
         *kept = None;
         let engine = Self {
-            pipeline: compile(&self.gpu, &extras.shader(false), "main", false)?,
-            others: Arc::default(),
+            pipelines: Arc::default(),
             extras: extras.clone().into(),
             ..self.clone()
         };
@@ -603,8 +595,7 @@ impl Tracer {
         parts: Option<usize>,
     ) -> Result<Run, String> {
         if self.lit.is_none() {
-            let Engine { gpu, pipeline, .. } = &self.engine;
-            self.lit = Some(Lit::new(gpu, pipeline, &self.solid, studio)?);
+            self.lit = Some(Lit::new(&self.engine.gpu, &self.solid, studio)?);
         }
         let lit = self.lit.as_ref().ok_or("The light is missing")?;
         let s = &job.settings;
@@ -693,14 +684,9 @@ impl Tracer {
             buffers.extend([&own.parts, &own.others]);
         }
         let halton = job.view.sampler == crate::Sampler::Halton;
-        let (pipeline, textures) = if recorder.is_some() || halton {
-            let own = self.engine.special(recorder.is_some(), halton)?;
-            let pages = lit.pages.iter().collect::<Vec<_>>();
-            let textures = group(&gpu, &own, 1, &pages)?;
-            (own, textures)
-        } else {
-            (self.engine.pipeline.clone(), lit.textures.clone())
-        };
+        let pipeline = self.engine.pipeline(recorder.is_some(), halton)?;
+        let pages = lit.pages.iter().collect::<Vec<_>>();
+        let textures = group(&gpu, &pipeline, 1, &pages)?;
         let groups = [group(&gpu, &pipeline, 0, &buffers)?, textures];
         Ok(Run {
             pipeline,
@@ -964,7 +950,8 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {{
     var w: vec3f;
     {}
     let tri = triangles[id.x];
-    let p = site_of(id.x, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
+    var p = site_of(id.x, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
+    p.view = p.normal;
     let place = id.y * {}u + id.x;
     // Nothing here may be left out of the layout.
     if view.width == 7u {{

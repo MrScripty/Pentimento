@@ -370,6 +370,7 @@ struct Site {
     normal: vec3f,
     uv: vec2f,
     color: vec4f,
+    view: vec3f,
 }
 
 fn site_of(triangle: u32, weights: vec3f, position: vec3f) -> Site {
@@ -396,8 +397,20 @@ fn site_of(triangle: u32, weights: vec3f, position: vec3f) -> Site {
     return p;
 }
 
-fn graph_at(number: u32, triangle: u32, weights: vec3f, position: vec3f, hit: ptr<function, Hit>) {
-    graph_hit(number, site_of(triangle, weights, position), hit);
+fn graph_at(number: u32, triangle: u32, weights: vec3f, position: vec3f, view: vec3f, hit: ptr<function, Hit>) {
+    var p = site_of(triangle, weights, position);
+    p.view = view;
+    graph_hit(number, p, hit);
+}
+
+// An even number that belongs to the place and the direction of view.
+fn chance_of(p: Site) -> f32 {
+    let a = bitcast<vec3u>(p.position) * vec3u(0x8da6b343u, 0xd8163841u, 0xcb1ab31fu);
+    let b = bitcast<vec3u>(p.view) * vec3u(0x9e3779b1u, 0x85ebca77u, 0xc2b2ae3du);
+    var h = (a.x ^ a.y ^ a.z) + (b.x ^ b.y ^ b.z);
+    h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 16u)) * 0xc2b2ae35u;
+    return f32((h ^ (h >> 16u)) >> 8u) * 5.9604645e-8;
 }
 
 // Moved by these shares of the two edges.
@@ -458,6 +471,27 @@ fn along_texture(p: Site, v: vec3f, otherwise: vec3f) -> vec3f {
     let length2 = dot(bent, bent);
     if length2 <= 1e-37 { return otherwise; }
     return bent / sqrt(length2);
+}
+
+// Both widths of a brushed highlight in Standard Surface.
+fn standard_widths(roughness: f32, amount: f32) -> vec2f {
+    let width = clamp(roughness * roughness, EPSILON, 1.0);
+    let aspect = sqrt(1.0 - clamp(amount, 0.0, 0.98));
+    return vec2f(min(width / aspect, 1.0), width * aspect);
+}
+
+// As in materialx/graph/finish.rs.
+fn below_width(reach: vec4f, color: vec4f) -> vec4f {
+    let c = clamp(color, vec4f(0.0), vec4f(1.0));
+    let bend = abs(c - 0.8);
+    return max(reach, vec4f(0.0)) / (1.85 - c + 7.0 * bend * bend * bend);
+}
+
+// Along the first texture coordinate, or level without any.
+fn grain_of(p: Site) -> vec3f {
+    let level = vec3f(p.normal.z, 0.0, -p.normal.x);
+    let size = dot(level, level);
+    return along_texture(p, vec3f(1.0, 0.0, 0.0), select(beside(p.normal)[0], level / sqrt(max(size, 1e-12)), size > 1e-12));
 }
 
 fn tangent_of(p: Site, axis: vec3f, world: bool) -> vec4f {

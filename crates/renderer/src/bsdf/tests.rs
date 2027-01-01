@@ -22,6 +22,10 @@ fn surface() -> Hit {
         glass: 0.,
         coat: 0.,
         sheen: 0.,
+        share: Vec3::ONE,
+        fuzz: None,
+        clear: false,
+        patchy: false,
         color: Vec3::ONE,
         emission: Vec3::ZERO,
         metallic: 0.,
@@ -597,7 +601,7 @@ fn diffuse_closures_use_the_same_response_for_lights_and_cosine_sampling() {
     ] {
         let hit = Hit {
             diffuse_bsdf: Some(Diffuse {
-                burley,
+                model: if burley { Rough::Burley } else { Rough::Oren },
                 roughness,
                 standalone: true,
             }),
@@ -614,4 +618,177 @@ fn diffuse_closures_use_the_same_response_for_lights_and_cosine_sampling() {
             assert!(weight.abs_diff_eq(hit.brdf(view, dir) * PI, 1e-5));
         }
     }
+}
+
+/// What the surface returns of even light, by adding up and by sampling.
+fn returned(hit: &Hit, view: Vec3) -> [Vec3; 2] {
+    let steps = 256;
+    let (mut sum, mut chance) = (Vec3::ZERO, 0.);
+    for i in 0..steps {
+        // Denser along the surface, where fibers shine.
+        let z = ((i as f32 + 0.5) / steps as f32).powi(2);
+        let size = 2. * z.sqrt() * TAU / (steps * steps) as f32;
+        let radius = (1. - z * z).sqrt();
+        for j in 0..steps {
+            let (s, c) = (TAU * (j as f32 + 0.5) / steps as f32).sin_cos();
+            let dir = Vec3::new(c * radius, s * radius, z);
+            sum += hit.brdf(view, dir) * (z * size);
+            chance += hit.reflection_pdf(view, dir) * size;
+        }
+    }
+    let (sampled, frequency) = sampled_reflection(hit, view);
+    assert!((chance - frequency).abs() < 0.01, "{chance} {frequency}");
+    [sum, sampled]
+}
+
+#[test]
+fn fibers_return_their_share_and_leave_the_rest_to_the_surface_below() {
+    for zeltner in [false, true] {
+        for roughness in [0.2, 0.5, 1.] {
+            for facing in [0.15, 0.5, 1.] {
+                let fuzz = |color| {
+                    Some(Fuzz {
+                        amount: 0.8,
+                        color,
+                        roughness,
+                        zeltner,
+                    })
+                };
+                let bare = Hit {
+                    color: Vec3::ZERO,
+                    diffuse_bsdf: Some(Diffuse {
+                        model: Rough::Oren,
+                        roughness: 0.,
+                        standalone: true,
+                    }),
+                    fuzz: fuzz(Vec3::ONE),
+                    ..surface()
+                };
+                let share = 0.8 * fiber_share(facing, roughness, zeltner);
+                let [sum, sampled] = returned(&bare, view(facing));
+                let label = format!("{zeltner} {roughness} {facing}: {share} {sum} {sampled}");
+                // The fits of both papers are this good.
+                assert!((sum.x - share).abs() < 0.02, "{label}");
+                assert!((sum.x - sampled.x).abs() < 0.01, "{label}");
+                // White fibers on white neither lose nor make light.
+                let white = Hit {
+                    color: Vec3::ONE,
+                    ..bare.clone()
+                };
+                let [sum, sampled] = returned(&white, view(facing));
+                assert!((sum.x - 1.).abs() < 0.02, "white {sum} {sampled}");
+                assert!((sum.x - sampled.x).abs() < 0.01, "white {sum} {sampled}");
+                // Lacquered metal below black fibers keeps what they leave.
+                let metal = Hit {
+                    metallic: 1.,
+                    coat: 0.5,
+                    roughness: 0.4,
+                    ..surface()
+                };
+                let dusty = Hit {
+                    fuzz: fuzz(Vec3::ZERO),
+                    ..metal.clone()
+                };
+                let [all, _] = returned(&metal, view(facing));
+                let [left, sampled] = returned(&dusty, view(facing));
+                assert!(
+                    left.abs_diff_eq(all * (1. - share), 1e-3),
+                    "{left} {all} {share}"
+                );
+                assert!(left.abs_diff_eq(sampled, 0.01), "{left} {sampled}");
+            }
+        }
+    }
+}
+
+#[test]
+fn even_rough_bodies_neither_lose_nor_make_light() {
+    for roughness in [0., 0.5, 1.] {
+        for facing in [0.1, 0.5, 1.] {
+            let body = Hit {
+                diffuse_bsdf: Some(Diffuse {
+                    model: Rough::Even,
+                    roughness,
+                    standalone: true,
+                }),
+                ..surface()
+            };
+            let [sum, sampled] = returned(&body, view(facing));
+            assert!((sum.x - 1.).abs() < 0.005, "{roughness} {facing} {sum}");
+            assert!(
+                (sampled.x - 1.).abs() < 0.005,
+                "{roughness} {facing} {sampled}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_film_with_holes_lies_between_the_bare_and_the_covered_surface() {
+    let film = || {
+        Film::new(
+            380.,
+            1.33,
+            Vec3::splat(0.1),
+            Vec3::splat(0.6),
+            glam::Mat3::IDENTITY,
+        )
+        .unwrap()
+    };
+    let bare = [Vec3::splat(0.1), Vec3::splat(0.6)];
+    for metallic in [0., 1.] {
+        let hit = |film| Hit {
+            metallic,
+            dielectric_f0: bare[0],
+            color: bare[1],
+            film,
+            ..surface()
+        };
+        let of = |hit: Hit| hit.brdf(view(0.7), view(0.7));
+        let [none, half, full] = [
+            of(hit(None)),
+            of(hit(Some(film().covering(0.5, bare)))),
+            of(hit(Some(film()))),
+        ];
+        assert!(
+            half.abs_diff_eq((none + full) / 2., 0.01 * none.x),
+            "{none} {half} {full}"
+        );
+        assert!(!full.abs_diff_eq(none, 0.01));
+    }
+}
+
+#[test]
+fn leaves_and_clear_glass_alone_pass_all_their_light() {
+    let leaf = Hit {
+        color: Vec3::ZERO,
+        sheet: (1., Vec3::new(0.2, 0.9, 0.1)),
+        diffuse_bsdf: Some(Diffuse {
+            model: Rough::Oren,
+            roughness: 0.,
+            standalone: true,
+        }),
+        ..surface()
+    };
+    let clear = Hit {
+        glass: 1.,
+        clear: true,
+        roughness: 0.1,
+        share: Vec3::new(0.5, 1., 2.),
+        ..surface()
+    };
+    let mut random = Random::seeded(3);
+    let n = 20_000;
+    let mut sums = [Vec3::ZERO; 2];
+    for (hit, sum) in [&leaf, &clear].into_iter().zip(&mut sums) {
+        assert_eq!(hit.shine(view(0.8), view(0.5)), Vec3::ZERO);
+        for _ in 0..n {
+            let (dir, weight) = hit.scatter(view(0.8), &mut random).unwrap();
+            assert!(dir.z < 0.);
+            *sum += weight / n as f32;
+        }
+    }
+    assert!(sums[0].abs_diff_eq(leaf.sheet.1, 1e-4));
+    let passed = clear.share * (1. - clear.glass_reflection(0.8).x) / 2.25;
+    assert!(sums[1].abs_diff_eq(passed, 0.01), "{} {passed}", sums[1]);
 }

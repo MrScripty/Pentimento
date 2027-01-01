@@ -8,7 +8,7 @@ mod scattering;
 pub use lights::MaterialXLight;
 pub(in crate::materialx) use media::MediumGraph;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Closure {
     Edf(Slot),
     Bsdf(scattering::Bsdf),
@@ -58,7 +58,7 @@ impl Ports<'_, '_> {
         self.c
             .closures
             .get(&source.id())
-            .copied()
+            .cloned()
             .ok_or_else(|| format!("missing {id} producer"))
     }
 

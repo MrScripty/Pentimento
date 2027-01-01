@@ -338,6 +338,46 @@ impl<'a> Ports<'a, '_> {
                     bitangent: kind == "bitangent",
                 }
             }
+            "viewdirection" if t == "vector3" => {
+                // From the viewer to the surface, unlike the directions of light here.
+                let view = self.c.emit(View)?;
+                let away = self.c.emit(Unary(view, one(|v| -v, "-a")))?;
+                match self.text("space", "string", "world")? {
+                    "world" => Swizzle(away, [0, 1, 2, 3]),
+                    "object" | "model" => Transform(away, TransformKind::Vector, false),
+                    _ => return Err("unsupported coordinate space".into()),
+                }
+            }
+            "facingratio" if t == "float" => {
+                let view = if self.inputs.contains_key("viewdirection") {
+                    self.value("viewdirection", "vector3", 0.)?
+                } else {
+                    let view = self.c.emit(View)?;
+                    self.c.emit(Unary(view, one(|v| -v, "-a")))?
+                };
+                let normal = self.input("normal", "vector3", Normal { world: true })?;
+                let forward = self.text("faceforward", "boolean", "true")? == "true";
+                let facing = self.c.emit(Binary(
+                    view,
+                    normal,
+                    if forward {
+                        two(
+                            |v, n| Vec4::splat(v.truncate().dot(n.truncate()).abs()),
+                            "vec4f(abs(dot(a.xyz, b.xyz)))",
+                        )
+                    } else {
+                        two(
+                            |v, n| Vec4::splat(-v.truncate().dot(n.truncate())),
+                            "vec4f(-dot(a.xyz, b.xyz))",
+                        )
+                    },
+                ))?;
+                if self.text("invert", "boolean", "false")? == "true" {
+                    Unary(facing, one(|v| 1. - v, "1.0 - a"))
+                } else {
+                    Swizzle(facing, [0; 4])
+                }
+            }
             "normal" | "position" if t == "vector3" => {
                 let world = match self.text("space", "string", "object")? {
                     "world" => true,
@@ -454,17 +494,7 @@ impl<'a> Ports<'a, '_> {
                 self.value("in", t, 0.)?,
                 self.value("amount", "float", 0.)?,
                 self.input("axis", t, Literal(Vec4::Y))?,
-                three(
-                    |v, a, axis| {
-                        let Some(axis) = axis.truncate().try_normalize() else {
-                            return v;
-                        };
-                        let (s, c) = (-a.x.to_radians()).sin_cos();
-                        let p = v.truncate();
-                        (p * c + axis.cross(p) * s + axis * axis.dot(p) * (1. - c)).extend(0.)
-                    },
-                    "turn_around(a, c.xyz, -radians(b.x))",
-                ),
+                finish::turning(),
             ),
             "reflect" if t == "vector3" => Binary(
                 self.input("in", t, Literal(Vec4::X))?,

@@ -184,7 +184,10 @@ fn film_reflection(hit: Hit, f0: vec3f, outer_cosine: f32) -> vec3f {
         share *= loss;
         light += share * 2.0 * interference(order * way, turn * order);
     }
-    return clamp(light, vec3f(0.0), vec3f(1.0));
+    light = clamp(light, vec3f(0.0), vec3f(1.0));
+    // Only graphs have films with holes.
+    if GRAPHS { light = mix(schlick(f0, cosine), light, hit.film_share); }
+    return light;
 }
 
 // What the energy tables take for the reflectance. Below zero the cosine stands for all
@@ -368,6 +371,18 @@ fn glass_reflection(hit: Hit, cosine: f32) -> vec3f {
 const OREN = 1u;
 const BURLEY = 2u;
 const ONLY_DIFFUSE = 4u;
+const EVEN = 8u;
+
+// What the chosen surface of a mixture counts for.
+fn share_of(hit: Hit) -> vec3f {
+    if GRAPHS { return hit.share; }
+    return vec3f(1.0);
+}
+
+fn mirror_of(hit: Hit, cosine: f32) -> vec3f {
+    if GRAPHS && hit.clear { return vec3f(0.0); }
+    return glass_reflection(hit, cosine);
+}
 
 fn only_diffuse(hit: Hit) -> bool {
     return GRAPHS && (hit.diffuse & ONLY_DIFFUSE) != 0u;
@@ -379,7 +394,29 @@ fn tint_of(hit: Hit) -> vec3f {
 }
 
 // As in bsdf/diffuse.rs, in parts of an even reflection.
-fn diffuse_response(hit: Hit, nv: f32, nl: f32, vl: f32) -> f32 {
+fn diffuse_response(hit: Hit, color: vec3f, nv: f32, nl: f32, vl: f32) -> vec3f {
+    if (hit.diffuse & EVEN) != 0u {
+        let r = hit.diffuse_roughness;
+        let scale = 1.0 / (1.0 + (0.5 - 2.0 / (3.0 * PI)) * r);
+        var retro = vl - nv * nl;
+        if retro > 0.0 { retro /= max(nv, nl); }
+        let mean = scale * (1.0 + (2.0 / 3.0 - 28.0 / (15.0 * PI)) * r);
+        let again = color * color * mean / (1.0 - color * max(1.0 - mean, 0.0));
+        let missing = max(vec3f(1.0) - vec3f(even_once(nv, r, scale), even_once(nl, r, scale), mean), vec3f(1.1920929e-7));
+        return color * (scale * (1.0 + r * retro)) + again * (missing.x * missing.y / missing.z);
+    }
+    return color * rough_response(hit, nv, nl, vl);
+}
+
+// What one bounce of the energy preserving model returns from a direction.
+fn even_once(cosine: f32, r: f32, scale: f32) -> f32 {
+    let c = clamp(cosine, 1e-4, 1.0);
+    let s = sqrt(1.0 - c * c);
+    let g = s * (acos(c) - s * c) + 2.0 / 3.0 * (s / c * (1.0 - s * s * s) - s);
+    return scale * (1.0 + r * g / PI);
+}
+
+fn rough_response(hit: Hit, nv: f32, nl: f32, vl: f32) -> f32 {
     if (hit.diffuse & BURLEY) != 0u {
         let edge = hit.diffuse_roughness * (1.0 + vl) - 0.5;
         let a = 1.0 - nv;
@@ -398,7 +435,7 @@ fn matte_color(hit: Hit, nv: f32, nl: f32, vl: f32, sheet: bool) -> vec3f {
     let b = 1.0 - nl;
     let fibers = min(sqrt(max(hit.color, vec3f(0.0))) * hit.sheen, max(vec3f(0.0), vec3f(1.0) - hit.color));
     let color = hit.color + fibers * (6.0 * a * a * b * b);
-    if GRAPHS && hit.diffuse != 0u { return color * diffuse_response(hit, nv, nl, vl); }
+    if GRAPHS && hit.diffuse != 0u { return diffuse_response(hit, color, nv, nl, vl); }
     return color;
 }
 
@@ -408,13 +445,19 @@ fn matte(hit: Hit, outward: vec3f, incoming: vec3f, sheet: bool) -> vec3f {
     let nl = dot(hit.normal, incoming);
     let opaque_share = (1.0 - hit.glass) * (1.0 - hit.metallic);
     if nv <= 0.0 || (!sheet && nl <= 0.0) || opaque_share == 0.0 { return vec3f(0.0); }
-    let color = matte_color(hit, nv, abs(nl), dot(outward, incoming), sheet);
+    let color = matte_color(hit, nv, abs(nl), dot(outward, incoming), sheet) * share_of(hit) * below_fuzz(hit, nv);
     if only_diffuse(hit) { return color / PI; }
     let share = select(1.0 - hit.sheet, hit.sheet, sheet);
     return matte_energy(hit, budget(hit, outward), budget(hit, incoming)) * color * (opaque_share / PI * share);
 }
 
 fn shine(hit: Hit, outward: vec3f, incoming: vec3f, least: f32) -> vec3f {
+    let bare = highlights(hit, outward, incoming, least);
+    if !has_fuzz(hit) { return bare * share_of(hit); }
+    return share_of(hit) * (bare * below_fuzz(hit, max(dot(hit.normal, outward), 0.0)) + fuzz_reflection(hit, outward, incoming));
+}
+
+fn highlights(hit: Hit, outward: vec3f, incoming: vec3f, least: f32) -> vec3f {
     let nv = dot(hit.normal, outward);
     let nl = dot(hit.normal, incoming);
     let middle = outward + incoming;
@@ -423,7 +466,7 @@ fn shine(hit: Hit, outward: vec3f, incoming: vec3f, least: f32) -> vec3f {
     let h = middle / sqrt(size);
     let vh = clamp(dot(outward, h), 0.0, 1.0);
     var dielectric = reflected(hit, false, vh);
-    if hit.glass > 0.0 { dielectric = mix(dielectric, glass_reflection(hit, vh), hit.glass); }
+    if hit.glass > 0.0 { dielectric = mix(dielectric, mirror_of(hit, vh), hit.glass); }
     let specular = mix(dielectric, reflected(hit, true, vh), hit.metallic);
     let v = budget(hit, outward);
     let l = budget(hit, incoming);
@@ -462,12 +505,19 @@ fn glance_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
 
 // Density of all reflections that `scatter` can choose.
 fn reflection_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
+    let bare = bare_density(hit, outward, incoming);
+    let nv = dot(hit.normal, outward);
+    if !has_fuzz(hit) || nv <= 0.0 { return bare; }
+    return mix(fuzz_density(hit, outward, incoming), bare, below_fuzz(hit, nv));
+}
+
+fn bare_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
     let nv = dot(hit.normal, outward);
     let nl = dot(hit.normal, incoming);
     let middle = outward + incoming;
     let size = dot(middle, middle);
     if nv <= 0.0 || nl <= 0.0 || size == 0.0 { return 0.0; }
-    if only_diffuse(hit) { return nl / PI; }
+    if only_diffuse(hit) { return nl / PI * (1.0 - hit.sheet); }
     let h = middle / sqrt(size);
     let v = budget(hit, outward);
     let opaque_share = (1.0 - hit.metallic) * (1.0 - hit.glass);
@@ -475,7 +525,7 @@ fn reflection_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
         + hit.metallic * (1.0 - specular_share(v, true));
     var glossy = hit.metallic * specular_share(v, true) + opaque_share * specular_share(v, false);
     if hit.glass > 0.0 {
-        let f = glass_reflection(hit, clamp(dot(outward, h), 0.0, 1.0));
+        let f = mirror_of(hit, clamp(dot(outward, h), 0.0, 1.0));
         glossy += (1.0 - hit.metallic) * hit.glass * (f.x + f.y + f.z) / 3.0;
     }
     let base = diffuse * nl / PI + glossy * lobe_density(base_lobe(hit, 0.0), h, outward);
@@ -495,15 +545,34 @@ struct Scatter {
 const SHARP_LIMIT = 0.2;
 
 fn scatter(hit: Hit, outward: vec3f) -> Scatter {
+    var out = scatter_bare(hit, outward);
+    out.weight *= share_of(hit);
+    return out;
+}
+
+fn scatter_bare(hit: Hit, outward: vec3f) -> Scatter {
     var out: Scatter;
     let n = hit.normal;
     let nv = dot(n, outward);
     if nv <= 0.0 { return out; }
+    if has_fuzz(hit) {
+        // The chance of what is below is the part of the light that reaches it.
+        let open = below_fuzz(hit, nv);
+        if random() >= open {
+            out.direction = fuzz_sample(hit, outward);
+            let density = (1.0 - open) * fuzz_density(hit, outward, out.direction);
+            if density <= 0.0 { return out; }
+            out.weight = fuzz_reflection(hit, outward, out.direction) * (dot(n, out.direction) / density);
+            out.going = true;
+            return out;
+        }
+    }
     if only_diffuse(hit) {
-        out.direction = cosine_hemisphere(n);
-        out.weight = matte_color(hit, nv, dot(n, out.direction), dot(outward, out.direction), false);
+        let sheet = hit.sheet > 0.0 && random() < hit.sheet;
+        out.direction = cosine_hemisphere(select(n, -n, sheet));
+        out.weight = matte_color(hit, nv, abs(dot(n, out.direction)), dot(outward, out.direction), sheet);
         out.going = true;
-        out.body = true;
+        out.body = !sheet;
         return out;
     }
     let v = budget(hit, outward);
@@ -547,7 +616,8 @@ fn scatter(hit: Hit, outward: vec3f) -> Scatter {
     let vh = clamp(dot(outward, h), 0.0, 1.0);
     if glass {
         let f = glass_reflection(hit, vh);
-        let probability = (f.x + f.y + f.z) / 3.0;
+        let mirrored = mirror_of(hit, vh);
+        let probability = (mirrored.x + mirrored.y + mirrored.z) / 3.0;
         if random() >= probability {
             let eta = eta_of(hit);
             let bent = refract(-outward, h, eta);
@@ -570,10 +640,122 @@ fn scatter(hit: Hit, outward: vec3f) -> Scatter {
 
 // How much of the light around it a surface returns, for the noise filter.
 fn guide_color(hit: Hit, outward: vec3f) -> vec3f {
-    if hit.unlit || only_diffuse(hit) { return hit.color; }
+    let bare = bare_color(hit, outward) * share_of(hit);
+    if !has_fuzz(hit) || hit.unlit { return bare; }
+    let nv = max(dot(hit.normal, outward), 0.0);
+    return bare * below_fuzz(hit, nv) + hit.fuzz_color * share_of(hit) * (1.0 - below_fuzz(hit, nv));
+}
+
+fn bare_color(hit: Hit, outward: vec3f) -> vec3f {
+    if hit.unlit || only_diffuse(hit) { return mix(hit.color, hit.sheet_color, hit.sheet); }
     let v = budget(hit, outward);
     let body = mix(hit.color, hit.sheet_color, hit.sheet);
     let glass = mix(tint_of(hit), vec3f(1.0), max(hit.f0.x, max(hit.f0.y, hit.f0.z)));
     let dull = v.dielectric * v.open + body_of(v) * body;
     return mix(mix(dull, glass * v.open, hit.glass), table_f0(hit, true, -1.0) * v.open, hit.metallic) + vec3f(1.0 - v.open);
+}
+
+// Fine fibers on top of a surface, as in bsdf/fuzz.rs.
+fn has_fuzz(hit: Hit) -> bool {
+    return GRAPHS && hit.fuzz > 0.0;
+}
+
+fn fiber_width(roughness: f32, zeltner: bool) -> f32 {
+    return clamp(roughness, select(0.005, 0.01, zeltner), 1.0);
+}
+
+fn fuzz_width(hit: Hit) -> f32 {
+    return fiber_width(hit.fuzz_roughness, hit.fuzz_zeltner);
+}
+
+fn fuzz_share(hit: Hit, nv: f32) -> f32 {
+    return fiber_share(nv, hit.fuzz_roughness, hit.fuzz_zeltner);
+}
+
+// The share of even light that white fibers return at this cosine.
+fn fiber_share(nv: f32, roughness: f32, zeltner: bool) -> f32 {
+    let x = clamp(nv, 1e-4, 1.0);
+    let y = fiber_width(roughness, zeltner);
+    if zeltner {
+        let s = y * (0.0206607 + 1.58491 * y) / (0.0379424 + y * (1.32227 + y));
+        let m = y * (-0.193854 + y * (-1.14885 + y * (1.7932 - 0.95943 * y * y))) / (0.046391 + y);
+        let o = y * (0.000654023 + (-0.0207818 + 0.119681 * y) * y) / (1.26264 + y * (-1.92021 + y));
+        let place = (x - m) / s;
+        return clamp(exp(-0.5 * place * place) / (s * sqrt(TAU)) + o, 0.0, 1.0);
+    }
+    let parts = vec2f(13.673, 1.0) + vec2f(-68.78018, 61.57746) * x + vec2f(799.08825, 442.78211) * y
+        + vec2f(-905.00061, 2597.49308) * (x * y) + vec2f(60.28956, 121.81241) * (x * x)
+        + vec2f(1086.96473, 3045.55075) * (y * y);
+    return clamp(parts.x / parts.y, 0.0, 1.0);
+}
+
+// The light that the fibers leave to what is below.
+fn below_fuzz(hit: Hit, nv: f32) -> f32 {
+    if !has_fuzz(hit) { return 1.0; }
+    return 1.0 - hit.fuzz * fuzz_share(hit, nv);
+}
+
+// The plane of view, and the change of the lobe of Zeltner and others.
+struct FuzzLobe {
+    along: vec3f,
+    across: vec3f,
+    a: f32,
+    b: f32,
+}
+
+fn fuzz_lobe(hit: Hit, outward: vec3f) -> FuzzLobe {
+    let n = hit.normal;
+    let x = clamp(dot(n, outward), 0.0, 1.0);
+    let y = fuzz_width(hit);
+    let lateral = outward - n * dot(n, outward);
+    let size = dot(lateral, lateral);
+    var out: FuzzLobe;
+    if size > 1e-12 { out.along = lateral / sqrt(size); } else { out.along = beside(n)[0]; }
+    out.across = cross(n, out.along);
+    out.a = (2.58126 * x + 0.813703 * y) * y / (1.0 + 0.310327 * x * x + 2.60994 * x * y);
+    out.b = sqrt(1.0 - x) * (y - 1.0) * y * y * y / (0.0000254053 + 1.71228 * x - 1.71506 * x * y + 1.34174 * y * y);
+    return out;
+}
+
+fn fuzz_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
+    let nl = dot(hit.normal, incoming);
+    if nl <= 0.0 { return 0.0; }
+    if !hit.fuzz_zeltner { return nl / PI; }
+    let lobe = fuzz_lobe(hit, outward);
+    let place = vec3f(lobe.a * dot(incoming, lobe.along) + lobe.b * nl, lobe.a * dot(incoming, lobe.across), nl);
+    let change = lobe.a / dot(place, place);
+    return nl / PI * change * change;
+}
+
+fn fuzz_reflection(hit: Hit, outward: vec3f, incoming: vec3f) -> vec3f {
+    let nv = dot(hit.normal, outward);
+    let nl = dot(hit.normal, incoming);
+    let middle = outward + incoming;
+    let size = dot(middle, middle);
+    if nv <= 0.0 || nl <= 0.0 || size == 0.0 { return vec3f(0.0); }
+    var value: f32;
+    if hit.fuzz_zeltner {
+        value = fuzz_share(hit, nv) * fuzz_density(hit, outward, incoming) / nl;
+    } else {
+        let nh = dot(hit.normal, middle) / sqrt(size);
+        let sharp = 1.0 / fuzz_width(hit);
+        value = (2.0 + sharp) * pow(max(1.0 - nh * nh, 0.0), sharp * 0.5) / (TAU * 4.0 * (nl + nv - nl * nv));
+    }
+    return hit.fuzz_color * (hit.fuzz * value);
+}
+
+fn fuzz_sample(hit: Hit, outward: vec3f) -> vec3f {
+    let even = cosine_hemisphere(hit.normal);
+    if !hit.fuzz_zeltner { return even; }
+    let lobe = fuzz_lobe(hit, outward);
+    let z = dot(even, hit.normal);
+    return normalize(lobe.along * ((dot(even, lobe.along) - z * lobe.b) / lobe.a)
+        + lobe.across * (dot(even, lobe.across) / lobe.a) + hit.normal * z);
+}
+
+// The coefficients of Schlick's approximation for the light that one highlight returns.
+fn energy_split(cosine: f32, roughness: f32) -> vec2f {
+    let r = between(roughness);
+    let c = between(cosine);
+    return mix(row_of(32u * r.low, c), row_of(32u * r.high, c), r.part);
 }

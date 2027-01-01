@@ -13,6 +13,7 @@ use transport::Closure;
 pub use transport::MaterialXLight;
 pub(super) use transport::MediumGraph;
 pub(super) mod filters;
+mod finish;
 pub(super) mod hex;
 pub(super) mod matrix;
 #[path = "nodes.rs"]
@@ -21,6 +22,9 @@ pub(super) mod procedural;
 mod projections;
 mod scalar;
 mod surfaces;
+
+/// Each place shows one of them.
+const MOST_SURFACES: usize = 16;
 
 type Element<'a> = Node<'a, 'a>;
 type Result<T> = std::result::Result<T, String>;
@@ -102,6 +106,7 @@ fn with_document<T>(
         names: HashMap::new(),
         slots: HashMap::new(),
         shaders: HashMap::new(),
+        shared: HashMap::new(),
         closures: HashMap::new(),
         uniforms: HashMap::new(),
         outputs: HashMap::new(),
@@ -179,6 +184,7 @@ fn compile_material<'a>(mut c: Compiler<'a>, material: Option<&'a str>) -> Resul
                                 .into(),
                         );
                     }
+                    c.shared.clear();
                     displacement = Some(Displacement {
                         code: std::mem::take(&mut c.code),
                         offset,
@@ -194,12 +200,13 @@ fn compile_material<'a>(mut c: Compiler<'a>, material: Option<&'a str>) -> Resul
     if ty(surface)? != "surfaceshader" {
         return Err("expected surface shader".into());
     }
-    let Compiled::Shader(surface) = c.lower(surface)? else {
+    let Compiled::Shader(sides) = c.lower(surface)? else {
         return Err("expected surface shader".into());
     };
     Ok(Program {
+        patchy: is_patchy(&sides, &c.code),
         code: c.code,
-        surface,
+        sides,
         displacement,
         medium: None,
     })
@@ -214,7 +221,9 @@ struct Compiler<'a> {
     instances: Vec<Instance<'a>>,
     expanded: usize,
     slots: HashMap<NodeId, Slot>,
-    shaders: HashMap<NodeId, Surface>,
+    shaders: HashMap<NodeId, Vec<Side>>,
+    /// Usual values that several inputs of surfaces share.
+    shared: HashMap<[u32; 4], Slot>,
     closures: HashMap<NodeId, Closure>,
     uniforms: HashMap<NodeId, Uniform<'a>>,
     outputs: HashMap<NodeId, definitions::Outputs<'a>>,
@@ -228,7 +237,7 @@ impl<'a> Compiler<'a> {
         let compiled = if let Some(shader) = self.shaders.get(&root.id()) {
             Compiled::Shader(shader.clone())
         } else if let Some(value) = self.closures.get(&root.id()) {
-            Compiled::Closure(*value)
+            Compiled::Closure(value.clone())
         } else if let Some(value) = self.uniforms.get(&root.id()) {
             Compiled::Uniform(*value)
         } else {
@@ -260,12 +269,12 @@ impl<'a> Compiler<'a> {
                     Compiled::Value(ports.displacement()?)
                 } else if ty(el)? == "surfaceshader" {
                     Compiled::Shader(match tag(el) {
-                        "standard_surface" | "surface_unlit" | "convert" => ports.surface()?,
+                        "standard_surface" | "surface_unlit" | "convert" => ports.surface()?.into(),
                         "mix" | "dot" => ports.compose()?,
                         "surface" => ports.generic_surface()?,
-                        "disney_principled" => ports.disney()?,
+                        "disney_principled" => ports.disney()?.into(),
                         "open_pbr_surface" | "gltf_pbr" | "UsdPreviewSurface" => {
-                            ports.additional_surface()?
+                            ports.additional_surface()?.into()
                         }
                         _ => return Err("unsupported surface shader".into()),
                     })
@@ -581,8 +590,24 @@ impl<'a, 'b> Ports<'a, 'b> {
         self.input(id, t, Op::Literal(value))
     }
 
+    fn shared(&mut self, v: Vec4) -> Result<Slot> {
+        let key = v.to_array().map(f32::to_bits);
+        if let Some(&slot) = self.c.shared.get(&key) {
+            return Ok(slot);
+        }
+        let slot = self.c.emit(Op::Literal(v))?;
+        self.c.shared.insert(key, slot);
+        Ok(slot)
+    }
+
     fn input(&mut self, id: &str, t: &str, default: Op) -> Result<Slot> {
         let Some(input) = self.inputs.remove(id) else {
+            // A value of a shader never becomes the result of a node, whose width can change.
+            if let Op::Literal(v) = default
+                && matches!(ty(self.node)?, "surfaceshader" | "BSDF")
+            {
+                return self.shared(v);
+            }
             return self.c.emit(default);
         };
         if ty(input)? != t {
@@ -718,36 +743,16 @@ impl<'a, 'b> Ports<'a, 'b> {
                     "float",
                     0.,
                     &[
-                        "diffuse_roughness",
-                        "specular_anisotropy",
-                        "specular_rotation",
                         "transmission_depth",
                         "transmission_scatter_anisotropy",
-                        "transmission_dispersion",
                         "transmission_extra_roughness",
-                        "subsurface",
                         "subsurface_anisotropy",
                         "coat_anisotropy",
                         "coat_rotation",
-                        "coat_affect_color",
-                        "coat_affect_roughness",
-                        "thin_film_thickness",
                     ],
                 ),
-                ("float", 1., &["subsurface_scale"]),
-                ("float", 0.3, &["sheen_roughness"]),
-                ("float", 1.5, &["coat_IOR", "thin_film_IOR"]),
+                ("float", 1.5, &["coat_IOR"]),
                 ("color3", 0., &["transmission_scatter"]),
-                (
-                    "color3",
-                    1.,
-                    &[
-                        "subsurface_color",
-                        "subsurface_radius",
-                        "sheen_color",
-                        "coat_color",
-                    ],
-                ),
                 ("boolean", 0., &["thin_walled"]),
             ]
         };
@@ -775,7 +780,7 @@ impl<'a, 'b> Ports<'a, 'b> {
         Ok(())
     }
 
-    fn shader_input(&mut self, id: &str) -> Result<Surface> {
+    fn shader_input(&mut self, id: &str) -> Result<Vec<Side>> {
         let input = self.inputs.remove(id).ok_or("missing shader connection")?;
         let (source, port) = self.c.source(input)?;
         if ty(input)? != "surfaceshader" || port.has_attribute("channels") {
@@ -788,7 +793,7 @@ impl<'a, 'b> Ports<'a, 'b> {
             .ok_or_else(|| "expected a connected surface".into())
     }
 
-    fn compose(&mut self) -> Result<Surface> {
+    fn compose(&mut self) -> Result<Vec<Side>> {
         let definition = format!("ND_{}_surfaceshader", tag(self.node));
         if self
             .node
@@ -802,11 +807,15 @@ impl<'a, 'b> Ports<'a, 'b> {
             self.text("note", "string", "")?;
             return self.shader_input("in");
         }
-        let fg = self.shader_input("fg")?;
-        let bg = self.shader_input("bg")?;
-        if !fg.unlit || !bg.unlit {
-            return Err("mix requires two unlit surfaces".into());
-        }
+        let front = self.shader_input("fg")?;
+        let back = self.shader_input("bg")?;
+        let plain = |sides: &[Side]| match sides {
+            [Side { parts, .. }] if parts[0].surface.unlit => Some(parts[0].surface.clone()),
+            _ => None,
+        };
+        let (Some(fg), Some(bg)) = (plain(&front), plain(&back)) else {
+            return self.mix_surfaces(back, front);
+        };
         // The unlit shader outputs premultiplied radiance. Mix it and
         // coverage together, then restore straight radiance for Hit.
         let mut associated = |s: &Surface| {
@@ -830,7 +839,7 @@ impl<'a, 'b> Ports<'a, 'b> {
             three(|a, b, t| a.lerp(b, t.x), "mix(a, b, c.x)"),
         ))?;
         Ok(Surface {
-            emission: self.c.emit(Op::Literal(Vec4::ONE))?,
+            emission: self.shared(Vec4::ONE)?,
             emission_color: self.c.emit(Op::Unary(
                 rgba,
                 one(
@@ -842,7 +851,39 @@ impl<'a, 'b> Ports<'a, 'b> {
             ))?,
             opacity: self.c.emit(Op::Swizzle(rgba, [3; 4]))?,
             ..bg
-        })
+        }
+        .into())
+    }
+
+    fn mix_surfaces(&mut self, back: Vec<Side>, front: Vec<Side>) -> Result<Vec<Side>> {
+        let amount = self.value("mix", "float", 0.)?;
+        let front_chance = self.c.emit(Op::Unary(
+            amount,
+            one(
+                |v| v.clamp(Vec4::ZERO, Vec4::ONE),
+                "clamp(a, vec4f(0.0), vec4f(1.0))",
+            ),
+        ))?;
+        let back_chance = self
+            .c
+            .emit(Op::Unary(front_chance, one(|v| 1. - v, "1.0 - a")))?;
+        let mut sides = Vec::with_capacity(back.len() + front.len());
+        for (chance, parts) in [(back_chance, back), (front_chance, front)] {
+            for side in parts {
+                let chance = match side.chance {
+                    Some(inner) => self.product(inner, chance)?,
+                    None => chance,
+                };
+                sides.push(Side {
+                    chance: Some(chance),
+                    ..side
+                });
+            }
+        }
+        if sides.len() > MOST_SURFACES {
+            return Err(format!("more than {MOST_SURFACES} mixed surfaces"));
+        }
+        Ok(sides)
     }
 
     fn surface(&mut self) -> Result<Surface> {
@@ -908,43 +949,179 @@ impl<'a, 'b> Ports<'a, 'b> {
         if unlit && !self.inputs.is_empty() {
             return Err("unsupported unlit input".into());
         }
-        Ok(Surface {
-            unlit,
-            base: self.value(
-                "base",
-                "float",
-                if unlit {
-                    0.
-                } else if old {
-                    0.8
-                } else {
-                    1.
-                },
-            )?,
-            color: self.value("base_color", "color3", if old { 1. } else { 0.8 })?,
-            metalness: self.value("metalness", "float", 0.)?,
-            specular: self.value("specular", "float", if unlit { 0. } else { 1. })?,
-            diffuse: None,
-            specular_f0: None,
+        if unlit {
+            let zero = self.constant(0.)?;
+            return Ok(Surface {
+                unlit,
+                base: zero,
+                color: zero,
+                specular: zero,
+                ior: self.constant(1.5)?,
+                metalness: zero,
+                roughness: zero,
+                transmission: zero,
+                transmission_color: zero,
+                specular_color: zero,
+                coat: zero,
+                coat_roughness: zero,
+                emission,
+                emission_color,
+                opacity,
+                ..Surface::default()
+            });
+        }
+        self.standard(old, emission, emission_color, opacity)
+    }
+
+    fn standard(
+        &mut self,
+        old: bool,
+        emission: Slot,
+        emission_color: Slot,
+        opacity: Slot,
+    ) -> Result<Surface> {
+        let normal = self.optional_normal("normal")?;
+        let coat = self.scalar("coat", 0.)?;
+        let coat_roughness = self.scalar("coat_roughness", 0.1)?;
+        let metalness = self.scalar("metalness", 0.)?;
+        let transmission = self.scalar("transmission", 0.)?;
+
+        // A coat can deepen the color and blur the highlight of what it covers.
+        let deepened = self.scalar("coat_affect_color", 0.)?;
+        let gamma = self.product(coat, deepened)?;
+        let deepen = |ports: &mut Self, color| {
+            if ports.is_nothing(coat) || ports.is_nothing(deepened) {
+                return Ok(color);
+            }
+            ports.c.emit(Op::Binary(
+                color,
+                gamma,
+                two(
+                    |c, g| c.max(Vec4::ZERO).powf(1. + g.x.clamp(0., 1.)),
+                    "pow(max(a, vec4f(0.0)), vec4f(1.0 + clamp(b.x, 0.0, 1.0)))",
+                ),
+            ))
+        };
+        let color = self.value("base_color", "color3", if old { 1. } else { 0.8 })?;
+        let base = self.scalar("base", if old { 0.8 } else { 1. })?;
+        let mut color = self.product(color, base)?;
+        let blurred = self.scalar("coat_affect_roughness", 0.)?;
+        let mut roughness = self.scalar("specular_roughness", 0.2)?;
+        if !self.is_nothing(coat) && !self.is_nothing(blurred) {
+            let amount = self.product(coat, blurred)?;
+            let amount = self.product(amount, coat_roughness)?;
+            roughness = self.c.emit(Op::Binary(
+                roughness,
+                amount,
+                two(|r, t| r.lerp(Vec4::ONE, t.x), "mix(a, vec4f(1.0), b.x)"),
+            ))?;
+        }
+
+        let share = self.scalar("subsurface", 0.)?;
+        let below_color = self.value("subsurface_color", "color3", 1.)?;
+        let below_color = deepen(self, below_color)?;
+        let radius = self.value("subsurface_radius", "color3", 1.)?;
+        let scale = self.scalar("subsurface_scale", 1.)?;
+        let below = self.spread(share, below_color, [radius, scale])?;
+        // Metal keeps the color of its own.
+        let bare = color;
+        color = deepen(self, color)?;
+        if below.is_some() {
+            color = self.c.emit(Op::Ternary(
+                color,
+                below_color,
+                share,
+                three(|a, b, t| a.lerp(b, t.x), "mix(a, b, c.x)"),
+            ))?;
+        }
+        if color != bare {
+            color = self.c.emit(Op::Ternary(
+                color,
+                bare,
+                metalness,
+                three(
+                    |a, b, t| a.lerp(b, t.x.clamp(0., 1.)),
+                    "mix(a, b, clamp(c.x, 0.0, 1.0))",
+                ),
+            ))?;
+        }
+
+        let fibers = self.scalar("sheen", 0.)?;
+        let fiber_color = self.value("sheen_color", "color3", 1.)?;
+        let fiber_roughness = self.scalar("sheen_roughness", 0.3)?;
+        let grained = self.scalar("diffuse_roughness", 0.)?;
+        let stretch = self.stretch(
+            ["specular_anisotropy", "tangent"],
+            Some(("specular_rotation", 360.)),
+            roughness,
+            normal,
+            standard_widths(),
+        )?;
+        let tint = self.coat_tint("coat_color", coat)?;
+        let mut surface = Surface {
+            base: self.constant(1.)?,
+            color,
+            metalness,
+            specular: self.scalar("specular", 1.)?,
+            diffuse: (!self.is_nothing(grained)).then_some(Diffuse {
+                model: Rough::Oren,
+                roughness: grained,
+                standalone: false,
+            }),
             specular_color: self.value("specular_color", "color3", 1.)?,
-            roughness: self.value("specular_roughness", "float", 0.2)?,
-            ior: self.value("specular_IOR", "float", 1.5)?,
-            transmission: self.value("transmission", "float", 0.)?,
+            roughness,
+            ior: self.scalar("specular_IOR", 1.5)?,
+            transmission,
             transmission_color: self.value("transmission_color", "color3", 1.)?,
-            coat: self.value("coat", "float", 0.)?,
-            coat_roughness: self.value("coat_roughness", "float", 0.1)?,
-            sheen: self.value("sheen", "float", 0.)?,
+            coat,
+            coat_roughness,
+            fuzz: self.fuzz(fibers, fiber_color, fiber_roughness, false),
             emission,
             emission_color,
             opacity,
-            occlusion: None,
-            normal: self
-                .inputs
-                .contains_key("normal")
-                .then(|| self.value("normal", "vector3", 0.))
-                .transpose()?,
-        })
+            normal,
+            stretch,
+            film: self.film(
+                None,
+                ("thin_film_thickness", 0., 1.),
+                ("thin_film_IOR", 1.5),
+            )?,
+            dispersion: self.dispersion("transmission_dispersion")?,
+            below,
+            ..Surface::default()
+        };
+        self.cover(&mut surface, tint)?;
+        Ok(surface)
     }
+
+    /// From an Abbe number, where zero stands for none.
+    fn dispersion(&mut self, id: &str) -> Result<Option<Slot>> {
+        let abbe = self.scalar(id, 0.)?;
+        if self.is_nothing(abbe) {
+            return Ok(None);
+        }
+        self.c
+            .emit(Op::Unary(
+                abbe,
+                one(
+                    |v| Vec4::splat(if v.x > 0. { 20. / v.x } else { 0. }),
+                    "vec4f(select(0.0, 20.0 / a.x, a.x > 0.0))",
+                ),
+            ))
+            .map(Some)
+    }
+}
+
+/// Both widths of a brushed highlight by `mx_roughness_anisotropy`.
+fn standard_widths() -> Twin<fn(Vec4, Vec4) -> Vec4> {
+    two(
+        |r, a| {
+            let width = (r.x * r.x).clamp(f32::EPSILON, 1.);
+            let aspect = (1. - a.x.clamp(0., 0.98)).sqrt();
+            pair(Vec2::new((width / aspect).min(1.), width * aspect))
+        },
+        "vec4f(standard_widths(a.x, b.x), 0.0, 0.0)",
+    )
 }
 
 fn encoding(el: Element<'_>, t: &str) -> Result<Encoding> {

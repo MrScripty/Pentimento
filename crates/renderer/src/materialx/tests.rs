@@ -36,6 +36,7 @@ pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) ->
         true,
         object.seconds,
         working_space,
+        Vec3::Z,
     )
 }
 
@@ -356,16 +357,17 @@ fn explicit_default_lobes_are_equivalent_to_omission() {
     let hit = sample(&MaterialX::parse(xml, None).unwrap(), 0.25);
     assert_eq!(hit.color, Vec3::splat(0.8));
     assert_eq!(hit.coat, 0.);
-    let changed = xml.replace("1, 1, 1", "0, 1, 1");
+    let changed = xml.replace(r#"value="1.5""#, r#"value="1.6""#);
     assert_eq!(
         MaterialX::parse(&changed, None).err().as_deref(),
-        Some("MaterialX: only the literal default is supported for coat_color")
+        Some("MaterialX: only the literal default is supported for coat_IOR")
     );
-    let linked=xml.replace("<standard_surface",r#"<constant name="tone" type="color3"><input name="value" type="color3" value="1,1,1"/></constant><standard_surface"#)
-        .replace(r#"value="1, 1, 1""#,r#"nodename="tone""#);
+    let linked=xml.replace("<standard_surface",r#"<constant name="tone" type="float"><input name="value" type="float" value="1.5"/></constant><standard_surface"#)
+        .replace(r#"value="1.5"/>
+            <input name="thin"#,"nodename=\"tone\"/>\n            <input name=\"thin");
     assert_eq!(
         MaterialX::parse(&linked, None).err().as_deref(),
-        Some("MaterialX: only the literal default is supported for coat_color")
+        Some("MaterialX: only the literal default is supported for coat_IOR")
     );
 }
 

@@ -118,6 +118,12 @@ pub(crate) fn energy_tables() -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// The coefficients of Schlick's approximation for the light that one highlight returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn energy_split(cosine: f32, roughness: f32) -> Vec2 {
+    split(roughness, Some(cosine))
+}
+
 fn split(roughness: f32, cosine: Option<f32>) -> Vec2 {
     interpolate(&REFLECTED, roughness, |r| {
         cosine.map_or(r.average, |v| interpolate(&r.split, v, |x| *x))
@@ -205,8 +211,19 @@ impl Hit {
     }
 
     pub(crate) fn guide_color(&self, view: Vec3) -> Vec3 {
+        let bare = self.bare_color(view) * self.share;
+        match &self.fuzz {
+            Some(fuzz) if !self.unlit => {
+                let nv = self.normal.dot(view).max(0.);
+                bare * fuzz.open(nv) + fuzz.guide(nv) * self.share
+            }
+            _ => bare,
+        }
+    }
+
+    fn bare_color(&self, view: Vec3) -> Vec3 {
         if self.unlit || self.diffuse_only() {
-            return self.color;
+            return self.color.lerp(self.sheet.1, self.sheet.0);
         }
         let v = self.budget(view);
         let body = self.color.lerp(self.sheet.1, self.sheet.0);

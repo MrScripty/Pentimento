@@ -17,6 +17,7 @@
 use super::{Geometry, Hit, Vec2, Vec3, Vec4};
 use crate::{
     ColorSpace,
+    bsdf::Rough,
     color::{SourceSpace, srgb_to_linear},
 };
 use image::DynamicImage;
@@ -157,10 +158,12 @@ impl MaterialX {
 
     pub(super) fn can_emit(&self) -> bool {
         let program = &self.0;
-        let weight = &program.code[program.surface.emission].op;
-        let color = &program.code[program.surface.emission_color].op;
-        !matches!(weight, Op::Literal(v) if v.x <= 0.)
-            && !matches!(color, Op::Literal(v) | Op::Color(v, _) if v.truncate() == Vec3::ZERO)
+        program.surfaces().any(|surface| {
+            let weight = &program.code[surface.emission].op;
+            let color = &program.code[surface.emission_color].op;
+            !matches!(weight, Op::Literal(v) if v.x <= 0.)
+                && !matches!(color, Op::Literal(v) | Op::Color(v, _) if v.truncate() == Vec3::ZERO)
+        })
     }
 
     pub(super) fn requires_uv(&self) -> bool {
@@ -179,6 +182,7 @@ impl MaterialX {
         entering: bool,
         seconds: f32,
         working_space: ColorSpace,
+        view: Vec3,
     ) -> Hit {
         let sample = Sample {
             object,
@@ -186,6 +190,7 @@ impl MaterialX {
             normal,
             seconds,
             working_space,
+            view,
         };
         if self.0.code.len() <= 64 {
             self.0.shade(&sample, entering, &mut [Vec4::ZERO; 64])
@@ -204,7 +209,9 @@ type Slot = usize;
 
 struct Program {
     code: Vec<Instruction>,
-    surface: Surface,
+    sides: Vec<Side>,
+    /// See [`Hit::patchy`].
+    patchy: bool,
     displacement: Option<Displacement>,
     medium: Option<graph::MediumGraph>,
 }
@@ -216,9 +223,52 @@ struct Displacement {
 
 #[derive(Clone, Copy)]
 struct Diffuse {
-    burley: bool,
+    model: Rough,
     roughness: Slot,
     standalone: bool,
+}
+
+/// Fibers on top: how many, their color, their roughness and one of the two models.
+#[derive(Clone, Copy)]
+struct Fuzz {
+    amount: Slot,
+    color: Slot,
+    roughness: Slot,
+    zeltner: bool,
+}
+
+/// Surfaces of which each place shows one with this chance, such as the two of a mixture.
+/// Without one, it is the only side.
+#[derive(Clone)]
+struct Side {
+    chance: Option<Slot>,
+    parts: Vec<Part>,
+}
+
+/// Whether a mixture has glass at some places.
+fn is_patchy(sides: &[Side], code: &[Instruction]) -> bool {
+    let mut parts = sides.iter().flat_map(|s| &s.parts);
+    parts.clone().count() > 1
+        && parts.any(|p| !matches!(code[p.surface.transmission].op, Op::Literal(v) if v.x <= 0.))
+}
+
+/// Each part adds its light times its weight. They share coverage and emission.
+#[derive(Clone)]
+struct Part {
+    surface: Surface,
+    weight: Option<Slot>,
+}
+
+impl From<Surface> for Vec<Side> {
+    fn from(surface: Surface) -> Self {
+        vec![Side {
+            chance: None,
+            parts: vec![Part {
+                surface,
+                weight: None,
+            }],
+        }]
+    }
 }
 
 #[derive(Clone, Default)]
@@ -237,12 +287,25 @@ struct Surface {
     transmission_color: Slot,
     coat: Slot,
     coat_roughness: Slot,
-    sheen: Slot,
+    fuzz: Option<Fuzz>,
     emission: Slot,
     emission_color: Slot,
     opacity: Slot,
     occlusion: Option<Slot>,
     normal: Option<Slot>,
+    /// Both widths of a stretched highlight, and the direction of the first in the world.
+    stretch: Option<[Slot; 2]>,
+    /// Thickness in nanometres, index and part of the surface that the film covers.
+    film: Option<[Slot; 3]>,
+    /// As in glTF: 20 divided by the Abbe number.
+    dispersion: Option<Slot>,
+    /// Part of the diffuse light that spreads below the surface, and how far each color goes
+    /// in metres, as the width of the profile in below.rs.
+    below: Option<[Slot; 2]>,
+    /// The color of light that passes, where the whole body is as thin as a leaf.
+    leaf: Option<Slot>,
+    /// Glass without its reflection.
+    clear: bool,
 }
 
 struct Sample<'a> {
@@ -251,6 +314,24 @@ struct Sample<'a> {
     normal: Vec3,
     seconds: f32,
     working_space: ColorSpace,
+    /// Towards the viewer.
+    view: Vec3,
+}
+
+impl Sample<'_> {
+    /// An even number that belongs to the place and the direction of view.
+    fn chance(&self) -> f32 {
+        let of = |v: Vec3, k: [u32; 3]| {
+            let bits = v.to_array().map(f32::to_bits);
+            bits[0].wrapping_mul(k[0]) ^ bits[1].wrapping_mul(k[1]) ^ bits[2].wrapping_mul(k[2])
+        };
+        let mut h = of(self.point.position, [0x8da6_b343, 0xd816_3841, 0xcb1a_b31f])
+            .wrapping_add(of(self.view, [0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d]));
+        for factor in [0x85eb_ca6b, 0xc2b2_ae35] {
+            h = (h ^ h >> 16).wrapping_mul(factor);
+        }
+        ((h ^ h >> 16) >> 8) as f32 * (-24f32).exp2()
+    }
 }
 
 struct Instruction {
@@ -374,6 +455,10 @@ enum Op {
         world: bool,
         bitangent: bool,
     },
+    /// Towards the viewer in the world.
+    View,
+    /// Along the first texture coordinate in the world, or level without any.
+    Grain,
     Time,
     Image(texture::Texture, Slot, Slot),
     Unary(Slot, Twin<fn(Vec4) -> Vec4>),
@@ -523,6 +608,12 @@ impl Op {
                     ColorSpace::Rec709,
                     working_space,
                 )
+            }
+            Self::View => sample?.view.extend(0.),
+            Self::Grain => {
+                let sample = sample?;
+                let along = sample.object.grain(sample.point.face, sample.normal, 0.);
+                along.extend(0.)
             }
             Self::Time => Vec4::splat(sample?.seconds),
             Self::Image(ref image, uv, default) => {
@@ -687,9 +778,60 @@ impl Program {
         Some(())
     }
 
+    fn surfaces(&self) -> impl Iterator<Item = &Surface> {
+        self.sides
+            .iter()
+            .flat_map(|s| s.parts.iter().map(|p| &p.surface))
+    }
+
+    /// The surface that stands for all of a mixture here, and what it counts for.
+    fn pick(&self, sample: &Sample, registers: &[Vec4]) -> (&Surface, Vec3) {
+        if let [Side { parts, .. }] = &self.sides[..]
+            && let [
+                Part {
+                    surface,
+                    weight: None,
+                },
+            ] = &parts[..]
+        {
+            return (surface, Vec3::ONE);
+        }
+        // What is left of the number after each choice is as even as before.
+        let mut left = sample.chance();
+        let mut choose = |odds: &mut dyn Iterator<Item = f32>, total: f32| {
+            left *= total;
+            let mut chosen = 0;
+            for (i, p) in odds.enumerate().filter(|(_, p)| *p > 0.) {
+                chosen = i;
+                if left < p {
+                    left /= p;
+                    break;
+                }
+                left -= p;
+            }
+            chosen
+        };
+        let chance = |s: &Side| s.chance.map_or(1., |i| registers[i].x.max(0.));
+        let side = &self.sides[choose(
+            &mut self.sides.iter().map(chance),
+            self.sides.iter().map(chance).sum(),
+        )];
+        let weight = |p: &Part| {
+            p.weight
+                .map_or(Vec3::ONE, |i| registers[i].truncate().max(Vec3::ZERO))
+        };
+        let odds = |p: &Part| weight(p).max_element();
+        let total: f32 = side.parts.iter().map(odds).sum();
+        let part = &side.parts[choose(&mut side.parts.iter().map(odds), total)];
+        (
+            &part.surface,
+            weight(part) * (total / odds(part).max(f32::MIN_POSITIVE)),
+        )
+    }
+
     fn shade(&self, sample: &Sample, entering: bool, registers: &mut [Vec4]) -> Hit {
         Self::evaluate(&self.code, sample, registers);
-        let s = &self.surface;
+        let (s, share) = self.pick(sample, registers);
         let factor = |i: Slot| registers[i].x.clamp(0., 1.);
         let color = |i: Slot| registers[i].truncate().clamp(Vec3::ZERO, Vec3::ONE);
         let ior = registers[s.ior].x.max(1.);
@@ -699,41 +841,79 @@ impl Program {
             .and_then(|i| registers[i].truncate().try_normalize())
             .filter(|n| n.dot(sample.normal) > 0.)
             .unwrap_or(sample.normal);
+        let opacity = color(s.opacity).dot(LUMINANCE).clamp(0., 1.);
+        let (stretch, roughness) = match s.stretch {
+            Some([widths, along]) => {
+                let (stretch, roughness) = crate::bsdf::Stretch::from_widths(
+                    registers[along].truncate(),
+                    xy(registers[widths]),
+                );
+                (Some(stretch), roughness)
+            }
+            None => (None, factor(s.roughness)),
+        };
+        let dielectric_f0 = s.specular_f0.map_or_else(
+            || color(s.specular_color) * (factor(s.specular) * f0),
+            color,
+        );
+        let metal_f0 = color(s.color) * factor(s.base);
+        let film = s.film.and_then(|[thickness, ior, share]| {
+            crate::bsdf::Film::new(
+                registers[thickness].x,
+                registers[ior].x.max(1.),
+                dielectric_f0,
+                metal_f0,
+                sample.working_space.from_rec709(),
+            )
+            .map(|film| film.covering(factor(share), [dielectric_f0, metal_f0]))
+        });
         Hit {
             object: sample.object.index,
-            sheet: (0., Vec3::ZERO),
-            below: None,
+            sheet: s.leaf.map_or((0., Vec3::ZERO), |i| (1., color(i))),
+            share,
+            clear: s.clear,
+            patchy: self.patchy,
+            below: s
+                .below
+                .filter(|_| opacity >= 1.)
+                .and_then(|[share, width]| {
+                    let share = factor(share) * (1. - factor(s.transmission));
+                    crate::below::Below::spread(share, registers[width].truncate())
+                }),
             offset_normal: Vec3::ZERO,
             light_cosine: 0.,
             unlit: s.unlit,
             position: sample.point.position,
             normal: if entering { normal } else { -normal },
             entering,
-            opacity: color(s.opacity).dot(LUMINANCE).clamp(0., 1.),
+            opacity,
             two_sided: true,
             occlusion: s.occlusion.map_or(1., factor),
             ior,
             diffuse_bsdf: s.diffuse.map(|d| crate::bsdf::Diffuse {
-                burley: d.burley,
+                model: d.model,
                 roughness: factor(d.roughness),
                 standalone: d.standalone,
             }),
-            dielectric_f0: s.specular_f0.map_or_else(
-                || color(s.specular_color) * (factor(s.specular) * f0),
-                color,
-            ),
+            dielectric_f0,
             glass: factor(s.transmission),
             transmission_color: color(s.transmission_color),
             coat: factor(s.coat),
             coat_roughness: factor(s.coat_roughness),
-            sheen: factor(s.sheen),
-            color: color(s.color) * factor(s.base),
+            sheen: 0.,
+            fuzz: s.fuzz.map(|f| crate::bsdf::Fuzz {
+                amount: factor(f.amount),
+                color: color(f.color),
+                roughness: factor(f.roughness),
+                zeltner: f.zeltner,
+            }),
+            color: metal_f0,
             emission: registers[s.emission_color].truncate() * registers[s.emission].x.max(0.),
             metallic: factor(s.metalness),
-            roughness: factor(s.roughness),
-            stretch: None,
-            film: None,
-            dispersion: 0.,
+            roughness,
+            stretch,
+            film,
+            dispersion: s.dispersion.map_or(0., |i| registers[i].x.max(0.)),
         }
     }
 }

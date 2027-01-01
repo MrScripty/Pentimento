@@ -117,6 +117,7 @@ impl Studio {
                 entering,
                 object.seconds,
                 self.working_space,
+                -dir,
             );
             if hit.normal.dot(dir) > 0. {
                 hit.normal = if entering { normal } else { -normal };
@@ -235,6 +236,10 @@ impl Studio {
             glass: glass.clamp(0., 1.),
             coat: coat.max(from.coat).clamp(0., 1.),
             sheen: sheen.clamp(0., 1.),
+            share: Vec3::ONE,
+            fuzz: None,
+            clear: false,
+            patchy: false,
             emission: if from.unlit {
                 color * self.lights.unit()
             } else {
@@ -320,6 +325,7 @@ impl Studio {
             } else {
                 Vec3::ONE
             };
+            let filter = filter * hit.share;
             amount *= Vec3::ONE.lerp(filter * hit.glass * (1. - hit.metallic), hit.opacity);
             if amount.max_element() < 1e-5 {
                 return Vec3::ZERO;

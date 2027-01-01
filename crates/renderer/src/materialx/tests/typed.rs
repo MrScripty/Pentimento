@@ -251,7 +251,12 @@ fn surface_dot_and_mix_composite_associated_unlit_colors_only() {
             r#"<standard_surface name="lit" type="surfaceshader"/><mix "#,
         )
         .replace(r#"nodename="red""#, r#"nodename="lit""#);
-    assert!(MaterialX::parse(&lit, Some("out")).is_err());
+    // A lit surface cannot be averaged with them, so each place shows one of the two.
+    let lit = MaterialX::parse(&lit, Some("out")).unwrap();
+    let count = (0..1000)
+        .filter(|i| sample(&lit, 0.3 + 1e-4 * *i as f32).unlit)
+        .count();
+    assert!((400..600).contains(&count), "{count}");
 }
 
 #[test]

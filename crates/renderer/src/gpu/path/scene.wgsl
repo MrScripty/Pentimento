@@ -351,6 +351,17 @@ struct Hit {
     tint: vec3f,
     diffuse: u32,
     diffuse_roughness: f32,
+    film_share: f32,
+    // What the chosen surface of a mixture counts for, and glass without its reflection.
+    share: vec3f,
+    clear: bool,
+    // Glass at some places and something else at others.
+    patchy: bool,
+    // Fibers on top of everything.
+    fuzz: f32,
+    fuzz_color: vec3f,
+    fuzz_roughness: f32,
+    fuzz_zeltner: bool,
 }
 
 // The interpolated normal of the object, or that of the face.
@@ -388,12 +399,13 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
 
     var hit: Hit;
     hit.found = true;
+    hit.share = vec3f(1.0);
     hit.object = tri.object;
     hit.position = contact.position;
     var normal = authored;
     let entering = dot(normal, direction) <= 0.0;
     if GRAPHS && object.graph != NONE {
-        graph_at(attributes[object.graph], contact.triangle, w, contact.position, &hit);
+        graph_at(attributes[object.graph], contact.triangle, w, contact.position, -direction, &hit);
         hit.entering = entering;
         if !entering { hit.normal = -hit.normal; }
         if dot(hit.normal, direction) > 0.0 { hit.normal = select(-authored, authored, entering); }
@@ -526,6 +538,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     hit.dispersion = look.shift.z;
     hit.film = look.fine.z;
     hit.film_ior = look.fine.w;
+    hit.film_share = 1.0;
     if hit.unlit {
         hit.emission = hit.color * view.unit;
     } else {

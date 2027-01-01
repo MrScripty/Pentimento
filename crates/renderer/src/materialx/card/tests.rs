@@ -74,6 +74,10 @@ transformpoint|transformvector|transformnormal ; vector3 ; in fromspace:string=w
 texcoord ; vector2 ;
 geomcolor ; color4 ;
 time ; float ;
+viewdirection ; vector3 ; space:string=world
+viewdirection ; vector3 ; space:string=object
+facingratio ; float ; normal:vector3
+facingratio ; float ; faceforward:boolean=false invert:boolean=true
 cellnoise2d ; float ; texcoord:vector2
 cellnoise3d ; float ; position:vector3
 noise2d ; float vector2 vector3 vector4 color3 ; texcoord:vector2 amplitude:float pivot:float
@@ -426,6 +430,7 @@ fn every_value_of_a_graph_is_the_same_on_the_card() {
                         normal: object.normal(&point).unwrap(),
                         seconds: object.seconds,
                         working_space: space,
+                        view: object.normal(&point).unwrap(),
                     };
                     let mut registers = vec![Vec4::ZERO; code.len()];
                     Program::evaluate(code, &sample, &mut registers);

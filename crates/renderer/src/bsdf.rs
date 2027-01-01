@@ -3,9 +3,11 @@
 //! one term of the BSDF, so its weight uses that term's own density.
 use super::{Hit, PI, Random, TAU, Vec2, Vec3};
 mod diffuse;
-pub(crate) use diffuse::Diffuse;
+pub(crate) use diffuse::{Diffuse, Rough};
 mod film;
 pub(crate) use film::{Film, hue, spread};
+mod fuzz;
+pub(crate) use fuzz::{Fuzz, fiber_share};
 mod ggx;
 mod stretched;
 use ggx::Ggx;
@@ -13,6 +15,8 @@ pub(crate) use ggx::Stretch;
 mod glass;
 pub(super) use glass::{Glass, NESTING};
 mod lobes;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use lobes::energy_split;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub(crate) use lobes::energy_tables;
 
@@ -109,7 +113,9 @@ impl Hit {
         if nv <= 0. || (!sheet && nl <= 0.) || opaque == 0. {
             return Vec3::ZERO;
         }
-        let color = self.matte_color(nv, nl.abs(), view.dot(incoming), sheet);
+        let color = self.matte_color(nv, nl.abs(), view.dot(incoming), sheet)
+            * self.share
+            * self.below_fuzz(nv);
         if self.diffuse_only() {
             return color / PI;
         }
@@ -127,7 +133,12 @@ impl Hit {
         let fibers = (self.color.sqrt() * self.sheen).min((Vec3::ONE - self.color).max(Vec3::ZERO));
         let color = self.color + fibers * amount;
         self.diffuse_bsdf
-            .map_or(color, |d| color * d.response(nv, nl, vl))
+            .map_or(color, |d| d.response(color, nv, nl, vl))
+    }
+
+    /// The light that fibers leave to what is below.
+    fn below_fuzz(&self, nv: f32) -> f32 {
+        self.fuzz.as_ref().map_or(1., |f| f.open(nv))
     }
 
     /// What a sample of surrounding light finds at the point that is seen, with its
@@ -160,6 +171,18 @@ impl Hit {
     }
 
     fn glossy(&self, view: Vec3, incoming: Vec3, minimum: f32) -> Vec3 {
+        let bare = self.highlights(view, incoming, minimum);
+        self.share
+            * match &self.fuzz {
+                None => bare,
+                Some(fuzz) => {
+                    bare * fuzz.open(self.normal.dot(view).max(0.))
+                        + fuzz.reflection(self.normal, view, incoming)
+                }
+            }
+    }
+
+    fn highlights(&self, view: Vec3, incoming: Vec3, minimum: f32) -> Vec3 {
         let nv = self.normal.dot(view);
         let nl = self.normal.dot(incoming);
         if self.diffuse_only() || nv <= 0. || nl <= 0. {
@@ -171,7 +194,7 @@ impl Hit {
         let vh = view.dot(half).clamp(0., 1.);
         let mut dielectric = self.reflected(false, vh);
         if self.glass > 0. {
-            dielectric = dielectric.lerp(self.glass_reflection(vh), self.glass);
+            dielectric = dielectric.lerp(self.mirror(vh), self.glass);
         }
         let specular = dielectric.lerp(self.reflected(true, vh), self.metallic);
         let highlight = |lobe: Ggx| lobe.reflection(half, view, incoming);
@@ -219,13 +242,24 @@ impl Hit {
     /// Marginal probability density of the reflection events in scatter_event.
     /// Refracted rays and transmission through leaves are on the other side.
     pub(super) fn reflection_pdf(&self, view: Vec3, incoming: Vec3) -> f32 {
+        let bare = self.bare_pdf(view, incoming);
+        match &self.fuzz {
+            Some(fuzz) if self.normal.dot(view) > 0. => {
+                let open = fuzz.open(self.normal.dot(view));
+                open * bare + (1. - open) * fuzz.density(self.normal, view, incoming)
+            }
+            _ => bare,
+        }
+    }
+
+    fn bare_pdf(&self, view: Vec3, incoming: Vec3) -> f32 {
         let nv = self.normal.dot(view);
         let nl = self.normal.dot(incoming);
         if nv <= 0. || nl <= 0. {
             return 0.;
         }
         if self.diffuse_only() {
-            return nl / PI;
+            return nl / PI * (1. - self.sheet.0);
         }
         let Some(half) = (view + incoming).try_normalize() else {
             return 0.;
@@ -237,7 +271,7 @@ impl Hit {
         let mut glossy = self.metallic * v.specular(true) + opaque * v.specular(false);
         if self.glass > 0. {
             let vh = view.dot(half).clamp(0., 1.);
-            let reflect = self.glass_reflection(vh).element_sum() / 3.;
+            let reflect = self.mirror(vh).element_sum() / 3.;
             glossy += (1. - self.metallic) * self.glass * reflect;
         }
         let base = diffuse * nl / PI + glossy * self.lobe(0.).density(half, view);
@@ -249,6 +283,14 @@ impl Hit {
         self.scatter_event(view, random).map(|(d, w, _, _)| (d, w))
     }
 
+    fn mirror(&self, cosine: f32) -> Vec3 {
+        if self.clear {
+            Vec3::ZERO
+        } else {
+            self.glass_reflection(cosine)
+        }
+    }
+
     /// Direction, BSDF times cosine divided by density, sharp interaction,
     /// and whether a diffuse bounce can move to a subsurface entry point.
     pub(super) fn scatter_event(
@@ -256,14 +298,29 @@ impl Hit {
         view: Vec3,
         random: &mut Random,
     ) -> Option<(Vec3, Vec3, bool, bool)> {
+        self.scatter_bare(view, random)
+            .map(|(dir, weight, sharp, body)| (dir, weight * self.share, sharp, body))
+    }
+
+    fn scatter_bare(&self, view: Vec3, random: &mut Random) -> Option<(Vec3, Vec3, bool, bool)> {
         let nv = self.normal.dot(view);
         if nv <= 0. {
             return None;
         }
+        // The chance of what is below is the part of the light that reaches it.
+        if let Some(fuzz) = &self.fuzz
+            && random.next() >= fuzz.open(nv)
+        {
+            let dir = fuzz.sample(self.normal, view, random);
+            let density = (1. - fuzz.open(nv)) * fuzz.density(self.normal, view, dir);
+            let light = fuzz.reflection(self.normal, view, dir) * self.normal.dot(dir);
+            return (density > 0.).then(|| (dir, light / density, false, false));
+        }
         if self.diffuse_only() {
-            let dir = random.cosine_hemisphere(self.normal);
-            let weight = self.matte_color(nv, self.normal.dot(dir), view.dot(dir), false);
-            return Some((dir, weight, false, true));
+            let sheet = self.sheet.0 > 0. && random.next() < self.sheet.0;
+            let dir = random.cosine_hemisphere(if sheet { -self.normal } else { self.normal });
+            let weight = self.matte_color(nv, self.normal.dot(dir).abs(), view.dot(dir), sheet);
+            return Some((dir, weight, false, !sheet));
         }
         let v = self.budget(view);
         let coat = 1. - v.pass;
@@ -313,7 +370,7 @@ impl Hit {
         let vh = view.dot(half).clamp(0., 1.);
         let weight = if glass {
             let reflection = self.glass_reflection(vh);
-            let probability = reflection.element_sum() / 3.;
+            let probability = self.mirror(vh).element_sum() / 3.;
             if random.next() >= probability {
                 let eta = self.eta();
                 let dir = (-view).refract(half, eta).try_normalize()?;

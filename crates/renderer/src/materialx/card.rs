@@ -91,8 +91,10 @@ impl MaterialX {
     pub(crate) fn solid(&self) -> bool {
         let program = &self.0;
         let of = |slot: Slot| &program.code[slot].op;
-        matches!(of(program.surface.opacity), Op::Literal(v) | Op::Color(v, _) if v.truncate().min_element() >= 1.)
-            && matches!(of(program.surface.transmission), Op::Literal(v) if v.x <= 0.)
+        program.surfaces().all(|s| {
+            matches!(of(s.opacity), Op::Literal(v) | Op::Color(v, _) if v.truncate().min_element() >= 1.)
+                && matches!(of(s.transmission), Op::Literal(v) if v.x <= 0.)
+        })
     }
 }
 
@@ -233,7 +235,71 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
             }
         }
         let steps = self.steps(number, code)?;
-        let s = &program.surface;
+        let mut out = self.sides(&program.sides)?;
+        if program.patchy {
+            out += "    (*hit).patchy = true;\n";
+        }
+        writeln!(
+            self.text,
+            "\nfn graph_{number}(p: Site, hit: ptr<function, Hit>) {{\n{steps}{out}}}"
+        )
+    }
+
+    /// The choice of one of all surfaces, as in `Program::pick`.
+    fn sides(&self, sides: &[Side]) -> Result<String, std::fmt::Error> {
+        if let [Side { parts, .. }] = sides
+            && let [
+                Part {
+                    surface,
+                    weight: None,
+                },
+            ] = &parts[..]
+        {
+            return self.surface(surface);
+        }
+        // Constants in variables, as naga 30 names parts of those in `let` twice when it fills in
+        // the overrides of a pipeline.
+        let mut out = String::from("    var left = chance_of(p);\n");
+        for (i, side) in sides.iter().enumerate() {
+            let chance = side
+                .chance
+                .map_or("1.0".into(), |c| format!("max(r{c}.x, 0.0)"));
+            writeln!(out, "    var c{i} = {chance};")?;
+        }
+        let branches = sides
+            .iter()
+            .enumerate()
+            .map(|(i, side)| {
+                let mut out = String::new();
+                for (k, part) in side.parts.iter().enumerate() {
+                    let weight = part
+                        .weight
+                        .map_or("vec3f(1.0)".into(), |w| format!("max(r{w}.xyz, vec3f(0.0))"));
+                    writeln!(out, "    var w{i}_{k} = {weight};")?;
+                    writeln!(out, "    var o{i}_{k} = max(w{i}_{k}.x, max(w{i}_{k}.y, w{i}_{k}.z));")?;
+                }
+                let branches = side
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(k, part)| {
+                        Ok(format!(
+                            "    (*hit).share = w{i}_{k} * (total{i} / max(o{i}_{k}, 1.1754944e-38));\n{}",
+                            self.surface(&part.surface)?
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, std::fmt::Error>>()?;
+                let names: Vec<_> = (0..side.parts.len()).map(|k| format!("o{i}_{k}")).collect();
+                write!(out, "    var total{i} = {};\n{}", names.join(" + "), choice(&names, &branches))?;
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>, std::fmt::Error>>()?;
+        let names: Vec<_> = (0..sides.len()).map(|i| format!("c{i}")).collect();
+        out += &choice(&names, &branches);
+        Ok(out)
+    }
+
+    fn surface(&self, s: &Surface) -> Result<String, std::fmt::Error> {
         let mut out = String::new();
         let mut set = |field: &str, value: String| {
             let _ = writeln!(out, "    (*hit).{field} = {value};");
@@ -260,13 +326,25 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
             },
         );
         set("glass", format!("factor_of(r{})", s.transmission));
+        if s.clear {
+            set("clear", "true".into());
+        }
+        if let Some(i) = s.leaf {
+            set("sheet", "1.0".into());
+            set("sheet_color", format!("color_of(r{i})"));
+        }
         set("tint", format!("color_of(r{})", s.transmission_color));
         set("coat", format!("factor_of(r{})", s.coat));
         set(
             "coat_roughness",
             format!("factor_of(r{})", s.coat_roughness),
         );
-        set("sheen", format!("factor_of(r{})", s.sheen));
+        if let Some(f) = s.fuzz {
+            set("fuzz", format!("factor_of(r{})", f.amount));
+            set("fuzz_color", format!("color_of(r{})", f.color));
+            set("fuzz_roughness", format!("factor_of(r{})", f.roughness));
+            set("fuzz_zeltner", f.zeltner.to_string());
+        }
         set(
             "color",
             format!("color_of(r{}) * factor_of(r{})", s.color, s.base),
@@ -276,15 +354,47 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
             format!("r{}.xyz * max(r{}.x, 0.0)", s.emission_color, s.emission),
         );
         set("metallic", format!("factor_of(r{})", s.metalness));
-        set("roughness", format!("factor_of(r{})", s.roughness));
+        match s.stretch {
+            None => set("roughness", format!("factor_of(r{})", s.roughness)),
+            Some([widths, along]) => {
+                set(
+                    "widths",
+                    format!("clamp(r{widths}.xy, vec2f(0.001), vec2f(1.0))"),
+                );
+                set("along", format!("r{along}.xyz"));
+                set(
+                    "roughness",
+                    "min(sqrt(sqrt((*hit).widths.x * (*hit).widths.y)), 1.0)".into(),
+                );
+            }
+        }
+        if let Some([thickness, ior, share]) = s.film {
+            set("film", format!("max(r{thickness}.x, 0.0)"));
+            set("film_ior", format!("max(r{ior}.x, 1.0)"));
+            set("film_share", format!("factor_of(r{share})"));
+        }
+        if let Some(i) = s.dispersion {
+            set("dispersion", format!("max(r{i}.x, 0.0)"));
+        }
+        if let Some([share, width]) = s.below {
+            set("width", format!("max(r{width}.xyz, vec3f(1e-7))"));
+            set("below_glow", "1.0".into());
+            set(
+                "below",
+                format!(
+                    "select(0.0, factor_of(r{share}) * (1.0 - factor_of(r{})), (*hit).opacity >= 1.0 && any(r{width}.xyz > vec3f(1e-7)))",
+                    s.transmission
+                ),
+            );
+        }
         if let Some(d) = s.diffuse {
-            let kind = match (d.burley, d.standalone) {
-                (false, false) => "OREN",
-                (false, true) => "OREN | ONLY_DIFFUSE",
-                (true, false) => "BURLEY",
-                (true, true) => "BURLEY | ONLY_DIFFUSE",
+            let model = match d.model {
+                Rough::Oren => "OREN",
+                Rough::Burley => "BURLEY",
+                Rough::Even => "EVEN",
             };
-            set("diffuse", kind.into());
+            let alone = if d.standalone { " | ONLY_DIFFUSE" } else { "" };
+            set("diffuse", format!("{model}{alone}"));
             set("diffuse_roughness", format!("factor_of(r{})", d.roughness));
         }
         set(
@@ -292,10 +402,7 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
             s.normal
                 .map_or("p.normal".into(), |i| format!("graph_normal(p, r{i}.xyz)")),
         );
-        writeln!(
-            self.text,
-            "\nfn graph_{number}(p: Site, hit: ptr<function, Hit>) {{\n{steps}{out}}}"
-        )
+        Ok(out)
     }
 
     /// The registers of a part of the code.
@@ -393,6 +500,8 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
                 format!("{} * (r{v} + {})", matrix(*m), literal(*axis))
             }
             Op::VertexColor => "p.color".into(),
+            Op::View => "vec4f(p.view, 0.0)".into(),
+            Op::Grain => "vec4f(grain_of(p), 0.0)".into(),
             Op::Time => "vec4f(seconds_of(p))".into(),
             Op::Image(_, uv, default) => format!("{call}(r{uv}.xy, r{default})"),
             Op::Hex(hex) => {
@@ -635,3 +744,29 @@ fn {name}(p: Site, scale: f32) -> vec4f {{
 
 #[cfg(test)]
 mod tests;
+
+/// Runs one of the branches by its odds and leaves an even number for the next choice.
+fn choice(odds: &[String], branches: &[String]) -> String {
+    if let [only] = branches {
+        return only.clone();
+    }
+    let mut out = format!("    left *= {};\n", odds.join(" + "));
+    // The last one that can be chosen also takes what rounding leaves over.
+    out += "    var chosen = 0u;\n    {\n";
+    for (i, odds) in odds.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "    if {odds} > 0.0 && left >= 0.0 {{ chosen = {i}u; if left < {odds} {{ left = -1.0 - left / {odds}; }} else {{ left -= {odds}; }} }}"
+        );
+    }
+    out += "    }\n    left = select(0.0, -1.0 - left, left < 0.0);\n    switch chosen {\n";
+    for (i, branch) in branches.iter().enumerate() {
+        let case = if i + 1 == branches.len() {
+            "default".into()
+        } else {
+            format!("case {i}u")
+        };
+        let _ = writeln!(out, "    {case}: {{\n{branch}    }}");
+    }
+    out + "    }\n"
+}

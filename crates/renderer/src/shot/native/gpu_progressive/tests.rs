@@ -519,8 +519,14 @@ fn compare_graphs(
     });
     let mut renderer = Renderer::with_space(scene, lights, ColorSpace::AcesCg).unwrap();
     renderer.set_materials(graphs.collect()).unwrap();
+    let started = std::time::Instant::now();
     let slow = renderer.render(&job(RenderDevice::Cpu, 512), |_, _| true);
+    let there = started.elapsed();
     let fast = gpu(&mut renderer, &job(RenderDevice::Gpu, 2048));
+    eprintln!(
+        "{label}: {there:.1?} here, {:.1?} there",
+        started.elapsed() - there
+    );
     agree(label, &fast, &slow.unwrap().unwrap());
 }
 
@@ -592,6 +598,114 @@ fn graphs_agree_in_pictures() {
     // The floor keeps its material.
     let second = [(2, HOLES), (3, GLOW), (4, TILES)];
     compare_graphs("holes and glow", scene, lamps(), &second);
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn layered_and_mixed_graphs_agree_in_pictures() {
+    const BRUSHED: &str = r#"
+        <standard_surface name="s" type="surfaceshader">
+          <input name="base_color" type="color3" value="0.9,0.7,0.4"/>
+          <input name="metalness" type="float" value="0.8"/>
+          <input name="specular_roughness" type="float" value="0.5"/>
+          <input name="specular_anisotropy" type="float" value="0.8"/>
+          <input name="specular_rotation" type="float" value="0.1"/>
+          <input name="thin_film_thickness" type="float" value="420"/></standard_surface>"#;
+    const VELVET: &str = r#"
+        <open_pbr_surface name="s" type="surfaceshader">
+          <input name="base_color" type="color3" value="0.5,0.05,0.1"/>
+          <input name="base_diffuse_roughness" type="float" value="0.8"/>
+          <input name="fuzz_weight" type="float" value="0.9"/>
+          <input name="fuzz_color" type="color3" value="0.9,0.6,0.7"/>
+          <input name="thin_film_weight" type="float" value="0.5"/>
+          <input name="coat_weight" type="float" value="0.5"/>
+          <input name="coat_color" type="color3" value="0.5,0.9,0.7"/>
+          <input name="coat_roughness" type="float" value="0.3"/></open_pbr_surface>"#;
+    const WAX: &str = r#"
+        <standard_surface name="s" type="surfaceshader">
+          <input name="subsurface" type="float" value="0.9"/>
+          <input name="subsurface_color" type="color3" value="0.9,0.6,0.4"/>
+          <input name="subsurface_radius" type="color3" value="1,0.4,0.2"/>
+          <input name="subsurface_scale" type="float" value="0.2"/>
+          <input name="sheen" type="float" value="0.5"/>
+          <input name="sheen_roughness" type="float" value="0.4"/></standard_surface>"#;
+    const PRISM: &str = r#"
+        <standard_surface name="s" type="surfaceshader">
+          <input name="transmission" type="float" value="1"/>
+          <input name="specular_roughness" type="float" value="0.15"/>
+          <input name="transmission_dispersion" type="float" value="15"/></standard_surface>"#;
+    // Lacquer of its own relief on metal and clay, all apart.
+    const LAYERS: &str = r#"
+        <fractal3d name="n" type="float"><input name="amplitude" type="float" value="0.5"/></fractal3d>
+        <bump name="relief" type="vector3"><input name="height" type="float" nodename="n"/>
+          <input name="scale" type="float" value="0.3"/></bump>
+        <facingratio name="facing" type="float"/>
+        <conductor_bsdf name="metal" type="BSDF"><input name="roughness" type="vector2" value="0.1,0.3"/>
+          <input name="normal" type="vector3" nodename="relief"/></conductor_bsdf>
+        <burley_diffuse_bsdf name="clay" type="BSDF"><input name="color" type="color3" value="0.1,0.5,0.7"/>
+          <input name="roughness" type="float" value="0.6"/></burley_diffuse_bsdf>
+        <mix name="both" type="BSDF"><input name="fg" type="BSDF" nodename="metal"/>
+          <input name="bg" type="BSDF" nodename="clay"/><input name="mix" type="float" nodename="facing"/></mix>
+        <dielectric_bsdf name="lacquer" type="BSDF"><input name="weight" type="float" value="0.9"/>
+          <input name="tint" type="color3" value="1,0.8,0.6"/>
+          <input name="roughness" type="vector2" value="0.05,0.05"/></dielectric_bsdf>
+        <layer name="l" type="BSDF"><input name="top" type="BSDF" nodename="lacquer"/>
+          <input name="base" type="BSDF" nodename="both"/></layer>
+        <sheen_bsdf name="dust" type="BSDF"><input name="weight" type="float" value="0.5"/></sheen_bsdf>
+        <layer name="all" type="BSDF"><input name="top" type="BSDF" nodename="dust"/>
+          <input name="base" type="BSDF" nodename="l"/></layer>
+        <uniform_edf name="e" type="EDF"><input name="color" type="color3" value="0.1,0,0.1"/></uniform_edf>
+        <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="all"/>
+          <input name="edf" type="EDF" nodename="e"/></surface>"#;
+    const THIN: &str = r#"
+        <translucent_bsdf name="leaf" type="BSDF"><input name="color" type="color3" value="0.3,0.8,0.1"/></translucent_bsdf>
+        <dielectric_bsdf name="pass" type="BSDF"><input name="scatter_mode" type="string" value="T"/>
+          <input name="tint" type="color3" value="0.9,0.9,0.5"/></dielectric_bsdf>
+        <subsurface_bsdf name="flesh" type="BSDF"><input name="color" type="color3" value="0.7,0.4,0.3"/>
+          <input name="radius" type="color3" value="0.2,0.1,0.05"/></subsurface_bsdf>
+        <mix name="a" type="BSDF"><input name="fg" type="BSDF" nodename="leaf"/>
+          <input name="bg" type="BSDF" nodename="pass"/><input name="mix" type="float" value="0.4"/></mix>
+        <mix name="b" type="BSDF"><input name="fg" type="BSDF" nodename="flesh"/>
+          <input name="bg" type="BSDF" nodename="a"/><input name="mix" type="float" value="0.5"/></mix>
+        <surface name="s" type="surfaceshader"><input name="bsdf" type="BSDF" nodename="b"/></surface>"#;
+    const WHOLE: &str = r#"
+        <checkerboard name="c" type="color3"><input name="uvtiling" type="vector2" value="6,6"/></checkerboard>
+        <extract name="m" type="float"><input name="in" type="color3" nodename="c"/></extract>
+        <multiply name="t" type="float"><input name="in1" type="float" nodename="m"/>
+          <input name="in2" type="float" value="0.7"/></multiply>
+        <gltf_pbr name="x" type="surfaceshader"><input name="base_color" type="color3" value="0.8,0.5,0.2"/>
+          <input name="roughness" type="float" value="0.3"/></gltf_pbr>
+        <disney_principled name="y" type="surfaceshader"><input name="baseColor" type="color3" value="0.2,0.3,0.8"/>
+          <input name="anisotropic" type="float" value="0.6"/><input name="sheen" type="float" value="0.6"/></disney_principled>
+        <surface_unlit name="z" type="surfaceshader"><input name="emission_color" type="color3" value="0.3,0.3,0.1"/>
+          <input name="opacity" type="float" value="0.6"/></surface_unlit>
+        <mix name="w" type="surfaceshader"><input name="fg" type="surfaceshader" nodename="x"/>
+          <input name="bg" type="surfaceshader" nodename="y"/><input name="mix" type="float" nodename="t"/></mix>
+        <mix name="s" type="surfaceshader"><input name="fg" type="surfaceshader" nodename="z"/>
+          <input name="bg" type="surfaceshader" nodename="w"/><input name="mix" type="float" value="0.3"/></mix>"#;
+    let scene = row(vec![plain([0.5; 3]); 4]);
+    let first = [(1, BRUSHED), (2, VELVET), (3, WAX), (4, PRISM)];
+    compare_graphs("surface models in daylight", scene.clone(), day(), &first);
+    compare_graphs("surface models and lamps", scene.clone(), lamps(), &first);
+    let second = [(1, LAYERS), (2, THIN), (3, WHOLE)];
+    let named = second.map(|(id, text)| (id, text.replace(r#"name="s""#, r#"name="all_of_it""#)));
+    let named: Vec<_> = named
+        .iter()
+        .map(|(id, text)| {
+            (
+                *id,
+                format!(
+                    r#"{text}<surfacematerial name="outside" type="material"><input name="surfaceshader" type="surfaceshader" nodename="all_of_it"/></surfacematerial>"#
+                ),
+            )
+        })
+        .collect();
+    let second: Vec<_> = named
+        .iter()
+        .map(|(id, text)| (*id, text.as_str()))
+        .collect();
+    compare_graphs("mixtures in daylight", scene.clone(), day(), &second);
+    compare_graphs("mixtures and lamps", scene, lamps(), &second);
 }
 
 #[test]
