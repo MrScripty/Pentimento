@@ -3,7 +3,7 @@ name = "pentimento-renderer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Headless CPU and hybrid GPU path tracing with MaterialX and scene-linear output"
+description = "Headless CPU and GPU path tracing with MaterialX and scene-linear output"
 
 [features]
 default = ["gpu"]

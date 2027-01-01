@@ -615,7 +615,7 @@ seed 1, `denoise` on and an opaque background. All editors offer both renderers:
 on its [Render page](https://github.com/MrScripty/Pentimento/blob/main/docs/render-page.md), the others under **Present**. The agent commands `render`, `render_project` and
 `render_animation` always use the CPU path tracer. The [camera example](../tests/agent/rendering.py)
 exercises fresh-process rendering, depth of field, exposure, alpha and EXR.
-For hybrid GPU tracing, MaterialX overrides and additional EXR passes, save
+For GPU tracing, MaterialX overrides and additional EXR passes, save
 the project and use the [native render command](https://github.com/MrScripty/Pentimento/blob/main/docs/renderer.md).
 For repeated shots use `pentimento-render PROJECT --serve` or load an
 inline mesh with `pentimento-render-agent`. The separate [render protocol](https://github.com/MrScripty/Pentimento/blob/main/docs/render-agent.md)

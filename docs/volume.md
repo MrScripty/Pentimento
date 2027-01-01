@@ -53,7 +53,7 @@ The renderer integrates these terms analytically in front-to-back order along ca
 
 Single scattering samples one location per intersected scattering volume on each path segment. At that location the integrator samples each analytic light and one Henyey–Greenstein direction for the environment, visible emitters and medium glow. Small emissive meshes and sharp environment highlights may require more samples. The model omits repeated scattering in the medium and illumination of the medium through indirect surface paths. This can make dense bright clouds too dark. Heterogeneous density fields, VDB grids and time-varying medium coefficients are unsupported. A custom global lighting haze is composited separately from bounded media.
 
-The CPU and hybrid GPU share this integration code. The hybrid renderer uses CPU visibility when a GPU ray encounters a volume boundary first. Fully GPU-resident modes reject MaterialX assignments.
+The GPU integrates fog in the same way with a part of its shader that only scenes with fog receive.
 
 ## Output and baking
 
@@ -65,7 +65,7 @@ UV bakes include attenuation and visible emission at zero bounces. Enable at lea
 
 ## Checks
 
-The integration suite checks a mirrored slab from both sides and from inside, the forward beam solution for three anisotropies, source mixing, bake transmission and invalid bindings. The ignored test compares a small CPU frame with the hybrid GPU on a machine with an adapter.
+The integration suite checks a mirrored slab from both sides and from inside, the forward beam solution for three anisotropies, source mixing, bake transmission and invalid bindings. Two ignored tests compare the GPU with the CPU on a machine with an adapter.
 
 ```sh
 cargo +1.99.1 test --locked --offline --profile ci -j 4 -p pentimento-renderer --test volume
