@@ -1,21 +1,25 @@
 use pentimento_ipc::{
     AddObjectRequest, AddPaintCanvasRequest, AmbientOcclusionSettings, AnimationEdit,
-    AnimationTarget, AppSettings, BevyToUi, BlendMode, BrushPreview, ColorSampleSource,
-    DiffusionRequest, EditMode, ExtrudeAlong, FileChoice, FileUse, GizmoCommand, GizmoMode,
-    Interpolation, KeyboardEvent, LayerInfo, LightKind, LightPattern, LightPatternKind,
-    LightSettings, LightingSettings, LookCommand, LookState, Medium, MediumKind, MeshEditCommand,
-    MeshEditTool, MeshSelectionMode, ModelAction, ModelCommand, ModelOperation, ModelingCommand,
-    ModelingState, Modifiers, ObjectCommand, ObjectMaterial, PaintBrushPresetInfo,
-    PaintBrushSettings, PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget,
-    PaintTargetState, PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings,
-    PaintedHeightView, PictureRequest, PrimitiveType, ProjectCommand, SceneInfo, SceneLightInfo,
-    SceneObject, SceneObjectCommand, SculptAlpha, SculptBrushSettings, SculptCommand, SculptDetail,
-    SculptFalloff, SculptFlowCommand, SculptFlowSettings, SculptGuideInfo, SculptLevelChange,
-    SculptLevels, SculptMeshInfo, SculptOperation, SculptPreviewCommand, SculptPreviewInfo,
-    SculptPreviewStage, SculptRebuild, SculptShading, SculptTool, SelectedMaterial,
-    SurfaceMaskSettings, SurfaceState, Surroundings, TimelineAction, TimelineBone, TimelineClip,
-    TimelineShape, TimelineState, TimelineTrack, Transform3D, Turntable, UiToBevy,
-    UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo, ViewSettings,
+    AnimationTarget, AppSettings, BakeCoordinates, BakeRequest, BevyToUi, BlendMode, BrushPreview,
+    ColorSampleSource, Comparison, DiffusionRequest, EditMode, ExtrudeAlong, FileChoice, FileUse,
+    GizmoCommand, GizmoMode, Interpolation, KeyboardEvent, LayerInfo, LightGain, LightKind,
+    LightMix, LightPattern, LightPatternKind, LightSettings, LightingSettings, LookCommand,
+    LookState, Medium, MediumKind, MeshEditCommand, MeshEditTool, MeshSelectionMode, MixedLight,
+    MixerState, ModelAction, ModelCommand, ModelOperation, ModelingCommand, ModelingState,
+    Modifiers, ObjectCommand, ObjectMaterial, PaintBrushPresetInfo, PaintBrushSettings,
+    PaintCommand, PaintDynamics, PaintFilter, PaintOperation, PaintTarget, PaintTargetState,
+    PaintTool, PaintedHeightCommand, PaintedHeightInfo, PaintedHeightSettings, PaintedHeightView,
+    PictureRequest, PrimitiveType, ProjectCommand, QueuedJob, QueuedKind, QueuedPhase,
+    RenderPageCommand, RenderPageState, RenderQueueCommand, RenderQueueState, RenderTool,
+    SavedCamera, SceneInfo, SceneLightInfo, SceneObject, SceneObjectCommand, SculptAlpha,
+    SculptBrushSettings, SculptCommand, SculptDetail, SculptFalloff, SculptFlowCommand,
+    SculptFlowSettings, SculptGuideInfo, SculptLevelChange, SculptLevels, SculptMeshInfo,
+    SculptOperation, SculptPreviewCommand, SculptPreviewInfo, SculptPreviewStage, SculptRebuild,
+    SculptShading, SculptTool, SelectedMaterial, SnapshotInfo, Solo, SurfaceMaskSettings,
+    SurfaceState, Surroundings, TimelineAction, TimelineBone, TimelineClip, TimelineShape,
+    TimelineState, TimelineTrack, TraceDevice, TracePass, TracedView, Transform3D, Turntable,
+    UiToBevy, UvLayerBlendMode, UvLayerCommand, UvLayerInfo, UvLayerState, UvReceiverInfo,
+    ViewSettings,
 };
 use serde::Serialize;
 
@@ -41,6 +45,13 @@ fn material() -> ObjectMaterial {
     }
 }
 
+fn traced_view() -> TracedView {
+    TracedView {
+        region: Some([0.25, 0.25, 0.5, 0.75]),
+        ..Default::default()
+    }
+}
+
 /// Skin on the whole object.
 fn surface_graph() -> serde_json::Value {
     serde_json::json!({
@@ -51,6 +62,35 @@ fn surface_graph() -> serde_json::Value {
         "links": [{ "from": 2, "output": "surface", "to": 1, "input": "surface" }],
     })
 }
+fn solo() -> Solo {
+    Solo {
+        lights: vec![1],
+        surroundings: false,
+    }
+}
+fn light_mix() -> LightMix {
+    let mut mix = LightMix::default();
+    mix.set_light(
+        1,
+        LightGain {
+            strength: 2.0,
+            temperature: Some(3200.0),
+            ..Default::default()
+        },
+    );
+    mix.set_group(
+        "Warm",
+        LightGain {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+    mix
+}
+const COMPARISON: Comparison = Comparison {
+    snapshot: 2,
+    divider: 0.5,
+};
 fn look_state() -> LookState {
     LookState {
         lights: vec![SceneLightInfo {
@@ -62,6 +102,7 @@ fn look_state() -> LookState {
                     LightPatternKind::Caustics,
                     LightKind::Spot,
                 )),
+                group: Some("Rims".into()),
                 ..LightSettings::new(LightKind::Spot)
             },
             picture: Some("leaves.png".into()),
@@ -95,6 +136,18 @@ fn look_state() -> LookState {
         busy: false,
         light_patterns: true,
         medium: Some(Medium::new(MediumKind::ClearWater)),
+        cameras: vec![SavedCamera {
+            id: 3,
+            name: "Close".into(),
+            target: [0.0, 1.0, 0.0],
+            yaw: 0.5,
+            pitch: 0.2,
+            distance: 4.0,
+            field_of_view: 30.0,
+            depth_of_field: true,
+            focus: None,
+            aperture: 2.8,
+        }],
     }
 }
 
@@ -190,6 +243,53 @@ fn main() {
             BevyToUi::EditModeChanged {
                 mode: EditMode::Paint,
             },
+            BevyToUi::RenderQueueChanged(RenderQueueState {
+                paused: false,
+                jobs: vec![
+                    QueuedJob {
+                        id: 3,
+                        kind: QueuedKind::Picture,
+                        name: "chair.png".into(),
+                        phase: QueuedPhase::Running {
+                            share: 0.5,
+                            seconds: 8.0,
+                            left: Some(8.0),
+                        },
+                        message: None,
+                    },
+                    QueuedJob {
+                        id: 4,
+                        kind: QueuedKind::LightMap,
+                        name: "light.exr".into(),
+                        phase: QueuedPhase::Failed,
+                        message: Some("There is no room".into()),
+                    },
+                ],
+            }),
+            BevyToUi::RenderPageChanged(Box::new(RenderPageState {
+                view: traced_view(),
+                devices: vec![TraceDevice::Cpu, TraceDevice::Gpu],
+                solo: Some(solo()),
+                snapshots: vec![SnapshotInfo {
+                    id: 2,
+                    name: "Snapshot 2".into(),
+                    size: [1280, 720],
+                    samples: 64,
+                }],
+                comparison: Some(COMPARISON),
+                mixer: Some(MixerState {
+                    captured: 1.0,
+                    ready: true,
+                    lights: vec![MixedLight {
+                        id: 1,
+                        name: "Key".into(),
+                        group: Some("Warm".into()),
+                    }],
+                    mix: light_mix(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
             BevyToUi::MeshEditModeChanged {
                 active: true,
                 selection_mode: MeshSelectionMode::Face,
@@ -747,6 +847,57 @@ fn main() {
                 },
             }),
             UiToBevy::CancelSequence,
+            UiToBevy::RenderQueue(RenderQueueCommand::GetState),
+            UiToBevy::RenderQueue(RenderQueueCommand::AddBake(BakeRequest {
+                path: "/tmp/light.exr".into(),
+                size: 1024,
+                samples: 128,
+                padding: 4,
+                coordinates: BakeCoordinates::Shared,
+                directional: true,
+                openness: Some(1.0),
+                replace: false,
+            })),
+            UiToBevy::RenderQueue(RenderQueueCommand::Pause(true)),
+            UiToBevy::RenderQueue(RenderQueueCommand::Remove { id: 3 }),
+            UiToBevy::RenderQueue(RenderQueueCommand::Clear),
+            UiToBevy::RenderPage(RenderPageCommand::GetState),
+            UiToBevy::RenderPage(RenderPageCommand::SetView(traced_view())),
+            UiToBevy::RenderPage(RenderPageCommand::SetView(TracedView {
+                pass: Some(TracePass::Indirect),
+                ..traced_view()
+            })),
+            UiToBevy::RenderPage(RenderPageCommand::SetTool(RenderTool::Region)),
+            UiToBevy::RenderPage(RenderPageCommand::Restart),
+            UiToBevy::RenderPage(RenderPageCommand::SetSolo(Some(solo()))),
+            UiToBevy::RenderPage(RenderPageCommand::TakeSnapshot),
+            UiToBevy::RenderPage(RenderPageCommand::RenameSnapshot {
+                id: 2,
+                name: "Warm".into(),
+            }),
+            UiToBevy::RenderPage(RenderPageCommand::RemoveSnapshot { id: 2 }),
+            UiToBevy::RenderPage(RenderPageCommand::RestoreSnapshot { id: 2 }),
+            UiToBevy::RenderPage(RenderPageCommand::Compare(Some(COMPARISON))),
+            UiToBevy::RenderPage(RenderPageCommand::CaptureLights { samples: 64 }),
+            UiToBevy::RenderPage(RenderPageCommand::SetMix(light_mix())),
+            UiToBevy::RenderPage(RenderPageCommand::ApplyMix),
+            UiToBevy::RenderPage(RenderPageCommand::CloseMixer),
+            UiToBevy::LookCommand(LookCommand::SwitchLights {
+                ids: vec![1, 2],
+                enabled: false,
+            }),
+            UiToBevy::LookCommand(LookCommand::GroupLights {
+                ids: vec![1, 2],
+                group: Some("Rims".into()),
+            }),
+            UiToBevy::LookCommand(LookCommand::SaveCamera),
+            UiToBevy::LookCommand(LookCommand::UseCamera { id: 3 }),
+            UiToBevy::LookCommand(LookCommand::UpdateCamera { id: 3 }),
+            UiToBevy::LookCommand(LookCommand::RenameCamera {
+                id: 3,
+                name: "Close".into(),
+            }),
+            UiToBevy::LookCommand(LookCommand::RemoveCamera { id: 3 }),
             UiToBevy::LookCommand(LookCommand::GetState),
             UiToBevy::LookCommand(LookCommand::AddLight {
                 kind: LightKind::Area,

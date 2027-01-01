@@ -58,7 +58,7 @@ fn locate(world: &mut World) -> Option<NormalIndicatorHit> {
             .is_some_and(|p| p.active)
         || world
             .get_resource::<crate::EditModeState>()
-            .is_some_and(|m| m.mode != pentimento_ipc::EditMode::None)
+            .is_some_and(|m| !m.mode.on_objects())
         || world
             .get_resource::<crate::FrontendInputBlockState>()
             .is_some_and(|b| b.blocks_pointer())

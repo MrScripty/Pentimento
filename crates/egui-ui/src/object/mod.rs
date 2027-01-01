@@ -1,20 +1,19 @@
-//! What object mode shows at the right: the selected material and painted
-//! height, lights and the view.
+//! What object mode shows at the right: the objects, and the material, painted height or
+//! light of what is selected. The Render page has the rest of the look.
 use crate::{
     asks::Asks,
     egui::Ui,
     height,
     state::{EguiUiRuntime, EguiUiSnapshot},
-    widgets::{Section, hint},
 };
 use pentimento_ipc::Turntable;
 
 mod browser;
-mod camera;
-mod lights;
-mod material;
-mod medium;
-mod surroundings;
+pub(crate) mod camera;
+pub(crate) mod lights;
+pub(crate) mod material;
+pub(crate) mod medium;
+pub(crate) mod surroundings;
 mod timeline;
 
 /// What was chosen in this mode but has nothing to change yet.
@@ -22,6 +21,7 @@ pub(crate) struct Object {
     pub(crate) browser: browser::Browser,
     /// The light whose name is being typed.
     renaming: Option<u32>,
+    renaming_group: Option<String>,
     /// How the turntable will turn once it is on.
     turntable: Turntable,
     /// The renderer was asked which nodes there are.
@@ -33,6 +33,7 @@ impl Default for Object {
         Self {
             browser: Default::default(),
             renaming: None,
+            renaming_group: None,
             turntable: Turntable {
                 lights: false,
                 seconds: 20.0,
@@ -65,13 +66,10 @@ pub(crate) fn show(
     if let Some(dialog) = runtime.object.timeline.show(ui, state, animate, asks) {
         runtime.file_dialog = Some(dialog);
     }
-    let Some(look) = &state.look else {
-        Section::new("Surroundings").show(ui, |ui| hint(ui, "Waiting for the renderer."));
-        return;
-    };
-    lights::show(ui, state, look, runtime, asks);
-    surroundings::show(ui, state, look, runtime, asks);
-    medium::show(ui, look, asks);
-    camera::show(ui, look, asks);
-    camera::present(ui, state, look, runtime, asks);
+    // All of the lighting is on the Render page.
+    if let Some(look) = &state.look
+        && look.lights.iter().any(|light| light.selected)
+    {
+        lights::show(ui, state, look, runtime, asks);
+    }
 }

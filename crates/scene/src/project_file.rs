@@ -16,6 +16,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use web_time::{Duration, Instant};
 
 /// Neither text nor any other project file starts like this, and a transfer that
 /// converts line ends damages it.
@@ -77,6 +78,21 @@ impl FileIdentity {
                 return Ok(Self { length, hash });
             }
         }
+    }
+}
+
+/// Lock a file that no other editor holds. A program that this one is just starting has
+/// copies of all open files for a moment, and with them locks that were already given up.
+pub(crate) fn lock_soon(file: &File) -> Result<(), std::fs::TryLockError> {
+    const PATIENCE: Duration = Duration::from_millis(250);
+    let begun = Instant::now();
+    loop {
+        let result = file.try_lock();
+        let held = matches!(result, Err(std::fs::TryLockError::WouldBlock));
+        if !held || cfg!(target_arch = "wasm32") || begun.elapsed() > PATIENCE {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -645,8 +661,7 @@ pub(crate) fn replace(
         .truncate(false)
         .open(lock_path)
         .map_err(|e| format!("Cannot lock project save: {e}"))?;
-    lock.try_lock()
-        .map_err(|e| format!("Project is being saved elsewhere: {e}"))?;
+    lock_soon(&lock).map_err(|e| format!("Project is being saved elsewhere: {e}"))?;
     let changed = || {
         "Project changed outside this editor or destination already exists. Open it again or save to a new path.".to_string()
     };

@@ -22,6 +22,7 @@ pub struct EguiUiRuntime {
     pub(crate) brush_names: BrushNames,
     pub(crate) pictures: Pictures,
     pub(crate) object: Object,
+    pub(crate) render: crate::render::Page,
     pub(crate) height: Height,
     pub(crate) paint: Paint,
     pub(crate) sculpt: Sculpt,

@@ -15,4 +15,4 @@ pub use shot::OfflineRender;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::RenderOptions;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use shot::Snapshot;
+pub(crate) use shot::{Lighting, Snapshot, live_camera};

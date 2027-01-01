@@ -3,7 +3,6 @@
 use super::{ImportPlacement, Material, Model};
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
-use pentimento_ipc::EditMode;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
@@ -107,7 +106,7 @@ pub(super) fn add_among(
         .map(|image| image.map(|image| images.add(image)))
         .collect();
     // In the other modes the tools stay with the object they are used on.
-    let select = crate::edit_mode::current(world) == EditMode::None;
+    let select = crate::edit_mode::current(world).on_objects();
     #[cfg(feature = "selection")]
     let _previous = select.then(|| crate::selection::take(world));
     let count = model.objects.len();

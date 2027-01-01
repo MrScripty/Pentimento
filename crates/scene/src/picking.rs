@@ -245,7 +245,7 @@ pub(crate) struct ObjectPicker<'w, 's> {
 }
 
 impl ObjectPicker<'_, '_> {
-    fn hits(&mut self, ray: Ray3d, camera_layers: Option<&RenderLayers>) -> Vec<Pick> {
+    pub(crate) fn hits(&mut self, ray: Ray3d, camera_layers: Option<&RenderLayers>) -> Vec<Pick> {
         let Self {
             pickables,
             layers,

@@ -253,6 +253,12 @@ fn apply_mode_request(world: &mut World) {
     match wanted {
         EditMode::None => {}
         EditMode::Paint => set_paint_active(world, true),
+        EditMode::Render => {
+            #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+            set_page(world, EditMode::Render);
+            #[cfg(not(all(feature = "atmosphere", not(target_arch = "wasm32"))))]
+            reject(world, "This build has no Render page.");
+        }
         EditMode::Sculpt | EditMode::MeshEdit => {
             if let Err(message) = enter_mesh_mode(world, wanted) {
                 reject(world, &message);
@@ -291,9 +297,20 @@ fn set_paint_active(world: &mut World, active: bool) {
     }
 }
 
+/// Enter or leave a page that opens no session of its own.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+fn set_page(world: &mut World, mode: EditMode) {
+    world.resource_mut::<EditModeState>().mode = mode;
+    if let Some(mut outbound) = world.get_resource_mut::<crate::OutboundUiMessages>() {
+        outbound.send(pentimento_ipc::BevyToUi::EditModeChanged { mode });
+    }
+}
+
 fn leave(world: &mut World, mode: EditMode) {
     match mode {
         EditMode::Paint => set_paint_active(world, false),
+        #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+        EditMode::Render => set_page(world, EditMode::None),
         #[cfg(feature = "sculpting")]
         EditMode::Sculpt => {
             world.write_message(crate::SculptEvent::Exit);

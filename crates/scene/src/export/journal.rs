@@ -2,7 +2,7 @@
 //! A journal only fingerprints names the caller already supplied. Neither a
 //! damaged journal nor a staged link can select another destination.
 use super::{Output, identity};
-use crate::project_file::{FileIdentity, open_regular, publish_new, sync_directory};
+use crate::project_file::{FileIdentity, lock_soon, open_regular, publish_new, sync_directory};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -87,8 +87,7 @@ impl Journal {
                 .open(&path)
                 .map_err(io)?
         };
-        lease
-            .try_lock()
+        lock_soon(&lease)
             .map_err(|_| format!("Another export to {} is running.", model.display()))?;
         let mut journal = Self {
             folder,

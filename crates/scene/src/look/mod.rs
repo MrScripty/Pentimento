@@ -5,7 +5,10 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod area_shadows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod arrangement;
 mod bounce;
+mod cameras;
 mod commands;
 mod copies;
 mod document;
@@ -32,6 +35,7 @@ mod surroundings;
 mod tests;
 mod turntable;
 mod view;
+pub(crate) mod watch;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use {medium::Numbers as MediumNumbers, surroundings::WHITE, view::exact_colors};
@@ -78,6 +82,13 @@ pub(crate) use history::{redo, undo};
 #[cfg(feature = "sculpting")]
 pub(crate) use keys::object_key;
 pub(crate) use lights::{SceneLight, pick as pick_light};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use lights::{color as light_color, validate as validate_light};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn validate_look(look: &SceneLook) -> Result<(), String> {
+    commands::validate_surroundings(&look.surroundings)?;
+    commands::validate_view(&look.view)
+}
 #[cfg(all(test, feature = "mesh_painting", feature = "selection"))]
 pub(crate) use scattering::ScatteringPlugin;
 
@@ -137,6 +148,7 @@ pub(crate) struct SceneLook {
     /// The next click sets the distance that is in focus.
     pub picking_focus: bool,
     pub turntable: Option<Turntable>,
+    pub cameras: Vec<pentimento_ipc::SavedCamera>,
 }
 
 /// Everything that one step of undo can change at once.
@@ -148,6 +160,7 @@ pub(crate) struct LookSettings {
     render: pentimento_ipc::RenderProfile,
     bounce: pentimento_ipc::BounceSettings,
     medium: Option<Medium>,
+    cameras: Vec<pentimento_ipc::SavedCamera>,
     sky: LightingSettings,
     shading: AmbientOcclusionSettings,
 }
@@ -164,6 +177,7 @@ impl LookSettings {
             render: look.render,
             bounce: look.bounce,
             medium: look.medium.clone(),
+            cameras: look.cameras.clone(),
             sky: sky.map(|s| s.settings.clone()).unwrap_or_default(),
             shading: shading.map(|s| s.settings.clone()).unwrap_or_default(),
         }
@@ -177,6 +191,7 @@ impl LookSettings {
         look.render = self.render;
         look.bounce = self.bounce;
         look.medium = self.medium;
+        look.cameras = self.cameras;
         if let Some(mut sky) = world.get_resource_mut::<crate::SceneLighting>()
             && sky.settings != self.sky
         {

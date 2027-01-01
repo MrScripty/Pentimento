@@ -44,6 +44,12 @@ pub use commands::{
     UvLayerState, UvReceiverInfo,
 };
 pub use commands::{
+    BakeCoordinates, BakeRequest, Comparison, LightBalance, LightGain, LightMix, MixedLight,
+    MixerState, QueuedJob, QueuedKind, QueuedPhase, RenderPageCommand, RenderPageState,
+    RenderQueueCommand, RenderQueueState, RenderTool, SavedCamera, SnapshotInfo, Solo, TraceDevice,
+    TracePass, TracePhase, TraceProgress, TracedView,
+};
+pub use commands::{
     BounceChange, BounceSettings, BounceStatus, LightKind, LightPattern, LightPatternKind,
     LightSettings, LookCommand, LookState, Medium, MediumKind, ObjectMaterial, PictureRequest,
     RenderProfile, Renderer, SceneLightInfo, SceneObjectCommand, SelectedMaterial, SurfaceState,

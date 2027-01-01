@@ -118,7 +118,17 @@ mod tests {
             .iter()
             .map(|t| t.icon())
             .chain(PaintTool::STRIP.iter().map(|t| t.icon()))
-            .chain([Mark::Eye, Mark::Graph, Mark::Reset, Mark::Grip].map(Mark::path));
+            .chain(
+                [
+                    Mark::Eye,
+                    Mark::Graph,
+                    Mark::Reset,
+                    Mark::Grip,
+                    Mark::Solo,
+                    Mark::Camera,
+                ]
+                .map(Mark::path),
+            );
         for icon in icons {
             let segments = parse(icon);
             let drawn = icon.matches(['L', 'C', 'Z']).count();

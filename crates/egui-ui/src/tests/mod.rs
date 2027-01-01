@@ -19,6 +19,7 @@ mod object;
 mod objects;
 mod paint;
 mod pictures;
+mod render;
 mod sculpt;
 mod shell;
 mod timeline;

@@ -1,7 +1,7 @@
 //! Lights that the user places, moves and changes like objects.
 
 use super::light_pattern::{self, Slide};
-use super::{SceneLook, object_mode};
+use super::{SceneLook, commands::LONGEST_NAME, object_mode};
 use crate::{GizmoState, MainCamera, Selected};
 use bevy::light::RectLight;
 use bevy::prelude::*;
@@ -48,7 +48,7 @@ impl Plugin for LightsPlugin {
     }
 }
 
-pub(super) fn validate(light: &LightSettings) -> Result<(), String> {
+pub(crate) fn validate(light: &LightSettings) -> Result<(), String> {
     let unit = |v: &f32| (0.0..=1.0).contains(v);
     let valid = light.color.iter().all(unit)
         && unit(&light.blend)
@@ -59,7 +59,8 @@ pub(super) fn validate(light: &LightSettings) -> Result<(), String> {
         && (0.0..=10.0).contains(&light.radius)
         && (1.0..=160.0).contains(&light.cone)
         && light.size.iter().all(|v| (0.01..=100.0).contains(v));
-    valid
+    let grouped = |name: &String| !name.trim().is_empty() && name.len() <= LONGEST_NAME;
+    (valid && light.group.as_ref().is_none_or(grouped))
         .then_some(())
         .ok_or("These light values are not possible.".to_owned())?;
     light_pattern::validate(light)
@@ -74,7 +75,7 @@ pub(super) fn name(kind: LightKind) -> &'static str {
     }
 }
 
-pub(super) fn color(light: &LightSettings) -> Color {
+pub(crate) fn color(light: &LightSettings) -> Color {
     let [r, g, b] = light.color;
     let own = LinearRgba::from(Srgba::rgb(r, g, b));
     let glow = light

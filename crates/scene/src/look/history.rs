@@ -29,7 +29,9 @@ pub(crate) enum Change {
     Moved(Vec<(Entity, Transform)>),
     #[cfg(feature = "mesh_editing")]
     Renamed(Entity, Option<Name>),
-    Light(Entity, SceneLight, Name),
+    Lights(Vec<(Entity, SceneLight, Name)>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Arrangement(Box<super::arrangement::Arrangement>),
     Material(Entity, Box<OwnMaterial>),
     Timeline(Box<crate::animation::timeline::Change>),
     Shown(Vec<(Entity, Visibility)>),
@@ -319,13 +321,20 @@ fn exchange(world: &mut World, change: &mut Change) -> bool {
                 }
             }
         }
-        Change::Light(entity, light, name) => {
-            if let Some(mut now) = world.get_mut::<SceneLight>(*entity) {
-                std::mem::swap(&mut *now, light);
+        Change::Lights(lights) => {
+            for (entity, light, name) in lights {
+                if let Some(mut now) = world.get_mut::<SceneLight>(*entity) {
+                    std::mem::swap(&mut *now, light);
+                }
+                if let Some(mut now) = world.get_mut::<Name>(*entity) {
+                    std::mem::swap(&mut *now, name);
+                }
             }
-            if let Some(mut now) = world.get_mut::<Name>(*entity) {
-                std::mem::swap(&mut *now, name);
-            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Change::Arrangement(former) => {
+            let now = super::arrangement::Arrangement::of(world);
+            std::mem::replace(&mut **former, now).restore(world);
         }
         Change::Timeline(change) => {
             if let Err(message) = change.exchange(world) {

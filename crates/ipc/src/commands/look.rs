@@ -39,6 +39,9 @@ pub struct LightSettings {
     /// What a spot or directional light shines through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<LightPattern>,
+    /// Name of the group that it is switched and mixed with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl LightSettings {
@@ -58,6 +61,7 @@ impl LightSettings {
             size: [1.0, 1.0],
             shadows: true,
             pattern: None,
+            group: None,
         }
     }
 }
@@ -343,6 +347,16 @@ pub enum LookCommand {
         id: u32,
         name: String,
     },
+    /// Switch several lights at once, as the groups do.
+    SwitchLights {
+        ids: Vec<u32>,
+        enabled: bool,
+    },
+    /// Put lights into a group, or take them out of theirs.
+    GroupLights {
+        ids: Vec<u32>,
+        group: Option<String>,
+    },
     /// Select one light alone.
     SelectLight {
         id: u32,
@@ -395,6 +409,43 @@ pub enum LookCommand {
     SetMedium(Option<Medium>),
     /// Fill the scene with water or air, with the settings it starts from.
     StartMedium(MediumKind),
+    /// Keep the present view under a name of its own.
+    SaveCamera,
+    /// Look through a saved camera.
+    UseCamera {
+        id: u32,
+    },
+    /// Give a saved camera the present view.
+    UpdateCamera {
+        id: u32,
+    },
+    RenameCamera {
+        id: u32,
+        name: String,
+    },
+    RemoveCamera {
+        id: u32,
+    },
+}
+
+/// A view that the project keeps: where the camera is and what its lens does.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedCamera {
+    pub id: u32,
+    pub name: String,
+    /// The point that the camera turns around.
+    pub target: [f32; 3],
+    /// Radians around and above that point.
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub field_of_view: f32,
+    pub depth_of_field: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<f32>,
+    pub aperture: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -460,4 +511,6 @@ pub struct LookState {
     pub light_patterns: bool,
     /// Water or air between the camera and the objects.
     pub medium: Option<Medium>,
+    #[serde(default)]
+    pub cameras: Vec<SavedCamera>,
 }

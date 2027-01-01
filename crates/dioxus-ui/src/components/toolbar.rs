@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 use pentimento_frontend_core::editor::{MODES, Menu};
-use pentimento_ipc::{ProjectCommand, UiToBevy};
+use pentimento_ipc::{EditMode, ProjectCommand, UiToBevy};
 
 use crate::bridge::DioxusBridge;
 use crate::components::ChoiceButton;
@@ -298,7 +298,8 @@ pub fn Toolbar(props: ToolbarProps) -> Element {
 
             div { class: "toolbar-center",
                 div { class: "tool-group",
-                    for (mode, label, title) in MODES {
+                    // This editor has no Render page yet.
+                    for (mode, label, title) in MODES.into_iter().filter(|m| m.0 != EditMode::Render) {
                         {
                             let bridge = props.bridge.clone();
                             rsx! {

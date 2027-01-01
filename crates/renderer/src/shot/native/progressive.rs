@@ -272,9 +272,31 @@ impl<'a> Progressive<'a> {
     /// Unfiltered beauty in the requested output space without auxiliary
     /// passes. Unsampled pixels remain transparent black.
     pub fn preview(&self) -> Result<Frame, String> {
+        self.so_far(false)
+    }
+
+    /// As [Self::preview], but filtered like the finished picture if
+    /// settings.denoise is on. The statistics of the job stay as they are.
+    pub fn cleaned_preview(&self) -> Result<Frame, String> {
+        self.so_far(self.state.film.cleaner.is_some())
+    }
+
+    /// One pass of the picture so far for the screen. Pixels without a sample are
+    /// transparent.
+    pub fn pass_rgba8(&self, pass: Pass) -> Result<Vec<u8>, String> {
+        let state = &self.state;
+        if state.job.output_space != ColorSpace::Rec709 {
+            return Err("The screen requires Rec.709 output".into());
+        }
+        let passes = state.pixels.par_iter();
+        let passes = passes.map(|p| (p.samples > 0).then(|| p.passes(false)));
+        Ok(passes::rgba8(&state.film, passes, self.output(), pass))
+    }
+
+    fn so_far(&self, clean: bool) -> Result<Frame, String> {
         let state = &self.state;
         let mut settings = state.job.settings.clone();
-        settings.denoise = false;
+        settings.denoise = clean;
         settings.samples = if state.progress.complete {
             state.progress.target
         } else {
@@ -283,14 +305,27 @@ impl<'a> Progressive<'a> {
         let spp = settings.samples as f32;
         let mut film = Film::new(settings, state.job.view, state.job.output_space)?;
         let transform = self.output();
+        // The filter works in the space of the light and converts at its end.
+        let direct = transform.filter(|_| !clean);
         for (dst, pixel) in film.pixels.iter_mut().zip(&state.pixels) {
             let value = pixel.scaled_sum(spp);
-            *dst = transform.map_or(value, |m| (m * value.truncate()).extend(value.w));
-            if !dst.is_finite() {
-                return Err("Color conversion overflowed the preview".into());
-            }
+            *dst = direct.map_or(value, |m| (m * value.truncate()).extend(value.w));
         }
         film.first = film.pixels.len();
+        if let (Some(cleaner), Some(from)) = (&mut film.cleaner, &state.film.cleaner) {
+            cleaner.output = transform;
+            let sources = from.saved_guides().iter().zip(&state.pixels);
+            for (guide, (source, pixel)) in cleaner.guides().iter_mut().zip(sources) {
+                *guide = *source;
+                if pixel.samples > 0 {
+                    guide.scale(spp / pixel.samples as f32);
+                }
+            }
+            film.clean(usize::MAX);
+        }
+        if film.pixels.iter().any(|p| !p.is_finite()) {
+            return Err("Color conversion overflowed the preview".into());
+        }
         Ok(Frame {
             report: self.report(),
             film,

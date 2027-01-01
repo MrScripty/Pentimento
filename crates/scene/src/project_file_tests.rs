@@ -467,3 +467,20 @@ fn small_memory_budgets_reduce_parallelism_without_changing_the_format() {
         3.min(BATCH)
     );
 }
+
+#[test]
+fn a_lock_that_is_about_to_be_given_up_is_waited_for() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("lock");
+    let held = File::create(&path).unwrap();
+    held.lock().unwrap();
+    let other = File::open(&path).unwrap();
+    assert!(matches!(
+        lock_soon(&other),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let waits = std::thread::spawn(move || lock_soon(&other).is_ok());
+    std::thread::sleep(Duration::from_millis(20));
+    held.unlock().unwrap();
+    assert!(waits.join().unwrap());
+}

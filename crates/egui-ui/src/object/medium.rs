@@ -7,7 +7,7 @@ use crate::{
 use pentimento_frontend_core::{look::MEDIUMS, numbers::Range};
 use pentimento_ipc::{LookCommand, LookState, Medium};
 
-pub(super) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
+pub(crate) fn show(ui: &mut Ui, look: &LookState, asks: &mut Asks) {
     Section::new("Water and haze").show(ui, |ui| {
         let now = look.medium.as_ref();
         let kinds = MEDIUMS

@@ -1574,6 +1574,8 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
     ));
     world.insert_resource(crate::PaintMode::default());
     world.insert_resource(crate::EditModeState::default());
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    crate::render_page::forget(world);
     world.insert_resource(crate::ActiveCanvasPlane::default());
     world.insert_resource(crate::GizmoState::default());
     if let Some(mut p) = world.get_resource_mut::<crate::FrontendScenePointerInput>() {
@@ -2055,6 +2057,15 @@ pub(crate) fn render_sequence(world: &mut World, request: &pentimento_ipc::Seque
             Err("Animation export needs the native path tracer".into()),
         );
     }
+}
+
+/// The frames of an animation as work for the render queue.
+#[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+pub(crate) fn queued_sequence(
+    world: &mut World,
+    request: &pentimento_ipc::SequenceRequest,
+) -> Result<crate::render_queue::Work, String> {
+    sequence::queued(world, request)
 }
 
 pub(crate) fn cancel_sequence(world: &World) {

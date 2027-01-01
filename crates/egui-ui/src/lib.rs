@@ -21,6 +21,7 @@ mod notices;
 mod object;
 mod paint;
 mod pictures;
+mod render;
 mod sculpt;
 mod state;
 #[cfg(test)]

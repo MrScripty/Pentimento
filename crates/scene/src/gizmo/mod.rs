@@ -80,7 +80,7 @@ impl Plugin for GizmoPlugin {
     }
 }
 
-/// Keep the gizmo and its keys to object mode.
+/// Keep the gizmo and its keys to the pages where whole objects are moved.
 ///
 /// Elsewhere the handles would cover the surface under the brush, and a stroke on
 /// a handle or a press of G, R or S would transform the whole object.
@@ -88,10 +88,17 @@ impl Plugin for GizmoPlugin {
 fn sync_gizmo_visibility_with_edit_mode(
     edit_mode: Res<EditModeState>,
     paint_mode: Option<Res<crate::PaintMode>>,
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))] page: Option<
+        Res<crate::render_page::RenderPage>,
+    >,
     mut gizmo_state: ResMut<GizmoState>,
 ) {
+    #[cfg(all(feature = "atmosphere", not(target_arch = "wasm32")))]
+    let dragging = edit_mode.mode == EditMode::Render && page.is_some_and(|p| p.takes_drags());
+    #[cfg(not(all(feature = "atmosphere", not(target_arch = "wasm32"))))]
+    let dragging = false;
     let object_mode =
-        edit_mode.mode == EditMode::None && !paint_mode.is_some_and(|paint| paint.active);
+        edit_mode.mode.on_objects() && !dragging && !paint_mode.is_some_and(|paint| paint.active);
     if gizmo_state.always_visible == object_mode {
         return;
     }

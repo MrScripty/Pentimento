@@ -51,6 +51,7 @@ struct Camera {
     count: u32,
     samples: u32,
     filter_enabled: u32,
+    corner: vec2f,
 }
 
 @group(0) @binding(2) var<storage, read> pigments: array<Pigment>;
@@ -120,7 +121,7 @@ fn disk(sample: vec2f) -> vec2f {
 
 fn launch(pixel: vec2u, state: ptr<function, u32>) -> Ray {
     let jitter = pair(state);
-    let p = (vec2f(pixel) + jitter - 0.5 * vec2f(camera.size)) * camera.scale;
+    let p = (vec2f(pixel) + jitter + camera.corner) * camera.scale;
     let toward = camera.forward + camera.right * p.x - camera.up * p.y;
     if camera.aperture == 0.0 {
         return Ray(camera.eye, 0u, normalize(toward), FAR);

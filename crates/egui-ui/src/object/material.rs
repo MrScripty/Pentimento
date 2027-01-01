@@ -12,7 +12,7 @@ use pentimento_frontend_core::{
 };
 use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial};
 
-pub(super) fn show(
+pub(crate) fn show(
     ui: &mut Ui,
     state: &EguiUiSnapshot,
     look: &LookState,

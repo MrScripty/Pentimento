@@ -36,6 +36,7 @@ pub struct OutlineCamera;
 
 use crate::camera::MainCamera;
 use crate::selection::Selected;
+pub(crate) use edge_detection::EdgeDetectionLabel;
 use edge_detection::EdgeDetectionPlugin;
 use id_material::entity_to_color;
 

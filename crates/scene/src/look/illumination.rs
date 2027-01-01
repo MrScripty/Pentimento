@@ -162,6 +162,8 @@ pub(crate) struct Setup {
     placed: Vec<(SceneLight, Transform)>,
     look: SceneLook,
     sky: LightingSettings,
+    /// Without the light of the surroundings.
+    dark: bool,
 }
 
 impl Setup {
@@ -183,7 +185,21 @@ impl Setup {
                 .get_resource::<crate::SceneLighting>()
                 .map(|s| s.settings.clone())
                 .unwrap_or_default(),
+            dark: false,
         }
+    }
+
+    /// The lights in the order in which the tracer numbers them. The sun of the sky
+    /// follows them.
+    pub(crate) fn lights(&self) -> impl Iterator<Item = &SceneLight> {
+        self.placed.iter().map(|(light, _)| light)
+    }
+
+    /// Leave out all lights but some.
+    pub(crate) fn only(&mut self, solo: &pentimento_ipc::Solo) {
+        self.placed
+            .retain(|(light, _)| solo.lights.contains(&light.id));
+        self.dark = !solo.surroundings;
     }
 
     /// Time-average moving patterns for diffuse transport. The caustic
@@ -203,7 +219,12 @@ impl Setup {
     }
 
     pub(crate) fn prepare(self, seconds: f32, photometric: bool) -> Illumination {
-        let Self { placed, look, sky } = self;
+        let Self {
+            placed,
+            look,
+            sky,
+            dark,
+        } = self;
         let mut fields = Fields::default();
         let mut sources = Vec::new();
         for (light, place) in placed {
@@ -214,12 +235,13 @@ impl Setup {
         // Studio panoramas use a white point near one. Use the viewport's
         // illuminance scale for shots exposed in EV100.
         let unit = if photometric { surroundings::WHITE } else { 1. };
+        let brightness = if dark { 0. } else { of.brightness * unit };
         let around = if let Some(sky) = studio::studio(of.kind) {
             SurroundingLight::Studio(sky)
         } else if let Some(image) = look.panorama.filter(|_| of.kind == SurroundingsKind::Image) {
             SurroundingLight::File(image)
         } else {
-            natural_light(&sky, &mut sources, of.brightness * unit)
+            natural_light(&sky, &mut sources, brightness)
         };
         Illumination {
             canvases: Vec::new(),
@@ -227,9 +249,9 @@ impl Setup {
             sources,
             unit,
             around,
-            tint: of.brightness * unit,
+            tint: brightness,
             rotation: surroundings::rotation(of, 0.).inverse(),
-            background: (!of.background).then(|| {
+            background: (!of.background && !dark).then(|| {
                 Vec3::from_array(
                     surroundings::background_color(of)
                         .to_linear()

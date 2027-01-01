@@ -38,13 +38,14 @@ pub enum FileUse {
     SavePicture,
     /// A picture that a light shines through.
     OpenLightPicture,
+    SaveLightMap,
 }
 
 impl FileUse {
     pub fn saves(self) -> bool {
         matches!(
             self,
-            Self::SaveProject | Self::ExportModel | Self::SavePicture
+            Self::SaveProject | Self::ExportModel | Self::SavePicture | Self::SaveLightMap
         )
     }
 }

@@ -294,6 +294,9 @@ pub struct FrameLightmap {
     passes: Vec<Passes>,
     beauty: Vec<Vec4>,
     output: Mat3,
+    settings: RenderSettings,
+    /// None for an archive, which does not know the camera.
+    view: Option<View>,
 }
 
 impl Renderer {
@@ -328,6 +331,8 @@ impl Renderer {
             passes: frame.passes.ok_or("Missing light map passes")?,
             beauty,
             output,
+            settings: raw.settings,
+            view: Some(raw.view),
         }))
     }
 }
@@ -376,6 +381,25 @@ impl FrameLightmap {
 }
 
 impl FrameLightmap {
+    /// The mixed picture for the screen, with the exposure, glow and curve of the camera
+    /// that it was captured with. `clean` takes out noise, which needs some more time.
+    pub fn rgba8(&self, mix: &LightMix, clean: bool) -> Result<Vec<u8>, String> {
+        let view = self.view.ok_or("The light map has no camera")?;
+        if self.report.output_space != ColorSpace::Rec709 {
+            return Err("The screen requires Rec.709 output".into());
+        }
+        let mut film = Film::new(self.settings.clone(), view, self.report.output_space)?;
+        let samples = self.settings.samples as f32;
+        for (sum, pixel) in film.pixels.iter_mut().zip(self.pixels(mix)?) {
+            *sum = Vec4::from(pixel) * samples;
+        }
+        film.first = film.pixels.len();
+        if clean {
+            denoise::filter(&mut film, &self.passes, &mut |_, _| true)?;
+        }
+        film.rgba()
+    }
+
     /// Mixed RGBA plus the original source layers, guides and Cryptomatte.
     /// Repeated exports always start from the unmodified capture.
     pub fn exr(&self, mix: &LightMix) -> Result<Vec<u8>, String> {

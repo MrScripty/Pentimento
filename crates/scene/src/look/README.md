@@ -22,6 +22,7 @@ Lights that the user places, the surroundings, the look of the camera, and undo 
 | `surroundings.rs` | Brings sky, studio or panorama to the camera. |
 | `rehearsal.rs` | Has other surroundings drawn out of sight first, so that no object is left out. |
 | `view.rs` | Exposure, tone mapping, lens and bloom. |
+| `watch.rs` | Tells work that follows the scene whether objects or lights changed. |
 | `turntable.rs` | Turns the view or the lights. |
 | `picture.rs` | Renders a picture of its own size to a file: .png as it is seen, .exr as linear light for grading. |
 | `document.rs` | Lights and look in a project file. |

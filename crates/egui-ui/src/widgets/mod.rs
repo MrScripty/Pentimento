@@ -4,7 +4,7 @@
 use crate::{
     egui::{self, Response, Sense, Ui, WidgetInfo, WidgetType},
     icons::{self, Mark},
-    theme::{self, ACCENT, HOVER, MUTED, ON_ACCENT, ROUND, ROW, TEXT, WELL},
+    theme::{self, ACCENT, HOVER, MUTED, ON_ACCENT, ROUND, ROW, STRONG, TEXT, WELL},
 };
 
 mod color;
@@ -521,6 +521,26 @@ pub(crate) fn text_field(
         ui.data_mut(|d| d.insert_temp(id, (accepted.to_owned(), text)));
     }
     TextAnswer::None
+}
+/// The name of something in a list. It is chosen with a click and renamed with two.
+pub(crate) fn list_name(ui: &mut Ui, name: &str, chosen: bool, width: f32, hint: &str) -> Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(width, ROW));
+    let response = ui.interact(rect, ui.make_persistent_id("name"), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, chosen, name));
+    if !chosen && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_filled(rect, ROUND, HOVER);
+    }
+    focus_ring(ui, &response);
+    let color = if chosen { STRONG } else { TEXT };
+    let at = egui::pos2(rect.left() + 6.0, rect.center().y);
+    let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    clip.text(at, egui::Align2::LEFT_CENTER, name, theme::font(), color);
+    Tip::new(name).hint(hint).on(&response);
+    response
+}
+/// Whether a name was clicked twice, also just after a click elsewhere.
+pub(crate) fn renames(name: &Response) -> bool {
+    name.double_clicked() || name.triple_clicked()
 }
 pub(crate) enum TextAnswer {
     None,

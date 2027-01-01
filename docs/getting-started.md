@@ -102,7 +102,8 @@ a layer first to keep its pattern as it is.
 
 ## Save a still image in egui
 
-Choose **Viewport** or **Path tracer** in **Present**. Use **File → Save
+Choose **Viewport** or **Path tracer** under **Picture** on the
+[Render page](render-page.md), which also shows the scene path traced while you work. Use **File → Save
 picture...** to set the output dimensions and choose an absolute destination.
 PNG includes the display tone curve. EXR stores linear light. The viewport
 checks the graphics device's texture and copy buffer limits. If a large
@@ -121,6 +122,8 @@ size and background setting in the project.
   with such a surface is lit from its inside, which is darker than an open sheet.
 - Water and haze lie before what the camera sees, also in mirrors and through
   glass. As in the viewport, they take nothing from the light of a lamp.
+- The ground receives light and shadows while it is switched on. Pictures with a
+  clear background leave it out.
 - Canvases show their paint as it is. They have no shadows and no reflections.
 
 More **Samples** reduce noise. **Noise reduction** is on from the start and takes

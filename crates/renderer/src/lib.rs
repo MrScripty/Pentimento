@@ -49,9 +49,9 @@ mod tone;
 mod volume;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::native::{
-    Frame, Job, OutputFormat, Progress, Progressive, RenderDevice, RenderReport, Renderer,
+    Frame, Job, OutputFormat, Pass, Progress, Progressive, RenderDevice, RenderReport, Renderer,
 };
-pub use shot::{OfflineRender, View};
+pub use shot::{Crop, OfflineRender, View};
 mod sampling;
 use sampling::Random;
 pub use sampling::Sampler;
@@ -60,7 +60,7 @@ pub use tone::ToneMapping;
 /// Pinhole camera and deterministic sampling controls. Vertical FOV in degrees.
 /// A bounce count of zero includes direct illumination at the first hit.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RenderSettings {
     pub width: u32,

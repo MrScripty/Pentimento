@@ -25,6 +25,20 @@ function assertTuple(value, length, label) {
   assert.equal(value.length, length, `${label} must have ${length} entries`);
 }
 
+const LIGHT_MIX = {
+  lights: [{ light: 1, gain: { enabled: true, strength: 2, tint: [1, 1, 1], temperature: 3200 } }],
+  groups: { Warm: { enabled: false, strength: 1, tint: [1, 1, 1] } },
+  surroundings: 1, glow: 1, exposure: 0,
+};
+
+function assertTracedView(view) {
+  const { pass, ...rest } = view;
+  if (pass !== undefined) assert.match(pass, /^(Albedo|Normal|Depth|Direct|Indirect|Noise)$/);
+  assert.deepEqual(Object.keys(rest).sort(), ['coarseness', 'device', 'paused', 'region', 'samples', 'traced']);
+  assert.match(view.device, /^(Cpu|Gpu)$/);
+  if (view.region !== null) assertTuple(view.region, 4, 'region');
+}
+
 function assertLayerInfo(layer) {
   assert.equal(typeof layer.id, 'number');
   assert.equal(typeof layer.name, 'string');
@@ -109,6 +123,10 @@ function assertBevyToUiMessage(message) {
       assert.equal(light.light.pattern.kind, 'Caustics');
       for (const field of ['size', 'strength', 'sharpness', 'turn', 'drift']) assert.equal(typeof light.light.pattern[field], 'number');
       assert.equal(light.light.pattern.repeat, false);
+      assert.equal(light.light.group, 'Rims');
+      const [saved] = message.data.cameras;
+      assertTuple(saved.target, 3, 'saved camera target');
+      for (const field of ['id', 'yaw', 'pitch', 'distance', 'field_of_view', 'aperture']) assert.equal(typeof saved[field], 'number');
       assertMedium(message.data.medium, 'ClearWater');
       assert.equal(message.data.surroundings.kind, 'Sky');
       assert.equal(message.data.view.tone, 'Aces');
@@ -152,7 +170,30 @@ function assertBevyToUiMessage(message) {
       assert.equal(typeof message.data.settings.quality_level, 'number');
       return;
     case 'EditModeChanged':
-      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt)$/);
+      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt|Render)$/);
+      return;
+    case 'RenderQueueChanged':
+      assert.deepEqual(message.data, {
+        paused: false,
+        jobs: [
+          { id: 3, kind: 'Picture', name: 'chair.png', phase: { Running: { share: 0.5, seconds: 8, left: 8 } }, message: null },
+          { id: 4, kind: 'LightMap', name: 'light.exr', phase: 'Failed', message: 'There is no room' },
+        ],
+      });
+      return;
+    case 'RenderPageChanged':
+      assertTracedView(message.data.view);
+      assert.match(message.data.tool, /^(Select|Region|Focus|Aim|Highlight)$/);
+      assert.match(message.data.progress.phase, /^(Idle|Preparing|Tracing|Paused|Done|Failed)$/);
+      assertTuple(message.data.progress.size, 2, 'RenderPageChanged.progress.size');
+      assert.deepEqual(message.data.devices, ['Cpu', 'Gpu']);
+      assert.deepEqual(message.data.solo, { lights: [1], surroundings: false });
+      assert.deepEqual(message.data.snapshots, [{ id: 2, name: 'Snapshot 2', size: [1280, 720], samples: 64 }]);
+      assert.deepEqual(message.data.comparison, { snapshot: 2, divider: 0.5 });
+      assert.deepEqual(message.data.mixer, {
+        captured: 1, ready: true, outdated: false, moved: false, mix: LIGHT_MIX,
+        lights: [{ id: 1, name: 'Key', group: 'Warm' }],
+      });
       return;
     case 'MeshEditModeChanged':
       assert.equal(typeof message.data.active, 'boolean');
@@ -295,6 +336,31 @@ function assertUiToBevyMessage(message) {
       assert.equal(typeof (message.data.Import ?? message.data.ImportAtSource ?? message.data.Export).path, 'string');
       if (message.data.Export) for (const flag of ['selected_only', 'replace', 'own_geometry']) assert.equal(typeof message.data.Export[flag], 'boolean');
       return;
+    case 'RenderQueue':
+      if (['GetState', 'Clear'].includes(message.data)) return;
+      assert.deepEqual(message.data, {
+        AddBake: { AddBake: {
+          path: '/tmp/light.exr', size: 1024, samples: 128, padding: 4,
+          coordinates: 'Shared', directional: true, openness: 1, replace: false,
+        } },
+        Pause: { Pause: true },
+        Remove: { Remove: { id: 3 } },
+      }[Object.keys(message.data)[0]]);
+      return;
+    case 'RenderPage':
+      if (['GetState', 'Restart', 'TakeSnapshot', 'ApplyMix', 'CloseMixer'].includes(message.data)) return;
+      if (message.data.SetView) { assertTracedView(message.data.SetView); return; }
+      assert.deepEqual(message.data, {
+        SetTool: { SetTool: 'Region' },
+        SetSolo: { SetSolo: { lights: [1], surroundings: false } },
+        RenameSnapshot: { RenameSnapshot: { id: 2, name: 'Warm' } },
+        RemoveSnapshot: { RemoveSnapshot: { id: 2 } },
+        RestoreSnapshot: { RestoreSnapshot: { id: 2 } },
+        Compare: { Compare: { snapshot: 2, divider: 0.5 } },
+        CaptureLights: { CaptureLights: { samples: 64 } },
+        SetMix: { SetMix: LIGHT_MIX },
+      }[Object.keys(message.data)[0]]);
+      return;
     case 'PaintedHeight':
       if (message.data === 'GetState') return;
       if (message.data.Set) { assertPaintedHeightSettings(message.data.Set); return; }
@@ -327,14 +393,17 @@ function assertUiToBevyMessage(message) {
       return;
     }
     case 'LookCommand':
-      if (message.data === 'GetState') return;
-      assert.match(Object.keys(message.data)[0], /^(AddLight|SetLight|SetSurroundings|SetView|SetRender|SetBounce|AdjustBounce|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
+      if (message.data === 'GetState' || message.data === 'SaveCamera') return;
+      assert.match(Object.keys(message.data)[0], /^(SwitchLights|GroupLights|UseCamera|UpdateCamera|RenameCamera|RemoveCamera|AddLight|SetLight|SetSurroundings|SetView|SetRender|SetBounce|AdjustBounce|SetMaterial|SetTurntable|SavePicture|Object|SetSurface|ShowSurface|LoadLightPicture|SetMedium|StartMedium)$/);
       if (message.data.SetSurface) {
         const { graph, edit } = message.data.SetSurface;
         assert.equal(message.data.SetSurface.owner, '4294967331');
         assert.equal(typeof edit, 'number');
         assert.ok(graph === null || graph.nodes.length === 2);
       }
+      if (message.data.SwitchLights) assert.deepEqual(message.data.SwitchLights, { ids: [1, 2], enabled: false });
+      if (message.data.GroupLights) assert.deepEqual(message.data.GroupLights, { ids: [1, 2], group: 'Rims' });
+      if (message.data.RenameCamera) assert.deepEqual(message.data.RenameCamera, { id: 3, name: 'Close' });
       if ('SetTurntable' in message.data) assert.equal(message.data.SetTurntable, null);
       if (message.data.Object) assert.equal(message.data.Object, 'Duplicate');
       if (message.data.SetMedium) assertMedium(message.data.SetMedium, 'Mist');
@@ -364,7 +433,7 @@ function assertUiToBevyMessage(message) {
       assert.equal(typeof message.data.enabled, 'boolean');
       return;
     case 'SetEditMode':
-      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt)$/);
+      assert.match(message.data.mode, /^(None|Paint|MeshEdit|Sculpt|Render)$/);
       return;
     case 'AddPaintCanvas':
       assert.ok(message.data.width === null || typeof message.data.width === 'number');

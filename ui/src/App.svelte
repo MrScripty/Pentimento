@@ -18,7 +18,7 @@
     let paintNotice: string | null = null;
 
     // Edit mode state
-    let editMode = $state<'None' | 'Paint' | 'MeshEdit' | 'Sculpt'>('None');
+    let editMode = $state<'None' | 'Paint' | 'MeshEdit' | 'Sculpt' | 'Render'>('None');
 
     // Add object menu state
     let showAddMenu = $state(false);

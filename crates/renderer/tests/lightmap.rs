@@ -477,3 +477,26 @@ fn archived_frame_retains_original_working_space_and_relit_contributions() {
         assert_eq!(restored.pixels(&mix).unwrap(), frame.pixels(&mix).unwrap());
     }
 }
+
+#[test]
+fn a_mix_is_shown_like_a_picture_with_these_lights() {
+    let mut shot = job();
+    shot.settings.exposure = 0.3;
+    shot.view.tone = Some(ToneMapping::Aces);
+    let mut base = renderer(20.);
+    let map = base.lightmap(&shot, |_, _| true).unwrap().unwrap();
+    let shown = |mix: &LightMix| map.rgba8(mix, false).unwrap();
+    let raw = base.render(&shot, |_, _| true).unwrap().unwrap();
+    assert_eq!(shown(&LightMix::default()), raw.rgba8().unwrap());
+    let twice: LightMix = serde_json::from_str(r#"{"sources":{"lamp_0":[2,2,2]}}"#).unwrap();
+    let reference = renderer(40.).render(&shot, |_, _| true).unwrap().unwrap();
+    let mut bytes = shown(&twice).into_iter().zip(reference.rgba8().unwrap());
+    assert!(bytes.all(|(a, b)| a.abs_diff(b) <= 1));
+    // Without noise the picture keeps its size and its background.
+    let clean = map.rgba8(&twice, true).unwrap();
+    assert_eq!(clean.len(), shown(&twice).len());
+    // An archive holds the light, but not the camera with its exposure.
+    let archive = map.archive_exr(&LightMix::default()).unwrap();
+    let loaded = FrameLightmap::from_archive(&archive).unwrap();
+    assert!(loaded.rgba8(&LightMix::default(), false).is_err());
+}
