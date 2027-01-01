@@ -112,6 +112,8 @@ impl Lighting {
 
 pub(crate) struct Snapshot {
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) saving: crate::render_page::Saving,
+    #[cfg(not(target_arch = "wasm32"))]
     entities: Vec<Entity>,
     object_ids: Vec<Option<u64>>,
     scene: Scene,
@@ -177,6 +179,8 @@ impl Snapshot {
         let scene = input::capture(world, choice, objects)?;
         debug!("Copied the scene in {:?}", since.elapsed());
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            saving: crate::render_page::saving(world),
             #[cfg(not(target_arch = "wasm32"))]
             entities,
             object_ids,
@@ -287,7 +291,18 @@ impl Snapshot {
             .saturating_mul(self.settings.samples as usize)
             .clamp(4096, 65536);
         let pixels = (self.settings.width as usize).saturating_mul(total);
-        let mut job = self.start()?;
+        let mut job = if self.saving.device == RenderDevice::Gpu {
+            let (job, fixed) = (self.job(RenderDevice::Gpu), self.saving.fixed);
+            let mut renderer = self.renderer()?;
+            match renderer.gpu_progressive(&job) {
+                Ok(picture) => return encode_on_gpu(picture, exr, &job.settings, progress),
+                Err(message) if fixed => return Err(message),
+                Err(message) => info!("The processor traces this picture. {message}"),
+            }
+            OfflineRender(renderer.offline(job.settings, job.view)?)
+        } else {
+            self.start()?
+        };
         loop {
             // Noise is taken out of the whole picture at a time.
             let complete = job.advance(if job.traced() { work.max(pixels) } else { work });
@@ -300,6 +315,46 @@ impl Snapshot {
         }
         Ok(Some(if exr { job.exr()? } else { job.png()? }))
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn job(&self, device: RenderDevice) -> render::Job {
+        render::Job {
+            settings: self.settings.clone(),
+            view: lens(self.view.as_ref()),
+            device,
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_on_gpu(
+    mut picture: render::GpuProgressive,
+    exr: bool,
+    settings: &RenderSettings,
+    mut progress: impl FnMut(usize, usize) -> bool,
+) -> Result<Option<Vec<u8>>, String> {
+    let total = settings.height as usize;
+    let row = u64::from(settings.width) * u64::from(settings.samples);
+    loop {
+        let now = picture.step()?;
+        // The filter at the end belongs to the last row.
+        let rows = ((now.paths / row) as usize).min(total - usize::from(!now.complete));
+        if !progress(rows, total) {
+            return Ok(None);
+        }
+        if now.complete {
+            break;
+        }
+    }
+    let Some(frame) = picture.finish(|_, _| true)? else {
+        return Ok(None);
+    };
+    let format = match exr {
+        true => render::OutputFormat::Exr,
+        false => render::OutputFormat::Png,
+    };
+    frame.encode(format).map(Some)
 }
 
 /// A deterministic, incremental CPU path tracer for the project's active camera.
@@ -570,6 +625,52 @@ mod tests {
         let mut plain = OfflineRender::project(&mut world).unwrap();
         assert!(plain.advance(usize::MAX));
         assert_eq!(one.png().unwrap(), plain.png().unwrap());
+    }
+
+    /// What the processor takes over from the graphics card becomes the usual picture.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_renderer_goes_on_as_a_single_picture() {
+        let mut world = sky();
+        let mut usual = OfflineRender::project(&mut world).unwrap();
+        let shot = Snapshot::project(&mut world).unwrap();
+        let job = shot.job(RenderDevice::Cpu);
+        let renderer = shot.renderer().unwrap();
+        let mut other = renderer.offline(job.settings, job.view).unwrap();
+        assert!(usual.advance(usize::MAX) && other.advance(usize::MAX));
+        assert_eq!(usual.png().unwrap(), other.png().unwrap());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "requires a hardware compute adapter"]
+    fn a_picture_saved_by_the_graphics_card_is_the_same() {
+        let mut world = sky();
+        let encode = |world: &mut World, device, exr| {
+            let mut shot = Snapshot::project(world).unwrap();
+            assert_eq!(shot.saving.device, RenderDevice::Cpu, "without the page");
+            shot.saving.device = device;
+            let (height, mut last) = (shot.height(), 0);
+            let bytes = shot.encode(exr, |rows, total| {
+                assert!(rows >= last && total == height);
+                last = rows;
+                true
+            });
+            assert_eq!(last, height);
+            bytes.unwrap().unwrap()
+        };
+        let pixels = |bytes: &[u8]| image::load_from_memory(bytes).unwrap().to_rgba32f();
+        for exr in [false, true] {
+            let slow = pixels(&encode(&mut world, RenderDevice::Cpu, exr));
+            let fast = pixels(&encode(&mut world, RenderDevice::Gpu, exr));
+            assert_eq!(slow.dimensions(), fast.dimensions());
+            for (a, b) in slow.iter().zip(fast.iter()) {
+                assert!((a - b).abs() < 0.02 * a.abs().max(0.5), "{a} {b}");
+            }
+        }
+        let mut shot = Snapshot::project(&mut world).unwrap();
+        shot.saving.device = RenderDevice::Gpu;
+        assert!(shot.encode(false, |_, _| false).unwrap().is_none());
     }
 
     /// A canvas shows its paint before the scene, and is hidden by what stands before it.

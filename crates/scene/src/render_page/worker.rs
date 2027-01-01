@@ -548,6 +548,12 @@ fn trace(shared: &Shared, renderer: &mut render::Renderer, shot: &Shot) -> Resul
         spent: Duration::ZERO,
         since: begun,
     };
+    if shot.device == TraceDevice::Gpu && !renderer.is_on_gpu() {
+        shared.report(TraceProgress {
+            phase: TracePhase::Preparing,
+            ..Default::default()
+        });
+    }
     let mut last = None;
     // The first picture gets some time even if the camera moves on.
     let shown = std::cell::Cell::new(false);
@@ -655,7 +661,7 @@ impl<'a> Growing<'a> {
     }
 }
 
-fn device(of: TraceDevice) -> render::RenderDevice {
+pub(super) fn device(of: TraceDevice) -> render::RenderDevice {
     match of {
         TraceDevice::Cpu => render::RenderDevice::Cpu,
         TraceDevice::Gpu => render::RenderDevice::Gpu,

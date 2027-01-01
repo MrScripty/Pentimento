@@ -18,7 +18,7 @@ lights stay on top of it.
 | **Traced**, **Modeling** (V) | Shows traced light, or the fast view of the other pages. |
 | **Pause** | Holds the picture where it is. |
 | **Restart** | Copies the scene again and begins anew. |
-| **Processor**, **Graphics card** | Chooses what traces. The graphics card does all of the work and is several times faster. It needs room for the scene in its memory and says so when something in the scene can only be traced by the processor. |
+| **Processor**, **Graphics card** | Chooses what traces. A separate graphics card is chosen from the start, because it is many times faster. It needs room for the scene in its memory. If it cannot trace a scene, the processor takes over and the editor says why. Once you choose a device yourself, nothing takes its place. |
 | **Samples** | How many paths go through each pixel until the picture rests. |
 | **Resolution** | Traces fewer pixels, which clears up sooner. |
 
@@ -26,6 +26,9 @@ The right end of the line shows the samples and time so far. A scene that cannot
 be traced says why at the top of the dock.
 
 These choices belong to the open editor. They are not saved in the project.
+
+Saved pictures, animations and jobs in the render queue are traced by the same
+device.
 
 ## Tools
 

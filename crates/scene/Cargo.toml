@@ -81,6 +81,10 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 name = "headless_project"
 required-features = ["selection"]
 
+[[example]]
+name = "trace_speed"
+required-features = ["agent"]
+
 [[bin]]
 name = "pentimento-agent"
 path = "src/bin/pentimento-agent.rs"
