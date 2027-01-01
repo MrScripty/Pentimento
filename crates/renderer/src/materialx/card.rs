@@ -6,6 +6,7 @@ use super::graph::matrix::Matrix;
 use super::patterns::Pattern;
 use super::texture::{Address, Source, Texture};
 use super::*;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// A picture with the meaning of its numbers.
@@ -19,7 +20,22 @@ pub(crate) struct Writer<'a> {
     pictures: Vec<Bound<'a>>,
     text: String,
     graphs: Vec<&'a MaterialX>,
+    /// Numbers that the text reads, so that another number does not change the text, which
+    /// takes seconds to compile. With the graph and the register of each.
+    numbers: Vec<Vec4>,
+    places: HashMap<(usize, Slot), usize>,
 }
+
+/// What [`Writer::finish`] returns.
+pub(crate) struct Written<'a> {
+    pub text: String,
+    pub pictures: Vec<Bound<'a>>,
+    /// The values behind group 1, binding 4, which is missing without any.
+    pub numbers: Vec<Vec4>,
+}
+
+/// As many as every card can bind at once. Further ones stay in the text.
+const MOST_NUMBERS: usize = 4096;
 
 /// Texels as the card keeps them.
 pub(crate) enum Texels {
@@ -106,6 +122,8 @@ impl<'a> Writer<'a> {
             pictures: Vec::new(),
             text: String::new(),
             graphs: Vec::new(),
+            numbers: Vec::new(),
+            places: HashMap::new(),
         }
     }
 
@@ -122,7 +140,7 @@ impl<'a> Writer<'a> {
     }
 
     /// The functions of all graphs with the one that chooses, and their pictures.
-    pub(crate) fn finish(mut self) -> (String, Vec<Bound<'a>>) {
+    pub(crate) fn finish(mut self) -> Written<'a> {
         self.text += "\nfn graph_hit(number: u32, p: Site, hit: ptr<function, Hit>) {\n";
         self.text += "    switch number {\n";
         for i in 0..self.graphs.len() {
@@ -132,7 +150,18 @@ impl<'a> Writer<'a> {
             );
         }
         self.text += "        default: { return; }\n    }\n}\n";
-        (self.text, self.pictures)
+        if !self.numbers.is_empty() {
+            let _ = writeln!(
+                self.text,
+                "\n@group(1) @binding(4) var<uniform> numbers: array<vec4f, {}>;",
+                self.numbers.len()
+            );
+        }
+        Written {
+            text: self.text,
+            pictures: self.pictures,
+            numbers: self.numbers,
+        }
     }
 
     /// A function that writes all registers of the graph to `results`.
@@ -148,6 +177,23 @@ impl<'a> Writer<'a> {
         }
         self.text += "}\n";
         code.len()
+    }
+
+    /// A number of a graph. Zeros and ones often switch a part of a surface off, so they stay
+    /// in the text, where the compiler sees them.
+    fn constant(&mut self, place: (usize, Slot), v: Vec4) -> String {
+        if v.to_array().iter().all(|x| *x == 0. || *x == 1.) {
+            return literal(v);
+        }
+        let next = self.numbers.len();
+        if next == MOST_NUMBERS && !self.places.contains_key(&place) {
+            return literal(v);
+        }
+        let at = *self.places.entry(place).or_insert(next);
+        if at == next {
+            self.numbers.push(v);
+        }
+        format!("numbers[{at}]")
     }
 
     fn picture(&mut self, (image, encoding): Bound<'a>) -> usize {
@@ -406,7 +452,7 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
     }
 
     /// The registers of a part of the code.
-    fn steps(&self, number: usize, code: &[Instruction]) -> Result<String, std::fmt::Error> {
+    fn steps(&mut self, number: usize, code: &[Instruction]) -> Result<String, std::fmt::Error> {
         let mut out = String::new();
         for (i, step) in code.iter().enumerate() {
             let call = format!("graph_{number}_{i}");
@@ -450,7 +496,12 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
                 Op::Select(a, b, yes, no, f) => {
                     (&[*a, *b], format!("select(r{no}, r{yes}, {})", f.card))
                 }
-                op => (&[], self.plain(op, &call, code)),
+                Op::Literal(v) => (&[], self.constant((number, i), *v)),
+                Op::Color(v, from) => {
+                    let v = convert_color(*v, *from, self.space);
+                    (&[], self.constant((number, i), v))
+                }
+                op => (&[], Self::plain(op, &call, code)),
             };
             let shape = |value: &str| match step.width {
                 1 => format!("vec4f(({value}).x)"),
@@ -471,10 +522,8 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
         Ok(out)
     }
 
-    fn plain(&self, op: &Op, call: &str, code: &[Instruction]) -> String {
+    fn plain(op: &Op, call: &str, code: &[Instruction]) -> String {
         match op {
-            Op::Literal(v) => literal(*v),
-            Op::Color(v, from) => literal(convert_color(*v, *from, self.space)),
             Op::Uv => "vec4f(p.uv, 0.0, 0.0)".into(),
             Op::Position { world: true } => "vec4f(p.position, 0.0)".into(),
             Op::Position { world: false } => "vec4f(moved_point(p, p.position, false), 0.0)".into(),
@@ -607,7 +656,9 @@ fn {name}_texel(uv: vec2f) -> vec2f {{
                 "noise_field(r{coords}.xyz, {volume}, {channels}u, {octaves}u, r{lacunarity}.x, \
                  r{diminish}.x, {fractal}) * r{amplitude} + r{pivot}"
             ),
-            Op::Unary(..)
+            Op::Literal(_)
+            | Op::Color(..)
+            | Op::Unary(..)
             | Op::Binary(..)
             | Op::Ternary(..)
             | Op::Select(..)
@@ -742,9 +793,6 @@ fn {name}(p: Site, scale: f32) -> vec4f {{
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Runs one of the branches by its odds and leaves an even number for the next choice.
 fn choice(odds: &[String], branches: &[String]) -> String {
     if let [only] = branches {
@@ -770,3 +818,6 @@ fn choice(odds: &[String], branches: &[String]) -> String {
     }
     out + "    }\n"
 }
+
+#[cfg(test)]
+mod tests;

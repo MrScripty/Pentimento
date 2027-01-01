@@ -29,15 +29,7 @@ pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) ->
         barycentric: Vec3::new(0.875 - u, u, 0.125),
         position: Vec3::new(1. + u, 0.125, 0.),
     };
-    graph.hit(
-        &object,
-        &point,
-        Vec3::Z,
-        true,
-        object.seconds,
-        working_space,
-        Vec3::Z,
-    )
+    graph.hit(&object, &point, Vec3::Z, true, working_space, Vec3::Z)
 }
 
 #[test]

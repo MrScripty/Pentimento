@@ -180,7 +180,6 @@ impl MaterialX {
         point: &SurfacePoint,
         normal: Vec3,
         entering: bool,
-        seconds: f32,
         working_space: ColorSpace,
         view: Vec3,
     ) -> Hit {
@@ -188,7 +187,7 @@ impl MaterialX {
             object,
             point,
             normal,
-            seconds,
+            seconds: object.seconds,
             working_space,
             view,
         };

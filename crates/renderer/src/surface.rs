@@ -110,15 +110,7 @@ impl Studio {
         let entering = normal.dot(dir) <= 0.;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(graph) = &object.materialx {
-            let mut hit = graph.hit(
-                object,
-                &point,
-                normal,
-                entering,
-                object.seconds,
-                self.working_space,
-                -dir,
-            );
+            let mut hit = graph.hit(object, &point, normal, entering, self.working_space, -dir);
             if hit.normal.dot(dir) > 0. {
                 hit.normal = if entering { normal } else { -normal };
             }

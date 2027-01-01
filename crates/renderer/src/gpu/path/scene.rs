@@ -535,7 +535,7 @@ pub(super) fn graph_pictures(
         let size = [picture.0.width(), picture.0.height()];
         match texels(picture, studio.working_space) {
             Texels::Bytes { rgba, srgb, rec709 } => {
-                let flags = u32::from(srgb) * SRGB | u32::from(rec709) * REC709;
+                let flags = (u32::from(srgb) * SRGB) | (u32::from(rec709) * REC709);
                 pages.add(size, Kind::Bytes, flags, &rgba)?;
             }
             Texels::Numbers(pixels) => half4(pages, size, 0, pixels)?,

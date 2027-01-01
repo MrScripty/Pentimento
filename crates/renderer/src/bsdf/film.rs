@@ -15,7 +15,7 @@ const XYZ_TO_REC709: Mat3 = Mat3::from_cols_array(&[
 /// Below this the film gives way to the bare surface, in nanometres.
 const VANISHING: f32 = 0.03;
 /// Cosines and shares that stand for all directions of even light.
-const PLACES: [f32; 3] = [0.335_710_7, 0.707_106_8, 0.941_965_3];
+const PLACES: [f32; 3] = [0.335_710_7, std::f32::consts::FRAC_1_SQRT_2, 0.941_965_3];
 const SHARES: [f32; 3] = [5. / 18., 8. / 18., 5. / 18.];
 
 #[derive(Clone, Copy, Debug)]

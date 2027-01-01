@@ -195,6 +195,19 @@ impl Gpu {
         self.wait(self.queue.submit([]))
     }
 
+    /// The numbers of graphs, if there are any.
+    fn numbers(&self, values: &[Vec4]) -> Result<Option<Buffer>, String> {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let usage = BufferUsages::UNIFORM | BufferUsages::COPY_DST;
+        let values: Vec<_> = values.iter().map(Vec4::to_array).collect();
+        let bytes = bytemuck::cast_slice(&values);
+        let buffer = self.buffer("Numbers of graphs", bytes.len() as u64, usage)?;
+        self.queue.write_buffer(&buffer, 0, bytes);
+        Ok(Some(buffer))
+    }
+
     /// Copy parts of buffers to the host, each from a place on and with a size.
     fn read(&self, parts: &[(&Buffer, u64, u64)]) -> Result<Vec<Vec<[f32; 4]>>, String> {
         checked(&self.device, || {
@@ -263,6 +276,8 @@ struct Solid {
     emitter_area: f32,
     images: Vec<Image>,
     pages: Vec<Buffer>,
+    /// The numbers of the graphs, behind the pages.
+    constants: Option<Buffer>,
 }
 
 impl Solid {
@@ -286,16 +301,18 @@ impl Solid {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut graphs = String::new();
+        let mut constants = None;
         if numbers.iter().any(Option::is_some) {
-            let (text, pictures) = writer.finish();
-            graphs = text;
-            scene::graph_pictures(studio, &pictures, &mut pages)?;
+            let written = writer.finish();
+            graphs = written.text;
+            constants = gpu.numbers(&written.numbers)?;
+            scene::graph_pictures(studio, &written.pictures, &mut pages)?;
         }
-        let fog = studio
-            .volumes
-            .active()
-            .then(|| studio.volumes.packed(studio.lights.unit()))
-            .unwrap_or_default();
+        let fog = if studio.volumes.active() {
+            studio.volumes.packed(studio.lights.unit())
+        } else {
+            Vec::new()
+        };
         let extras = Extras {
             graphs,
             fog: !fog.is_empty(),
@@ -317,6 +334,7 @@ impl Solid {
             emitter_area,
             images,
             pages,
+            constants,
         })
     }
 }
@@ -463,6 +481,8 @@ impl Extras {
     }
 }
 
+type Variant = ([bool; 2], ComputePipeline);
+
 /// The device with the compiled shader. Drivers take seconds to compile it, so every scene
 /// uses the same one.
 #[derive(Clone)]
@@ -471,7 +491,7 @@ struct Engine {
     cleaner: ComputePipeline,
     /// Compiled for the first picture that needs them, by whether they keep the light of each source apart and
     /// whether they take Halton's numbers.
-    pipelines: Arc<Mutex<Vec<([bool; 2], ComputePipeline)>>>,
+    pipelines: Arc<Mutex<Vec<Variant>>>,
     extras: Arc<Extras>,
     lost: Arc<AtomicBool>,
 }
@@ -530,27 +550,28 @@ impl Engine {
         Ok(pipeline)
     }
 
-    /// The same for a scene with graphs or fog. The last one is kept, because a scene is
-    /// often loaded again with the same materials.
+    /// The same for a scene with graphs or fog. The last few are kept, because a scene is
+    /// often loaded again with the same materials, or with a part switched off and on.
     fn with(&self, extras: &Extras) -> Result<Self, String> {
-        static KEPT: Mutex<Option<Engine>> = Mutex::new(None);
+        static KEPT: Mutex<Vec<Engine>> = Mutex::new(Vec::new());
         if *extras == Extras::default() {
             return Ok(self.clone());
         }
         let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(engine) = &*kept
-            && *engine.extras == *extras
-            && engine.gpu.device == self.gpu.device
-        {
-            return Ok(engine.clone());
-        }
-        *kept = None;
-        let engine = Self {
-            pipelines: Arc::default(),
-            extras: extras.clone().into(),
-            ..self.clone()
+        kept.retain(|engine| engine.gpu.device == self.gpu.device);
+        let known = kept.iter().position(|engine| *engine.extras == *extras);
+        let engine = match known {
+            Some(i) => kept.remove(i),
+            None => Self {
+                pipelines: Arc::default(),
+                extras: extras.clone().into(),
+                ..self.clone()
+            },
         };
-        *kept = Some(engine.clone());
+        if kept.len() == 4 {
+            kept.remove(0);
+        }
+        kept.push(engine.clone());
         Ok(engine)
     }
 }
@@ -685,7 +706,7 @@ impl Tracer {
         }
         let halton = job.view.sampler == crate::Sampler::Halton;
         let pipeline = self.engine.pipeline(recorder.is_some(), halton)?;
-        let pages = lit.pages.iter().collect::<Vec<_>>();
+        let pages: Vec<_> = lit.pages.iter().chain(&solid.constants).collect();
         let textures = group(&gpu, &pipeline, 1, &pages)?;
         let groups = [group(&gpu, &pipeline, 0, &buffers)?, textures];
         Ok(Run {
@@ -923,8 +944,8 @@ pub(crate) fn probe(
         let number = writer.add(graph)?;
         sizes.push(writer.probe(number));
     }
-    let (text, pictures) = writer.finish();
-    scene::graph_pictures(studio, &pictures, &mut pages)?;
+    let written = writer.finish();
+    scene::graph_pictures(studio, &written.pictures, &mut pages)?;
     let (pages, images) = pages.upload(gpu)?;
     let places = faces.len() * weights.len();
     let mut calls = String::new();
@@ -963,7 +984,7 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {{
         faces.len()
     );
     let extras = Extras {
-        graphs: text + &main,
+        graphs: written.text + &main,
         fog: false,
     };
     let pipeline = compile(gpu, &extras.shader(false), "probe", false)?;
@@ -992,7 +1013,8 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {{
         (5, gpu.storage("Pictures", &images)?),
         (9, uniform),
     ];
-    let pages: Vec<_> = (0..).zip(pages).collect();
+    let constants = gpu.numbers(&written.numbers)?;
+    let pages: Vec<_> = (0..).zip(pages.into_iter().chain(constants)).collect();
     let groups = [&solid[..], &pages, &[(0, results.clone())]];
     checked(&gpu.device, || {
         let mut encoder = gpu

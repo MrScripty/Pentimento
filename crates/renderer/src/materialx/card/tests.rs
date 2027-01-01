@@ -465,3 +465,29 @@ fn every_value_of_a_graph_is_the_same_on_the_card() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+/// Compiling takes seconds, which is too slow while somebody drags a slider.
+#[test]
+fn another_number_leaves_the_text_as_it_is() {
+    let write = |coat: f32, roughness: f32| {
+        let graph = MaterialX::parse(&format!(
+            r#"<materialx version="1.39"><standard_surface name="s" type="surfaceshader">
+            <input name="coat" type="float" value="{coat}"/>
+            <input name="base_color" type="color3" value="{roughness}, 0.2, 0.1"/>
+            <input name="specular_roughness" type="float" value="{roughness}"/></standard_surface>
+            <surfacematerial name="m" type="material">
+            <input name="surfaceshader" type="surfaceshader" nodename="s"/></surfacematerial></materialx>"#
+        ), None)
+        .unwrap();
+        let mut writer = Writer::new(ColorSpace::AcesCg, 0);
+        writer.add(&graph).unwrap();
+        let written = writer.finish();
+        (written.text, written.numbers)
+    };
+    let (first, second) = (write(0.5, 0.3), write(0.7, 0.4));
+    assert!(first.0 == second.0);
+    assert_eq!(first.1.len(), second.1.len());
+    assert_ne!(first.1, second.1);
+    // A part that is switched off costs nothing, so it is another text.
+    assert!(first.0 != write(0., 0.3).0);
+}
