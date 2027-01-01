@@ -198,7 +198,10 @@ Use the following edit fields with the corresponding `op`.
 - `finish` takes `id` and the full `settings` from the object's `material`.
   This includes sRGB `color` and `emissive` triples, `emissive_strength`
   from 0 to 1000, `double_sided`, and unit values for `opacity`, `metallic`,
-  `roughness`, `reflectance`, `clearcoat` and `clearcoat_roughness`. Change
+  `roughness`, `reflectance`, `clearcoat` and `clearcoat_roughness`. The optional
+  `optics` hold what traced pictures show: `stretch` (0 to 1) and
+  `stretch_angle` in degrees for brushed metal, a thin `film` in nanometres
+  with its `film_ior`, and `ior` and `dispersion` (0 to 2) of glass. Change
   color, roughness, metalness and reflectance in the graph when one is attached.
 - `material_display` takes the object's `material_display` as `settings`,
   plus its `id`. This sets the alpha mode, culling, depth bias, unlit and fog

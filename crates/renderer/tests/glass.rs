@@ -213,3 +213,97 @@ fn oblique_ray_reaches_the_position_predicted_by_snell_in_each_medium() {
     // The GGX model has a small minimum width even on polished surfaces.
     assert!(hits >= 120, "Only {hits} rays reached the inner target");
 }
+
+/// A solid block in light that comes evenly from everywhere.
+fn dispersed(dispersion: f32) -> Renderer {
+    let glass = Material {
+        dispersion,
+        ..dielectric(1.6, Vec3::ONE)
+    };
+    let scene = Scene {
+        meshes: vec![bounds(1, Vec3::new(0.7, 0.5, 0.6))],
+        materials: vec![glass],
+        ..Default::default()
+    };
+    let even = Lights {
+        environment: [1.; 3],
+        ..Default::default()
+    };
+    Renderer::new(scene, even).unwrap()
+}
+
+#[test]
+fn glass_that_spreads_the_colors_keeps_even_light_white() {
+    let mut job = request(24);
+    job.settings.samples = 4096;
+    (job.settings.eye, job.settings.target) = ([2., 1.4, 2.4], [0.; 3]);
+    let frame = dispersed(1.).render(&job, |_, _| true).unwrap().unwrap();
+    for pixel in frame.pixels() {
+        let rgb = Vec3::from_slice(&pixel[..3]);
+        assert!(rgb.abs_diff_eq(Vec3::ONE, 0.08), "{rgb}");
+    }
+}
+
+#[test]
+fn a_prism_sends_red_and_blue_to_different_places() {
+    // The line of sight meets a slanted face, so that colors part. A lamp as narrow as a
+    // pixel is replaced by the edge of a glowing wall behind the block.
+    let picture = |dispersion: f32| {
+        let mut glass = bounds(1, Vec3::new(1., 1., 0.4));
+        for p in &mut glass.positions {
+            // The rear face leans, so both sides are not parallel.
+            if p[2] < 0. {
+                p[2] += 0.35 * p[0];
+            }
+        }
+        let wall = Mesh {
+            id: 2,
+            material: 1,
+            positions: vec![[0., -9., -6.], [9., -9., -6.], [9., 9., -6.], [0., 9., -6.]],
+            indices: vec![0, 1, 2, 2, 3, 0],
+            ..Default::default()
+        };
+        let scene = Scene {
+            meshes: vec![glass, wall],
+            materials: vec![
+                Material {
+                    dispersion,
+                    ..dielectric(1.6, Vec3::ONE)
+                },
+                Material {
+                    base_color: [0., 0., 0., 1.],
+                    dielectric_f0: [0.; 3],
+                    emission: [1.; 3],
+                    double_sided: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let dark = Lights::default();
+        let mut job = request(4);
+        (job.settings.width, job.settings.height) = (160, 2);
+        job.settings.samples = 400;
+        job.settings.vertical_fov = 0.01;
+        let frame = Renderer::new(scene, dark)
+            .unwrap()
+            .render(&job, |_, _| true)
+            .unwrap()
+            .unwrap();
+        let row = frame.pixels().take(160).collect::<Vec<_>>();
+        // How far the wall covers the row, which is where its edge is seen.
+        [0, 1, 2].map(|c| row.iter().map(|p| p[c]).sum::<f32>())
+    };
+    let plain = picture(0.);
+    assert!(
+        (plain[0] - plain[2]).abs() < 1e-3 && plain[0] > 5. && plain[0] < 155.,
+        "{plain:?}"
+    );
+    let parted = picture(1.);
+    assert!((parted[0] - parted[2]).abs() > 4., "{parted:?}");
+    assert!(
+        (parted[0] - plain[0]).signum() != (parted[2] - plain[2]).signum(),
+        "{parted:?}"
+    );
+    assert!((parted[1] - plain[1]).abs() < 1.5, "{parted:?} {plain:?}");
+}

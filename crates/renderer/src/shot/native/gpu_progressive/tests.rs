@@ -265,6 +265,44 @@ fn glass_agrees_smooth_rough_and_nested() {
 
 #[test]
 #[ignore = "requires a hardware compute adapter"]
+fn brushed_metal_films_and_rainbows_agree() {
+    let mut scene = row(vec![
+        plain([0.6, 0.5, 0.4]),
+        Material {
+            metallic: 1.,
+            roughness: 0.25,
+            anisotropy: 0.8,
+            anisotropy_rotation: 0.6,
+            ..plain([0.9, 0.7, 0.5])
+        },
+        Material {
+            roughness: 0.3,
+            film_thickness: 420.,
+            film_ior: 1.35,
+            coat: 0.4,
+            ..plain([0.05, 0.05, 0.08])
+        },
+        Material {
+            transmission: 1.,
+            roughness: 0.05,
+            ior: 1.7,
+            dispersion: 1.,
+            film_thickness: 250.,
+            ..plain([0.9; 3])
+        },
+    ]);
+    compare("grain along the texture", scene.clone(), day(), |job| {
+        job.settings.bounces = 6;
+    });
+    for mesh in &mut scene.meshes {
+        mesh.uvs.clear();
+    }
+    scene.materials[3].metallic = 0.5;
+    compare("grain of its own", scene, lamps(), |_| {});
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
 fn skin_and_leaves_agree() {
     let body = Body {
         scatter: 0.9,

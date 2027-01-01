@@ -82,6 +82,15 @@ var<private> glass_ior: array<f32, LAYERS>;
 var<private> glass_count: u32;
 var<private> left_first: bool;
 
+// The one color that is left, from red at 0 to violet at 1, once glass has spread the light.
+var<private> wave: f32;
+
+// How the colors of all waves add up to white.
+fn hue(x: f32) -> vec3f {
+    let d = 2.0 * x - 1.0;
+    return vec3f(4.0 * max(-d, 0.0), 2.0 * (1.0 - abs(d)), 4.0 * max(d, 0.0));
+}
+
 // Take the layer around a boundary into account. False if the order of crossing is wrong.
 fn relate(hit: ptr<function, Hit>) -> bool {
     if !is_boundary(*hit) { return true; }
@@ -449,6 +458,7 @@ fn begin_path(pixel: vec2u, sample: u32) {
     first_lobe = DIFFUSE;
     glass_count = 0u;
     left_first = false;
+    wave = -1.0;
     let at = (vec2f(pixel) + random_pair() + view.corner) * view.scale;
     let aim = view.forward + view.right * at.x - view.up * at.y;
     origin = view.eye;
@@ -540,6 +550,7 @@ fn bounce() -> bool {
         if primary { kept.plain = radiance; kept.first = radiance; }
         return false;
     }
+    lay_film(hit);
     let absolute_ior = hit.ior;
     let entering = hit.entering;
     if !relate(&hit) { alpha = BAD_NESTING; return false; }
@@ -584,6 +595,13 @@ fn bounce() -> bool {
     if primary { kept.first = radiance; }
     if !continues { return false; }
 
+    // Each wave has its own way through glass. A path takes one on the first crossing.
+    var own = -1.0;
+    if hit.dispersion > 0.0 && is_boundary(hit) {
+        own = wave;
+        if own < 0.0 { own = random(); }
+        hit.ior *= 1.0 + (absolute_ior - 1.0) / absolute_ior * 0.0375 * hit.dispersion * (2.0 * own - 1.0);
+    }
     let next = scatter(hit, outward);
     if !next.going { return false; }
     direction = next.direction;
@@ -597,6 +615,10 @@ fn bounce() -> bool {
     if next.sharp && side < 0.0 && !cross_glass(hit.object, absolute_ior, entering) {
         alpha = TOO_DEEP;
         return false;
+    }
+    if own >= 0.0 && wave < 0.0 && next.sharp && side < 0.0 {
+        weight *= hue(own);
+        wave = own;
     }
     weight *= next.weight * hit.occlusion;
     if next.body && hit.below > 0.0 && random() < hit.below {

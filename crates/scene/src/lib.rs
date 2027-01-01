@@ -147,6 +147,7 @@ mod surface_shading;
 mod uv_layer_scene;
 mod uv_layout;
 mod uv_textures;
+mod waves;
 #[cfg(feature = "wireframe")]
 mod wireframe;
 

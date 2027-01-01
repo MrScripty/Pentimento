@@ -109,6 +109,7 @@ struct Part {
 #[cfg_attr(test, derive(Debug))]
 struct Material {
     standard: StandardMaterial,
+    waves: crate::waves::Waves,
     finish: finish::Inputs,
     color: Option<usize>,
     /// Roughness and metalness.

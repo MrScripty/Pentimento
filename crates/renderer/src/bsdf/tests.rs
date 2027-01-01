@@ -26,6 +26,9 @@ fn surface() -> Hit {
         emission: Vec3::ZERO,
         metallic: 0.,
         roughness: 0.6,
+        stretch: None,
+        film: None,
+        dispersion: 0.,
     }
 }
 
@@ -59,7 +62,7 @@ fn white_rough_metal_returns_the_known_single_scattering_loss() {
     let l = Vec3::new(0.8, 0., 0.6);
     let expected = Vec3::splat(1. / (TAU * (1. + l.z)));
     let half = (Vec3::Z + l).normalize();
-    let bare = Ggx::new(1.).reflection(Vec3::Z, half, 1., l.z);
+    let bare = Ggx::new(Vec3::Z, 1.).reflection(half, Vec3::Z, l);
     assert!(Vec3::splat(bare).abs_diff_eq(expected, 1e-6));
     assert!(metal.brdf(Vec3::Z, l).min_element() > bare);
     let integral = Vec3::ONE;
@@ -71,6 +74,40 @@ fn white_rough_metal_returns_the_known_single_scattering_loss() {
     assert!((probability - 0.5 * (1. + multiple)).abs() < 0.005);
     let density = (1. - multiple) / (4. * PI) + multiple * l.z / PI;
     assert!((metal.reflection_pdf(Vec3::Z, l) - density).abs() < 1e-4);
+}
+
+/// Integrate over the hemisphere, and compare with what sampling finds.
+fn assert_consistent(hit: &Hit, view: Vec3) -> Vec3 {
+    let mut integral = Vec3::ZERO;
+    let mut probability = 0.;
+    let steps = 128;
+    for i in 0..steps {
+        let z = (i as f32 + 0.5) / steps as f32;
+        let radius = (1. - z * z).sqrt();
+        for j in 0..steps {
+            let (s, c) = (TAU * j as f32 / steps as f32).sin_cos();
+            let dir = Vec3::new(c * radius, s * radius, z);
+            let (forward, back) = (hit.brdf(view, dir), hit.brdf(dir, view));
+            assert!(
+                (forward - back).abs().max_element() < 2e-5 * (1. + forward.max_element()),
+                "{forward} {back}"
+            );
+            integral += forward * z;
+            probability += hit.reflection_pdf(view, dir);
+        }
+    }
+    integral *= TAU / (steps * steps) as f32;
+    probability *= TAU / (steps * steps) as f32;
+    let (sampled, frequency) = sampled_reflection(hit, view);
+    assert!(
+        (probability - frequency).abs() < 0.005,
+        "{probability} vs {frequency}"
+    );
+    assert!(
+        sampled.abs_diff_eq(integral, 0.01),
+        "{sampled} vs {integral}"
+    );
+    integral
 }
 
 #[test]
@@ -85,34 +122,146 @@ fn reciprocal_layered_reflection_matches_independent_hemisphere_quadrature() {
         ..surface()
     };
     let view = Vec3::new(0., 0.8, 0.6);
-    let mut integral = Vec3::ZERO;
-    let mut probability = 0.;
-    let steps = 128;
-    for i in 0..steps {
-        let z = (i as f32 + 0.5) / steps as f32;
-        let radius = (1. - z * z).sqrt();
-        for j in 0..steps {
-            let (s, c) = (TAU * j as f32 / steps as f32).sin_cos();
-            let dir = Vec3::new(c * radius, s * radius, z);
-            let forward = layered.brdf(view, dir);
-            assert!(forward.abs_diff_eq(layered.brdf(dir, view), 2e-5));
-            integral += forward * z;
-            probability += layered.reflection_pdf(view, dir);
+    let integral = assert_consistent(&layered, view);
+    assert!(integral.min_element() > 0. && integral.max_element() <= 1.);
+    assert_eq!(layered.brdf(view, Vec3::NEG_Z), Vec3::ZERO);
+}
+
+/// Brushed along a slanted direction.
+fn brushed(roughness: f32, amount: f32) -> Hit {
+    let along = Vec3::new(0.8, 0.6, 0.);
+    let (stretch, roughness) = Stretch::new(roughness, amount, along);
+    Hit {
+        roughness,
+        stretch: Some(stretch),
+        ..surface()
+    }
+}
+
+#[test]
+fn a_stretched_highlight_is_reciprocal_and_loses_little() {
+    let directions = [Vec3::new(0.6, 0., 0.8), Vec3::new(-0.48, 0.64, 0.6)];
+    for (roughness, amount) in [(0.45, 0.4), (0.6, 0.7), (0.5, 1.)] {
+        for view in directions {
+            let metal = Hit {
+                metallic: 1.,
+                ..brushed(roughness, amount)
+            };
+            let white = assert_consistent(&metal, view);
+            assert!(
+                white.abs_diff_eq(Vec3::ONE, 0.02),
+                "{roughness} {amount} {view}: {white}"
+            );
+            let plastic = Hit {
+                coat: 0.5,
+                ..brushed(roughness, amount)
+            };
+            let white = assert_consistent(&plastic, view);
+            assert!(
+                white.abs_diff_eq(Vec3::ONE, 0.02),
+                "{roughness} {amount} {view}: {white}"
+            );
         }
     }
-    integral *= TAU / (steps * steps) as f32;
-    probability *= TAU / (steps * steps) as f32;
-    assert!(integral.min_element() > 0. && integral.max_element() <= 1.);
-    let (sampled, frequency) = sampled_reflection(&layered, view);
-    assert!(
-        (probability - frequency).abs() < 0.005,
-        "{probability} vs {frequency}"
+}
+
+#[test]
+fn a_highlight_is_wider_along_its_direction_and_as_before_without_one() {
+    let hit = Hit {
+        metallic: 1.,
+        ..brushed(0.3, 0.8)
+    };
+    let along = Vec3::new(0.8, 0.6, 0.);
+    let across = Vec3::new(-0.6, 0.8, 0.);
+    let tilted = |side: Vec3| (side * 0.6 + Vec3::Z * 0.8).normalize();
+    // Without the light that bounces between the grooves, which leaves in all directions.
+    let once = |side: Vec3| {
+        let light = tilted(side);
+        let half = (Vec3::Z + light).normalize();
+        hit.lobe(0.).reflection(half, Vec3::Z, light)
+    };
+    assert!(once(along) > 20. * once(across));
+    assert!(hit.shine(Vec3::Z, tilted(along)).x > 4. * hit.shine(Vec3::Z, tilted(across)).x);
+    let round = Hit {
+        roughness: 0.3,
+        metallic: 1.,
+        ..surface()
+    };
+    let (stretch, _) = Stretch::new(0.3, 0., along);
+    let same = Hit {
+        stretch: Some(stretch),
+        ..round.clone()
+    };
+    let view = Vec3::new(0.3, 0.2, 0.9).normalize();
+    for dir in [
+        tilted(along),
+        tilted(across),
+        Vec3::Z,
+        -view.reflect(Vec3::Z),
+    ] {
+        let (a, b) = (round.brdf(view, dir), same.brdf(view, dir));
+        assert!(
+            (a - b).abs().max_element() < 1e-3 * (a.max_element() + 1.),
+            "{a} {b}"
+        );
+        let (a, b) = (
+            round.reflection_pdf(view, dir),
+            same.reflection_pdf(view, dir),
+        );
+        assert!((a - b).abs() < 1e-3 * (a + 1e-3), "{a} {b}");
+    }
+}
+
+#[test]
+fn a_film_colors_every_surface_without_making_light() {
+    for thickness in [120., 400., 900.] {
+        for (metallic, glass) in [(0., 0.), (1., 0.), (0., 1.)] {
+            let mut hit = Hit {
+                metallic,
+                glass,
+                roughness: 0.4,
+                color: Vec3::new(0.9, 0.7, 0.4),
+                ..surface()
+            };
+            let bare = hit.brdf(Vec3::Z, Vec3::Z);
+            hit.film = Film::new(
+                thickness,
+                1.4,
+                hit.dielectric_f0,
+                hit.color,
+                glam::Mat3::IDENTITY,
+            );
+            assert!(!hit.brdf(Vec3::Z, Vec3::Z).abs_diff_eq(bare, 1e-3));
+            for view in [view(0.9), view(0.35)] {
+                let light = assert_consistent(&hit, view);
+                assert!(
+                    light.min_element() > 0. && light.max_element() < 1.01,
+                    "{light}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_film_on_glass_reflects_the_same_from_both_sides() {
+    let mut hit = Hit {
+        glass: 1.,
+        ..surface()
+    };
+    hit.film = Film::new(
+        300.,
+        1.35,
+        hit.dielectric_f0,
+        hit.color,
+        glam::Mat3::IDENTITY,
     );
-    assert!(
-        sampled.abs_diff_eq(integral, 0.01),
-        "{sampled} vs {integral}"
-    );
-    assert_eq!(layered.brdf(view, Vec3::NEG_Z), Vec3::ZERO);
+    let outside = 0.6f32;
+    let inside = (1. - (1. - outside * outside) / 2.25).sqrt();
+    let entering = hit.glass_reflection(outside);
+    hit.entering = false;
+    assert!(entering.abs_diff_eq(hit.glass_reflection(inside), 1e-4));
+    assert_eq!(hit.glass_reflection(0.5), Vec3::ONE);
 }
 
 #[test]

@@ -147,7 +147,12 @@ struct Hit {
     color: Vec3,
     emission: Vec3,
     metallic: f32,
+    /// That of a stretched highlight has the same area.
     roughness: f32,
+    stretch: Option<bsdf::Stretch>,
+    film: Option<bsdf::Film>,
+    /// How far glass spreads the colors.
+    dispersion: f32,
 }
 
 struct Studio {
@@ -488,8 +493,18 @@ impl LightPath {
         if self.depth == settings.bounces {
             return false;
         }
-        let Some((mut dir, mut weight, sharp, body)) = hit.scatter_event(view, &mut self.random)
-        else {
+        // Each wave has its own way through glass. A path takes one on the first crossing.
+        let wave = (hit.dispersion > 0. && hit.dielectric_boundary())
+            .then(|| self.glass.wave.unwrap_or_else(|| self.random.next()));
+        let scattered = match wave {
+            None => hit.scatter_event(view, &mut self.random),
+            Some(wave) => Hit {
+                ior: hit.ior * bsdf::spread(boundary.ior, hit.dispersion, wave),
+                ..hit.clone()
+            }
+            .scatter_event(view, &mut self.random),
+        };
+        let Some((mut dir, mut weight, sharp, body)) = scattered else {
             return false;
         };
         let Some(mut origin) = hit.continuation_origin(dir) else {
@@ -501,6 +516,12 @@ impl LightPath {
         // facet. Thin-sheet transmission is diffuse and crosses no solid.
         if sharp && dir.dot(hit.normal) < 0. {
             self.glass.cross(boundary);
+            if self.glass.wave.is_none()
+                && let Some(wave) = wave
+            {
+                weight *= bsdf::hue(wave);
+                self.glass.wave = Some(wave);
+            }
         }
         if body
             && let Some(below) = &hit.below

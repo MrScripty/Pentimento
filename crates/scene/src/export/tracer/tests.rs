@@ -50,6 +50,7 @@ impl Scenery {
             finish: Finish {
                 amounts: [0.; 4],
                 map: None,
+                waves: Default::default(),
                 body,
             },
             from,

@@ -4,8 +4,9 @@
 //! takes over roughness and metalness. What the object had is kept beside the paint,
 //! so changes go there and the paint is laid over it anew.
 
+use crate::waves::Waves;
 use bevy::prelude::*;
-use pentimento_ipc::ObjectMaterial;
+use pentimento_ipc::{ObjectMaterial, Optics};
 
 #[cfg(feature = "mesh_painting")]
 use crate::surface_shading::{OwnSurface, ShownShading};
@@ -46,7 +47,8 @@ pub(crate) fn validate(material: &ObjectMaterial) -> Result<(), String> {
         .chain(&m.color)
         .chain(&m.emissive)
         .all(|v| unit(*v))
-        && (0.0..=MOST_STRENGTH).contains(&m.emissive_strength);
+        && (0.0..=MOST_STRENGTH).contains(&m.emissive_strength)
+        && m.optics.is_valid();
     valid
         .then_some(())
         .ok_or("These material values are not possible.".into())
@@ -87,8 +89,9 @@ fn projected(world: &World, entity: Entity) -> Option<Handle<StandardMaterial>> 
 
 pub(crate) fn read(world: &World, entity: Entity) -> Option<OwnMaterial> {
     let from = unpainted(world, entity)?;
+    let waves = Waves::of_object(world, entity);
     #[allow(unused_mut)]
-    let mut own = OwnMaterial::from_standard(&from);
+    let mut own = OwnMaterial::from_standard(&from).with_waves(waves);
     #[cfg(feature = "mesh_painting")]
     {
         own.surface = world.get(entity).cloned();
@@ -122,12 +125,25 @@ impl OwnMaterial {
                 clearcoat: unit(from.clearcoat),
                 clearcoat_roughness: unit(from.clearcoat_perceptual_roughness),
                 double_sided: from.double_sided,
+                optics: Optics {
+                    stretch: unit(from.anisotropy_strength),
+                    stretch_angle: from.anisotropy_rotation.to_degrees(),
+                    ior: from.ior.clamp(1.0, Optics::MOST_IOR),
+                    ..Optics::default()
+                },
             },
             #[cfg(feature = "mesh_painting")]
             surface: None,
             alpha: from.alpha_mode,
             culled: from.cull_mode,
         }
+    }
+
+    pub fn with_waves(mut self, waves: Waves) -> Self {
+        let optics = &mut self.values.optics;
+        (optics.film, optics.film_ior) = (waves.film, waves.film_ior);
+        optics.dispersion = waves.dispersion;
+        self
     }
 
     /// These values on the object, drawn as they need it.
@@ -205,6 +221,9 @@ impl OwnMaterial {
         to.clearcoat = v.clearcoat;
         to.clearcoat_perceptual_roughness = v.clearcoat_roughness;
         to.double_sided = v.double_sided;
+        to.anisotropy_strength = v.optics.stretch;
+        to.anisotropy_rotation = v.optics.stretch_angle.to_radians();
+        to.ior = v.optics.ior;
         to.cull_mode = self.culled;
         to.alpha_mode = self.alpha;
     }
@@ -220,6 +239,12 @@ impl OwnMaterial {
 /// Give an object this material. Objects that share one are separated first.
 pub(crate) fn write(world: &mut World, entity: Entity, next: &OwnMaterial) -> Result<(), String> {
     validate(&next.values)?;
+    write_standard(world, entity, next)?;
+    Waves::of(&next.values.optics).give(&mut world.entity_mut(entity));
+    Ok(())
+}
+
+fn write_standard(world: &mut World, entity: Entity, next: &OwnMaterial) -> Result<(), String> {
     let missing = "This object has no material that can be changed.";
     let handle = own_handle(world, entity).ok_or(missing)?;
     #[cfg(not(feature = "mesh_painting"))]
@@ -362,6 +387,7 @@ mod tests {
             clearcoat: 0.3,
             clearcoat_roughness: 0.1,
             double_sided: true,
+            optics: Default::default(),
         };
         write(&mut world, entity, &before.with(values.clone())).unwrap();
         let after = read(&world, entity).unwrap();

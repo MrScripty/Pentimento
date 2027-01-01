@@ -146,6 +146,16 @@ pub struct Material {
     pub glow: f32,
     pub sheen: f32,
     pub ior: f32,
+    /// How much longer the highlight is along the surface, as in glTF. It follows the first
+    /// texture coordinate, or the horizontal without coordinates.
+    pub anisotropy: f32,
+    /// Turns that direction, in radians.
+    pub anisotropy_rotation: f32,
+    /// A clear film on top, in nanometres. Zero for none.
+    pub film_thickness: f32,
+    pub film_ior: f32,
+    /// How far glass spreads the colors: 20 divided by the Abbe number, as in glTF.
+    pub dispersion: f32,
     pub unlit: bool,
     pub double_sided: bool,
     pub flip_normal_map_y: bool,
@@ -180,6 +190,11 @@ impl Default for Material {
             glow: 0.,
             sheen: 0.,
             ior: 1.5,
+            anisotropy: 0.,
+            anisotropy_rotation: 0.,
+            film_thickness: 0.,
+            film_ior: 1.3,
+            dispersion: 0.,
             unlit: false,
             double_sided: false,
             flip_normal_map_y: false,
@@ -195,6 +210,11 @@ impl Default for Material {
         }
     }
 }
+
+/// In nanometres. Thicker films show no color.
+pub const THICKEST_FILM: f32 = 5000.;
+/// Twice that of the densest flint glass.
+pub const MOST_DISPERSION: f32 = 2.;
 
 fn nonnegative(value: f32) -> bool {
     value.is_finite() && value >= 0.
@@ -248,10 +268,15 @@ impl Scene {
                 m.finish_coat,
                 m.glow,
                 m.sheen,
+                m.anisotropy,
             ];
             if !m.uv_transform.is_finite()
                 || !m.ior.is_finite()
                 || m.ior < 1.
+                || !m.anisotropy_rotation.is_finite()
+                || !(0. ..=THICKEST_FILM).contains(&m.film_thickness)
+                || !(1. ..=3.).contains(&m.film_ior)
+                || !(0. ..=MOST_DISPERSION).contains(&m.dispersion)
                 || !m
                     .base_color
                     .into_iter()

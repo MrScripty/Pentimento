@@ -105,6 +105,9 @@ pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(
                 m.finish_coat,
                 m.glow,
                 m.sheen,
+                m.anisotropy,
+                m.film_thickness,
+                m.dispersion,
                 m.body.scatter,
                 m.body.glow,
                 m.body.through,
@@ -114,7 +117,7 @@ pub(crate) fn validate(studio: &Studio, options: &Job, model: Model) -> Result<(
         {
             if model == Model::Ggx {
                 return Err(format!(
-                    "Object {} requires GGX with opaque alpha and no emission, coat, sheen, subsurface, vertex colors, MaterialX or maps other than base color",
+                    "Object {} requires GGX with opaque alpha and no emission, coat, sheen, subsurface, anisotropy, thin film, dispersion, vertex colors, MaterialX or maps other than base color",
                     object.id
                 ));
             }

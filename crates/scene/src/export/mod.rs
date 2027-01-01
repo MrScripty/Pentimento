@@ -307,6 +307,7 @@ fn copy_entities(world: &World, choice: Choice, entities: Vec<Entity>) -> Result
             handle.0.id(),
             finish.amounts.map(f32::to_bits),
             finish.map.as_ref().map(|_| entity),
+            finish.waves.key(),
             #[cfg(feature = "atmosphere")]
             (
                 choice.appearance.then(|| finish.body.key()),

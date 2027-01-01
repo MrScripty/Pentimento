@@ -10,7 +10,7 @@ use pentimento_frontend_core::{
     material_graph::{Catalog, MaterialGraph},
     numbers::Range,
 };
-use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial};
+use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial, Optics};
 
 pub(crate) fn show(
     ui: &mut Ui,
@@ -64,6 +64,7 @@ pub(crate) fn show(
         if shown.material.clearcoat > 0.0 {
             bar(ui, &mut next.clearcoat_roughness, "Coat roughness", "");
         }
+        optics(ui, &mut next.optics, &shown.material.optics);
         let glow = Range::new(0.0, 1000.0, 0.1).power(4.0);
         let glow = Slider::new("Glow", next.emissive_strength, glow)
             .hint("Light the object gives off. 1 is white on the screen; more blooms.");
@@ -80,6 +81,55 @@ pub(crate) fn show(
             asks.look(LookCommand::SetMaterial(next));
         }
     });
+}
+
+/// Brushed metal, films and glass, which the path tracer shows.
+fn optics(ui: &mut Ui, next: &mut Optics, shown: &Optics) {
+    let bar = |ui: &mut Ui, value: &mut f32, range: Range, label: &str, hint: &str| {
+        let asked = Slider::new(label, *value, range).hint(hint).show(ui);
+        *value = asked.unwrap_or(*value);
+    };
+    let about = "Draws highlights out in one direction, as on brushed metal and hair. \
+                 Shown in traced pictures.";
+    let share = Range::new(0.0, 1.0, 0.01);
+    bar(ui, &mut next.stretch, share, "Brushed", about);
+    if shown.stretch > 0.0 {
+        let about = "Turns the direction of the highlights. At 0 they follow the texture from \
+                     left to right.";
+        let angle = Range::new(-180.0, 180.0, 1.0);
+        bar(ui, &mut next.stretch_angle, angle, "Brush angle (°)", about);
+    }
+    let about = "A film as thin as light waves, like oil on water or a soap bubble. 200 to 600 nm \
+                 give the strongest colors. Shown in traced pictures.";
+    let thickness = Range::new(0.0, 2000.0, 5.0).power(2.0);
+    bar(ui, &mut next.film, thickness, "Thin film (nm)", about);
+    if shown.film > 0.0 {
+        let about = "How much the film bends light. Water has 1.33, oil 1.5.";
+        bar(
+            ui,
+            &mut next.film_ior,
+            Range::new(1.0, 2.5, 0.01),
+            "Film index",
+            about,
+        );
+    }
+    let about = "How much glass bends light. Water has 1.33, window glass 1.5, diamond 2.42.";
+    bar(
+        ui,
+        &mut next.ior,
+        Range::new(1.0, 3.0, 0.01),
+        "Glass index",
+        about,
+    );
+    let about = "How far glass spreads white light into colors. Window glass has 0.3, flint \
+                 glass 0.7. Shown in traced pictures.";
+    bar(
+        ui,
+        &mut next.dispersion,
+        Range::new(0.0, 2.0, 0.01),
+        "Rainbow",
+        about,
+    );
 }
 
 /// What an object has whose material is made of nodes.

@@ -10,6 +10,8 @@ pub(crate) struct Glass {
     // Empty paths do not allocate. Depth cannot exceed the number of bounces.
     layers: Vec<(u32, f32)>,
     left_initial: bool,
+    /// The one color that is left, from red to violet, once glass has spread the light.
+    pub(crate) wave: Option<f32>,
 }
 
 impl Hit {

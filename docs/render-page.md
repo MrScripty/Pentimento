@@ -127,6 +127,23 @@ name to look through it again. The camera symbol gives it the present view.
 its sides. A picture is as high as the whole window, so the bars at the top and
 bottom of the window cover a little of it.
 
+## Brushed metal, films and rainbows
+
+The material of an object has four looks that only traced pictures show in full:
+
+- **Brushed** draws highlights out in one direction, as on brushed metal, records
+  and hair. **Brush angle** turns that direction. It follows the texture
+  coordinates from left to right, or the horizontal on objects without any.
+- **Thin film** is a film as thin as the waves of light, like oil on water, a soap
+  bubble or heated steel. Its thickness in nanometres decides about the colors:
+  200 to 600 give the strongest.
+- **Glass index** says how much glass bends light: 1.33 for water, 1.5 for window
+  glass, 2.42 for diamond. Glass comes from the nodes of the material.
+- **Rainbow** is how far glass spreads white light into colors. It needs more
+  samples than clear glass.
+
+glTF files keep all four. Maps of them in a file are left out.
+
 ## The dock
 
 **Picture** has what saved pictures need. Its bounces, seed and noise reduction

@@ -769,7 +769,8 @@ fn capture(world: &mut World) -> Result<(ProjectDocument, Vec<(Entity, u64)>), S
                 .get::<Visibility>(entity)
                 .is_some_and(|v| *v == Visibility::Hidden),
             mesh: mesh.map(Arc::new),
-            material: MaterialDocument::capture(&material, images, &mut textures)?,
+            material: MaterialDocument::capture(&material, images, &mut textures)?
+                .with_waves(crate::waves::Waves::of_object(world, entity)),
             canvas,
             projection,
             paintable,
@@ -1648,6 +1649,7 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         .collect();
     for object in prepared.objects {
         let o = object.document;
+        let waves = o.material.waves();
         let material = o
             .material
             .restore(&mut world.resource_mut::<Assets<Image>>(), &textures);
@@ -1735,6 +1737,7 @@ fn install(world: &mut World, prepared: PreparedProject) -> Result<(), String> {
         if let Some(height) = o.painted_height {
             entity.insert(crate::painted_height::PaintedHeight(height));
         }
+        waves.give(&mut entity);
         #[cfg(feature = "mesh_painting")]
         if let Some(graph) = o.material_graph
             && let Ok((own, _)) = crate::surface_shading::OwnSurface::of(graph)

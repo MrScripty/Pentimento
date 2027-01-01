@@ -64,6 +64,7 @@ pub(super) struct Look {
     far_color: [f32; 4],
     uv: [f32; 4],
     shift: [f32; 4],
+    fine: [f32; 4],
     maps_a: [u32; 4],
     maps_b: [u32; 4],
     maps_c: [u32; 4],
@@ -440,7 +441,13 @@ pub(super) fn looks(studio: &Studio) -> Vec<Look> {
                 .extend(body.reach_texture.map_or(0., |(_, scale)| scale))
                 .to_array(),
             uv: uv.matrix2.to_cols_array(),
-            shift: [uv.translation.x, uv.translation.y, 0., 0.],
+            shift: [uv.translation.x, uv.translation.y, m.dispersion, 0.],
+            fine: [
+                m.anisotropy,
+                m.anisotropy_rotation,
+                m.film_thickness,
+                m.film_ior,
+            ],
             maps_a: [
                 map(m.base_texture),
                 map(m.normal_texture),

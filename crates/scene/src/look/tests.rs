@@ -545,6 +545,14 @@ fn the_material_changes_below_the_paint() {
     values.color = [0.0, 0.0, 1.0];
     values.roughness = 0.25;
     values.clearcoat = 1.0;
+    values.optics = pentimento_ipc::Optics {
+        stretch: 0.5,
+        stretch_angle: 90.0,
+        film: 300.0,
+        ior: 2.0,
+        dispersion: 1.5,
+        ..Default::default()
+    };
     send(&mut app, LookCommand::SetMaterial(values.clone()));
     app.update();
     let texels = shown(&app, receiver);
@@ -574,6 +582,29 @@ fn the_material_changes_below_the_paint() {
             .all(|(a, b)| (a - b).abs() < 1.0e-4)
     );
     assert_eq!(opened.clearcoat, 1.0);
+    assert_eq!(opened.optics, values.optics);
+    // Ordinary values leave nothing behind.
+    let ordinary = pentimento_ipc::ObjectMaterial {
+        optics: Default::default(),
+        ..opened
+    };
+    send(&mut other, LookCommand::SetMaterial(ordinary));
+    assert!(
+        !other
+            .world()
+            .entity(receiver)
+            .contains::<crate::waves::Waves>()
+    );
+    object(&mut other, SceneObjectCommand::Undo);
+    assert_eq!(
+        state(&mut other).material.unwrap().material.optics,
+        values.optics
+    );
+    object(&mut other, SceneObjectCommand::Duplicate);
+    assert_eq!(
+        state(&mut other).material.unwrap().material.optics,
+        values.optics
+    );
 }
 
 /// The editor as it is with a renderer whose shaders know how light spreads.

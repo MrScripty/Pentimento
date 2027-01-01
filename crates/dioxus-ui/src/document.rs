@@ -793,6 +793,7 @@ mod tests {
                     clearcoat: 0.,
                     clearcoat_roughness: 0.4,
                     double_sided: false,
+                    optics: Default::default(),
                 },
                 surface: Some(SurfaceState {
                     graph: serde_json::to_value(graph).unwrap(),

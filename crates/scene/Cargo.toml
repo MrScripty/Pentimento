@@ -64,6 +64,7 @@ gltf = { version = "1.4.1", default-features = false, features = [
     "extras",
     "KHR_materials_unlit",
     "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
     "KHR_materials_specular",
     "KHR_materials_transmission",
     "KHR_materials_pbrSpecularGlossiness",

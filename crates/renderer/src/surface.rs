@@ -14,13 +14,8 @@ impl Geometry {
         })
     }
 
-    pub(super) fn mapped_normal(
-        &self,
-        face: u32,
-        normal: Vec3,
-        mut tangent_normal: Vec3,
-        flip_y: bool,
-    ) -> Option<Vec3> {
+    /// The direction of the first texture coordinate along the surface, and the one across.
+    fn tangents(&self, face: u32, normal: Vec3) -> Option<(Vec3, Vec3)> {
         let [a, b, c] = self.surface.face_positions(face);
         let [s, t, u] = self.surface.face_uvs(face)?;
         let (first, second) = (t - s, u - s);
@@ -31,12 +26,34 @@ impl Geometry {
         let tangent = ((b - a) * second.y - (c - a) * first.y) / determinant;
         let tangent = (tangent - normal * tangent.dot(normal)).try_normalize()?;
         let handedness = (b - a).cross(c - a).dot(normal).signum() * determinant.signum();
-        let other = normal.cross(tangent) * handedness;
+        Some((tangent, normal.cross(tangent) * handedness))
+    }
+
+    pub(super) fn mapped_normal(
+        &self,
+        face: u32,
+        normal: Vec3,
+        mut tangent_normal: Vec3,
+        flip_y: bool,
+    ) -> Option<Vec3> {
+        let (tangent, other) = self.tangents(face, normal)?;
         if flip_y {
             tangent_normal.y = -tangent_normal.y;
         }
         (tangent * tangent_normal.x + other * tangent_normal.y + normal * tangent_normal.z)
             .try_normalize()
+    }
+
+    /// Where a highlight is stretched to.
+    pub(super) fn grain(&self, face: u32, normal: Vec3, turn: f32) -> Vec3 {
+        let (along, across) = self.tangents(face, normal).unwrap_or_else(|| {
+            let along = Vec3::Y
+                .cross(normal)
+                .try_normalize()
+                .unwrap_or_else(|| normal.any_orthonormal_vector());
+            (along, normal.cross(along))
+        });
+        along * turn.cos() + across * turn.sin()
     }
 }
 
@@ -162,6 +179,7 @@ impl Studio {
         let occlusion = data(from.occlusion_texture).map_or(1., |v| v.x);
         let body = from.body.sample(data);
         let reflectance = body.reflections * data(from.reflectance_texture).map_or(1., |v| v.w);
+        let authored = normal;
         if let Some(texel) = data(from.normal_texture)
             && let Some(mapped) = object.mapped_normal(
                 point.face,
@@ -176,6 +194,17 @@ impl Studio {
         if !entering {
             normal = -normal;
         }
+        let rough = (from.roughness * surface.y).clamp(0., 1.);
+        let (stretch, roughness) = if from.anisotropy > 0. {
+            let along = object.grain(point.face, authored, from.anisotropy_rotation);
+            let (stretch, roughness) = bsdf::Stretch::new(rough, from.anisotropy, along);
+            (Some(stretch), roughness)
+        } else {
+            (None, rough)
+        };
+        let dielectric_f0 =
+            (to_working * Vec3::from_array(from.dielectric_f0) * reflectance.powi(2))
+                .clamp(Vec3::ZERO, Vec3::ONE);
         Some(Hit {
             diffuse_bsdf: None,
             object: object.index,
@@ -196,10 +225,7 @@ impl Studio {
             two_sided: from.double_sided,
             occlusion,
             ior: from.ior.max(1.),
-            dielectric_f0: (to_working
-                * Vec3::from_array(from.dielectric_f0)
-                * reflectance.powi(2))
-            .clamp(Vec3::ZERO, Vec3::ONE),
+            dielectric_f0,
             transmission_color: color,
             coat_roughness: if coat >= from.coat {
                 0.12
@@ -220,7 +246,16 @@ impl Studio {
                     + base.truncate() * (4. * emission * unit)
             },
             metallic: (from.metallic * surface.z).clamp(0., 1.),
-            roughness: (from.roughness * surface.y).clamp(0., 1.),
+            roughness,
+            stretch,
+            film: bsdf::Film::new(
+                from.film_thickness,
+                from.film_ior,
+                dielectric_f0,
+                color,
+                to_working,
+            ),
+            dispersion: from.dispersion,
         })
     }
 

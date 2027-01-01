@@ -650,7 +650,7 @@ mod tests {
             let mut shot = Snapshot::project(world).unwrap();
             assert_eq!(shot.saving.device, RenderDevice::Cpu, "without the page");
             shot.saving.device = device;
-            let (height, mut last) = (shot.height(), 0);
+            let (height, mut last) = (shot.settings.height as usize, 0);
             let bytes = shot.encode(exr, |rows, total| {
                 assert!(rows >= last && total == height);
                 last = rows;

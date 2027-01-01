@@ -1,6 +1,7 @@
 //! Meshes, images and materials of a project. Unsupported data is refused, never
 //! silently dropped.
 use crate::surface_cache::copied;
+use crate::waves::Waves;
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageSampler, ImageSamplerDescriptor},
@@ -9,6 +10,7 @@ use bevy::{
     prelude::*,
     render::render_resource::{Extent3d, Face, PrimitiveTopology, TextureDimension, TextureFormat},
 };
+use pentimento_ipc::Optics;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -623,6 +625,16 @@ struct MoreDocument {
     /// Strength and roughness of the coat.
     #[serde(skip_serializing_if = "Option::is_none")]
     clearcoat: Option<[f32; 2]>,
+    /// How much longer highlights are in one direction, and its angle in radians.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anisotropy: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ior: Option<f32>,
+    /// Thickness of a film in nanometres, and its index of refraction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    film: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dispersion: Option<f32>,
 }
 impl MoreDocument {
     fn is_empty(&self) -> bool {
@@ -694,14 +706,11 @@ impl MaterialDocument {
             diffuse_transmission,
             specular_transmission,
             thickness,
-            ior,
             attenuation_distance,
             attenuation_color,
             normal_map_channel,
             flip_normal_map_y,
             occlusion_channel,
-            anisotropy_strength,
-            anisotropy_rotation,
             depth_map,
             parallax_depth_scale,
             parallax_mapping_method,
@@ -733,6 +742,12 @@ impl MaterialDocument {
             clearcoat: (m.clearcoat != d.clearcoat
                 || m.clearcoat_perceptual_roughness != d.clearcoat_perceptual_roughness)
                 .then_some([m.clearcoat, m.clearcoat_perceptual_roughness]),
+            anisotropy: (m.anisotropy_strength != d.anisotropy_strength
+                || m.anisotropy_rotation != d.anisotropy_rotation)
+                .then_some([m.anisotropy_strength, m.anisotropy_rotation]),
+            ior: (m.ior != d.ior).then_some(m.ior),
+            film: None,
+            dispersion: None,
         };
         let out = Self {
             more,
@@ -791,6 +806,7 @@ impl MaterialDocument {
         let coat = self.more.clearcoat.unwrap_or_default();
         if !light.iter().all(|v| (0.0..=f32::MAX).contains(v))
             || !coat.iter().all(|v| (0.0..=1.0).contains(v))
+            || !self.optics().is_valid()
             || self.texture.is_some() && self.more.color_texture.is_some()
         {
             return Err("Invalid project material numbers".into());
@@ -822,6 +838,38 @@ impl MaterialDocument {
         }
     }
 
+    fn optics(&self) -> Optics {
+        let usual = Optics::default();
+        let [stretch, turn] = self.more.anisotropy.unwrap_or_default();
+        let [film, film_ior] = self.more.film.unwrap_or([usual.film, usual.film_ior]);
+        Optics {
+            stretch,
+            stretch_angle: turn.to_degrees(),
+            film,
+            film_ior,
+            ior: self.more.ior.unwrap_or(usual.ior),
+            dispersion: self.more.dispersion.unwrap_or(usual.dispersion),
+        }
+    }
+
+    /// What only the path tracer shows.
+    pub(crate) fn waves(&self) -> Waves {
+        let optics = self.optics();
+        Waves {
+            film: optics.film,
+            film_ior: optics.film_ior,
+            dispersion: optics.dispersion,
+        }
+    }
+
+    pub(crate) fn with_waves(mut self, waves: Waves) -> Self {
+        let usual = Waves::default();
+        self.more.film = ((waves.film, waves.film_ior) != (usual.film, usual.film_ior))
+            .then_some([waves.film, waves.film_ior]);
+        self.more.dispersion = (waves.dispersion != usual.dispersion).then_some(waves.dispersion);
+        self
+    }
+
     /// Material parameters without allocating the underlying texture assets.
     fn standard(&self) -> StandardMaterial {
         let usual = StandardMaterial::default();
@@ -836,6 +884,9 @@ impl MaterialDocument {
             clearcoat: coat.map_or(usual.clearcoat, |c| c[0]),
             clearcoat_perceptual_roughness: coat
                 .map_or(usual.clearcoat_perceptual_roughness, |c| c[1]),
+            anisotropy_strength: self.more.anisotropy.unwrap_or_default()[0],
+            anisotropy_rotation: self.more.anisotropy.unwrap_or_default()[1],
+            ior: self.more.ior.unwrap_or(usual.ior),
             perceptual_roughness: self.roughness,
             metallic: self.metallic,
             reflectance: self.reflectance,

@@ -181,6 +181,27 @@ fn material(look: &Look, pictures: &[Picture], extra: &mut Vec<Picture>) -> Valu
             "clearcoatRoughnessFactor": if coat > from.clearcoat {0.12} else {from.clearcoat_perceptual_roughness},
         });
     }
+    if from.anisotropy_strength > 0.0 {
+        extensions["KHR_materials_anisotropy"] = json!({
+            "anisotropyStrength": from.anisotropy_strength,
+            "anisotropyRotation": from.anisotropy_rotation,
+        });
+    }
+    if from.ior != StandardMaterial::default().ior {
+        extensions["KHR_materials_ior"] = json!({ "ior": from.ior });
+    }
+    let waves = look.finish.waves;
+    if waves.film > 0.0 {
+        extensions["KHR_materials_iridescence"] = json!({
+            "iridescenceFactor": 1.0,
+            "iridescenceIor": waves.film_ior,
+            "iridescenceThicknessMinimum": waves.film,
+            "iridescenceThicknessMaximum": waves.film,
+        });
+    }
+    if waves.dispersion > 0.0 {
+        extensions["KHR_materials_dispersion"] = json!({ "dispersion": waves.dispersion });
+    }
     finishes::textures(look, pictures, extra, &mut material, &mut extensions);
     // Nothing says yet how light spreads below a surface, only how it goes through.
     #[cfg(feature = "mesh_painting")]

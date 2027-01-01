@@ -4,7 +4,7 @@
 
 **Next slice** Merge `renderer/page` and then `renderer/gpu` into the parent. Then begin the materials (M4), which also bring MaterialX graphs to the card.
 
-[Goal](goal.md) · [Issues](issues.md) · [Record of the foundation](reports/foundation.md) · [Record of the GPU path](reports/gpu-path.md) · [Renderer guide](../../renderer.md)
+[Goal](goal.md) · [Issues](issues.md) · [Record of the foundation](reports/foundation.md) · [Record of the GPU path](reports/gpu-path.md) · [Record of the materials](reports/materials.md) · [Renderer guide](../../renderer.md)
 
 ## Decisions
 
@@ -25,7 +25,7 @@
 | M2b | Lighting and look development tools | Lights, solo, groups, highlight placement, materials, comparison and snapshots work in the window and undo. | Done, merge pending |
 | M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Done, merge pending. [Open points](issues.md#r--render-page) |
 | M3 | Complete GPU path | Everything an editor can build is traced on the card and matches the CPU within noise. The reef renders. Time and memory recorded. | [Recorded](reports/gpu-path.md), checks pending |
-| M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. MaterialX graphs and fog run on the card, and the hybrid and resident paths go. | Planned |
+| M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. MaterialX graphs and fog run on the card, and the hybrid and resident paths go. | [Stretched highlights, films and dispersion](reports/materials.md) done, rest open |
 | M5 | Motion and effects | Blur, hair, uneven volumes and steady filtering match references on fixtures. | Planned |
 | M6 | Color and output | Views and files agree with OpenColorIO. Deep EXR read by an independent program. | Planned |
 | M7 | Proof | Reference scenes published with error, time and memory against Cycles. | Planned |

@@ -42,6 +42,7 @@ fn material() -> ObjectMaterial {
         clearcoat: 0.0,
         clearcoat_roughness: 0.5,
         double_sided: false,
+        optics: Default::default(),
     }
 }
 

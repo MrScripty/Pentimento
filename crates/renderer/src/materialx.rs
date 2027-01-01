@@ -701,6 +701,9 @@ impl Program {
             emission: registers[s.emission_color].truncate() * registers[s.emission].x.max(0.),
             metallic: factor(s.metalness),
             roughness: factor(s.roughness),
+            stretch: None,
+            film: None,
+            dispersion: 0.,
         }
     }
 }

@@ -41,7 +41,7 @@ fn average(values: &Split) -> Vec2 {
 }
 
 fn kernel(roughness: f32) -> [Split; SIZE] {
-    let lobe = Ggx::new(roughness);
+    let lobe = Ggx::new(Vec3::Z, roughness);
     std::array::from_fn(|column| {
         let nv = (column as f32 / (SIZE - 1) as f32).max(0.001);
         let view = Vec3::new((1. - nv * nv).sqrt(), 0., nv);
@@ -51,12 +51,13 @@ fn kernel(roughness: f32) -> [Split; SIZE] {
                 ((i % STEPS) as f32 + 0.5) / STEPS as f32,
                 ((i / STEPS) as f32 + 0.5) / STEPS as f32,
             );
-            let half = lobe.visible_normal(Vec3::Z, view, nv, u);
-            let nl = (-view).reflect(half).z;
+            let half = lobe.visible_normal(view, u);
+            let light = (-view).reflect(half);
+            let nl = light.z;
             if nl > 0. {
                 let rim = (1. - view.dot(half).clamp(0., 1.)).powi(5);
-                let weight =
-                    Vec2::new(1. - rim, rim) * lobe.visibility(nv, nl) / (STEPS * STEPS) as f32;
+                let weight = Vec2::new(1. - rim, rim) * lobe.visibility(view, light)
+                    / (STEPS * STEPS) as f32;
                 let place = nl.min(1.) * (SIZE - 1) as f32;
                 let i = place as usize;
                 weights[i] += weight * (1. - place.fract());
@@ -123,6 +124,7 @@ pub(crate) fn energy_tables() -> Vec<[f32; 2]> {
         .chain(rows.iter().map(|r| r.average))
         .chain(coats().flat_map(|c| c.exit))
         .chain(coats().flat_map(|c| [c.once, c.twice]))
+        .chain(stretched::table())
         .map(|v| v.to_array())
         .collect()
 }
@@ -141,9 +143,14 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    fn new(hit: &Hit, cosine: Option<f32>) -> Self {
+    /// For a direction, which can also be below the surface, or for the mean of all.
+    fn new(hit: &Hit, direction: Option<Vec3>) -> Self {
+        let cosine = direction.map(|d| hit.normal.dot(d).abs());
         let mut pass = 1.;
-        let mut base = split(hit.roughness, cosine);
+        let mut base = match &hit.stretch {
+            None => split(hit.roughness, cosine),
+            Some(stretch) => stretch.energy(direction.zip(cosine)),
+        };
         if hit.coat > 0. {
             let coat = split(hit.coat_roughness, cosine);
             pass -= hit.coat * (COAT_F0.x * coat.x + coat.y);
@@ -160,14 +167,15 @@ impl Budget {
         }
         Self {
             pass: pass.clamp(0., 1.),
-            dielectric: hit.dielectric_f0 * base.x + base.y,
+            dielectric: hit.table_f0(false, cosine) * base.x + base.y,
             white: (base.x + base.y).min(1.),
         }
     }
 
     pub(super) fn coat_share(self, hit: &Hit) -> f32 {
         let coat = 1. - self.pass;
-        let base = self.dielectric.lerp(hit.color * self.white, hit.metallic);
+        let metal = hit.table_f0(true, None) * self.white;
+        let base = self.dielectric.lerp(metal, hit.metallic);
         coat / (coat + self.pass * base.element_sum() / 3.).max(1e-6)
     }
 
@@ -189,8 +197,8 @@ impl Budget {
 }
 
 impl Hit {
-    pub(super) fn budget(&self, cosine: f32) -> Budget {
-        Budget::new(self, Some(cosine))
+    pub(super) fn budget(&self, direction: Vec3) -> Budget {
+        Budget::new(self, Some(direction))
     }
 
     pub(super) fn matte_energy(&self, v: Budget, l: Budget) -> Vec3 {
@@ -202,7 +210,7 @@ impl Hit {
         let missing = v.metal() * l.metal() / avg.metal().max(1e-6);
         // Schlick's cosine-weighted average and the geometric series of
         // subsequent inter-facet reflections, including absorption.
-        let f = self.color.min(Vec3::ONE) * (20. / 21.) + (1. / 21.);
+        let f = self.table_f0(true, None).min(Vec3::ONE) * (20. / 21.) + (1. / 21.);
         let multiple = f * f * avg.white / (Vec3::ONE - f * (1. - avg.white));
         multiple * missing
     }
@@ -211,7 +219,7 @@ impl Hit {
         if self.unlit || self.diffuse_only() {
             return self.color;
         }
-        let v = self.budget(self.normal.dot(view));
+        let v = self.budget(view);
         let body = self.color.lerp(self.sheet.1, self.sheet.0);
         let glass = self
             .transmission_color
@@ -219,7 +227,7 @@ impl Hit {
         let matte = v.dielectric * v.pass + v.body() * body;
         let base = matte
             .lerp(glass * v.pass, self.glass)
-            .lerp(self.color * v.pass, self.metallic);
+            .lerp(self.table_f0(true, None) * v.pass, self.metallic);
         base + (1. - v.pass)
     }
 }
