@@ -409,12 +409,14 @@ fn a_picture_grows_in_steps_and_shows_every_pass() {
             assert!(a.into_iter().zip(b).all(same), "{a:?} {b:?}");
         }
         let traced = last.samples as usize * 203 * 117 + last.next_pixel;
-        assert_eq!(last.paths, traced as u64);
+        // The rows of an unfinished sweep may have several samples already.
+        assert!(last.paths >= traced as u64);
         assert!(shown.pixels().take(traced).all(|p| p[3] > 0.99));
         for pass in Pass::ALL {
             assert_eq!(run.pass_rgba8(pass).unwrap().len(), 203 * 117 * 4);
         }
     }
+    assert_eq!(last.paths, 9 * 203 * 117);
     let whole = run.preview().unwrap();
     let done = run.finish(|_, _| true).unwrap().unwrap();
     assert!(

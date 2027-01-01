@@ -23,7 +23,9 @@ cargo run --locked -p pentimento-renderer --no-default-features --example headle
 4. Submit a `Job` with camera, sample budget, device, output space and optional passes. `render` calls the progress callback between batches with completed and total rows. Returning false cancels the job and yields `Ok(None)`. The next job starts with an empty film.
 5. Read `frame.pixels()` for premultiplied scene-linear RGBA in row-major order, or use `frame.encode(OutputFormat::Exr)`. PNG requires Rec.709 output and no extra passes. See the [color controls](../../docs/renderer.md#color-management).
 
-Enable default features to include the hybrid GPU path. Set `job.device = RenderDevice::Gpu` to use hardware traversal and CPU shading. A GPU request returns an error if the adapter is unavailable. Repeated jobs on one renderer reuse the device.
+Default features include the GPU. `renderer.gpu_progressive(&job)` traces whole pictures on the card. Call `step` until the progress is complete, show `cleaned_preview` in between and end with `finish`. It refuses MaterialX graphs, fog, the Halton sampler and adaptive sampling with the reason. Compiling the shader takes some seconds the first time, so call `prepare_gpu` early from a thread of its own.
+
+The hybrid path takes everything that the CPU does. Set `job.device = RenderDevice::Gpu` to use hardware traversal and CPU shading. A GPU request returns an error if the adapter is unavailable. Repeated jobs on one renderer reuse the device.
 
 ## Preview, pause and resume CPU jobs
 

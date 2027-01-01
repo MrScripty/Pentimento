@@ -276,7 +276,8 @@ impl Capture {
                     .map(|(((record, receiver), position), parts)| {
                         *position = vector(record);
                         (receiver.object, receiver.count) = (record[3], record[4]);
-                        for (part, value) in parts.iter_mut().zip(record[HEAD..].chunks_exact(3)) {
+                        for (part, value) in parts.iter_mut().zip(record[HEAD..].as_chunks::<3>().0)
+                        {
                             *part = vector(value);
                         }
                         parts.iter().all(|p| p.is_finite())
@@ -288,7 +289,10 @@ impl Capture {
                 for record in values.chunks_exact(size) {
                     let extra = self.extra(first + record[0] as usize, record[3])?;
                     extra.receiver.count += record[4];
-                    for (part, value) in extra.parts.iter_mut().zip(record[HEAD..].chunks_exact(3))
+                    for (part, value) in extra
+                        .parts
+                        .iter_mut()
+                        .zip(record[HEAD..].as_chunks::<3>().0)
                     {
                         *part += vector(value);
                         if !part.is_finite() {

@@ -186,6 +186,11 @@ impl Gpu {
             .map_err(|e| format!("The GPU stopped: {e}"))
     }
 
+    /// Give back the memory of what was dropped. The device keeps it until it is asked.
+    fn settle(&self) -> Result<(), String> {
+        self.wait(self.queue.submit([]))
+    }
+
     /// Copy parts of buffers to the host, each from a place on and with a size.
     fn read(&self, parts: &[(&Buffer, u64, u64)]) -> Result<Vec<Vec<[f32; 4]>>, String> {
         checked(&self.device, || {
@@ -477,6 +482,8 @@ impl Tracer {
             return Err("The GPU does not trace MaterialX graphs yet. Choose the CPU.".into());
         }
         let engine = Engine::get()?;
+        // Two copies of a large scene may not fit.
+        engine.gpu.settle()?;
         Ok(Self {
             solid: Solid::new(&engine.gpu, studio)?,
             engine,

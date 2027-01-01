@@ -53,7 +53,7 @@ pub(super) fn capture(world: &mut World) -> Result<Vec<Canvas>, String> {
             .iter()
             .map(|p| place.transform_point3(Vec3::from(*p)))
             .collect();
-        let corners = quad.indices.chunks_exact(3).map(|v| [v[0], v[1], v[2]]);
+        let corners = quad.indices.as_chunks::<3>().0.iter().copied();
         let surface = painting::RayMesh::new(positions, corners.collect(), quad.uvs)
             .map_err(|e| format!("Cannot show a canvas: {e:?}"))?;
         let mut color = Vec4::from_array(material.base_color.to_linear().to_f32_array());

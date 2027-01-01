@@ -611,14 +611,16 @@ fn at_once(
 
 /// A picture that grows, wherever it is traced.
 enum Growing<'a> {
-    Cpu(render::Progressive<'a>),
+    Cpu(Box<render::Progressive<'a>>),
     Gpu(Box<render::GpuProgressive>),
 }
 
 impl<'a> Growing<'a> {
     fn new(renderer: &'a mut render::Renderer, job: &render::Job) -> Result<Self, String> {
         Ok(match job.device {
-            render::RenderDevice::Cpu => Self::Cpu(renderer.progressive(job, "traced view")?),
+            render::RenderDevice::Cpu => {
+                Self::Cpu(Box::new(renderer.progressive(job, "traced view")?))
+            }
             render::RenderDevice::Gpu => Self::Gpu(Box::new(renderer.gpu_progressive(job)?)),
         })
     }
@@ -760,7 +762,13 @@ fn fill(rgba: &mut [u8], size: [u32; 2], from: usize, place: [f32; 4], coarse: &
         ((inside * small[i] as f32).max(0.) as usize).min(small[i] as usize - 1)
     };
     let columns: Vec<_> = (0..width).map(|x| along(x, 0)).collect();
-    for (i, pixel) in rgba.chunks_exact_mut(4).enumerate().skip(from) {
+    for (i, pixel) in rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .skip(from)
+    {
         let at = (along(i / width, 1) * small[0] as usize + columns[i % width]) * 4;
         pixel.copy_from_slice(&pixels[at..at + 4]);
     }

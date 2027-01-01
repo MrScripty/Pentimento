@@ -168,7 +168,9 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
     if d[z] == 0.0 || root == NONE { return hit; }
     loop {
         let count = next >> COUNT_SHIFT;
-        if count > 0u {
+        if next == NONE {
+            // Take another one from the stack.
+        } else if count > 0u {
             let first = next & PLACE;
             var ends = false;
             for (var i = first; i < first + count; i++) {
@@ -206,14 +208,12 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
             if a < FAR { next = left; continue; }
             if b < FAR { next = right; continue; }
         }
-        // Skip what begins behind the nearest hit.
-        var found = false;
-        while height > 0u && !found {
-            height--;
-            next = stack[height].x;
-            found = bitcast<f32>(stack[height].y) <= nearest;
-        }
-        if !found { break; }
+        // Skip what begins behind the nearest hit. A loop of its own for that makes the
+        // Mesa driver for Intel lose hits.
+        if height == 0u { break; }
+        height--;
+        next = stack[height].x;
+        if bitcast<f32>(stack[height].y) > nearest { next = NONE; }
     }
     if hit.triangle != NONE {
         let tri = triangles[hit.triangle];
