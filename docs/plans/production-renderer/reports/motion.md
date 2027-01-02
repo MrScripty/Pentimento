@@ -16,6 +16,6 @@ The editor samples the clip at the beginning, in the middle and at the end. It a
 
 | Claim | Check | Result |
 | --- | --- | --- |
-| A pixel holds an object for the share of time that it covers it | [Motion tests](../../../../crates/renderer/tests/motion.rs) | RESULT |
-| Blur is the average of pictures at single moments, for a mesh, a skeleton and the camera | The same tests, on both devices | RESULT |
+| A pixel holds an object for the share of time that it covers it | [Motion tests](../../../../crates/renderer/tests/motion.rs) | Passes on both |
+| Blur is the average of pictures at single moments, for a mesh, a skeleton and the camera | The same tests, on both devices | Passes |
 | Scenes at rest keep their pictures and their speed | The reef before and after | RESULT |
