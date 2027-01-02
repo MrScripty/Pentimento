@@ -310,6 +310,7 @@ impl LightPath {
                 ^ 0xfa3f_56db_6182_a471,
         ));
         let (mut chosen, mut all) = (None, 0.);
+        let before = self.radiance;
         for (i, span) in spans.iter().enumerate() {
             let volumes = &studio.volumes;
             let light = volumes.emitted(spans, i, self.origin, self.dir, &mut random);
@@ -331,6 +332,12 @@ impl LightPath {
             }
         }
         let keep: Vec3 = spans.iter().map(|span| span.pass()).product();
+        if self.depth == 0 {
+            let far = chosen
+                .as_ref()
+                .map(|(fork, _)| fork.origin.distance(self.origin));
+            self.fog = (self.radiance - before).extend(far.unwrap_or_default());
+        }
         if let Some((mut fork, light)) = chosen {
             fork.throughput *= all / light;
             if self.depth == 0 {
@@ -373,6 +380,7 @@ impl LightPath {
         (self.depth, self.scatterings) = (0, 0);
         self.glass = bsdf::Glass::default();
         self.entry = None;
+        self.resumed = Some(self.radiance);
         self.enter(*fork);
         true
     }

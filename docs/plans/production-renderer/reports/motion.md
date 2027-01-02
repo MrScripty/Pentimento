@@ -58,17 +58,21 @@ The samples go where a frame would still flicker, as the frames before tell. [`s
 
 | Scene | Alone, as before | Even | By noise | By flicker, now used | Even in the same time | Knowing the errors |
 | --- | --- | --- | --- | --- | --- | --- |
-| Box | 0.93 | 0.71 | 0.63 | 0.56 | 0.71 | 0.54 |
+| Box | 0.93 | 0.71 | 0.63 | 0.56 | 0.56 | 0.54 |
 | Fur | 5.83 | 5.71 | 5.35 | 4.18 | 5.47 | 3.81 |
-| Grass | 5.28 | 3.96 | 3.72 | 3.61 | 3.19 | 3.51 |
-| Glass | 1.84 | 1.25 | 1.09 | 0.91 | 1.15 | 0.89 |
-| Fog | 2.50 | 2.43 | 2.42 | 1.77 | 1.98 | 1.73 |
+| Grass | 5.28 | 3.96 | 3.72 | 3.61 | 3.40 | 3.51 |
+| Glass | 1.84 | 1.25 | 1.09 | 0.91 | 0.99 | 0.89 |
+| Fog | 1.05 | 0.77 | 0.79 | 0.77 | 0.67 | 0.70 |
 
-These have the time of 16 even paths per pixel. The times come from pictures of 1280 × 720 on a laptop RTX 5090 that other programs used as well, so they are rough. At 64 paths, soft shadows and grass gain nothing over even samples in the same time, and fur still a quarter.
+These have the time of 16 even paths per pixel. The times come from pictures of 1280 × 720 on a laptop RTX 5090 that other programs used as well, so they are rough. Planning takes as long as several cheap paths: for soft shadows, even samples in the same time are as good, and for grass and fog they are better. Fur and glass gain. At 64 paths, soft shadows and grass gain nothing over even samples in the same time, and fur still a quarter.
 
 **What a better guess could gain** A guess that knows the error of every pixel beforehand flickers 2% to 9% less. Choosing pixels by a trained model is therefore not worth it. The filter is where a model could help.
 
-**Limits** Passes, light groups and adaptive sampling by a threshold are cleaned frame by frame. Smoke before a surface is not filtered at all yet and only gets more samples. Jagged edges need samples, as the filter leaves them alone.
+**Limits** Passes, light groups and adaptive sampling by a threshold are cleaned frame by frame. Jagged edges need samples, as the filter leaves them alone.
+
+## Fog in the noise reduction
+
+Fog scatters light to the eye that has nothing to do with the surface behind it. The filter used to mix both, and skipped fog before the sky. Now it cleans the light of fog by itself, on both devices and across the frames of an animation. With 16 samples, a block of fog is off by 0.009 instead of 0.058. The fog scene of the comparison above flickered by 1.77 before and by 0.77 after.
 
 ## Checks
 
@@ -90,4 +94,5 @@ These have the time of 16 even paths per pixel. The times come from pictures of 
 | Sharing costs other scenes nothing | The reef, three turns each | 2.12 and 2.13 million paths a second |
 | Scenes at rest keep their pictures and their speed | The reef, 1600 × 1000, three turns each | 2.49 and 2.52 million paths a second |
 | Surfaces of an animation flicker less, moving and at rest | [Steady tests](../../../../crates/renderer/tests/steady.rs), on both devices | Less than half at rest |
+| Fog loses its noise and keeps its light | [Volume tests](../../../../crates/renderer/tests/volume.rs), on both devices | A sixth of the error, light within 1% |
 | Light that is switched on stays out of the frames before | The same tests | Within 2% of the change |

@@ -424,6 +424,56 @@ fn textures_cutouts_and_glowing_objects_agree() {
     });
 }
 
+/// A closed body between two corners, for fog.
+fn body(id: u64, low: [f32; 3], high: [f32; 3]) -> Mesh {
+    let corner = |i: usize| [0, 1, 2].map(|a| if i >> a & 1 == 0 { low[a] } else { high[a] });
+    Mesh {
+        id,
+        positions: (0..8).map(corner).collect(),
+        indices: vec![
+            0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4,
+            6, 1, 3, 5, 3, 7, 5,
+        ],
+        ..Default::default()
+    }
+}
+
+/// The filter of the card does the same as that of the host.
+fn cleaned_alike(run: &GpuProgressive, shown: &Frame) {
+    let slow = run.cleaned_by_host().unwrap();
+    for (a, b) in shown.pixels().zip(slow.pixels()) {
+        let same = |(a, b): (f32, f32)| (a - b).abs() < 2e-3 * b.abs().max(0.05);
+        assert!(a.into_iter().zip(b).all(same), "{a:?} {b:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware compute adapter"]
+fn fog_is_cleaned_alike_on_both() {
+    let mut scene = row(vec![plain([0.6, 0.5, 0.4]), plain([0.2, 0.4, 0.8])]);
+    scene.meshes.push(Mesh {
+        material: scene.materials.len(),
+        ..body(8, [-1.5, -0.55, -0.6], [0.3, 0.7, 0.6])
+    });
+    scene.materials.push(Material {
+        fog: Some(Fog {
+            scattering: [2., 3., 4.],
+            absorption: [0.2; 3],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut renderer = Renderer::with_space(scene, day(), ColorSpace::AcesCg).unwrap();
+    let mut wide = job(RenderDevice::Gpu, 6);
+    (wide.settings.width, wide.settings.height) = (160, 90);
+    wide.settings.denoise = true;
+    let mut run = renderer.gpu_progressive(&wide).unwrap();
+    while !run.progress().complete {
+        run.step().unwrap();
+        cleaned_alike(&run, &run.cleaned_preview().unwrap());
+    }
+}
+
 #[test]
 #[ignore = "requires a hardware compute adapter"]
 fn a_picture_grows_in_steps_and_shows_every_pass() {
@@ -441,11 +491,7 @@ fn a_picture_grows_in_steps_and_shows_every_pass() {
         assert!(next.paths > last.paths);
         last = next;
         let shown = run.cleaned_preview().unwrap();
-        let slow = run.cleaned_by_host().unwrap();
-        for (a, b) in shown.pixels().zip(slow.pixels()) {
-            let same = |(a, b): (f32, f32)| (a - b).abs() < 2e-3 * b.abs().max(0.05);
-            assert!(a.into_iter().zip(b).all(same), "{a:?} {b:?}");
-        }
+        cleaned_alike(&run, &shown);
         let traced = last.samples as usize * 203 * 117 + last.next_pixel;
         // The rows of an unfinished sweep may have several samples already.
         assert!(last.paths >= traced as u64);
@@ -725,18 +771,6 @@ fn fog_agrees_around_and_beside_the_camera() {
                <volumematerial name="m" type="material">
                  <input name="volumeshader" type="volumeshader" nodename="v"/></volumematerial>"#
         )
-    };
-    let body = |id, low: [f32; 3], high: [f32; 3]| {
-        let corner = |i: usize| [0, 1, 2].map(|a| if i >> a & 1 == 0 { low[a] } else { high[a] });
-        Mesh {
-            id,
-            positions: (0..8).map(corner).collect(),
-            indices: vec![
-                0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2,
-                4, 6, 1, 3, 5, 3, 7, 5,
-            ],
-            ..Default::default()
-        }
     };
     let glass = Material {
         transmission: 1.,

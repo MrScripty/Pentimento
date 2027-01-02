@@ -3,7 +3,8 @@
 //! What a camera ray finds by itself has no grain: glow, haze, the surroundings and
 //! canvases. The rest is divided by the colour of the surface, so textures stay as they
 //! are, and averaged with what lies around it on the same surface. How much a pixel may
-//! change follows from how much its own paths differ. After Dammertz et al. 2010,
+//! change follows from how much its own paths differ. Fog before a surface scatters light of
+//! its own, which is averaged separately. After Dammertz et al. 2010,
 //! "Edge-Avoiding À-Trous Wavelet Transform", and Schied et al. 2017, "Spatiotemporal
 //! Variance-Guided Filtering", without its history.
 use super::*;
@@ -33,6 +34,11 @@ pub(super) struct Guide {
     pub plains: f32,
     /// How often the paths went on.
     pub turns: f32,
+    /// Light that fog before the surface scattered to the eye, and how far away.
+    pub fog: Vec4,
+    /// Its brightness, squared.
+    pub fogs: f32,
+    pub samples: f32,
 }
 
 pub(super) struct Cleaner {
@@ -40,6 +46,8 @@ pub(super) struct Cleaner {
     /// Light on the surface, and how far off its brightness may be, squared.
     light: Vec<Vec4>,
     other: Vec<Vec4>,
+    /// The same for fog, and nothing without it.
+    fog: [Vec<Vec4>; 2],
     width: usize,
     /// Width of a pixel at a distance of one, and where that is measured from.
     pixel: f32,
@@ -86,7 +94,11 @@ impl Guide {
             self.tint += brightness(s.color).powi(2);
         }
         self.turns += path.depth as f32;
-        self.add(path.plain, path.result().truncate());
+        let fog = path.fog();
+        self.samples += 1.;
+        self.fog += fog;
+        self.fogs += brightness(fog.truncate()).powi(2);
+        self.add(path.plain, path.result().truncate() - fog.truncate());
     }
 
     /// Take in what another pixel found.
@@ -102,6 +114,9 @@ impl Guide {
         self.tint += other.tint;
         self.plains += other.plains;
         self.turns += other.turns;
+        self.fog += other.fog;
+        self.fogs += other.fogs;
+        self.samples += other.samples;
     }
 
     /// Native adaptive sampling stores sums scaled to the requested sample
@@ -113,9 +128,11 @@ impl Guide {
         self.color = self.colors() * factor;
         self.sum *= factor;
         self.squares *= factor * factor;
+        self.fog *= factor;
+        self.fogs *= factor * factor;
     }
 
-    /// Add the light of a path of which `plain` has no grain.
+    /// Add the light of a path of which `plain` has no grain, without that from fog.
     pub fn add(&mut self, plain: Vec3, all: Vec3) {
         self.plain += plain;
         self.plains += brightness(plain).powi(2);
@@ -136,11 +153,22 @@ impl Guide {
         let differ = (self.squares - self.sum * self.sum / self.hits).max(0.) / (self.hits - 1.);
         differ * self.hits / brightness(self.colors()).powi(2)
     }
+
+    /// Light from fog, and how far off its brightness may be, squared.
+    fn fog(&self) -> Vec4 {
+        let light = self.fog.truncate();
+        if self.samples < 2. {
+            return light.extend(0.);
+        }
+        let sum = brightness(light);
+        let differ = (self.fogs - sum * sum / self.samples).max(0.) / (self.samples - 1.);
+        light.extend(differ * self.samples)
+    }
 }
 
 impl Cleaner {
     /// Bytes that it needs for each pixel.
-    pub const BYTES: usize = size_of::<Guide>() + 2 * size_of::<Vec4>();
+    pub const BYTES: usize = size_of::<Guide>() + 4 * size_of::<Vec4>();
 
     pub fn new(count: usize, width: usize, pixel: f32, eye: Vec3) -> Result<Self, String> {
         let shortage = |e| format!("Insufficient memory to reduce grain: {e}");
@@ -156,6 +184,7 @@ impl Cleaner {
             guides,
             light,
             other,
+            fog: [Vec::new(), Vec::new()],
             width,
             pixel,
             eye,
@@ -180,6 +209,12 @@ impl Cleaner {
         while budget > 0 && self.pass < PASSES + 3 {
             let part = self.done..pixels.len().min(self.done.saturating_add(budget));
             (budget, self.done) = (budget - part.len(), part.end);
+            if (self.pass, part.start) == (0, 0) && self.guides.iter().any(|g| g.fogs > 0.) {
+                self.fog = [0; 2].map(|_| vec![Vec4::ZERO; pixels.len()]);
+            }
+            if !self.fog[0].is_empty() {
+                self.clear_fog(part.clone());
+            }
             match self.pass {
                 0 => self.divide(part, pixels),
                 1 => self.dim_spots(part),
@@ -188,6 +223,7 @@ impl Cleaner {
             }
             if self.done == pixels.len() {
                 std::mem::swap(&mut self.light, &mut self.other);
+                self.fog.swap(0, 1);
                 (self.pass, self.done) = (self.pass + 1, 0);
             }
         }
@@ -213,7 +249,11 @@ impl Cleaner {
             true => light.w * brightness(guide.colors()).powi(2),
             false => 0.,
         };
-        light.map(left).collect()
+        let mut left: Vec<f32> = light.map(left).collect();
+        for (left, fog) in left.iter_mut().zip(&self.fog[0]) {
+            *left += fog.w;
+        }
+        left
     }
 
     /// Light on the surface of each pixel with its uncertainty, which is negative where
@@ -228,10 +268,17 @@ impl Cleaner {
         light.map(own).collect()
     }
 
+    /// The same for fog. Nothing without it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn prepared_fog(&self) -> Vec<Vec4> {
+        self.fog[0].clone()
+    }
+
     /// Go on with light that is known better.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn replace(&mut self, light: Vec<Vec4>) {
+    pub(super) fn replace(&mut self, light: Vec<Vec4>, fog: Vec<Vec4>) {
         self.light = light;
+        self.fog[0] = fog;
         for light in &mut self.light {
             light.w = light.w.max(0.);
         }
@@ -244,20 +291,25 @@ impl Cleaner {
             .zip(pixels[part].par_iter().zip(guides))
             .filter(|(_, (_, guide))| guide.hits > 0.)
             .for_each(|(out, (pixel, guide))| {
-                let rest = pixel.truncate() - guide.plain;
+                let rest = pixel.truncate() - guide.plain - guide.fog.truncate();
                 *out = (rest / guide.colors()).extend(guide.uncertainty());
             });
     }
 
     fn put_back(&self, part: Range<usize>, pixels: &mut [Vec4]) {
-        let light = self.light[part.clone()].par_iter();
+        let light = self.light[part.clone()].par_iter().enumerate();
+        let (start, fog) = (part.start, &self.fog[0]);
         pixels[part.clone()]
             .par_iter_mut()
             .zip(light.zip(&self.guides[part]))
-            .for_each(|(pixel, (light, guide))| {
+            .for_each(|(pixel, ((i, light), guide))| {
                 let mut lit = pixel.truncate();
+                let old = guide.fog.truncate();
                 if guide.hits > 0. {
-                    lit = light.truncate() * guide.colors() + guide.plain;
+                    lit = light.truncate() * guide.colors() + guide.plain + old;
+                }
+                if let Some(fog) = fog.get(start + i) {
+                    lit += fog.truncate() - old;
                 }
                 if let Some(matrix) = self.output {
                     lit = matrix * lit;
@@ -298,9 +350,7 @@ impl Cleaner {
                 let mean = sum / count;
                 out.w = out.w.max(squares / count - mean * mean);
             }
-            if own > most && out.w.sqrt() > 0.25 * own {
-                *out = (out.truncate() * (most / own)).extend(out.w * (most / own).powi(2));
-            }
+            dim(out, own, most);
         });
     }
 
@@ -352,6 +402,75 @@ impl Cleaner {
             }
             *out = (sum / all).extend(variance / (all * all));
         });
+    }
+}
+
+impl Cleaner {
+    /// The steps before the last for the light of fog. It has no sides, and no color to
+    /// divide by.
+    fn clear_fog(&mut self, part: Range<usize>) {
+        const SPREAD: [f32; 3] = [0.375, 0.25, 0.0625];
+        let pass = self.pass;
+        if pass >= PASSES + 2 {
+            return;
+        }
+        let [light, other] = &mut self.fog;
+        let (light, guides) = (&*light, &self.guides);
+        let (width, count) = (self.width, light.len());
+        let out = other[part.clone()].par_iter_mut().enumerate();
+        out.for_each(|(i, out)| {
+            let i = part.start + i;
+            if pass == 0 {
+                *out = guides[i].fog();
+                return;
+            }
+            let own = light[i];
+            *out = own;
+            let bright = brightness(own.truncate());
+            if pass == 1 {
+                let (mut most, mut sum, mut squares, mut found) = (0f32, 0., 0., 0f32);
+                for (j, _) in around(i, width, count, 1, 2) {
+                    let value = brightness(light[j].truncate());
+                    (sum, squares, found) = (sum + value, squares + value * value, found + 1.);
+                    if j != i {
+                        most = most.max(value);
+                    }
+                }
+                if found >= 2. {
+                    if guides[i].samples < 8. {
+                        let mean = sum / found;
+                        out.w = out.w.max(squares / found - mean * mean);
+                    }
+                    dim(out, bright, most);
+                }
+                return;
+            }
+            let (mut unsure, mut weights) = (0., 0.);
+            for (j, [dx, dy]) in around(i, width, count, 1, 1) {
+                let weight = SPREAD[dx] * SPREAD[dy];
+                unsure += light[j].w * weight;
+                weights += weight;
+            }
+            let tolerance = TOLERANCE * (unsure / weights).sqrt() + 1e-4 * bright.abs() + 1e-12;
+            let (mut sum, mut variance, mut all) = (Vec3::ZERO, 0., 0.);
+            for (j, [dx, dy]) in around(i, width, count, 1 << (pass - 2), 2) {
+                let value = light[j];
+                let differ = (brightness(value.truncate()) - bright).abs() / tolerance;
+                let weight = SPREAD[dx] * SPREAD[dy] * (-differ).exp();
+                sum += value.truncate() * weight;
+                variance += value.w * weight * weight;
+                all += weight;
+            }
+            *out = (sum / all).extend(variance / (all * all));
+        });
+    }
+}
+
+/// Make a spot no brighter than the brightest pixel around it.
+fn dim(light: &mut Vec4, own: f32, most: f32) {
+    if own > most && light.w.sqrt() > 0.25 * own {
+        let share = most / own;
+        *light = (light.truncate() * share).extend(light.w * share * share);
     }
 }
 

@@ -451,6 +451,12 @@ struct Notes {
     normal: vec3f,
     place: vec3f,
     distance: f32,
+    // Light that fog before the first surface scattered to the eye, and how far away.
+    fog: vec3f,
+    far: f32,
+    // What was found when the path went on in that fog. The rest comes from there.
+    resumed: bool,
+    then: vec3f,
 }
 
 // The path that is under way.
@@ -623,8 +629,10 @@ fn bounce() -> bool {
             if FOG {
                 let keep = clamp(brightness(to_rec709(fog_pass(origin, direction, distance))), 0.0, 1.0);
                 alpha += (1.0 - alpha) * (1.0 - keep);
+                let clear = radiance;
                 if fog_segment(distance) { return survives(FOG_SURVIVES); }
-                kept.plain = radiance;
+                kept.fog = radiance - clear;
+                kept.plain = clear;
                 kept.first = radiance;
             }
             return false;
@@ -640,7 +648,9 @@ fn bounce() -> bool {
         weight *= view.to_working * haze.keep;
     }
     if FOG {
+        let clear = radiance;
         if fog_segment(distance) { return survives(FOG_SURVIVES); }
+        if primary { kept.fog = radiance - clear; }
     }
     if !hit.found {
         var share = 1.0;
@@ -648,7 +658,7 @@ fn bounce() -> bool {
         let sky = weight * share * (view.to_working * surroundings(direction, primary, random_pair()));
         radiance += sky;
         record_seen(SURROUNDINGS, sky);
-        if primary { kept.plain = radiance; kept.first = radiance; }
+        if primary { kept.plain = radiance - kept.fog; kept.first = radiance; }
         return false;
     }
     lay_film(hit);
@@ -666,7 +676,7 @@ fn bounce() -> bool {
         record_seen(GLOWING, glow);
     }
     if primary {
-        kept.plain = radiance;
+        kept.plain = radiance - kept.fog;
         kept.hit = true;
         kept.unlit = hit.unlit;
         if view.planes != 0u {
@@ -791,7 +801,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if sum.w < 0.0 { return; }
     let guides = (view.planes & GUIDES) != 0u;
     let passes = (view.planes & PASSES) != 0u;
-    let first = select(0u, 5u, guides);
+    let first = select(0u, select(5u, 6u, FOG), guides);
     let number = view.first_pixel + pixel.y * view.frame_width + pixel.x;
     var taken = view.sample;
     if view.patience > 0.0 {
@@ -807,7 +817,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     begin_path(pixel, taken);
     // Begin the next path as soon as one ends, so that nobody waits for the longest.
     while s < view.samples {
-        if bounce() || fog_resume() { continue; }
+        if bounce() { continue; }
+        let found = radiance;
+        if fog_resume() {
+            kept.resumed = true;
+            kept.then = found;
+            continue;
+        }
         let value = vec4f(radiance, alpha);
         if value.w < 0.0 || any_nonfinite(value) {
             film[i] = vec4f(0.0, 0.0, 0.0, select(NOT_FINITE, value.w, value.w < 0.0));
@@ -822,7 +838,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
         let hit = f32(u32(kept.hit));
         if guides {
-            let rest = brightness(value.xyz - kept.plain);
+            var fog = vec3f(0.0);
+            if FOG {
+                fog = kept.fog;
+                if kept.resumed { fog += radiance - kept.then; }
+                notes[i + 5u * count] += vec4f(fog, kept.far);
+            }
+            let rest = brightness(value.xyz - kept.plain - fog);
             // Unlit surfaces belong entirely to the light without grain.
             let lit = select(hit, 0.0, kept.unlit);
             notes[i] += vec4f(kept.plain, rest);
@@ -831,7 +853,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             let tint = brightness(kept.color) * lit;
             notes[i + 3u * count] += vec4f(kept.place * lit, 0.0);
             let plain = brightness(kept.plain);
-            notes[i + 4u * count] += vec4f(tint * tint, plain * plain, f32(depth), 0.0);
+            notes[i + 4u * count] += vec4f(tint * tint, plain * plain, f32(depth), brightness(fog) * brightness(fog));
         }
         if passes {
             let done = f32(taken + s);

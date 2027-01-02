@@ -518,6 +518,12 @@ struct LightPath {
     recording: Option<Box<shot::native::lightmap::Recording>>,
     #[cfg(not(target_arch = "wasm32"))]
     fork: Option<Box<volume::Fork>>,
+    /// Light that fog before the first surface scattered to the eye, and how far away.
+    #[cfg(not(target_arch = "wasm32"))]
+    fog: Vec4,
+    /// What was found when the path went on in that fog. The rest comes from there.
+    #[cfg(not(target_arch = "wasm32"))]
+    resumed: Option<Vec3>,
     /// How often the path turned in fog. Only surfaces count for the limit of bounces.
     scatterings: u32,
     plain: Vec3,
@@ -549,6 +555,10 @@ impl LightPath {
             recording: None,
             #[cfg(not(target_arch = "wasm32"))]
             fork: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fog: Vec4::ZERO,
+            #[cfg(not(target_arch = "wasm32"))]
+            resumed: None,
             scatterings: 0,
             reflection_pdf: 0.,
             moment: 0.,
@@ -580,6 +590,17 @@ impl LightPath {
 
     fn result(&self) -> Vec4 {
         self.radiance.extend(self.alpha)
+    }
+
+    /// Light from fog before the first surface, and how far away it is.
+    fn fog(&self) -> Vec4 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let later = self.resumed.map_or(Vec3::ZERO, |then| self.radiance - then);
+            self.fog + later.extend(0.)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Vec4::ZERO
     }
 
     /// Follow the path to its next surface. False once all of its light is found.
@@ -623,7 +644,7 @@ impl LightPath {
                         return self.survives(IN_FOG);
                     }
                 }
-                self.plain = self.radiance;
+                self.plain = self.radiance - self.fog().truncate();
                 return false;
             }
         }
@@ -654,7 +675,7 @@ impl LightPath {
                 rec.environment(self.depth, sky);
             }
             if primary {
-                self.plain = self.radiance;
+                self.plain = self.radiance - self.fog().truncate();
             }
             return false;
         };
@@ -666,7 +687,7 @@ impl LightPath {
             rec.emission(self.depth, emission);
         }
         if primary {
-            self.plain = self.radiance;
+            self.plain = self.radiance - self.fog().truncate();
         }
         if hit.unlit {
             return false;

@@ -38,6 +38,9 @@ struct Taken {
     film: Option<Film>,
     /// Light on the surface, and how far off its brightness may be, squared.
     light: Vec<Vec4>,
+    /// The same of fog before the surfaces, and how far away it is. Nothing without fog.
+    fog: Vec<Vec4>,
+    far: Vec<f32>,
     sight: Arc<Sight>,
 }
 
@@ -158,20 +161,11 @@ impl Sight {
     }
 
     fn near(&self, object: u32, place: Vec3, normal: Vec3) -> Option<Near> {
-        let width = self.width as isize;
-        let height = (self.seen.len() / self.width) as isize;
         let spot = self.lens.find(place)? - 0.5;
-        let (low, part) = (spot.floor(), spot - spot.floor());
         let near = NEAR * self.lens.scale * place.distance(self.lens.eye);
-        let side = |far: isize, part: f32| if far == 1 { part } else { 1. - part };
-        let found = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| {
-            let weight = side(x, part.x) * side(y, part.y);
-            let (x, y) = (low.x as isize + x, low.y as isize + y);
-            if weight <= 0. || !(0..width).contains(&x) || !(0..height).contains(&y) {
-                return (0, 0.);
-            }
-            let i = (y * width + x) as usize;
-            let Some(seen) = &self.seen[i] else {
+        let found = corners(spot, [self.width, self.seen.len() / self.width]);
+        let found = found.map(|(i, weight)| {
+            let Some(seen) = self.seen[i].as_ref().filter(|_| weight > 0.) else {
                 return (0, 0.);
             };
             let apart = seen.place - place;
@@ -191,6 +185,38 @@ impl Sight {
 
 type Near = [(usize, f32); 4];
 
+/// The four pixels around a spot with how much each of them counts.
+fn corners(spot: Vec2, [width, height]: [usize; 2]) -> Near {
+    let (low, part) = (spot.floor(), spot - spot.floor());
+    let side = |far: isize, part: f32| if far == 1 { part } else { 1. - part };
+    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(x, y)| {
+        let weight = side(x, part.x) * side(y, part.y);
+        let (x, y) = (low.x as isize + x, low.y as isize + y);
+        let inside = (0..width as isize).contains(&x) && (0..height as isize).contains(&y);
+        match inside {
+            true => (y as usize * width + x as usize, weight),
+            false => (0, 0.),
+        }
+    })
+}
+
+/// Light between pixels, if enough of them have any.
+fn blend(light: &[Vec4], near: Option<Near>) -> Vec4 {
+    let (mut sum, mut variance, mut all) = (Vec3::ZERO, 0., 0.);
+    for (i, weight) in near.into_iter().flatten() {
+        let light = light[i];
+        if weight > 0. && light.w >= 0. {
+            sum += light.truncate() * weight;
+            variance += light.w * weight * weight;
+            all += weight;
+        }
+    }
+    match all > 0.25 {
+        true => (sum / all).extend(variance / (all * all)),
+        false => Vec4::new(0., 0., 0., NONE),
+    }
+}
+
 impl Taken {
     fn new(state: Paused, report: RenderReport, sight: Arc<Sight>) -> Result<Self, String> {
         let Paused {
@@ -206,38 +232,47 @@ impl Taken {
         for pixel in pixels {
             film.store(pixel, None, false);
         }
-        let mut light = Vec::new();
+        let (mut light, mut fog, mut far) = (Vec::new(), Vec::new(), Vec::new());
         if let Some(cleaner) = &mut film.cleaner {
             cleaner.prepare(&mut film.pixels);
             light = cleaner.prepared();
+            fog = cleaner.prepared_fog();
+            if !fog.is_empty() {
+                let guides = cleaner.saved_guides().iter();
+                far = guides.map(|g| g.fog.w / g.samples.max(1.)).collect();
+            }
         }
         Ok(Self {
             options,
             report,
             film: Some(film),
             light,
+            fog,
+            far,
             sight,
         })
     }
 
     /// The light of another picture on what this one shows.
     fn from(&self, other: &Self) -> Vec<Vec4> {
-        let blend = |near: Option<Near>| {
-            let (mut sum, mut variance, mut all) = (Vec3::ZERO, 0., 0.);
-            for (i, weight) in near.into_iter().flatten() {
-                let light = other.light[i];
-                if weight > 0. && light.w >= 0. {
-                    sum += light.truncate() * weight;
-                    variance += light.w * weight * weight;
-                    all += weight;
-                }
-            }
-            match all > 0.25 {
-                true => (sum / all).extend(variance / (all * all)),
-                false => Vec4::new(0., 0., 0., NONE),
-            }
+        let places = self.sight.within(&other.sight);
+        places.map(|near| blend(&other.light, near)).collect()
+    }
+
+    /// The fog of another picture where that of this one is.
+    fn fog_from(&self, other: &Self) -> Vec<Vec4> {
+        if other.fog.is_empty() {
+            return vec![Vec4::new(0., 0., 0., NONE); self.fog.len()];
+        }
+        let (own, width) = (&self.sight, self.sight.width);
+        let lens = &other.sight.lens;
+        let there = |(i, far): (usize, &f32)| {
+            let (eye, dir) = own.lens.middle(i, width);
+            let spot = lens.find(eye + dir * far.max(1e-3))? - 0.5;
+            Some(corners(spot, [width, self.fog.len() / width]))
         };
-        self.sight.within(&other.sight).map(blend).collect()
+        let places = self.far.par_iter().enumerate().map(there);
+        places.map(|near| blend(&other.fog, near)).collect()
     }
 }
 
@@ -288,11 +323,16 @@ impl Steady {
         if self.next + awaited >= self.taken.len() {
             return Ok(None);
         }
-        let light = self.together(self.next);
+        let own = &self.taken[self.next];
+        let light = self.together(self.next, &own.light, |other| own.from(other));
+        let fog = match own.fog.is_empty() {
+            true => Vec::new(),
+            false => self.together(self.next, &own.fog, |other| own.fog_from(other)),
+        };
         let own = &mut self.taken[self.next];
         let mut film = own.film.take().ok_or("The picture is finished")?;
         if let Some(cleaner) = &mut film.cleaner {
-            cleaner.replace(light);
+            cleaner.replace(light, fog);
         }
         let report = RenderReport {
             device: own.report.device.clone(),
@@ -307,19 +347,24 @@ impl Steady {
         Ok(frame)
     }
 
-    fn together(&self, picture: usize) -> Vec<Vec4> {
-        let own = &self.taken[picture];
-        let (width, count) = (own.options.settings.width as usize, own.light.len());
+    /// The average of a picture's light with what is the same in those around it.
+    fn together(
+        &self,
+        picture: usize,
+        own: &[Vec4],
+        from: impl Fn(&Taken) -> Vec<Vec4>,
+    ) -> Vec<Vec4> {
+        let (width, count) = (self.taken[picture].sight.width, own.len());
         let bright = |v: Vec4| grain::brightness(v.truncate());
-        let mut sums: Vec<_> = own.light.iter().map(|v| (*v, 1f32)).collect();
+        let mut sums: Vec<_> = own.iter().map(|v| (*v, 1f32)).collect();
         let first = (picture + 1).saturating_sub(self.reach + 1);
         let others = self.taken.iter().enumerate().skip(first);
         for (_, other) in others
             .take(picture + self.reach + 1 - first)
             .filter(|(i, _)| *i != picture)
         {
-            let there = own.from(other);
-            let compared = own.light.par_iter().zip(&there).map(|(a, b)| {
+            let there = from(other);
+            let compared = own.par_iter().zip(&there).map(|(a, b)| {
                 if a.w < 0. || b.w < 0. {
                     return Vec3::ZERO;
                 }
@@ -328,14 +373,14 @@ impl Steady {
             });
             let wide = areas(&compared.collect::<Vec<_>>(), width, WIDE);
             sums.par_iter_mut().enumerate().for_each(|(i, (sum, all))| {
-                let (here, found) = (own.light[i], there[i]);
+                let (here, found) = (own[i], there[i]);
                 if here.w < 0. || found.w < 0. {
                     return;
                 }
                 let (mut differ, mut altogether) = (0., 0f32);
                 let (mut ours, mut theirs, mut unseen) = (1e-20, 1e-20, 0.);
                 for (j, _) in grain::around(i, width, count, 1, PATCH) {
-                    let (a, b) = (own.light[j], there[j]);
+                    let (a, b) = (own[j], there[j]);
                     if a.w >= 0. && b.w >= 0. {
                         let (x, y) = (bright(a), bright(b));
                         differ += (x - y).powi(2);

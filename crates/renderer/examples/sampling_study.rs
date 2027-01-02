@@ -511,6 +511,10 @@ fn load(files: &Path) -> Result<Take, String> {
     Ok(take)
 }
 
+/// Its name, how many frames to each side are cleaned with one, and how the samples of a
+/// frame are spread.
+type Way<'a> = (&'a str, usize, &'a dyn Fn(usize) -> Spread);
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let folder = Path::new(args.first().ok_or("Name a folder for the results")?);
@@ -555,7 +559,7 @@ fn main() -> Result<(), String> {
             write(&file, values)?;
         }
         let even = |_: usize| Spread::Even;
-        let ways: [(&str, usize, &dyn Fn(usize) -> Spread); 6] = [
+        let ways: [Way; 6] = [
             ("Each frame alone", 0, &even),
             ("Even", REACH, &even),
             ("By noise", REACH, &|_| Spread::Noise),

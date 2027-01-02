@@ -412,9 +412,9 @@ impl Paused {
 
 // Fixed little-endian records. Never serialize Rust layout, padding, camera
 // rays or device state. The caller supplies the job again when resuming.
-const MAGIC: &[u8; 8] = b"PENCPU\0\x01";
+const MAGIC: &[u8; 8] = b"PENCPU\0\x02";
 const PIXEL_BYTES: usize = (1 + 4 + 4 + 3 + 3 + 3 + 3 + 2) * 4;
-const GUIDE_BYTES: usize = (3 * 4 + 3) * 4;
+const GUIDE_BYTES: usize = (3 * 4 + 3 + 5) * 4;
 const CURSOR_BYTES: usize = 4 + 8;
 const PREFIX: usize = MAGIC.len() + 4;
 
@@ -493,6 +493,8 @@ impl Progressive<'_> {
                 values(&g.normal.to_array());
                 values(&g.place.to_array());
                 values(&[g.sum, g.squares, g.hits]);
+                values(&g.fog.to_array());
+                values(&[g.fogs]);
             }
         }
         bytes.extend_from_slice(&checksum(&bytes).to_le_bytes());
@@ -568,6 +570,9 @@ impl Paused {
                     sum: v[34],
                     squares: v[35],
                     hits: v[36],
+                    fog: Vec4::from_slice(&v[37..41]),
+                    fogs: v[41],
+                    samples: n as f32,
                 };
             }
             self.pixels[i] = p;

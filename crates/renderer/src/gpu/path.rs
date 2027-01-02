@@ -45,6 +45,8 @@ const GUIDES: u32 = 1;
 const PASSES: u32 = 2;
 const VARIANCE: u32 = 4;
 const GUIDE_PLANES: usize = 5;
+/// One more where fog is in the scene.
+const MOST_GUIDES: usize = GUIDE_PLANES + 1;
 const PASS_PLANES: usize = 4;
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, String> {
@@ -670,7 +672,7 @@ impl Tracer {
         let mut planes = 0;
         let mut count = 0;
         if s.denoise && !job.denoise {
-            (planes, count) = (GUIDES, GUIDE_PLANES);
+            (planes, count) = (GUIDES, GUIDE_PLANES + usize::from(studio.volumes.active()));
         }
         // Pixels tell their error and how often they were traced by their passes.
         let adaptive = job.noise_threshold.is_some();
@@ -783,6 +785,7 @@ impl Tracer {
             most_samples: MOST_SAMPLES,
             window: [0, s.height],
             recorder,
+            fog: studio.volumes.active(),
             settled: false,
             gpu,
         })
@@ -812,8 +815,9 @@ pub(crate) struct Collected {
     pub samples: u32,
     /// Plain light and the brightness of the rest, color and its square, normal and hits,
     /// place, squared brightness of the color and of the plain light with
-    /// the number of turns.
-    pub guide: [Vec4; GUIDE_PLANES],
+    /// the number of turns and squared brightness of light from fog, and that light with
+    /// how far away it is.
+    pub guide: [Vec4; MOST_GUIDES],
     /// Albedo and hits, first light and distance, normal, squared deviations, and those of
     /// the output space.
     pub passes: [Vec4; PASS_PLANES + 1],
@@ -838,6 +842,8 @@ pub(crate) struct Run {
     /// The rows that are traced, from the first one to the one after the last.
     window: [u32; 2],
     recorder: Option<record::Recorder>,
+    /// Whether there is fog, whose light has a plane of its own.
+    fog: bool,
     /// No pixel needs more samples.
     settled: bool,
 }
@@ -988,7 +994,10 @@ impl Run {
     pub fn read(&self, guides: bool, passes: bool) -> Result<Vec<Collected>, String> {
         let bytes = self.film.1;
         let kept = |plane: u32| self.view.planes & plane != 0;
-        let first = if kept(GUIDES) { GUIDE_PLANES } else { 0 };
+        let first = match kept(GUIDES) {
+            true => GUIDE_PLANES + usize::from(self.fog),
+            false => 0,
+        };
         let mut parts = vec![(&self.film.0, 0, bytes)];
         let mut plane = |i: usize| parts.push((&self.notes, i as u64 * bytes, bytes));
         let guides = if guides { first } else { 0 };

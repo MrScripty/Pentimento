@@ -265,7 +265,7 @@ fn own(from: &Collected) -> Pixel {
 }
 
 fn guide_of(from: &Collected) -> grain::Guide {
-    let [plain, color, normal, place, squares] = from.guide;
+    let [plain, color, normal, place, squares, fog] = from.guide;
     grain::Guide {
         plain: plain.truncate(),
         sum: plain.w,
@@ -277,5 +277,8 @@ fn guide_of(from: &Collected) -> grain::Guide {
         tint: squares.x,
         plains: squares.y,
         turns: squares.z,
+        fog,
+        fogs: squares.w,
+        samples: from.samples as f32,
     }
 }

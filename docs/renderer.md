@@ -125,6 +125,10 @@ path goes on from it or behind the fog. At the first segment both are followed, 
 thin fog adds no grain to what lies behind. Scattering doesn't count as a bounce. With
 a limit of zero bounces, light is scattered once.
 
+The noise reduction keeps the light that fog before the first surface scatters to the eye
+apart from that of the surface, and cleans both. Fog behind glass or in a mirror counts as
+light of the glass or the mirror.
+
 ## Color management
 
 Select the space for light transport independently of the output primaries. To render and composite in [ACEScg](https://docs.acescentral.com/encodings/acescg/), run
