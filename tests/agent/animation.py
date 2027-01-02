@@ -506,7 +506,14 @@ def sequence(binary, root):
         assert client.send("open", path=project) == scene
         client.send("render_animation", **request, replace=names)
         assert [p.read_bytes() for p in outputs] == images
-        for index, image in enumerate(images):
+        # Cleaned frames share their light with those around them. Without that, each is
+        # the same as a still at its time.
+        raw = dict(profile, denoise=False)
+        client.send("render_animation", **request, profile=raw, replace=names)
+        frames = [p.read_bytes() for p in outputs]
+        assert not set(frames) & set(images)
+        client.send("edit", edits=[dict(op="render_profile", settings=raw)])
+        for index, image in enumerate(frames):
             seconds = times["start_seconds"] + index / times["fps"]
             client.send("edit", edits=[
                 dict(op="pose", id=t["id"], cursor=dict(clip=t["clip"], seconds=seconds))
