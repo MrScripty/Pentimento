@@ -473,6 +473,62 @@ fn faulty_densities_are_refused() {
     }
 }
 
+/// A block of fog with a wall behind one part of it, and nothing behind the other.
+fn misty(samples: u32, denoise: bool, device: RenderDevice) -> Vec<Vec3> {
+    let mut scene = Scene {
+        meshes: vec![slab(1, 0.), receiver()],
+        materials: vec![Material {
+            fog: Some(Fog {
+                scattering: [0.5, 0.6, 0.9],
+                absorption: [0.1; 3],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    scene.materials.push(Material::default());
+    scene.meshes[1].material = 1;
+    let lights = Lights {
+        environment: [0.2, 0.3, 0.5],
+        ..lamp(0.4, 3.)
+    };
+    let mut renderer = Renderer::new(scene, lights).unwrap();
+    let mut job = job();
+    (job.settings.width, job.settings.height) = (64, 64);
+    (job.settings.samples, job.settings.bounces) = (samples, 2);
+    (job.settings.vertical_fov, job.settings.eye) = (50., [1., 1., 4.]);
+    (job.settings.denoise, job.device) = (denoise, device);
+    let frame = renderer.render(&job, |_, _| true).unwrap().unwrap();
+    frame.pixels().map(rgb).collect()
+}
+
+fn fog_is_cleaned_on(device: RenderDevice) {
+    let truth = misty(2048, false, RenderDevice::Cpu);
+    let [raw, clean] = [false, true].map(|denoise| {
+        let picture = misty(16, denoise, device);
+        let pairs = picture.iter().zip(&truth);
+        let error = pairs.map(|(a, b)| a.distance_squared(*b)).sum::<f32>();
+        let light = picture.iter().sum::<Vec3>() / truth.iter().sum::<Vec3>();
+        assert!(light.abs_diff_eq(Vec3::ONE, 0.01), "{denoise}: {light}");
+        (error / truth.len() as f32).sqrt()
+    });
+    eprintln!("fog: {raw} before, {clean} after");
+    assert!(clean < 0.4 * raw, "{raw} {clean}");
+}
+
+#[test]
+fn fog_loses_its_noise_and_keeps_its_light() {
+    fog_is_cleaned_on(RenderDevice::Cpu);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a hardware graphics adapter"]
+fn fog_of_the_card_loses_its_noise() {
+    fog_is_cleaned_on(RenderDevice::Gpu);
+}
+
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires a hardware graphics adapter"]

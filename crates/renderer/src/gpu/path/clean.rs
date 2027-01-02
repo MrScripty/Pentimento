@@ -21,6 +21,8 @@ struct Params {
     samples: f32,
     stage: u32,
     step: i32,
+    fog: u32,
+    _pad: [u32; 3],
 }
 
 pub(super) fn pipeline(device: &Device) -> ComputePipeline {
@@ -53,9 +55,11 @@ impl Run {
         let gpu = &self.gpu;
         let (film, bytes) = (&self.film.0, self.film.1);
         let usage = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
+        // Light of the fog lies behind that of the surfaces.
+        let room = bytes * (1 + u64::from(self.fog));
         let planes = [
-            gpu.buffer("Light without color", bytes, usage)?,
-            gpu.buffer("Smoother light", bytes, usage)?,
+            gpu.buffer("Light without color", room, usage)?,
+            gpu.buffer("Smoother light", room, usage)?,
         ];
         let v = &self.view;
         let (sweeps, first) = self.done();
@@ -76,6 +80,8 @@ impl Run {
                     _ => PUT_BACK,
                 },
                 step: 1 << i.saturating_sub(2).min(4),
+                fog: self.fog.into(),
+                _pad: [0; 3],
             };
             let size = size_of::<Params>() as u64;
             let uniform = gpu.buffer(

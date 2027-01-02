@@ -44,7 +44,9 @@ const PAGES: usize = 3;
 const GUIDES: u32 = 1;
 const PASSES: u32 = 2;
 const VARIANCE: u32 = 4;
-const GUIDE_PLANES: usize = 4;
+const GUIDE_PLANES: usize = 5;
+/// One more where fog is in the scene.
+const MOST_GUIDES: usize = GUIDE_PLANES + 1;
 const PASS_PLANES: usize = 4;
 
 fn reserve<T>(count: usize) -> Result<Vec<T>, String> {
@@ -103,7 +105,7 @@ struct View {
     patience: f32,
     least: f32,
     travels: u32,
-    padding: f32,
+    planned: u32,
     end_eye: [f32; 3],
     end_scale: f32,
     target: [f32; 3],
@@ -651,12 +653,14 @@ impl Tracer {
     }
 
     /// Begin a picture. [Run::record] keeps this many parts of its light apart, if any.
+    /// With room for a plan if it is `planned`. See [Run::follow].
     pub fn start(
         &mut self,
         studio: &Studio,
         job: &Job,
         camera: Camera,
         parts: Option<usize>,
+        planned: bool,
     ) -> Result<Run, String> {
         if self.lit.is_none() {
             self.lit = Some(Lit::new(&self.engine.gpu, &self.solid, studio)?);
@@ -668,7 +672,7 @@ impl Tracer {
         let mut planes = 0;
         let mut count = 0;
         if s.denoise && !job.denoise {
-            (planes, count) = (GUIDES, GUIDE_PLANES);
+            (planes, count) = (GUIDES, GUIDE_PLANES + usize::from(studio.volumes.active()));
         }
         // Pixels tell their error and how often they were traced by their passes.
         let adaptive = job.noise_threshold.is_some();
@@ -723,7 +727,8 @@ impl Tracer {
             return Err("The picture is too wide or too high for the GPU".into());
         }
         let bytes = u64::from(s.width) * u64::from(s.height) * 16;
-        let kept = BufferUsages::STORAGE | BufferUsages::COPY_SRC;
+        let kept = BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
+        count += usize::from(planned);
         let film = gpu.buffer("Film", bytes, kept)?;
         // One more place tells whether any pixel still needs samples.
         let notes = gpu.buffer("Passes", bytes * count as u64 + 16, kept)?;
@@ -774,11 +779,13 @@ impl Tracer {
             uniform,
             view,
             target: s.samples,
+            plan: None,
             budget: FIRST,
             most: u64::MAX,
             most_samples: MOST_SAMPLES,
             window: [0, s.height],
             recorder,
+            fog: studio.volumes.active(),
             settled: false,
             gpu,
         })
@@ -807,8 +814,10 @@ pub(crate) struct Collected {
     pub sum: Vec4,
     pub samples: u32,
     /// Plain light and the brightness of the rest, color and its square, normal and hits,
-    /// place.
-    pub guide: [Vec4; GUIDE_PLANES],
+    /// place, squared brightness of the color and of the plain light with
+    /// the number of turns and squared brightness of light from fog, and that light with
+    /// how far away it is.
+    pub guide: [Vec4; MOST_GUIDES],
     /// Albedo and hits, first light and distance, normal, squared deviations, and those of
     /// the output space.
     pub passes: [Vec4; PASS_PLANES + 1],
@@ -825,6 +834,7 @@ pub(crate) struct Run {
     uniform: Buffer,
     view: View,
     target: u32,
+    plan: Option<Plan>,
     /// Paths of the next dispatch, and how many there may be at most.
     budget: u64,
     most: u64,
@@ -832,8 +842,28 @@ pub(crate) struct Run {
     /// The rows that are traced, from the first one to the one after the last.
     window: [u32; 2],
     recorder: Option<record::Recorder>,
+    /// Whether there is fog, whose light has a plane of its own.
+    fog: bool,
     /// No pixel needs more samples.
     settled: bool,
+}
+
+/// How many samples each pixel gets, if they differ.
+struct Plan {
+    goals: Vec<u32>,
+    /// The same with the largest first, as the card takes them.
+    order: Vec<u32>,
+}
+
+impl Plan {
+    /// How many pixels need more than so many samples, and how many all of these need.
+    fn after(&self, samples: u32) -> (usize, u32) {
+        let pixels = self.order.partition_point(|goal| *goal > samples);
+        let least = pixels
+            .checked_sub(1)
+            .map_or(samples, |last| self.order[last]);
+        (pixels, least)
+    }
 }
 
 impl Run {
@@ -850,6 +880,11 @@ impl Run {
     /// Every path that was traced.
     pub fn paths(&self) -> u64 {
         let v = &self.view;
+        if let Some(plan) = &self.plan {
+            let whole = |goal: &u32| u64::from(v.sample.min(*goal));
+            let begun = u64::from(v.row) * u64::from(v.width) * u64::from(v.samples);
+            return plan.goals.par_iter().map(whole).sum::<u64>() + begun;
+        }
         let pixels =
             u64::from(v.height) * u64::from(v.sample) + u64::from(v.row) * u64::from(v.samples);
         u64::from(v.width) * pixels
@@ -859,6 +894,32 @@ impl Run {
         self.settled || self.view.sample == self.target
     }
 
+    /// Trace so many samples for each pixel. Nothing may be traced yet.
+    pub fn follow(&mut self, plan: Vec<u32>) -> Result<(), String> {
+        let (bytes, size) = (self.film.1, self.notes.size());
+        // The place after the last plane tells whether pixels still need samples.
+        let last = (size - 16).checked_sub(bytes);
+        let last = last.ok_or("The picture has no place for a plan")?;
+        if plan.len() as u64 * 16 != bytes {
+            return Err("A plan has a number for each pixel".into());
+        }
+        // Neighbors stay together among pixels with the same number of samples.
+        let mut pixels: Vec<u32> = reserve(plan.len())?;
+        pixels.extend(0..plan.len() as u32);
+        pixels.par_sort_by_key(|i| (std::cmp::Reverse(plan[*i as usize]), *i));
+        let mut list: Vec<[f32; 4]> = reserve(plan.len())?;
+        list.extend(pixels.iter().map(|i| [*i as f32, 0., 0., 0.]));
+        checked(&self.gpu.device, || {
+            let bytes = bytemuck::cast_slice(&list);
+            self.gpu.queue.write_buffer(&self.notes, last, bytes);
+            Ok(())
+        })?;
+        self.target = plan.iter().copied().max().unwrap_or(0);
+        let order = pixels.iter().map(|i| plan[*i as usize]).collect();
+        self.plan = Some(Plan { goals: plan, order });
+        Ok(())
+    }
+
     /// Trace for a small part of a second.
     pub fn step(&mut self) -> Result<(), String> {
         if self.is_complete() {
@@ -866,12 +927,22 @@ impl Run {
         }
         let v = &mut self.view;
         let width = u64::from(v.width);
+        let mut together = u32::MAX;
+        if let Some(plan) = &self.plan {
+            let (pixels, all) = plan.after(v.sample);
+            v.planned = pixels as u32;
+            self.window = [0, v.planned.div_ceil(v.width)];
+            together = all - v.sample;
+        }
         let [top, end] = self.window;
         if v.row == top {
             let whole = self.budget / (width * u64::from(end - top));
             let least = if v.sample < SINGLE { 1 } else { TOGETHER };
             let samples = whole.clamp(least.into(), MOST_SAMPLES.into()) as u32;
-            v.samples = samples.min(self.target - v.sample).min(self.most_samples);
+            v.samples = samples
+                .min(self.target - v.sample)
+                .min(self.most_samples)
+                .min(together);
         }
         let left = end - v.row;
         let rows = self.budget.min(self.most) / (width * u64::from(v.samples));
@@ -923,7 +994,10 @@ impl Run {
     pub fn read(&self, guides: bool, passes: bool) -> Result<Vec<Collected>, String> {
         let bytes = self.film.1;
         let kept = |plane: u32| self.view.planes & plane != 0;
-        let first = if kept(GUIDES) { GUIDE_PLANES } else { 0 };
+        let first = match kept(GUIDES) {
+            true => GUIDE_PLANES + usize::from(self.fog),
+            false => 0,
+        };
         let mut parts = vec![(&self.film.0, 0, bytes)];
         let mut plane = |i: usize| parts.push((&self.notes, i as u64 * bytes, bytes));
         let guides = if guides { first } else { 0 };
@@ -949,7 +1023,10 @@ impl Run {
             .map(|(i, sum)| {
                 let samples = match &counts {
                     Some(normals) => normals[i][3] as u32,
-                    None => sweeps + if i < next { self.view.samples } else { 0 },
+                    None => {
+                        let done = sweeps + if i < next { self.view.samples } else { 0 };
+                        (self.plan.as_ref()).map_or(done, |plan| done.min(plan.goals[i]))
+                    }
                 };
                 if samples == 0 {
                     return Collected::default();

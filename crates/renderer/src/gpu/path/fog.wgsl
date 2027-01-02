@@ -426,6 +426,7 @@ fn fog_segment(distance: f32) -> bool {
         fork_direction = chosen.direction;
         fork_weight = chosen.weight;
         fork_density = chosen.density;
+        kept.far = length(chosen.origin - origin);
         return false;
     }
     let share = all_light / (all_light + dot(on, vec3f(1.0)));

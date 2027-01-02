@@ -24,7 +24,7 @@ impl Renderer {
     /// Start sampling on the GPU, which traces and shades whole paths. The scene is copied
     /// to it the first time. A scene that it cannot trace yet is refused with the reason.
     pub fn gpu_progressive(&mut self, job: &Job) -> Result<GpuProgressive, String> {
-        self.start_on_gpu(job, None)
+        self.start_on_gpu(job, None, false)
     }
 
     /// The same for a picture whose light is kept apart in so many parts.
@@ -33,10 +33,20 @@ impl Renderer {
         job: &Job,
         parts: usize,
     ) -> Result<GpuProgressive, String> {
-        self.start_on_gpu(job, Some(parts))
+        self.start_on_gpu(job, Some(parts), false)
     }
 
-    fn start_on_gpu(&mut self, job: &Job, parts: Option<usize>) -> Result<GpuProgressive, String> {
+    /// The same for a picture that gets a plan before it begins. See [Run::follow].
+    pub(super) fn gpu_planned(&mut self, job: &Job) -> Result<GpuProgressive, String> {
+        self.start_on_gpu(job, None, true)
+    }
+
+    fn start_on_gpu(
+        &mut self,
+        job: &Job,
+        parts: Option<usize>,
+        planned: bool,
+    ) -> Result<GpuProgressive, String> {
         if job.device != RenderDevice::Gpu {
             return Err("Choose the GPU for this job".into());
         }
@@ -59,7 +69,7 @@ impl Renderer {
             frame: lens.crop.frame,
             at: lens.crop.at,
         };
-        match tracer.start(&self.studio, job, camera, parts) {
+        match tracer.start(&self.studio, job, camera, parts, planned) {
             Ok(run) => Ok(GpuProgressive {
                 run,
                 job: job.clone(),
@@ -204,6 +214,17 @@ impl GpuProgressive {
         state.finish(report, progress)
     }
 
+    /// As [Progressive::taken].
+    pub(super) fn taken(self) -> Result<(Paused, RenderReport), String> {
+        let state = self.collect(true, false)?;
+        let report = state.report(self.device(), self.working);
+        Ok((state, report))
+    }
+
+    pub(super) fn follow(&mut self, plan: Vec<u32>) -> Result<(), String> {
+        self.run.follow(plan)
+    }
+
     fn collect(&self, guides: bool, passes: bool) -> Result<Paused, String> {
         let mut state = Paused::new(&self.job, Vec::new())?;
         state.progress = self.progress();
@@ -244,7 +265,7 @@ fn own(from: &Collected) -> Pixel {
 }
 
 fn guide_of(from: &Collected) -> grain::Guide {
-    let [plain, color, normal, place] = from.guide;
+    let [plain, color, normal, place, squares, fog] = from.guide;
     grain::Guide {
         plain: plain.truncate(),
         sum: plain.w,
@@ -253,5 +274,11 @@ fn guide_of(from: &Collected) -> grain::Guide {
         normal: normal.truncate(),
         hits: normal.w,
         place: place.truncate(),
+        tint: squares.x,
+        plains: squares.y,
+        turns: squares.z,
+        fog,
+        fogs: squares.w,
+        samples: from.samples as f32,
     }
 }

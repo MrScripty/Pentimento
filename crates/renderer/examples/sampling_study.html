@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Sampling study</title>
+<style>
+body { background: #262626; color: #e4e4e0; font: 16px/1.5 system-ui, sans-serif; margin: 2rem; }
+p { max-width: 46rem; }
+.row { display: flex; flex-wrap: wrap; gap: 1rem; }
+figure { margin: 0; width: calc(320px * var(--zoom, 1)); }
+figcaption { font-weight: 600; }
+img, canvas { display: block; width: 100%; image-rendering: pixelated; background: #000; }
+small { display: block; color: #b9b9b2; }
+.controls { position: sticky; top: 0; background: #262626; padding: .6rem 0; display: flex; gap: 1.5rem; flex-wrap: wrap; z-index: 1; }
+table { border-collapse: collapse; }
+td, th { padding: .2rem .9rem .2rem 0; text-align: left; border-bottom: 1px solid #444; }
+</style>
+<h1>Where should the paths of an animation go?</h1>
+<p>Each row plays the same animation with the noise reduction on. Watch how much the surfaces
+and edges shimmer compared to "Right".</p>
+<ul>
+<li><b>Each frame alone</b> cleans every frame by itself, as before.</li>
+<li><b>Even</b> cleans each frame together with its neighbors. All pixels get the same number of paths.</li>
+<li><b>By noise</b> sends more paths to pixels whose own paths differ most.</li>
+<li><b>By flicker</b> sends more paths to pixels that would flicker most after the cleaning.</li>
+<li><b>Even, same time</b> is Even with as many paths as fit into the measured time of "By flicker".</li>
+<li><b>Best possible</b> has seen the right answer beforehand. It shows how much a better guess could still gain.</li>
+</ul>
+<div class="controls">
+<label><input type="checkbox" id="run" checked> Play</label>
+<label>Speed <input type="range" id="speed" min="1" max="24" value="12"></label>
+<label>Size <input type="range" id="zoom" min="1" max="3" step="0.5" value="1"></label>
+<label>Contrast <input type="range" id="contrast" min="1" max="4" step="0.25" value="1"></label>
+</div>
+<script type="module">
+const by = id => document.getElementById(id);
+const plays = [...document.querySelectorAll("canvas.play")];
+let frame = 0, last = 0;
+function show(now) {
+  if (by("run").checked && now - last > 1000 / by("speed").value) {
+    last = now;
+    frame++;
+    for (const play of plays) {
+      // To the end and back, so that nothing jumps.
+      const all = play.all, way = 2 * all.length - 2, at = frame % way;
+      play.pen.drawImage(all[at < all.length ? at : way - at], 0, 0);
+    }
+  }
+  requestAnimationFrame(show);
+}
+// All have to be there at once. Pictures that are still loading would flicker by themselves.
+Promise.all(plays.map(async play => {
+  play.all = await Promise.all(JSON.parse(play.dataset.frames).map(async from => {
+    const img = new Image();
+    img.src = from;
+    await img.decode();
+    return createImageBitmap(img);
+  }));
+  [play.width, play.height] = [play.all[0].width, play.all[0].height];
+  play.pen = play.getContext("2d");
+  play.pen.drawImage(play.all[0], 0, 0);
+})).then(() => requestAnimationFrame(show));
+by("zoom").oninput = e => document.body.style.setProperty("--zoom", e.target.value);
+by("contrast").oninput = e => plays.forEach(i => i.style.filter = `contrast(${e.target.value})`);
+</script>

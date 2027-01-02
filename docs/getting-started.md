@@ -128,7 +128,7 @@ size and background setting in the project.
 
 More **Samples** reduce noise. **Noise reduction** is on from the start and takes
 out most of what is left by averaging light over parts of the same surface that
-look alike. Textures and edges stay. With few samples, faint shadows, light
+look alike. Textures and edges stay. Light from fog and smoke is cleaned by itself. With few samples, faint shadows, light
 patterns and rough reflections lose detail. More samples bring it back, as the
 less the paths of a pixel differ, the less it changes. Allow one bounce for
 reflections and at least two for glass.

@@ -147,6 +147,11 @@ around its target or to a saved camera. **Render frames…** in the timeline off
 same for a clip, so both can move together. A full turn ends one frame before the
 first would repeat, so the frames loop.
 
+With noise reduction on, the frames of an animation are cleaned together, so what is
+left of the noise doesn't flicker. More samples go to edges, soft shadows, hair and fog,
+and fewer to what is calm anyway. A frame is therefore saved only after the three behind
+it are traced.
+
 ## Smoke, clouds and fire
 
 Check **Smoke** in the material panel to fill an object with smoke in place of its

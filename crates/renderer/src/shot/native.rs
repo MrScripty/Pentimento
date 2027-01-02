@@ -5,6 +5,7 @@ mod gpu_progressive;
 pub(crate) mod lightmap;
 mod passes;
 mod progressive;
+mod steady;
 use super::*;
 use glam::Mat3;
 #[cfg(feature = "gpu")]
@@ -13,6 +14,7 @@ pub use passes::Pass;
 pub(crate) use progressive::Paused;
 pub use progressive::{Progress, Progressive};
 use std::collections::BTreeMap;
+pub use steady::{Spread, Steady};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
