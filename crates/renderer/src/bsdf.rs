@@ -122,7 +122,7 @@ impl Hit {
         self.matte_energy(self.budget(view), self.budget(incoming)) * color * (opaque / PI)
     }
 
-    fn matte_color(&self, nv: f32, nl: f32, vl: f32, sheet: bool) -> Vec3 {
+    pub(super) fn matte_color(&self, nv: f32, nl: f32, vl: f32, sheet: bool) -> Vec3 {
         if sheet {
             return self.sheet.1;
         }

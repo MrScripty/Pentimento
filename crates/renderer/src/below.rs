@@ -4,6 +4,11 @@
 //! Reflectance Profiles for Efficient Subsurface Scattering". A ray through the object
 //! near a point finds the place where the light entered (King et al. 2013, "BSSRDF
 //! Importance Sampling"), so it neither jumps gaps nor passes thick parts.
+//!
+//! These distances hold for flat and endless bodies. Inside a closed shape the light is
+//! followed from turn to turn until it meets the surface again, which is also right where
+//! the shape is thin, bent or small (Chiang et al. 2016, "Practical and Controllable
+//! Subsurface Scattering for Production Path Tracing"). Both agree on a flat body.
 use super::*;
 
 /// Less than this is left to ordinary light.
@@ -14,6 +19,8 @@ const WIDTH: f32 = 0.25;
 const WHOLE: f32 = 0.998;
 /// Surfaces that one ray may meet within the reach.
 const MEETINGS: usize = 16;
+/// After so many turns light is taken to come out where it went in. It is not far away.
+const TURNS: u32 = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Below {
@@ -71,9 +78,103 @@ impl Below {
     }
 }
 
+/// The share of light that goes on at a turn, so that a flat body returns the color. The
+/// inverse of van de Hulst's formula, as in Kulla and Conty 2017, "Revisiting Physically
+/// Based Shading at Imageworks".
+fn kept_at_a_turn(color: Vec3) -> Vec3 {
+    let b = 1.139 + 1.17 * color;
+    let s = (b - (b * b - 0.556 * (1. - color)).max(Vec3::ZERO).sqrt()) / 0.278;
+    (1. - s * s).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
 impl Studio {
     /// Where light that leaves at a point entered, or nothing if it is lost.
     pub(super) fn entry(&self, hit: &Hit, below: &Below, random: &mut Random) -> Option<Entry> {
+        match self.walk(hit, below, random) {
+            Some(entry) => entry,
+            None => self.probe(hit, below, random),
+        }
+    }
+
+    /// Follow the light backwards through the body. Nothing if the shape is open there, and
+    /// no entry if the light was lost.
+    fn walk(&self, hit: &Hit, below: &Below, random: &mut Random) -> Option<Option<Entry>> {
+        let object = &self.objects[hit.object as usize];
+        let color = hit.matte_color(1., 1., 1., false);
+        let color = color.clamp(Vec3::splat(1e-4), Vec3::ONE);
+        let kept = kept_at_a_turn(color);
+        let bend = (color - 0.8).abs();
+        let sigma = (below.width * (1.85 - color + 7. * bend * bend * bend)).recip();
+        // The diffuse reflection that follows has the color already.
+        let out = |position, normal, keep: Vec3| {
+            Some(Some(Entry {
+                position,
+                normal,
+                keep: keep / color,
+            }))
+        };
+
+        let mut keep = Vec3::ONE;
+        let mut from = hit.position - hit.offset_normal;
+        let mut dir = -random.cosine_hemisphere(hit.normal);
+        for turn in 0..TURNS {
+            // Each color goes by its own law, as often as its light is left, so that the
+            // sum of the colors never grows.
+            let sum = keep.element_sum();
+            let (mut pick, mut c) = (random.next() * sum, 0);
+            while c < 2 && pick >= keep[c] {
+                pick -= keep[c];
+                c += 1;
+            }
+            let length = -(-random.next()).ln_1p() / sigma[c];
+            // The first look tells whether there is another side at all.
+            let farthest = if turn == 0 { f32::INFINITY } else { length };
+            let sides = painting::FaceSides::Both;
+            let next = (object.surface).raycast_at(from, dir, farthest, sides, hit.moment);
+            if turn == 0 && next.is_none() {
+                return None;
+            }
+            let least = Vec3::select(keep.cmpgt(Vec3::ZERO), sigma, Vec3::INFINITY).min_element();
+            let passed = |way: f32| ((least - sigma).min(Vec3::ZERO) * way).exp();
+            if let Some(next) = next.filter(|next| next.t <= length) {
+                let pass = passed(next.t);
+                keep *= pass * sum / keep.dot(pass);
+                let corners = object
+                    .surface
+                    .face_positions_at(next.point.face, hit.moment);
+                let flat = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+                let Some(flat) = flat.try_normalize() else {
+                    return Some(None);
+                };
+                let flat = flat * flat.dot(dir).signum();
+                let normal = object.normal(&next.point, hit.moment).unwrap_or(flat);
+                let normal = normal * normal.dot(flat).signum();
+                if normal.dot(hit.normal) <= 0. {
+                    keep *= below.glow;
+                }
+                return out(next.point.position, normal, keep);
+            }
+            let pass = sigma * passed(length);
+            keep *= kept * pass * sum / keep.dot(pass);
+            let most = keep.max_element();
+            if most < 1. {
+                if random.next() >= most {
+                    return Some(None);
+                }
+                keep /= most;
+            }
+            from += dir * length;
+            let u = random.pair();
+            let height = 1. - 2. * u.x;
+            let (sine, cosine) = (TAU * u.y).sin_cos();
+            let wide = (1. - height * height).max(0.).sqrt();
+            dir = Vec3::new(wide * cosine, wide * sine, height);
+        }
+        out(hit.position, hit.normal, keep)
+    }
+
+    /// Look for the entry near a point, by the distances that light goes in a flat body.
+    fn probe(&self, hit: &Hit, below: &Below, random: &mut Random) -> Option<Entry> {
         let (side, other) = hit.normal.any_orthonormal_pair();
         // Rays along the surface find what stands steeply beside the point.
         let axes = [(hit.normal, 0.5), (side, 0.25), (other, 0.25)];
@@ -153,6 +254,15 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_keep_enough_light_for_the_color_of_a_flat_body() {
+        for color in [0., 0.05, 0.3, 0.6, 0.9, 1.] {
+            let s = (1. - kept_at_a_turn(Vec3::splat(color)).x).sqrt();
+            let back = (1. - s) * (1. - 0.139 * s) / (1. + 1.17 * s);
+            assert!((back - color).abs() < 1e-3, "{color}: {back}");
+        }
+    }
 
     #[test]
     fn all_light_comes_out_and_most_of_it_within_the_reach() {
