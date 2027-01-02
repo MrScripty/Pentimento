@@ -384,7 +384,7 @@ export interface Smoke {
     /** From -1, back, to 1, straight on. */
     forward: number;
     uneven: number;
-    /** In metres. */
+    /** As a share of the longest side. */
     size: number;
     softness: number;
     detail: number;

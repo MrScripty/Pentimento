@@ -20,7 +20,17 @@ The density scales all coefficients alike. The way through smoke therefore count
 
 Before, light was scattered once. A thick white cloud then showed an eighth of the light that a white wall does. Now it shows as much as the exact solution for an endless one.
 
+Light picks up the color at every turn. The editor therefore chooses how much is lost so that thick smoke shows the color of the object.
+
 **Limits** One color for all of the smoke of an object. Files from simulations (OpenVDB) can't be read yet. Smoke doesn't move during a picture.
+
+## Light below surfaces
+
+Light that enters skin, wax or leaves is followed from turn to turn until it leaves the object. Before, it came out at distances that hold for flat and endless bodies. A wax ball with a radius of 0.5 m and a mean path of 0.3 m lost a third of its light that way.
+
+Shapes that are open where the light enters, such as a single sheet, keep the old way. Both agree on a flat body.
+
+**Costs** The reef, which is full of such materials, traces at 2.07 in place of 2.56 million paths a second.
 
 ## Checks
 
@@ -31,4 +41,7 @@ Before, light was scattered once. A thick white cloud then showed an eighth of t
 | White smoke vanishes in even light, thick, thin and uneven | [Volume tests](../../../../crates/renderer/tests/volume.rs) | Within 2% |
 | Thick fog under a lamp is as bright as the solution of Chandrasekhar and van de Hulst | The same tests | 0.958 within 0.05 |
 | Both devices show the same clouds | The same tests | Within 1% on average |
+| White wax keeps all light, whether it goes 4 mm or 20 m | [Skin tests](../../../../crates/renderer/tests/skin.rs) | Within 2% |
+| A thick body has its color | The same tests | Within 0.02 |
+| Both devices show the same wax | The same tests | Within 0.01 |
 | Scenes at rest keep their pictures and their speed | The reef, 1600 × 1000, three turns each | 2.49 and 2.52 million paths a second |

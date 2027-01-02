@@ -226,9 +226,9 @@ pub struct Smoke {
     pub thickness: f32,
     /// Where light goes then: 1 is straight on, 0 anywhere and -1 back.
     pub forward: f32,
-    /// How much of it is eaten away by billows.
+    /// How deep the valleys between billows are.
     pub uneven: f32,
-    /// Of the largest billows, in metres.
+    /// Of the largest billows, as a share of the longest side.
     pub size: f32,
     /// How gradually it begins, as a share of the way to its middle.
     pub softness: f32,
@@ -240,11 +240,11 @@ pub struct Smoke {
 impl Default for Smoke {
     fn default() -> Self {
         Self {
-            thickness: 12.0,
+            thickness: 30.0,
             forward: 0.4,
-            uneven: 0.7,
-            size: 0.6,
-            softness: 0.4,
+            uneven: 0.6,
+            size: 0.5,
+            softness: 0.15,
             detail: 96,
             seed: 1,
         }
@@ -255,7 +255,7 @@ impl Smoke {
     pub const MOST_THICKNESS: f32 = 1000.0;
     /// The sharpest directions that [`Self::forward`] takes either way.
     pub const MOST_FORWARD: f32 = 0.95;
-    pub const SIZES: [f32; 2] = [0.01, 1000.0];
+    pub const SIZES: [f32; 2] = [0.02, 2.0];
     pub const DETAILS: [u32; 2] = [8, 256];
 
     fn is_valid(&self) -> bool {

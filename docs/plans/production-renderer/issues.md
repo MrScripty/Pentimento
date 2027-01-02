@@ -23,7 +23,8 @@ The comparison found skin 56% too bright under surroundings and glowing meshes, 
 ## G · GPU path
 
 * Paint that changes the finish of an object, and another picture or shape, copy the whole scene again. That takes many seconds on the reef. Other values of a material don't.
-* Light below a surface loses energy when it goes about as far as the object is wide. A wax ball with a radius of 0.5 m and a mean path of 0.3 m returns 66% of even light where 90% is right, and turns greenish. A random walk below the surface comes with uneven volumes.
+* Exact light below surfaces makes the reef trace a fifth slower. Directions that favor the way out (Dwivedi sampling) would need fewer turns.
+* The first picture with smoke takes about 20 seconds, because its shader is compiled then.
 * Switching a part of a graph on for the first time compiles a shader, which takes about 10 seconds. Another number doesn't.
 * Early stopping makes pictures up to 0.9% darker than all samples would.
 * The work on materials (#44) made scenes without graphs about a tenth slower, from 2.78 to 2.5 million paths a second on the reef. Find out which of its changes did that.

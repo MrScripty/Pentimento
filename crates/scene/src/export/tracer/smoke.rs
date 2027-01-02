@@ -8,19 +8,28 @@ use rayon::prelude::*;
 
 /// Cells along the longest side in which the distance to the surface is looked up.
 const COARSE: u32 = 32;
-/// Each is half as large as the one before.
-const OCTAVES: usize = 5;
+/// How far billows go in at most, as a share of the way to the middle.
+const DEEPEST: f32 = 0.9;
 
 /// What light meets where the smoke is thickest.
 pub(super) fn fog(smoke: &Smoke, material: &StandardMaterial) -> render::Fog {
     let color = material.base_color.to_linear().to_vec3();
     let color = color.clamp(Vec3::ZERO, Vec3::ONE);
-    // Thick smoke is as bright as a surface with the same glow.
-    let glow = material.emissive.to_vec3() * smoke.thickness;
+    // Light turns many times and loses some each time. So much has to stay that thick smoke
+    // shows the chosen color, by the inverse of van de Hulst's formula for even light.
+    let b = 1.139 + 1.17 * color;
+    let root = (b * b - 0.556 * (1. - color))
+        .max(Vec3::ZERO)
+        .map(f32::sqrt);
+    let dark = ((b - root) / 0.278).clamp(Vec3::ZERO, Vec3::ONE);
+    let lost = dark * dark * (1. - smoke.forward);
+    let lost = lost / (1. - smoke.forward * dark * dark);
+    // Thick smoke is about as bright as a surface with the same glow.
+    let glow = material.emissive.to_vec3() * dark.max(Vec3::splat(0.2));
     render::Fog {
-        scattering: (color * smoke.thickness).to_array(),
-        absorption: ((1. - color) * smoke.thickness).to_array(),
-        emission: glow.to_array(),
+        scattering: ((1. - lost) * smoke.thickness).to_array(),
+        absorption: (lost * smoke.thickness).to_array(),
+        emission: (glow * smoke.thickness).to_array(),
         anisotropy: smoke.forward,
     }
 }
@@ -97,17 +106,24 @@ fn depth(mesh: &RayMesh, outward: f32, at: Vec3) -> f32 {
     }
 }
 
-/// Large billows with smaller ones on them, from zero to one.
-fn billows(at: Vec3) -> f32 {
-    let (mut sum, mut all, mut weight, mut scale) = (0., 0., 1., 1.);
-    for i in 0..OCTAVES {
-        sum += weight * noise3(at * scale + 17.3 * i as f32);
-        all += weight;
-        weight *= 0.5;
-        scale *= 2.03;
+/// Layers of a noise on each other, each about half as large as the one before.
+fn layers(at: Vec3, count: i32, noise: impl Fn(Vec3) -> f32) -> f32 {
+    let weight = |i: i32| 0.5f32.powi(i);
+    let layer = |i: i32| weight(i) * noise(at * 2.03f32.powi(i) + 17.3 * i as f32);
+    (0..count).map(layer).sum::<f32>() / (0..count).map(weight).sum::<f32>()
+}
+
+/// Round heaps: one in the middle of each of many scattered balls, falling to zero.
+fn heaps(at: Vec3) -> f32 {
+    let mut nearest = 1f32;
+    for i in 0..27 {
+        let near = UVec3::new(i % 3, i / 3 % 3, i / 9).as_vec3() - 1.;
+        let cell = at.floor() + near;
+        // At whole numbers the noise is a random one.
+        let place = [0., 1013., 2029.].map(|other| noise3(cell + other));
+        nearest = nearest.min((cell + Vec3::from(place)).distance_squared(at));
     }
-    // Sums of noise keep to the middle.
-    ((sum / all - 0.3) / 0.4).clamp(0., 1.)
+    1. - nearest.sqrt()
 }
 
 fn smooth(t: f32) -> f32 {
@@ -118,7 +134,7 @@ fn smooth(t: f32) -> f32 {
 /// Turn an object into the box around it, and fill that with smoke in its shape.
 pub(super) fn fill(piece: &mut Piece, smoke: &Smoke) -> Result<(), String> {
     let fault = || format!("{} has to be closed and solid to hold smoke.", piece.name);
-    // Billows are as large in the world however the object is stretched.
+    // Billows are as round in the world however the object is stretched.
     let scale = piece.place.scale.abs().max(Vec3::splat(f32::MIN_POSITIVE));
     let points = piece.positions.iter().map(|p| Vec3::from(*p));
     let (low, high) = points.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
@@ -157,19 +173,23 @@ pub(super) fn fill(piece: &mut Piece, smoke: &Smoke) -> Result<(), String> {
     let middle = (low + high) * 0.5 * scale;
     let other = UVec3::new(smoke.seed, smoke.seed / 1009, smoke.seed / 1_018_081) % 1009;
     let other = other.as_vec3() * 3.7;
+    let size = smoke.size * extent.max_element();
+    let hollow = smoke.uneven * DEEPEST * deepest;
     let values = cells.fill(|at| {
-        let near = smooth((coarse.look_up(&depths, at) + 0.5 * cell) / edge);
-        if near <= 0. {
-            return 0.;
+        // Billows swell up to the surface of the object, with valleys between them.
+        let depth = coarse.look_up(&depths, at) + 0.5 * cell;
+        if depth <= 0. || depth >= hollow + edge {
+            return f32::from(depth > 0.);
         }
-        if smoke.uneven <= 0. {
+        let at = (at - middle) / size + other;
+        let billow = ((layers(at, 3, heaps) - 0.25) / 0.55).clamp(0., 1.);
+        let near = smooth((depth - hollow * (1. - billow)) / edge);
+        if near <= 0. || near >= 1. {
             return near;
         }
-        let at = (at - middle) / smoke.size + other;
-        // Billows take most where the smoke begins, and leave its middle whole.
-        let taken = (smoke.uneven * 1.2 * billows(at)).min(0.95);
-        let left = ((near - taken) / (1. - taken)).clamp(0., 1.);
-        left * (1. - 0.7 * smoke.uneven * billows(at * 0.5 + 91.7))
+        // Wisps come off where the smoke is thin.
+        let taken = 0.5 * smoke.uneven * layers(at * 4. + 9.1, 5, noise3) * (1. - near);
+        ((near - taken) / (1. - taken)).max(0.)
     });
     piece.density = Some(render::Density {
         size: cells.size,
@@ -207,6 +227,48 @@ mod tests {
             detail: 64,
             ..default()
         }
+    }
+
+    #[test]
+    fn thick_smoke_shows_the_color_of_its_object() {
+        let color = LinearRgba::rgb(0.8, 0.5, 0.1);
+        let material = StandardMaterial::from(Color::from(color));
+        let smoke = Smoke {
+            thickness: 300.,
+            ..even()
+        };
+        let mut piece = super::super::super::piece(&Cuboid::from_length(2.).mesh().build());
+        let mut piece = piece.as_mut().map(std::mem::take).unwrap();
+        fill(&mut piece, &smoke).unwrap();
+        let scene = render::Scene {
+            meshes: vec![render::Mesh {
+                positions: piece.positions,
+                indices: piece.indices,
+                density: piece.density,
+                ..default()
+            }],
+            materials: vec![render::Material {
+                fog: Some(fog(&smoke, &material)),
+                ..default()
+            }],
+            ..default()
+        };
+        let mut renderer = render::Renderer::new(scene, render::Lights::default()).unwrap();
+        let mut job = render::Job::default();
+        let view = &mut job.settings;
+        (view.width, view.height, view.samples, view.bounces) = (8, 8, 256, 1);
+        (view.eye, view.target) = ([0., 0., 5.], [0.; 3]);
+        (view.vertical_fov, view.denoise) = (8., false);
+        let frame = renderer.render(&job, |_, _| true).unwrap().unwrap();
+        let sum = frame
+            .pixels()
+            .map(|p| Vec4::from(p).truncate())
+            .sum::<Vec3>()
+            / 64.;
+        // Even light makes it the color on the whole, and darker where one looks straight in.
+        // After Chandrasekhar that is 1 - s H(1), with Hapke's approximation of H.
+        let darkest = Vec3::new(0.757, 0.441, 0.084);
+        assert!(sum.abs_diff_eq(darkest, 0.03), "{sum}");
     }
 
     #[test]

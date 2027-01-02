@@ -106,17 +106,13 @@ fn smoke(ui: &mut Ui, next: &mut ObjectMaterial, shown: &ObjectMaterial) {
                  cloud 10 and more.";
     let range = Range::new(0.0, Smoke::MOST_THICKNESS, 0.01).power(5.0);
     bar(ui, &mut now.thickness, range, "Thickness", about);
-    let about = "How much billows eat away from the edges";
+    let about = "How deep the valleys between billows are. Without any, smoke fills the object.";
     bar(ui, &mut now.uneven, share, "Billows", about);
     if now.uneven > 0.0 {
-        let range = Range::new(0.01, 100.0, 0.01).power(4.0);
-        bar(
-            ui,
-            &mut now.size,
-            range,
-            "Billow size (m)",
-            "Of the largest ones",
-        );
+        let [low, high] = Smoke::SIZES;
+        let range = Range::new(low, high, 0.01).power(2.0);
+        let about = "Of the largest ones, as a share of the object";
+        bar(ui, &mut now.size, range, "Billow size", about);
     }
     let about = "How gradually the smoke begins at the surface";
     bar(ui, &mut now.softness, share, "Soft edges", about);

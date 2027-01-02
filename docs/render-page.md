@@ -156,8 +156,8 @@ translucent, and its opacity there changes nothing in the picture.
 
 - **Thickness** tells how often light meets a particle within a metre. Fog has less
   than 0.1, a small cloud 10 and more.
-- **Billows** eat away the edges. **Billow size** is that of the largest ones, and
-  **Other billows** draws new ones.
+- **Billows** sets how deep the valleys between billows are. **Billow size** is that of
+  the largest ones as a share of the object, and **Other billows** draws new ones.
 - **Soft edges** lets the smoke begin gradually.
 - **Direction** says where light goes from a particle. Water droplets send most of it
   straight on, which gives clouds their bright rims against the sun.
