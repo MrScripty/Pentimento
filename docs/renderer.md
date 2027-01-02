@@ -72,6 +72,30 @@ A moving mesh has one search tree, whose boxes hold all of its shapes. Long ways
 therefore cost time. Lamps, volumes, probes and light maps use the moment at which the
 shutter opens. A moving mesh can't be displaced by its material.
 
+## Animations without flicker
+
+`Steady` takes the noise out of the pictures of an animation together. Hand it each
+picture with `Steady::trace` and ask for finished ones with `Steady::next`.
+
+What a pixel shows of a surface is looked up in up to three pictures before and after,
+wherever the surface is there. Its light is averaged with theirs, unless both differ by
+more than their noise. Shadows, mirrors and lamps that change therefore stay sharp in
+time. The filter for single pictures then takes out what is left.
+
+The samples are not the same for all pixels. The pictures before tell how much each
+surface would flicker on a screen behind the filter, and how long its paths take. Edges,
+soft shadows, hair and fog get more samples then, and even surfaces and the sky fewer. A
+picture takes about as long as with the same number everywhere. Every pixel gets at least
+a quarter of the average and at most 16 times as much. Before the first picture a small
+one is tried out. The samples of a picture never decide about itself: pixels that missed
+a lamp by chance would look certain and stay too dark. Give each picture another `seed`,
+or all have the same noise.
+
+The example `sampling_study` compares ways to spread the samples, by numbers and as
+animations beside each other.
+
+Both devices can trace them. Passes and groups of light are not steady yet.
+
 ## Hair
 
 `Mesh::strands` turns the positions of a mesh into points of hair, fur or grass. It tells

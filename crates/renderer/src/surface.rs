@@ -73,7 +73,19 @@ impl Geometry {
 
 impl Studio {
     pub(super) fn hit(&self, origin: Vec3, dir: Vec3, distance: f32, moment: f32) -> Option<Hit> {
-        let (object, point) = self.index.nearest(origin, dir, distance, |i, limit| {
+        let (object, point) = self.nearest(origin, dir, distance, moment)?;
+        self.shade(&self.objects[object as usize], point, dir, moment)
+    }
+
+    /// The number of the object that a ray meets first, and where.
+    pub(super) fn nearest(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        distance: f32,
+        moment: f32,
+    ) -> Option<(u32, painting::SurfacePoint)> {
+        self.index.nearest(origin, dir, distance, |i, limit| {
             let obj = &self.objects[i as usize];
             #[cfg(not(target_arch = "wasm32"))]
             if obj.volume_only() {
@@ -81,9 +93,8 @@ impl Studio {
             }
             let sides = painting::FaceSides::Both;
             let hit = (obj.surface).raycast_at(origin, dir, limit, sides, moment)?;
-            Some((hit.t, (obj, hit.point)))
-        })?;
-        self.shade(object, point, dir, moment)
+            Some((hit.t, (i, hit.point)))
+        })
     }
 
     pub(super) fn shade(

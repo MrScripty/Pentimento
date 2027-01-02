@@ -24,6 +24,8 @@ The comparison found skin 56% too bright under surroundings and glowing meshes, 
 
 * Paint that changes the finish of an object, and another picture or shape, copy the whole scene again. That takes many seconds on the reef. Other values of a material don't.
 * Exact light below surfaces makes the reef trace a fifth slower. Directions that favor the way out (Dwivedi sampling) would need fewer turns.
+* The noise reduction leaves fog and smoke before surfaces as it is.
+* Passes and light groups of an animation are cleaned frame by frame.
 * The first picture with smoke takes about 20 seconds, because its shader is compiled then.
 * Switching a part of a graph on for the first time compiles a shader, which takes about 10 seconds. Another number doesn't.
 * Early stopping makes pictures up to 0.9% darker than all samples would.

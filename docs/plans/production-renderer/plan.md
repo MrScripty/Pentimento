@@ -2,7 +2,7 @@
 
 **Status** Active · **Acceptance** partial · **Current phase** M5 Motion and effects
 
-**Next slice** Filtering that holds still between frames (`renderer/steady`).
+**Next slice** Fog before surfaces in the noise reduction, then color and output (M6).
 
 [Goal](goal.md) · [Issues](issues.md) · [Record of the foundation](reports/foundation.md) · [Record of the GPU path](reports/gpu-path.md) · [Record of the materials](reports/materials.md) · [Record of motion and effects](reports/motion.md) · [Renderer guide](../../renderer.md)
 
@@ -26,7 +26,7 @@
 | M2c | Passes, Light Mixer, baking and queue | Look at a pass. Mix without tracing and write back. Bake to objects. Run a queue while painting. | Done. [Open points](issues.md#r--render-page) |
 | M3 | Complete GPU path | Everything an editor can build is traced on the card and matches the CPU within noise. The reef renders. Time and memory recorded. | [Done](reports/gpu-path.md) |
 | M4 | Materials | Each new lobe conserves energy, matches its analytic case and agrees between CPU and GPU. MaterialX graphs and fog run on the card, and the hybrid and resident paths go. | [Done](reports/materials.md) |
-| M5 | Motion and effects | Blur, hair, uneven volumes and steady filtering match references on fixtures. | [Motion blur, smoke, light below surfaces, shared shapes and hair done](reports/motion.md), others next |
+| M5 | Motion and effects | Blur, hair, uneven volumes and steady filtering match references on fixtures. | [Motion blur, smoke, light below surfaces, shared shapes, hair and steady frames done](reports/motion.md), fog in the filter next |
 | M6 | Color and output | Views and files agree with OpenColorIO. Deep EXR read by an independent program. | Planned |
 | M7 | Proof | Reference scenes published with error, time and memory against Cycles. | Planned |
 | M8 | Other frontends | The Render page works in the Svelte interface and Dioxus. The browser states its limits. | Planned |

@@ -58,6 +58,7 @@ pub use shot::native::GpuProgressive;
 #[cfg(not(target_arch = "wasm32"))]
 pub use shot::native::{
     Frame, Job, OutputFormat, Pass, Progress, Progressive, RenderDevice, RenderReport, Renderer,
+    Spread, Steady,
 };
 pub use shot::{Crop, OfflineRender, Stance, View};
 mod sampling;

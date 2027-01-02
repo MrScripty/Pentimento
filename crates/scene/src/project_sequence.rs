@@ -7,7 +7,11 @@ use crate::export::{Batch, ExportConfirmation, PublicationError};
 use crate::look::{SceneLook, cameras::Way};
 use crate::render_page::Saving;
 use pentimento_ipc::{CameraMove, FrameRange, RenderProfile};
+use pentimento_renderer::{OutputFormat, Steady};
 use std::io::Write;
+
+/// So many frames before and after each one help to take out its noise.
+const REACH: usize = 3;
 
 impl ObjectDocument {
     pub(super) fn pose(&mut self, cursor: Option<Cursor>) -> Result<(), String> {
@@ -148,6 +152,12 @@ impl Sequence {
             .map_err(|e| format!("Cannot prepare this many image destinations. {e}"))?;
         let batch = Batch::prepare_frames(&self.path, self.paths(), confirmation)?;
         let height = self.profile.height as usize;
+        if self.profile.denoise && self.range.frames > 1 {
+            return match self.steady(&batch, progress)? {
+                true => batch.publish().map(Some).map_err(Into::into),
+                false => Ok(None),
+            };
+        }
         for index in 0..self.range.frames {
             let base = (index as usize) * height;
             if !progress(base, total) {
@@ -164,6 +174,49 @@ impl Sequence {
             return Ok(None);
         }
         batch.publish().map(Some).map_err(Into::into)
+    }
+}
+
+impl Sequence {
+    /// Take the noise out of all frames together, so that the rest of it doesn't flicker.
+    fn steady(
+        &mut self,
+        batch: &Batch,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<bool, PublicationError> {
+        let (total, height) = (self.total, self.profile.height as usize);
+        let pixels = height as u64 * u64::from(self.profile.width);
+        let kept = (2 * REACH + 1).min(self.range.frames as usize) * Steady::BYTES;
+        painting::memory::room_for(pixels.saturating_mul(kept as u64))
+            .map_err(|e| e.to_string())?;
+        let format = match self.exr {
+            true => OutputFormat::Exr,
+            false => OutputFormat::Png,
+        };
+        let mut steady = Steady::new(REACH);
+        let mut finished = 0;
+        let seed = self.profile.seed;
+        for index in 0..self.range.frames {
+            let base = index as usize * height;
+            if !progress(base, total) {
+                return Ok(false);
+            }
+            // The same noise in all frames would not average out.
+            self.profile.seed = seed.wrapping_add(index);
+            let snapshot = self.sample(index)?;
+            if !snapshot.add_to(&mut steady, |rows, _| progress(base + rows, total))? {
+                return Ok(false);
+            }
+            while let Some(frame) = steady.next(index + 1 == self.range.frames)? {
+                let bytes = frame.encode(format)?;
+                batch.write(finished, |file| file.write_all(&bytes))?;
+                finished += 1;
+                if !progress(base + height, total) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(progress(total, total))
     }
 }
 

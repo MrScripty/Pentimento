@@ -56,6 +56,8 @@ struct View {
     least: f32,
     // The camera is elsewhere when the shutter closes.
     travels: u32,
+    // So many pixels are traced, which the last plane of the notes lists, if not zero.
+    planned: u32,
     end_eye: vec3f,
     end_scale: f32,
     target_place: vec3f,
@@ -775,15 +777,21 @@ fn converged(sum: vec4f, squares: vec4f, count: f32) -> bool {
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if id.x >= view.width || id.y >= view.rows { return; }
-    let pixel = vec2u(id.x, view.row + id.y);
-    let i = pixel.y * view.width + pixel.x;
+    var pixel = vec2u(id.x, view.row + id.y);
+    var i = pixel.y * view.width + pixel.x;
     let count = view.width * view.height;
+    if view.planned != 0u {
+        // Only the first pixels of the plan still need samples, all as many.
+        if i >= view.planned { return; }
+        i = u32(notes[(arrayLength(&notes) / count - 1u) * count + i].x);
+        pixel = vec2u(i % view.width, i / view.width);
+    }
     var sum = vec4f(0.0);
     if view.sample > 0u { sum = film[i]; }
     if sum.w < 0.0 { return; }
     let guides = (view.planes & GUIDES) != 0u;
     let passes = (view.planes & PASSES) != 0u;
-    let first = select(0u, 4u, guides);
+    let first = select(0u, 5u, guides);
     let number = view.first_pixel + pixel.y * view.frame_width + pixel.x;
     var taken = view.sample;
     if view.patience > 0.0 {
@@ -808,7 +816,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         let old = sum;
         sum += value;
         if taken + s == 0u {
-            for (var plane = 0u; plane < arrayLength(&notes) / count; plane++) { notes[i + plane * count] = vec4f(0.0); }
+            // The list of a plan stays.
+            let planes = arrayLength(&notes) / count - u32(view.planned != 0u);
+            for (var plane = 0u; plane < planes; plane++) { notes[i + plane * count] = vec4f(0.0); }
         }
         let hit = f32(u32(kept.hit));
         if guides {
@@ -818,7 +828,10 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             notes[i] += vec4f(kept.plain, rest);
             notes[i + count] += vec4f(kept.color * lit, rest * rest);
             notes[i + 2u * count] += vec4f(kept.normal * lit, lit);
+            let tint = brightness(kept.color) * lit;
             notes[i + 3u * count] += vec4f(kept.place * lit, 0.0);
+            let plain = brightness(kept.plain);
+            notes[i + 4u * count] += vec4f(tint * tint, plain * plain, f32(depth), 0.0);
         }
         if passes {
             let done = f32(taken + s);

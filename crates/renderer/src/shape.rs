@@ -7,6 +7,7 @@ use crate::strands::Strands;
 
 /// Answers in the world. An object of its own has its shape there. A shared shape stays
 /// where it was made, and rays are brought to it.
+#[derive(Clone)]
 pub(crate) struct Surface {
     shape: Shape,
     place: Option<Place>,
@@ -108,6 +109,25 @@ impl Surface {
         Self {
             shape: mesh,
             place: Some(place),
+        }
+    }
+
+    /// Keep only one of two shapes that are the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn share(&mut self, other: &Self) {
+        use rayon::prelude::*;
+        let count = self.face_count();
+        let alike = |face: u32| {
+            [0., 0.5, 1.]
+                .iter()
+                .all(|moment| self.shape.places(face, *moment) == other.shape.places(face, *moment))
+        };
+        let (here, there) = (self.strands().is_some(), other.strands().is_some());
+        if here == there
+            && count == other.face_count()
+            && (0..count as u32).into_par_iter().all(alike)
+        {
+            self.shape = other.shape.clone();
         }
     }
 

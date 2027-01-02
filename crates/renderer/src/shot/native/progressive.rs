@@ -28,12 +28,14 @@ pub struct Progressive<'a> {
 /// Worker-owned state. A session must invalidate this when replacing the
 /// prepared scene, lighting, working space or material bindings.
 pub(crate) struct Paused {
-    job: Job,
+    pub(super) job: Job,
     pub(super) film: Film,
     pub(super) pixels: Vec<Pixel>,
     pub(super) progress: Progress,
     converged: usize,
     identity: Vec<u8>,
+    /// How many samples each pixel gets, if they differ.
+    plan: Option<Vec<u32>>,
 }
 
 impl Paused {
@@ -169,7 +171,10 @@ impl<'a> Progressive<'a> {
             let mut rays: Vec<_> = tile
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| !p.converged(state.job.noise_threshold))
+                .filter(|(i, p)| match &state.plan {
+                    Some(plan) => p.samples < plan[start + i],
+                    None => !p.converged(state.job.noise_threshold),
+                })
                 .map(|(index, p)| Work {
                     index,
                     path: state.film.lens.path(
@@ -264,6 +269,20 @@ impl<'a> Progressive<'a> {
         let report = self.report();
         self.state.finish(report, progress)
     }
+
+    /// Go on with so many samples for each pixel altogether.
+    pub(super) fn follow(&mut self, plan: Vec<u32>) {
+        let progress = &mut self.state.progress;
+        progress.target = plan.iter().copied().max().unwrap_or(0);
+        progress.complete = progress.samples >= progress.target;
+        self.state.plan = Some(plan);
+    }
+
+    /// The completed samples.
+    pub(super) fn taken(self) -> (Paused, RenderReport) {
+        let report = self.report();
+        (self.state, report)
+    }
 }
 
 /// What every progressive session does with its samples, wherever they were traced.
@@ -287,6 +306,7 @@ impl Paused {
             pixels,
             identity,
             converged: 0,
+            plan: None,
             progress: Progress {
                 samples: 0,
                 next_pixel: 0,
@@ -541,6 +561,10 @@ impl Paused {
                     color: Vec3::from_slice(&v[25..28]),
                     normal: Vec3::from_slice(&v[28..31]),
                     place: Vec3::from_slice(&v[31..34]),
+                    // Checkpoints go without it, as nothing but a plan needs it.
+                    tint: 0.,
+                    plains: 0.,
+                    turns: 0.,
                     sum: v[34],
                     squares: v[35],
                     hits: v[36],

@@ -28,6 +28,11 @@ pub(super) struct Guide {
     pub sum: f32,
     pub squares: f32,
     pub hits: f32,
+    /// Brightness of the color and of the plain light, squared.
+    pub tint: f32,
+    pub plains: f32,
+    /// How often the paths went on.
+    pub turns: f32,
 }
 
 pub(super) struct Cleaner {
@@ -47,7 +52,7 @@ pub(super) struct Cleaner {
     done: usize,
 }
 
-fn brightness(light: Vec3) -> f32 {
+pub(super) fn brightness(light: Vec3) -> f32 {
     light.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
@@ -78,8 +83,25 @@ impl Guide {
             self.normal += s.normal;
             self.place += s.place;
             self.hits += 1.;
+            self.tint += brightness(s.color).powi(2);
         }
+        self.turns += path.depth as f32;
         self.add(path.plain, path.result().truncate());
+    }
+
+    /// Take in what another pixel found.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn gather(&mut self, other: &Self) {
+        self.plain += other.plain;
+        self.color += other.color;
+        self.normal += other.normal;
+        self.place += other.place;
+        self.sum += other.sum;
+        self.squares += other.squares;
+        self.hits += other.hits;
+        self.tint += other.tint;
+        self.plains += other.plains;
+        self.turns += other.turns;
     }
 
     /// Native adaptive sampling stores sums scaled to the requested sample
@@ -96,6 +118,7 @@ impl Guide {
     /// Add the light of a path of which `plain` has no grain.
     pub fn add(&mut self, plain: Vec3, all: Vec3) {
         self.plain += plain;
+        self.plains += brightness(plain).powi(2);
         let rest = brightness(all - plain);
         self.sum += rest;
         self.squares += rest * rest;
@@ -169,6 +192,49 @@ impl Cleaner {
             }
         }
         self.pass == PASSES + 3
+    }
+
+    /// Everything before pixels are averaged.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn prepare(&mut self, pixels: &mut [Vec4]) {
+        let left = 2usize.saturating_sub(self.pass as usize) * pixels.len() - self.done;
+        self.advance(pixels, left);
+    }
+
+    /// How uncertain each pixel will still be when neighbors have been averaged, as a sum of
+    /// all its samples and squared.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn foresee(mut self, pixels: &mut [Vec4]) -> Vec<f32> {
+        // It is asked about a picture of half the size, in which each pass looks twice as far.
+        let all = (PASSES as usize + 1) * pixels.len();
+        self.advance(pixels, all);
+        let light = self.light.par_iter().zip(&self.guides);
+        let left = |(light, guide): (&Vec4, &Guide)| match guide.hits > 0. {
+            true => light.w * brightness(guide.colors()).powi(2),
+            false => 0.,
+        };
+        light.map(left).collect()
+    }
+
+    /// Light on the surface of each pixel with its uncertainty, which is negative where
+    /// there is no surface.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn prepared(&self) -> Vec<Vec4> {
+        let light = self.light.par_iter().zip(&self.guides);
+        let own = |(light, guide): (&Vec4, &Guide)| match guide.hits > 0. {
+            true => *light,
+            false => Vec4::new(0., 0., 0., -1.),
+        };
+        light.map(own).collect()
+    }
+
+    /// Go on with light that is known better.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn replace(&mut self, light: Vec<Vec4>) {
+        self.light = light;
+        for light in &mut self.light {
+            light.w = light.w.max(0.);
+        }
     }
 
     fn divide(&mut self, part: Range<usize>, pixels: &[Vec4]) {
@@ -290,7 +356,7 @@ impl Cleaner {
 }
 
 /// Pixels in a square of `reach` steps to each side, with their distance in steps.
-fn around(
+pub(super) fn around(
     i: usize,
     width: usize,
     count: usize,

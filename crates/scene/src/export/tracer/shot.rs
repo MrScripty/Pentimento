@@ -362,6 +362,27 @@ impl Snapshot {
         Ok(Some(if exr { job.exr()? } else { job.png()? }))
     }
 
+    /// Trace a frame of an animation, whose noise is taken out together with that of others.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_to(
+        self,
+        steady: &mut render::Steady,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<bool, String> {
+        let (gpu, cpu) = (self.job(RenderDevice::Gpu), self.job(RenderDevice::Cpu));
+        let saving = self.saving;
+        let mut renderer = self.renderer()?;
+        if saving.device == RenderDevice::Gpu {
+            match steady.trace(&mut renderer, &gpu, &mut progress) {
+                Err(message) if !saving.fixed => {
+                    info!("The processor traces this picture. {message}");
+                }
+                done => return done,
+            }
+        }
+        steady.trace(&mut renderer, &cpu, progress)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn job(&self, device: RenderDevice) -> render::Job {
         render::Job {
