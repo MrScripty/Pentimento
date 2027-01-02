@@ -149,7 +149,7 @@ impl Renderer {
             self.studio
                 .objects
                 .iter()
-                .filter(|g| !g.volume_only())
+                .filter(|g| !g.volume_only() && g.surface.strands().is_none())
                 .collect()
         } else {
             receivers(&self.studio, settings.objects.iter().copied())?
@@ -167,6 +167,10 @@ impl Renderer {
         let mut objects = Vec::with_capacity(selected.len());
         let mut charts = Vec::new();
         for g in selected {
+            if g.surface.strands().is_some() {
+                let id = g.id;
+                return Err(format!("The strands of object {id} can't receive a bake"));
+            }
             if g.volume_only() {
                 return Err(format!(
                     "Volume boundary {} cannot receive a surface bake",

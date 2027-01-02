@@ -53,7 +53,10 @@ impl Hit {
         let view = -path.dir;
         let share = self.below.as_ref().map_or(0., |b| b.share);
         let front = self.position + self.offset_normal;
-        let (origin, normal) = match method {
+        if self.hair.is_some() && !matches!(method, Technique::Lamp) {
+            return None;
+        }
+        let (mut origin, normal) = match method {
             Technique::Lamp => (front, self.normal),
             Technique::Gloss if lamps.is_extended(source) => (front, self.normal),
             Technique::Sheet if self.sheet.0 > 0. => {
@@ -68,18 +71,27 @@ impl Hit {
             }
             _ => return None,
         };
-        let sample = match method {
+        let mut sample = match method {
             Technique::Gloss => {
                 lamps.along(source, origin, self.glance(view, &mut path.random)?)?
             }
             _ => lamps.sample(source, origin, path.random.pair())?,
         };
         let incoming = sample.direction;
-        let cosine = normal.dot(incoming);
+        let cosine = match &self.hair {
+            Some(_) => 1.,
+            None => normal.dot(incoming),
+        };
         if cosine <= 0. {
             return None;
         }
         let (response, _diffuse) = match method {
+            _ if let Some(hair) = &self.hair => {
+                let clear = hair.clearance(incoming);
+                origin += incoming * clear;
+                sample.distance -= clear;
+                (hair.response(view, incoming).0, Vec3::ZERO)
+            }
             Technique::Lamp | Technique::Gloss => {
                 if !self.reflects(incoming) {
                     return None;

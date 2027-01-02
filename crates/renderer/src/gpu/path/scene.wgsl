@@ -67,6 +67,8 @@ struct Look {
     shift: vec4f,
     // Stretch of the highlight and its turn, film in nanometres and its index.
     fine: vec4f,
+    // For strands: roughness around them and the tilt of their scales.
+    hair: vec4f,
     // Pictures or NONE in the order of the constants, and flags last.
     maps: array<vec4u, 3>,
 }
@@ -169,6 +171,36 @@ fn later_place(motion: u32, step: Step, later: u32, vertex: u32) -> vec3f {
     return bitcast<vec3f>(vec3u(attributes[at], attributes[at + 1u], attributes[at + 2u]));
 }
 
+// Hair: a piece of a strand has both radii in place of the last corner of a triangle.
+override STRANDS: bool = false;
+const STRAND = 4u;
+// Pieces reach over their ends by this part of their radius.
+const OVERLAP = 0.25;
+
+// Where a ray is nearest to the middle of a strand, as in strands.rs: the distance, and the
+// places along and across it.
+fn touch(tri: Triangle, ray: Ray, limit: f32) -> vec3f {
+    let e = tri.b - tri.a;
+    let w = ray.origin - tri.a;
+    let dd = dot(ray.direction, ray.direction);
+    let de = dot(ray.direction, e);
+    let ee = dot(e, e);
+    let apart = dd * ee - de * de;
+    let none = vec3f(-1.0, 0.0, 0.0);
+    if apart <= 1e-6 * dd * ee { return none; }
+    let ew = dot(e, w);
+    let t = (de * ew - ee * dot(ray.direction, w)) / apart;
+    if !(t > 0.0 && t < limit) { return none; }
+    let along = (ew + de * t) / ee;
+    let inside = clamp(along, 0.0, 1.0);
+    let radius = mix(tri.c.x, tri.c.y, inside);
+    if radius <= 0.0 || abs(along - inside) * sqrt(ee) > OVERLAP * radius { return none; }
+    let side = cross(e, -ray.direction);
+    let across = -dot(w + ray.direction * t - e * along, side) / length(side);
+    if abs(across) > radius { return none; }
+    return vec3f(t, inside, across / radius);
+}
+
 // Some objects share a shape, which is kept where it was made.
 override COPIES: bool = false;
 
@@ -190,6 +222,13 @@ fn triangle_at(index: u32, number: u32) -> Triangle {
         if place != NONE {
             tri.a = placed(place, tri.a, 1.0);
             tri.b = placed(place, tri.b, 1.0);
+            if STRANDS && (tri.kind & STRAND) != 0u {
+                let x = placed(place, vec3f(1.0, 0.0, 0.0), 0.0);
+                let y = placed(place, vec3f(0.0, 1.0, 0.0), 0.0);
+                let z = placed(place, vec3f(0.0, 0.0, 1.0), 0.0);
+                tri.c *= pow(abs(dot(x, cross(y, z))), 1.0 / 3.0);
+                return tri;
+            }
             tri.c = placed(place, tri.c, 1.0);
             return tri;
         }
@@ -206,13 +245,15 @@ fn triangle_at(index: u32, number: u32) -> Triangle {
     }
     tri.a = places[0];
     tri.b = places[1];
-    tri.c = places[2];
+    if !STRANDS || (tri.kind & STRAND) == 0u { tri.c = places[2]; }
     return tri;
 }
 
-fn normal_at(object: Object, vertex: u32) -> vec3f {
+fn normal_at(object: Object, vertex: u32, strand: bool) -> vec3f {
     let first = unpack_normal(attributes[object.normals + vertex]);
     if COPIES && object.place != NONE {
+        // Strands have their direction in place of a normal.
+        if STRANDS && strand { return placed(object.place, first, 0.0); }
         var back: vec3f;
         for (var i = 0u; i < 3u; i++) {
             let at = object.place + 12u + 3u * i;
@@ -312,6 +353,19 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
             let first = next & PLACE;
             var ends = false;
             for (var i = first; i < first + count; i++) {
+                if STRANDS && (triangles[i].kind & STRAND) != 0u {
+                    var piece = triangles[i];
+                    if MOTION && (piece.kind & MOVING) != 0u { piece = triangle_at(i, piece.object); }
+                    let at = touch(piece, aim.ray, nearest);
+                    if at.x > 0.0 {
+                        nearest = at.x;
+                        hit.triangle = i;
+                        hit.weights = vec3f(1.0 - at.y, at.y, at.z);
+                        if COPIES { hit.object = inside; }
+                        if any_solid { ends = true; break; }
+                    }
+                    continue;
+                }
                 var a = triangles[i].a;
                 var b = triangles[i].b;
                 var c = triangles[i].c;
@@ -365,6 +419,11 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
     }
     if hit.triangle != NONE {
         if hit.object == NONE { hit.object = triangles[hit.triangle].object; }
+        if STRANDS && (triangles[hit.triangle].kind & STRAND) != 0u {
+            hit.position = ray.origin + ray.direction * nearest;
+            hit.distance = nearest;
+            return hit;
+        }
         let tri = triangle_at(hit.triangle, hit.object);
         let w = clamp(hit.weights, vec3f(0.0), vec3f(1.0));
         hit.weights = w;
@@ -505,13 +564,19 @@ struct Hit {
     fuzz_color: vec3f,
     fuzz_roughness: f32,
     fuzz_zeltner: bool,
+    // A strand of hair. Then the vector above for stretched highlights is its direction, and
+    // both widths are its roughness.
+    hair: bool,
+    across: f32,
+    radius: f32,
+    tilt: f32,
 }
 
 // The interpolated normal of the object, or that of the face.
-fn authored_normal(object: Object, corners: vec3u, w: vec3f, face: vec3f) -> vec3f {
-    let n = w.x * normal_at(object, corners.x)
-        + w.y * normal_at(object, corners.y)
-        + w.z * normal_at(object, corners.z);
+fn authored_normal(object: Object, corners: vec3u, w: vec3f, face: vec3f, strand: bool) -> vec3f {
+    let n = w.x * normal_at(object, corners.x, strand)
+        + w.y * normal_at(object, corners.y, strand)
+        + w.z * normal_at(object, corners.z, strand);
     let square = dot(n, n);
     if square > 1e-24 { return n / sqrt(square); }
     return face;
@@ -532,13 +597,21 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     let object = objects[tri.object];
     let look = looks[object.look];
     let flags = look.maps[2].z;
-    let w = contact.weights;
+    let strand = STRANDS && (tri.kind & STRAND) != 0u;
+    var w = contact.weights;
+    if strand { w.z = 0.0; }
     let corners = corners_of(object, tri.face);
     let across = cross(tri.b - tri.a, tri.c - tri.a);
     let face_length = length(across);
     var plane = across / max(face_length, 1e-37);
-    let authored = authored_normal(object, corners, w, plane);
-    if face_length == 0.0 { plane = authored; }
+    var authored = authored_normal(object, corners, w, plane, strand);
+    let way = authored;
+    if strand {
+        let across_way = cross(way, cross(way, direction));
+        let size = length(across_way);
+        authored = select(beside(way)[0], across_way / size, size > 0.0);
+    }
+    if strand || face_length == 0.0 { plane = authored; }
     var growth = 1.0;
     if MOTION && (tri.kind & MOVING) != 0u {
         // Lights are chosen by their areas as the shutter opens.
@@ -695,6 +768,25 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
         hit.emission = look.emission.xyz * select(vec3f(1.0), maps[EMISSION].xyz, (drawn & (1u << EMISSION)) != 0u)
             * (view.exposure_unit * (1.0 - weight) + weight)
             + base.xyz * (4.0 * finish.z * view.exposure_unit);
+    }
+    if strand {
+        // What its material says holds for both sides of a strand.
+        hit.hair = true;
+        hit.along = normalize(way);
+        hit.widths = vec2f(hit.roughness, look.hair.x);
+        hit.tilt = look.hair.y;
+        hit.across = contact.weights.z;
+        hit.radius = mix(tri.c.x, tri.c.y, w.y);
+        hit.normal = authored;
+        hit.entering = true;
+        hit.unlit = false;
+        hit.opacity = 1.0;
+        hit.emission = vec3f(0.0);
+        hit.metallic = 0.0;
+        hit.glass = 0.0;
+        hit.sheet = 0.0;
+        hit.below = 0.0;
+        return hit;
     }
     return settle(hit, tri, w, direction, plane, authored, growth);
 }

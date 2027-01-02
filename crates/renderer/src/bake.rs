@@ -649,6 +649,9 @@ impl Renderer {
         let mut faces = Vec::with_capacity(face_count);
         let scale = DVec2::new(width as f64, height as f64);
         for (object, &(id, corners)) in objects.into_iter().zip(receivers) {
+            if object.surface.strands().is_some() {
+                return Err(format!("The strands of object {id} can't receive a bake"));
+            }
             if object.volume_only() {
                 return Err(format!(
                     "Volume boundary {id} cannot receive a surface bake"

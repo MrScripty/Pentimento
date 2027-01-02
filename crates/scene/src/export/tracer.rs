@@ -1,9 +1,11 @@
 //! Adapter between Pentimento world snapshots and the headless renderer.
 use super::*;
 pub(crate) mod canvases;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+mod hair;
 pub(crate) mod indirect;
 mod input;
-#[cfg(not(target_arch = "wasm32"))]
 mod smoke;
 #[cfg(test)]
 mod tests;

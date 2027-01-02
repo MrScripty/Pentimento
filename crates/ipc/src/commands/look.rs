@@ -214,6 +214,69 @@ pub struct Optics {
     /// Fills the object with smoke in place of its surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smoke: Option<Smoke>,
+    /// Lets hair grow on the surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hair: Option<Hair>,
+}
+
+/// Hair, fur or grass on the surface of an object, in the colors that are at its roots.
+/// Shown in traced pictures.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hair {
+    /// How many there are, spread evenly.
+    pub count: u32,
+    /// As a share of the longest side of the object.
+    pub length: f32,
+    /// At the root, in millimetres.
+    pub thickness: f32,
+    /// How far it hangs down.
+    pub droop: f32,
+    pub curl: f32,
+    /// How much of it comes together in tufts.
+    pub clump: f32,
+    /// How much lengths and directions differ.
+    pub uneven: f32,
+    pub roughness: f32,
+    pub seed: u32,
+}
+
+impl Default for Hair {
+    fn default() -> Self {
+        Self {
+            count: 20_000,
+            length: 0.15,
+            thickness: 2.0,
+            droop: 0.3,
+            curl: 0.0,
+            clump: 0.3,
+            uneven: 0.3,
+            roughness: 0.3,
+            seed: 1,
+        }
+    }
+}
+
+impl Hair {
+    pub const MOST: u32 = 1_000_000;
+    pub const LENGTHS: [f32; 2] = [0.001, 2.0];
+    pub const THICKNESSES: [f32; 2] = [0.01, 100.0];
+
+    fn is_valid(&self) -> bool {
+        let within = |[low, high]: [f32; 2], v: &f32| (low..=high).contains(v);
+        let shares = [
+            self.droop,
+            self.curl,
+            self.clump,
+            self.uneven,
+            self.roughness,
+        ];
+        (1..=Self::MOST).contains(&self.count)
+            && within(Self::LENGTHS, &self.length)
+            && within(Self::THICKNESSES, &self.thickness)
+            && shares.iter().all(|v| within([0.0, 1.0], v))
+    }
 }
 
 /// Smoke, clouds and fog in the shape of an object. The color of the object is that of the
@@ -279,6 +342,7 @@ impl Default for Optics {
             ior: 1.5,
             dispersion: 0.0,
             smoke: None,
+            hair: None,
         }
     }
 }
@@ -303,6 +367,7 @@ impl Optics {
             && index(&self.ior)
             && (0.0..=Self::MOST_DISPERSION).contains(&self.dispersion)
             && self.smoke.is_none_or(|smoke| smoke.is_valid())
+            && self.hair.is_none_or(|hair| hair.is_valid())
     }
 }
 

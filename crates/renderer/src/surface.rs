@@ -7,6 +7,8 @@ impl Geometry {
     pub(super) fn normal(&self, point: &painting::SurfacePoint, moment: f32) -> Option<Vec3> {
         let corners = self.surface.render_corners(point.face);
         let [a, b, c] = match self.later_normals.len() {
+            // Strands have their direction in place of a normal, which turns otherwise.
+            0 if self.surface.strands().is_some() => corners.map(|v| self.normals[v as usize]),
             0 => corners.map(|v| self.surface.turned(self.normals[v as usize])),
             steps => {
                 let (step, part) = painting::step_of(moment, steps);
@@ -91,6 +93,10 @@ impl Studio {
         dir: Vec3,
         moment: f32,
     ) -> Option<Hit> {
+        if let Some((strands, size)) = object.surface.strands() {
+            let radius = size * strands.radius(&point);
+            return self.strand(object, point, dir, (radius, moment));
+        }
         let authored = object.normal(&point, moment)?;
         let mut hit = self.material(object, point, dir, (authored, moment))?;
         let corners = object.surface.face_positions_at(point.face, moment);
@@ -110,6 +116,45 @@ impl Studio {
             }
         }
         Some(hit)
+    }
+
+    /// A strand of hair. What its material says holds for both of its sides.
+    fn strand(
+        &self,
+        object: &Geometry,
+        mut point: painting::SurfacePoint,
+        dir: Vec3,
+        (radius, moment): (f32, f32),
+    ) -> Option<Hit> {
+        let across = std::mem::take(&mut point.barycentric.z);
+        let along = object.surface.carried(object.normal(&point, moment)?);
+        let along = along.try_normalize()?;
+        let normal = along.cross(along.cross(dir)).try_normalize();
+        let normal = normal.unwrap_or_else(|| along.any_orthonormal_vector());
+        let hit = self.material(object, point, dir, (normal, moment))?;
+        let from = &self.materials[object.material].hair;
+        let hair = bsdf::Hair {
+            along,
+            across,
+            radius,
+            roughness: [hit.roughness, from.around],
+            tilt: from.tilt,
+            ior: hit.ior,
+            color: hit.color,
+        };
+        Some(Hit {
+            hair: Some(hair),
+            normal,
+            entering: true,
+            sheet: (0., Vec3::ZERO),
+            below: None,
+            opacity: 1.,
+            glass: 0.,
+            metallic: 0.,
+            emission: Vec3::ZERO,
+            unlit: false,
+            ..hit
+        })
     }
 
     fn material(
@@ -262,6 +307,7 @@ impl Studio {
             metallic: (from.metallic * surface.z).clamp(0., 1.),
             roughness,
             stretch,
+            hair: None,
             film: bsdf::Film::new(
                 from.film_thickness,
                 from.film_ior,

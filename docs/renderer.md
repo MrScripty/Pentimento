@@ -72,6 +72,21 @@ A moving mesh has one search tree, whose boxes hold all of its shapes. Long ways
 therefore cost time. Lamps, volumes, probes and light maps use the moment at which the
 shutter opens. A moving mesh can't be displaced by its material.
 
+## Hair
+
+`Mesh::strands` turns the positions of a mesh into points of hair, fur or grass. It tells
+how many points each strand has and how thick it is at them. Strands have their own
+coordinates, colors and `moves`, and can be copied. They go straight from point to point,
+but their shading goes around the bends.
+
+Light in a strand follows
+[Chiang et al. 2016](https://doi.org/10.1111/cgf.12830): mirrored by the surface, through
+the strand, mirrored once inside, and all other ways. The base color is that of a thick
+bundle, `roughness` that along a strand, and `Material::hair` holds the roughness around
+it and the tilt of its scales. Hair has an `ior` of 1.55. Everything else of a material
+says nothing about strands. They can't have a MaterialX graph, give off light, hold fog
+or receive a bake.
+
 ## Fog, smoke and clouds
 
 `Material::fog` fills a closed, convex mesh with a medium: absorption, scattering and

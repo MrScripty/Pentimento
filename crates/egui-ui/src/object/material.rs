@@ -10,7 +10,9 @@ use pentimento_frontend_core::{
     material_graph::{Catalog, MaterialGraph},
     numbers::Range,
 };
-use pentimento_ipc::{LiveLayerCommand, LookCommand, LookState, ObjectMaterial, Optics, Smoke};
+use pentimento_ipc::{
+    Hair, LiveLayerCommand, LookCommand, LookState, ObjectMaterial, Optics, Smoke,
+};
 
 pub(crate) fn show(
     ui: &mut Ui,
@@ -59,6 +61,9 @@ pub(crate) fn show(
             }
         }
         smoke(ui, &mut next, &shown.material);
+        if shown.material.optics.smoke.is_none() {
+            hair(ui, &mut next.optics);
+        }
         bar(ui, &mut next.opacity, "Opacity", "");
         let about = "A clear layer like varnish or car paint";
         bar(ui, &mut next.clearcoat, "Coat", about);
@@ -131,6 +136,48 @@ fn smoke(ui: &mut Ui, next: &mut ObjectMaterial, shown: &ObjectMaterial) {
     );
     now.detail = detail as u32;
     if wide_button(ui, true, egui::Button::new("Other billows")).clicked() {
+        now.seed = now.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 1;
+    }
+}
+
+/// Hair that grows on the object. The viewport only shows the object.
+fn hair(ui: &mut Ui, next: &mut Optics) {
+    let about = "Lets hair, fur or grass grow on the object, in the colors that its surface has \
+                 there. Shown in traced pictures.";
+    if let Some(on) = check(ui, "Hair", next.hair.is_some(), about) {
+        next.hair = on.then(Hair::default);
+        return;
+    }
+    let Some(now) = &mut next.hair else {
+        return;
+    };
+    let bar = |ui: &mut Ui, value: &mut f32, range: Range, label: &str, hint: &str| {
+        let asked = Slider::new(label, *value, range).hint(hint).show(ui);
+        *value = asked.unwrap_or(*value);
+    };
+    let share = Range::new(0.0, 1.0, 0.01);
+    let mut count = now.count as f32;
+    let range = Range::new(1.0, Hair::MOST as f32, 1.0).power(4.0);
+    let about = "How many there are on the whole object";
+    bar(ui, &mut count, range, "Strands", about);
+    now.count = count as u32;
+    let [low, high] = Hair::LENGTHS;
+    let range = Range::new(low, high, 0.001).power(3.0);
+    let about = "As a share of the longest side of the object";
+    bar(ui, &mut now.length, range, "Hair length", about);
+    let [low, high] = Hair::THICKNESSES;
+    let range = Range::new(low, high, 0.01).power(4.0);
+    let about = "At the root, in millimetres. Human hair has 0.07.";
+    bar(ui, &mut now.thickness, range, "Hair thickness", about);
+    bar(ui, &mut now.droop, share, "Droop", "How far it hangs down");
+    bar(ui, &mut now.curl, share, "Curls", "");
+    let about = "How much of it comes together in tufts";
+    bar(ui, &mut now.clump, share, "Tufts", about);
+    let about = "How much lengths and directions differ";
+    bar(ui, &mut now.uneven, share, "Unruly", about);
+    let about = "Smooth hair has narrow, bright highlights";
+    bar(ui, &mut now.roughness, share, "Hair roughness", about);
+    if wide_button(ui, true, egui::Button::new("Other hair")).clicked() {
         now.seed = now.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 1;
     }
 }

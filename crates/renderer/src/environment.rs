@@ -123,12 +123,13 @@ impl Studio {
         if self.environment.cumulative.is_empty() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
-        let incoming = |dir| {
+        let incoming = |dir: Vec3| {
+            let origin = origin + dir * hit.clearance(dir);
             let pass = self.mesh_visibility(origin, dir, f32::INFINITY, hit.moment);
             self.sky(dir, false, Vec2::ZERO) * pass * self.volume_pass(origin, dir, f32::INFINITY)
         };
         let (dir, density) = self.environment.sample(random);
-        let cosine = hit.normal.dot(dir);
+        let cosine = hit.facing(dir);
         let mut light = Vec3::ZERO;
         let mut diffuse = Vec3::ZERO;
         if hit.reflects(dir) {

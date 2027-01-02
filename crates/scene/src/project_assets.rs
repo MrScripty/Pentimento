@@ -637,6 +637,8 @@ struct MoreDocument {
     dispersion: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     smoke: Option<pentimento_ipc::Smoke>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hair: Option<pentimento_ipc::Hair>,
 }
 impl MoreDocument {
     fn is_empty(&self) -> bool {
@@ -751,6 +753,7 @@ impl MaterialDocument {
             film: None,
             dispersion: None,
             smoke: None,
+            hair: None,
         };
         let out = Self {
             more,
@@ -853,6 +856,7 @@ impl MaterialDocument {
             ior: self.more.ior.unwrap_or(usual.ior),
             dispersion: self.more.dispersion.unwrap_or(usual.dispersion),
             smoke: self.more.smoke,
+            hair: self.more.hair,
         }
     }
 
@@ -867,6 +871,7 @@ impl MaterialDocument {
             .then_some([waves.film, waves.film_ior]);
         self.more.dispersion = (waves.dispersion != usual.dispersion).then_some(waves.dispersion);
         self.more.smoke = waves.smoke;
+        self.more.hair = waves.hair;
         self
     }
 

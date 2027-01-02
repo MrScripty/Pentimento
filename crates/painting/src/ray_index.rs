@@ -52,6 +52,15 @@ impl RayIndex {
 
     /// Build a hierarchy over independent objects. Empty scenes are valid.
     pub fn new(boxes: &[(Vec3, Vec3)]) -> Result<Self, SurfaceMeshError> {
+        Self::boxes(boxes, OBJECT_DEPTH)
+    }
+
+    /// The same for the parts of one object, of which there can be many more.
+    pub fn pieces(boxes: &[(Vec3, Vec3)]) -> Result<Self, SurfaceMeshError> {
+        Self::boxes(boxes, MESH_DEPTH)
+    }
+
+    fn boxes(boxes: &[(Vec3, Vec3)], depth: u32) -> Result<Self, SurfaceMeshError> {
         if boxes.len() >= NO_FACE as usize {
             return Err(SurfaceMeshError::TooLarge);
         }
@@ -64,7 +73,7 @@ impl RayIndex {
         Ok(Self::build(
             Bounds::Boxes(boxes),
             boxes.len(),
-            OBJECT_DEPTH,
+            depth,
             PARALLEL_LEVELS,
         ))
     }

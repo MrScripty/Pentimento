@@ -73,7 +73,7 @@ impl Harness {
             snapshot: Default::default(),
             runtime: Default::default(),
             time: 0.0,
-            size: egui::vec2(1440.0, 2400.0),
+            size: egui::vec2(1440.0, 2600.0),
             textures: Default::default(),
             controls: Vec::new(),
             texts: Vec::new(),

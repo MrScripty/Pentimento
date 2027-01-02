@@ -50,7 +50,7 @@ pub use commands::{
     TracePass, TracePhase, TraceProgress, TracedView,
 };
 pub use commands::{
-    BounceChange, BounceSettings, BounceStatus, LightKind, LightPattern, LightPatternKind,
+    BounceChange, BounceSettings, BounceStatus, Hair, LightKind, LightPattern, LightPatternKind,
     LightSettings, LookCommand, LookState, Medium, MediumKind, ObjectMaterial, Optics,
     PictureRequest, RenderProfile, Renderer, SceneLightInfo, SceneObjectCommand, SelectedMaterial,
     Smoke, SurfaceState, Surroundings, SurroundingsKind, ToneMapping, Turntable, ViewSettings,

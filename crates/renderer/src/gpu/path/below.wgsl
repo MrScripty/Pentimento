@@ -63,7 +63,7 @@ fn walk_below(hit: Hit, out: ptr<function, Entry>) -> bool {
             let area = length(across);
             if area == 0.0 { return true; }
             let plane = across * (sign_of(dot(across, ray.direction)) / area);
-            var normal = authored_normal(object, corners_of(object, tri.face), next.weights, plane);
+            var normal = authored_normal(object, corners_of(object, tri.face), next.weights, plane, false);
             normal *= sign_of(dot(normal, plane));
             if dot(normal, hit.normal) <= 0.0 { keep *= hit.below_glow; }
             // The diffuse reflection that follows has the color already.
@@ -131,7 +131,7 @@ fn entry_of(hit: Hit) -> Entry {
     let area = length(across);
     if area == 0.0 { return out; }
     var plane = across / area;
-    var normal = authored_normal(object, corners_of(object, tri.face), chosen.weights, plane);
+    var normal = authored_normal(object, corners_of(object, tri.face), chosen.weights, plane, false);
     plane *= sign_of(dot(plane, normal));
     // An object may be seen from inside.
     if !hit.entering { normal = -normal; }

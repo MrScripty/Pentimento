@@ -273,6 +273,12 @@ impl Renderer {
             {
                 return Err(format!("MaterialX needs UVs on object {}", object.id));
             }
+            if graph.is_some() && object.surface.strands().is_some() {
+                let id = object.id;
+                return Err(format!(
+                    "MaterialX can't describe the strands of object {id} yet"
+                ));
+            }
             next.push(graph);
         }
         if let Some(id) = materials.keys().next() {

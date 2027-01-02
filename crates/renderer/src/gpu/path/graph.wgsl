@@ -383,7 +383,7 @@ fn site_of(triangle: u32, number: u32, weights: vec3f, position: vec3f) -> Site 
     p.weights = weights;
     p.position = position;
     let across = cross(tri.b - tri.a, tri.c - tri.a);
-    p.normal = authored_normal(object, corners, weights, across / max(length(across), 1e-37));
+    p.normal = authored_normal(object, corners, weights, across / max(length(across), 1e-37), false);
     if object.uvs != NONE {
         p.uv = uv_of(object, corners.x) * weights.x + uv_of(object, corners.y) * weights.y + uv_of(object, corners.z) * weights.z;
     }

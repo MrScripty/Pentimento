@@ -43,6 +43,7 @@ mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod materialx;
 mod shape;
+mod strands;
 #[cfg(not(target_arch = "wasm32"))]
 pub use materialx::{GeometryProperty, MaterialImage, MaterialX, MaterialXLight};
 mod shot;
@@ -175,6 +176,8 @@ struct Hit {
     /// That of a stretched highlight has the same area.
     roughness: f32,
     stretch: Option<bsdf::Stretch>,
+    /// A strand in place of a surface. Light comes to it from all sides.
+    hair: Option<bsdf::Hair>,
     film: Option<bsdf::Film>,
     /// How far glass spreads the colors.
     dispersion: f32,
@@ -227,7 +230,7 @@ fn grains(mesh: &mut Mesh) -> Option<Grains> {
 #[derive(Clone)]
 struct Shared {
     number: u32,
-    mesh: Arc<painting::RayMesh>,
+    shape: shape::Shape,
     normals: Arc<Vec<Vec3>>,
     colors: Arc<Vec<[f32; 4]>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -243,18 +246,25 @@ fn shared_shapes(meshes: &mut [Mesh]) -> Result<HashMap<u64, Shared>, String> {
     let wanted: HashSet<u64> = meshes.iter().filter_map(|m| m.copy_of).collect();
     let mut shapes = HashMap::with_capacity(wanted.len());
     for mesh in meshes.iter_mut().filter(|m| wanted.contains(&m.id)) {
-        let faces = mesh.indices.as_chunks::<3>().0.to_vec();
-        let (points, normals) = placed(
-            glam::Affine3A::IDENTITY,
-            &mesh.positions,
-            &mesh.normals,
-            &faces,
-        );
-        let made = painting::RayMesh::new(points, faces, std::mem::take(&mut mesh.uvs))
-            .map_err(|e| cannot_trace(&mesh.name, e))?;
+        let place = glam::Affine3A::IDENTITY;
+        let (shape, normals) = if let Some(from) = mesh.strands.take() {
+            let points: Vec<_> = mesh.positions.iter().map(|p| Vec3::from(*p)).collect();
+            let along = strands::directions(&points, &from.points);
+            let uvs = std::mem::take(&mut mesh.uvs);
+            let made = strands::Strands::new(points, Vec::new(), &from.points, from.radii, uvs);
+            (
+                made.map(|made| shape::Shape::Strands(Arc::new(made))),
+                along,
+            )
+        } else {
+            let faces = mesh.indices.as_chunks::<3>().0.to_vec();
+            let (points, normals) = placed(place, &mesh.positions, &mesh.normals, &faces);
+            let made = painting::RayMesh::new(points, faces, std::mem::take(&mut mesh.uvs));
+            (made.map(|made| shape::Shape::Mesh(Arc::new(made))), normals)
+        };
         let shared = Shared {
             number: shapes.len() as u32,
-            mesh: Arc::new(made),
+            shape: shape.map_err(|e| cannot_trace(&mesh.name, e))?,
             normals: Arc::new(normals),
             colors: Arc::new(std::mem::take(&mut mesh.colors)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -332,7 +342,7 @@ impl Studio {
                     fog: scene.materials[piece.material].fog.is_some(),
                     #[cfg(not(target_arch = "wasm32"))]
                     density: shape.density,
-                    surface: shape::Surface::shared(shape.mesh, shape.number, transform),
+                    surface: shape::Surface::shared(shape.shape, shape.number, transform),
                     normals: shape.normals,
                     later_normals: Vec::new(),
                     colors: shape.colors,
@@ -341,7 +351,16 @@ impl Studio {
                 continue;
             }
             let faces = piece.indices.as_chunks::<3>().0.to_vec();
-            let (positions, normals) = placed(transform, &piece.positions, &piece.normals, &faces);
+            let placed = |transform: glam::Affine3A, shape: &[[f32; 3]], normals: &[[f32; 3]]| {
+                let Some(strands) = &piece.strands else {
+                    return placed(transform, shape, normals, &faces);
+                };
+                let point = |p: &[f32; 3]| transform.transform_point3(Vec3::from(*p));
+                let points: Vec<_> = shape.iter().map(point).collect();
+                let along = strands::directions(&points, &strands.points);
+                (points, along)
+            };
+            let (positions, normals) = placed(transform, &piece.positions, &piece.normals);
             let mut later = Vec::with_capacity(piece.moves.len());
             let mut later_normals = Vec::with_capacity(piece.moves.len());
             for step in &piece.moves {
@@ -350,12 +369,21 @@ impl Studio {
                 } else {
                     (&step.positions, &step.normals)
                 };
-                let (positions, normals) = placed(step.transform, shape, normals, &faces);
+                let (positions, normals) = placed(step.transform, shape, normals);
                 later.push(positions);
                 later_normals.push(normals);
             }
-            let surface = painting::RayMesh::moving(positions, later, faces, piece.uvs)
-                .map_err(|e| cannot_trace(&piece.name, e))?;
+            let surface = match piece.strands {
+                Some(from) => {
+                    let size = transform.matrix3.determinant().abs().cbrt();
+                    let radii = from.radii.iter().map(|r| r * size).collect();
+                    strands::Strands::new(positions, later, &from.points, radii, piece.uvs)
+                        .map(shape::Surface::from)
+                }
+                None => painting::RayMesh::moving(positions, later, faces, piece.uvs)
+                    .map(shape::Surface::from),
+            };
+            let surface = surface.map_err(|e| cannot_trace(&piece.name, e))?;
             objects.push(Geometry {
                 index: objects.len() as u32,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -373,7 +401,7 @@ impl Studio {
                 fog: scene.materials[piece.material].fog.is_some(),
                 #[cfg(not(target_arch = "wasm32"))]
                 density,
-                surface: surface.into(),
+                surface,
                 normals: Arc::new(normals),
                 later_normals,
                 colors: Arc::new(piece.colors),
@@ -447,10 +475,26 @@ impl Hit {
     }
 
     fn reflects(&self, dir: Vec3) -> bool {
-        dir.dot(self.normal) > 0. && dir.dot(self.offset_normal) > 0.
+        self.hair.is_some() || dir.dot(self.normal) > 0. && dir.dot(self.offset_normal) > 0.
+    }
+
+    /// How much a surface is turned towards a light. Hair has that in its response.
+    fn facing(&self, dir: Vec3) -> f32 {
+        match &self.hair {
+            Some(_) => 1.,
+            None => self.normal.dot(dir),
+        }
+    }
+
+    /// How far from here a ray begins that leaves a strand.
+    fn clearance(&self, dir: Vec3) -> f32 {
+        self.hair.as_ref().map_or(0., |hair| hair.clearance(dir))
     }
 
     fn continuation_origin(&self, dir: Vec3) -> Option<Vec3> {
+        if self.hair.is_some() {
+            return Some(self.position + dir * self.clearance(dir));
+        }
         // Reject a reflection that travels under the physical surface, or
         // a refraction that never crossed it, even if a normal map allows it.
         let side = dir.dot(self.normal).signum();

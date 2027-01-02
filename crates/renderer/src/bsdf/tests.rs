@@ -2,6 +2,7 @@ use super::*;
 
 fn surface() -> Hit {
     Hit {
+        hair: None,
         moment: 0.,
         diffuse_bsdf: None,
         object: 0,

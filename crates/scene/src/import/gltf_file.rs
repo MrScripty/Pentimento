@@ -518,6 +518,7 @@ impl<'a, 'b> Materials<'a, 'b> {
             ior: from.ior().unwrap_or(usual.ior).clamp(1., Optics::MOST_IOR),
             dispersion: number(spread, "dispersion", 0.).clamp(0., Optics::MOST_DISPERSION),
             smoke: None,
+            hair: None,
         };
         if optics.film == 0. {
             optics.film_ior = usual.film_ior;

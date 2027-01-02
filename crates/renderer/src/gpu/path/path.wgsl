@@ -218,7 +218,7 @@ fn arriving(link: Link) -> vec3f {
 }
 
 fn reflects(hit: Hit, direction: vec3f) -> bool {
-    return dot(direction, hit.normal) > 0.0 && dot(direction, hit.offset) > 0.0;
+    return is_hair(hit) || dot(direction, hit.normal) > 0.0 && dot(direction, hit.offset) > 0.0;
 }
 
 // Turn a direction by the shortest arc that takes one unit vector to another.
@@ -245,7 +245,7 @@ fn lamp_link(hit: Hit, entry: Entry, outward: vec3f, index: u32, way: u32) -> Li
     let extended = is_extended(lamp);
     var origin = hit.position + hit.offset;
     var normal = hit.normal;
-    if way == FROM_SHINE && !extended { return out; }
+    if way == FROM_SHINE && !extended || way != FROM_LAMP && is_hair(hit) { return out; }
     if way == FROM_SHEET {
         if hit.sheet <= 0.0 { return out; }
         origin = hit.position - hit.offset;
@@ -266,11 +266,13 @@ fn lamp_link(hit: Hit, entry: Entry, outward: vec3f, index: u32, way: u32) -> Li
     }
     if !light.found { return out; }
     let incoming = light.direction;
-    let cosine = dot(normal, incoming);
+    let cosine = select(dot(normal, incoming), 1.0, is_hair(hit));
     if cosine <= 0.0 { return out; }
     var response: vec3f;
     var body = vec3f(0.0);
-    if way == FROM_SHEET {
+    if is_hair(hit) {
+        response = hair_response(hit, outward, incoming).xyz;
+    } else if way == FROM_SHEET {
         if dot(incoming, hit.offset) >= 0.0 { return out; }
         response = matte(hit, outward, incoming, true);
     } else if way == FROM_BELOW {
@@ -312,6 +314,7 @@ struct Response {
 }
 
 fn response_to(hit: Hit, outward: vec3f, incoming: vec3f, continues: bool) -> Response {
+    if is_hair(hit) { return Response(hair_response(hit, outward, incoming).xyz, vec3f(0.0)); }
     let share = select(0.0, hit.below, continues);
     let body = matte(hit, outward, incoming, false) * (1.0 - share);
     return Response(body + shine(hit, outward, incoming, 0.0), body);
@@ -349,7 +352,7 @@ fn emitter_link(hit: Hit, outward: vec3f, continues: bool) -> Link {
     if size == 0.0 || density <= 0.0 { return out; }
     var other = 0.0;
     if continues { other = reflection_density(hit, outward, direction); }
-    let scale = dot(hit.normal, direction) * hit.occlusion * source.opacity * power_share(density, other) / density;
+    let scale = facing(hit, direction) * hit.occlusion * source.opacity * power_share(density, other) / density;
     let response = response_to(hit, outward, direction, continues);
     out.value = response.all * source.emission * scale;
     out.matte = response.matte * source.emission * scale;
@@ -380,7 +383,7 @@ fn sky_link(hit: Hit, outward: vec3f, continues: bool, reflected: bool) -> Link 
         direction = pick.xyz;
         if !reflects(hit, direction) { return out; }
         let response = response_to(hit, outward, direction, continues);
-        let scale = dot(hit.normal, direction)
+        let scale = facing(hit, direction)
             * power_share(pick.w, reflection_density(hit, outward, direction)) / pick.w;
         weight = response.all * scale;
         body = response.matte * scale;
@@ -561,6 +564,11 @@ fn next_link(hit: Hit, entry: Entry, outward: vec3f, continues: bool, next: ptr<
             link = sky_link(hit, outward, continues, i == lamp_ways + 2u);
         }
         if !link.found { continue; }
+        if is_hair(hit) {
+            let clear = clearance(hit, link.direction);
+            link.origin += link.direction * clear;
+            link.distance -= clear;
+        }
         let amount = weight * link.value;
         let most = max(amount.x, max(amount.y, amount.z));
         if most >= view.glimpse { break; }
@@ -699,8 +707,12 @@ fn bounce() -> bool {
     // Refuse a reflection below the real surface, and a refraction that never crossed it,
     // even if a normal map allows them.
     let side = sign_of(dot(direction, hit.normal));
-    if dot(direction, hit.offset) * side <= 0.0 { return false; }
-    origin = hit.position + side * hit.offset;
+    if is_hair(hit) {
+        origin = hit.position + direction * clearance(hit, direction);
+    } else {
+        if dot(direction, hit.offset) * side <= 0.0 { return false; }
+        origin = hit.position + side * hit.offset;
+    }
     density = reflection_density(hit, outward, direction);
     sharp = sharp && next.sharp;
     if side < 0.0 && (next.sharp || GRAPHS && hit.patchy) {

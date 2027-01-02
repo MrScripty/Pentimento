@@ -745,6 +745,29 @@ mod tests {
             Looks::of(&world, &copied, &default()).is_none(),
             "smoke has another shape"
         );
+        // Hair has a material of its own, which follows that of its object.
+        world.entity_mut(objects[2]).insert(crate::waves::Waves {
+            hair: Some(pentimento_ipc::Hair {
+                count: 300,
+                thickness: 20.,
+                ..default()
+            }),
+            ..default()
+        });
+        assert!(Looks::of(&world, &copied, &default()).is_none());
+        let shot = Snapshot::project(&mut world).unwrap();
+        let copied = shot.objects(&world);
+        let mut renderer = shot.live().unwrap();
+        let before = show(&mut renderer);
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        materials.get_mut(&shared).unwrap().base_color = Color::srgb(0.9, 0.1, 0.2);
+        let looks = Looks::of(&world, &copied, &default()).unwrap();
+        let looks = looks.over(renderer.looks());
+        assert_eq!(looks.len(), copied.len() + 1);
+        renderer.set_looks(looks).unwrap();
+        let after = show(&mut renderer);
+        let mut fresh = Snapshot::project(&mut world).unwrap().live().unwrap();
+        assert!(after != before && after == show(&mut fresh));
         world.entity_mut(objects[2]).remove::<crate::waves::Waves>();
         world.despawn(objects[0]);
         assert!(Looks::of(&world, &copied, &default()).is_none());

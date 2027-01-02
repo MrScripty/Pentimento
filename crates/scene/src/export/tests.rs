@@ -79,6 +79,7 @@ const FILM: crate::waves::Waves = crate::waves::Waves {
     film: 350.0,
     film_ior: 1.4,
     dispersion: 0.5,
+    hair: None,
 };
 
 fn export(

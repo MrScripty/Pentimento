@@ -44,6 +44,12 @@ Objects with the same shape keep it in memory once, in the renderer and on the c
 
 **Limits** A shape that moves or bends during a picture is not shared, nor is smoke in the editor. The editor still copies every object before it finds the same ones, so that step needs memory for all.
 
+## Hair
+
+A strand is a chain of straight pieces that face each ray like a ribbon. Where a ray hits it across its width decides how light bends in it, so nothing is lost by leaving out its round section. The editor grows strands from the surface of an object, in the colors there.
+
+**Limits** No combing and no guides. The viewport doesn't show hair. MaterialX can't describe it yet. The editor makes the strands of each object for itself, so copies with hair share their skin but not their hair.
+
 ## Checks
 
 | Claim | Check | Result |
@@ -56,6 +62,10 @@ Objects with the same shape keep it in memory once, in the renderer and on the c
 | White wax keeps all light, whether it goes 4 mm or 20 m | [Skin tests](../../../../crates/renderer/tests/skin.rs) | Within 2% |
 | A thick body has its color | The same tests | Within 0.02 |
 | Both devices show the same wax | The same tests | Within 0.01 |
+| White hair vanishes in even light | [Hair tests](../../../../crates/renderer/tests/hair.rs), on both devices | Within 2% |
+| Samples follow the density of the model | [Model tests](../../../../crates/renderer/src/bsdf/hair.rs) | Within 2% |
+| Lamps and glowing shapes light hair alike | Hair tests | Within 6% |
+| Both devices show the same hair, copied and moving | The same tests | Within 1% on average |
 | Copies look like separate meshes: mirrored, stretched, glowing, glass, cut out, waxy and smoky | [Copy tests](../../../../crates/renderer/tests/copies.rs), on both devices | Passes |
 | Sharing costs other scenes nothing | The reef, three turns each | 2.12 and 2.13 million paths a second |
 | Scenes at rest keep their pictures and their speed | The reef, 1600 × 1000, three turns each | 2.49 and 2.52 million paths a second |

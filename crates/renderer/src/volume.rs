@@ -426,7 +426,9 @@ impl LightPath {
                 let share = other * emitter::mis(light.w, other) / light.w;
                 self.scattered(0, scatter * light.truncate() * share);
             }
-            if let Some((to, light)) = studio.emitter_sample(point, self.moment, random, |_| true) {
+            if let Some((to, light)) =
+                studio.emitter_sample(point, self.moment, random, |_| Some(0.))
+            {
                 let other = phase(self.dir.dot(to), g);
                 let share = other * emitter::mis(light.w, other) / light.w;
                 self.scattered(1, scatter * light.truncate() * share);

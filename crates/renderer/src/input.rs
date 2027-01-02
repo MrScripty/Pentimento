@@ -36,9 +36,43 @@ pub struct Mesh {
     /// none of its own. However many copies there are, the shape takes memory once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copy_of: Option<u64>,
+    /// Hair, fur or grass in place of faces. The positions are then the points of the strands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strands: Option<Strands>,
     /// How dense the fog of its material is from place to place. Even without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density: Option<Density>,
+}
+
+/// Threads that are much thinner than a pixel, each from its root to its tip. They go
+/// straight from point to point and are shaded as if they were smooth.
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Strands {
+    /// How many points each strand has, at least two. Together they are all vertices.
+    pub points: Vec<u32>,
+    /// One for each point, or one for all.
+    pub radii: Vec<f32>,
+}
+
+/// How strands scatter light. The base color is that of a thick bundle, and the roughness
+/// is that along a strand.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hair {
+    /// Roughness around a strand, 0 to 1. Rougher strands spread light to the sides.
+    pub around: f32,
+    /// How far the scales on a strand stand out towards its tip, in radians.
+    pub tilt: f32,
+}
+
+impl Default for Hair {
+    fn default() -> Self {
+        Self {
+            around: 0.3,
+            tilt: 0.035,
+        }
+    }
 }
 
 /// Values at the centers of cells that fill the box around a mesh before it is placed.
@@ -242,6 +276,8 @@ pub struct Material {
     pub film_ior: f32,
     /// How far glass spreads the colors: 20 divided by the Abbe number, as in glTF.
     pub dispersion: f32,
+    /// Only for strands.
+    pub hair: Hair,
     pub unlit: bool,
     pub double_sided: bool,
     pub flip_normal_map_y: bool,
@@ -282,6 +318,7 @@ impl Default for Material {
             film_thickness: 0.,
             film_ior: 1.3,
             dispersion: 0.,
+            hair: Hair::default(),
             unlit: false,
             double_sided: false,
             flip_normal_map_y: false,
@@ -395,6 +432,27 @@ pub(crate) fn validate_materials(
     Ok(())
 }
 
+impl Strands {
+    fn validate(&self, mesh: &Mesh) -> Result<(), String> {
+        let count = mesh.positions.len();
+        let sum = self.points.iter().map(|&n| n as usize).sum::<usize>();
+        if self.points.iter().any(|&n| n < 2) || sum != count || count == 0 {
+            return Err("need two points each, and all vertices".into());
+        }
+        if self.radii.len() != 1 && self.radii.len() != count {
+            return Err("need one radius or one for each point".into());
+        }
+        let valid = |r: &f32| r.is_finite() && *r >= 0.;
+        if !self.radii.iter().all(valid) || self.radii.iter().all(|r| *r == 0.) {
+            return Err("need radii above zero".into());
+        }
+        if !mesh.normals.is_empty() || mesh.density.is_some() {
+            return Err("have no normals and no density".into());
+        }
+        Ok(())
+    }
+}
+
 impl Mesh {
     /// The corners of the box around its vertices, and around its texture coordinates.
     fn corners(&self) -> (Vec<[f32; 3]>, Vec<[f32; 2]>) {
@@ -426,7 +484,7 @@ impl Mesh {
             + self.uvs.len()
             + self.colors.len()
             + self.indices.len();
-        if own > 0 || self.density.is_some() {
+        if own > 0 || self.density.is_some() || self.strands.is_some() {
             return Err(format!(
                 "Mesh {id} is a copy and can't have a shape of its own"
             ));
@@ -490,7 +548,7 @@ impl Scene {
             }
             let n = shape.positions.len();
             if n >= u32::MAX as usize
-                || shape.indices.is_empty()
+                || shape.indices.is_empty() != shape.strands.is_some()
                 || !shape.indices.len().is_multiple_of(3)
                 || shape.indices.len() / 3 >= u32::MAX as usize
                 || mesh.indices.iter().any(|&v| v as usize >= n)
@@ -502,6 +560,13 @@ impl Scene {
                 .any(|len| len != 0 && len != n)
             {
                 return Err(format!("Attribute lengths differ on mesh {id}"));
+            }
+            if let Some(strands) = &mesh.strands {
+                let told = |e| format!("The strands of mesh {id} {e}");
+                strands.validate(mesh).map_err(told)?;
+            }
+            if shape.strands.is_some() && self.materials[mesh.material].fog.is_some() {
+                return Err(format!("The strands of mesh {id} can't be filled with fog"));
             }
             let (positions, uvs) = match mesh.copy_of {
                 Some(of) => {

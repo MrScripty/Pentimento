@@ -1,6 +1,6 @@
 //! Object mode: material, lights, surroundings and camera.
 use super::*;
-use pentimento_ipc::Smoke;
+use pentimento_ipc::{Hair, Smoke};
 
 pub(super) fn look() -> LookState {
     LookState {
@@ -142,6 +142,30 @@ fn an_object_is_filled_with_smoke_and_becomes_solid_again() {
     assert_ne!(other.seed, smoke.seed);
     let solid = set(h.click("Smoke"));
     assert!(solid.optics.smoke.is_none() && solid.opacity == 1.0);
+}
+
+#[test]
+fn hair_grows_on_an_object_but_not_on_smoke() {
+    let set = |commands| match asked(commands) {
+        LookCommand::SetMaterial(material) => material,
+        other => panic!("{other:?}"),
+    };
+    let mut h = with(|_| {});
+    assert!(!h.has("Strands"));
+    let grown = set(h.click("Hair"));
+    assert_eq!(grown.optics.hair, Some(Hair::default()));
+    let mut h = with(|look| look.material.as_mut().unwrap().material = grown.clone());
+    let more = set(h.number("Strands", "50000")).optics.hair.unwrap();
+    assert_eq!(more.count, 50_000);
+    let other = set(h.click("Other hair")).optics.hair.unwrap();
+    assert_ne!(other.seed, more.seed);
+    assert!(set(h.click("Hair")).optics.hair.is_none());
+    let mut h = with(|look| {
+        let material = &mut look.material.as_mut().unwrap().material;
+        *material = grown;
+        material.optics.smoke = Some(Smoke::default());
+    });
+    assert!(!h.has("Strands"));
 }
 
 #[test]

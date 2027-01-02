@@ -167,8 +167,16 @@ pub(crate) struct Copied {
     pub entity: Entity,
     /// Whether paint decides about its finish.
     painted: bool,
-    /// What its shape was filled with.
-    smoke: Option<pentimento_ipc::Smoke>,
+    /// What its shape was filled with, and what grew on it.
+    grown: Grown,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type Grown = (Option<pentimento_ipc::Smoke>, Option<pentimento_ipc::Hair>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn grown(waves: &crate::waves::Waves) -> Grown {
+    (waves.smoke, waves.hair)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -177,7 +185,7 @@ impl Copied {
         Self {
             entity,
             painted: Finish::unpainted(world, entity).is_none(),
-            smoke: crate::waves::Waves::of_object(world, entity).smoke,
+            grown: grown(&crate::waves::Waves::of_object(world, entity)),
         }
     }
 }
@@ -190,7 +198,7 @@ pub(crate) struct Looks(Vec<(StandardMaterial, crate::waves::Waves, Option<Finis
 impl Looks {
     /// None if only another copy of the scene can show the change: paint decides about the
     /// finish of an object whose own `finished` changed, or it did not before. Other smoke
-    /// has another shape.
+    /// and other hair have another shape.
     pub fn of(world: &World, objects: &[Copied], finished: &HashSet<Entity>) -> Option<Self> {
         let materials = world.get_resource::<Assets<StandardMaterial>>()?;
         let look = |copied: &Copied| {
@@ -200,14 +208,20 @@ impl Looks {
             let finish = Finish::unpainted(world, entity);
             let known = finish.is_none() == painted && !(painted && finished.contains(&entity));
             let waves = crate::waves::Waves::of_object(world, entity);
-            (known && waves.smoke == copied.smoke).then_some((from, waves, finish))
+            (known && grown(&waves) == copied.grown).then_some((from, waves, finish))
         };
         objects.iter().map(look).collect::<Option<_>>().map(Self)
     }
 
-    /// Textures stay with the materials that had them.
+    /// Textures stay with the materials that had them. Those of hair follow all others.
     pub fn over(self, old: &[render::Material]) -> Vec<render::Material> {
-        self.0
+        let hair: Vec<_> = self
+            .0
+            .iter()
+            .map(|(_, waves, _)| super::hair::of(waves))
+            .collect();
+        let mut looks: Vec<_> = self
+            .0
             .into_iter()
             .zip(old)
             .map(|((from, waves, finish), old)| {
@@ -229,7 +243,13 @@ impl Looks {
                     ..material(&from, amounts, waves, body)
                 }
             })
-            .collect()
+            .collect();
+        for (i, hair) in hair.iter().enumerate() {
+            if let Some(hair) = hair {
+                looks.push(super::hair::look(&looks[i], hair));
+            }
+        }
+        looks
     }
 }
 
@@ -254,6 +274,15 @@ pub(super) fn convert(
         }
         piece.pass(scene.shutter)?;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut strands = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    for piece in &scene.pieces {
+        let look = scene.looks.get(piece.material);
+        if let Some(hair) = look.and_then(|look| super::hair::of(&look.finish.waves)) {
+            strands.push((piece.material, hair, super::hair::grow(piece, &hair)?));
+        }
+    }
     let mut meshes: Vec<_> = scene
         .pieces
         .into_iter()
@@ -262,6 +291,7 @@ pub(super) fn convert(
             moves: p.moves,
             density: p.density,
             copy_of: None,
+            strands: None,
             id: ids
                 .get(i)
                 .copied()
@@ -279,7 +309,8 @@ pub(super) fn convert(
         .collect();
     share_shapes(&mut meshes);
     let mut textures: Vec<_> = scene.pictures.into_iter().map(texture).collect();
-    let materials = scene
+    #[allow(unused_mut)]
+    let mut materials: Vec<_> = scene
         .looks
         .into_iter()
         .map(|look| {
@@ -301,6 +332,15 @@ pub(super) fn convert(
             }
         })
         .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    for (material, hair, mesh) in strands {
+        meshes.push(render::Mesh {
+            id: anonymous.next().unwrap(),
+            material: materials.len(),
+            ..mesh
+        });
+        materials.push(super::hair::look(&materials[material], &hair));
+    }
     Ok(render::Scene {
         meshes,
         materials,

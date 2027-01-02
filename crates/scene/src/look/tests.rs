@@ -550,6 +550,10 @@ fn the_material_changes_below_the_paint() {
             seed: 7,
             ..Default::default()
         }),
+        hair: Some(pentimento_ipc::Hair {
+            curl: 0.5,
+            ..Default::default()
+        }),
         stretch: 0.5,
         stretch_angle: 90.0,
         film: 300.0,

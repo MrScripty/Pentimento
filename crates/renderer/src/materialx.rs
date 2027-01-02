@@ -895,6 +895,7 @@ impl Program {
                     let share = factor(share) * (1. - factor(s.transmission));
                     crate::below::Below::spread(share, registers[width].truncate())
                 }),
+            hair: None,
             offset_normal: Vec3::ZERO,
             light_cosine: 0.,
             moment: sample.moment,

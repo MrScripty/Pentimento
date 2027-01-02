@@ -390,8 +390,23 @@ export interface Smoke {
     detail: number;
     seed: number;
 }
+/** Hair, fur or grass on the surface of the object. */
+export interface Hair {
+    count: number;
+    /** As a share of the longest side. */
+    length: number;
+    /** In millimetres. */
+    thickness: number;
+    droop: number;
+    curl: number;
+    clump: number;
+    uneven: number;
+    roughness: number;
+    seed: number;
+}
 export interface Optics {
     smoke?: Smoke;
+    hair?: Hair;
     stretch: number;
     /** In degrees. */
     stretch_angle: number;

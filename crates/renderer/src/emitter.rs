@@ -71,6 +71,9 @@ pub(super) fn can_emit(studio: &Studio, object: &Geometry) -> bool {
     } else if object.volume_only() {
         return false;
     }
+    if object.surface.strands().is_some() {
+        return false;
+    }
     let look = &studio.materials[object.material];
     look.unlit
         || Vec3::from_array(look.emission) != Vec3::ZERO
@@ -140,7 +143,7 @@ impl Studio {
         random: &mut Random,
         continues: bool,
     ) -> (Vec3, Vec3) {
-        let wanted = |dir| hit.reflects(dir);
+        let wanted = |dir| hit.reflects(dir).then(|| hit.clearance(dir));
         let Some((dir, light)) = self.emitter_sample(origin, hit.moment, random, wanted) else {
             return (Vec3::ZERO, Vec3::ZERO);
         };
@@ -151,19 +154,19 @@ impl Studio {
         } else {
             0.
         };
-        let scale = hit.normal.dot(dir) * hit.occlusion * mis(light_pdf, alternative) / light_pdf;
+        let scale = hit.facing(dir) * hit.occlusion * mis(light_pdf, alternative) / light_pdf;
         let (all, body) = hit.light_response(view, dir, continues);
         (all * radiance * scale, body * radiance * scale)
     }
 
-    /// The direction of a place on something that glows, if it is wanted, with the light
-    /// that arrives from there and its density.
+    /// The direction of a place on something that glows, with the light that arrives from
+    /// there and its density. What wants it tells how far away the way there begins.
     pub(super) fn emitter_sample(
         &self,
         origin: Vec3,
         moment: f32,
         random: &mut Random,
-        wanted: impl Fn(Vec3) -> bool,
+        wanted: impl Fn(Vec3) -> Option<f32>,
     ) -> Option<(Vec3, glam::Vec4)> {
         let light = self.emitters.sample(random)?;
         let object = &self.objects[light.object as usize];
@@ -173,7 +176,8 @@ impl Studio {
         let w = Vec3::new(1. - r, r * (1. - u.y), r * u.y);
         let position = a * w.x + b * w.y + c * w.z;
         let delta = position - origin;
-        let dir = delta.try_normalize().filter(|dir| wanted(*dir))?;
+        let dir = delta.try_normalize()?;
+        let origin = origin + dir * wanted(dir)?;
         let point = SurfacePoint {
             face: light.face,
             position,
@@ -187,7 +191,7 @@ impl Studio {
             .emitters
             .pdf(delta.length_squared(), source.light_cosine);
         // End the visibility segment on the near side of the emitter.
-        let segment = delta + source.offset_normal;
+        let segment = position - origin + source.offset_normal;
         let shadow = segment.try_normalize().filter(|_| density > 0.)?;
         let end = segment.length() * (1. - 4. * f32::EPSILON);
         let coverage = source.opacity * self.mesh_visibility(origin, shadow, end, moment);

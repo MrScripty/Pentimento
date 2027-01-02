@@ -40,6 +40,8 @@ pub(super) struct Triangle {
 
 const SOLID: u32 = 1;
 const MOVING: u32 = 2;
+/// A piece of a strand, with its radii in place of the last corner.
+const STRAND: u32 = 4;
 /// In place of the number of triangles: an object that shares its shape.
 const ENTER: u32 = 15;
 
@@ -74,6 +76,7 @@ pub(super) struct Look {
     uv: [f32; 4],
     shift: [f32; 4],
     fine: [f32; 4],
+    hair: [f32; 4],
     maps_a: [u32; 4],
     maps_b: [u32; 4],
     maps_c: [u32; 4],
@@ -257,12 +260,9 @@ impl Tree {
         if let Some(place) = object.surface.place() {
             let (root, span) = shapes.entry(place.shape).or_insert_with(|| {
                 let first = self.triangles.len();
-                let mesh = object.surface.mesh();
-                let kind = if clear.contains(&place.shape) {
-                    0
-                } else {
-                    SOLID
-                };
+                let mesh = object.surface.own();
+                let solid = !clear.contains(&place.shape);
+                let kind = if solid { SOLID } else { 0 } | strand(object);
                 let root = self.mesh(&mut mesh.index().preorder(), mesh, index, kind);
                 (root, first..self.triangles.len())
             });
@@ -283,9 +283,9 @@ impl Tree {
         }
         let solid = ends_light(studio, object);
         let moves = !object.surface.later().is_empty();
-        let kind = if solid { SOLID } else { 0 } | if moves { MOVING } else { 0 };
+        let kind = if solid { SOLID } else { 0 } | if moves { MOVING } else { 0 } | strand(object);
         let first = self.triangles.len();
-        let mesh = object.surface.mesh();
+        let mesh = object.surface.own();
         let root = self.mesh(&mut mesh.index().preorder(), mesh, index, kind);
         self.spans[index as usize] = first..self.triangles.len();
         let packed = &mut self.objects[index as usize];
@@ -297,7 +297,7 @@ impl Tree {
     fn mesh<'a>(
         &mut self,
         walk: &mut impl Iterator<Item = (Vec3, Vec3, &'a [u32])>,
-        surface: &painting::RayMesh,
+        surface: &crate::shape::Shape,
         object: u32,
         kind: u32,
     ) -> Child {
@@ -310,7 +310,7 @@ impl Tree {
         }
         let first = self.triangles.len() as u32;
         self.triangles.extend(faces.iter().map(|&face| {
-            let [a, b, c] = surface.face_positions(face).map(|p| p.to_array());
+            let [a, b, c] = surface.packed(face).map(|p| p.to_array());
             Triangle {
                 a,
                 b,
@@ -411,7 +411,14 @@ fn node(a: Child, b: Child) -> Node {
     }
 }
 
+fn strand(object: &crate::Geometry) -> u32 {
+    object.surface.strands().map_or(0, |_| STRAND)
+}
+
 fn ends_light(studio: &Studio, object: &crate::Geometry) -> bool {
+    if object.surface.strands().is_some() {
+        return true;
+    }
     match &object.materialx {
         Some(graph) => graph.solid(),
         None => {
@@ -513,7 +520,7 @@ pub(super) fn attributes(
     let mut out = reserve(words)?;
     let mut shapes = HashMap::<u32, [u32; 4]>::new();
     for ((from, to), graph) in studio.objects.iter().zip(objects).zip(graphs) {
-        let surface = from.surface.mesh();
+        let surface = from.surface.own();
         to.place = NONE;
         if let Some(place) = from.surface.place() {
             to.place = out.len() as u32;
@@ -598,6 +605,7 @@ pub(super) fn looks(studio: &Studio) -> Vec<Look> {
                 m.film_thickness,
                 m.film_ior,
             ],
+            hair: [m.hair.around, m.hair.tilt, 0., 0.],
             maps_a: [
                 map(m.base_texture),
                 map(m.normal_texture),

@@ -14,6 +14,8 @@ use ggx::Ggx;
 pub(crate) use ggx::Stretch;
 mod glass;
 pub(super) use glass::{Glass, NESTING};
+mod hair;
+pub(crate) use hair::Hair;
 mod lobes;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lobes::energy_split;
@@ -150,6 +152,9 @@ impl Hit {
         incoming: Vec3,
         continues: bool,
     ) -> (Vec3, Vec3) {
+        if let Some(hair) = &self.hair {
+            return (hair.response(view, incoming).0, Vec3::ZERO);
+        }
         let share = self.below.as_ref().filter(|_| continues);
         let body = self.body_brdf(view, incoming) * (1. - share.map_or(0., |b| b.share));
         (body + self.shine(view, incoming), body)
@@ -242,6 +247,9 @@ impl Hit {
     /// Marginal probability density of the reflection events in scatter_event.
     /// Refracted rays and transmission through leaves are on the other side.
     pub(super) fn reflection_pdf(&self, view: Vec3, incoming: Vec3) -> f32 {
+        if let Some(hair) = &self.hair {
+            return hair.response(view, incoming).1;
+        }
         let bare = self.bare_pdf(view, incoming);
         match &self.fuzz {
             Some(fuzz) if self.normal.dot(view) > 0. => {
@@ -298,6 +306,10 @@ impl Hit {
         view: Vec3,
         random: &mut Random,
     ) -> Option<(Vec3, Vec3, bool, bool)> {
+        if let Some(hair) = &self.hair {
+            let (dir, weight) = hair.sample(view, random)?;
+            return Some((dir, weight, false, false));
+        }
         self.scatter_bare(view, random)
             .map(|(dir, weight, sharp, body)| (dir, weight * self.share, sharp, body))
     }

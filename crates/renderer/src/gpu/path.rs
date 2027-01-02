@@ -275,6 +275,8 @@ struct Solid {
     moves: bool,
     /// Whether objects share shapes.
     copies: bool,
+    /// Whether any object is hair.
+    strands: bool,
     /// Where the attributes tell about fog.
     fog: u32,
     nodes: Buffer,
@@ -336,6 +338,7 @@ impl Solid {
             extras,
             moves: studio.moves(),
             copies: studio.objects.iter().any(|o| o.surface.place().is_some()),
+            strands: studio.objects.iter().any(|o| o.surface.strands().is_some()),
             fog,
             nodes,
             triangles,
@@ -446,6 +449,7 @@ fn compile(gpu: &Gpu, source: &str, entry: &str, way: Way) -> Result<ComputePipe
                         ("HALTON", f64::from(way.halton)),
                         ("MOTION", f64::from(way.motion)),
                         ("COPIES", f64::from(way.copies)),
+                        ("STRANDS", f64::from(way.strands)),
                     ],
                     ..Default::default()
                 },
@@ -473,6 +477,7 @@ impl Extras {
         [
             part!("scene"),
             part!("random"),
+            part!("hair"),
             part!("bsdf"),
             part!("below"),
             part!("lights"),
@@ -509,6 +514,8 @@ struct Way {
     motion: bool,
     /// Objects share shapes.
     copies: bool,
+    /// There is hair.
+    strands: bool,
 }
 
 type Variant = (Way, ComputePipeline);
@@ -753,6 +760,7 @@ impl Tracer {
             halton: job.view.sampler == crate::Sampler::Halton,
             motion: camera.end.is_some() || solid.moves,
             copies: solid.copies,
+            strands: solid.strands,
         })?;
         let pages: Vec<_> = lit.pages.iter().chain(&solid.constants).collect();
         let textures = group(&gpu, &pipeline, 1, &pages)?;

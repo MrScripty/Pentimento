@@ -167,6 +167,25 @@ Light is scattered as often as it takes, whatever the limit of bounces is. White
 therefore stays white. Objects with smoke may lie in each other and in everything else,
 up to 16 of them. They hold still during a picture, even if a clip moves them.
 
+## Hair, fur and grass
+
+Check **Hair** in the material panel to let hair grow on an object. Each strand has the
+color that the surface has at its root, so paint the object to give it stripes or spots.
+The hair shows in traced pictures. The viewport only shows the object.
+
+- **Strands** is how many there are on the whole object, up to a million.
+- **Hair length** is a share of the longest side of the object.
+- **Hair thickness** is that at the root in millimetres. Strands get thinner to their
+  tips.
+- **Droop** lets it hang down. It lies on the surface rather than going through.
+- **Curls**, **Tufts** and **Unruly** set how it curls, comes together at the tips and
+  differs from strand to strand. **Other hair** draws new ones.
+- **Hair roughness** makes the highlights of the strands wider and duller.
+
+Light goes through bright hair from strand to strand. Blond and white hair therefore need
+more bounces than other things, 8 or more. Hair goes along with the animation of its
+object and is blurred with it. An object that is filled with smoke has none.
+
 ## Brushed metal, films and rainbows
 
 The material of an object has four looks that only traced pictures show in full:
