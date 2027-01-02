@@ -7,7 +7,7 @@ impl Geometry {
     pub(super) fn normal(&self, point: &painting::SurfacePoint, moment: f32) -> Option<Vec3> {
         let corners = self.surface.render_corners(point.face);
         let [a, b, c] = match self.later_normals.len() {
-            0 => corners.map(|v| self.normals[v as usize]),
+            0 => corners.map(|v| self.surface.turned(self.normals[v as usize])),
             steps => {
                 let (step, part) = painting::step_of(moment, steps);
                 let from = match step {
@@ -94,7 +94,7 @@ impl Studio {
         let authored = object.normal(&point, moment)?;
         let mut hit = self.material(object, point, dir, (authored, moment))?;
         let corners = object.surface.face_positions_at(point.face, moment);
-        hit.set_geometry(corners, point.barycentric, dir);
+        hit.set_geometry(corners, point.barycentric, dir, object.surface.apart());
         if !object.surface.later().is_empty() && hit.emission != Vec3::ZERO {
             // Lights are chosen by their areas as the shutter opens.
             let area = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).length();

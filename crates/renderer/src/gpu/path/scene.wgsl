@@ -39,6 +39,11 @@ struct Object {
     graph: u32,
     // Its later places, see triangle_at.
     motion: u32,
+    // The world from the shape and back, if it shares that, and where the shape is in the
+    // tree.
+    place: u32,
+    inner: u32,
+    inner_count: u32,
 }
 
 struct Look {
@@ -101,6 +106,7 @@ struct Contact {
     triangle: u32,
     weights: vec3f,
     distance: f32,
+    object: u32,
 }
 
 @group(0) @binding(0) var<storage, read> nodes: array<Node>;
@@ -163,9 +169,31 @@ fn later_place(motion: u32, step: Step, later: u32, vertex: u32) -> vec3f {
     return bitcast<vec3f>(vec3u(attributes[at], attributes[at + 1u], attributes[at + 2u]));
 }
 
-// A triangle where it is at the moment.
-fn triangle_at(index: u32) -> Triangle {
+// Some objects share a shape, which is kept where it was made.
+override COPIES: bool = false;
+
+// The world from a shape, and 12 words later the way back. Directions have no weight.
+fn placed(at: u32, v: vec3f, weight: f32) -> vec3f {
+    var m: array<vec3f, 4>;
+    for (var i = 0u; i < 4u; i++) {
+        m[i] = bitcast<vec3f>(vec3u(attributes[at + 3u * i], attributes[at + 3u * i + 1u], attributes[at + 3u * i + 2u]));
+    }
+    return m[0] * v.x + m[1] * v.y + m[2] * v.z + m[3] * weight;
+}
+
+// A triangle of an object where it is at the moment.
+fn triangle_at(index: u32, number: u32) -> Triangle {
     var tri = triangles[index];
+    if COPIES {
+        tri.object = number;
+        let place = objects[number].place;
+        if place != NONE {
+            tri.a = placed(place, tri.a, 1.0);
+            tri.b = placed(place, tri.b, 1.0);
+            tri.c = placed(place, tri.c, 1.0);
+            return tri;
+        }
+    }
     if !MOTION || (tri.kind & MOVING) == 0u { return tri; }
     let object = objects[tri.object];
     let corners = corners_of(object, tri.face);
@@ -184,6 +212,15 @@ fn triangle_at(index: u32) -> Triangle {
 
 fn normal_at(object: Object, vertex: u32) -> vec3f {
     let first = unpack_normal(attributes[object.normals + vertex]);
+    if COPIES && object.place != NONE {
+        var back: vec3f;
+        for (var i = 0u; i < 3u; i++) {
+            let at = object.place + 12u + 3u * i;
+            back[i] = dot(bitcast<vec3f>(vec3u(attributes[at], attributes[at + 1u], attributes[at + 2u])), first);
+        }
+        let size = dot(back, back);
+        return select(vec3f(0.0), back / sqrt(size), size > 0.0);
+    }
     if !MOTION || object.motion == NONE { return first; }
     let step = step_at(object.motion);
     let normals = object.motion + FRAMES + 12u * (step.count + 1u) + 3u * step.count * step.vertices + vertex;
@@ -221,26 +258,56 @@ const STACK = 64u;
 var<private> stack: array<vec2u, STACK>;
 const COUNT_SHIFT = 28u;
 const PLACE = 0x0fffffffu;
+// In place of the count: an object that shares its shape, and the way back from there.
+const ENTER = 15u;
+const LEAVE = 0xfffffffeu;
 
-// The nearest surface below a node, or below the triangles of a leaf if `count` is not
-// zero. With `any_solid` the first thing that holds back all light ends the search.
-fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
+// A ray with what tests of boxes and triangles need of it.
+struct Aim {
+    ray: Ray,
+    inverse: vec3f,
+    axis: vec3u,
+    shear: vec3f,
+}
+
+fn aim_of(ray: Ray) -> Aim {
     let d = ray.direction;
     let inverse = 1.0 / select(d, vec3f(1.0), d == vec3f(0.0));
     let major = select(0u, 1u, abs(d.y) > abs(d.x));
     let z = select(major, 2u, abs(d.z) > abs(d[major]));
     let axis = vec3u((z + 1u) % 3u, (z + 2u) % 3u, z);
-    let shear = vec3f(d[axis.x], d[axis.y], 1.0) * inverse[z];
+    return Aim(ray, inverse, axis, vec3f(d[axis.x], d[axis.y], 1.0) * inverse[z]);
+}
 
+// The nearest surface below a node, or below the triangles of a leaf if `count` is not
+// zero. With `any_solid` the first thing that holds back all light ends the search.
+fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
+    var aim = aim_of(ray);
+    // The object whose shared shape the ray is in.
+    var inside = NONE;
     var nearest = ray.limit;
-    var hit = Contact(vec3f(0.0), NONE, vec3f(0.0), FAR);
+    var hit = Contact(vec3f(0.0), NONE, vec3f(0.0), FAR, NONE);
     var height = 0u;
     var next = root | (root_count << COUNT_SHIFT);
-    if d[z] == 0.0 || root == NONE { return hit; }
+    if all(ray.direction == vec3f(0.0)) || root == NONE { return hit; }
     loop {
         let count = next >> COUNT_SHIFT;
         if next == NONE {
             // Take another one from the stack.
+        } else if COPIES && count == ENTER {
+            if next == LEAVE {
+                aim = aim_of(ray);
+                inside = NONE;
+            } else {
+                inside = next & PLACE;
+                let object = objects[inside];
+                let back = object.place + 12u;
+                aim = aim_of(Ray(placed(back, ray.origin, 1.0), placed(back, ray.direction, 0.0), ray.limit));
+                stack[height] = vec2u(LEAVE, 0u);
+                height++;
+                next = object.inner | (object.inner_count << COUNT_SHIFT);
+                continue;
+            }
         } else if count > 0u {
             let first = next & PLACE;
             var ends = false;
@@ -249,14 +316,14 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
                 var b = triangles[i].b;
                 var c = triangles[i].c;
                 if MOTION && (triangles[i].kind & MOVING) != 0u {
-                    let now = triangle_at(i);
+                    let now = triangle_at(i, triangles[i].object);
                     a = now.a;
                     b = now.b;
                     c = now.c;
                 }
-                a = project(a - ray.origin, axis, shear);
-                b = project(b - ray.origin, axis, shear);
-                c = project(c - ray.origin, axis, shear);
+                a = project(a - aim.ray.origin, aim.axis, aim.shear);
+                b = project(b - aim.ray.origin, aim.axis, aim.shear);
+                c = project(c - aim.ray.origin, aim.axis, aim.shear);
                 let areas = vec3f(edge(b, c), edge(c, a), edge(a, b));
                 let total = areas.x + areas.y + areas.z;
                 if total == 0.0 { continue; }
@@ -267,14 +334,15 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
                     nearest = t;
                     hit.triangle = i;
                     hit.weights = weights;
+                    if COPIES { hit.object = inside; }
                     if any_solid && (triangles[i].kind & SOLID) != 0u { ends = true; break; }
                 }
             }
             if ends { break; }
         } else {
             let node = nodes[next];
-            let a = enters(node.low_a, node.high_a, ray, inverse, nearest);
-            let b = enters(node.low_b, node.high_b, ray, inverse, nearest);
+            let a = enters(node.low_a, node.high_a, aim.ray, aim.inverse, nearest);
+            let b = enters(node.low_b, node.high_b, aim.ray, aim.inverse, nearest);
             let left = node.child_a | (node.count_a << COUNT_SHIFT);
             let right = node.child_b | (node.count_b << COUNT_SHIFT);
             if a < FAR && b < FAR {
@@ -296,7 +364,8 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
         if bitcast<f32>(stack[height].y) > nearest { next = NONE; }
     }
     if hit.triangle != NONE {
-        let tri = triangle_at(hit.triangle);
+        if hit.object == NONE { hit.object = triangles[hit.triangle].object; }
+        let tri = triangle_at(hit.triangle, hit.object);
         let w = clamp(hit.weights, vec3f(0.0), vec3f(1.0));
         hit.weights = w;
         hit.position = tri.a * w.x + tri.b * w.y + tri.c * w.z;
@@ -459,7 +528,7 @@ fn uv_of(object: Object, vertex: u32) -> vec2f {
 }
 
 fn surface(contact: Contact, direction: vec3f) -> Hit {
-    let tri = triangle_at(contact.triangle);
+    let tri = triangle_at(contact.triangle, contact.object);
     let object = objects[tri.object];
     let look = looks[object.look];
     let flags = look.maps[2].z;
@@ -485,7 +554,7 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     var normal = authored;
     let entering = dot(normal, direction) <= 0.0;
     if GRAPHS && object.graph != NONE {
-        graph_at(attributes[object.graph], contact.triangle, w, contact.position, -direction, &hit);
+        graph_at(attributes[object.graph], contact.triangle, contact.object, w, contact.position, -direction, &hit);
         hit.entering = entering;
         if !entering { hit.normal = -hit.normal; }
         if dot(hit.normal, direction) > 0.0 { hit.normal = select(-authored, authored, entering); }
@@ -637,7 +706,11 @@ fn settle(found: Hit, tri: Triangle, w: vec3f, direction: vec3f, plane: vec3f, a
     let toward = select(plane, -plane, facing > 0.0);
     hit.light_cosine = abs(facing) * growth;
     // Project the rounding error of the reconstruction onto the face normal.
-    let scale = abs(tri.a) * w.x + abs(tri.b) * w.y + abs(tri.c) * w.z;
+    var scale = abs(tri.a) * w.x + abs(tri.b) * w.y + abs(tri.c) * w.z;
+    // Rays go to a shared shape and come back from there.
+    if COPIES && objects[tri.object].place != NONE {
+        scale = 2.0 * (scale + abs(placed(objects[tri.object].place, vec3f(0.0), 1.0)));
+    }
     hit.offset = toward * max(4.768371582e-7 * dot(abs(toward), scale), 1e-7);
     if is_boundary(hit) {
         // The unperturbed normal selects the outside, then the face decides which side

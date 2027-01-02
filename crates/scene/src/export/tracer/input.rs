@@ -3,7 +3,8 @@ use crate::export::{Choice, Finish, Picture, Piece, Scene, copy_entities};
 use crate::look::illumination::{Illumination, Sample};
 use bevy::prelude::*;
 use pentimento_renderer as render;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 pub(super) fn capture(
     world: &World,
@@ -253,13 +254,14 @@ pub(super) fn convert(
         }
         piece.pass(scene.shutter)?;
     }
-    let meshes = scene
+    let mut meshes: Vec<_> = scene
         .pieces
         .into_iter()
         .enumerate()
         .map(|(i, p)| render::Mesh {
             moves: p.moves,
             density: p.density,
+            copy_of: None,
             id: ids
                 .get(i)
                 .copied()
@@ -275,6 +277,7 @@ pub(super) fn convert(
             material: p.material,
         })
         .collect();
+    share_shapes(&mut meshes);
     let mut textures: Vec<_> = scene.pictures.into_iter().map(texture).collect();
     let materials = scene
         .looks
@@ -303,6 +306,68 @@ pub(super) fn convert(
         materials,
         textures,
     })
+}
+
+/// Faces that copies have to save. Below that, the boxes of separate meshes fit each other
+/// better, which makes them faster.
+const WORTH_SHARING: usize = 50_000;
+
+/// Keep what several objects have in common only once.
+fn share_shapes(meshes: &mut [render::Mesh]) {
+    fn words<const N: usize>(all: &[[f32; N]]) -> impl Iterator<Item = u32> {
+        all.as_flattened().iter().map(|v| v.to_bits())
+    }
+    let hash = |m: &render::Mesh| {
+        let mut hasher = bevy::platform::hash::FixedHasher.build_hasher();
+        for word in words(&m.positions).chain(m.indices.iter().copied()) {
+            hasher.write_u32(word);
+        }
+        hasher.finish()
+    };
+    let same = |a: &render::Mesh, b: &render::Mesh| {
+        a.indices == b.indices
+            && words(&a.positions).eq(words(&b.positions))
+            && words(&a.normals).eq(words(&b.normals))
+            && words(&a.uvs).eq(words(&b.uvs))
+            && words(&a.colors).eq(words(&b.colors))
+    };
+    // Few have as many vertices and faces as another, so that few need a closer look.
+    let mut sizes = HashMap::<_, Vec<usize>>::new();
+    for (i, mesh) in meshes.iter().enumerate() {
+        if mesh.moves.is_empty() && mesh.density.is_none() {
+            let size = (mesh.positions.len(), mesh.indices.len());
+            sizes.entry(size).or_default().push(i);
+        }
+    }
+    let worth = |faces: usize, count: usize| (count - 1).saturating_mul(faces) >= WORTH_SHARING;
+    for ((_, indices), group) in sizes {
+        if !worth(indices / 3, group.len()) {
+            continue;
+        }
+        let mut shapes = HashMap::<u64, Vec<usize>>::new();
+        for i in group {
+            shapes.entry(hash(&meshes[i])).or_default().push(i);
+        }
+        for mut group in shapes.into_values() {
+            let first = group.remove(0);
+            group.retain(|&i| same(&meshes[first], &meshes[i]));
+            if !worth(indices / 3, group.len() + 1) {
+                continue;
+            }
+            for i in group {
+                let of = Some(meshes[first].id);
+                let mesh = &mut meshes[i];
+                *mesh = render::Mesh {
+                    id: mesh.id,
+                    name: std::mem::take(&mut mesh.name),
+                    material: mesh.material,
+                    transform: mesh.transform,
+                    copy_of: of,
+                    ..default()
+                };
+            }
+        }
+    }
 }
 
 fn light_sample(s: Sample) -> render::LightSample {
@@ -456,6 +521,34 @@ mod tests {
             [u64::MAX - 1, u64::MAX, u64::MAX - 2]
         );
         assert!(convert(Scene::default(), vec![None]).is_err());
+    }
+
+    #[test]
+    fn objects_of_one_shape_keep_it_once_where_that_saves_much() {
+        let ball = |size: f32, detail: u32| {
+            let mesh = Sphere::new(size).mesh().uv(detail, detail);
+            crate::export::piece(&mesh).unwrap()
+        };
+        let scene = |detail| Scene {
+            pieces: vec![
+                ball(1., detail),
+                ball(2., detail),
+                Piece {
+                    place: Transform::from_xyz(3., 0., 0.),
+                    ..ball(1., detail)
+                },
+                ball(1., detail),
+            ],
+            ..Default::default()
+        };
+        let ids = vec![Some(5), Some(6), Some(7), Some(8)];
+        let all = convert(scene(200), ids.clone()).unwrap().meshes;
+        let copies = all.iter().map(|m| (m.id, m.copy_of)).collect::<Vec<_>>();
+        assert_eq!(copies, [(5, None), (6, None), (7, Some(5)), (8, Some(5))]);
+        assert!(all[2].positions.is_empty() && !all[1].positions.is_empty());
+        assert_eq!(all[2].transform.translation.x, 3.);
+        let few = convert(scene(20), ids).unwrap().meshes;
+        assert!(few.iter().all(|m| m.copy_of.is_none()));
     }
 
     #[test]

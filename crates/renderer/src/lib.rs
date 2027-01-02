@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 use glam::{Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 pub use color::{ColorSpace, DisplayLut};
 use pentimento_color as color;
@@ -40,6 +42,7 @@ mod environment;
 mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod materialx;
+mod shape;
 #[cfg(not(target_arch = "wasm32"))]
 pub use materialx::{GeometryProperty, MaterialImage, MaterialX, MaterialXLight};
 mod shot;
@@ -122,12 +125,13 @@ struct Geometry {
     fog: bool,
     /// How dense it is, with the corners of the mesh before it is placed.
     #[cfg(not(target_arch = "wasm32"))]
-    density: Option<(std::sync::Arc<Density>, [Vec3; 2])>,
-    surface: painting::RayMesh,
-    normals: Vec<Vec3>,
+    density: Option<Grains>,
+    surface: shape::Surface,
+    /// As they are in the mesh of the surface.
+    normals: Arc<Vec<Vec3>>,
     /// For each of the later places of the surface.
     later_normals: Vec<Vec<Vec3>>,
-    colors: Vec<[f32; 4]>,
+    colors: Arc<Vec<[f32; 4]>>,
     material: usize,
 }
 
@@ -206,6 +210,61 @@ fn placed(
     (positions, sums.into_iter().map(turned).collect())
 }
 
+/// How dense smoke is in the box between two corners.
+#[cfg(not(target_arch = "wasm32"))]
+type Grains = (Arc<Density>, [Vec3; 2]);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn grains(mesh: &mut Mesh) -> Option<Grains> {
+    let density = mesh.density.take()?;
+    let points = mesh.positions.iter().map(|p| Vec3::from(*p));
+    let start = [Vec3::INFINITY, Vec3::NEG_INFINITY];
+    let grow = |[low, high]: [Vec3; 2], p| [low.min(p), high.max(p)];
+    Some((Arc::new(density), points.fold(start, grow)))
+}
+
+/// What the copies of a mesh share, where the mesh was made.
+#[derive(Clone)]
+struct Shared {
+    number: u32,
+    mesh: Arc<painting::RayMesh>,
+    normals: Arc<Vec<Vec3>>,
+    colors: Arc<Vec<[f32; 4]>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    density: Option<Grains>,
+}
+
+fn cannot_trace(name: &str, error: painting::SurfaceMeshError) -> String {
+    format!("Cannot trace {name}: {error:?}")
+}
+
+/// The shapes of meshes that others copy, by their IDs.
+fn shared_shapes(meshes: &mut [Mesh]) -> Result<HashMap<u64, Shared>, String> {
+    let wanted: HashSet<u64> = meshes.iter().filter_map(|m| m.copy_of).collect();
+    let mut shapes = HashMap::with_capacity(wanted.len());
+    for mesh in meshes.iter_mut().filter(|m| wanted.contains(&m.id)) {
+        let faces = mesh.indices.as_chunks::<3>().0.to_vec();
+        let (points, normals) = placed(
+            glam::Affine3A::IDENTITY,
+            &mesh.positions,
+            &mesh.normals,
+            &faces,
+        );
+        let made = painting::RayMesh::new(points, faces, std::mem::take(&mut mesh.uvs))
+            .map_err(|e| cannot_trace(&mesh.name, e))?;
+        let shared = Shared {
+            number: shapes.len() as u32,
+            mesh: Arc::new(made),
+            normals: Arc::new(normals),
+            colors: Arc::new(std::mem::take(&mut mesh.colors)),
+            #[cfg(not(target_arch = "wasm32"))]
+            density: grains(mesh),
+        };
+        shapes.insert(mesh.id, shared);
+    }
+    Ok(shapes)
+}
+
 struct Studio {
     #[cfg(not(target_arch = "wasm32"))]
     volumes: volume::Volumes,
@@ -247,8 +306,40 @@ impl Studio {
             return Err("The browser can't trace smoke and clouds yet.".into());
         }
         let mut objects = Vec::with_capacity(scene.meshes.len());
-        for piece in scene.meshes {
+        let mut meshes = scene.meshes;
+        let shapes = shared_shapes(&mut meshes)?;
+        #[allow(unused_mut)]
+        for mut piece in meshes {
+            #[cfg(not(target_arch = "wasm32"))]
+            let density = grains(&mut piece);
             let transform = piece.transform;
+            if let Some(shape) = shapes.get(&piece.copy_of.unwrap_or(piece.id)) {
+                let shape = shape.clone();
+                objects.push(Geometry {
+                    index: objects.len() as u32,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    id: piece.id,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    name: piece.name,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    materialx: None,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    world_from_local: transform,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    later_frames: Vec::new(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    seconds: 0.,
+                    fog: scene.materials[piece.material].fog.is_some(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    density: shape.density,
+                    surface: shape::Surface::shared(shape.mesh, shape.number, transform),
+                    normals: shape.normals,
+                    later_normals: Vec::new(),
+                    colors: shape.colors,
+                    material: piece.material,
+                });
+                continue;
+            }
             let faces = piece.indices.as_chunks::<3>().0.to_vec();
             let (positions, normals) = placed(transform, &piece.positions, &piece.normals, &faces);
             let mut later = Vec::with_capacity(piece.moves.len());
@@ -264,7 +355,7 @@ impl Studio {
                 later_normals.push(normals);
             }
             let surface = painting::RayMesh::moving(positions, later, faces, piece.uvs)
-                .map_err(|e| format!("Cannot trace {}: {e:?}", piece.name))?;
+                .map_err(|e| cannot_trace(&piece.name, e))?;
             objects.push(Geometry {
                 index: objects.len() as u32,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -281,16 +372,11 @@ impl Studio {
                 seconds: 0.,
                 fog: scene.materials[piece.material].fog.is_some(),
                 #[cfg(not(target_arch = "wasm32"))]
-                density: piece.density.map(|density| {
-                    let points = piece.positions.iter().map(|p| Vec3::from(*p));
-                    let start = [Vec3::INFINITY, Vec3::NEG_INFINITY];
-                    let grow = |[low, high]: [Vec3; 2], p| [low.min(p), high.max(p)];
-                    (std::sync::Arc::new(density), points.fold(start, grow))
-                }),
-                surface,
-                normals,
+                density,
+                surface: surface.into(),
+                normals: Arc::new(normals),
                 later_normals,
-                colors: piece.colors,
+                colors: Arc::new(piece.colors),
                 material: piece.material,
             });
         }
@@ -343,7 +429,7 @@ struct Connection {
 }
 
 impl Hit {
-    fn set_geometry(&mut self, [a, b, c]: [Vec3; 3], w: Vec3, dir: Vec3) {
+    fn set_geometry(&mut self, [a, b, c]: [Vec3; 3], w: Vec3, dir: Vec3, apart: Option<Vec3>) {
         let face = (b - a).cross(c - a).try_normalize().unwrap_or(self.normal);
         let facing = face.dot(dir);
         let normal = if facing > 0. { -face } else { face };
@@ -351,7 +437,11 @@ impl Hit {
         // Project the rounding error of the barycentric reconstruction onto
         // the face normal. A large translation parallel to a sheet must not
         // make rays jump across a nearby sheet. Keep a small floor at zero.
-        let scale = a.abs() * w.x + b.abs() * w.y + c.abs() * w.z;
+        let mut scale = a.abs() * w.x + b.abs() * w.y + c.abs() * w.z;
+        // Rays go to a shared shape and come back from there.
+        if let Some(way) = apart {
+            scale = 2. * (scale + way);
+        }
         let distance = (4. * f32::EPSILON * normal.abs().dot(scale)).max(1e-7);
         self.offset_normal = normal * distance;
     }

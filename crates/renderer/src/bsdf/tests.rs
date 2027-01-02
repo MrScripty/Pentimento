@@ -334,7 +334,7 @@ fn translated_thin_sheets_keep_the_next_interface_and_avoid_grazing_self_hits() 
         position: first.position,
         ..surface()
     };
-    hit.set_geometry(sheet, first.barycentric, Vec3::NEG_Z);
+    hit.set_geometry(sheet, first.barycentric, Vec3::NEG_Z, None);
 
     let grazing = Vec3::new(0., 1., 0.00001).normalize();
     let reflected = hit.continuation_origin(grazing).unwrap();
@@ -344,12 +344,13 @@ fn translated_thin_sheets_keep_the_next_interface_and_avoid_grazing_self_hits() 
     assert_eq!(ray(transmitted, Vec3::NEG_Z).unwrap().point.face, 1);
 
     // Reverse side and winding both leave the offset facing the incident ray.
-    hit.set_geometry(sheet, first.barycentric, Vec3::Z);
+    hit.set_geometry(sheet, first.barycentric, Vec3::Z, None);
     assert!(hit.offset_normal.z < 0.);
     hit.set_geometry(
         [sheet[1], sheet[0], sheet[2]],
         first.barycentric,
         Vec3::NEG_Z,
+        None,
     );
     assert!(hit.offset_normal.z > 0.);
 }
@@ -360,7 +361,7 @@ fn a_steep_normal_map_cannot_reflect_light_below_the_face() {
         normal: Vec3::new(0.8, 0., 0.6),
         ..surface()
     };
-    hit.set_geometry([Vec3::ZERO, Vec3::X, Vec3::Y], Vec3::X, Vec3::NEG_Z);
+    hit.set_geometry([Vec3::ZERO, Vec3::X, Vec3::Y], Vec3::X, Vec3::NEG_Z, None);
     let wrong_side = Vec3::new(0.8, 0., -0.6);
     assert!(wrong_side.dot(hit.normal) > 0.);
     assert!(!hit.reflects(wrong_side));

@@ -3,7 +3,7 @@ use super::images::{Kind, Pages, REC709, REPEATS, SRGB, half4};
 use super::*;
 use crate::{AlphaMode, Material, Texture};
 use painting::RayIndex;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 pub(super) const NONE: u32 = u32::MAX;
 /// Depth of the walk in the shader.
@@ -40,6 +40,8 @@ pub(super) struct Triangle {
 
 const SOLID: u32 = 1;
 const MOVING: u32 = 2;
+/// In place of the number of triangles: an object that shares its shape.
+const ENTER: u32 = 15;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -53,6 +55,9 @@ pub(super) struct Object {
     root_count: u32,
     graph: u32,
     motion: u32,
+    place: u32,
+    inner: u32,
+    inner_count: u32,
 }
 
 #[repr(C)]
@@ -74,8 +79,8 @@ pub(super) struct Look {
     maps_c: [u32; 4],
 }
 
-/// Chance to take the entry itself as bits of a number, the other choice, and the packed
-/// triangle.
+/// Chance to take the entry itself as bits of a number, the other choice, the packed
+/// triangle and its object.
 pub(super) type Emitter = [u32; 4];
 
 /// A box with what is in it: a node, or triangles if there is a count.
@@ -99,7 +104,23 @@ pub(super) struct Tree {
 impl Tree {
     pub fn pack(studio: &Studio) -> Result<Self, String> {
         let objects = &studio.objects;
-        let faces: usize = objects.iter().map(|o| o.surface.face_count()).sum();
+        // A shared shape ends shadows only if nothing shines through any of its copies.
+        let mut clear = HashSet::new();
+        let mut counted = HashSet::new();
+        let copies = objects
+            .iter()
+            .filter_map(|o| Some((o, o.surface.place()?.shape)));
+        for (object, shape) in copies.clone() {
+            if !ends_light(studio, object) {
+                clear.insert(shape);
+            }
+        }
+        let extra = objects.iter().filter(|o| match o.surface.place() {
+            Some(place) => counted.insert(place.shape),
+            None => true,
+        });
+        let faces: usize = extra.map(|o| o.surface.face_count()).sum();
+        let mut shapes = HashMap::new();
         let mut tree = Self {
             nodes: reserve(faces + objects.len() * PARTS + 1)?,
             triangles: reserve(faces + 1)?,
@@ -111,7 +132,7 @@ impl Tree {
         // Fog has no surface.
         let parts = (0..objects.len() as u32)
             .filter(|&i| !objects[i as usize].volume_only())
-            .map(|i| tree.object(i, studio));
+            .map(|i| tree.object(i, studio, &clear, &mut shapes));
         let parts = parts.collect();
         let root = tree.scene(parts)?;
         let nothing = tree.nothing();
@@ -225,18 +246,47 @@ impl Tree {
         parts[children[0] as usize]
     }
 
-    fn object(&mut self, index: u32, studio: &Studio) -> Child {
+    fn object(
+        &mut self,
+        index: u32,
+        studio: &Studio,
+        clear: &HashSet<u32>,
+        shapes: &mut HashMap<u32, (Child, Range<usize>)>,
+    ) -> Child {
         let object = &studio.objects[index as usize];
-        let material = &studio.materials[object.material];
-        let solid = match &object.materialx {
-            Some(graph) => graph.solid(),
-            None => is_solid(material, &object.colors, &studio.textures),
-        };
+        if let Some(place) = object.surface.place() {
+            let (root, span) = shapes.entry(place.shape).or_insert_with(|| {
+                let first = self.triangles.len();
+                let mesh = object.surface.mesh();
+                let kind = if clear.contains(&place.shape) {
+                    0
+                } else {
+                    SOLID
+                };
+                let root = self.mesh(&mut mesh.index().preorder(), mesh, index, kind);
+                (root, first..self.triangles.len())
+            });
+            self.spans[index as usize] = span.clone();
+            let packed = &mut self.objects[index as usize];
+            (packed.root, packed.root_count) = (index, ENTER);
+            (packed.inner, packed.inner_count) = (root.first, root.count);
+            packed.look = object.material as u32;
+            let (low, high) = object.surface.bounds();
+            return Child {
+                low,
+                high,
+                first: index,
+                count: ENTER,
+                // The way back takes a place of its own.
+                depth: root.depth + 2,
+            };
+        }
+        let solid = ends_light(studio, object);
         let moves = !object.surface.later().is_empty();
         let kind = if solid { SOLID } else { 0 } | if moves { MOVING } else { 0 };
         let first = self.triangles.len();
-        let tree: &RayIndex = object.surface.index();
-        let root = self.mesh(&mut tree.preorder(), &object.surface, index, kind);
+        let mesh = object.surface.mesh();
+        let root = self.mesh(&mut mesh.index().preorder(), mesh, index, kind);
         self.spans[index as usize] = first..self.triangles.len();
         let packed = &mut self.objects[index as usize];
         (packed.root, packed.root_count) = (root.first, root.count);
@@ -299,21 +349,21 @@ impl Tree {
             }
             found.try_reserve(span.len()).map_err(|e| e.to_string())?;
             for i in span.clone() {
-                let t = &self.triangles[i];
-                let [a, b, c] = [t.a, t.b, t.c].map(|p| Vec3::from(p).as_dvec3());
+                let corners = object.surface.face_positions(self.triangles[i].face);
+                let [a, b, c] = corners.map(|p| p.as_dvec3());
                 let area = 0.5 * (b - a).cross(c - a).length();
                 if area > 0. {
                     total += area;
-                    found.push((area, i as u32));
+                    found.push((area, i as u32, object.index));
                 }
             }
         }
         let share = found.len() as f64 / total;
-        let mut left: Vec<f64> = found.iter().map(|(area, _)| area * share).collect();
+        let mut left: Vec<f64> = found.iter().map(|(area, ..)| area * share).collect();
         let mut out: Vec<Emitter> = found
             .iter()
             .enumerate()
-            .map(|(i, (_, triangle))| [1f32.to_bits(), i as u32, *triangle, 0])
+            .map(|(i, (_, triangle, object))| [1f32.to_bits(), i as u32, *triangle, *object])
             .collect();
         let (mut small, mut large): (Vec<usize>, Vec<usize>) =
             (0..left.len()).partition(|&i| left[i] < 1.);
@@ -361,6 +411,16 @@ fn node(a: Child, b: Child) -> Node {
     }
 }
 
+fn ends_light(studio: &Studio, object: &crate::Geometry) -> bool {
+    match &object.materialx {
+        Some(graph) => graph.solid(),
+        None => {
+            let material = &studio.materials[object.material];
+            is_solid(material, &object.colors, &studio.textures)
+        }
+    }
+}
+
 /// Whether nothing shines through, so that a shadow ray can end there.
 fn is_solid(material: &Material, colors: &[[f32; 4]], textures: &[Texture]) -> bool {
     let whole = |i: Option<usize>| {
@@ -403,6 +463,21 @@ fn pack_normal(n: Vec3) -> u32 {
 /// way back.
 const GRAPH_WORDS: usize = 26;
 
+/// The place of a shared shape in the world, and the way back.
+const PLACE_WORDS: usize = 24;
+
+fn graph_words(out: &mut Vec<u32>, object: &crate::Geometry, graph: Option<u32>) -> u32 {
+    let Some(number) = graph else {
+        return NONE;
+    };
+    let at = out.len() as u32;
+    let world = object.world_from_local;
+    let frames = [world, world.inverse()].map(|m| m.to_cols_array());
+    out.extend([number, object.seconds.to_bits()]);
+    out.extend(frames.as_flattened().iter().map(|v| v.to_bits()));
+    at
+}
+
 /// Corners, normals, coordinates and colors of all vertices in one array, and the number of
 /// the graph of each object that has one. The data of the fog is last.
 pub(super) fn attributes(
@@ -411,25 +486,47 @@ pub(super) fn attributes(
     graphs: &[Option<u32>],
     fog: &[u32],
 ) -> Result<Vec<u32>, String> {
+    let mut counted = HashSet::new();
     let words = studio.objects.iter().map(|o| {
+        let graph = o.materialx.as_ref().map_or(0, |_| GRAPH_WORDS);
+        if let Some(place) = o.surface.place()
+            && !counted.insert(place.shape)
+        {
+            return graph + PLACE_WORDS;
+        }
+        let place = o.surface.place().map_or(0, |_| PLACE_WORDS);
         let vertices = o.normals.len();
         let uvs = usize::from(o.surface.face_uvs(0).is_some());
-        let graph = o.materialx.as_ref().map_or(0, |_| GRAPH_WORDS);
         let steps = o.surface.later().len();
         let motion = if steps == 0 {
             0
         } else {
             2 + 12 * (steps + 1) + 4 * steps * vertices
         };
-        3 * o.surface.face_count() + vertices * (1 + 2 * uvs) + 4 * o.colors.len() + graph + motion
+        let shape = 3 * o.surface.face_count() + vertices * (1 + 2 * uvs) + 4 * o.colors.len();
+        shape + graph + motion + place
     });
     let words = words.sum::<usize>() + fog.len();
     if words >= NONE as usize {
         return Err("The scene has too many vertices for the GPU".into());
     }
     let mut out = reserve(words)?;
+    let mut shapes = HashMap::<u32, [u32; 4]>::new();
     for ((from, to), graph) in studio.objects.iter().zip(objects).zip(graphs) {
-        let surface = &from.surface;
+        let surface = from.surface.mesh();
+        to.place = NONE;
+        if let Some(place) = from.surface.place() {
+            to.place = out.len() as u32;
+            let frames = [place.world_from_shape, place.shape_from_world];
+            let frames = frames.map(|m| m.to_cols_array());
+            out.extend(frames.as_flattened().iter().map(|v| v.to_bits()));
+        }
+        let known = from.surface.place().and_then(|p| shapes.get(&p.shape));
+        if let Some(&[corners, normals, uvs, colors]) = known {
+            (to.corners, to.normals, to.uvs, to.colors) = (corners, normals, uvs, colors);
+            (to.graph, to.motion) = (graph_words(&mut out, from, *graph), NONE);
+            continue;
+        }
         to.corners = out.len() as u32;
         for face in 0..surface.face_count() as u32 {
             out.extend(surface.render_corners(face));
@@ -446,14 +543,10 @@ pub(super) fn attributes(
             to.colors = out.len() as u32;
             out.extend(from.colors.iter().flatten().map(|v| v.to_bits()));
         }
-        to.graph = NONE;
-        if let Some(number) = graph {
-            to.graph = out.len() as u32;
-            let world = from.world_from_local;
-            let frames = [world, world.inverse()].map(|m| m.to_cols_array());
-            out.extend([*number, from.seconds.to_bits()]);
-            out.extend(frames.as_flattened().iter().map(|v| v.to_bits()));
+        if let Some(place) = from.surface.place() {
+            shapes.insert(place.shape, [to.corners, to.normals, to.uvs, to.colors]);
         }
+        to.graph = graph_words(&mut out, from, *graph);
         to.motion = NONE;
         if !surface.later().is_empty() {
             to.motion = out.len() as u32;

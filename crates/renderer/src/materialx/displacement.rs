@@ -8,8 +8,8 @@ use painting::{RayIndex, RayMesh};
 use std::collections::BTreeMap;
 
 struct MeshState {
-    surface: RayMesh,
-    normals: Vec<Vec3>,
+    surface: crate::shape::Surface,
+    normals: std::sync::Arc<Vec<Vec3>>,
 }
 
 #[derive(Default)]
@@ -203,7 +203,8 @@ impl Displacement {
         // Rotate the supplied shading normals with the change in the
         // area-weighted geometric normal. This preserves authored smoothing,
         // hard edges and the input's winding convention on mirrored meshes.
-        let mut normals = object.normals.clone();
+        let turned = object.normals.iter().map(|n| object.surface.turned(*n));
+        let mut normals: Vec<_> = turned.collect();
         for (i, n) in normals.iter_mut().enumerate() {
             if let (Some(a), Some(b)) = (before[i].try_normalize(), after[i].try_normalize()) {
                 *n = (Quat::from_rotation_arc(a.as_vec3(), b.as_vec3()) * *n).normalize_or_zero();
@@ -211,6 +212,9 @@ impl Displacement {
         }
         let surface = RayMesh::new(positions, triangles, uvs)
             .map_err(|e| format!("invalid displaced mesh: {e:?}"))?;
-        Ok(MeshState { surface, normals })
+        Ok(MeshState {
+            surface: surface.into(),
+            normals: normals.into(),
+        })
     }
 }

@@ -32,6 +32,18 @@ Shapes that are open where the light enters, such as a single sheet, keep the ol
 
 **Costs** The reef, which is full of such materials, traces at 2.07 in place of 2.56 million paths a second.
 
+## Shared shapes
+
+Objects with the same shape keep it in memory once, in the renderer and on the card. The editor finds them by their contents, so duplicates count too. It shares where that saves 50,000 faces or more. Below that, separate shapes are faster, because their boxes can be sorted together.
+
+| 4,000 trees of 250,020 faces, a billion in all | |
+| --- | --- |
+| Memory of the card | 382 MB |
+| Loading | 0.5 s |
+| 1600 × 900 with four bounces | 2.3 million paths a second |
+
+**Limits** A shape that moves or bends during a picture is not shared, nor is smoke in the editor. The editor still copies every object before it finds the same ones, so that step needs memory for all.
+
 ## Checks
 
 | Claim | Check | Result |
@@ -44,4 +56,6 @@ Shapes that are open where the light enters, such as a single sheet, keep the ol
 | White wax keeps all light, whether it goes 4 mm or 20 m | [Skin tests](../../../../crates/renderer/tests/skin.rs) | Within 2% |
 | A thick body has its color | The same tests | Within 0.02 |
 | Both devices show the same wax | The same tests | Within 0.01 |
+| Copies look like separate meshes: mirrored, stretched, glowing, glass, cut out, waxy and smoky | [Copy tests](../../../../crates/renderer/tests/copies.rs), on both devices | Passes |
+| Sharing costs other scenes nothing | The reef, three turns each | 2.12 and 2.13 million paths a second |
 | Scenes at rest keep their pictures and their speed | The reef, 1600 × 1000, three turns each | 2.49 and 2.52 million paths a second |

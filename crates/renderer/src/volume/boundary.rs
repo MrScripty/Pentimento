@@ -14,7 +14,7 @@ pub(super) struct Boundary {
 }
 
 impl Boundary {
-    pub fn new(mesh: &painting::RayMesh, medium: Medium) -> Result<Self, String> {
+    pub fn new(mesh: &crate::shape::Surface, medium: Medium) -> Result<Self, String> {
         // Weld exact positions, including duplicate vertices at material UV
         // seams. Opposite directed uses of every edge are required.
         let mut indices = BTreeMap::new();

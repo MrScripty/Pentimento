@@ -24,9 +24,10 @@ pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) ->
             vec![[0, 1, 2]],
             vec![[0., 0.], [1., 0.], [0., 1.]],
         )
-        .unwrap(),
-        normals: vec![Vec3::Z; 3],
-        colors: vec![],
+        .unwrap()
+        .into(),
+        normals: vec![Vec3::Z; 3].into(),
+        colors: Default::default(),
     };
     let point = SurfacePoint {
         face: 0,

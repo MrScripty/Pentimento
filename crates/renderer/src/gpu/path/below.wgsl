@@ -58,7 +58,7 @@ fn walk_below(hit: Hit, out: ptr<function, Entry>) -> bool {
         if next.triangle != NONE && next.distance <= way {
             let through = exp(rest * next.distance);
             keep *= through * (sum / dot(keep, through));
-            let tri = triangle_at(next.triangle);
+            let tri = triangle_at(next.triangle, hit.object);
             let across = cross(tri.b - tri.a, tri.c - tri.a);
             let area = length(across);
             if area == 0.0 { return true; }
@@ -126,7 +126,7 @@ fn entry_of(hit: Hit) -> Entry {
         if ray.limit <= 0.0 { break; }
     }
     if chosen.triangle == NONE { return out; }
-    let tri = triangle_at(chosen.triangle);
+    let tri = triangle_at(chosen.triangle, hit.object);
     let across = cross(tri.b - tri.a, tri.c - tri.a);
     let area = length(across);
     if area == 0.0 { return out; }

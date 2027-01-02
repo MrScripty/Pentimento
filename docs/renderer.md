@@ -58,6 +58,10 @@ Saved cameras default to incremental denoising. The native `--denoise` filter ta
 
 ## Motion
 
+`Mesh::copy_of` names another mesh whose shape this one has too, at its own place and
+with its own material. The shape takes memory once however many copies there are. A copy
+brings no arrays of its own, and neither it nor the mesh it copies can have `moves`.
+
 A `Mesh` can hold later shapes in `moves`, each with a transform, positions and
 normals. They are spread evenly over the time that the shutter is open, and the last
 one is where the mesh is when it closes. Between two of them everything moves in

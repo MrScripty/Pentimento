@@ -1,7 +1,7 @@
 //! Owned, scene-linear Rec.709 inputs. Distances are in metres.
 use glam::{Affine2, Affine3A, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 mod area;
 pub mod table;
 
@@ -32,6 +32,10 @@ pub struct Mesh {
     /// at rest.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<Move>,
+    /// The ID of another mesh whose vertices, faces and density this one has too. It brings
+    /// none of its own. However many copies there are, the shape takes memory once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<u64>,
     /// How dense the fog of its material is from place to place. Even without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density: Option<Density>,
@@ -391,6 +395,49 @@ pub(crate) fn validate_materials(
     Ok(())
 }
 
+impl Mesh {
+    /// The corners of the box around its vertices, and around its texture coordinates.
+    fn corners(&self) -> (Vec<[f32; 3]>, Vec<[f32; 2]>) {
+        fn of<const N: usize>(all: &[[f32; N]]) -> Vec<[f32; N]> {
+            let Some(&first) = all.first() else {
+                return Vec::new();
+            };
+            let (mut low, mut high) = (first, first);
+            for value in all {
+                for i in 0..N {
+                    low[i] = low[i].min(value[i]);
+                    high[i] = high[i].max(value[i]);
+                }
+            }
+            let corner = |bits: usize| {
+                std::array::from_fn(|i| if bits >> i & 1 == 0 { low[i] } else { high[i] })
+            };
+            (0..1 << N).map(corner).collect()
+        }
+        (of(&self.positions), of(&self.uvs))
+    }
+
+    /// The mesh that this is a copy of, if that is possible.
+    fn copies<'a>(&self, of: Option<&'a Mesh>) -> Result<&'a Mesh, String> {
+        let id = self.id;
+        let of = of.ok_or_else(|| format!("Mesh {id} copies a mesh that isn't there"))?;
+        let own = self.positions.len()
+            + self.normals.len()
+            + self.uvs.len()
+            + self.colors.len()
+            + self.indices.len();
+        if own > 0 || self.density.is_some() {
+            return Err(format!(
+                "Mesh {id} is a copy and can't have a shape of its own"
+            ));
+        }
+        if !self.moves.is_empty() || !of.moves.is_empty() {
+            return Err(format!("Mesh {id} is a copy and can't move in a picture"));
+        }
+        Ok(of)
+    }
+}
+
 impl Scene {
     /// Check geometry, attributes, transforms, texture storage and references before tracing.
     pub fn validate(&self) -> Result<(), String> {
@@ -425,29 +472,44 @@ impl Scene {
             return Err("Too many meshes for the scene index".into());
         }
         let mut ids = HashSet::new();
+        let sources = self.meshes.iter().filter(|m| m.copy_of.is_none());
+        let sources: HashMap<u64, &Mesh> = sources.map(|m| (m.id, m)).collect();
+        // Places and coordinates are between these corners, for copies to check only those.
+        let mut boxes = HashMap::new();
         for mesh in &self.meshes {
             let id = mesh.id;
+            let shape = match mesh.copy_of {
+                Some(of) => mesh.copies(sources.get(&of).copied())?,
+                None => mesh,
+            };
             if !ids.insert(id) {
                 return Err(format!("Duplicate mesh ID {id}"));
             }
             if mesh.material >= self.materials.len() {
                 return Err(format!("Missing material on mesh {id}"));
             }
-            let n = mesh.positions.len();
+            let n = shape.positions.len();
             if n >= u32::MAX as usize
-                || mesh.indices.is_empty()
-                || !mesh.indices.len().is_multiple_of(3)
-                || mesh.indices.len() / 3 >= u32::MAX as usize
+                || shape.indices.is_empty()
+                || !shape.indices.len().is_multiple_of(3)
+                || shape.indices.len() / 3 >= u32::MAX as usize
                 || mesh.indices.iter().any(|&v| v as usize >= n)
             {
                 return Err(format!("Invalid triangle indices on mesh {id}"));
             }
-            if [mesh.normals.len(), mesh.uvs.len(), mesh.colors.len()]
+            if [shape.normals.len(), shape.uvs.len(), shape.colors.len()]
                 .into_iter()
                 .any(|len| len != 0 && len != n)
             {
                 return Err(format!("Attribute lengths differ on mesh {id}"));
             }
+            let (positions, uvs) = match mesh.copy_of {
+                Some(of) => {
+                    let (positions, uvs) = boxes.entry(of).or_insert_with(|| shape.corners());
+                    (&positions[..], &uvs[..])
+                }
+                None => (&shape.positions[..], &shape.uvs[..]),
+            };
             if let Some(density) = &mesh.density {
                 let told = |e| format!("The density of mesh {id} {e}");
                 density.validate().map_err(told)?;
@@ -470,11 +532,10 @@ impl Scene {
                 || !det.is_finite()
                 || det == 0.
                 || !mesh.transform.inverse().is_finite()
-                || !mesh
-                    .positions
+                || !positions
                     .iter()
                     .all(|&p| mesh.transform.transform_point3(Vec3::from(p)).is_finite())
-                || !mesh.uvs.iter().all(|&uv| {
+                || !uvs.iter().all(|&uv| {
                     self.materials[mesh.material]
                         .uv_transform
                         .transform_point2(Vec2::from(uv))

@@ -253,7 +253,8 @@ fn fog_from_glow(point: vec3f, g: f32) -> vec3f {
     if view.emitter_count > 1048576u { index = draw().x % view.emitter_count; }
     if pick.y >= bitcast<f32>(emitters[index].x) { index = emitters[index].y; }
     let triangle = emitters[index].z;
-    let tri = triangle_at(triangle);
+    let object = emitters[index].w;
+    let tri = triangle_at(triangle, object);
     let u = random_pair();
     let r = sqrt(u.x);
     let w = vec3f(1.0 - r, r * (1.0 - u.y), r * u.y);
@@ -262,7 +263,7 @@ fn fog_from_glow(point: vec3f, g: f32) -> vec3f {
     let square = dot(delta, delta);
     if square == 0.0 { return vec3f(0.0); }
     let way = delta / sqrt(square);
-    let source = surface(Contact(place, triangle, w, 0.0), way);
+    let source = surface(Contact(place, triangle, w, 0.0, object), way);
     if all(source.emission == vec3f(0.0)) || source.opacity <= 0.0 || source.light_cosine <= 0.0 { return vec3f(0.0); }
     let chance = square / (view.emitter_area * source.light_cosine);
     let segment = delta + source.offset;

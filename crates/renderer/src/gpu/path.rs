@@ -273,6 +273,8 @@ struct Solid {
     extras: Extras,
     /// Whether any object moves while the shutter is open.
     moves: bool,
+    /// Whether objects share shapes.
+    copies: bool,
     /// Where the attributes tell about fog.
     fog: u32,
     nodes: Buffer,
@@ -333,6 +335,7 @@ impl Solid {
         Ok(Self {
             extras,
             moves: studio.moves(),
+            copies: studio.objects.iter().any(|o| o.surface.place().is_some()),
             fog,
             nodes,
             triangles,
@@ -442,6 +445,7 @@ fn compile(gpu: &Gpu, source: &str, entry: &str, way: Way) -> Result<ComputePipe
                     constants: &[
                         ("HALTON", f64::from(way.halton)),
                         ("MOTION", f64::from(way.motion)),
+                        ("COPIES", f64::from(way.copies)),
                     ],
                     ..Default::default()
                 },
@@ -503,6 +507,8 @@ struct Way {
     halton: bool,
     /// Something moves while the shutter is open.
     motion: bool,
+    /// Objects share shapes.
+    copies: bool,
 }
 
 type Variant = (Way, ComputePipeline);
@@ -746,6 +752,7 @@ impl Tracer {
             record: recorder.is_some(),
             halton: job.view.sampler == crate::Sampler::Halton,
             motion: camera.end.is_some() || solid.moves,
+            copies: solid.copies,
         })?;
         let pages: Vec<_> = lit.pages.iter().chain(&solid.constants).collect();
         let textures = group(&gpu, &pipeline, 1, &pages)?;
@@ -1015,7 +1022,7 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {{
     var w: vec3f;
     {}
     let tri = triangles[id.x];
-    var p = site_of(id.x, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
+    var p = site_of(id.x, tri.object, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
     p.view = p.normal;
     let place = id.y * {}u + id.x;
     // Nothing here may be left out of the layout.
