@@ -2,6 +2,7 @@
 use super::*;
 use exr::prelude::f16;
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 mod grain;
 #[cfg(not(target_arch = "wasm32"))]
@@ -16,6 +17,21 @@ pub struct Crop {
     pub frame: [u32; 2],
     /// Left and top edge of the picture in the frame.
     pub at: [u32; 2],
+}
+
+/// Where the camera is when the shutter closes. It goes straight there and turns at the
+/// same time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stance {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    /// Vertical field of view in degrees. That of the settings if absent.
+    #[serde(default)]
+    pub vertical_fov: Option<f32>,
+    /// That of the view if absent, or the new distance of the target.
+    #[serde(default)]
+    pub focus: Option<f32>,
 }
 
 /// Display and lens settings. An absent aperture selects a pinhole.
@@ -33,7 +49,22 @@ pub struct View {
     pub focus: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crop: Option<Crop>,
+    /// Movement of the camera while the shutter is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<Stance>,
 }
+
+/// Where the camera stands, and the lens that it has there.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Stand {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub scale: f32,
+    pub aperture: f32,
+    pub focus: f32,
+}
+
+#[derive(Clone)]
 struct Lens {
     crop: Crop,
     sampler: Sampler,
@@ -44,10 +75,37 @@ struct Lens {
     scale: f32,
     aperture: f32,
     focus: f32,
+    /// The first and the last place of a camera that moves.
+    way: Option<[Stand; 2]>,
+}
+
+impl Stand {
+    fn lerp(self, end: Self, part: f32) -> Self {
+        let of = |a: f32, b: f32| a + (b - a) * part;
+        Self {
+            eye: self.eye + (end.eye - self.eye) * part,
+            target: self.target + (end.target - self.target) * part,
+            scale: of(self.scale, end.scale),
+            aperture: of(self.aperture, end.aperture),
+            focus: of(self.focus, end.focus),
+        }
+    }
+
+    /// Forward, right and up.
+    fn axes(&self) -> Result<[Vec3; 3], &'static str> {
+        let aim = self.target - self.eye;
+        let forward = aim.try_normalize().ok_or("Invalid camera direction")?;
+        let right = forward
+            .cross(Vec3::Y)
+            .try_normalize()
+            .ok_or("Camera direction parallel to up")?;
+        Ok([forward, right, right.cross(forward)])
+    }
 }
 
 impl Lens {
-    fn path(&self, settings: &RenderSettings, i: usize, n: u32) -> LightPath {
+    /// `moving` tells whether anything in the scene moves.
+    fn path(&self, settings: &RenderSettings, i: usize, n: u32, moving: bool) -> LightPath {
         let width = settings.width as usize;
         let Crop { frame, at } = self.crop;
         let x = i % width + at[0] as usize;
@@ -58,31 +116,64 @@ impl Lens {
         );
         let i = y * frame[0] as usize + x;
         let mut random = Random::camera(i, settings.seed, n, self.sampler);
-        let (origin, dir) = self.ray(pixel, &mut random);
-        LightPath::new(origin, dir, random)
+        let place = pixel + random.pair();
+        // Pictures at rest need no number for the time.
+        let moment = if moving || self.way.is_some() {
+            random.next()
+        } else {
+            0.
+        };
+        let (origin, dir) = self.at(moment).ray(place, &mut random);
+        LightPath {
+            moment,
+            ..LightPath::new(origin, dir, random)
+        }
     }
 
     fn new(s: &RenderSettings, view: Option<&View>) -> Result<Self, String> {
         let eye = Vec3::from_array(s.eye);
-        let aim = Vec3::from_array(s.target) - eye;
-        let forward = aim.try_normalize().ok_or("Invalid camera direction")?;
-        let right = forward
-            .cross(Vec3::Y)
-            .try_normalize()
-            .ok_or("Camera direction parallel to up")?;
-        let up = right.cross(forward);
-        let tangent = (0.5 * s.vertical_fov.to_radians()).tan();
+        let target = Vec3::from_array(s.target);
         let crop = view.and_then(|v| v.crop).unwrap_or(Crop {
             frame: [s.width, s.height],
             at: [0; 2],
         });
-        let scale = 2. * tangent / crop.frame[1] as f32;
-        // 24 mm sensor height. The aperture radius is half the focal length
-        // divided by the f-number. Rays converge on a plane, not a sphere.
-        let aperture = view
-            .and_then(|v| v.aperture)
-            .map_or(0., |v| 0.006 / (tangent * v));
-        let focus = view.and_then(|v| v.focus).unwrap_or_else(|| aim.length());
+        let stand = |eye: Vec3, target: Vec3, fov: f32, focus: Option<f32>| {
+            let tangent = (0.5 * fov.to_radians()).tan();
+            Stand {
+                eye,
+                target,
+                scale: 2. * tangent / crop.frame[1] as f32,
+                // 24 mm sensor height. The aperture radius is half the focal length
+                // divided by the f-number. Rays converge on a plane, not a sphere.
+                aperture: view
+                    .and_then(|v| v.aperture)
+                    .map_or(0., |v| 0.006 / (tangent * v)),
+                focus: focus
+                    .or(view.and_then(|v| v.focus))
+                    .unwrap_or_else(|| (target - eye).length()),
+            }
+        };
+        let start = stand(eye, target, s.vertical_fov, None);
+        let [forward, right, up] = start.axes()?;
+        let way = match view.and_then(|v| v.end) {
+            Some(end) => {
+                let fov = end.vertical_fov.unwrap_or(s.vertical_fov);
+                let last = stand(end.eye.into(), end.target.into(), fov, end.focus);
+                let fits = (1.0..179.0).contains(&fov) && last.focus > 0.;
+                let steps = (0..=16).map(|i| start.lerp(last, i as f32 / 16.));
+                if !fits || !steps.into_iter().all(|stand| stand.axes().is_ok()) {
+                    return Err("Invalid movement of the camera".into());
+                }
+                Some([start, last])
+            }
+            None => None,
+        };
+        let Stand {
+            scale,
+            aperture,
+            focus,
+            ..
+        } = start;
         Ok(Self {
             crop,
             sampler: view.map_or(Sampler::Independent, |v| v.sampler),
@@ -93,11 +184,34 @@ impl Lens {
             scale,
             aperture,
             focus,
+            way,
         })
     }
 
-    fn ray(&self, pixel: Vec2, random: &mut Random) -> (Vec3, Vec3) {
-        let p = (pixel + random.pair()) * self.scale;
+    /// The same at a moment while the shutter is open, standing still.
+    fn at(&self, moment: f32) -> Cow<'_, Self> {
+        let Some([start, end]) = self.way else {
+            return Cow::Borrowed(self);
+        };
+        let now = start.lerp(end, moment);
+        // `new` looked at the way, so this is only to be sure.
+        let [forward, right, up] = now.axes().unwrap_or([self.forward, self.right, self.up]);
+        Cow::Owned(Self {
+            eye: now.eye,
+            forward,
+            right,
+            up,
+            scale: now.scale,
+            aperture: now.aperture,
+            focus: now.focus,
+            way: None,
+            ..*self
+        })
+    }
+
+    /// Through a place on the picture, in pixels from its middle.
+    fn ray(&self, place: Vec2, random: &mut Random) -> (Vec3, Vec3) {
+        let p = place * self.scale;
         let toward = self.forward + self.right * p.x - self.up * p.y;
         if self.aperture == 0. {
             return (self.eye, toward.normalize());
@@ -305,6 +419,7 @@ impl Film {
         let remainder = (budget % samples) as u32;
         let matrix = studio.working_space.transform_to(self.space);
         let end = (self.first + complete + usize::from(remainder != 0)).min(self.pixels.len());
+        let moving = studio.moves();
         let trace = |offset: usize, output: &mut Vec4, mut guide: Option<&mut grain::Guide>| {
             let i = self.first + offset;
             let start = if offset == 0 { self.partial } else { 0 };
@@ -314,10 +429,10 @@ impl Film {
                 s.samples
             };
             for n in start..stop {
-                let mut path = self.lens.path(s, i, n);
+                let mut path = self.lens.path(s, i, n, moving);
                 let mut surface = None;
                 loop {
-                    let hit = studio.visible(path.origin, path.dir, &mut path.random);
+                    let hit = studio.visible(path.origin, path.dir, path.moment, &mut path.random);
                     if path.depth == 0 && guide.is_some() {
                         surface = hit.as_ref().and_then(|h| grain::Surface::of(h, -path.dir));
                     }

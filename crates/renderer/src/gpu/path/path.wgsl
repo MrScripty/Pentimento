@@ -54,6 +54,14 @@ struct View {
     patience: f32,
     // And has at least this many.
     least: f32,
+    // The camera is elsewhere when the shutter closes.
+    travels: u32,
+    end_eye: vec3f,
+    end_scale: f32,
+    target_place: vec3f,
+    end_aperture: f32,
+    end_target: vec3f,
+    end_focus: f32,
 }
 
 struct Canvas {
@@ -190,7 +198,7 @@ fn arriving(link: Link) -> vec3f {
     for (var i = 0u; i < 1024u; i++) {
         let contact = intersect(ray, 0u, 0u, true);
         if contact.triangle == NONE { return amount; }
-        if triangles[contact.triangle].solid != 0u { return vec3f(0.0); }
+        if (triangles[contact.triangle].kind & SOLID) != 0u { return vec3f(0.0); }
         let hit = surface(contact, link.direction);
         if link.through_glass {
             let tint = select(vec3f(1.0), tint_of(hit), hit.entering);
@@ -210,7 +218,7 @@ fn arriving(link: Link) -> vec3f {
 }
 
 fn reflects(hit: Hit, direction: vec3f) -> bool {
-    return dot(direction, hit.normal) > 0.0 && dot(direction, hit.offset) > 0.0;
+    return is_hair(hit) || dot(direction, hit.normal) > 0.0 && dot(direction, hit.offset) > 0.0;
 }
 
 // Turn a direction by the shortest arc that takes one unit vector to another.
@@ -237,7 +245,7 @@ fn lamp_link(hit: Hit, entry: Entry, outward: vec3f, index: u32, way: u32) -> Li
     let extended = is_extended(lamp);
     var origin = hit.position + hit.offset;
     var normal = hit.normal;
-    if way == FROM_SHINE && !extended { return out; }
+    if way == FROM_SHINE && !extended || way != FROM_LAMP && is_hair(hit) { return out; }
     if way == FROM_SHEET {
         if hit.sheet <= 0.0 { return out; }
         origin = hit.position - hit.offset;
@@ -258,11 +266,13 @@ fn lamp_link(hit: Hit, entry: Entry, outward: vec3f, index: u32, way: u32) -> Li
     }
     if !light.found { return out; }
     let incoming = light.direction;
-    let cosine = dot(normal, incoming);
+    let cosine = select(dot(normal, incoming), 1.0, is_hair(hit));
     if cosine <= 0.0 { return out; }
     var response: vec3f;
     var body = vec3f(0.0);
-    if way == FROM_SHEET {
+    if is_hair(hit) {
+        response = hair_response(hit, outward, incoming).xyz;
+    } else if way == FROM_SHEET {
         if dot(incoming, hit.offset) >= 0.0 { return out; }
         response = matte(hit, outward, incoming, true);
     } else if way == FROM_BELOW {
@@ -304,6 +314,7 @@ struct Response {
 }
 
 fn response_to(hit: Hit, outward: vec3f, incoming: vec3f, continues: bool) -> Response {
+    if is_hair(hit) { return Response(hair_response(hit, outward, incoming).xyz, vec3f(0.0)); }
     let share = select(0.0, hit.below, continues);
     let body = matte(hit, outward, incoming, false) * (1.0 - share);
     return Response(body + shine(hit, outward, incoming, 0.0), body);
@@ -320,7 +331,8 @@ fn emitter_link(hit: Hit, outward: vec3f, continues: bool) -> Link {
     }
     if pick.y >= bitcast<f32>(emitters[index].x) { index = emitters[index].y; }
     let triangle = emitters[index].z;
-    let tri = triangles[triangle];
+    let object = emitters[index].w;
+    let tri = triangle_at(triangle, object);
     let u = random_pair();
     let r = sqrt(u.x);
     let w = vec3f(1.0 - r, r * (1.0 - u.y), r * u.y);
@@ -331,7 +343,7 @@ fn emitter_link(hit: Hit, outward: vec3f, continues: bool) -> Link {
     if square == 0.0 { return out; }
     let direction = delta / sqrt(square);
     if !reflects(hit, direction) { return out; }
-    let source = surface(Contact(place, triangle, w, 0.0), direction);
+    let source = surface(Contact(place, triangle, w, 0.0, object), direction);
     if all(source.emission == vec3f(0.0)) || source.opacity <= 0.0 || source.light_cosine <= 0.0 { return out; }
     let density = square / (view.emitter_area * source.light_cosine);
     // End on the near side of what glows.
@@ -340,7 +352,7 @@ fn emitter_link(hit: Hit, outward: vec3f, continues: bool) -> Link {
     if size == 0.0 || density <= 0.0 { return out; }
     var other = 0.0;
     if continues { other = reflection_density(hit, outward, direction); }
-    let scale = dot(hit.normal, direction) * hit.occlusion * source.opacity * power_share(density, other) / density;
+    let scale = facing(hit, direction) * hit.occlusion * source.opacity * power_share(density, other) / density;
     let response = response_to(hit, outward, direction, continues);
     out.value = response.all * source.emission * scale;
     out.matte = response.matte * source.emission * scale;
@@ -371,7 +383,7 @@ fn sky_link(hit: Hit, outward: vec3f, continues: bool, reflected: bool) -> Link 
         direction = pick.xyz;
         if !reflects(hit, direction) { return out; }
         let response = response_to(hit, outward, direction, continues);
-        let scale = dot(hit.normal, direction)
+        let scale = facing(hit, direction)
             * power_share(pick.w, reflection_density(hit, outward, direction)) / pick.w;
         weight = response.all * scale;
         body = response.matte * scale;
@@ -462,9 +474,16 @@ const LOBES = 4u;
 const DIFFUSE = 0u;
 const SPECULAR = 1u;
 const TRANSMITTED = 2u;
+const IN_FOG = 3u;
+
+// How often the path turned in fog. Only surfaces count for the limit of bounces.
+var<private> scatterings: u32;
 
 fn record_seen(source: u32, value: vec3f) {
-    record(select(FIRST_LOBES + source * 2u * LOBES + LOBES + first_lobe, 1u + source, depth == 0u), value);
+    var place = FIRST_LOBES + source * 2u * LOBES + first_lobe;
+    // Light that the first place in the fog receives is direct.
+    if depth != 1u || first_lobe != IN_FOG { place += LOBES; }
+    record(select(place, 1u + source, depth == 0u), value);
 }
 
 fn record_link(link: Link, amount: vec3f) {
@@ -487,16 +506,35 @@ fn begin_path(pixel: vec2u, sample: u32) {
     glass_count = 0u;
     left_first = false;
     wave = -1.0;
-    let at = (vec2f(pixel) + random_pair() + view.corner) * view.scale;
-    let aim = view.forward + view.right * at.x - view.up * at.y;
+    let place = vec2f(pixel) + random_pair() + view.corner;
+    var forward = view.forward;
+    var right = view.right;
+    var up = view.up;
+    var scale = view.scale;
+    var aperture = view.aperture;
+    var focus = view.focus;
     origin = view.eye;
+    if MOTION {
+        moment = random();
+        if view.travels != 0u {
+            origin = mix(view.eye, view.end_eye, moment);
+            scale = mix(scale, view.end_scale, moment);
+            aperture = mix(aperture, view.end_aperture, moment);
+            focus = mix(focus, view.end_focus, moment);
+            forward = normalize(mix(view.target_place, view.end_target, moment) - origin);
+            right = normalize(vec3f(-forward.z, 0.0, forward.x));
+            up = cross(right, forward);
+        }
+    }
+    let at = place * scale;
+    let aim = forward + right * at.x - up * at.y;
     direction = normalize(aim);
-    if view.aperture > 0.0 {
+    if aperture > 0.0 {
         let u = random_pair();
         let angle = TAU * u.x;
-        let lens = (view.right * cos(angle) + view.up * sin(angle)) * view.aperture * sqrt(u.y);
+        let lens = (right * cos(angle) + up * sin(angle)) * aperture * sqrt(u.y);
         origin += lens;
-        direction = normalize(aim * view.focus - lens);
+        direction = normalize(aim * focus - lens);
     }
     radiance = vec3f(0.0);
     weight = vec3f(1.0);
@@ -505,6 +543,8 @@ fn begin_path(pixel: vec2u, sample: u32) {
     before = 0.0;
     density = 0.0;
     depth = 0u;
+    scatterings = 0u;
+    fog_begin();
     var nothing: Notes;
     kept = nothing;
 }
@@ -524,6 +564,11 @@ fn next_link(hit: Hit, entry: Entry, outward: vec3f, continues: bool, next: ptr<
             link = sky_link(hit, outward, continues, i == lamp_ways + 2u);
         }
         if !link.found { continue; }
+        if is_hair(hit) {
+            let clear = clearance(hit, link.direction);
+            link.origin += link.direction * clear;
+            link.distance -= clear;
+        }
         let amount = weight * link.value;
         let most = max(amount.x, max(amount.y, amount.z));
         if most >= view.glimpse { break; }
@@ -536,6 +581,22 @@ fn next_link(hit: Hit, entry: Entry, outward: vec3f, continues: bool, next: ptr<
         link.found = false;
     }
     return link;
+}
+
+// Light leaves fog by itself, if only after hundreds of turns, so nearly all of it goes on.
+const FOG_SURVIVES = 0.9995;
+
+// Give up paths that carry little light, and let the others stand for them. At most this
+// share goes on for long.
+fn survives(share: f32) -> bool {
+    let most = max(weight.x, max(weight.y, weight.z));
+    if most <= 0.0 { return false; }
+    if depth > 3u {
+        let keep = clamp(most, 0.05, share);
+        if random() >= keep { return false; }
+        weight /= keep;
+    }
+    return true;
 }
 
 // Follow the path to its next surface. False if it ends.
@@ -558,8 +619,9 @@ fn bounce() -> bool {
             kept.first = radiance;
             alpha = select(0.0, alpha, view.canvas_count > 0u);
             if FOG {
-                let keep = clamp(brightness(to_rec709(fog_segment(distance))), 0.0, 1.0);
+                let keep = clamp(brightness(to_rec709(fog_pass(origin, direction, distance))), 0.0, 1.0);
                 alpha += (1.0 - alpha) * (1.0 - keep);
+                if fog_segment(distance) { return survives(FOG_SURVIVES); }
                 kept.plain = radiance;
                 kept.first = radiance;
             }
@@ -575,7 +637,9 @@ fn bounce() -> bool {
         record(0u, fog);
         weight *= view.to_working * haze.keep;
     }
-    if FOG { fog_segment(distance); }
+    if FOG {
+        if fog_segment(distance) { return survives(FOG_SURVIVES); }
+    }
     if !hit.found {
         var share = 1.0;
         if density > 0.0 && view.sky_active != 0u { share = power_share(density, sky_density(direction)); }
@@ -617,7 +681,7 @@ fn bounce() -> bool {
     }
     var entry: Entry;
     if hit.below > 0.0 { entry = entry_of(hit); }
-    let continues = depth < view.bounces;
+    let continues = depth < view.bounces + scatterings;
 
     var next_way = 0u;
     loop {
@@ -643,8 +707,12 @@ fn bounce() -> bool {
     // Refuse a reflection below the real surface, and a refraction that never crossed it,
     // even if a normal map allows them.
     let side = sign_of(dot(direction, hit.normal));
-    if dot(direction, hit.offset) * side <= 0.0 { return false; }
-    origin = hit.position + side * hit.offset;
+    if is_hair(hit) {
+        origin = hit.position + direction * clearance(hit, direction);
+    } else {
+        if dot(direction, hit.offset) * side <= 0.0 { return false; }
+        origin = hit.position + side * hit.offset;
+    }
     density = reflection_density(hit, outward, direction);
     sharp = sharp && next.sharp;
     if side < 0.0 && (next.sharp || GRAPHS && hit.patchy) {
@@ -679,15 +747,8 @@ fn bounce() -> bool {
             first_lobe = select(SPECULAR, TRANSMITTED, side < 0.0);
         }
     }
-    let most = max(weight.x, max(weight.y, weight.z));
-    if most <= 0.0 { return false; }
-    if depth >= 3u {
-        let keep = clamp(most, 0.05, 0.95);
-        if random() >= keep { return false; }
-        weight /= keep;
-    }
     depth++;
-    return true;
+    return survives(0.95);
 }
 
 // Back from the working space.
@@ -738,7 +799,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     begin_path(pixel, taken);
     // Begin the next path as soon as one ends, so that nobody waits for the longest.
     while s < view.samples {
-        if bounce() { continue; }
+        if bounce() || fog_resume() { continue; }
         let value = vec4f(radiance, alpha);
         if value.w < 0.0 || any_nonfinite(value) {
             film[i] = vec4f(0.0, 0.0, 0.0, select(NOT_FINITE, value.w, value.w < 0.0));

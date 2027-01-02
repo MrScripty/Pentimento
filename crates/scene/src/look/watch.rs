@@ -10,6 +10,7 @@ use std::{collections::HashSet, sync::Arc};
 struct Object {
     mesh: AssetId<Mesh>,
     material: AssetId<StandardMaterial>,
+    pictures: [Option<AssetId<Image>>; 6],
     place: Transform,
 }
 
@@ -36,7 +37,10 @@ type Surface<'a> = (
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Altered {
     pub lights: bool,
+    /// Shapes or pictures.
     pub objects: bool,
+    /// Other values of materials.
+    pub looks: bool,
 }
 
 impl Seen {
@@ -82,6 +86,7 @@ impl Changes<'_, '_> {
     pub fn collect(&mut self, next: &mut Seen) -> Altered {
         let mut changed_data = false;
         let mut lights = false;
+        let mut looks = false;
         next.surroundings = self.look.surroundings.clone();
         next.panorama = self.look.panorama.as_ref().map(|p| Arc::as_ptr(p) as usize);
         next.sky = self
@@ -117,12 +122,10 @@ impl Changes<'_, '_> {
             }
             let mesh = mesh.0.id();
             let material = material.0.id();
-            changed_data |= meshes.contains(&mesh) || materials.contains(&material);
-            if !changed_data
-                && !images.is_empty()
-                && let Some(m) = self.library.get(material)
-            {
-                changed_data = [
+            changed_data |= meshes.contains(&mesh);
+            looks |= materials.contains(&material);
+            let pictures = self.library.get(material).map_or([None; 6], |m| {
+                [
                     &m.base_color_texture,
                     &m.emissive_texture,
                     &m.metallic_roughness_texture,
@@ -130,15 +133,16 @@ impl Changes<'_, '_> {
                     &m.occlusion_texture,
                     &m.depth_map,
                 ]
-                .into_iter()
-                .flatten()
-                .any(|handle| images.contains(&handle.id()));
-            }
+                .map(|handle| handle.as_ref().map(Handle::id))
+            });
+            changed_data |=
+                !images.is_empty() && pictures.iter().flatten().any(|id| images.contains(id));
             next.objects.insert(
                 entity,
                 Object {
                     mesh,
                     material,
+                    pictures,
                     place: *place,
                 },
             );
@@ -146,6 +150,7 @@ impl Changes<'_, '_> {
         Altered {
             lights,
             objects: changed_data,
+            looks,
         }
     }
 }

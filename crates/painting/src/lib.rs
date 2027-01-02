@@ -95,7 +95,7 @@ pub use surface_brush::{
 };
 pub use surface_fill::{FillArea, SurfaceMask, SurfaceMaskKind};
 pub use surface_mesh::{
-    FaceSides, RayIndex, RayMesh, SurfaceHit, SurfaceMesh, SurfaceMeshError, SurfacePoint,
+    FaceSides, RayIndex, RayMesh, SurfaceHit, SurfaceMesh, SurfaceMeshError, SurfacePoint, step_of,
 };
 pub use tiles::*;
 pub use tip::{BrushDynamics, BrushRandom, BrushTip, DabShape, DabVariation, grain};

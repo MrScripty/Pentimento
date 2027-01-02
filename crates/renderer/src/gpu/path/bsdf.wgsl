@@ -505,6 +505,7 @@ fn glance_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
 
 // Density of all reflections that `scatter` can choose.
 fn reflection_density(hit: Hit, outward: vec3f, incoming: vec3f) -> f32 {
+    if is_hair(hit) { return hair_response(hit, outward, incoming).w; }
     let bare = bare_density(hit, outward, incoming);
     let nv = dot(hit.normal, outward);
     if !has_fuzz(hit) || nv <= 0.0 { return bare; }
@@ -545,6 +546,14 @@ struct Scatter {
 const SHARP_LIMIT = 0.2;
 
 fn scatter(hit: Hit, outward: vec3f) -> Scatter {
+    if is_hair(hit) {
+        let next = hair_sample(hit, outward);
+        var out: Scatter;
+        out.direction = next.direction;
+        out.weight = next.weight.xyz;
+        out.going = next.weight.w > 0.0;
+        return out;
+    }
     var out = scatter_bare(hit, outward);
     out.weight *= share_of(hit);
     return out;
@@ -640,6 +649,7 @@ fn scatter_bare(hit: Hit, outward: vec3f) -> Scatter {
 
 // How much of the light around it a surface returns, for the noise filter.
 fn guide_color(hit: Hit, outward: vec3f) -> vec3f {
+    if is_hair(hit) { return hit.color; }
     let bare = bare_color(hit, outward) * share_of(hit);
     if !has_fuzz(hit) || hit.unlit { return bare; }
     let nv = max(dot(hit.normal, outward), 0.0);

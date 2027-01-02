@@ -361,6 +361,8 @@ export interface ViewSettings {
     /** Null keeps what the camera turns around in focus. */
     focus: number | null;
     aperture: number;
+    /** Seconds that the shutter stays open in traced pictures, zero if absent. */
+    shutter?: number;
 }
 export interface ObjectMaterial {
     color: Rgb;
@@ -376,7 +378,35 @@ export interface ObjectMaterial {
     /** Brushed metal, thin films and glass. Left out if it is ordinary. */
     optics?: Optics;
 }
+/** Smoke in the shape of the object, in place of its surface. */
+export interface Smoke {
+    thickness: number;
+    /** From -1, back, to 1, straight on. */
+    forward: number;
+    uneven: number;
+    /** As a share of the longest side. */
+    size: number;
+    softness: number;
+    detail: number;
+    seed: number;
+}
+/** Hair, fur or grass on the surface of the object. */
+export interface Hair {
+    count: number;
+    /** As a share of the longest side. */
+    length: number;
+    /** In millimetres. */
+    thickness: number;
+    droop: number;
+    curl: number;
+    clump: number;
+    uneven: number;
+    roughness: number;
+    seed: number;
+}
 export interface Optics {
+    smoke?: Smoke;
+    hair?: Hair;
     stretch: number;
     /** In degrees. */
     stretch_angle: number;
@@ -996,6 +1026,8 @@ export interface SequenceClips {
     }>;
 }
 export interface SequenceRequest {
+    /** What the camera does. It stays if absent. */
+    camera?: { Turn: { degrees: number } } | { To: { camera: number } };
     additional?: Array<{ id: string; clip: string }>;
     expected_generation: string;
     object: string;

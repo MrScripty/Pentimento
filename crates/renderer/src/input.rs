@@ -1,7 +1,7 @@
 //! Owned, scene-linear Rec.709 inputs. Distances are in metres.
 use glam::{Affine2, Affine3A, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 mod area;
 pub mod table;
 
@@ -27,6 +27,123 @@ pub struct Mesh {
     pub material: usize,
     /// Column-major linear transform followed by translation.
     pub transform: Affine3A,
+    /// Where the mesh is later while the shutter is open, evenly spread. The last one is
+    /// when it closes, and each vertex goes straight from one to the next. Empty for a mesh
+    /// at rest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<Move>,
+    /// The ID of another mesh whose vertices, faces and density this one has too. It brings
+    /// none of its own. However many copies there are, the shape takes memory once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<u64>,
+    /// Hair, fur or grass in place of faces. The positions are then the points of the strands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strands: Option<Strands>,
+    /// How dense the fog of its material is from place to place. Even without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub density: Option<Density>,
+}
+
+/// Threads that are much thinner than a pixel, each from its root to its tip. They go
+/// straight from point to point and are shaded as if they were smooth.
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Strands {
+    /// How many points each strand has, at least two. Together they are all vertices.
+    pub points: Vec<u32>,
+    /// One for each point, or one for all.
+    pub radii: Vec<f32>,
+}
+
+/// How strands scatter light. The base color is that of a thick bundle, and the roughness
+/// is that along a strand.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hair {
+    /// Roughness around a strand, 0 to 1. Rougher strands spread light to the sides.
+    pub around: f32,
+    /// How far the scales on a strand stand out towards its tip, in radians.
+    pub tilt: f32,
+}
+
+impl Default for Hair {
+    fn default() -> Self {
+        Self {
+            around: 0.3,
+            tilt: 0.035,
+        }
+    }
+}
+
+/// Values at the centers of cells that fill the box around a mesh before it is placed.
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Density {
+    /// Along X, Y and Z, in which order the values are.
+    pub size: [u32; 3],
+    /// One leaves the numbers of the [`Fog`] as they are.
+    pub values: Vec<f32>,
+}
+
+impl Density {
+    /// The highest value.
+    pub fn peak(&self) -> f32 {
+        self.values.iter().copied().fold(0., f32::max)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let count = self.size.iter().try_fold(1usize, |n, &side| {
+            let side = (1..=1024).contains(&side).then_some(side as usize)?;
+            n.checked_mul(side)
+        });
+        if count != Some(self.values.len()) {
+            return Err("needs 1 to 1024 cells along each side, and a value for each".into());
+        }
+        let sound = |v: &f32| v.is_finite() && *v >= 0.;
+        if !self.values.iter().all(sound) {
+            return Err("must be finite and not negative".into());
+        }
+        Ok(())
+    }
+}
+
+/// What light meets inside a closed, convex mesh that does not show itself, per metre.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fog {
+    pub absorption: [f32; 3],
+    pub scattering: [f32; 3],
+    /// Light that each metre adds. One is as bright as a white surface without shading.
+    pub emission: [f32; 3],
+    /// From -1, back where it came from, to 1, straight on.
+    pub anisotropy: f32,
+}
+
+impl Fog {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn medium(&self, space: crate::ColorSpace) -> crate::volume::Medium {
+        // The color of what is scattered belongs to Rec.709. The same light is lost.
+        let scattering = Vec3::from(self.scattering);
+        let all = scattering + Vec3::from(self.absorption);
+        let scattering = (space.from_rec709() * scattering).clamp(Vec3::ZERO, all);
+        crate::volume::Medium {
+            absorption: all - scattering,
+            scattering,
+            emission: space.from_rec709() * Vec3::from(self.emission),
+            anisotropy: self.anisotropy,
+        }
+    }
+}
+
+/// A mesh at a later moment.
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Move {
+    pub transform: Affine3A,
+    /// As many as the mesh has, or none if only the transform changes.
+    pub positions: Vec<[f32; 3]>,
+    /// Given if both the mesh has normals and the positions change.
+    pub normals: Vec<[f32; 3]>,
 }
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +248,9 @@ impl Body {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Material {
+    /// Fills the mesh with fog in place of its surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fog: Option<Fog>,
     pub base_color: [f32; 4],
     pub emission: [f32; 3],
     /// Zero compensates for camera exposure. One uses physical scene radiance.
@@ -156,6 +276,8 @@ pub struct Material {
     pub film_ior: f32,
     /// How far glass spreads the colors: 20 divided by the Abbe number, as in glTF.
     pub dispersion: f32,
+    /// Only for strands.
+    pub hair: Hair,
     pub unlit: bool,
     pub double_sided: bool,
     pub flip_normal_map_y: bool,
@@ -176,6 +298,7 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            fog: None,
             base_color: [1.; 4],
             emission: [0.; 3],
             emissive_exposure_weight: 1.,
@@ -195,6 +318,7 @@ impl Default for Material {
             film_thickness: 0.,
             film_ior: 1.3,
             dispersion: 0.,
+            hair: Hair::default(),
             unlit: false,
             double_sided: false,
             flip_normal_map_y: false,
@@ -218,6 +342,158 @@ pub const MOST_DISPERSION: f32 = 2.;
 
 fn nonnegative(value: f32) -> bool {
     value.is_finite() && value >= 0.
+}
+
+/// Check values and references of materials.
+pub(crate) fn validate_materials(
+    materials: &[Material],
+    textures: &[Texture],
+) -> Result<(), String> {
+    for (i, m) in materials.iter().enumerate() {
+        let mask = if let AlphaMode::Mask(a) = m.alpha_mode {
+            a
+        } else {
+            0.
+        };
+        let weights = [
+            mask,
+            m.base_color[3],
+            m.emissive_exposure_weight,
+            m.body.reflections,
+            m.body.scatter,
+            m.body.glow,
+            m.body.through,
+            m.metallic,
+            m.roughness,
+            m.transmission,
+            m.coat,
+            m.coat_roughness,
+            m.finish_coat,
+            m.glow,
+            m.sheen,
+            m.anisotropy,
+        ];
+        if !m.uv_transform.is_finite()
+            || !m.ior.is_finite()
+            || m.ior < 1.
+            || !m.anisotropy_rotation.is_finite()
+            || !(0. ..=THICKEST_FILM).contains(&m.film_thickness)
+            || !(1. ..=3.).contains(&m.film_ior)
+            || !(0. ..=MOST_DISPERSION).contains(&m.dispersion)
+            || !m
+                .base_color
+                .into_iter()
+                .chain(m.emission)
+                .all(f32::is_finite)
+            || !m.body.reach.into_iter().all(nonnegative)
+            || m.body
+                .reach_texture
+                .is_some_and(|(_, scale)| !nonnegative(scale))
+            || (m.body.amounts_texture.is_none()
+                && (m.body.reach_texture.is_some() || m.body.far_color_texture.is_some()))
+            || !weights
+                .into_iter()
+                .chain(m.dielectric_f0)
+                .chain(m.body.far_color)
+                .all(|w| (0.0..=1.).contains(&w))
+        {
+            return Err(format!(
+                "Invalid color, weight, UV transform or IOR in material {i}"
+            ));
+        }
+        let maps = [
+            m.normal_texture,
+            m.surface_texture,
+            m.occlusion_texture,
+            m.reflectance_texture,
+            m.finish_texture,
+            m.body.amounts_texture,
+            m.body.reach_texture.map(|(index, _)| index),
+            m.body.far_color_texture,
+        ];
+        if maps
+            .into_iter()
+            .chain([m.base_texture, m.emission_texture])
+            .flatten()
+            .any(|id| id >= textures.len())
+        {
+            return Err(format!("Missing texture in material {i}"));
+        }
+        if maps
+            .into_iter()
+            .flatten()
+            .any(|id| !textures[id].acescg.is_empty())
+        {
+            return Err(format!(
+                "Material {i} uses an ACEScg color texture as a data map"
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Strands {
+    fn validate(&self, mesh: &Mesh) -> Result<(), String> {
+        let count = mesh.positions.len();
+        let sum = self.points.iter().map(|&n| n as usize).sum::<usize>();
+        if self.points.iter().any(|&n| n < 2) || sum != count || count == 0 {
+            return Err("need two points each, and all vertices".into());
+        }
+        if self.radii.len() != 1 && self.radii.len() != count {
+            return Err("need one radius or one for each point".into());
+        }
+        let valid = |r: &f32| r.is_finite() && *r >= 0.;
+        if !self.radii.iter().all(valid) || self.radii.iter().all(|r| *r == 0.) {
+            return Err("need radii above zero".into());
+        }
+        if !mesh.normals.is_empty() || mesh.density.is_some() {
+            return Err("have no normals and no density".into());
+        }
+        Ok(())
+    }
+}
+
+impl Mesh {
+    /// The corners of the box around its vertices, and around its texture coordinates.
+    fn corners(&self) -> (Vec<[f32; 3]>, Vec<[f32; 2]>) {
+        fn of<const N: usize>(all: &[[f32; N]]) -> Vec<[f32; N]> {
+            let Some(&first) = all.first() else {
+                return Vec::new();
+            };
+            let (mut low, mut high) = (first, first);
+            for value in all {
+                for i in 0..N {
+                    low[i] = low[i].min(value[i]);
+                    high[i] = high[i].max(value[i]);
+                }
+            }
+            let corner = |bits: usize| {
+                std::array::from_fn(|i| if bits >> i & 1 == 0 { low[i] } else { high[i] })
+            };
+            (0..1 << N).map(corner).collect()
+        }
+        (of(&self.positions), of(&self.uvs))
+    }
+
+    /// The mesh that this is a copy of, if that is possible.
+    fn copies<'a>(&self, of: Option<&'a Mesh>) -> Result<&'a Mesh, String> {
+        let id = self.id;
+        let of = of.ok_or_else(|| format!("Mesh {id} copies a mesh that isn't there"))?;
+        let own = self.positions.len()
+            + self.normals.len()
+            + self.uvs.len()
+            + self.colors.len()
+            + self.indices.len();
+        if own > 0 || self.density.is_some() || self.strands.is_some() {
+            return Err(format!(
+                "Mesh {id} is a copy and can't have a shape of its own"
+            ));
+        }
+        if !self.moves.is_empty() || !of.moves.is_empty() {
+            return Err(format!("Mesh {id} is a copy and can't move in a picture"));
+        }
+        Ok(of)
+    }
 }
 
 impl Scene {
@@ -246,87 +522,7 @@ impl Scene {
                 ));
             }
         }
-        for (i, m) in self.materials.iter().enumerate() {
-            let mask = if let AlphaMode::Mask(a) = m.alpha_mode {
-                a
-            } else {
-                0.
-            };
-            let weights = [
-                mask,
-                m.base_color[3],
-                m.emissive_exposure_weight,
-                m.body.reflections,
-                m.body.scatter,
-                m.body.glow,
-                m.body.through,
-                m.metallic,
-                m.roughness,
-                m.transmission,
-                m.coat,
-                m.coat_roughness,
-                m.finish_coat,
-                m.glow,
-                m.sheen,
-                m.anisotropy,
-            ];
-            if !m.uv_transform.is_finite()
-                || !m.ior.is_finite()
-                || m.ior < 1.
-                || !m.anisotropy_rotation.is_finite()
-                || !(0. ..=THICKEST_FILM).contains(&m.film_thickness)
-                || !(1. ..=3.).contains(&m.film_ior)
-                || !(0. ..=MOST_DISPERSION).contains(&m.dispersion)
-                || !m
-                    .base_color
-                    .into_iter()
-                    .chain(m.emission)
-                    .all(f32::is_finite)
-                || !m.body.reach.into_iter().all(nonnegative)
-                || m.body
-                    .reach_texture
-                    .is_some_and(|(_, scale)| !nonnegative(scale))
-                || (m.body.amounts_texture.is_none()
-                    && (m.body.reach_texture.is_some() || m.body.far_color_texture.is_some()))
-                || !weights
-                    .into_iter()
-                    .chain(m.dielectric_f0)
-                    .chain(m.body.far_color)
-                    .all(|w| (0.0..=1.).contains(&w))
-            {
-                return Err(format!(
-                    "Invalid color, weight, UV transform or IOR in material {i}"
-                ));
-            }
-            let maps = [
-                m.normal_texture,
-                m.surface_texture,
-                m.occlusion_texture,
-                m.reflectance_texture,
-                m.finish_texture,
-                m.body.amounts_texture,
-                m.body.reach_texture.map(|(index, _)| index),
-                m.body.far_color_texture,
-            ];
-            if maps
-                .into_iter()
-                .chain([m.base_texture, m.emission_texture])
-                .flatten()
-                .any(|id| id >= self.textures.len())
-            {
-                return Err(format!("Missing texture in material {i}"));
-            }
-            if maps
-                .into_iter()
-                .flatten()
-                .any(|id| !self.textures[id].acescg.is_empty())
-            {
-                return Err(format!(
-                    "Material {i} uses an ACEScg color texture as a data map"
-                ));
-            }
-        }
-        Ok(())
+        validate_materials(&self.materials, &self.textures)
     }
 
     fn validate_meshes(&self) -> Result<(), String> {
@@ -334,39 +530,77 @@ impl Scene {
             return Err("Too many meshes for the scene index".into());
         }
         let mut ids = HashSet::new();
+        let sources = self.meshes.iter().filter(|m| m.copy_of.is_none());
+        let sources: HashMap<u64, &Mesh> = sources.map(|m| (m.id, m)).collect();
+        // Places and coordinates are between these corners, for copies to check only those.
+        let mut boxes = HashMap::new();
         for mesh in &self.meshes {
             let id = mesh.id;
+            let shape = match mesh.copy_of {
+                Some(of) => mesh.copies(sources.get(&of).copied())?,
+                None => mesh,
+            };
             if !ids.insert(id) {
                 return Err(format!("Duplicate mesh ID {id}"));
             }
             if mesh.material >= self.materials.len() {
                 return Err(format!("Missing material on mesh {id}"));
             }
-            let n = mesh.positions.len();
+            let n = shape.positions.len();
             if n >= u32::MAX as usize
-                || mesh.indices.is_empty()
-                || !mesh.indices.len().is_multiple_of(3)
-                || mesh.indices.len() / 3 >= u32::MAX as usize
+                || shape.indices.is_empty() != shape.strands.is_some()
+                || !shape.indices.len().is_multiple_of(3)
+                || shape.indices.len() / 3 >= u32::MAX as usize
                 || mesh.indices.iter().any(|&v| v as usize >= n)
             {
                 return Err(format!("Invalid triangle indices on mesh {id}"));
             }
-            if [mesh.normals.len(), mesh.uvs.len(), mesh.colors.len()]
+            if [shape.normals.len(), shape.uvs.len(), shape.colors.len()]
                 .into_iter()
                 .any(|len| len != 0 && len != n)
             {
                 return Err(format!("Attribute lengths differ on mesh {id}"));
+            }
+            if let Some(strands) = &mesh.strands {
+                let told = |e| format!("The strands of mesh {id} {e}");
+                strands.validate(mesh).map_err(told)?;
+            }
+            if shape.strands.is_some() && self.materials[mesh.material].fog.is_some() {
+                return Err(format!("The strands of mesh {id} can't be filled with fog"));
+            }
+            let (positions, uvs) = match mesh.copy_of {
+                Some(of) => {
+                    let (positions, uvs) = boxes.entry(of).or_insert_with(|| shape.corners());
+                    (&positions[..], &uvs[..])
+                }
+                None => (&shape.positions[..], &shape.uvs[..]),
+            };
+            if let Some(density) = &mesh.density {
+                let told = |e| format!("The density of mesh {id} {e}");
+                density.validate().map_err(told)?;
+            }
+            for step in &mesh.moves {
+                let count = step.positions.len();
+                let normals = step.normals.len();
+                let all = step.positions.iter().chain(&step.normals).flatten();
+                if (count != 0 && count != n)
+                    || normals != if count == 0 { 0 } else { mesh.normals.len() }
+                    || !all.copied().all(f32::is_finite)
+                    || !step.transform.is_finite()
+                    || !step.transform.inverse().is_finite()
+                {
+                    return Err(format!("Invalid movement of mesh {id}"));
+                }
             }
             let det = mesh.transform.matrix3.determinant();
             if !mesh.transform.is_finite()
                 || !det.is_finite()
                 || det == 0.
                 || !mesh.transform.inverse().is_finite()
-                || !mesh
-                    .positions
+                || !positions
                     .iter()
                     .all(|&p| mesh.transform.transform_point3(Vec3::from(p)).is_finite())
-                || !mesh.uvs.iter().all(|&uv| {
+                || !uvs.iter().all(|&uv| {
                     self.materials[mesh.material]
                         .uv_transform
                         .transform_point2(Vec2::from(uv))

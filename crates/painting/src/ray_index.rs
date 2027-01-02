@@ -14,16 +14,21 @@ pub struct RayIndex {
 #[derive(Clone, Copy)]
 enum Bounds<'a> {
     Boxes(&'a [(Vec3, Vec3)]),
-    Mesh(&'a [Vec3], &'a [[u32; 3]]),
+    /// Positions, those at later moments, and triangles.
+    Mesh(&'a [Vec3], &'a [Vec<Vec3>], &'a [[u32; 3]]),
 }
 
 impl Bounds<'_> {
     fn at(self, i: usize) -> (Vec3, Vec3) {
         match self {
             Self::Boxes(boxes) => boxes[i],
-            Self::Mesh(positions, triangles) => {
-                let [a, b, c] = triangles[i].map(|j| positions[j as usize]);
-                (a.min(b).min(c), a.max(b).max(c))
+            Self::Mesh(positions, later, triangles) => {
+                let of = |positions: &[Vec3]| {
+                    let [a, b, c] = triangles[i].map(|j| positions[j as usize]);
+                    (a.min(b).min(c), a.max(b).max(c))
+                };
+                let join = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0.min(b.0), a.1.max(b.1));
+                later.iter().map(|p| of(p)).fold(of(positions), join)
             }
         }
     }
@@ -47,6 +52,15 @@ impl RayIndex {
 
     /// Build a hierarchy over independent objects. Empty scenes are valid.
     pub fn new(boxes: &[(Vec3, Vec3)]) -> Result<Self, SurfaceMeshError> {
+        Self::boxes(boxes, OBJECT_DEPTH)
+    }
+
+    /// The same for the parts of one object, of which there can be many more.
+    pub fn pieces(boxes: &[(Vec3, Vec3)]) -> Result<Self, SurfaceMeshError> {
+        Self::boxes(boxes, MESH_DEPTH)
+    }
+
+    fn boxes(boxes: &[(Vec3, Vec3)], depth: u32) -> Result<Self, SurfaceMeshError> {
         if boxes.len() >= NO_FACE as usize {
             return Err(SurfaceMeshError::TooLarge);
         }
@@ -59,14 +73,19 @@ impl RayIndex {
         Ok(Self::build(
             Bounds::Boxes(boxes),
             boxes.len(),
-            OBJECT_DEPTH,
+            depth,
             PARALLEL_LEVELS,
         ))
     }
 
     pub(super) fn mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Self {
+        Self::moving(positions, &[], triangles)
+    }
+
+    /// Boxes hold all that their triangles pass on the way.
+    fn moving(positions: &[Vec3], later: &[Vec<Vec3>], triangles: &[[u32; 3]]) -> Self {
         Self::build(
-            Bounds::Mesh(positions, triangles),
+            Bounds::Mesh(positions, later, triangles),
             triangles.len(),
             MESH_DEPTH,
             PARALLEL_LEVELS,
@@ -77,7 +96,7 @@ impl RayIndex {
     pub(super) fn serial(positions: &[Vec3], triangles: &[[u32; 3]]) -> Self {
         assert!(triangles.len() > PARALLEL_TRIANGLES);
         Self::build(
-            Bounds::Mesh(positions, triangles),
+            Bounds::Mesh(positions, &[], triangles),
             triangles.len(),
             MESH_DEPTH,
             0,
@@ -200,6 +219,8 @@ impl RayIndex {
 #[derive(Clone, Debug)]
 pub struct RayMesh {
     positions: Vec<Vec3>,
+    /// The same vertices at later moments, evenly spread up to moment one.
+    later: Vec<Vec<Vec3>>,
     triangles: Vec<[u32; 3]>,
     uvs: Vec<[f32; 2]>,
     index: RayIndex,
@@ -221,6 +242,17 @@ impl RayMesh {
         triangles: Vec<[u32; 3]>,
         uvs: Vec<[f32; 2]>,
     ) -> Result<Self, SurfaceMeshError> {
+        Self::moving(positions, Vec::new(), triangles, uvs)
+    }
+
+    /// A mesh whose vertices go straight from each of the evenly spread places to the next.
+    /// `positions` are those at moment zero and the last of `later` those at moment one.
+    pub fn moving(
+        positions: Vec<Vec3>,
+        later: Vec<Vec<Vec3>>,
+        triangles: Vec<[u32; 3]>,
+        uvs: Vec<[f32; 2]>,
+    ) -> Result<Self, SurfaceMeshError> {
         if positions.is_empty() || triangles.is_empty() {
             return Err(SurfaceMeshError::Empty);
         }
@@ -234,7 +266,8 @@ impl RayMesh {
         {
             return Err(SurfaceMeshError::Indices);
         }
-        if positions.iter().any(|p| !p.is_finite()) {
+        let all = || std::iter::once(&positions).chain(&later);
+        if all().any(|p| p.len() != positions.len() || p.iter().any(|p| !p.is_finite())) {
             return Err(SurfaceMeshError::Position);
         }
         if (!uvs.is_empty() && uvs.len() != positions.len())
@@ -242,9 +275,10 @@ impl RayMesh {
         {
             return Err(SurfaceMeshError::Uvs);
         }
-        let index = RayIndex::mesh(&positions, &triangles);
+        let index = RayIndex::moving(&positions, &later, &triangles);
         Ok(Self {
             positions,
+            later,
             triangles,
             uvs,
             index,
@@ -263,6 +297,28 @@ impl RayMesh {
     pub fn face_positions(&self, face: u32) -> [Vec3; 3] {
         self.render_corners(face)
             .map(|i| self.positions[i as usize])
+    }
+
+    /// The places of the vertices at later moments. See [Self::moving].
+    pub fn later(&self) -> &[Vec<Vec3>] {
+        &self.later
+    }
+
+    /// The corners of a face at a moment from zero to one.
+    pub fn face_positions_at(&self, face: u32, moment: f32) -> [Vec3; 3] {
+        if self.later.is_empty() {
+            return self.face_positions(face);
+        }
+        let (step, part) = step_of(moment, self.later.len());
+        let from = match step {
+            0 => &self.positions,
+            _ => &self.later[step - 1],
+        };
+        let to = &self.later[step];
+        self.render_corners(face).map(|i| {
+            let start = from[i as usize];
+            start + (to[i as usize] - start) * part
+        })
     }
 
     /// Coordinates of all vertices, or none.
@@ -290,11 +346,30 @@ impl RayMesh {
         max_t: f32,
         sides: FaceSides,
     ) -> Option<SurfaceHit> {
+        self.raycast_at(origin, direction, max_t, sides, 0.)
+    }
+
+    /// The same at a moment from zero to one.
+    pub fn raycast_at(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_t: f32,
+        sides: FaceSides,
+        moment: f32,
+    ) -> Option<SurfaceHit> {
         self.index
             .triangles(origin, direction, max_t, sides, |face| {
-                self.face_positions(face)
+                self.face_positions_at(face, moment)
             })
     }
+}
+
+/// Which of so many steps a moment from zero to one belongs to, and how far it is in it.
+pub fn step_of(moment: f32, steps: usize) -> (usize, f32) {
+    let place = moment * steps as f32;
+    let step = (place as usize).min(steps - 1);
+    (step, place - step as f32)
 }
 
 const PARALLEL_TRIANGLES: usize = 1 << 15;
@@ -510,6 +585,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_moving_mesh_is_hit_where_it_is_at_the_moment() {
+        let corners = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        let at = |x: f32, z: f32| corners.iter().map(|p| *p + Vec3::new(x, 0., z)).collect();
+        // To the right, and then back from the eye.
+        let later: Vec<Vec<Vec3>> = vec![at(4., 0.), at(4., -2.)];
+        let mesh = RayMesh::moving(corners.clone(), later, vec![[0, 1, 2]], vec![]).unwrap();
+        assert_eq!(
+            mesh.bounds(),
+            (Vec3::new(0., 0., -2.), Vec3::new(5., 1., 0.))
+        );
+        let cast = |x: f32, moment| {
+            let origin = Vec3::new(x, 0.25, 1.);
+            mesh.raycast_at(origin, -Vec3::Z, 9., FaceSides::Both, moment)
+        };
+        assert_eq!(cast(0.25, 0.).unwrap().t, 1.);
+        assert!(cast(0.25, 0.25).is_none());
+        assert_eq!(
+            cast(2.25, 0.25).unwrap().point.position,
+            Vec3::new(2.25, 0.25, 0.)
+        );
+        assert_eq!(cast(4.25, 0.75).unwrap().t, 2.);
+        assert_eq!(cast(4.25, 1.).unwrap().t, 3.);
+        assert_eq!(step_of(1., 3), (2, 1.));
+        let few = vec![vec![Vec3::ZERO]];
+        assert!(RayMesh::moving(corners, few, vec![[0, 1, 2]], vec![]).is_err());
     }
 
     /// Sizes that grow without end would put one triangle on each level.

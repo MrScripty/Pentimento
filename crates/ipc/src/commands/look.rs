@@ -140,6 +140,19 @@ pub struct ViewSettings {
     pub focus: Option<f32>,
     /// F-number. A lower one blurs more.
     pub aperture: f32,
+    /// Seconds that the shutter stays open in traced pictures. What moves meanwhile is
+    /// blurred. Zero stops all movement.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub shutter: f32,
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
+}
+
+impl ViewSettings {
+    /// The longest that [`Self::shutter`] may be.
+    pub const LONGEST_SHUTTER: f32 = 10.0;
 }
 
 impl Default for ViewSettings {
@@ -152,6 +165,7 @@ impl Default for ViewSettings {
             depth_of_field: false,
             focus: None,
             aperture: 1.4,
+            shutter: 0.0,
         }
     }
 }
@@ -197,6 +211,125 @@ pub struct Optics {
     pub ior: f32,
     /// How far glass spreads the colors: 20 divided by the Abbe number.
     pub dispersion: f32,
+    /// Fills the object with smoke in place of its surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoke: Option<Smoke>,
+    /// Lets hair grow on the surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hair: Option<Hair>,
+}
+
+/// Hair, fur or grass on the surface of an object, in the colors that are at its roots.
+/// Shown in traced pictures.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hair {
+    /// How many there are, spread evenly.
+    pub count: u32,
+    /// As a share of the longest side of the object.
+    pub length: f32,
+    /// At the root, in millimetres.
+    pub thickness: f32,
+    /// How far it hangs down.
+    pub droop: f32,
+    pub curl: f32,
+    /// How much of it comes together in tufts.
+    pub clump: f32,
+    /// How much lengths and directions differ.
+    pub uneven: f32,
+    pub roughness: f32,
+    pub seed: u32,
+}
+
+impl Default for Hair {
+    fn default() -> Self {
+        Self {
+            count: 20_000,
+            length: 0.15,
+            thickness: 2.0,
+            droop: 0.3,
+            curl: 0.0,
+            clump: 0.3,
+            uneven: 0.3,
+            roughness: 0.3,
+            seed: 1,
+        }
+    }
+}
+
+impl Hair {
+    pub const MOST: u32 = 1_000_000;
+    pub const LENGTHS: [f32; 2] = [0.001, 2.0];
+    pub const THICKNESSES: [f32; 2] = [0.01, 100.0];
+
+    fn is_valid(&self) -> bool {
+        let within = |[low, high]: [f32; 2], v: &f32| (low..=high).contains(v);
+        let shares = [
+            self.droop,
+            self.curl,
+            self.clump,
+            self.uneven,
+            self.roughness,
+        ];
+        (1..=Self::MOST).contains(&self.count)
+            && within(Self::LENGTHS, &self.length)
+            && within(Self::THICKNESSES, &self.thickness)
+            && shares.iter().all(|v| within([0.0, 1.0], v))
+    }
+}
+
+/// Smoke, clouds and fog in the shape of an object. The color of the object is that of the
+/// smoke, and its glow makes fire of it. Shown in traced pictures.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Smoke {
+    /// How often light meets something within a metre where it is thickest.
+    pub thickness: f32,
+    /// Where light goes then: 1 is straight on, 0 anywhere and -1 back.
+    pub forward: f32,
+    /// How deep the valleys between billows are.
+    pub uneven: f32,
+    /// Of the largest billows, as a share of the longest side.
+    pub size: f32,
+    /// How gradually it begins, as a share of the way to its middle.
+    pub softness: f32,
+    /// Cells along the longest side.
+    pub detail: u32,
+    pub seed: u32,
+}
+
+impl Default for Smoke {
+    fn default() -> Self {
+        Self {
+            thickness: 30.0,
+            forward: 0.4,
+            uneven: 0.6,
+            size: 0.5,
+            softness: 0.15,
+            detail: 96,
+            seed: 1,
+        }
+    }
+}
+
+impl Smoke {
+    pub const MOST_THICKNESS: f32 = 1000.0;
+    /// The sharpest directions that [`Self::forward`] takes either way.
+    pub const MOST_FORWARD: f32 = 0.95;
+    pub const SIZES: [f32; 2] = [0.02, 2.0];
+    pub const DETAILS: [u32; 2] = [8, 256];
+
+    fn is_valid(&self) -> bool {
+        let share = |v| (0.0..=1.0).contains(v);
+        (0.0..=Self::MOST_THICKNESS).contains(&self.thickness)
+            && self.forward.abs() <= Self::MOST_FORWARD
+            && share(&self.uneven)
+            && share(&self.softness)
+            && (Self::SIZES[0]..=Self::SIZES[1]).contains(&self.size)
+            && (Self::DETAILS[0]..=Self::DETAILS[1]).contains(&self.detail)
+    }
 }
 
 impl Default for Optics {
@@ -208,6 +341,8 @@ impl Default for Optics {
             film_ior: 1.33,
             ior: 1.5,
             dispersion: 0.0,
+            smoke: None,
+            hair: None,
         }
     }
 }
@@ -231,6 +366,8 @@ impl Optics {
             && index(&self.film_ior)
             && index(&self.ior)
             && (0.0..=Self::MOST_DISPERSION).contains(&self.dispersion)
+            && self.smoke.is_none_or(|smoke| smoke.is_valid())
+            && self.hair.is_none_or(|hair| hair.is_valid())
     }
 }
 

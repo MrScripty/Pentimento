@@ -99,7 +99,8 @@ new scene:
 - `surroundings`, if they are not the plain sky, and `panorama`, the file they came from. It
   is stored as an image of up to 4,096 by 2,048 pixels with a shared exponent, so the project
   opens on another computer.
-- `view` stores exposure, tone mapping, lens, bloom and depth of field.
+- `view` stores exposure, tone mapping, lens, bloom, depth of field and, if it is open
+  for some time, the seconds of the shutter.
 - `render` holds the output dimensions, alpha setting, preferred renderer,
   paths per pixel, bounce depth and deterministic seed. An omitted profile
   uses the [default settings](agent-api.md#cpu-render-settings). Partial

@@ -8,7 +8,7 @@ mod area_shadows;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod arrangement;
 mod bounce;
-mod cameras;
+pub(crate) mod cameras;
 mod commands;
 mod copies;
 mod document;

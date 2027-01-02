@@ -27,6 +27,7 @@ fn lens(view: Option<&ViewSettings>) -> render::View {
         bloom: view.bloom,
         sampler: render::Sampler::Independent,
         crop: None,
+        end: None,
     }
 }
 
@@ -120,9 +121,30 @@ pub(crate) struct Snapshot {
     light: Lighting,
     settings: RenderSettings,
     view: Option<ViewSettings>,
+    /// Where the camera is when the shutter closes, if it moves.
+    pub(crate) end: Option<render::Stance>,
 }
 
 impl Snapshot {
+    fn lens(&self) -> render::View {
+        render::View {
+            end: self.end,
+            ..lens(self.view.as_ref())
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn job_view(&self) -> ([f32; 3], [f32; 3]) {
+        (self.settings.eye, self.settings.target)
+    }
+
+    /// Without the blur of what moves.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn still(&mut self) {
+        self.scene.shutter = 0.;
+        self.end = None;
+    }
+
     pub(crate) fn project(world: &mut World) -> Result<Self, String> {
         let profile = world
             .get_resource::<SceneLook>()
@@ -176,7 +198,8 @@ impl Snapshot {
         #[cfg(not(target_arch = "wasm32"))]
         let entities = objects.clone();
         let since = web_time::Instant::now();
-        let scene = input::capture(world, choice, objects)?;
+        let mut scene = input::capture(world, choice, objects)?;
+        scene.shutter = view.as_ref().map_or(0., |view| view.shutter);
         debug!("Copied the scene in {:?}", since.elapsed());
         Ok(Self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -188,17 +211,19 @@ impl Snapshot {
             light: Lighting::capture(world)?,
             settings,
             view,
+            end: None,
         })
     }
 
     pub(crate) fn start(self) -> Result<OfflineRender, String> {
+        let view = self.lens();
         let lights = self.light.prepare(&self.settings, self.view.is_some());
         let scene = input::convert(self.scene, self.object_ids)?;
         render::OfflineRender::with_space(
             scene,
             lights,
             self.settings,
-            lens(self.view.as_ref()),
+            view,
             render::ColorSpace::AcesCg,
         )
         .map(OfflineRender)
@@ -239,6 +264,27 @@ impl Snapshot {
         let lights = self.light.prepare(&self.settings, self.view.is_some());
         let scene = input::convert(self.scene, self.object_ids)?;
         render::Renderer::with_space(scene, lights, render::ColorSpace::AcesCg)
+    }
+
+    /// The same with a material for each object, so that [`Looks`] can change any of them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn live(self) -> Result<render::Renderer, String> {
+        let lights = self.light.prepare(&self.settings, self.view.is_some());
+        let mut scene = input::convert(self.scene, self.object_ids)?;
+        let own = |mesh: &render::Mesh| scene.materials[mesh.material].clone();
+        let materials = scene.meshes.iter().map(own).collect();
+        scene.materials = materials;
+        for (i, mesh) in scene.meshes.iter_mut().enumerate() {
+            mesh.material = i;
+        }
+        render::Renderer::with_space(scene, lights, render::ColorSpace::AcesCg)
+    }
+
+    /// The objects in the order of their materials.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn objects(&self, world: &World) -> Vec<input::Copied> {
+        let object = |&entity: &Entity| input::Copied::new(world, entity);
+        self.entities.iter().map(object).collect()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -320,7 +366,7 @@ impl Snapshot {
     fn job(&self, device: RenderDevice) -> render::Job {
         render::Job {
             settings: self.settings.clone(),
-            view: lens(self.view.as_ref()),
+            view: self.lens(),
             device,
             ..Default::default()
         }
@@ -531,7 +577,7 @@ impl RenderOptions {
         profile.validate()?;
         let snapshot = Snapshot::with_profile_at(&mut world, profile, self.seconds)?;
         drop(world);
-        let mut view = lens(snapshot.view.as_ref());
+        let mut view = snapshot.lens();
         if let Some(tone) = self.tone {
             view.tone = Some(tone);
         }
@@ -639,6 +685,92 @@ mod tests {
         let mut other = renderer.offline(job.settings, job.view).unwrap();
         assert!(usual.advance(usize::MAX) && other.advance(usize::MAX));
         assert_eq!(usual.png().unwrap(), other.png().unwrap());
+    }
+
+    /// Two objects with one material, of which one gets another, and one that is brushed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn changed_materials_look_like_another_copy() {
+        use super::super::Looks;
+        let mut world = sky();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<Assets<Image>>();
+        let mesh = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::from_length(0.6));
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let [shared, own] = [Color::WHITE, Color::srgb(0.8, 0.2, 0.1)].map(|c| materials.add(c));
+        let objects = [(-0.7, &shared), (0., &shared), (0.7, &own)].map(|(x, material)| {
+            world
+                .spawn((
+                    #[cfg(feature = "selection")]
+                    crate::Selectable { id: "cube".into() },
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    Transform::from_xyz(x, 0., 0.),
+                ))
+                .id()
+        });
+        let shot = Snapshot::project(&mut world).unwrap();
+        let (job, copied) = (shot.job(RenderDevice::Cpu), shot.objects(&world));
+        assert!(copied.iter().all(|c| objects.contains(&c.entity)));
+        assert_eq!(copied.len(), objects.len());
+        let mut renderer = shot.live().unwrap();
+        let show = |r: &mut render::Renderer| {
+            let frame = r.render(&job, |_, _| true).unwrap().unwrap();
+            frame.pixels().collect::<Vec<_>>()
+        };
+        let before = show(&mut renderer);
+
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        let mut look = materials.get_mut(&shared).unwrap();
+        (look.base_color, look.perceptual_roughness) = (Color::srgb(0.1, 0.6, 0.3), 0.2);
+        drop(look);
+        world.entity_mut(objects[2]).insert(crate::waves::Waves {
+            film: 400.,
+            ..default()
+        });
+        let looks = Looks::of(&world, &copied, &default()).unwrap();
+        let looks = looks.over(renderer.looks());
+        renderer.set_looks(looks).unwrap();
+        let after = show(&mut renderer);
+        let mut fresh = Snapshot::project(&mut world).unwrap().live().unwrap();
+        assert!(after != before && after == show(&mut fresh));
+        world.entity_mut(objects[2]).insert(crate::waves::Waves {
+            smoke: Some(default()),
+            ..default()
+        });
+        assert!(
+            Looks::of(&world, &copied, &default()).is_none(),
+            "smoke has another shape"
+        );
+        // Hair has a material of its own, which follows that of its object.
+        world.entity_mut(objects[2]).insert(crate::waves::Waves {
+            hair: Some(pentimento_ipc::Hair {
+                count: 300,
+                thickness: 20.,
+                ..default()
+            }),
+            ..default()
+        });
+        assert!(Looks::of(&world, &copied, &default()).is_none());
+        let shot = Snapshot::project(&mut world).unwrap();
+        let copied = shot.objects(&world);
+        let mut renderer = shot.live().unwrap();
+        let before = show(&mut renderer);
+        let mut materials = world.resource_mut::<Assets<StandardMaterial>>();
+        materials.get_mut(&shared).unwrap().base_color = Color::srgb(0.9, 0.1, 0.2);
+        let looks = Looks::of(&world, &copied, &default()).unwrap();
+        let looks = looks.over(renderer.looks());
+        assert_eq!(looks.len(), copied.len() + 1);
+        renderer.set_looks(looks).unwrap();
+        let after = show(&mut renderer);
+        let mut fresh = Snapshot::project(&mut world).unwrap().live().unwrap();
+        assert!(after != before && after == show(&mut fresh));
+        world.entity_mut(objects[2]).remove::<crate::waves::Waves>();
+        world.despawn(objects[0]);
+        assert!(Looks::of(&world, &copied, &default()).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

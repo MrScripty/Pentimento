@@ -9,7 +9,7 @@
 mod ray_index;
 use crate::weld::weld;
 use glam::{Mat3, Vec2, Vec3};
-pub use ray_index::{RayIndex, RayMesh};
+pub use ray_index::{RayIndex, RayMesh, step_of};
 
 /// Marks an edge without a neighbouring triangle.
 pub const NO_FACE: u32 = u32::MAX;

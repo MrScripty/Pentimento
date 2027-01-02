@@ -68,6 +68,11 @@ pub(super) fn can_emit(studio: &Studio, object: &Geometry) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(graph) = &object.materialx {
         return graph.can_emit();
+    } else if object.volume_only() {
+        return false;
+    }
+    if object.surface.strands().is_some() {
+        return false;
     }
     let look = &studio.materials[object.material];
     look.unlit
@@ -81,6 +86,30 @@ pub(super) fn can_emit(studio: &Studio, object: &Geometry) -> bool {
                 .iter()
                 .any(|p| p[2] != 0)
         })
+}
+
+/// What decides whether an object glows and whether light passes it. While this stays the
+/// same, other values of a material leave every table of the scene as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn role(m: &crate::Material) -> impl PartialEq + use<> {
+    let maps = [
+        m.base_texture,
+        m.normal_texture,
+        m.surface_texture,
+        m.occlusion_texture,
+        m.emission_texture,
+        m.reflectance_texture,
+        m.finish_texture,
+    ];
+    (
+        maps,
+        matches!(m.alpha_mode, crate::AlphaMode::Opaque),
+        m.base_color[3] == 1.,
+        m.transmission > 0.,
+        m.unlit,
+        m.emission != [0.; 3],
+        m.glow > 0.,
+    )
 }
 
 // Power heuristic for one sample from each technique. Dividing first keeps
@@ -114,68 +143,77 @@ impl Studio {
         random: &mut Random,
         continues: bool,
     ) -> (Vec3, Vec3) {
-        let Some(light) = self.emitters.sample(random) else {
+        let wanted = |dir| hit.reflects(dir).then(|| hit.clearance(dir));
+        let Some((dir, light)) = self.emitter_sample(origin, hit.moment, random, wanted) else {
             return (Vec3::ZERO, Vec3::ZERO);
         };
-        let object = &self.objects[light.object as usize];
-        let [a, b, c] = object.surface.face_positions(light.face);
-        let u = random.pair();
-        let r = u.x.sqrt();
-        let w = Vec3::new(1. - r, r * (1. - u.y), r * u.y);
-        let position = a * w.x + b * w.y + c * w.z;
-        let delta = position - origin;
-        let Some(dir) = delta.try_normalize() else {
-            return (Vec3::ZERO, Vec3::ZERO);
-        };
-        let nl = hit.normal.dot(dir);
-        if !hit.reflects(dir) {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let point = SurfacePoint {
-            face: light.face,
-            position,
-            barycentric: w,
-        };
-        let Some(source) = self.shade(object, point, dir) else {
-            return (Vec3::ZERO, Vec3::ZERO);
-        };
-        if source.emission == Vec3::ZERO || source.opacity <= 0. {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let light_pdf = self
-            .emitters
-            .pdf(delta.length_squared(), source.light_cosine);
-        if light_pdf <= 0. {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        // End the visibility segment on the near side of the emitter.
-        let segment = delta + source.offset_normal;
-        let Some(shadow) = segment.try_normalize() else {
-            return (Vec3::ZERO, Vec3::ZERO);
-        };
-        let end = segment.length() * (1. - 4. * f32::EPSILON);
-        let coverage = source.opacity * self.mesh_visibility(origin, shadow, end);
-        if coverage <= 0. {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
+        let (radiance, light_pdf) = (light.truncate(), light.w);
         // At the path limit there will be no continuation sample.
         let alternative = if continues {
             hit.reflection_pdf(view, dir)
         } else {
             0.
         };
-        let radiance = source.emission * self.volume_pass(origin, shadow, end);
-        let scale = nl * hit.occlusion * coverage * mis(light_pdf, alternative) / light_pdf;
+        let scale = hit.facing(dir) * hit.occlusion * mis(light_pdf, alternative) / light_pdf;
         let (all, body) = hit.light_response(view, dir, continues);
         (all * radiance * scale, body * radiance * scale)
     }
 
+    /// The direction of a place on something that glows, with the light that arrives from
+    /// there and its density. What wants it tells how far away the way there begins.
+    pub(super) fn emitter_sample(
+        &self,
+        origin: Vec3,
+        moment: f32,
+        random: &mut Random,
+        wanted: impl Fn(Vec3) -> Option<f32>,
+    ) -> Option<(Vec3, glam::Vec4)> {
+        let light = self.emitters.sample(random)?;
+        let object = &self.objects[light.object as usize];
+        let [a, b, c] = object.surface.face_positions_at(light.face, moment);
+        let u = random.pair();
+        let r = u.x.sqrt();
+        let w = Vec3::new(1. - r, r * (1. - u.y), r * u.y);
+        let position = a * w.x + b * w.y + c * w.z;
+        let delta = position - origin;
+        let dir = delta.try_normalize()?;
+        let origin = origin + dir * wanted(dir)?;
+        let point = SurfacePoint {
+            face: light.face,
+            position,
+            barycentric: w,
+        };
+        let source = self.shade(object, point, dir, moment)?;
+        if source.emission == Vec3::ZERO || source.opacity <= 0. {
+            return None;
+        }
+        let density = self
+            .emitters
+            .pdf(delta.length_squared(), source.light_cosine);
+        // End the visibility segment on the near side of the emitter.
+        let segment = position - origin + source.offset_normal;
+        let shadow = segment.try_normalize().filter(|_| density > 0.)?;
+        let end = segment.length() * (1. - 4. * f32::EPSILON);
+        let coverage = source.opacity * self.mesh_visibility(origin, shadow, end, moment);
+        if coverage <= 0. {
+            return None;
+        }
+        let radiance = source.emission * self.volume_pass(origin, shadow, end) * coverage;
+        Some((dir, radiance.extend(density)))
+    }
+
     // Alpha cutouts do not consume a bounce. A refractive interface does,
     // so only the continuation strategy can carry light through glass.
-    pub(super) fn mesh_visibility(&self, mut origin: Vec3, dir: Vec3, mut distance: f32) -> f32 {
+    pub(super) fn mesh_visibility(
+        &self,
+        mut origin: Vec3,
+        dir: Vec3,
+        mut distance: f32,
+        moment: f32,
+    ) -> f32 {
         let mut pass = 1.;
         while distance > 0. {
-            let Some(hit) = self.hit(origin, dir, distance) else {
+            let Some(hit) = self.hit(origin, dir, distance, moment) else {
                 break;
             };
             pass *= 1. - hit.opacity;
@@ -247,7 +285,7 @@ mod tests {
         studio.materials[0].unlit = true;
         studio.materials[0].base_color = [0.25, 0.5, 1., 1.];
         assert_eq!(Emitters::new(&studio).unwrap().faces.len(), 4);
-        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
+        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5, 0.).unwrap();
         assert!(hit.unlit);
         assert_eq!(
             hit.emission,
@@ -270,7 +308,7 @@ mod tests {
         studio.objects[0].materialx = Some(super::super::MaterialX::parse(xml, None).unwrap());
         for sign in [-1., 1.] {
             let dir = Vec3::new(1., 0., -1.).normalize() * sign;
-            let hit = studio.hit(Vec3::Z * (0.1 * sign), dir, 0.5).unwrap();
+            let hit = studio.hit(Vec3::Z * (0.1 * sign), dir, 0.5, 0.).unwrap();
             assert_eq!(hit.normal, Vec3::Z * sign);
         }
     }
@@ -278,7 +316,7 @@ mod tests {
     #[test]
     fn explicit_and_combined_sampling_each_recover_the_same_square_light_once() {
         let studio = studio(None);
-        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
+        let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5, 0.).unwrap();
         // An independent midpoint rule over a 2x2 square one metre away.
         // For GGX with alpha = 1 the unreturned fraction at cosine z is
         // z ln(1 + 1/z). Integrating against 2z gives the mean below.
@@ -309,7 +347,7 @@ mod tests {
                     .0;
                 if continues
                     && let Some((dir, weight)) = hit.scatter(Vec3::Z, &mut random)
-                    && let Some(light) = studio.visible(origin, dir, &mut random)
+                    && let Some(light) = studio.visible(origin, dir, 0., &mut random)
                 {
                     let density = hit.reflection_pdf(Vec3::Z, dir);
                     total += weight * studio.mesh_emission(&light, origin, density);
@@ -327,7 +365,7 @@ mod tests {
     fn mesh_light_uses_alpha_coverage_and_opaque_occlusion() {
         let sample = |alpha| {
             let studio = studio(alpha);
-            let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5).unwrap();
+            let hit = studio.hit(Vec3::Z * 0.1, Vec3::NEG_Z, 0.5, 0.).unwrap();
             studio
                 .mesh_light(
                     &hit,

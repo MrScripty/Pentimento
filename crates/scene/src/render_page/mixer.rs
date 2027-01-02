@@ -190,6 +190,7 @@ pub(super) fn close(page: &mut RenderPage) {
         return;
     };
     page.stale.objects |= mixer.stale.objects;
+    page.stale.looks |= mixer.stale.looks;
     page.stale.light |= mixer.stale.light;
     if let Some(live) = &mut page.live {
         live.worker.stop_mixing();
@@ -264,6 +265,7 @@ pub(super) fn follow(
         return Ok(());
     };
     mixer.stale.objects |= std::mem::take(&mut page_stale.objects);
+    mixer.stale.looks |= std::mem::take(&mut page_stale.looks);
     mixer.stale.light |= std::mem::take(&mut page_stale.light);
     let exposed = of.settings.exposure == shot.settings.exposure;
     mixer.state.outdated = mixer.stale != Stale::default() || !exposed;

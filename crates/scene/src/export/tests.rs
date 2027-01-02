@@ -75,9 +75,11 @@ fn scene() -> App {
 }
 
 const FILM: crate::waves::Waves = crate::waves::Waves {
+    smoke: None,
     film: 350.0,
     film_ior: 1.4,
     dispersion: 0.5,
+    hair: None,
 };
 
 fn export(

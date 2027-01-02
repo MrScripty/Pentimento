@@ -1,6 +1,6 @@
 //! File work: which operations there are, their words, and what is sent for them.
 use pentimento_ipc::{
-    BakeCoordinates, BakeRequest, FileUse, LookCommand, ModelCommand, PictureRequest,
+    BakeCoordinates, BakeRequest, CameraMove, FileUse, LookCommand, ModelCommand, PictureRequest,
     ProjectCommand, RenderQueueCommand, UiToBevy,
 };
 
@@ -37,6 +37,9 @@ pub struct SequenceOptions {
     pub range: pentimento_ipc::FrameRange,
     /// Preserve a manually chosen frame count even if a clip happens to fit.
     pub follow_last_key: bool,
+    pub camera: Option<CameraMove>,
+    /// Those of the project that it can go to, by their number.
+    pub cameras: Vec<(u32, String)>,
     pub samples: u32,
     pub bounces: u32,
     pub seed: u32,
@@ -333,6 +336,7 @@ impl FileOperation {
                         object: sequence.object.clone(),
                         clip: sequence.clip.clone(),
                         additional: crate::timeline::targets(&sequence.additional),
+                        camera: sequence.camera,
                         range: sequence.range,
                         path,
                         profile: pentimento_ipc::RenderProfile {

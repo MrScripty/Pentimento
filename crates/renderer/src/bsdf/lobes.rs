@@ -211,6 +211,9 @@ impl Hit {
     }
 
     pub(crate) fn guide_color(&self, view: Vec3) -> Vec3 {
+        if self.hair.is_some() {
+            return self.color;
+        }
         let bare = self.bare_color(view) * self.share;
         match &self.fuzz {
             Some(fuzz) if !self.unlit => {

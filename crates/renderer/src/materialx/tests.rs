@@ -8,6 +8,10 @@ pub(super) fn sample(graph: &MaterialX, u: f32) -> Hit {
 
 pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) -> Hit {
     let object = Geometry {
+        fog: false,
+        density: None,
+        later_frames: Vec::new(),
+        later_normals: Vec::new(),
         name: "material probe".into(),
         index: 0,
         id: 0,
@@ -20,16 +24,17 @@ pub(super) fn sample_in(graph: &MaterialX, u: f32, working_space: ColorSpace) ->
             vec![[0, 1, 2]],
             vec![[0., 0.], [1., 0.], [0., 1.]],
         )
-        .unwrap(),
-        normals: vec![Vec3::Z; 3],
-        colors: vec![],
+        .unwrap()
+        .into(),
+        normals: vec![Vec3::Z; 3].into(),
+        colors: Default::default(),
     };
     let point = SurfacePoint {
         face: 0,
         barycentric: Vec3::new(0.875 - u, u, 0.125),
         position: Vec3::new(1. + u, 0.125, 0.),
     };
-    graph.hit(&object, &point, Vec3::Z, true, working_space, Vec3::Z)
+    graph.hit(&object, (&point, 0.), Vec3::Z, true, working_space, Vec3::Z)
 }
 
 #[test]

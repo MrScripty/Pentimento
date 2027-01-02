@@ -205,6 +205,52 @@ impl Renderer {
         Ok(())
     }
 
+    /// The materials of the scene, in the order in which they were given.
+    pub fn looks(&self) -> &[Material] {
+        &self.studio.materials
+    }
+
+    /// Give the objects other values of their materials. Geometry, textures and MaterialX
+    /// graphs stay, so this takes no longer than a change of the camera. An object that
+    /// begins or ends to glow or to let light pass makes the next picture on the GPU copy
+    /// the scene again, as do other values of fog. An object can't turn into fog or back.
+    /// A failure keeps the previous materials.
+    pub fn set_looks(&mut self, looks: Vec<Material>) -> Result<(), String> {
+        let studio = &mut self.studio;
+        if looks.len() != studio.materials.len() {
+            return Err("The scene has another number of materials".into());
+        }
+        crate::input::validate_materials(&looks, &studio.textures)?;
+        let pairs = || looks.iter().zip(&studio.materials);
+        if pairs().any(|(new, old)| new.fog.is_some() != old.fog.is_some()) {
+            return Err("An object that turns into fog or back needs a new scene".into());
+        }
+        let same = pairs()
+            .all(|(new, old)| emitter::role(new) == emitter::role(old) && new.fog == old.fog);
+        let old = std::mem::replace(&mut studio.materials, looks);
+        if !same {
+            let tables = emitter::Emitters::new(studio)
+                .and_then(|emitters| Ok((emitters, crate::volume::Volumes::new(studio)?)));
+            match tables {
+                Ok(tables) => (studio.emitters, studio.volumes) = tables,
+                Err(message) => {
+                    studio.materials = old;
+                    return Err(message);
+                }
+            }
+        }
+        #[cfg(feature = "gpu")]
+        if !same {
+            self.tracer = None;
+        } else if let Some(tracer) = &mut self.tracer
+            && tracer.set_looks(&self.studio).is_err()
+        {
+            // The next picture tells what is wrong with the device.
+            self.tracer = None;
+        }
+        Ok(())
+    }
+
     /// The color space used for light transport in the prepared scene.
     pub fn working_space(&self) -> ColorSpace {
         self.studio.working_space
@@ -226,6 +272,12 @@ impl Renderer {
                 && object.surface.face_uvs(0).is_none()
             {
                 return Err(format!("MaterialX needs UVs on object {}", object.id));
+            }
+            if graph.is_some() && object.surface.strands().is_some() {
+                let id = object.id;
+                return Err(format!(
+                    "MaterialX can't describe the strands of object {id} yet"
+                ));
             }
             next.push(graph);
         }
@@ -284,6 +336,7 @@ impl Renderer {
             .then(|| self.working_space().transform_to(options.output_space));
         let variance_transform = output.filter(|_| options.passes);
         let mut passes = job.allocate_passes(options)?;
+        let moving = self.studio.moves();
         while job.first < job.pixels.len() {
             let count = MAX_RAYS.min(job.pixels.len() - job.first);
             let mut tile = vec![Pixel::default(); count];
@@ -295,7 +348,8 @@ impl Renderer {
                     .map(|(index, _)| Work {
                         index,
                         path: {
-                            let mut path = job.lens.path(&job.settings, job.first + index, sample);
+                            let mut path =
+                                (job.lens).path(&job.settings, job.first + index, sample, moving);
                             path.recording = capture.as_ref().map(|c| c.start());
                             path
                         },
@@ -436,7 +490,7 @@ impl Film {
     fn step(&self, studio: &Studio, rays: &mut [Work]) -> Result<(), String> {
         rays.par_iter_mut().try_for_each(|ray| {
             let path = &mut ray.path;
-            let hit = studio.visible(path.origin, path.dir, &mut path.random);
+            let hit = studio.visible(path.origin, path.dir, path.moment, &mut path.random);
             path.glass.check(hit.as_ref())?;
             let primary = path.depth == 0;
             if primary && let Some(hit) = &hit {

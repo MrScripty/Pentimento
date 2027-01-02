@@ -102,7 +102,14 @@ struct View {
     output: [[f32; 4]; 3],
     patience: f32,
     least: f32,
-    padding: [f32; 2],
+    travels: u32,
+    padding: f32,
+    end_eye: [f32; 3],
+    end_scale: f32,
+    target: [f32; 3],
+    end_aperture: f32,
+    end_target: [f32; 3],
+    end_focus: f32,
 }
 
 fn columns(m: Mat3) -> [[f32; 4]; 3] {
@@ -264,6 +271,12 @@ impl Gpu {
 /// What does not change with the light.
 struct Solid {
     extras: Extras,
+    /// Whether any object moves while the shutter is open.
+    moves: bool,
+    /// Whether objects share shapes.
+    copies: bool,
+    /// Whether any object is hair.
+    strands: bool,
     /// Where the attributes tell about fog.
     fog: u32,
     nodes: Buffer,
@@ -309,7 +322,7 @@ impl Solid {
             scene::graph_pictures(studio, &written.pictures, &mut pages)?;
         }
         let fog = if studio.volumes.active() {
-            studio.volumes.packed(studio.lights.unit())
+            studio.volumes.packed(studio.lights.unit())?
         } else {
             Vec::new()
         };
@@ -323,6 +336,9 @@ impl Solid {
         let (pages, images) = pages.upload(gpu)?;
         Ok(Self {
             extras,
+            moves: studio.moves(),
+            copies: studio.objects.iter().any(|o| o.surface.place().is_some()),
+            strands: studio.objects.iter().any(|o| o.surface.strands().is_some()),
             fog,
             nodes,
             triangles,
@@ -415,7 +431,7 @@ fn group(
     })
 }
 
-fn compile(gpu: &Gpu, source: &str, entry: &str, halton: bool) -> Result<ComputePipeline, String> {
+fn compile(gpu: &Gpu, source: &str, entry: &str, way: Way) -> Result<ComputePipeline, String> {
     checked(&gpu.device, || {
         let module = gpu.device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Path tracer"),
@@ -429,7 +445,12 @@ fn compile(gpu: &Gpu, source: &str, entry: &str, halton: bool) -> Result<Compute
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: PipelineCompilationOptions {
-                    constants: &[("HALTON", f64::from(halton))],
+                    constants: &[
+                        ("HALTON", f64::from(way.halton)),
+                        ("MOTION", f64::from(way.motion)),
+                        ("COPIES", f64::from(way.copies)),
+                        ("STRANDS", f64::from(way.strands)),
+                    ],
                     ..Default::default()
                 },
                 cache: None,
@@ -456,6 +477,7 @@ impl Extras {
         [
             part!("scene"),
             part!("random"),
+            part!("hair"),
             part!("bsdf"),
             part!("below"),
             part!("lights"),
@@ -481,7 +503,22 @@ impl Extras {
     }
 }
 
-type Variant = ([bool; 2], ComputePipeline);
+/// How pictures are traced, each way with a compiled shader of its own.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Way {
+    /// Keep the light of each source apart.
+    record: bool,
+    /// Take Halton's numbers.
+    halton: bool,
+    /// Something moves while the shutter is open.
+    motion: bool,
+    /// Objects share shapes.
+    copies: bool,
+    /// There is hair.
+    strands: bool,
+}
+
+type Variant = (Way, ComputePipeline);
 
 /// The device with the compiled shader. Drivers take seconds to compile it, so every scene
 /// uses the same one.
@@ -489,8 +526,7 @@ type Variant = ([bool; 2], ComputePipeline);
 struct Engine {
     gpu: Gpu,
     cleaner: ComputePipeline,
-    /// Compiled for the first picture that needs them, by whether they keep the light of each source apart and
-    /// whether they take Halton's numbers.
+    /// Compiled for the first picture that needs them.
     pipelines: Arc<Mutex<Vec<Variant>>>,
     extras: Arc<Extras>,
     lost: Arc<AtomicBool>,
@@ -526,27 +562,27 @@ impl Engine {
             extras: Arc::default(),
             lost,
         };
-        engine.pipeline(false, false)?;
+        engine.pipeline(Way::default())?;
         Ok(engine)
     }
 
-    fn pipeline(&self, record: bool, halton: bool) -> Result<ComputePipeline, String> {
+    fn pipeline(&self, way: Way) -> Result<ComputePipeline, String> {
         let mut ready = self
             .pipelines
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, pipeline)) = ready.iter().find(|(way, _)| *way == [record, halton]) {
+        if let Some((_, pipeline)) = ready.iter().find(|(known, _)| *known == way) {
             return Ok(pipeline.clone());
         }
         let limits = self.gpu.device.limits();
-        if record
+        if way.record
             && (limits.max_storage_buffers_per_shader_stage < 18
                 || limits.max_bindings_per_bind_group < 15)
         {
             return Err("This GPU cannot keep the lights apart. Choose the CPU.".into());
         }
-        let pipeline = compile(&self.gpu, &self.extras.shader(record), "main", halton)?;
-        ready.push(([record, halton], pipeline.clone()));
+        let pipeline = compile(&self.gpu, &self.extras.shader(way.record), "main", way)?;
+        ready.push((way, pipeline.clone()));
         Ok(pipeline)
     }
 
@@ -602,6 +638,13 @@ impl Tracer {
         })
     }
 
+    /// The materials of the scene have other values. What they let pass stayed the same.
+    pub fn set_looks(&mut self, studio: &Studio) -> Result<(), String> {
+        let gpu = &self.engine.gpu;
+        self.solid.looks = gpu.storage("Materials", &scene::looks(studio))?;
+        Ok(())
+    }
+
     /// The light of the scene changed.
     pub fn forget_lights(&mut self) {
         self.lit = None;
@@ -637,7 +680,7 @@ impl Tracer {
         }
         let [x, y] = camera.at;
         let record = parts.map_or(0, |count| HEAD + 3 * count);
-        let view = View {
+        let mut view = View {
             record: record as u32,
             eye: camera.eye.to_array(),
             forward: camera.forward.to_array(),
@@ -664,8 +707,16 @@ impl Tracer {
             least: job
                 .noise_threshold
                 .map_or(0., |t| crate::shot::native::least_samples(t) as f32),
+            target: camera.target.to_array(),
             ..lit.view
         };
+        if let Some(end) = camera.end {
+            view.travels = 1;
+            view.end_eye = end.eye.to_array();
+            view.end_target = end.target.to_array();
+            (view.end_scale, view.end_aperture, view.end_focus) =
+                (end.scale, end.aperture, end.focus);
+        }
         let gpu = self.engine.gpu.clone();
         let limit = gpu.device.limits().max_compute_workgroups_per_dimension;
         if s.width.max(s.height).div_ceil(GROUP) > limit {
@@ -704,8 +755,13 @@ impl Tracer {
         if let Some(own) = &recorder {
             buffers.extend([&own.parts, &own.others]);
         }
-        let halton = job.view.sampler == crate::Sampler::Halton;
-        let pipeline = self.engine.pipeline(recorder.is_some(), halton)?;
+        let pipeline = self.engine.pipeline(Way {
+            record: recorder.is_some(),
+            halton: job.view.sampler == crate::Sampler::Halton,
+            motion: camera.end.is_some() || solid.moves,
+            copies: solid.copies,
+            strands: solid.strands,
+        })?;
         let pages: Vec<_> = lit.pages.iter().chain(&solid.constants).collect();
         let textures = group(&gpu, &pipeline, 1, &pages)?;
         let groups = [group(&gpu, &pipeline, 0, &buffers)?, textures];
@@ -737,6 +793,9 @@ pub(crate) struct Camera {
     pub scale: f32,
     pub aperture: f32,
     pub focus: f32,
+    pub target: Vec3,
+    /// Where it is when the shutter closes, if it moves.
+    pub end: Option<crate::shot::Stand>,
     /// Pixels of the whole frame, and where the picture lies in it.
     pub frame: [u32; 2],
     pub at: [u32; 2],
@@ -971,7 +1030,7 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {{
     var w: vec3f;
     {}
     let tri = triangles[id.x];
-    var p = site_of(id.x, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
+    var p = site_of(id.x, tri.object, w, tri.a * w.x + tri.b * w.y + tri.c * w.z);
     p.view = p.normal;
     let place = id.y * {}u + id.x;
     // Nothing here may be left out of the layout.
@@ -987,7 +1046,7 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {{
         graphs: written.text + &main,
         fog: false,
     };
-    let pipeline = compile(gpu, &extras.shader(false), "probe", false)?;
+    let pipeline = compile(gpu, &extras.shader(false), "probe", Way::default())?;
     let numbers = vec![Some(0); studio.objects.len()];
     let attributes = scene::attributes(studio, &mut tree.objects, &numbers, &[])?;
     let view = View {

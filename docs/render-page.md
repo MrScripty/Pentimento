@@ -127,6 +127,65 @@ name to look through it again. The camera symbol gives it the present view.
 its sides. A picture is as high as the whole window, so the bars at the top and
 bottom of the window cover a little of it.
 
+## Motion blur
+
+Switch **Motion blur** on in the camera panel and choose how long the shutter stays
+open. Half the time between two frames looks like film: 21 ms at 24 frames per second.
+The blur shows in the traced view and in saved pictures and frames. The viewport stays
+sharp.
+
+Objects that a clip moves or bends are blurred, and so is everything in frames whose
+camera moves. The picture of a clip that is paused takes the time around the playhead.
+The traced view is a picture of a scene at rest, so orbiting does not blur it.
+
+Lamps, painted canvases, water and haze hold still during a picture. Light maps are
+made without blur. An object that is animated can't also be displaced by its material
+while the shutter is open.
+
+**Animate the camera…** in the render queue makes frames in which the camera goes
+around its target or to a saved camera. **Render frames…** in the timeline offers the
+same for a clip, so both can move together. A full turn ends one frame before the
+first would repeat, so the frames loop.
+
+## Smoke, clouds and fire
+
+Check **Smoke** in the material panel to fill an object with smoke in place of its
+surface. Any closed shape can hold it. Color is that of the smoke, and **Glow** makes
+fire of it. The smoke shows in traced pictures. In the viewport the object turns
+translucent, and its opacity there changes nothing in the picture.
+
+- **Thickness** tells how often light meets a particle within a metre. Fog has less
+  than 0.1, a small cloud 10 and more.
+- **Billows** sets how deep the valleys between billows are. **Billow size** is that of
+  the largest ones as a share of the object, and **Other billows** draws new ones.
+- **Soft edges** lets the smoke begin gradually.
+- **Direction** says where light goes from a particle. Water droplets send most of it
+  straight on, which gives clouds their bright rims against the sun.
+- **Smoke detail** is the number of cells along the longest side.
+
+Light is scattered as often as it takes, whatever the limit of bounces is. White smoke
+therefore stays white. Objects with smoke may lie in each other and in everything else,
+up to 16 of them. They hold still during a picture, even if a clip moves them.
+
+## Hair, fur and grass
+
+Check **Hair** in the material panel to let hair grow on an object. Each strand has the
+color that the surface has at its root, so paint the object to give it stripes or spots.
+The hair shows in traced pictures. The viewport only shows the object.
+
+- **Strands** is how many there are on the whole object, up to a million.
+- **Hair length** is a share of the longest side of the object.
+- **Hair thickness** is that at the root in millimetres. Strands get thinner to their
+  tips.
+- **Droop** lets it hang down. It lies on the surface rather than going through.
+- **Curls**, **Tufts** and **Unruly** set how it curls, comes together at the tips and
+  differs from strand to strand. **Other hair** draws new ones.
+- **Hair roughness** makes the highlights of the strands wider and duller.
+
+Light goes through bright hair from strand to strand. Blond and white hair therefore need
+more bounces than other things, 8 or more. Hair goes along with the animation of its
+object and is blurred with it. An object that is filled with smoke has none.
+
 ## Brushed metal, films and rainbows
 
 The material of an object has four looks that only traced pictures show in full:

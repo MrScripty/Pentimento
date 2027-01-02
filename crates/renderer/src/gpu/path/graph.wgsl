@@ -373,8 +373,8 @@ struct Site {
     view: vec3f,
 }
 
-fn site_of(triangle: u32, weights: vec3f, position: vec3f) -> Site {
-    let tri = triangles[triangle];
+fn site_of(triangle: u32, number: u32, weights: vec3f, position: vec3f) -> Site {
+    let tri = triangle_at(triangle, number);
     let object = objects[tri.object];
     let corners = corners_of(object, tri.face);
     var p: Site;
@@ -383,7 +383,7 @@ fn site_of(triangle: u32, weights: vec3f, position: vec3f) -> Site {
     p.weights = weights;
     p.position = position;
     let across = cross(tri.b - tri.a, tri.c - tri.a);
-    p.normal = authored_normal(object, corners, weights, across / max(length(across), 1e-37));
+    p.normal = authored_normal(object, corners, weights, across / max(length(across), 1e-37), false);
     if object.uvs != NONE {
         p.uv = uv_of(object, corners.x) * weights.x + uv_of(object, corners.y) * weights.y + uv_of(object, corners.z) * weights.z;
     }
@@ -397,8 +397,8 @@ fn site_of(triangle: u32, weights: vec3f, position: vec3f) -> Site {
     return p;
 }
 
-fn graph_at(number: u32, triangle: u32, weights: vec3f, position: vec3f, view: vec3f, hit: ptr<function, Hit>) {
-    var p = site_of(triangle, weights, position);
+fn graph_at(number: u32, triangle: u32, object: u32, weights: vec3f, position: vec3f, view: vec3f, hit: ptr<function, Hit>) {
+    var p = site_of(triangle, object, weights, position);
     p.view = view;
     graph_hit(number, p, hit);
 }
@@ -415,9 +415,9 @@ fn chance_of(p: Site) -> f32 {
 
 // Moved by these shares of the two edges.
 fn beside_site(p: Site, by: vec2f) -> Site {
-    let tri = triangles[p.triangle];
+    let tri = triangle_at(p.triangle, p.object);
     let place = p.position + (tri.b - tri.a) * by.x + (tri.c - tri.a) * by.y;
-    return site_of(p.triangle, p.weights + vec3f(-by.x - by.y, by.x, by.y), place);
+    return site_of(p.triangle, p.object, p.weights + vec3f(-by.x - by.y, by.x, by.y), place);
 }
 
 // Behind the number of its graph an object keeps the time, its place in the world, and
@@ -427,6 +427,21 @@ fn seconds_of(p: Site) -> f32 {
 }
 
 fn frame_of(p: Site, to_world: bool) -> mat4x3f {
+    let motion = objects[p.object].motion;
+    if MOTION && motion != NONE {
+        let step = step_at(motion);
+        var m: mat4x3f;
+        for (var i = 0u; i < 4u; i++) {
+            let at = motion + FRAMES + 12u * step.before + 3u * i;
+            let start = bitcast<vec3f>(vec3u(attributes[at], attributes[at + 1u], attributes[at + 2u]));
+            let end = bitcast<vec3f>(vec3u(attributes[at + 12u], attributes[at + 13u], attributes[at + 14u]));
+            m[i] = start * (1.0 - step.part) + end * step.part;
+        }
+        if to_world { return m; }
+        let rows = mat3x3f(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+        let back = transpose(rows) * (1.0 / dot(m[0], rows[0]));
+        return mat4x3f(back[0], back[1], back[2], -(back * m[3]));
+    }
     let first = objects[p.object].graph + select(14u, 2u, to_world);
     var m: mat4x3f;
     for (var i = 0u; i < 4u; i++) {
@@ -451,7 +466,7 @@ fn moved_normal(p: Site, v: vec3f, to_world: bool) -> vec3f {
 
 // A direction along the texture, or the other one without texture coordinates.
 fn along_texture(p: Site, v: vec3f, otherwise: vec3f) -> vec3f {
-    let tri = triangles[p.triangle];
+    let tri = triangle_at(p.triangle, p.object);
     let object = objects[p.object];
     if object.uvs == NONE { return otherwise; }
     let corners = corners_of(object, tri.face);

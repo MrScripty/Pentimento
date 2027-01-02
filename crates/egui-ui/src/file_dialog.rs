@@ -5,19 +5,27 @@ use crate::{
     egui::{self, Key, Ui},
     state::{EguiUiRuntime, EguiUiSnapshot},
     theme::{self, ERROR, MUTED, STRONG},
-    widgets::{check, hint, name_field, toggle_action},
+    widgets::{Dropdown, Entry, Slider, check, hint, name_field, toggle_action},
 };
 use pentimento_frontend_core::file_dialog::FileDialog;
 use pentimento_frontend_core::files::{
     BAKE_COORDINATES, BakeOptions, FileOperation, PICTURE_SIDE, PICTURE_SIZES, SHAPES,
 };
-use pentimento_ipc::BakeRequest;
+use pentimento_frontend_core::numbers::Range;
+use pentimento_ipc::{BakeRequest, CameraMove};
 
 use crate::companions;
 
 pub(crate) fn ask(operation: FileOperation, state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime) {
     if runtime.file_dialog.is_none() {
         runtime.file_dialog = FileDialog::new(operation, state);
+    }
+}
+
+/// Frames in which only the camera moves.
+pub(crate) fn ask_camera(state: &EguiUiSnapshot, runtime: &mut EguiUiRuntime) {
+    if runtime.file_dialog.is_none() {
+        runtime.file_dialog = FileDialog::for_camera(state);
     }
 }
 
@@ -274,14 +282,48 @@ fn bake(ui: &mut Ui, bake: &mut BakeOptions) {
     }
 }
 
+/// What the camera does, and how far. It has to move where no clip is played.
+fn camera(
+    ui: &mut Ui,
+    sequence: &mut pentimento_frontend_core::files::SequenceOptions,
+    clip: bool,
+) {
+    let turn = Some(CameraMove::Turn { degrees: 360.0 });
+    let mut ways = vec![Entry::new(turn, "Turns around")];
+    if clip {
+        ways.insert(0, Entry::new(None, "Stays"));
+    }
+    for (id, name) in &sequence.cameras {
+        let way = Some(CameraMove::To { camera: *id });
+        ways.push(Entry::new(way, name));
+    }
+    let now = match sequence.camera {
+        Some(CameraMove::Turn { .. }) => turn,
+        other => other,
+    };
+    if let Some(next) = Dropdown::new("Camera").show(ui, Some(now), &ways) {
+        sequence.camera = next;
+    }
+    if let Some(CameraMove::Turn { degrees }) = &mut sequence.camera {
+        let range = Range::new(-720.0, 720.0, 1.0);
+        let slider = Slider::new("Turn by", *degrees, range).unit("\u{b0}").hint(
+            "Around what the camera looks at. Two numbers with opposite signs go opposite ways.",
+        );
+        *degrees = slider.show(ui).unwrap_or(*degrees);
+    }
+}
+
 fn frames(
     ui: &mut Ui,
     sequence: &mut pentimento_frontend_core::files::SequenceOptions,
     actors: &[pentimento_ipc::AnimatedObject],
 ) {
-    ui.label(
-        egui::RichText::new(format!("{}  ·  {:.3} s", sequence.clip, sequence.end)).color(STRONG),
-    );
+    let clip = !sequence.clip.is_empty();
+    if clip {
+        let text = format!("{}  ·  {:.3} s", sequence.clip, sequence.end);
+        ui.label(egui::RichText::new(text).color(STRONG));
+    }
+    camera(ui, sequence, clip);
     if !actors.is_empty()
         && companions::render(ui, &mut sequence.additional, actors)
         && sequence.follow_last_key
@@ -323,12 +365,13 @@ fn frames(
         }
     });
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button("Through last key")
-            .on_hover_text(
-                "Keep the frame count in sync with clip lengths, start time and frame rate",
-            )
-            .clicked()
+        if clip
+            && ui
+                .button("Through last key")
+                .on_hover_text(
+                    "Keep the frame count in sync with clip lengths, start time and frame rate",
+                )
+                .clicked()
         {
             sequence.follow_last_key = true;
             sequence.range.frames = sequence.through_end();

@@ -1,5 +1,6 @@
 //! Object mode: material, lights, surroundings and camera.
 use super::*;
+use pentimento_ipc::{Hair, Smoke};
 
 pub(super) fn look() -> LookState {
     LookState {
@@ -114,6 +115,57 @@ fn the_material_of_the_selected_object_changes_one_value_at_a_time() {
     };
     h = with(coated);
     assert!(h.has("Coat roughness"));
+}
+
+#[test]
+fn an_object_is_filled_with_smoke_and_becomes_solid_again() {
+    let set = |commands| match asked(commands) {
+        LookCommand::SetMaterial(material) => material,
+        other => panic!("{other:?}"),
+    };
+    let mut h = with(|_| {});
+    assert!(!h.has("Thickness") && !h.has("Billows"));
+    let filled = set(h.click("Smoke"));
+    let smoke = filled.optics.smoke.unwrap();
+    assert!(smoke == Smoke::default() && filled.opacity < 1.0);
+
+    let mut h = with(|look| look.material.as_mut().unwrap().material = filled.clone());
+    let thicker = set(h.number("Smoke detail", "128")).optics.smoke.unwrap();
+    assert_eq!(
+        thicker,
+        Smoke {
+            detail: 128,
+            ..smoke
+        }
+    );
+    let other = set(h.click("Other billows")).optics.smoke.unwrap();
+    assert_ne!(other.seed, smoke.seed);
+    let solid = set(h.click("Smoke"));
+    assert!(solid.optics.smoke.is_none() && solid.opacity == 1.0);
+}
+
+#[test]
+fn hair_grows_on_an_object_but_not_on_smoke() {
+    let set = |commands| match asked(commands) {
+        LookCommand::SetMaterial(material) => material,
+        other => panic!("{other:?}"),
+    };
+    let mut h = with(|_| {});
+    assert!(!h.has("Strands"));
+    let grown = set(h.click("Hair"));
+    assert_eq!(grown.optics.hair, Some(Hair::default()));
+    let mut h = with(|look| look.material.as_mut().unwrap().material = grown.clone());
+    let more = set(h.number("Strands", "50000")).optics.hair.unwrap();
+    assert_eq!(more.count, 50_000);
+    let other = set(h.click("Other hair")).optics.hair.unwrap();
+    assert_ne!(other.seed, more.seed);
+    assert!(set(h.click("Hair")).optics.hair.is_none());
+    let mut h = with(|look| {
+        let material = &mut look.material.as_mut().unwrap().material;
+        *material = grown;
+        material.optics.smoke = Some(Smoke::default());
+    });
+    assert!(!h.has("Strands"));
 }
 
 #[test]
@@ -324,6 +376,17 @@ fn the_camera_and_the_turntable_are_set() {
         asked(h.click("Pick focus")),
         LookCommand::PickFocus { active: true }
     ));
+    match asked(h.click("Motion blur")) {
+        LookCommand::SetView(view) => assert_eq!(view.shutter, 1.0 / 48.0),
+        other => panic!("{other:?}"),
+    }
+    let mut h = with(|look| look.view.shutter = 0.01);
+    match asked(h.number("Shutter", "40")) {
+        LookCommand::SetView(view) => assert!((view.shutter - 0.04).abs() < 1e-6),
+        other => panic!("{other:?}"),
+    }
+    // With fewer values of the lens the rest of the dock is in view.
+    let mut h = with(|_| {});
     h.unfold("Present");
     // The length of a turn is kept until the turntable starts.
     assert!(h.number("One turn takes", "30").is_empty());

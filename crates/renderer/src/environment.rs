@@ -75,7 +75,7 @@ impl EnvironmentSampler {
         })
     }
 
-    fn sample(&self, random: &mut Random) -> (Vec3, f32) {
+    pub(super) fn sample(&self, random: &mut Random) -> (Vec3, f32) {
         let target = f64::from(random.next());
         let cell = self.cumulative[1..].partition_point(|&bound| bound <= target);
         (direction(cell, random.pair()), self.density(cell))
@@ -90,6 +90,28 @@ impl EnvironmentSampler {
 }
 
 impl Studio {
+    /// A direction where the surroundings are bright, with their light that arrives from
+    /// there and its density.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sky_sample(
+        &self,
+        origin: Vec3,
+        moment: f32,
+        random: &mut Random,
+    ) -> Option<(Vec3, glam::Vec4)> {
+        if self.environment.cumulative.is_empty() {
+            return None;
+        }
+        let (dir, density) = self.environment.sample(random);
+        let pass = self.mesh_visibility(origin, dir, f32::INFINITY, moment);
+        if pass <= 0. {
+            return None;
+        }
+        let light = self.sky(dir, false, Vec2::ZERO) * pass;
+        let light = light * self.volume_pass(origin, dir, f32::INFINITY);
+        Some((dir, light.extend(density)))
+    }
+
     pub(super) fn sample_environment(
         &self,
         hit: &Hit,
@@ -101,12 +123,13 @@ impl Studio {
         if self.environment.cumulative.is_empty() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
-        let incoming = |dir| {
-            let pass = self.mesh_visibility(origin, dir, f32::INFINITY);
+        let incoming = |dir: Vec3| {
+            let origin = origin + dir * hit.clearance(dir);
+            let pass = self.mesh_visibility(origin, dir, f32::INFINITY, hit.moment);
             self.sky(dir, false, Vec2::ZERO) * pass * self.volume_pass(origin, dir, f32::INFINITY)
         };
         let (dir, density) = self.environment.sample(random);
-        let cosine = hit.normal.dot(dir);
+        let cosine = hit.facing(dir);
         let mut light = Vec3::ZERO;
         let mut diffuse = Vec3::ZERO;
         if hit.reflects(dir) {

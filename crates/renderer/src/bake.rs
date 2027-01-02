@@ -512,10 +512,10 @@ impl Atlas<'_> {
             position: a * w.x + b * w.y + c * w.z,
         };
         let normal = object
-            .normal(&point)
+            .normal(&point, 0.)
             .ok_or("Invalid bake receiver normal")?;
         self.studio
-            .shade(object, point, -normal)
+            .shade(object, point, -normal, 0.)
             .ok_or_else(|| "Invalid receiver shading".into())
     }
 
@@ -537,7 +537,7 @@ impl Atlas<'_> {
                 continue;
             }
             let pass = if sample.shadows {
-                studio.transmission(origin, sample.direction, sample.distance)
+                studio.transmission(origin, sample.direction, sample.distance, 0.)
             } else {
                 studio.volume_pass(origin, sample.direction, sample.distance)
             };
@@ -567,7 +567,7 @@ impl Atlas<'_> {
         let mut path = LightPath::indirect(origin, dir, random);
         path.recording = scratch.take();
         let incoming = loop {
-            let hit = studio.visible(path.origin, path.dir, &mut path.random);
+            let hit = studio.visible(path.origin, path.dir, 0., &mut path.random);
             if self.settings.bounces == 0 {
                 let distance = hit
                     .as_ref()
@@ -577,7 +577,8 @@ impl Atlas<'_> {
                     Some(h) => (1, h.emission),
                 };
                 if studio.volumes.active() {
-                    let (pass, emission) = studio.unscattered_volume(origin, dir, distance);
+                    let (pass, emission) =
+                        studio.unscattered_volume(origin, dir, distance, &mut path.random);
                     self.groups
                         .direct(&mut sum.groups, source, pass * value * weight);
                     self.groups.direct(&mut sum.groups, 1, emission * weight);
@@ -648,6 +649,9 @@ impl Renderer {
         let mut faces = Vec::with_capacity(face_count);
         let scale = DVec2::new(width as f64, height as f64);
         for (object, &(id, corners)) in objects.into_iter().zip(receivers) {
+            if object.surface.strands().is_some() {
+                return Err(format!("The strands of object {id} can't receive a bake"));
+            }
             if object.volume_only() {
                 return Err(format!(
                     "Volume boundary {id} cannot receive a surface bake"

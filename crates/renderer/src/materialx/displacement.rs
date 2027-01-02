@@ -8,8 +8,8 @@ use painting::{RayIndex, RayMesh};
 use std::collections::BTreeMap;
 
 struct MeshState {
-    surface: RayMesh,
-    normals: Vec<Vec3>,
+    surface: crate::shape::Surface,
+    normals: std::sync::Arc<Vec<Vec3>>,
 }
 
 #[derive(Default)]
@@ -109,7 +109,7 @@ impl Displacement {
             let axis = |direction| {
                 sample
                     .object
-                    .mapped_normal(sample.point.face, normal, direction, false)
+                    .mapped_normal(sample.point.face, normal, direction, false, 0.)
                     .ok_or("vector displacement requires non-degenerate UVs")
             };
             offset += axis(Vec3::X)? * d.x + axis(Vec3::Y)? * d.y;
@@ -118,6 +118,9 @@ impl Displacement {
     }
 
     fn apply(&self, object: &Geometry, working_space: ColorSpace) -> Result<MeshState, String> {
+        if !object.surface.later().is_empty() {
+            return Err("a moving mesh cannot be displaced".into());
+        }
         let count = object.normals.len();
         let faces = object.surface.face_count();
         // Include temporary accumulators, geometry and both ray-index builds.
@@ -157,13 +160,14 @@ impl Displacement {
                     position: points[corner],
                     barycentric: [Vec3::X, Vec3::Y, Vec3::Z][corner],
                 };
-                let normal = object.normal(&point).ok_or("invalid original normal")?;
+                let normal = object.normal(&point, 0.).ok_or("invalid original normal")?;
                 let sample = Sample {
                     object,
                     point: &point,
                     normal,
                     working_space,
                     seconds: 0.,
+                    moment: 0.,
                     view: normal,
                 };
                 offsets[i] += self.offset(&sample, &mut registers)?.as_dvec3();
@@ -199,7 +203,8 @@ impl Displacement {
         // Rotate the supplied shading normals with the change in the
         // area-weighted geometric normal. This preserves authored smoothing,
         // hard edges and the input's winding convention on mirrored meshes.
-        let mut normals = object.normals.clone();
+        let turned = object.normals.iter().map(|n| object.surface.turned(*n));
+        let mut normals: Vec<_> = turned.collect();
         for (i, n) in normals.iter_mut().enumerate() {
             if let (Some(a), Some(b)) = (before[i].try_normalize(), after[i].try_normalize()) {
                 *n = (Quat::from_rotation_arc(a.as_vec3(), b.as_vec3()) * *n).normalize_or_zero();
@@ -207,6 +212,9 @@ impl Displacement {
         }
         let surface = RayMesh::new(positions, triangles, uvs)
             .map_err(|e| format!("invalid displaced mesh: {e:?}"))?;
-        Ok(MeshState { surface, normals })
+        Ok(MeshState {
+            surface: surface.into(),
+            normals: normals.into(),
+        })
     }
 }

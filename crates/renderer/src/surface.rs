@@ -4,19 +4,32 @@ use super::*;
 
 impl Geometry {
     /// Interpolate smooth normals, falling back to the geometric face normal.
-    pub(super) fn normal(&self, point: &painting::SurfacePoint) -> Option<Vec3> {
+    pub(super) fn normal(&self, point: &painting::SurfacePoint, moment: f32) -> Option<Vec3> {
         let corners = self.surface.render_corners(point.face);
-        let [a, b, c] = corners.map(|v| self.normals[v as usize]);
+        let [a, b, c] = match self.later_normals.len() {
+            // Strands have their direction in place of a normal, which turns otherwise.
+            0 if self.surface.strands().is_some() => corners.map(|v| self.normals[v as usize]),
+            0 => corners.map(|v| self.surface.turned(self.normals[v as usize])),
+            steps => {
+                let (step, part) = painting::step_of(moment, steps);
+                let from = match step {
+                    0 => &self.normals,
+                    _ => &self.later_normals[step - 1],
+                };
+                let to = &self.later_normals[step];
+                corners.map(|v| from[v as usize].lerp(to[v as usize], part))
+            }
+        };
         let w = point.barycentric;
         (w.x * a + w.y * b + w.z * c).try_normalize().or_else(|| {
-            let [p, q, r] = self.surface.face_positions(point.face);
+            let [p, q, r] = self.surface.face_positions_at(point.face, moment);
             (q - p).cross(r - p).try_normalize()
         })
     }
 
     /// The direction of the first texture coordinate along the surface, and the one across.
-    fn tangents(&self, face: u32, normal: Vec3) -> Option<(Vec3, Vec3)> {
-        let [a, b, c] = self.surface.face_positions(face);
+    fn tangents(&self, face: u32, normal: Vec3, moment: f32) -> Option<(Vec3, Vec3)> {
+        let [a, b, c] = self.surface.face_positions_at(face, moment);
         let [s, t, u] = self.surface.face_uvs(face)?;
         let (first, second) = (t - s, u - s);
         let determinant = first.perp_dot(second);
@@ -35,8 +48,9 @@ impl Geometry {
         normal: Vec3,
         mut tangent_normal: Vec3,
         flip_y: bool,
+        moment: f32,
     ) -> Option<Vec3> {
-        let (tangent, other) = self.tangents(face, normal)?;
+        let (tangent, other) = self.tangents(face, normal, moment)?;
         if flip_y {
             tangent_normal.y = -tangent_normal.y;
         }
@@ -45,8 +59,8 @@ impl Geometry {
     }
 
     /// Where a highlight is stretched to.
-    pub(super) fn grain(&self, face: u32, normal: Vec3, turn: f32) -> Vec3 {
-        let (along, across) = self.tangents(face, normal).unwrap_or_else(|| {
+    pub(super) fn grain(&self, face: u32, normal: Vec3, turn: f32, moment: f32) -> Vec3 {
+        let (along, across) = self.tangents(face, normal, moment).unwrap_or_else(|| {
             let along = Vec3::Y
                 .cross(normal)
                 .try_normalize()
@@ -58,19 +72,18 @@ impl Geometry {
 }
 
 impl Studio {
-    pub(super) fn hit(&self, origin: Vec3, dir: Vec3, distance: f32) -> Option<Hit> {
+    pub(super) fn hit(&self, origin: Vec3, dir: Vec3, distance: f32, moment: f32) -> Option<Hit> {
         let (object, point) = self.index.nearest(origin, dir, distance, |i, limit| {
             let obj = &self.objects[i as usize];
             #[cfg(not(target_arch = "wasm32"))]
             if obj.volume_only() {
                 return None;
             }
-            let hit = obj
-                .surface
-                .raycast(origin, dir, limit, painting::FaceSides::Both)?;
+            let sides = painting::FaceSides::Both;
+            let hit = (obj.surface).raycast_at(origin, dir, limit, sides, moment)?;
             Some((hit.t, (obj, hit.point)))
         })?;
-        self.shade(object, point, dir)
+        self.shade(object, point, dir, moment)
     }
 
     pub(super) fn shade(
@@ -78,14 +91,21 @@ impl Studio {
         object: &Geometry,
         point: painting::SurfacePoint,
         dir: Vec3,
+        moment: f32,
     ) -> Option<Hit> {
-        let authored = object.normal(&point)?;
-        let mut hit = self.material(object, point, dir, authored)?;
-        hit.set_geometry(
-            object.surface.face_positions(point.face),
-            point.barycentric,
-            dir,
-        );
+        if let Some((strands, size)) = object.surface.strands() {
+            let radius = size * strands.radius(&point);
+            return self.strand(object, point, dir, (radius, moment));
+        }
+        let authored = object.normal(&point, moment)?;
+        let mut hit = self.material(object, point, dir, (authored, moment))?;
+        let corners = object.surface.face_positions_at(point.face, moment);
+        hit.set_geometry(corners, point.barycentric, dir, object.surface.apart());
+        if !object.surface.later().is_empty() && hit.emission != Vec3::ZERO {
+            // Lights are chosen by their areas as the shutter opens.
+            let area = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).length();
+            hit.light_cosine *= area(corners) / area(object.surface.face_positions(point.face));
+        }
         if hit.dielectric_boundary() {
             // Winding can be mirrored. The unperturbed normal selects the
             // exterior hemisphere, then the face decides which side was hit.
@@ -98,19 +118,59 @@ impl Studio {
         Some(hit)
     }
 
+    /// A strand of hair. What its material says holds for both of its sides.
+    fn strand(
+        &self,
+        object: &Geometry,
+        mut point: painting::SurfacePoint,
+        dir: Vec3,
+        (radius, moment): (f32, f32),
+    ) -> Option<Hit> {
+        let across = std::mem::take(&mut point.barycentric.z);
+        let along = object.surface.carried(object.normal(&point, moment)?);
+        let along = along.try_normalize()?;
+        let normal = along.cross(along.cross(dir)).try_normalize();
+        let normal = normal.unwrap_or_else(|| along.any_orthonormal_vector());
+        let hit = self.material(object, point, dir, (normal, moment))?;
+        let from = &self.materials[object.material].hair;
+        let hair = bsdf::Hair {
+            along,
+            across,
+            radius,
+            roughness: [hit.roughness, from.around],
+            tilt: from.tilt,
+            ior: hit.ior,
+            color: hit.color,
+        };
+        Some(Hit {
+            hair: Some(hair),
+            normal,
+            entering: true,
+            sheet: (0., Vec3::ZERO),
+            below: None,
+            opacity: 1.,
+            glass: 0.,
+            metallic: 0.,
+            emission: Vec3::ZERO,
+            unlit: false,
+            ..hit
+        })
+    }
+
     fn material(
         &self,
         object: &Geometry,
         point: painting::SurfacePoint,
         dir: Vec3,
-        mut normal: Vec3,
+        (mut normal, moment): (Vec3, f32),
     ) -> Option<Hit> {
         let corners = object.surface.render_corners(point.face);
         let w = point.barycentric;
         let entering = normal.dot(dir) <= 0.;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(graph) = &object.materialx {
-            let mut hit = graph.hit(object, &point, normal, entering, self.working_space, -dir);
+            let at = (&point, moment);
+            let mut hit = graph.hit(object, at, normal, entering, self.working_space, -dir);
             if hit.normal.dot(dir) > 0. {
                 hit.normal = if entering { normal } else { -normal };
             }
@@ -179,6 +239,7 @@ impl Studio {
                 normal,
                 texel.truncate() * 2. - 1.,
                 from.flip_normal_map_y,
+                moment,
             )
             && (mapped.dot(dir) <= 0.) == entering
         {
@@ -189,7 +250,7 @@ impl Studio {
         }
         let rough = (from.roughness * surface.y).clamp(0., 1.);
         let (stretch, roughness) = if from.anisotropy > 0. {
-            let along = object.grain(point.face, authored, from.anisotropy_rotation);
+            let along = object.grain(point.face, authored, from.anisotropy_rotation, moment);
             let (stretch, roughness) = bsdf::Stretch::new(rough, from.anisotropy, along);
             (Some(stretch), roughness)
         } else {
@@ -209,6 +270,7 @@ impl Studio {
                 .filter(|_| opacity >= 1.),
             offset_normal: Vec3::ZERO,
             light_cosine: 0.,
+            moment,
             unlit: from.unlit,
             position: point.position,
             normal,
@@ -245,6 +307,7 @@ impl Studio {
             metallic: (from.metallic * surface.z).clamp(0., 1.),
             roughness,
             stretch,
+            hair: None,
             film: bsdf::Film::new(
                 from.film_thickness,
                 from.film_ior,
@@ -258,8 +321,14 @@ impl Studio {
 
     /// Alpha coverage is sampled independently of the bounce budget. A cutout
     /// in a stack of leaves must still see the background at zero bounces.
-    pub(super) fn visible(&self, origin: Vec3, dir: Vec3, random: &mut Random) -> Option<Hit> {
-        let first = self.hit(origin, dir, f32::INFINITY)?;
+    pub(super) fn visible(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        moment: f32,
+        random: &mut Random,
+    ) -> Option<Hit> {
+        let first = self.hit(origin, dir, f32::INFINITY, moment)?;
         self.coverage(origin, dir, random, first)
     }
 
@@ -280,7 +349,7 @@ impl Studio {
                 return None;
             }
             origin = next;
-            hit = self.hit(origin, dir, f32::INFINITY)?;
+            hit = self.hit(origin, dir, f32::INFINITY, hit.moment)?;
         }
     }
 
@@ -290,7 +359,7 @@ impl Studio {
         let mut origin = start;
         let mut distance = step;
         while distance > 0. {
-            let Some(hit) = self.hit(origin, dir, distance) else {
+            let Some(hit) = self.hit(origin, dir, distance, 0.) else {
                 break;
             };
             if (1. - hit.glass) * hit.opacity > 0.5 {
@@ -308,8 +377,14 @@ impl Studio {
     }
 
     /// Light that comes through glass, cutouts and fog.
-    pub(super) fn transmission(&self, mut origin: Vec3, dir: Vec3, mut distance: f32) -> Vec3 {
-        let mut blocker = self.hit(origin, dir, distance);
+    pub(super) fn transmission(
+        &self,
+        mut origin: Vec3,
+        dir: Vec3,
+        mut distance: f32,
+        moment: f32,
+    ) -> Vec3 {
+        let mut blocker = self.hit(origin, dir, distance, moment);
         let mut amount = self.volume_pass(origin, dir, distance);
         while let Some(hit) = blocker {
             let filter = if hit.entering {
@@ -332,7 +407,7 @@ impl Studio {
             if distance <= 0. {
                 break;
             }
-            blocker = self.hit(origin, dir, distance);
+            blocker = self.hit(origin, dir, distance, moment);
         }
         amount
     }
@@ -392,7 +467,11 @@ mod tests {
             ..Default::default()
         };
         let mut studio = Studio::new(scene, Exposed).unwrap();
-        let sample = |studio: &Studio| studio.hit(Vec3::new(0.25, 0.25, 1.), -Vec3::Z, 2.).unwrap();
+        let sample = |studio: &Studio| {
+            studio
+                .hit(Vec3::new(0.25, 0.25, 1.), -Vec3::Z, 2., 0.)
+                .unwrap()
+        };
         let hit = sample(&studio);
         assert_eq!(hit.color, Vec3::new(0., 0.5, 1.));
         assert_eq!(hit.transmission_color, hit.color);
@@ -455,7 +534,9 @@ mod tests {
             }],
         };
         let studio = Studio::prepare(scene, Lights::default(), ColorSpace::AcesCg).unwrap();
-        let hit = studio.hit(Vec3::new(0.25, 0.25, 1.), -Vec3::Z, 2.).unwrap();
+        let hit = studio
+            .hit(Vec3::new(0.25, 0.25, 1.), -Vec3::Z, 2., 0.)
+            .unwrap();
         let to_working = ColorSpace::AcesCg.from_rec709();
         let raw = 128_f32 / 255.;
         let decoded = 0.2158605;
@@ -494,10 +575,10 @@ mod tests {
             };
             let studio = Studio::new(scene, Lights::default()).unwrap();
             let origin = Vec3::new(-0.25, 0.25, 1.);
-            let hit = studio.hit(origin, -Vec3::Z, 2.).unwrap();
+            let hit = studio.hit(origin, -Vec3::Z, 2., 0.).unwrap();
             assert!(hit.entering);
             assert_eq!(
-                studio.transmission(origin, -Vec3::Z, 2.),
+                studio.transmission(origin, -Vec3::Z, 2., 0.),
                 Vec3::new(0.5, 0.25, 1.)
             );
         }
@@ -522,7 +603,7 @@ mod tests {
         for sign in [1., -1.] {
             let direction = sign * Vec3::new(0.8, 0., -0.6);
             let origin = Vec3::new(0.25, 0.25, 0.) - direction;
-            let hit = studio.hit(origin, direction, 2.).unwrap();
+            let hit = studio.hit(origin, direction, 2., 0.).unwrap();
             assert_eq!(hit.entering, sign > 0.);
             assert!(hit.normal.abs_diff_eq(sign * Vec3::Z, 1e-6));
         }

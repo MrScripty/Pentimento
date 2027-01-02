@@ -13,7 +13,7 @@ const NONE: u32 = u32::MAX;
 
 /// Weld exact copies, including vertices duplicated at normal and UV seams.
 /// Authored islands additionally require identical UVs at both endpoints.
-fn adjacency(mesh: &painting::RayMesh, authored: bool) -> Vec<[u32; 3]> {
+fn adjacency(mesh: &crate::shape::Surface, authored: bool) -> Vec<[u32; 3]> {
     let bits = |v: f32| if v == 0. { 0 } else { v.to_bits() };
     let mut edges = Vec::with_capacity(3 * mesh.face_count());
     for face in 0..mesh.face_count() as u32 {
@@ -66,7 +66,7 @@ pub(super) fn valid(triangles: &[Triangle]) -> bool {
     first_pair(&mut boxes, |a, b| overlap(triangles[a], triangles[b])).is_none()
 }
 
-fn projection(mesh: &painting::RayMesh, faces: &[u32], normals: &[DVec3]) -> Vec<Triangle> {
+fn projection(mesh: &crate::shape::Surface, faces: &[u32], normals: &[DVec3]) -> Vec<Triangle> {
     let seed = normals[faces[0] as usize].normalize();
     let mut axis = faces
         .iter()
@@ -136,7 +136,7 @@ fn orient(triangles: &mut [Triangle], world_area: f64) -> DVec2 {
 }
 
 fn groups(
-    mesh: &painting::RayMesh,
+    mesh: &crate::shape::Surface,
     object: usize,
     normals: &[DVec3],
     authored: bool,

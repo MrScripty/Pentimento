@@ -106,7 +106,7 @@ fn check_rebinding(device: RenderDevice) {
     check(&mut renderer, [0.; 4]);
     let hit = renderer
         .studio
-        .hit(Vec3::new(10., 0., 2.), -Vec3::Z, 3.)
+        .hit(Vec3::new(10., 0., 2.), -Vec3::Z, 3., 0.)
         .unwrap();
     assert!((hit.position.z - 0.25).abs() < 1e-6);
     renderer.set_materials(Default::default()).unwrap();
@@ -149,7 +149,7 @@ fn progress_and_normal_queries_see_displaced_geometry() {
     bind(&mut renderer, slope).unwrap();
     let hit = renderer
         .studio
-        .hit(Vec3::new(0., 0., 6.), -Vec3::Z, 10.)
+        .hit(Vec3::new(0., 0., 6.), -Vec3::Z, 10., 0.)
         .unwrap();
     assert!((hit.position.z - 2.).abs() < 1e-6);
     assert!(

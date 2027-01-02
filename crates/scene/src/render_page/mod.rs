@@ -12,7 +12,7 @@ mod show;
 mod snapshots;
 mod worker;
 
-use crate::export::tracer::{Lighting, Snapshot, live_camera};
+use crate::export::tracer::{Copied, Lighting, Looks, Snapshot, live_camera};
 use crate::look::{
     SceneLook,
     watch::{Changes, Seen},
@@ -27,6 +27,7 @@ use pentimento_ipc::{
 };
 use pentimento_renderer as render;
 pub(crate) use snapshots::forget;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use worker::{Shot, Worker};
 
@@ -48,6 +49,8 @@ pub(crate) struct RenderPage {
     chosen_by: Option<ChosenBy>,
     progress: TraceProgress,
     stale: Stale,
+    /// Objects with another finish since the scene was copied.
+    finished: HashSet<Entity>,
     live: Option<Live>,
     solo: Option<Solo>,
     snapshots: Vec<snapshots::Kept>,
@@ -60,14 +63,19 @@ pub(crate) struct RenderPage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Stale {
     objects: bool,
+    /// Only values of materials.
+    looks: bool,
     light: bool,
 }
 
 /// The traced view while the page is open.
 struct Live {
     worker: Worker,
-    /// Whether the scene was copied without its ground, for a transparent background.
-    transparent: bool,
+    /// The objects that the worker has.
+    objects: Vec<Copied>,
+    /// Whether the scene was copied without its ground, for a transparent background, and
+    /// for how long the shutter was open.
+    taken: (bool, f32),
     /// The scene must not be copied before.
     not_before: Instant,
     /// Whether [observe] has run since the page was opened. All that changed while it was
@@ -150,6 +158,7 @@ fn follow_command(world: &mut World, command: &RenderPageCommand) -> Result<(), 
         RenderPageCommand::Restart => {
             page.stale = Stale {
                 objects: true,
+                looks: false,
                 light: true,
             };
             if let Some(live) = &mut page.live {
@@ -192,7 +201,7 @@ fn observe(
     mut next: Local<Seen>,
     mut medium: Local<Option<pentimento_ipc::Medium>>,
     #[cfg(feature = "mesh_painting")] finishes: Query<
-        (),
+        Entity,
         Or<(
             Changed<crate::surface_shading::OwnSurface>,
             Changed<crate::surface_shading::ShownShading>,
@@ -214,12 +223,16 @@ fn observe(
     }
     let waves = !waves.is_empty() | (without.read().count() > 0);
     let altered = changes.collect(&mut next);
-    #[cfg(feature = "mesh_painting")]
-    let finished = !finishes.is_empty();
-    #[cfg(not(feature = "mesh_painting"))]
-    let finished = false;
-    if altered.objects || finished || waves || !seen.same_objects(&next) {
+    if altered.objects || !seen.same_objects(&next) {
         page.stale.objects = true;
+    }
+    if altered.looks || waves {
+        page.stale.looks = true;
+    }
+    #[cfg(feature = "mesh_painting")]
+    if !finishes.is_empty() {
+        page.stale.looks = true;
+        page.finished.extend(&finishes);
     }
     let same_medium = changes.look.medium == *medium;
     if altered.lights || !canvases.is_empty() || !same_medium || !seen.same_light(&next) {
@@ -289,7 +302,8 @@ fn follow(world: &mut World, page: &mut RenderPage) {
             Ok(worker) => {
                 page.live = Some(Live {
                     worker,
-                    transparent: false,
+                    objects: Vec::new(),
+                    taken: (false, 0.0),
                     not_before: Instant::now(),
                     observed: false,
                     sent: None,
@@ -305,8 +319,9 @@ fn follow(world: &mut World, page: &mut RenderPage) {
         }
     }
     let Some(live) = &mut page.live else { return };
-    let transparent = world.resource::<SceneLook>().render.transparent;
-    if transparent != live.transparent {
+    let look = world.resource::<SceneLook>();
+    let taken = (look.render.transparent, look.view.shutter);
+    if taken != live.taken {
         page.stale.objects = true;
     }
     let stale = page.stale;
@@ -325,9 +340,11 @@ fn follow(world: &mut World, page: &mut RenderPage) {
                 if let Some(solo) = &page.solo {
                     scene.only(solo);
                 }
+                live.objects = scene.objects(world);
                 live.worker.scene(scene);
                 page.stale = Stale::default();
-                live.transparent = transparent;
+                page.finished.clear();
+                live.taken = taken;
                 live.not_before = Instant::now() + begun.elapsed() * COPYING;
             }
             Err(message) => {
@@ -339,6 +356,16 @@ fn follow(world: &mut World, page: &mut RenderPage) {
                 };
             }
         }
+    }
+    if page.stale.looks && !page.stale.objects && !captured {
+        match Looks::of(world, &live.objects, &page.finished) {
+            Some(looks) => {
+                live.worker.looks(looks);
+                page.finished.clear();
+            }
+            None => page.stale.objects = true,
+        }
+        page.stale.looks = false;
     }
     let shot = match view(world, &page.view, live.sent.as_ref()) {
         Ok(shot) => shot,
