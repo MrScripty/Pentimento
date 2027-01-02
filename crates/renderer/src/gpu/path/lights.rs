@@ -119,6 +119,7 @@ pub(super) fn pack(
         }
     });
     let mut tables = crate::bsdf::energy_tables();
+    assert_eq!(tables.len(), SKY, "lights.wgsl looks for the sky there");
     tables.extend(sampler.cells());
     Ok(Packed {
         canvases: canvases.collect(),
@@ -128,6 +129,9 @@ pub(super) fn pack(
         sky_active: around.tint != 0. && !is_black(&around.panorama),
     })
 }
+
+/// Where the table of the sky begins, as in lights.wgsl.
+const SKY: usize = 48288;
 
 fn is_black(picture: &table::Picture) -> bool {
     matches!(&picture.pixels, table::Pixels::Linear(v) if v.iter().all(|p| *p == Vec3::ZERO))

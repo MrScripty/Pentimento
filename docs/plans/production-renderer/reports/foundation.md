@@ -172,7 +172,7 @@ Ordinary `render` and progressive `finish` now also support `exr_chunks` for ext
 
 | Slice | Scope | Evidence and limits |
 | --- | --- | --- |
-| G4 | Resident glass | [GPU tests](../../../../crates/renderer/src/gpu/resident/tests/glass.rs) cover nested indices, Fresnel events, tint, refraction and internal reflection. [CPU and hybrid tests](../../../../crates/renderer/tests/glass.rs) cover relative indices and invalid crossing order. |
+| G4 | Resident glass | GPU tests cover nested indices, Fresnel events, tint, refraction and internal reflection. [CPU and hybrid tests](../../../../crates/renderer/tests/glass.rs) cover relative indices and invalid crossing order. |
 | T2 | Spot, rectangle and disk lights | [Area light tests](../../../../crates/renderer/tests/area_lights.rs) exercise sampling and visibility in the general renderer. |
 | T3 | [Bounded media](../../../volume.md) | Homogeneous absorption, emission and single scattering on the CPU and hybrid paths. Relighting stores a fourth scattering category. |
 | X4 | MaterialX lights and volumes | [SDK sweep](../../../materialx-coverage.md) accepts at least one form of all 689 standard library definitions. Three transforms pass only in compact form. The Disney and generic surface probes also pass with the subset below. Numerical conformance remains open. |
@@ -183,7 +183,7 @@ With Rust 1.99.1, the renderer passed 167 default and 161 CPU-only tests, includ
 ### Glass, closures and interactive relighting
 
 * **T4 and X5**. CPU and hybrid paths now track enclosing dielectric boundaries. [MaterialX coverage](../../../materialx-coverage.md) includes selected Disney Principled and generic surface graphs with independent diffuse lobes. All 14 additional definitions and two connected numerical probes passed alongside the 689 standard library definitions. Restrictions include anisotropy, arbitrary closure networks and nonzero Disney transmission.
-* **G5**. [GPU lamp tests](../../../../crates/renderer/src/gpu/resident/tests/lights.rs) cover spot attenuation, projected solid angle, shadows and glossy reflection. The documented disk fixture produced mean RGB (0.100011, 0.050005, 0.150016) on NVIDIA against (0.1, 0.05, 0.15) analytically.
+* **G5**. GPU lamp tests cover spot attenuation, projected solid angle, shadows and glossy reflection. The documented disk fixture produced mean RGB (0.100011, 0.050005, 0.150016) on NVIDIA against (0.1, 0.05, 0.15) analytically.
 * **F5**. The [standalone Light Mixer](../../../render-agent.md#interactive-light-mixer) edits a retained frame using receiver IDs and Cryptomatte labels. The [interactive test](../../../../tests/agent/mixer.py) under Xvfb exercises object isolation, rapid changes, exposure, comparison, reset, clipboard JSON, export, reopening and refusal to replace existing files. Integration in Pentimento's built-in editors remains open.
 * **F4 regression**. The v2 worker read the original v1 frame and a new 60,026,383-byte v2 archive. Both 1920 × 1080 cases returned a red ratio of 0.50000000018 with one panel dark. The v2 example including capture and restart took 30.01 seconds and peaked at 1,984,892 KiB RSS while other builds ran. This measures one test machine under load.
 
@@ -191,6 +191,6 @@ With Rust 1.99.1, the renderer passed 167 default and 161 CPU-only tests, includ
 
 * **A5**. The [C11 shared library](../../../../bindings/c/README.md) provides thread-affine in-process sessions and borrows linear or encoded bytes. Native tests and the Linux x86-64 C consumer passed with default features and with GPU dependencies disabled. GCC instrumented the host with AddressSanitizer and UndefinedBehaviorSanitizer. Rust owns the buffers.
 * **T5**. The optional rotated Halton sampler reduces raw relative L1 from 2.57% to 0.99% against the rectangular emitter integral at 256 samples. At four samples RMSE increased slightly. [Reproduce the Cycles and Open Image Denoise comparison](../../../renderer-reference.md). Adaptive and resident jobs require independent sampling.
-* **Q**. In the [glossy studio test](../../../resident-qualification.md) at 512 × 288 and eight samples, median warm times were 1.579 s CPU, 0.047 s NVIDIA resident and 0.189 s Intel resident. Both hybrid paths were slower than CPU. This measurement predates the new optional sampler and includes contention with other builds.
+* **Q**. In the [glossy studio test](../../../gpu-qualification.md) at 512 × 288 and eight samples, median warm times were 1.579 s CPU, 0.047 s NVIDIA resident and 0.189 s Intel resident. Both hybrid paths were slower than CPU. This measurement predates the new optional sampler and includes contention with other builds.
 
 The combined renderer passed 184 default tests, 177 CPU-only tests and 37 hardware checks on each of NVIDIA and Intel. The hardware checks include a CPU versus hybrid Halton comparison. Clippy passed both renderer configurations with warnings denied.

@@ -40,12 +40,19 @@ impl Ports<'_, '_> {
         let default = self.value("default", "color3", 0.)?;
         let direction = self.input("viewdir", "vector3", Op::Literal(Vec4::Z))?;
         let rotation = self.value("rotation", "float", 0.)?;
-        let uv = self.c.emit(Op::Binary(direction, rotation, |d, r| {
-            use std::f32::consts::{PI, TAU};
-            let longitude = 0.5 - d.x.atan2(d.z) / TAU + r.x / 360.;
-            let latitude = 0.5 + d.y.clamp(-1., 1.).asin() / PI;
-            Vec4::new(longitude, latitude, 0., 0.)
-        }))?;
+        let uv = self.c.emit(Op::Binary(
+            direction,
+            rotation,
+            two(
+                |d, r| {
+                    use std::f32::consts::{PI, TAU};
+                    let longitude = 0.5 - d.x.atan2(d.z) / TAU + r.x / 360.;
+                    let latitude = 0.5 + d.y.clamp(-1., 1.).asin() / PI;
+                    Vec4::new(longitude, latitude, 0., 0.)
+                },
+                "around_globe(a.xyz, b.x)",
+            ),
+        ))?;
         Ok(Op::Image(
             Texture {
                 image,
@@ -63,15 +70,22 @@ impl Ports<'_, '_> {
         let position = self.input("position", "vector3", Op::Position { world: false })?;
         let normal = self.input("normal", "vector3", Op::Normal { world: false })?;
         let blend = self.value("blend", "float", 1.)?;
-        let weights = self.c.emit(Op::Binary(normal, blend, |normal, blend| {
-            let n = normal.truncate().abs();
-            let sum = n.element_sum();
-            if sum == 0. {
-                return Vec4::ZERO;
-            }
-            let power = (n / sum).powf(1. / blend.x.clamp(0.03, 1.));
-            (power / power.element_sum()).extend(0.)
-        }))?;
+        let weights = self.c.emit(Op::Binary(
+            normal,
+            blend,
+            two(
+                |normal, blend| {
+                    let n = normal.truncate().abs();
+                    let sum = n.element_sum();
+                    if sum == 0. {
+                        return Vec4::ZERO;
+                    }
+                    let power = (n / sum).powf(1. / blend.x.clamp(0.03, 1.));
+                    (power / power.element_sum()).extend(0.)
+                },
+                "three_sides(a.xyz, b.x)",
+            ),
+        ))?;
         // The 1.39 graph reorders each projection for X, Y or Z up.
         let axes = match self.text("upaxis", "integer", "2")? {
             "0" => [[2, 1], [2, 0], [1, 0]],
@@ -90,7 +104,9 @@ impl Ports<'_, '_> {
                 let [u, v] = axes[index];
                 let mut uv = self.c.emit(Op::Swizzle(position, [u, v, 4, 4]))?;
                 if index == 2 && u == 1 {
-                    uv = self.c.emit(Op::Unary(uv, |v| v.with_x(-v.x)))?;
+                    uv = self
+                        .c
+                        .emit(Op::Unary(uv, one(|v| v.with_x(-v.x), "vec4f(-a.x, a.yzw)")))?;
                 }
                 let tex = Texture {
                     image,
@@ -102,9 +118,16 @@ impl Ports<'_, '_> {
                 default
             };
             let factor = self.c.emit(Op::Swizzle(weights, [index; 4]))?;
-            values[index] = self.c.emit(Op::Binary(pixel, factor, |x, w| x * w))?;
+            values[index] = self
+                .c
+                .emit(Op::Binary(pixel, factor, two(|x, w| x * w, "a * b")))?;
         }
         let [x, y, z] = values;
-        Ok(Op::Ternary(x, y, z, |x, y, z| x + y + z))
+        Ok(Op::Ternary(
+            x,
+            y,
+            z,
+            three(|x, y, z| x + y + z, "a + b + c"),
+        ))
     }
 }

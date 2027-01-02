@@ -172,6 +172,7 @@ pub(super) fn add(
         draft.textures.len() - 1
     };
     let material = Material {
+        waves: default(),
         standard,
         finish: Default::default(),
         color: color.map(|image| texture(Texture::Color { image, alpha })),

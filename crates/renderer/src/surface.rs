@@ -14,13 +14,8 @@ impl Geometry {
         })
     }
 
-    pub(super) fn mapped_normal(
-        &self,
-        face: u32,
-        normal: Vec3,
-        mut tangent_normal: Vec3,
-        flip_y: bool,
-    ) -> Option<Vec3> {
+    /// The direction of the first texture coordinate along the surface, and the one across.
+    fn tangents(&self, face: u32, normal: Vec3) -> Option<(Vec3, Vec3)> {
         let [a, b, c] = self.surface.face_positions(face);
         let [s, t, u] = self.surface.face_uvs(face)?;
         let (first, second) = (t - s, u - s);
@@ -31,12 +26,34 @@ impl Geometry {
         let tangent = ((b - a) * second.y - (c - a) * first.y) / determinant;
         let tangent = (tangent - normal * tangent.dot(normal)).try_normalize()?;
         let handedness = (b - a).cross(c - a).dot(normal).signum() * determinant.signum();
-        let other = normal.cross(tangent) * handedness;
+        Some((tangent, normal.cross(tangent) * handedness))
+    }
+
+    pub(super) fn mapped_normal(
+        &self,
+        face: u32,
+        normal: Vec3,
+        mut tangent_normal: Vec3,
+        flip_y: bool,
+    ) -> Option<Vec3> {
+        let (tangent, other) = self.tangents(face, normal)?;
         if flip_y {
             tangent_normal.y = -tangent_normal.y;
         }
         (tangent * tangent_normal.x + other * tangent_normal.y + normal * tangent_normal.z)
             .try_normalize()
+    }
+
+    /// Where a highlight is stretched to.
+    pub(super) fn grain(&self, face: u32, normal: Vec3, turn: f32) -> Vec3 {
+        let (along, across) = self.tangents(face, normal).unwrap_or_else(|| {
+            let along = Vec3::Y
+                .cross(normal)
+                .try_normalize()
+                .unwrap_or_else(|| normal.any_orthonormal_vector());
+            (along, normal.cross(along))
+        });
+        along * turn.cos() + across * turn.sin()
     }
 }
 
@@ -93,14 +110,7 @@ impl Studio {
         let entering = normal.dot(dir) <= 0.;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(graph) = &object.materialx {
-            let mut hit = graph.hit(
-                object,
-                &point,
-                normal,
-                entering,
-                object.seconds,
-                self.working_space,
-            );
+            let mut hit = graph.hit(object, &point, normal, entering, self.working_space, -dir);
             if hit.normal.dot(dir) > 0. {
                 hit.normal = if entering { normal } else { -normal };
             }
@@ -162,6 +172,7 @@ impl Studio {
         let occlusion = data(from.occlusion_texture).map_or(1., |v| v.x);
         let body = from.body.sample(data);
         let reflectance = body.reflections * data(from.reflectance_texture).map_or(1., |v| v.w);
+        let authored = normal;
         if let Some(texel) = data(from.normal_texture)
             && let Some(mapped) = object.mapped_normal(
                 point.face,
@@ -176,6 +187,17 @@ impl Studio {
         if !entering {
             normal = -normal;
         }
+        let rough = (from.roughness * surface.y).clamp(0., 1.);
+        let (stretch, roughness) = if from.anisotropy > 0. {
+            let along = object.grain(point.face, authored, from.anisotropy_rotation);
+            let (stretch, roughness) = bsdf::Stretch::new(rough, from.anisotropy, along);
+            (Some(stretch), roughness)
+        } else {
+            (None, rough)
+        };
+        let dielectric_f0 =
+            (to_working * Vec3::from_array(from.dielectric_f0) * reflectance.powi(2))
+                .clamp(Vec3::ZERO, Vec3::ONE);
         Some(Hit {
             diffuse_bsdf: None,
             object: object.index,
@@ -196,10 +218,7 @@ impl Studio {
             two_sided: from.double_sided,
             occlusion,
             ior: from.ior.max(1.),
-            dielectric_f0: (to_working
-                * Vec3::from_array(from.dielectric_f0)
-                * reflectance.powi(2))
-            .clamp(Vec3::ZERO, Vec3::ONE),
+            dielectric_f0,
             transmission_color: color,
             coat_roughness: if coat >= from.coat {
                 0.12
@@ -209,6 +228,10 @@ impl Studio {
             glass: glass.clamp(0., 1.),
             coat: coat.max(from.coat).clamp(0., 1.),
             sheen: sheen.clamp(0., 1.),
+            share: Vec3::ONE,
+            fuzz: None,
+            clear: false,
+            patchy: false,
             emission: if from.unlit {
                 color * self.lights.unit()
             } else {
@@ -220,7 +243,16 @@ impl Studio {
                     + base.truncate() * (4. * emission * unit)
             },
             metallic: (from.metallic * surface.z).clamp(0., 1.),
-            roughness: (from.roughness * surface.y).clamp(0., 1.),
+            roughness,
+            stretch,
+            film: bsdf::Film::new(
+                from.film_thickness,
+                from.film_ior,
+                dielectric_f0,
+                color,
+                to_working,
+            ),
+            dispersion: from.dispersion,
         })
     }
 
@@ -229,20 +261,6 @@ impl Studio {
     pub(super) fn visible(&self, origin: Vec3, dir: Vec3, random: &mut Random) -> Option<Hit> {
         let first = self.hit(origin, dir, f32::INFINITY)?;
         self.coverage(origin, dir, random, first)
-    }
-
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    pub(super) fn gpu_visible(
-        &self,
-        path: &mut LightPath,
-        object: usize,
-        point: painting::SurfacePoint,
-    ) -> Option<Hit> {
-        if self.objects[object].volume_only() {
-            return self.visible(path.origin, path.dir, &mut path.random);
-        }
-        let first = self.shade(&self.objects[object], point, path.dir)?;
-        self.coverage(path.origin, path.dir, &mut path.random, first)
     }
 
     // Resolve additional cutout layers locally, as for transparent shadows.
@@ -289,18 +307,9 @@ impl Studio {
         f32::INFINITY
     }
 
-    pub(super) fn transmission(&self, origin: Vec3, dir: Vec3, distance: f32) -> Vec3 {
-        self.transmission_from(origin, dir, distance, self.hit(origin, dir, distance))
-    }
-
-    /// Continue through glass and cutouts after either device finds the first blocker.
-    pub(super) fn transmission_from(
-        &self,
-        mut origin: Vec3,
-        dir: Vec3,
-        mut distance: f32,
-        mut blocker: Option<Hit>,
-    ) -> Vec3 {
+    /// Light that comes through glass, cutouts and fog.
+    pub(super) fn transmission(&self, mut origin: Vec3, dir: Vec3, mut distance: f32) -> Vec3 {
+        let mut blocker = self.hit(origin, dir, distance);
         let mut amount = self.volume_pass(origin, dir, distance);
         while let Some(hit) = blocker {
             let filter = if hit.entering {
@@ -308,6 +317,7 @@ impl Studio {
             } else {
                 Vec3::ONE
             };
+            let filter = filter * hit.share;
             amount *= Vec3::ONE.lerp(filter * hit.glass * (1. - hit.metallic), hit.opacity);
             if amount.max_element() < 1e-5 {
                 return Vec3::ZERO;

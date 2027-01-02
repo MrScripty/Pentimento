@@ -6,7 +6,7 @@ Dated record of milestone M3. The [plan](../plan.md) holds the current state.
 
 The card makes camera rays, walks the scene, reads textures, samples light and surfaces, sums the picture with its passes and cleans it. The processor prepares the scene and receives the picture. Traversal is a compute shader: hardware ray queries need unsafe code, which the renderer forbids.
 
-It takes everything that an editor can build: painted and packed textures, cutouts, clear coat, sheen, skin, leaves, nested glass, projected patterns, lamps with size, panoramas, glowing meshes, canvases and depth of field. The traced view, saved pictures, animations, the queue and the Light Mixer use it. MaterialX graphs, fog, the Halton sampler and adaptive sampling are refused with the reason. Only the headless renderer and the agent offer these, and they keep the hybrid path until M4.
+It takes everything that an editor can build: painted and packed textures, cutouts, clear coat, sheen, skin, leaves, nested glass, projected patterns, lamps with size, panoramas, glowing meshes, canvases and depth of field. The traced view, saved pictures, animations, the queue and the Light Mixer use it. MaterialX graphs, fog, the Halton sampler and adaptive sampling were refused at this point. They [followed with the materials](materials.md#graphs-fog-and-samplers-on-the-card), and the older hybrid and resident paths went.
 
 ## Agreement with the processor
 

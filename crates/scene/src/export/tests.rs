@@ -34,6 +34,9 @@ fn scene() -> App {
         StandardMaterial {
             emissive: LinearRgba::rgb(8.0, 2.0, 0.0),
             clearcoat: 0.5,
+            anisotropy_strength: 0.75,
+            anisotropy_rotation: 0.5,
+            ior: 1.75,
             ..default()
         },
     ];
@@ -64,9 +67,18 @@ fn scene() -> App {
         crate::selection::register(app.world_mut(), entity, name.to_lowercase(), i == 0);
         #[cfg(not(feature = "selection"))]
         let _ = entity;
+        if name == "Ball" {
+            app.world_mut().entity_mut(entity).insert(FILM);
+        }
     }
     app
 }
+
+const FILM: crate::waves::Waves = crate::waves::Waves {
+    film: 350.0,
+    film_ior: 1.4,
+    dispersion: 0.5,
+};
 
 fn export(
     app: &mut App,
@@ -147,6 +159,15 @@ fn exported_files_bring_back_the_same_objects() {
             let (a, b) = (before.emissive, after.emissive);
             assert!((a.red - b.red).abs() + (a.green - b.green).abs() < 1.0e-4);
             assert_eq!(before.clearcoat, after.clearcoat);
+            if name.ends_with("glb") {
+                let optics = |app: &App, entity| {
+                    let m = material(app, entity);
+                    let angle = m.anisotropy_rotation.to_degrees().round();
+                    let waves = crate::waves::Waves::of_object(app.world(), entity);
+                    (m.anisotropy_strength, angle, m.ior, waves)
+                };
+                assert_eq!(optics(&app, from), optics(&again, to), "{object}");
+            }
         }
         // What the surface shows: OBJ files keep the numbers inside of the images.
         let shown = |app: &App, entity| {

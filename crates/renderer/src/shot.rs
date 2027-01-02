@@ -321,7 +321,7 @@ impl Film {
                     if path.depth == 0 && guide.is_some() {
                         surface = hit.as_ref().and_then(|h| grain::Surface::of(h, -path.dir));
                     }
-                    if !path.bounce(studio, s, hit.as_ref(), None) {
+                    if !path.bounce(studio, s, hit.as_ref()) {
                         break;
                     }
                 }

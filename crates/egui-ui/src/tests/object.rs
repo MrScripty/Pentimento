@@ -42,6 +42,7 @@ pub(super) fn look() -> LookState {
                 clearcoat: 0.0,
                 clearcoat_roughness: 0.5,
                 double_sided: false,
+                optics: Default::default(),
             },
             surface: None,
         }),

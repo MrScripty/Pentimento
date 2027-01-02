@@ -25,39 +25,54 @@ impl Ports<'_, '_> {
                 self.value("in1", t, 0.)?,
                 self.value("in2", t, 0.)?,
                 if kind == "add" {
-                    |a, b| integer(unpack(a).wrapping_add(unpack(b)))
+                    two(
+                        |a, b| integer(unpack(a).wrapping_add(unpack(b))),
+                        "packed(whole(a) + whole(b))",
+                    )
                 } else {
-                    |a, b| integer(unpack(a).wrapping_sub(unpack(b)))
+                    two(
+                        |a, b| integer(unpack(a).wrapping_sub(unpack(b))),
+                        "packed(whole(a) - whole(b))",
+                    )
                 },
             ),
             ("floor" | "ceil" | "round", "integer") => Unary(
                 self.value("in", "float", 0.)?,
                 match kind {
-                    "floor" => |v| integer(v.x.floor() as i32),
-                    "ceil" => |v| integer(v.x.ceil() as i32),
-                    _ => |v| integer(v.x.round() as i32),
+                    "floor" => one(|v| integer(v.x.floor() as i32), "packed(i32(floor(a.x)))"),
+                    "ceil" => one(|v| integer(v.x.ceil() as i32), "packed(i32(ceil(a.x)))"),
+                    _ => one(|v| integer(v.x.round() as i32), "packed(i32(rounded(a).x))"),
                 },
             ),
             ("and" | "or" | "xor", "boolean") => Binary(
                 self.value("in1", t, 0.)?,
                 self.value("in2", t, 0.)?,
                 match kind {
-                    "and" => Vec4::min,
-                    "or" => Vec4::max,
-                    _ => |a, b| (a - b).abs(),
+                    "and" => two(Vec4::min, "min(a, b)"),
+                    "or" => two(Vec4::max, "max(a, b)"),
+                    _ => two(|a, b| (a - b).abs(), "abs(a - b)"),
                 },
             ),
-            ("not", "boolean") => Unary(self.value("in", t, 0.)?, |v| Vec4::ONE - v),
-            ("convert", "boolean") => Unary(self.value("in", "integer", 0.)?, |v| {
-                if unpack(v) == 0 {
-                    Vec4::ZERO
-                } else {
-                    Vec4::ONE
-                }
-            }),
-            ("convert", "integer") => {
-                Unary(self.value("in", "boolean", 0.)?, |v| integer(v.x as i32))
+            ("not", "boolean") => {
+                Unary(self.value("in", t, 0.)?, one(|v| Vec4::ONE - v, "1.0 - a"))
             }
+            ("convert", "boolean") => Unary(
+                self.value("in", "integer", 0.)?,
+                one(
+                    |v| {
+                        if unpack(v) == 0 {
+                            Vec4::ZERO
+                        } else {
+                            Vec4::ONE
+                        }
+                    },
+                    "vec4f(select(1.0, 0.0, whole(a) == 0))",
+                ),
+            ),
+            ("convert", "integer") => Unary(
+                self.value("in", "boolean", 0.)?,
+                one(|v| integer(v.x as i32), "packed(i32(a.x))"),
+            ),
             _ => return Err(format!("unsupported {t} operation '{kind}'")),
         })
     }
@@ -103,12 +118,18 @@ impl Ports<'_, '_> {
             yes,
             no,
             match (kind, comparison) {
-                ("ifgreater", "integer") => |a, b| unpack(a) > unpack(b),
-                ("ifgreatereq", "integer") => |a, b| unpack(a) >= unpack(b),
-                ("ifequal", "integer") => |a, b| unpack(a) == unpack(b),
-                ("ifgreater", "float") => |a, b| a.x > b.x,
-                ("ifgreatereq", "float") => |a, b| a.x >= b.x,
-                ("ifequal", "float" | "boolean") => |a, b| a.x == b.x,
+                ("ifgreater", "integer") => {
+                    test(|a, b| unpack(a) > unpack(b), "whole(a) > whole(b)")
+                }
+                ("ifgreatereq", "integer") => {
+                    test(|a, b| unpack(a) >= unpack(b), "whole(a) >= whole(b)")
+                }
+                ("ifequal", "integer") => {
+                    test(|a, b| unpack(a) == unpack(b), "whole(a) == whole(b)")
+                }
+                ("ifgreater", "float") => test(|a, b| a.x > b.x, "a.x > b.x"),
+                ("ifgreatereq", "float") => test(|a, b| a.x >= b.x, "a.x >= b.x"),
+                ("ifequal", "float" | "boolean") => test(|a, b| a.x == b.x, "a.x == b.x"),
                 _ => return Err("unsupported comparison operand type".into()),
             },
         ))

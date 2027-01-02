@@ -8,7 +8,7 @@ mod scattering;
 pub use lights::MaterialXLight;
 pub(in crate::materialx) use media::MediumGraph;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Closure {
     Edf(Slot),
     Bsdf(scattering::Bsdf),
@@ -58,7 +58,7 @@ impl Ports<'_, '_> {
         self.c
             .closures
             .get(&source.id())
-            .copied()
+            .cloned()
             .ok_or_else(|| format!("missing {id} producer"))
     }
 
@@ -97,16 +97,22 @@ impl Ports<'_, '_> {
                 let a = self.edf(a)?;
                 let b = self.edf(b)?;
                 if kind == "add" {
-                    self.c.emit(Op::Binary(a, b, |a, b| a + b))
+                    self.c.emit(Op::Binary(a, b, two(|a, b| a + b, "a + b")))
                 } else {
                     let t = self.value("mix", "float", 0.)?;
-                    self.c.emit(Op::Ternary(a, b, t, |a, b, t| a.lerp(b, t.x)))
+                    self.c.emit(Op::Ternary(
+                        a,
+                        b,
+                        t,
+                        three(|a, b, t| a.lerp(b, t.x), "mix(a, b, c.x)"),
+                    ))
                 }
             }
             "multiply" => {
                 let source = self.edf("in1")?;
                 let weight = self.factor_for("edf")?;
-                self.c.emit(Op::Binary(source, weight, |a, b| a * b))
+                self.c
+                    .emit(Op::Binary(source, weight, two(|a, b| a * b, "a * b")))
             }
             _ => Err("only uniform EDFs and their numeric combinations are supported".into()),
         }

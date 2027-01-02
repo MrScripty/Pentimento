@@ -373,6 +373,18 @@ export interface ObjectMaterial {
     clearcoat: number;
     clearcoat_roughness: number;
     double_sided: boolean;
+    /** Brushed metal, thin films and glass. Left out if it is ordinary. */
+    optics?: Optics;
+}
+export interface Optics {
+    stretch: number;
+    /** In degrees. */
+    stretch_angle: number;
+    /** In nanometres. */
+    film: number;
+    film_ior: number;
+    ior: number;
+    dispersion: number;
 }
 export interface Turntable { lights: boolean; seconds: number }
 export interface PictureRequest { path: string; width: number; height: number; transparent: boolean; replace: boolean }

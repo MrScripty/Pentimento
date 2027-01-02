@@ -58,6 +58,19 @@ fn distance_of(share: f32) -> f32 {
     3. * ((1. + g * root * root + root) / (4. * left)).ln()
 }
 
+impl Below {
+    /// With the width of the profile for each color. Light from the far side of thin parts
+    /// shows as much as any other.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn spread(share: f32, width: Vec3) -> Option<Self> {
+        (share > 0. && width.max_element() > 1e-7).then(|| Self {
+            share,
+            width: width.max(Vec3::splat(1e-7)),
+            glow: 1.,
+        })
+    }
+}
+
 impl Studio {
     /// Where light that leaves at a point entered, or nothing if it is lost.
     pub(super) fn entry(&self, hit: &Hit, below: &Below, random: &mut Random) -> Option<Entry> {

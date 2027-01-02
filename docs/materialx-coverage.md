@@ -25,7 +25,7 @@ For ordinary value nodes the explicit form supplies the SDK definition name and 
 | No output adapter | 0 |
 | Total | 689 |
 
-**689 of 689 standard-library definitions passed at least one form.** This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader, support for every input combination, or GPU parity. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently.
+**689 of 689 standard-library definitions passed at least one form.** On 1 January 2027 the probe also passed all 674 definitions of MaterialX 1.39.3 from Blender 5.0. This measures document acceptance and render execution. A finite sample cannot establish numerical equivalence to an SDK shader or support for every input combination. Many defaults are zero or identity. The [typed graph tests](../crates/renderer/src/materialx/tests/typed.rs) check selected non-default values, connections, failures and arithmetic results independently. On the GPU every node has a formula of its own. A [test](../crates/renderer/src/materialx/card/tests.rs) compares all intermediate values of 353 graphs with the CPU at 96 places in two working spaces.
 
 - `transformpoint`, `transformvector` and `transformnormal` require explicit `object` or `world` spaces. The SDK's empty literal defaults are rejected.
 - The six string and filename definitions use a second, two-texel red and green image. Each graph must select the right filename and nearest filtering at U = 0.4. The worker must report opaque red within 0.00001 per channel. The uniform-property probes exercise the default in explicit form and a property override in compact form.
@@ -37,23 +37,25 @@ For ordinary value nodes the explicit form supplies the SDK definition name and 
 
 ## Surface semantics
 
-The lit terminals lower to Pentimento's common layered BSDF. Reflectance is bounded to [0, 1]. Signed HDR emission is preserved. Opacity is scalar coverage, with colored Standard Surface opacity reduced to luminance. Unsupported controls can appear only when the compiler explicitly recognizes their literal defaults.
+The lit terminals lower to the surface model of Pentimento. Reflectance is bounded to [0, 1]. Signed HDR emission is preserved. Opacity is scalar coverage, with colored Standard Surface opacity reduced to luminance. An input that is not listed must keep the literal default of its definition. Otherwise the graph is refused with the name of the input.
 
 | Terminal | Supported controls and limits |
 | --- | --- |
-| Standard Surface | Base weight and color, metalness, specular weight, color, roughness and IOR, transmission and its tint, coat weight and roughness, sheen weight, normal, emission and opacity. Isotropic surfaces only. |
-| OpenPBR | Base, metalness, isotropic specular, tinted transmission, coat including base darkening, fuzz weight via sheen, emission, geometry normal and opacity. No thin walls, dispersion, thin film or subsurface lobe. |
-| glTF PBR | Metallic and roughness, base color, specular and IOR, transmission, clearcoat, occlusion, normal, emission and opaque, mask or blend alpha. No non-default sheen, iridescence, anisotropy or volume attenuation. |
+| Standard Surface | Base and its roughness, metalness, specular weight, color, roughness, IOR, anisotropy and rotation, tangent, transmission with tint and dispersion, subsurface weight, color, radius and scale, sheen, coat with color, roughness and its effect on what it covers, thin film, normal, emission and opacity. |
+| OpenPBR | Base and its roughness, metalness, specular with anisotropy and tangent, transmission with tint and dispersion, subsurface weight, color and radius, fuzz, coat with color, roughness, IOR and darkening, thin film, emission, normal and opacity. |
+| glTF PBR | Metallic and roughness, base color, specular and IOR, transmission with dispersion, sheen, clearcoat, iridescence, anisotropy with rotation and tangent, occlusion, normal, emission and opaque, mask or blend alpha. No volume attenuation. |
 | USD Preview Surface | Metallic workflow, diffuse color, roughness, IOR, clearcoat, occlusion, emission, opacity and threshold, signed tangent normal. No specular workflow or displacement. |
 | Disney Principled | Base color, metallic, roughness, specular level and tint, clearcoat and gloss. Uses Burley diffuse. Isotropic, opaque materials only. No sheen or subsurface lobe. |
 | Generic `surface` | Optional BSDF, optional uniform EDF graph and scalar opacity. Omitting both closures produces opaque black by default. No thin walls. |
-| Unlit and numeric surface conversions | Emission, emission color and opacity. Four-channel conversions use the fourth component for coverage. A shader `dot` passes through any supported surface. A shader `mix` combines two unlit surfaces by interpolating premultiplied radiance and coverage. Lit closure mixes are rejected. |
+| Unlit and numeric surface conversions | Emission, emission color and opacity. Four-channel conversions use the fourth component for coverage. A shader `dot` passes through any supported surface. A shader `mix` combines any two surfaces. |
 
 See the [surface parsers](../crates/renderer/src/materialx/graph/surfaces.rs) and [Standard Surface inputs](../crates/renderer/src/materialx/graph.rs) for the accepted port names and defaults.
 
 ### Disney Principled and generic surfaces
 
 Disney Principled uses `0.08 × specular × mix(white, baseColor, specularTint)` for dielectric reflectance at normal incidence. Changing `ior` has no effect on opaque reflection. The SDK uses that port for a separate smooth transmission lobe. Pentimento rejects nonzero `specTrans`. Clearcoat roughness is `1 − clearcoatGloss`. Metallic blending, the grazing response and coat attenuation use Pentimento’s shared energy model. This mapping does not reproduce every angle of the SDK reference implementation.
+
+Surfaces that do not fit one surface model stay apart. At each place one of up to 16 is chosen by chance and counted for the others, so a mixture costs noise instead of time. The upper part of a `layer` takes from the lower part what it reflects, which depends on the direction of view alone. Two reflections that are layered therefore do not see each other's light a second time. Glass can be mixed with other surfaces on the same solid.
 
 A generic surface can combine emission and reflection at the same intersection. This example puts a reflective dielectric over a rough diffuse layer and adds a red glow.
 
@@ -80,10 +82,10 @@ A generic surface can combine emission and reflection at the same intersection. 
 </materialx>
 ```
 
-- `oren_nayar_diffuse_bsdf` and `burley_diffuse_bsdf` take weight, color, roughness and an optional world normal. Standalone diffuse surfaces have no specular lobe. Oren–Nayar uses single scattering. Energy compensation is unsupported. `multiply` scales diffuse by a scalar or color. `add` and `mix` require the same diffuse model, normal and roughness. Connect a shared node for varying inputs.
-- `dielectric_bsdf` supports IOR and reflection (`R`) or combined reflection and transmission (`RT`) with neutral tint. `generalized_schlick_bsdf` supports reflective `color0`, white `color82` and `color90` and exponent 5. `layer` accepts either reflective model over diffuse with a shared normal.
-- `conductor_bsdf` computes normal-incidence reflectance from the complex IOR. Literal IOR and extinction are raw coefficients. Angular reflection uses the renderer’s metallic Schlick approximation.
-- All three glossy BSDFs use unit weight, isotropic GGX and no thin film. For microfacet roughness supply equal alpha values, a scalar broadcast to vector2, or an isotropic `roughness_anisotropy` or `roughness_dual` output. Alpha 0.09 corresponds to perceptual roughness 0.3. Explicit tangents, anisotropic values, arbitrary closure sums and unsupported BSDFs fail at compilation.
+- **Bodies.** `oren_nayar_diffuse_bsdf` with or without energy compensation, `burley_diffuse_bsdf`, `translucent_bsdf` and `subsurface_bsdf` without scattering anisotropy.
+- **Highlights.** `dielectric_bsdf` that reflects (`R`), transmits (`T`) or does both (`RT`), `conductor_bsdf` and reflecting `generalized_schlick_bsdf` with `color0`, white `color82` and `color90` and exponent 5. All take a weight, two different roughness values, a tangent and a thin film. Alpha 0.09 corresponds to perceptual roughness 0.3.
+- **Fibers.** `sheen_bsdf` with the models of Conty and Kulla or of Zeltner and others.
+- **Combinations.** `layer`, `mix`, `add` and `multiply` combine all of these, each with its own normal. Glass that transmits can't be the upper part of a `layer`.
 - `uniform_edf` takes a color. Its `add`, `multiply` and `mix` nodes can depend on the hit position, UV and textures in surface graphs. See the [closure tests](../crates/renderer/src/materialx/tests/closures.rs) for numerical and rejection cases.
 
 ## Analytic lights
@@ -149,12 +151,12 @@ The displacement graph runs at the original triangle corners when materials are 
 
 **Supply a tessellated mesh for fine displacement.** The renderer keeps the input triangle count, indexing, vertex colors and UV coordinates. There is no automatic subdivision or adaptive tessellation. Split seams with different offsets can separate. The displacement graph must be static. Bind `pentimento:frame` and reapply materials for a new frame. A `time` node is rejected in the displacement graph and remains available to the surface shader.
 
-Changes rebuild the affected mesh acceleration structures, scene hierarchy and emitter areas. CPU, progressive CPU, hybrid GPU rendering and lightmap baking share the prepared geometry. Hybrid GPU jobs upload the new hierarchy on demand. Rebinding starts from the original mesh, clearing the binding restores it and failed updates retain the last good geometry. Regenerate atlas layouts for changed texel density. Include displacement bindings in progressive checkpoint scene keys.
+Changes rebuild the affected mesh acceleration structures, scene hierarchy and emitter areas. All ways of rendering and baking share the prepared geometry. The GPU receives a new copy with the next job. Rebinding starts from the original mesh, clearing the binding restores it and failed updates retain the last good geometry. Regenerate atlas layouts for changed texel density. Include displacement bindings in progressive checkpoint scene keys.
 
-The [displacement tests](../crates/renderer/src/materialx/tests/displacement.rs) check geometry, normals, progressive output, replacement, rollback and restoration. With a hardware adapter, run the additional hybrid GPU test. Set `WGPU_ADAPTER_NAME` to select an adapter by name.
+The [displacement tests](../crates/renderer/src/materialx/tests/displacement.rs) check geometry, normals, progressive output, replacement, rollback and restoration. With a hardware adapter, run the additional GPU test. Set `WGPU_ADAPTER_NAME` to select an adapter by name.
 
 ```sh
-cargo +1.99.1 test --locked --offline --profile ci -p pentimento-renderer --lib   materialx::tests::displacement::hybrid_reuploads_displaced_geometry_and_restores_originals   -- --ignored --exact --nocapture
+cargo +1.99.1 test --locked --offline --profile ci -p pentimento-renderer --lib   materialx::tests::displacement::gpu_reuploads_displaced_geometry_and_restores_originals   -- --ignored --exact --nocapture
 ```
 
 ## Spatial filters
@@ -182,4 +184,4 @@ Pass per-object geometry properties to `MaterialX::with_bindings` or add `proper
 
 `geompropvalue` reads a matching property or evaluates its own default input when absent. Supported property types are `boolean`, `integer`, `float`, `vector2`, `vector3`, `vector4`, `color3` and `color4`. RGB values are linear Rec.709. Alpha and vectors are raw data. The `frame` node reads the reserved float property `pentimento:frame` and defaults to 1. The `time` node independently reads render time in seconds.
 
-Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations, custom BSDF closures and heterogeneous volumes. Local nodegraph definitions can use typed interface bindings and literal defaults. Multi-output definitions support named scalar, integer, boolean, vector and color results. Shared branches within one instance are compiled once. Unused output branches are skipped. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes across both programs and 512 registers per program. Each matrix occupies four registers.
+Only geometry set zero is available. Static images resolve through explicit keys, including concrete UDIM tiles. Missing tiles use the default input. At least one matching tile must be bound. See [renderer color and texture settings](renderer.md#materialx). The compiler opens no files and rejects external includes, executable implementations and heterogeneous volumes. Local nodegraph definitions can use typed interface bindings and literal defaults. Multi-output definitions support named scalar, integer, boolean, vector and color results. Shared branches within one instance are compiled once. Unused output branches are skipped. Limits are 4 MiB of XML, 16,384 XML nodes, 16 nested definitions, 32 aliases per port, 1,024 expanded nodes across both programs and 512 registers per program. Each matrix occupies four registers.

@@ -2,6 +2,7 @@
 use super::*;
 use crate::object_material::OwnMaterial;
 use crate::texture_sampling::Pixels;
+use crate::waves::Waves;
 use pentimento_ipc::ObjectMaterial;
 use schemars::JsonSchema;
 use std::path::Path;
@@ -84,7 +85,9 @@ pub struct MaterialDisplay {
 
 impl MaterialDocument {
     pub(crate) fn values(&self) -> ObjectMaterial {
-        OwnMaterial::from_standard(&self.standard()).values
+        OwnMaterial::from_standard(&self.standard())
+            .with_waves(self.waves())
+            .values
     }
 
     pub(crate) fn update_values(
@@ -94,7 +97,7 @@ impl MaterialDocument {
     ) -> Result<(), String> {
         crate::object_material::validate(&values)?;
         let mut material = self.standard();
-        let before = OwnMaterial::from_standard(&material);
+        let before = OwnMaterial::from_standard(&material).with_waves(self.waves());
         let old = &before.values;
         if graph
             && (
@@ -108,8 +111,10 @@ impl MaterialDocument {
                 "Edit the surface graph or detach it before overriding its channels".into(),
             );
         }
+        let waves = Waves::of(&values.optics);
         before.with(values.clone()).apply_all(&mut material, None);
-        let new = Self::capture(&material, &Assets::default(), &mut TextureTable::default())?;
+        let new = Self::capture(&material, &Assets::default(), &mut TextureTable::default())?
+            .with_waves(waves);
         // Avoid rounding an unchanged linear color through the sRGB controls.
         if (values.color, values.opacity) != (old.color, old.opacity) {
             self.color = new.color;
@@ -124,6 +129,10 @@ impl MaterialDocument {
             self.more.emissive = new.more.emissive;
         }
         self.more.clearcoat = new.more.clearcoat;
+        self.more.anisotropy = new.more.anisotropy;
+        self.more.ior = new.more.ior;
+        self.more.film = new.more.film;
+        self.more.dispersion = new.more.dispersion;
         Ok(())
     }
 

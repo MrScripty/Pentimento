@@ -58,7 +58,7 @@ impl ProbeScene {
         loop {
             let hit = self.0.visible(path.origin, path.dir, &mut path.random);
             path.glass.check(hit.as_ref())?;
-            if !path.bounce(&self.0, &settings, hit.as_ref(), None) {
+            if !path.bounce(&self.0, &settings, hit.as_ref()) {
                 return Ok(path.result());
             }
         }

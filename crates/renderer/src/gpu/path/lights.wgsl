@@ -194,7 +194,7 @@ fn surroundings(toward: vec3f, seen: bool, u: vec2f) -> vec3f {
 }
 
 // Cells of equal solid angle around the scene, as in environment.rs.
-const SKY = 35872u;
+const SKY = 48288u;
 const SKY_WIDTH = 128u;
 const SKY_HEIGHT = 64u;
 const SKY_CELLS = 8192u;

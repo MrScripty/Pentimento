@@ -1294,7 +1294,7 @@ fn missing_material_component_and_unsupported_feature_refuse_save() {
         .resource_mut::<Assets<StandardMaterial>>()
         .get_mut(&handle)
         .unwrap()
-        .ior = 2.0;
+        .thickness = 2.0;
     assert!(!save(&mut app, &path));
     assert!(!path.exists());
     assert!(

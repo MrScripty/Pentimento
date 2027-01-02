@@ -183,12 +183,9 @@ impl<'a> Progressive<'a> {
             // Retain finished rays in the tail until this tile can commit.
             let mut active = rays.len();
             while active > 0 {
-                state.film.step(
-                    &self.renderer.studio,
-                    &mut rays[..active],
-                    #[cfg(feature = "gpu")]
-                    None,
-                )?;
+                state
+                    .film
+                    .step(&self.renderer.studio, &mut rays[..active])?;
                 let mut i = 0;
                 while i < active {
                     if rays[i].finished {
@@ -386,15 +383,7 @@ impl Paused {
         for pixel in self.pixels {
             self.film.store(pixel, passes.as_mut(), separate);
         }
-        finish_frame(
-            &self.job,
-            self.film,
-            passes,
-            report,
-            progress,
-            #[cfg(feature = "gpu")]
-            None,
-        )
+        finish_frame(&self.job, self.film, passes, report, progress)
     }
 }
 

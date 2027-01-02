@@ -10,7 +10,7 @@ pub(super) enum Compiled<'a> {
     Outputs(Outputs<'a>),
     Uniform(Uniform<'a>),
     Value(Slot),
-    Shader(Surface),
+    Shader(Vec<Side>),
 }
 
 pub(super) struct Instance<'a> {

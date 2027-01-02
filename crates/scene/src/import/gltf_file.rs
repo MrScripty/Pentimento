@@ -5,11 +5,13 @@ use super::source::{Source, decode_uri, embedded};
 use super::surface::Surface;
 use super::textures::{File, Texture};
 use super::{Draft, Material, Part};
+use crate::waves::Waves;
 use bevy::math::Affine2;
 use bevy::prelude::*;
 use gltf::mesh::{Mode, Primitive, Semantic};
 use gltf::texture::{Info, WrappingMode};
 use gltf::{Document, Node};
+use pentimento_ipc::Optics;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -22,13 +24,16 @@ mod motion;
 const TEXT_BYTES: u64 = 10;
 /// Extensions a file may demand although the reader does not list them. Quantized
 /// numbers are read like all others, and materials without these are close enough.
-const HARMLESS: [&str; 14] = [
+const HARMLESS: [&str; 17] = [
     "KHR_mesh_quantization",
     "KHR_texture_transform",
     "KHR_lights_punctual",
     "KHR_materials_unlit",
     "KHR_materials_emissive_strength",
     "KHR_materials_clearcoat",
+    "KHR_materials_anisotropy",
+    "KHR_materials_dispersion",
+    "KHR_materials_iridescence",
     "KHR_materials_ior",
     "KHR_materials_specular",
     "KHR_materials_transmission",
@@ -390,6 +395,18 @@ impl<'a, 'b> Materials<'a, 'b> {
         let glass = from.transmission();
         let varnish = from.extension_value("KHR_materials_clearcoat");
         let sheen = from.extension_value("KHR_materials_sheen");
+        let [grain, film, spread] = ["anisotropy", "iridescence", "dispersion"]
+            .map(|name| from.extension_value(&format!("KHR_materials_{name}")));
+        if [
+            (grain, "anisotropyTexture"),
+            (film, "iridescenceTexture"),
+            (film, "iridescenceThicknessTexture"),
+        ]
+        .iter()
+        .any(|(extension, name)| extension.is_some_and(|e| e.get(name).is_some()))
+        {
+            draft.note("Maps of brushed directions and thin films were left out.");
+        }
         let mut map = |extension: Option<&Value>, name: &str, usage| {
             let info = extension?.get(name)?;
             let index = info.get("index")?.as_u64()?;
@@ -484,6 +501,26 @@ impl<'a, 'b> Materials<'a, 'b> {
             })),
         };
         let normal_material = StandardMaterial::default();
+        let usual = Optics::default();
+        let number = |extension: Option<&Value>, name: &str, usual: f32| {
+            let value = extension.and_then(|e| e.get(name)).and_then(Value::as_f64);
+            value.map_or(usual, |v| v as f32)
+        };
+        let mut optics = Optics {
+            stretch: unit(number(grain, "anisotropyStrength", 0.)),
+            stretch_angle: number(grain, "anisotropyRotation", 0.).to_degrees() % 360.,
+            film: if number(film, "iridescenceFactor", 0.) > 0. {
+                number(film, "iridescenceThicknessMaximum", 400.).clamp(0., Optics::THICKEST_FILM)
+            } else {
+                0.
+            },
+            film_ior: number(film, "iridescenceIor", 1.3).clamp(1., Optics::MOST_IOR),
+            ior: from.ior().unwrap_or(usual.ior).clamp(1., Optics::MOST_IOR),
+            dispersion: number(spread, "dispersion", 0.).clamp(0., Optics::MOST_DISPERSION),
+        };
+        if optics.film == 0. {
+            optics.film_ior = usual.film_ior;
+        }
         let standard = StandardMaterial {
             base_color: Color::linear_rgba(unit(r), unit(g), unit(b), unit(a)),
             perceptual_roughness: unit(
@@ -511,6 +548,9 @@ impl<'a, 'b> Materials<'a, 'b> {
                 Some(_) => coat("clearcoatRoughnessFactor").unwrap_or(0.0),
                 None => normal_material.clearcoat_perceptual_roughness,
             },
+            anisotropy_strength: optics.stretch,
+            anisotropy_rotation: optics.stretch_angle.to_radians(),
+            ior: optics.ior,
             double_sided: from.double_sided(),
             cull_mode: match from.double_sided() {
                 true => None,
@@ -529,6 +569,7 @@ impl<'a, 'b> Materials<'a, 'b> {
         let material = Material {
             finish,
             standard,
+            waves: Waves::of(&optics),
             color,
             surface,
             normal,

@@ -1,6 +1,6 @@
-# Lighting on the resident GPU paths
+# Lamps of inline scenes
 
-Use the built-in `Lights` with [resident Lambertian or GGX rendering](renderer.md#choosing-a-device). Both paths accept a constant environment and up to 32 analytic sources in any combination of the five types below. Lamp colors enter as scene-linear Rec.709 and are converted to the job's working primaries. Each source accepts `shadows`, which defaults to true.
+The built-in `Lights` of the [Rust crate](../crates/renderer/README.md) and the [worker](render-agent.md) take a constant environment and up to 128 sources in any combination of the types below. Lamp colors enter as scene-linear Rec.709 and are converted to the job's working primaries. Each source accepts `shadows`, which defaults to true.
 
 | Kind | Geometry | Intensity |
 | --- | --- | --- |
@@ -12,11 +12,11 @@ Use the built-in `Lights` with [resident Lambertian or GGX rendering](renderer.m
 
 ## Try a soft key light
 
-The following [worker](render-agent.md) requests place a white disk two units above a diffuse receiver. The camera sits between them. A circular source of radius one at this distance gives a projected solid angle of π/5 at the center. The expected central RGB is approximately `[0.1,0.05,0.15]`.
+These worker requests place a white disk two units above a diffuse receiver. The camera sits between them. A circular source of radius one at this distance gives a projected solid angle of π/5 at the center. The expected central RGB is approximately `[0.1,0.05,0.15]`, plus a small reflection.
 
 ```jsonl
 {"version":1,"request_id":"scene","command":{"op":"load","working_space":"rec709","scene":{"meshes":[{"id":7,"positions":[[-5,-5,0],[5,-5,0],[0,5,0]],"indices":[0,1,2]}],"materials":[{"base_color":[0.5,0.25,0.75,1],"dielectric_f0":[0,0,0]}]},"lights":{"environment":[0,0,0],"sources":[{"kind":"disk","center":[0,0,2],"axis_u":[2,0,0],"axis_v":[0,-2,0],"color":[1,1,1],"intensity":1}]}}}
-{"version":1,"request_id":"check","command":{"op":"render_diffuse_gpu","size":[17,13],"samples":128,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"vertical_fov":1,"bounces":0}}}}
+{"version":1,"request_id":"check","command":{"op":"render","size":[17,13],"samples":128,"format":"stats","job":{"device":"gpu","settings":{"eye":[0,0,1],"vertical_fov":1,"bounces":0}}}}
 ```
 
 For a spot in the same location, replace the source with the following record.
@@ -31,6 +31,6 @@ The cone has full intensity up to the inner angle, then a cubic fade in cosine s
 
 Area lights emit from one side. The cross product `axis_u × axis_v` points out of the emitting face. Use full widths or diameters, including for a disk. The vectors can be skewed and must span a nonzero area. Reverse one axis to flip the face. Enlarging a source at fixed radiance increases its emitted power.
 
-Each Lambertian hit samples a uniform point on each area lamp. GGX also samples a direction from the visible microfacet normals, checks whether that direction reaches the emitter, and combines both strategies using their solid-angle densities. This helps narrow highlights. The resident and general integrators draw different random samples, so compare converged means across devices.
+Each hit samples a uniform point on each area lamp. Glossy surfaces also sample a direction from the visible microfacet normals, check whether that direction reaches the emitter, and combine both using their solid-angle densities. This helps narrow highlights. The two devices draw different random samples, so compare converged means.
 
-Shadow rays to finite sources stop at the sampled light position. Glass uses [straight-line attenuation](renderer.md#resident-ggx-surfaces). Analytic sources illuminate surfaces and do not appear as visible geometry or occlude each other. MaterialX light shaders, emissive meshes and custom lighting callbacks require the general renderer. Unsupported resident requests return errors.
+Shadow rays to finite sources stop at the sampled light position. Shadows through [glass](glass.md) follow a straight line. Lamps illuminate surfaces and do not appear as visible geometry or occlude each other. MaterialX light shaders and glowing meshes work next to them.

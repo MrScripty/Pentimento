@@ -87,6 +87,7 @@ struct Object {
     animation: Option<crate::animation::Animation>,
     mesh: Mesh,
     material: StandardMaterial,
+    waves: crate::waves::Waves,
     #[cfg(feature = "mesh_painting")]
     storage: Option<painting::MeshStorageMode>,
     #[cfg(feature = "mesh_painting")]
@@ -236,6 +237,7 @@ impl Object {
             animation: world.get(entity).cloned(),
             mesh,
             material,
+            waves: crate::waves::Waves::of_object(world, entity),
             #[cfg(feature = "mesh_painting")]
             storage,
             #[cfg(feature = "mesh_painting")]
@@ -295,6 +297,7 @@ impl Object {
         let entity = world
             .spawn((Mesh3d(mesh), MeshMaterial3d(material.clone()), place))
             .id();
+        self.waves.give(&mut world.entity_mut(entity));
         if let Some(animation) = self.animation {
             world.entity_mut(entity).insert(animation);
         }

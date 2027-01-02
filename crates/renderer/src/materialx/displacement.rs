@@ -164,6 +164,7 @@ impl Displacement {
                     normal,
                     working_space,
                     seconds: 0.,
+                    view: normal,
                 };
                 offsets[i] += self.offset(&sample, &mut registers)?.as_dvec3();
                 weights[i] += 1;

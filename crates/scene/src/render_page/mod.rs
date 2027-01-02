@@ -205,17 +205,20 @@ fn observe(
             Or<(Changed<Transform>, Changed<Visibility>)>,
         ),
     >,
+    waves: Query<(), Changed<crate::waves::Waves>>,
+    mut without: RemovedComponents<crate::waves::Waves>,
     mut page: ResMut<RenderPage>,
 ) {
     if let Some(live) = &mut page.bypass_change_detection().live {
         live.observed = true;
     }
+    let waves = !waves.is_empty() | (without.read().count() > 0);
     let altered = changes.collect(&mut next);
     #[cfg(feature = "mesh_painting")]
     let finished = !finishes.is_empty();
     #[cfg(not(feature = "mesh_painting"))]
     let finished = false;
-    if altered.objects || finished || !seen.same_objects(&next) {
+    if altered.objects || finished || waves || !seen.same_objects(&next) {
         page.stale.objects = true;
     }
     let same_medium = changes.look.medium == *medium;

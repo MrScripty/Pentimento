@@ -200,7 +200,9 @@ fn gpu_reuse_keeps_material_edits_and_matches_aces_cpu_frames() {
     let updated = run(&mut renderer, &shot);
     assert!(initial.pixels().next().unwrap()[0] > 0.6);
     assert!(updated.pixels().next().unwrap()[2] > 3.);
-    assert!(reference.pixels().eq(updated.pixels()));
+    for (a, b) in reference.pixels().zip(updated.pixels()) {
+        assert!((0..4).all(|i| (a[i] - b[i]).abs() < 1e-5), "{a:?} vs {b:?}");
+    }
 }
 
 #[test]

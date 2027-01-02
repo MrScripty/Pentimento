@@ -174,6 +174,64 @@ pub struct ObjectMaterial {
     pub clearcoat: f32,
     pub clearcoat_roughness: f32,
     pub double_sided: bool,
+    #[serde(default, skip_serializing_if = "Optics::is_ordinary")]
+    pub optics: Optics,
+}
+
+/// What only some materials have: brushed metal, films of oil and glass with an index of
+/// its own. The path tracer shows all of it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Optics {
+    /// How much longer highlights are in one direction than in the other, up to 1.
+    pub stretch: f32,
+    /// That direction in degrees, from the first texture coordinate. The horizontal
+    /// without coordinates.
+    pub stretch_angle: f32,
+    /// Thickness of a clear film in nanometres. Zero for none.
+    pub film: f32,
+    /// Index of refraction of the film.
+    pub film_ior: f32,
+    /// Index of refraction of glass.
+    pub ior: f32,
+    /// How far glass spreads the colors: 20 divided by the Abbe number.
+    pub dispersion: f32,
+}
+
+impl Default for Optics {
+    fn default() -> Self {
+        Self {
+            stretch: 0.0,
+            stretch_angle: 0.0,
+            film: 0.0,
+            film_ior: 1.33,
+            ior: 1.5,
+            dispersion: 0.0,
+        }
+    }
+}
+
+impl Optics {
+    /// In nanometres. Thicker films show no color.
+    pub const THICKEST_FILM: f32 = 5000.0;
+    pub const MOST_IOR: f32 = 3.0;
+    /// Twice that of the densest flint glass.
+    pub const MOST_DISPERSION: f32 = 2.0;
+
+    pub fn is_ordinary(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let index = |v| (1.0..=Self::MOST_IOR).contains(v);
+        (0.0..=1.0).contains(&self.stretch)
+            && self.stretch_angle.abs() <= 3600.0
+            && (0.0..=Self::THICKEST_FILM).contains(&self.film)
+            && index(&self.film_ior)
+            && index(&self.ior)
+            && (0.0..=Self::MOST_DISPERSION).contains(&self.dispersion)
+    }
 }
 
 /// Turns the view or the lights slowly around the object.

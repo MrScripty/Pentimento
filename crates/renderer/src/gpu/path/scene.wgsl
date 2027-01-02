@@ -30,7 +30,8 @@ struct Object {
     look: u32,
     root: u32,
     root_count: u32,
-    padding: u32,
+    // Its graph with what that needs of the object.
+    graph: u32,
 }
 
 struct Look {
@@ -50,7 +51,10 @@ struct Look {
     // Scale of the texture of the reach in w.
     far_color: vec4f,
     uv: vec4f,
+    // Dispersion in z.
     shift: vec4f,
+    // Stretch of the highlight and its turn, film in nanometres and its index.
+    fine: vec4f,
     // Pictures or NONE in the order of the constants, and flags last.
     maps: array<vec4u, 3>,
 }
@@ -120,6 +124,8 @@ const FLOATS = 2u;
 const NUMBERS = 3u;
 const SRGB = 1u;
 const REPEATS = 2u;
+// A picture of a graph in the colors of Rec. 709.
+const REC709 = 4u;
 
 fn enters(low: vec3f, high: vec3f, ray: Ray, inverse: vec3f, limit: f32) -> f32 {
     // A ray parallel to a slab either never enters it or remains inside.
@@ -334,6 +340,28 @@ struct Hit {
     below: f32,
     width: vec3f,
     below_glow: f32,
+    // A stretched highlight: where to, and its widths. Zero for a round one.
+    along: vec3f,
+    dispersion: f32,
+    widths: vec2f,
+    // A film in nanometres.
+    film: f32,
+    film_ior: f32,
+    // Only graphs set these: the color of glass, and another kind of diffuse reflection.
+    tint: vec3f,
+    diffuse: u32,
+    diffuse_roughness: f32,
+    film_share: f32,
+    // What the chosen surface of a mixture counts for, and glass without its reflection.
+    share: vec3f,
+    clear: bool,
+    // Glass at some places and something else at others.
+    patchy: bool,
+    // Fibers on top of everything.
+    fuzz: f32,
+    fuzz_color: vec3f,
+    fuzz_roughness: f32,
+    fuzz_zeltner: bool,
 }
 
 // The interpolated normal of the object, or that of the face.
@@ -371,10 +399,19 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
 
     var hit: Hit;
     hit.found = true;
+    hit.share = vec3f(1.0);
     hit.object = tri.object;
     hit.position = contact.position;
     var normal = authored;
     let entering = dot(normal, direction) <= 0.0;
+    if GRAPHS && object.graph != NONE {
+        graph_at(attributes[object.graph], contact.triangle, w, contact.position, -direction, &hit);
+        hit.entering = entering;
+        if !entering { hit.normal = -hit.normal; }
+        if dot(hit.normal, direction) > 0.0 { hit.normal = select(-authored, authored, entering); }
+        hit.emission *= view.unit;
+        return settle(hit, tri, w, direction, plane, authored);
+    }
 
     let textured = object.uvs != NONE;
     var uv = vec2f(0.0);
@@ -438,7 +475,15 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     }
     if (drawn & (1u << REFLECTANCE)) != 0u { reflections *= maps[REFLECTANCE].w; }
 
-    if (drawn & (1u << NORMAL)) != 0u {
+    // Along the first texture coordinate and across it, or the horizontal without any.
+    var along = vec3f(0.0);
+    let stretched = look.fine.x > 0.0;
+    if stretched {
+        let level = vec3f(normal.z, 0.0, -normal.x);
+        if dot(level, level) > 1e-12 { along = normalize(level); } else { along = beside(normal)[0]; }
+    }
+    var across_grain = cross(normal, along);
+    if stretched && textured || (drawn & (1u << NORMAL)) != 0u {
         let first = uvs[1] - uvs[0];
         let second = uvs[2] - uvs[0];
         let determinant = first.x * second.y - first.y * second.x;
@@ -450,7 +495,9 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
                 let tangent = lateral / sqrt(size);
                 let side = sign_of(dot(across, normal)) * sign_of(determinant);
                 let other = cross(normal, tangent) * side;
-                var t = maps[NORMAL].xyz * 2.0 - 1.0;
+                along = tangent;
+                across_grain = other;
+                var t = select(vec3f(0.0, 0.0, 1.0), maps[NORMAL].xyz * 2.0 - 1.0, (drawn & (1u << NORMAL)) != 0u);
                 if (flags & FLIP_Y) != 0u { t.y = -t.y; }
                 let bent = tangent * t.x + other * t.y + normal * t.z;
                 let mapped = normalize(bent);
@@ -480,6 +527,18 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
     hit.sheen = clamp(finish.w, 0.0, 1.0);
     hit.metallic = clamp(look.surface.x * rough.z, 0.0, 1.0);
     hit.roughness = clamp(look.surface.y * rough.y, 0.0, 1.0);
+    if stretched {
+        let width = alpha_of(hit.roughness);
+        hit.along = along * cos(look.fine.y) + across_grain * sin(look.fine.y);
+        hit.widths = vec2f(mix(width, 1.0, look.fine.x * look.fine.x), width);
+        // One width with the same area stands for both in the tables.
+        hit.roughness = min(sqrt(sqrt(hit.widths.x * hit.widths.y)), 1.0);
+    }
+    hit.tint = hit.color;
+    hit.dispersion = look.shift.z;
+    hit.film = look.fine.z;
+    hit.film_ior = look.fine.w;
+    hit.film_share = 1.0;
     if hit.unlit {
         hit.emission = hit.color * view.unit;
     } else {
@@ -488,7 +547,12 @@ fn surface(contact: Contact, direction: vec3f) -> Hit {
             * (view.exposure_unit * (1.0 - weight) + weight)
             + base.xyz * (4.0 * finish.z * view.exposure_unit);
     }
+    return settle(hit, tri, w, direction, plane, authored);
+}
 
+// Which side was hit, and how far the next ray has to start from the face.
+fn settle(found: Hit, tri: Triangle, w: vec3f, direction: vec3f, plane: vec3f, authored: vec3f) -> Hit {
+    var hit = found;
     let facing = dot(plane, direction);
     let toward = select(plane, -plane, facing > 0.0);
     hit.light_cosine = abs(facing);

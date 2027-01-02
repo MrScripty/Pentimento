@@ -73,10 +73,12 @@ impl<'a> Compiler<'a> {
                 op: Op::Literal(Vec4::ZERO),
                 width: 4,
             }],
-            surface: Surface {
+            sides: Surface {
                 unlit: true,
                 ..Default::default()
-            },
+            }
+            .into(),
+            patchy: false,
             displacement: None,
             medium: Some(medium),
         })
@@ -154,9 +156,9 @@ impl Ports<'_, '_> {
                 };
                 let mut combine = |x, y| {
                     self.c.emit(if let Some(w) = weight {
-                        Op::Ternary(x, y, w, |x, y, w| x.lerp(y, w.x))
+                        Op::Ternary(x, y, w, three(|x, y, w| x.lerp(y, w.x), "mix(a, b, c.x)"))
                     } else {
-                        Op::Binary(x, y, |x, y| x + y)
+                        Op::Binary(x, y, two(|x, y| x + y, "a + b"))
                     })
                 };
                 Ok(Coefficients {
@@ -169,7 +171,7 @@ impl Ports<'_, '_> {
             ("multiply", "VDF") => {
                 let c = self.medium_input("in1", "VDF")?;
                 let w = self.factor_for("vdf")?;
-                let mut scale = |s| self.c.emit(Op::Binary(s, w, |v, w| v * w));
+                let mut scale = |s| self.c.emit(Op::Binary(s, w, two(|v, w| v * w, "a * b")));
                 Ok(Coefficients {
                     absorption: scale(c.absorption)?,
                     scattering: scale(c.scattering)?,

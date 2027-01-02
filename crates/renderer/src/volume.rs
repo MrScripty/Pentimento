@@ -1,5 +1,5 @@
 //! Homogeneous, bounded participating media. The polyhedron and coefficients
-//! are checked once per material binding and shared by CPU and hybrid paths.
+//! are checked once per material binding and shared by CPU and GPU paths.
 use super::*;
 mod boundary;
 use boundary::Boundary;
@@ -76,6 +76,32 @@ impl Volumes {
 
     pub(super) fn active(&self) -> bool {
         !self.0.is_empty()
+    }
+
+    /// Bodies and their planes in the layout of fog.wgsl, without the unit of the light.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn packed(&self, unit: f32) -> Vec<u32> {
+        let mut vectors = Vec::new();
+        let mut planes = 0;
+        for body in &self.0 {
+            let m = &body.medium;
+            let count = body.planes.len() as u32;
+            vectors.extend([
+                body.low.extend(f32::from_bits(count)),
+                body.high.extend(m.anisotropy),
+                body.anchor.as_vec3().extend(f32::from_bits(planes)),
+                m.absorption.extend(0.),
+                m.scattering.extend(0.),
+                (m.emission / unit).extend(0.),
+            ]);
+            planes += count;
+        }
+        for (normal, distance) in self.0.iter().flat_map(|body| &body.planes) {
+            vectors.push(normal.as_vec3().extend(*distance as f32));
+        }
+        let mut out = vec![self.0.len() as u32];
+        out.extend(vectors.iter().flat_map(|v| v.to_array().map(f32::to_bits)));
+        out
     }
 
     fn segments(
@@ -161,8 +187,7 @@ impl Studio {
 
 impl LightPath {
     /// Integrate the unscattered beam analytically. Sample one location
-    /// on each scattering segment with a separate random stream, independent
-    /// of the hybrid device's advance sampling of surface light connections.
+    /// on each scattering segment with a separate random stream.
     pub(super) fn medium_segment(&mut self, studio: &Studio, distance: f32) -> Vec3 {
         let mut spans = [Span::default(); MAX_VOLUMES];
         let count = studio

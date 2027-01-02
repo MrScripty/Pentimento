@@ -123,7 +123,7 @@ fn cpu_binding_rebuilds_both_acceleration_levels_and_preserves_state_on_error() 
 #[cfg(feature = "gpu")]
 #[test]
 #[ignore = "requires an available hardware adapter"]
-fn hybrid_reuploads_displaced_geometry_and_restores_originals() {
+fn gpu_reuploads_displaced_geometry_and_restores_originals() {
     check_rebinding(RenderDevice::Gpu);
 }
 

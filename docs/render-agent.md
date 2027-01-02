@@ -165,7 +165,7 @@ Use metres, world Y up and linear Rec.709 colors for material constants, vertex 
 * `scene.textures` contains `width`, `height` and row-major `rgba` byte arrays. Optional `srgb` and `repeats` default to false. Only base color and emission texture slots decode sRGB. Normal and other data maps stay linear. For wide-gamut color, replace `rgba` with one signed, straight linear AP1 quadruple per pixel, for example `{"width":1,"height":1,"acescg":[[3,-0.125,0.25,1]]}`. Leave `srgb` false. Alpha must be in [0, 1]. See [color management](color-management.md).
 * `lights` defaults to a white RGB `environment` and empty `sources`. Each source has `kind`, RGB `color`, `intensity` and optional `shadows` (default true). A `point` uses XYZ `position` and total isotropic power. A `directional` light uses XYZ `direction` towards the source and normal irradiance.
 * A `spot` takes a `position`, outgoing `direction`, `inner_angle` and `outer_angle` in radians measured from the beam axis. Use 0 ≤ inner ≤ outer ≤ π/2 with outer greater than zero. Intensity is watts per steradian on axis. The transition uses a smooth falloff in cosine space.
-* A `rectangle` or `disk` has a `center` and two full edge or diameter vectors `axis_u` and `axis_v`. Their cross product points out of the emitting side. Intensity scales radiance, so increasing the area increases total power. General CPU and hybrid transport use sampled visibility and multiple importance sampling. Both [resident integrators](resident-lights.md) also support these sources.
+* A `rectangle` or `disk` has a `center` and two full edge or diameter vectors `axis_u` and `axis_v`. Their cross product points out of the emitting side. Intensity scales radiance, so increasing the area increases total power. Both devices use sampled visibility and multiple importance sampling. See [lamps](lamps.md) for examples.
 * Optional `materialx_lights` entries contain inline `xml`, an optional top-level lightshader `name`, optional `properties` and `shadows` (default true). These lights follow the built-in sources in the `lamp_N` sequence. The combined limit is 128 lights. Use the [MaterialX guide](materialx-coverage.md) for supported ports, units and attenuation. Both shader lights and [homogeneous volumes](volume.md) work in the general CPU and hybrid paths.
 * The command-level `materials` array assigns [MaterialX surfaces](renderer.md#materialx) by mesh ID. Each record has `object`, inline `xml` and optional material `name`. Use `images` such as `[{"key":"paint.png","texture":0}]` to resolve literal filename keys to texture indices. Both keys and indices must be unique. MaterialX uses the graph's color labels and addressing settings. Unlabeled inline image nodes use the texture encoding. Unmarked color literals default to linear Rec.709. Bind concrete UDIM tiles separately. External includes and arbitrary shader code are unsupported.
 
@@ -219,16 +219,16 @@ The built-in job uses a 512×512 CPU film, eight samples per pixel, three bounce
 | --- | --- |
 | `settings` | `width`, `height`, `samples`, `bounces`, `seed`, XYZ `eye` and `target`, `vertical_fov` in degrees, linear PNG `exposure` multiplier, `transparent` and `seconds` |
 | `view` | Optional `sampler` (`independent` or `halton`), `aperture` as f-number, `focus` distance, `bloom` and PNG `tone` (`none`, `reinhard`, `neutral`, `aces`, `agx`, `filmic` or null for the preview curve) |
-| `device` | `cpu` or `gpu`. The hybrid GPU path traces batches on hardware and shades on CPU. |
+| `device` | `cpu` or `gpu`. The GPU traces everything by itself. Its noise differs from the CPU for the same seed. A disabled GPU build or a missing adapter fails the command. |
 | `noise_threshold` | Optional relative standard error in (0, 1] for adaptive sampling |
 | `passes`, `denoise` | Independent booleans. Extra passes require EXR. |
 | `output_space` | `rec709` by default. EXR and stats also accept `acescg` and `aces2065-1`. |
 
 ### Choosing a sampler
 
-For fixed-sample CPU and hybrid camera jobs try `"view":{"sampler":"halton"}` inside `job`. This includes camera light maps and progressive CPU sweeps. Each pixel gets a seeded rotation of the first 16 Halton dimensions, then independent samples. The sample index is stable across checkpoint restores and changes in the number of threads. Volumes use a separate random stream.
+For camera jobs with a fixed number of samples try `"view":{"sampler":"halton"}` inside `job`. This includes camera light maps and progressive CPU sweeps. Each pixel gets a seeded rotation of the first 16 Halton dimensions, then independent samples. The sample index is stable across checkpoint restores and changes in the number of threads. Volumes use a separate random stream.
 
-The default `independent` sampler supports adaptive sampling and both resident GPU modes. These modes reject Halton. In the [direct-light comparison](renderer-reference.md) Halton reduced integration error at 256 samples but increased it slightly at four samples. Test on representative scenes before committing to a sample count.
+The default `independent` sampler supports adaptive sampling, which Halton does not. In the [direct-light comparison](renderer-reference.md) Halton reduced integration error at 256 samples but increased it slightly at four samples. Test on representative scenes before committing to a sample count.
 
 ## Limits and embedding
 
@@ -276,10 +276,6 @@ In Rust call `Frame::display_png` or `FrameLightmap::display_png` with a validat
 ## Object-specific shader inputs
 
 Each MaterialX binding in `load` and `set_materials` accepts optional `properties`. Supply a JSON object keyed by the graph's `geompropvalue` names, for example `{"finish":{"type":"color3","value":[0.2,0.4,0.6]}}`. Types include boolean, integer, float, vector2 through vector4, color3 or color4, string and filename. Filenames resolve only to image keys supplied by the host. Colors use scene-linear Rec.709. Missing properties use graph defaults. Type errors reject the replacement and leave prior bindings intact. A float `pentimento:frame` supplies the frame node independently of seconds. See the [MaterialX coverage report](materialx-coverage.md).
-
-## GPU-resident rendering
-
-For supported Lambertian scenes send `render_diffuse_gpu`. For [isotropic GGX and dielectric glass surfaces](renderer.md#resident-ggx-surfaces) use `render_ggx_gpu`. Both operate with the same format, size, sample and seed fields as `render`. Omit the job to request GPU with the session defaults. An explicit job requires `"device":"gpu"`. Unsupported features, disabled GPU builds and missing adapters fail the command. See [device requirements and example](renderer.md#resident-diffuse-scenes). The general `render` command keeps its CPU and hybrid modes.
 
 ## Scattering controls on retained frames
 

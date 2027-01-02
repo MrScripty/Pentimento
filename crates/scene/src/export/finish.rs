@@ -11,11 +11,19 @@ pub(super) struct Finish {
     /// Only for pictures, not for files.
     #[cfg(feature = "atmosphere")]
     pub body: body::Body,
+    pub waves: crate::waves::Waves,
 }
 
 impl Finish {
     /// `appearance` asks for what only pictures need.
     pub(super) fn capture(world: &World, entity: Entity, appearance: bool) -> Result<Self, String> {
+        Ok(Self {
+            waves: crate::waves::Waves::of_object(world, entity),
+            ..Self::channels(world, entity, appearance)?
+        })
+    }
+
+    fn channels(world: &World, entity: Entity, appearance: bool) -> Result<Self, String> {
         #[cfg(not(feature = "atmosphere"))]
         let _ = appearance;
         #[cfg(feature = "mesh_painting")]
@@ -30,6 +38,7 @@ impl Finish {
                 map: None,
                 #[cfg(feature = "atmosphere")]
                 body: body::Body::even(shades),
+                waves: Default::default(),
             };
             let layers = world.get::<crate::PaintableMesh>(entity).and_then(|p| {
                 world
@@ -65,6 +74,7 @@ impl Finish {
                 } else {
                     body::Body::even(&base)
                 },
+                waves: Default::default(),
             })
         }
         #[cfg(not(feature = "mesh_painting"))]
@@ -75,6 +85,7 @@ impl Finish {
                 map: None,
                 #[cfg(feature = "atmosphere")]
                 body: body::Body::plain(reflections(world, entity)),
+                waves: Default::default(),
             })
         }
     }

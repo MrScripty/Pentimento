@@ -10,6 +10,8 @@ pub(crate) struct Glass {
     // Empty paths do not allocate. Depth cannot exceed the number of bounces.
     layers: Vec<(u32, f32)>,
     left_initial: bool,
+    /// The one color that is left, from red to violet, once glass has spread the light.
+    pub(crate) wave: Option<f32>,
 }
 
 impl Hit {
@@ -23,10 +25,10 @@ impl Glass {
         !self.layers.is_empty()
     }
 
-    // Like the resident integrator, one unmatched exit is allowed for a
+    // One unmatched exit is allowed for a
     // camera starting inside glass. Never guess the order of crossing solids.
     pub(crate) fn check(&self, hit: Option<&Hit>) -> Result<(), String> {
-        let Some(hit) = hit.filter(|h| h.dielectric_boundary()) else {
+        let Some(hit) = hit.filter(|h| h.dielectric_boundary() && !h.patchy) else {
             return Ok(());
         };
         let valid = if hit.entering {
@@ -49,6 +51,13 @@ impl Glass {
         if !hit.dielectric_boundary() {
             return None;
         }
+        if hit.patchy {
+            let &(_, exterior) = self.layers.iter().rfind(|(id, _)| *id != hit.object)?;
+            return (exterior != 1.).then(|| Hit {
+                ior: hit.ior / exterior,
+                ..hit.clone()
+            });
+        }
         let layers = if hit.entering {
             self.layers.as_slice()
         } else {
@@ -66,7 +75,12 @@ impl Glass {
     }
 
     pub(crate) fn cross(&mut self, hit: &Hit) {
-        if hit.entering {
+        if hit.patchy {
+            self.layers.retain(|(id, _)| *id != hit.object);
+            if hit.entering {
+                self.layers.push((hit.object, hit.ior));
+            }
+        } else if hit.entering {
             self.layers.push((hit.object, hit.ior));
         } else if self.layers.pop().is_none() {
             self.left_initial = true;

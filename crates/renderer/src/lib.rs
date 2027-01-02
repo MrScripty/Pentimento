@@ -144,10 +144,24 @@ struct Hit {
     glass: f32,
     coat: f32,
     sheen: f32,
+    /// Only MaterialX graphs have these. The first is what the chosen surface of a mixture
+    /// counts for.
+    share: Vec3,
+    fuzz: Option<bsdf::Fuzz>,
+    /// Glass that lets light through but mirrors none.
+    clear: bool,
+    /// Glass at some places and something else at others, so light can come in through one
+    /// and leave through the other.
+    patchy: bool,
     color: Vec3,
     emission: Vec3,
     metallic: f32,
+    /// That of a stretched highlight has the same area.
     roughness: f32,
+    stretch: Option<bsdf::Stretch>,
+    film: Option<bsdf::Film>,
+    /// How far glass spreads the colors.
+    dispersion: f32,
 }
 
 struct Studio {
@@ -371,7 +385,6 @@ impl LightPath {
         studio: &Studio,
         settings: &RenderSettings,
         nearest: Option<&Hit>,
-        batched_direct: Option<Vec3>,
     ) -> bool {
         let primary = self.depth == 0 && self.sharp;
         let distance = nearest.map_or(f32::INFINITY, |hit| hit.position.distance(self.origin));
@@ -450,10 +463,8 @@ impl LightPath {
         let hit = relative.as_ref().unwrap_or(boundary);
         let offset = hit.offset_normal;
         let view = -self.dir;
-        let direct = batched_direct.unwrap_or_else(|| {
-            self.prepare_entry(studio, hit);
-            studio.direct(hit, self)
-        });
+        self.prepare_entry(studio, hit);
+        let direct = studio.direct(hit, self);
         let (mesh, _matte_mesh) = studio.mesh_light(
             hit,
             hit.position + offset,
@@ -488,8 +499,18 @@ impl LightPath {
         if self.depth == settings.bounces {
             return false;
         }
-        let Some((mut dir, mut weight, sharp, body)) = hit.scatter_event(view, &mut self.random)
-        else {
+        // Each wave has its own way through glass. A path takes one on the first crossing.
+        let wave = (hit.dispersion > 0. && hit.dielectric_boundary())
+            .then(|| self.glass.wave.unwrap_or_else(|| self.random.next()));
+        let scattered = match wave {
+            None => hit.scatter_event(view, &mut self.random),
+            Some(wave) => Hit {
+                ior: hit.ior * bsdf::spread(boundary.ior, hit.dispersion, wave),
+                ..hit.clone()
+            }
+            .scatter_event(view, &mut self.random),
+        };
+        let Some((mut dir, mut weight, sharp, body)) = scattered else {
             return false;
         };
         let Some(mut origin) = hit.continuation_origin(dir) else {
@@ -498,9 +519,17 @@ impl LightPath {
         self.reflection_pdf = hit.reflection_pdf(view, dir);
         self.sharp &= sharp;
         // Transmission through glass is sharp even for a sampled rough
-        // facet. Thin-sheet transmission is diffuse and crosses no solid.
-        if sharp && dir.dot(hit.normal) < 0. {
+        // facet. Thin-sheet transmission is diffuse and only crosses a solid with glass
+        // beside the sheet.
+        if (sharp || hit.patchy) && dir.dot(hit.normal) < 0. {
             self.glass.cross(boundary);
+            if sharp
+                && self.glass.wave.is_none()
+                && let Some(wave) = wave
+            {
+                weight *= bsdf::hue(wave);
+                self.glass.wave = Some(wave);
+            }
         }
         if body
             && let Some(below) = &hit.below

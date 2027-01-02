@@ -47,8 +47,13 @@ struct View {
     // First row whose light is kept apart, and the size of a record.
     band: u32,
     record: u32,
-    padding: f32,
+    // Where the attributes tell about fog.
+    fog: u32,
     output: mat3x3f,
+    // A pixel needs no more samples when its error is a smaller part of it, if not zero.
+    patience: f32,
+    // And has at least this many.
+    least: f32,
 }
 
 struct Canvas {
@@ -82,9 +87,27 @@ var<private> glass_ior: array<f32, LAYERS>;
 var<private> glass_count: u32;
 var<private> left_first: bool;
 
+// The one color that is left, from red at 0 to violet at 1, once glass has spread the light.
+var<private> wave: f32;
+
+// How the colors of all waves add up to white.
+fn hue(x: f32) -> vec3f {
+    let d = 2.0 * x - 1.0;
+    return vec3f(4.0 * max(-d, 0.0), 2.0 * (1.0 - abs(d)), 4.0 * max(d, 0.0));
+}
+
 // Take the layer around a boundary into account. False if the order of crossing is wrong.
 fn relate(hit: ptr<function, Hit>) -> bool {
     if !is_boundary(*hit) { return true; }
+    if GRAPHS && (*hit).patchy {
+        for (var i = glass_count; i > 0u; i--) {
+            if glass_object[i - 1u] != (*hit).object {
+                (*hit).ior /= glass_ior[i - 1u];
+                break;
+            }
+        }
+        return true;
+    }
     var outer = glass_count;
     if (*hit).entering {
         for (var i = 0u; i < glass_count; i++) {
@@ -111,6 +134,20 @@ fn cross_glass(object: u32, ior: f32, entering: bool) -> bool {
         left_first = true;
     }
     return true;
+}
+
+// Light can come into a solid through glass and leave it through a leaf.
+fn cross_patchy(object: u32, ior: f32, entering: bool) -> bool {
+    var kept = 0u;
+    for (var i = 0u; i < glass_count; i++) {
+        if glass_object[i] != object {
+            glass_object[kept] = glass_object[i];
+            glass_ior[kept] = glass_ior[i];
+            kept++;
+        }
+    }
+    glass_count = kept;
+    return !entering || cross_glass(object, ior, true);
 }
 
 // The nearest surface that is there. Holes are chosen by chance and cost no bounce.
@@ -147,8 +184,8 @@ struct Link {
 
 // How much light arrives.
 fn arriving(link: Link) -> vec3f {
-    if !link.shadows { return vec3f(1.0); }
-    var amount = vec3f(1.0);
+    var amount = fog_pass(link.origin, link.direction, link.distance);
+    if !link.shadows { return amount; }
     var ray = Ray(link.origin, link.direction, link.distance);
     for (var i = 0u; i < 1024u; i++) {
         let contact = intersect(ray, 0u, 0u, true);
@@ -156,8 +193,8 @@ fn arriving(link: Link) -> vec3f {
         if triangles[contact.triangle].solid != 0u { return vec3f(0.0); }
         let hit = surface(contact, link.direction);
         if link.through_glass {
-            let tint = select(vec3f(1.0), hit.color, hit.entering);
-            amount *= mix(vec3f(1.0), tint * hit.glass * (1.0 - hit.metallic), hit.opacity);
+            let tint = select(vec3f(1.0), tint_of(hit), hit.entering);
+            amount *= mix(vec3f(1.0), tint * share_of(hit) * hit.glass * (1.0 - hit.metallic), hit.opacity);
         } else {
             amount *= 1.0 - hit.opacity;
         }
@@ -449,6 +486,7 @@ fn begin_path(pixel: vec2u, sample: u32) {
     first_lobe = DIFFUSE;
     glass_count = 0u;
     left_first = false;
+    wave = -1.0;
     let at = (vec2f(pixel) + random_pair() + view.corner) * view.scale;
     let aim = view.forward + view.right * at.x - view.up * at.y;
     origin = view.eye;
@@ -519,6 +557,12 @@ fn bounce() -> bool {
             kept.plain = radiance;
             kept.first = radiance;
             alpha = select(0.0, alpha, view.canvas_count > 0u);
+            if FOG {
+                let keep = clamp(brightness(to_rec709(fog_segment(distance))), 0.0, 1.0);
+                alpha += (1.0 - alpha) * (1.0 - keep);
+                kept.plain = radiance;
+                kept.first = radiance;
+            }
             return false;
         }
         alpha = 1.0;
@@ -531,6 +575,7 @@ fn bounce() -> bool {
         record(0u, fog);
         weight *= view.to_working * haze.keep;
     }
+    if FOG { fog_segment(distance); }
     if !hit.found {
         var share = 1.0;
         if density > 0.0 && view.sky_active != 0u { share = power_share(density, sky_density(direction)); }
@@ -540,6 +585,7 @@ fn bounce() -> bool {
         if primary { kept.plain = radiance; kept.first = radiance; }
         return false;
     }
+    lay_film(hit);
     let absolute_ior = hit.ior;
     let entering = hit.entering;
     if !relate(&hit) { alpha = BAD_NESTING; return false; }
@@ -584,6 +630,13 @@ fn bounce() -> bool {
     if primary { kept.first = radiance; }
     if !continues { return false; }
 
+    // Each wave has its own way through glass. A path takes one on the first crossing.
+    var own = -1.0;
+    if hit.dispersion > 0.0 && is_boundary(hit) {
+        own = wave;
+        if own < 0.0 { own = random(); }
+        hit.ior *= 1.0 + (absolute_ior - 1.0) / absolute_ior * 0.0375 * hit.dispersion * (2.0 * own - 1.0);
+    }
     let next = scatter(hit, outward);
     if !next.going { return false; }
     direction = next.direction;
@@ -594,9 +647,21 @@ fn bounce() -> bool {
     origin = hit.position + side * hit.offset;
     density = reflection_density(hit, outward, direction);
     sharp = sharp && next.sharp;
-    if next.sharp && side < 0.0 && !cross_glass(hit.object, absolute_ior, entering) {
-        alpha = TOO_DEEP;
-        return false;
+    if side < 0.0 && (next.sharp || GRAPHS && hit.patchy) {
+        var crossed: bool;
+        if GRAPHS && hit.patchy {
+            crossed = cross_patchy(hit.object, absolute_ior, entering);
+        } else {
+            crossed = cross_glass(hit.object, absolute_ior, entering);
+        }
+        if !crossed {
+            alpha = TOO_DEEP;
+            return false;
+        }
+    }
+    if own >= 0.0 && wave < 0.0 && next.sharp && side < 0.0 {
+        weight *= hue(own);
+        wave = own;
     }
     weight *= next.weight * hit.occlusion;
     if next.body && hit.below > 0.0 && random() < hit.below {
@@ -625,8 +690,25 @@ fn bounce() -> bool {
     return true;
 }
 
+// Back from the working space.
+fn to_rec709(v: vec3f) -> vec3f {
+    let m = view.to_working;
+    let turned = vec3f(dot(v, cross(m[1], m[2])), dot(v, cross(m[2], m[0])), dot(v, cross(m[0], m[1])));
+    return turned / dot(m[0], cross(m[1], m[2]));
+}
+
 fn brightness(v: vec3f) -> f32 {
     return dot(v, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+// As Pixel::converged.
+fn converged(sum: vec4f, squares: vec4f, count: f32) -> bool {
+    // As is_judged.
+    let whole = u32(count);
+    let odd = whole >> firstTrailingBit(whole | 0x80000000u);
+    if count < view.least || (odd != 1u && odd != 3u) { return false; }
+    let most = max(abs(sum / count), vec4f(0.01)) * view.patience;
+    return all(squares <= most * most * (count * (count - 1.0)));
 }
 
 @compute @workgroup_size(8, 8)
@@ -642,9 +724,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     let passes = (view.planes & PASSES) != 0u;
     let first = select(0u, 4u, guides);
     let number = view.first_pixel + pixel.y * view.frame_width + pixel.x;
+    var taken = view.sample;
+    if view.patience > 0.0 {
+        if taken > 0u {
+            taken = u32(notes[i + (first + 2u) * count].w);
+            if converged(sum, notes[i + (first + 3u) * count], f32(taken)) { return; }
+        }
+        // Tell that somebody still works.
+        notes[arrayLength(&notes) - 1u].x = f32(view.sample + 1u);
+    }
     var s = 0u;
-    begin(number, view.sample);
-    begin_path(pixel, view.sample);
+    begin(number, taken);
+    begin_path(pixel, taken);
     // Begin the next path as soon as one ends, so that nobody waits for the longest.
     while s < view.samples {
         if bounce() { continue; }
@@ -655,7 +746,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
         let old = sum;
         sum += value;
-        if view.sample + s == 0u {
+        if taken + s == 0u {
             for (var plane = 0u; plane < arrayLength(&notes) / count; plane++) { notes[i + plane * count] = vec4f(0.0); }
         }
         let hit = f32(u32(kept.hit));
@@ -669,20 +760,21 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             notes[i + 3u * count] += vec4f(kept.place * lit, 0.0);
         }
         if passes {
-            let done = f32(view.sample + s);
+            let done = f32(taken + s);
             let before = value - old / max(done, 1.0);
             let after = value - sum / (done + 1.0);
             notes[i + first * count] += vec4f(kept.albedo * hit, hit);
             notes[i + (first + 1u) * count] += vec4f(kept.first, kept.distance * hit);
-            notes[i + (first + 2u) * count] += vec4f(kept.normal * hit, 0.0);
+            notes[i + (first + 2u) * count] += vec4f(kept.normal * hit, 1.0);
             notes[i + (first + 3u) * count] += before * after;
             if (view.planes & VARIANCE) != 0u {
                 notes[i + (first + 4u) * count] += vec4f((view.output * before.xyz) * (view.output * after.xyz), 0.0);
             }
         }
         s++;
-        begin(number, view.sample + s);
-        begin_path(pixel, view.sample + s);
+        if view.patience > 0.0 && converged(sum, notes[i + (first + 3u) * count], f32(taken + s)) { break; }
+        begin(number, taken + s);
+        begin_path(pixel, taken + s);
     }
     film[i] = sum;
 }

@@ -1,6 +1,6 @@
 # Nested dielectric solids
 
-The CPU, hybrid GPU and resident GGX renderers follow changing indices of refraction (IOR) through layered glass. Use one mesh per closed boundary, with consistent outward normals and enough separation between surfaces for the ray offset. Each material's `ior` is its **absolute** refractive index. Air is 1. A liquid surrounded by glass might use 1.33 inside a shell with IOR 1.5.
+The CPU and the GPU follow changing indices of refraction (IOR) through layered glass. Use one mesh per closed boundary, with consistent outward normals and enough separation between surfaces for the ray offset. Each material's `ior` is its **absolute** refractive index. Air is 1. A liquid surrounded by glass might use 1.33 inside a shell with IOR 1.5.
 
 For example, prepare the two materials below for outer and inner meshes. Their indices are 0 and 1 in the scene's material vector.
 
@@ -30,7 +30,7 @@ let materials = vec![glass, liquid];
 - `dielectric_f0` remains the authored normal-incidence reflectance. For a physical neutral interface, use `((n1 - n2) / (n1 + n2))²` in each channel. Matching indices with zero F0 gives straight transmission. Tint applies once per entry and is independent of distance. Use a [bounded medium](volume.md) for absorption that varies with path length.
 - Start outside all shells. A ray starting inside a single solid may encounter one unmatched exit to air. The renderer does not reconstruct the starting medium if a camera inside one shell first encounters a different shell.
 - Keep shells nested or disjoint. On a sampled path, repeated entry to an active object or exit through the wrong object fails native frame rendering and explicit radiance probes. This check is path-based. It does not validate the entire topology or detect every open mesh. Preview and UV bake paths assume valid geometry.
-- Budget one bounce per transmitted interface. A ray crossing both example solids completely needs at least four bounces. The resident GGX mode has a 16-bounce limit and rejects MaterialX bindings. CPU and hybrid rendering also support transmissive MaterialX surfaces.
+- Budget one bounce per transmitted interface. A ray crossing both example solids completely needs at least four bounces. Transmissive MaterialX surfaces work in the same way. The GPU keeps at most 16 nested solids.
 
 The material model samples isotropic GGX facets with a small minimum width. Analytic lamp shadow rays travel straight through glass and accumulate transmission and entry tint. They cannot focus light into refractive caustics.
 

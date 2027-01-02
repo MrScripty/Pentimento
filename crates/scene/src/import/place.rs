@@ -135,6 +135,9 @@ pub(super) fn add_among(
                 Name::new(object.name),
             ))
             .id();
+        if let Some(from) = from {
+            from.waves.give(&mut world.entity_mut(entity));
+        }
         #[cfg(feature = "mesh_painting")]
         if let Some(finish) = object.material.and_then(|m| model.finishes[m].as_ref()) {
             finish.install(world, entity, material, textured);

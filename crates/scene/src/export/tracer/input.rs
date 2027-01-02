@@ -80,6 +80,7 @@ pub(super) fn convert(
         .map(|look| {
             let from = look.from;
             let [transmission, finish_coat, glow, sheen] = look.finish.amounts;
+            let waves = look.finish.waves;
             let mut append = |p| {
                 let index = textures.len();
                 textures.push(texture(p));
@@ -108,6 +109,11 @@ pub(super) fn convert(
                 glow,
                 sheen,
                 ior: from.ior.max(1.),
+                anisotropy: from.anisotropy_strength.clamp(0., 1.),
+                anisotropy_rotation: from.anisotropy_rotation,
+                film_thickness: waves.film,
+                film_ior: waves.film_ior,
+                dispersion: waves.dispersion,
                 unlit: from.unlit,
                 double_sided: from.double_sided,
                 flip_normal_map_y: from.flip_normal_map_y,
@@ -228,6 +234,7 @@ mod tests {
             finish: crate::export::Finish {
                 amounts: [0.; 4],
                 map: None,
+                waves: Default::default(),
                 body: crate::export::finish::body::Body::of(
                     [0.25, 0.5, 0.125, 0.25],
                     Vec3::splat(0.01),
