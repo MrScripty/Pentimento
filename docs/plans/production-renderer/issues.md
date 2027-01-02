@@ -26,6 +26,7 @@ The comparison found skin 56% too bright under surroundings and glowing meshes, 
 * Light below a surface loses energy when it goes about as far as the object is wide. A wax ball with a radius of 0.5 m and a mean path of 0.3 m returns 66% of even light where 90% is right, and turns greenish. A random walk below the surface comes with uneven volumes.
 * Switching a part of a graph on for the first time compiles a shader, which takes about 10 seconds. Another number doesn't.
 * Early stopping makes pictures up to 0.9% darker than all samples would.
+* The work on materials (#44) made scenes without graphs about a tenth slower, from 2.78 to 2.5 million paths a second on the reef. Find out which of its changes did that.
 
 ## A · Worker limits for large jobs
 

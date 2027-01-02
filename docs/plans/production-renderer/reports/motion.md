@@ -31,4 +31,4 @@ Before, light was scattered once. A thick white cloud then showed an eighth of t
 | White smoke vanishes in even light, thick, thin and uneven | [Volume tests](../../../../crates/renderer/tests/volume.rs) | Within 2% |
 | Thick fog under a lamp is as bright as the solution of Chandrasekhar and van de Hulst | The same tests | 0.958 within 0.05 |
 | Both devices show the same clouds | The same tests | Within 1% on average |
-| Scenes at rest keep their pictures and their speed | The reef before and after | RESULT |
+| Scenes at rest keep their pictures and their speed | The reef, 1600 × 1000, three turns each | 2.49 and 2.52 million paths a second |

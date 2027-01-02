@@ -245,14 +245,18 @@ fn intersect(ray: Ray, root: u32, root_count: u32, any_solid: bool) -> Contact {
             let first = next & PLACE;
             var ends = false;
             for (var i = first; i < first + count; i++) {
-                var places = array(triangles[i].a, triangles[i].b, triangles[i].c);
+                var a = triangles[i].a;
+                var b = triangles[i].b;
+                var c = triangles[i].c;
                 if MOTION && (triangles[i].kind & MOVING) != 0u {
                     let now = triangle_at(i);
-                    places = array(now.a, now.b, now.c);
+                    a = now.a;
+                    b = now.b;
+                    c = now.c;
                 }
-                let a = project(places[0] - ray.origin, axis, shear);
-                let b = project(places[1] - ray.origin, axis, shear);
-                let c = project(places[2] - ray.origin, axis, shear);
+                a = project(a - ray.origin, axis, shear);
+                b = project(b - ray.origin, axis, shear);
+                c = project(c - ray.origin, axis, shear);
                 let areas = vec3f(edge(b, c), edge(c, a), edge(a, b));
                 let total = areas.x + areas.y + areas.z;
                 if total == 0.0 { continue; }
